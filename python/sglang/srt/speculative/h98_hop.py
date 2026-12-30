@@ -112,6 +112,13 @@ def state_for(model) -> Optional[object]:
                     w.detach(), plane, group.rank_in_group, group.world_size, tp4_shard=tp4_shard
                 )
                 st.vocab = int(model.vocab_size)
+                if tp4_shard and os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1":
+                    st.prepare_table(
+                        eh.h98_full_weight, emb.weight, model.enorm.weight,
+                        model.enorm.variance_epsilon, st.vocab,
+                    )
+                    del eh.h98_full_weight
+                    _log_once("table", "using TP4 projected embedding table for one-row draft decode")
                 _log_once(
                     "on", "in use (TP%d, K slice %d, slot %d B, front=%s, tp4_shard=%s)",
                     group.world_size, st.ks, plane.slot_bytes, FRONT, tp4_shard,
@@ -120,6 +127,10 @@ def state_for(model) -> Optional[object]:
             _log_once("off", "not applicable (tp %s, eh %s, embed tp %s); off", group.world_size,
                       None if w is None else (w.dtype, tuple(w.shape)), getattr(emb, "tp_size", None))
     except Exception as e:  # noqa: BLE001
+        # A rank-local fallback during table setup would enter a different
+        # collective than its peers. Fail before capturing any graph.
+        if os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1":
+            raise
         logger.warning("H98 hop: setup failed (%s); off", e)
         st = None
     _STATE[key] = st

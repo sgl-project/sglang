@@ -722,12 +722,68 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
   }
 }
 
+// One DSMEM mailbox per row in rank 0's existing dynamic SMEM. Its
+// mbarrier is published by TopKCluster's initialization barrier. Each
+// warp owning 32 packed groups (plus one warp for the tail) sends a
+// count and the possible first slot. The last store to out[0] must obey
+// the empty-row convention even if every physical slot was negative.
+// Only the leader writes it. All other writes are disjoint.
+template <uint32_t kOwners>
+struct GlmKpoolMailbox {
+  static constexpr uint32_t kWarps = 16 * kOwners + 1;
+  static_assert(kOwners == 16 || kOwners == 8);
+  uint2 partial[kWarps];
+  uint64_t done;
+
+  SGL_DEVICE static GlmKpoolMailbox* get(int32_t* staged) {
+    static_assert(sizeof(GlmKpoolMailbox) <= (kMaxTopK - 512) * sizeof(int32_t));
+    return reinterpret_cast<GlmKpoolMailbox*>(staged + 512);
+  }
+
+  SGL_DEVICE void init() {
+    if (blockIdx.y == 0 && threadIdx.x == 0) {
+      impl::ptx::mbar_init(&done, 1);
+      impl::ptx::fence_barrier_init();
+    }
+  }
+
+  SGL_DEVICE void finish(uint32_t live, uint32_t first, int32_t* out, int32_t* length) {
+    const auto tid = threadIdx.x;
+    const auto rank = blockIdx.y;
+    const auto bar = impl::ptx::to_shared(&done);
+    if (rank == 0 && tid == 0) impl::ptx::mbar_arrive_expect_tx(bar, sizeof(partial));
+    if (tid < 512 || (rank == 0 && tid < 544)) {
+      const auto warp_live = __reduce_add_sync(0xffffffffu, live);
+      if ((tid & 31u) == 0) {
+        const auto i = tid < 512 ? rank * 16 + tid / 32 : 16 * kOwners;
+        const auto dst = impl::ptx::map_rank(impl::ptx::to_shared(&partial[i]), 0);
+        impl::ptx::st_async_v2(dst, warp_live, first, impl::ptx::map_rank(bar, 0));
+      }
+    }
+    if (rank != 0 || tid >= 32) return;
+    impl::ptx::mbar_wait_shared(bar);
+    uint32_t count = 0, first_bits = 0;
+#pragma unroll
+    for (uint32_t j = tid; j < kWarps; j += 32) {
+      const uint2 pair = partial[j];
+      count += pair.x;
+      first_bits |= pair.y;
+    }
+    const auto total = __reduce_add_sync(0xffffffffu, count);
+    const auto x = __reduce_or_sync(0xffffffffu, first_bits);
+    if (tid == 0) {
+      out[0] = total == 0 ? 0 : static_cast<int32_t>(x);
+      *length = total == 0 ? 1 : static_cast<int32_t>(total);
+    }
+  }
+};
+
 // Packed K=512 groups of 4, plus a 0..3 token tail padded out to 2052.
 // At the small-batch cluster boundary all slots are filled, but a page
 // mapping may still be negative. Keep the exact active-length reduction.
 // With kOwners>1 each rank expands only the slots it selected. The final
 // cluster fence now exchanges counts instead of serializing random reads.
-template <uint32_t kOwners>
+template <uint32_t kOwners, bool kAsync = false>
 SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint32_t groups) {
   static_assert(kBlockSize == 1024 && 512 + (kOwners * 32) <= kMaxTopK);
   const uint32_t row = blockIdx.x;
@@ -737,7 +793,7 @@ SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint
   const auto* const page = p.page_table + row * p.page_table_stride;
   auto* const sums = staged + 512;
   // One aligned vector per selected group. No vector read of the ragged tail.
-  uint32_t live = 0;
+  uint32_t live = 0, first = 0;
   if (tid < 512) {
     const int32_t idx = staged[tid];
     if (idx >= 0) {
@@ -750,7 +806,14 @@ SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint
         const int32_t* group = page + 4u * static_cast<uint32_t>(idx);
         t = make_int4(group[0], group[1], group[2], group[3]);
       }
-      reinterpret_cast<int4*>(out)[tid] = t;
+      if (kAsync && tid == 0) {
+        first = static_cast<uint32_t>(t.x);
+        out[1] = t.y;
+        out[2] = t.z;
+        out[3] = t.w;
+      } else {
+        reinterpret_cast<int4*>(out)[tid] = t;
+      }
       live = (t.x >= 0) + (t.y >= 0) + (t.z >= 0) + (t.w >= 0);
     } else if constexpr (kOwners == 1) {
       reinterpret_cast<int4*>(out)[tid] = make_int4(-1, -1, -1, -1);
@@ -761,6 +824,9 @@ SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint
     const int32_t t = j < tail ? page[4 * groups + j] : -1;
     out[2048 + j] = t;
     live = t >= 0;
+  }
+  if constexpr (kAsync) {
+    return GlmKpoolMailbox<kOwners>::get(staged)->finish(live, first, out, p.lens_out + row);
   }
   // Exactly 17 warps can contribute. Each warp owns a distinct count.
   if (tid < 17 * 32) {
@@ -813,10 +879,13 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     problem.out = s_topk_indices;  // write into stage buffer in smem first
   }
   // for small batch, we will fuse in the cluster case
-  if (problem.seq_len <= kReg4MaxSeqLen) {
+  // For six GLM queries the single-block streaming path leaves most
+  // SMs idle. Use all CTAs above 8192 pools on the SM103 C16 path.
+  constexpr bool kAsync = kPacked >= 3 && kClusterSize == 16;
+  if (problem.seq_len <= (kAsync ? kReg2MaxSeqLen : kReg4MaxSeqLen)) {
     if (by != worker_rank) return;
     Register4::forward<kPDL>(problem, &smem);
-  } else if (problem.seq_len <= params.static_cluster_floor) {
+  } else if (!kAsync && problem.seq_len <= params.static_cluster_floor) {
     if (by != worker_rank) return;
     Streaming::forward<kPDL>(problem, &smem);
   } else {
@@ -824,20 +893,22 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     // DUAL_OUTPUT: the rank's own buffer, transformed by the rank itself, so the row ends without
     // a cluster barrier (every DSMEM write a rank receives is awaited by its own mbarriers).
     // KPOOL: rank 0's buffer, which expands the whole row after a cluster barrier.
-    constexpr bool kOwnTransform = kPacked == 2 || kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
+    constexpr bool kOwnTransform = kPacked >= 2 || kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
     auto cluster = cooperative_groups::this_cluster();
     if constexpr (kOwnTransform) {
       for_each_item(problem.topk, [&](uint32_t tx, uint32_t) { s_topk_indices[tx] = -1; });
     } else if constexpr (kNeedStaging) {
       problem.out = cluster.map_shared_rank(s_topk_indices, 0);
     }
+    if constexpr (kAsync) GlmKpoolMailbox<kClusterSize>::get(s_topk_indices)->init();
     Cluster::init(&smem);
-    Cluster::forward<kPDL>(problem, &smem);
+    constexpr uint32_t kPairs = kAsync && kPacked == 5 ? 4 : 0;
+    Cluster::template forward<kPDL, false, kAsync && kPacked >= 4, kPairs>(problem, &smem);
     device::PDLTriggerSecondary<kPDL>();
     if constexpr (kOwnTransform) {
       __syncthreads();
-      if constexpr (kPacked == 2) {
-        return glm_packed_kpool<kClusterSize>(params, s_topk_indices, problem.seq_len);
+      if constexpr (kPacked >= 2) {
+        return glm_packed_kpool<kClusterSize, kAsync>(params, s_topk_indices, problem.seq_len);
       } else {
         return paged_transform_owned<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
       }

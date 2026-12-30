@@ -1407,6 +1407,18 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
+    from sglang.srt.speculative import h137_glue
+
+    if num_new_tokens == 0 and allocated_lens and h137_glue.lazy_kvlens():
+        # decode_alloc_targets never shrinks a row. Zero total growth means
+        # every target equals its reservation. Preserve the row-width guard
+        # and the host length bound without building two CPU tensors.
+        max_allocated = max(allocated_lens)
+        if max_allocated <= batch.req_to_token_pool.row_width:
+            if batch.seq_lens_cpu is None:
+                batch.max_seq_len_host = max_allocated
+            return
+
     cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
     nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 
@@ -1420,8 +1432,6 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
     from sglang.srt.speculative import h27_glue
-
-    from sglang.srt.speculative import h137_glue
 
     if num_new_tokens == 0 and h137_glue.lazy_kvlens():
         # H137: alloc_for_spec_decode reads the device pair only when it allocates

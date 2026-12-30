@@ -131,8 +131,14 @@ SGL_DEVICE void dot64(float (&c)[4], const Frag& w0, const Frag& w1, const Frag&
 
 // Each physical run of 16 rows contains 8 up rows followed by their gates.
 // Split the 64 K blocks across W warps. The one token fills all 8 B columns.
+// Give ptxas a register budget for two resident 16-warp CTAs on SM103.
 template <int W, bool Early>
-__global__ __launch_bounds__(W * 32) void gate_mma(const __grid_constant__ Params p) {
+#if defined(SGL_NEXTN_TP4_M1_SCHEDULE)
+__global__ __launch_bounds__(W * 32, 2)
+#else
+__global__ __launch_bounds__(W * 32)
+#endif
+void gate_mma(const __grid_constant__ Params p) {
   const int slot = Early ? (blockIdx.y == 0 ? K : int(blockIdx.y) - 1) : int(blockIdx.y);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -182,11 +188,17 @@ __global__ __launch_bounds__(W * 32) void gate_mma(const __grid_constant__ Param
   }
 }
 
-// Four groups per CTA. Each group emits the 16 logical rows corresponding
+#if defined(SGL_NEXTN_TP4_M1_SCHEDULE)
+constexpr int DownGroups = 1;
+#else
+constexpr int DownGroups = 4;
+#endif
+
+// Each group emits the 16 logical rows corresponding
 // to 16 physically contiguous rows. Two cooperating warps can split the K loop.
 template <int S>
-__global__ __launch_bounds__(128 * S) void down_rows_mma(const __grid_constant__ Params p) {
-  constexpr int groups = 4;
+__global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __grid_constant__ Params p) {
+  constexpr int groups = DownGroups;
   const int slot = blockIdx.y;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -292,7 +304,8 @@ struct NextNBf16Kernel {
         static_cast<bf16_t*>(act.data_ptr()),
         static_cast<bf16_t*>(out.data_ptr())};
     LaunchKernel(dim3{I / 8, Slots}, 512, dev.unwrap()).config({.use_pdl = true})(gate_mma<16, true>, p);
-    LaunchKernel(dim3{H / 64, Slots}, 256, dev.unwrap()).config({.use_pdl = true})(down_rows_mma<2>, p);
+    LaunchKernel(dim3{H / (16 * DownGroups), Slots}, 64 * DownGroups, dev.unwrap())
+        .config({.use_pdl = true})(down_rows_mma<2>, p);
   }
 };
 

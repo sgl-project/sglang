@@ -64,6 +64,7 @@ enum H53Slot : int {
   kKpHasPerQ,
   kKpRptCols,  // real_page_table.shape[1] (kpool plan clamp)
   kPageCtas,
+  kB1Stage,
   kGlobalSlots
 };
 
@@ -491,6 +492,167 @@ __global__ void __launch_bounds__(kH53Threads) h53_stage_meta_kernel(const __gri
   }
 }
 
+// All H53 stages for a single request have one common prefix for every query
+// row. Read that prefix once, then fan out to every original destination.
+// Never cache across replays. The same slot and length can have a new mapping.
+constexpr int kB1RptCtas = 64;
+
+template <int Mode>
+__global__ void __launch_bounds__(kH53Threads) h53_b1_stage_meta_kernel(const __grid_constant__ H53Params p) {
+  constexpr int rows = Mode == 0 ? 1 : 6;
+  const int role = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int s = h53_seq(p, 0);
+  const int cache = Mode == 0 ? s + int(p.v[kSeqAdd]) : (Mode == 1 ? s + rows : s);
+  const int ws = cache - rows;
+
+  if (role == 0) {
+    if (tid >= 32) return;
+    if (tid == 0) {
+      h53_ptr<int32_t>(p, 0, dCu)[0] = 0;
+      h53_ptr<int32_t>(p, 0, dCu)[1] = cache;
+      h53_ptr<int32_t>(p, 0, dCache)[0] = cache;
+      h53_ptr<int32_t>(p, 0, dDsaCu)[0] = 0;
+      if constexpr (Mode == 0) {
+        if (auto* ps = h53_ptr<int32_t>(p, 0, dPseq)) ps[0] = h53_floordiv(cache, 4);
+      }
+    }
+    int len = ws + tid + 1;
+    if constexpr (Mode == 2) len = len < 0 ? 0 : len;
+    const int d = h53_dsa_seq(len, 2048, 4);
+    unsigned sum = d;
+#pragma unroll
+    for (int off = 1; off < rows; off *= 2) {
+      const unsigned a = __shfl_up_sync(0xffffffffu, sum, off);
+      if (tid >= off) sum += a;
+    }
+    if (tid < rows) {
+      h53_ptr<int32_t>(p, 0, dDsa)[tid] = d;
+      h53_ptr<int32_t>(p, 0, dDsaCu)[tid + 1] = int(sum);
+      if constexpr (Mode != 0) h53_ptr<int32_t>(p, 0, dSexp)[tid] = len;
+      if (auto* ctx = h53_ptr<int32_t>(p, 0, dCtx)) {
+        const int64_t stride = h53_d(p, 0, Mode == 1 ? dCtxS1 : dCtxS0);
+        if (tid == 0 || stride) ctx[tid * stride] = Mode == 1 ? cache : len;
+      }
+    }
+    return;
+  }
+
+  if (role == 1 || role == 2) {
+    // DeepGEMM SM100, split=256. Up to six rows. Compute the same
+    // inclusive prefix and upper bound in registers, no CTA barriers.
+    const unsigned sm = tid, sms = unsigned(p.v[kNumSms]);
+    if (sm > sms) return;
+    const bool main = role == 1;
+    auto* out = h53_ptr<int32_t>(p, 0, main ? dSched : (Mode == 0 ? dPsched : dKPsched));
+    if (!out) return;
+    const bool single = Mode == 0 || (Mode == 1 && main);
+    const unsigned nn = Mode == 1 && main ? rows : 1;
+    const unsigned count = single ? 1 : rows;
+    unsigned prefix[rows], total = 0;
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+      int ctx = single ? cache : ws + i + 1;
+      if (!main) {
+        ctx /= 4;
+        ctx = ctx < 1 ? 1 : ctx;
+      } else if (Mode == 2 && ctx < 0) {
+        ctx = 0;
+      }
+      if (i < count) total += ((unsigned(ctx) + 255u) >> 8) * nn;
+      prefix[i] = total;
+    }
+    const unsigned rem = total % sms;
+    const unsigned w = sm * (total / sms) + (sm < rem ? sm : rem);
+    unsigned lo = 0, base = 0;
+#pragma unroll
+    for (int i = 0; i < rows; ++i) {
+      if (i < count && prefix[i] <= w) {
+        lo = i + 1;
+        base = prefix[i];
+      }
+    }
+    out[2 * sm] = int(lo * nn);
+    out[2 * sm + 1] = lo < count ? int((w - base) / nn) : 0;
+    return;
+  }
+
+  const int64_t req = h53_req(p, 0);
+  const auto* src = reinterpret_cast<const int32_t*>(p.v[kR2tPtr]) + req * p.v[kR2tS0];
+  if (role == 3) {
+    if (!p.v[kKpOn]) return;
+    const int pool = ws / 4;
+    if (tid == 0) {
+      h53_ptr<int64_t>(p, 0, dKReq)[0] = req;
+      h53_ptr<int32_t>(p, 0, dKWs)[0] = ws;
+      h53_ptr<int32_t>(p, 0, dKTls)[0] = pool * 4;
+      if (auto* eff = h53_ptr<int32_t>(p, 0, dKEffN))
+        eff[0] = int(h53_load_int(p.v[kAccPtr], p.v[kAccIs64] != 0, 0));
+    }
+    if (tid < rows && p.v[kKpHasPerQ]) {
+      h53_ptr<int32_t>(p, 0, dKPq)[tid] = ws + tid + 1;
+      h53_ptr<int32_t>(p, 0, dKPpq)[tid] = (ws + tid + 1) / 4;
+    }
+    if (tid < p.v[kKpMaxClosed]) {
+      const int id = pool + tid;
+      int col = (id / 64) * 4;
+      col = col < 0 ? 0 : col;
+      col = col >= p.v[kKpRptCols] ? int(p.v[kKpRptCols]) - 1 : col;
+      const int64_t packed = (src[col * 64] / 64) / 4;
+      h53_ptr<int64_t>(p, 0, dKWloc)[tid] = packed * 64 + (id % 64);
+    }
+    return;
+  }
+
+  const int end = int(p.v[kMaxLen]);
+  const int rounded = ((cache + 127) / 128) * 128;
+  const int live = rounded < end ? rounded : end;
+  if (live <= 0) return;
+  if (role < 4 + kB1RptCtas) {
+    auto* rpt = h53_ptr<int32_t>(p, 0, dRpt);
+    auto* prpt = h53_ptr<int32_t>(p, 0, dPrpt);
+    for (int c = (role - 4) * kH53Threads + tid; c < (live + 63) / 64; c += kB1RptCtas * kH53Threads) {
+      const int rv = __ldg(src + c * 64) / 64;
+#pragma unroll
+      for (int r = 0; r < rows; ++r) rpt[r * h53_d(p, 0, dRptS0) + c] = rv;
+      if (prpt && !(c & 3) && c / 4 < h53_d(p, 0, dPrptCols)) {
+#pragma unroll
+        for (int r = 0; r < rows; ++r) prpt[r * h53_d(p, 0, dPrptS0) + c / 4] = h53_floordiv(rv, 4);
+      }
+    }
+    return;
+  }
+  auto* dst = h53_ptr<int32_t>(p, 0, dPt1);
+  if (!dst) return;
+  const int64_t pitch = h53_d(p, 0, dPt1S0);
+  const int t = (role - 4 - kB1RptCtas) * kH53Threads + tid;
+  const int step = int(p.v[kPageCtas]) * kH53Threads;
+  if (((uintptr_t(src) | uintptr_t(dst) | (pitch * sizeof(int))) & 15u) == 0 && !(live & 3)) {
+    for (int c = 4 * t; c < live; c += 4 * step) {
+      const int4 v = __ldg(reinterpret_cast<const int4*>(src + c));
+#pragma unroll
+      for (int r = 0; r < rows; ++r) *reinterpret_cast<int4*>(dst + r * pitch + c) = v;
+    }
+  } else {
+    for (int c = t; c < live; c += step) {
+      const int v = __ldg(src + c);
+#pragma unroll
+      for (int r = 0; r < rows; ++r) dst[r * pitch + c] = v;
+    }
+  }
+}
+
+inline bool h53_use_b1(const H53Params& p) {
+  const auto& v = p.v;
+  const int rows = v[kMode] == 0 ? 1 : 6;
+  return v[kB1Stage] == 1 && v[kMode] >= 0 && v[kMode] <= 2 && v[kBs] == 1 && v[kNb] == 1 &&
+         v[kNextN] == rows && v[kRows] == rows && v[kTopk] == 2048 && v[kKpool] == 4 && v[kPps] == 64 &&
+         v[kIps] == 64 && v[kSplitMain] == 256 && v[kSplitPool] == 256 && v[kNumSms] > 0 &&
+         v[kNumSms] < kH53Threads && v[kKpMaxClosed] <= kH53Threads && v[kKpRptCols] > 0 &&
+         v[kMaxLen] > 0 && v[kMaxLen] <= (1 << 26) && v[kR2tS1] == 1 &&
+         v[kPageCtas] >= 1 && v[kPageCtas] <= 65536;
+}
+
 // Launch from a CPU int64 slot vector (H53Params, built in python/sglang/srt/speculative/h53_glue.py).
 // `anchor` is any tensor on the target GPU: it selects the device and its current stream.
 inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anchor) {
@@ -508,6 +670,13 @@ inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anch
   RuntimeCheck(bs <= kH53MaxBs, "h53_stage_meta: batch too large");
   if (bs == 0) return;
   const int64_t grid = 4 + p.v[kPageCtas];
+  if (h53_use_b1(p)) {
+    auto launch = LaunchKernel(static_cast<uint32_t>(grid + kB1RptCtas), kH53Threads, anchor.device());
+    if (p.v[kMode] == 0) launch(h53_b1_stage_meta_kernel<0>, p);
+    else if (p.v[kMode] == 1) launch(h53_b1_stage_meta_kernel<1>, p);
+    else launch(h53_b1_stage_meta_kernel<2>, p);
+    return;
+  }
   LaunchKernel(static_cast<uint32_t>(grid), kH53Threads, anchor.device())(h53_stage_meta_kernel, p);
 }
 

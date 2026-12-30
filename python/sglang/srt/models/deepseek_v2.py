@@ -2976,6 +2976,22 @@ class DeepseekV2AttentionMLA(
         if self._use_min_latency_fused_a_gemm and not prefer_bf16_splitk_over_fused_a(
             x=hidden_states, weight=self.fused_qkv_a_proj_with_mqa.weight
         ):
+            state = getattr(self, "_qa6_state", None)
+            if (
+                state is not None
+                and state[1]
+                and forward_batch.forward_mode.is_target_verify()
+                and isinstance(hidden_states, torch.Tensor)
+                and hidden_states.shape == (6, 4096)
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and hidden_states.device == state[2].device
+                and hidden_states.data_ptr() % 16 == 0
+                and self.fused_qkv_a_proj_with_mqa.weight.data_ptr() == state[0]
+                and not getattr(self.fused_qkv_a_proj_with_mqa, "set_lora", False)
+            ):
+                from sglang.srt.models.deepseek_common import qa6
+                return qa6.raw_tma(hidden_states, state[2], state[1])
             return linear_with_fused_a_gemm(
                 self.fused_qkv_a_proj_with_mqa,
                 hidden_states,

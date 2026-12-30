@@ -1074,6 +1074,116 @@ __device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, fl
   return den;
 }
 
+// Exact split order, fixed physical pitches for GLM Flash TP4.
+// Tail and all-masked splits produce a finite zero numerator.
+template<int S>
+__device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, float (&acc)[4]) {
+  const int lane = threadIdx.x % 32;
+  const float2 st = lane < S ? p.stats[base + lane*16] : make_float2(-INFINITY, 0.f);
+  float mx = st.x;
+#pragma unroll
+  for (int bit = 1; bit < 32; bit *= 2)
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, bit));
+  const float scale = st.x == -INFINITY ? 0.f : ex2((st.x - mx) * p.scale_log2);
+  float den = 0.f;
+  float2 a = make_float2(0.f, 0.f), b = a;
+  // Keep one group of adjacent splits in flight. The second half
+  // is issued as the first vector accumulators are consumed.
+#pragma unroll
+  for (int tile = 0; tile < S; tile += 9) {
+    float4 val[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+      if (tile + i < S) {
+        const float* src = p.partial + (base + (tile + i) * 16) * kDim + d;
+        asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+            : "=f"(val[i].x), "=f"(val[i].y), "=f"(val[i].z), "=f"(val[i].w)
+            : "l"(src) : "memory");
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+      if (tile + i < S) {
+        const float w = __shfl_sync(0xffffffffu, scale, tile + i);
+        const float l = __shfl_sync(0xffffffffu, st.y, tile + i);
+        const auto w2 = make_float2(w, w);
+        a = __ffma2_rn(w2, make_float2(val[i].x, val[i].y), a);
+        b = __ffma2_rn(w2, make_float2(val[i].z, val[i].w), b);
+        den += w * l;
+      }
+    }
+  }
+  acc[0] = a.x; acc[1] = a.y; acc[2] = b.x; acc[3] = b.y;
+  return den;
+}
+
+// The immutable W_UV is laid out once in m16n8k16 B-fragment order.
+// One warp then reads 8 output columns via 16 coalesced uint4 loads.
+// Predicated reads before the grid dependency wait only touch W_UV,
+// never the predecessor's partials or softmax statistics.
+template<int R, int VS, int Merge>
+__global__ void __launch_bounds__(128 * R > 4 * VS ? 128 * R : 4 * VS)
+h67_reg_muv(const __grid_constant__ MuvParams p) {
+  static_assert(VS == 32 || VS == 64);
+  static_assert(R >= 1 && R <= 3);
+  __shared__ __align__(128) __nv_bfloat16 a[R+1][kUvAPitch];
+  const int j = blockIdx.x, h = blockIdx.y, r = blockIdx.z * R;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int row = tid / 128, x = tid % 128;
+  const int g = lane / 4, t = lane % 4;
+  pdl_trigger();
+  constexpr int NK = kDim / 32;
+  uint4 b[NK];
+  if (warp < VS / 8) {
+    const int tile = (kV * h + VS * j) / 8 + warp;
+    const uint4* w = reinterpret_cast<const uint4*>(p.w) + tile * NK * 32 + lane;
+#pragma unroll
+    for (int k = 0; k < NK; ++k) {
+      asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(b[k].x), "=r"(b[k].y), "=r"(b[k].z), "=r"(b[k].w)
+                   : "l"(w + k * 32) : "memory");
+    }
+  }
+  if (tid < kUvAPitch / 8) *reinterpret_cast<uint4*>(&a[R][8 * tid]) = make_uint4(0,0,0,0);
+  pdl_wait();
+  if (row < R) {
+    const int base = (r + row) * 17 * 16 + h;
+    float v[4], den;
+    if constexpr (Merge == 0) den = merge17(p, base, 4 * x, v);
+    else if constexpr (Merge == 1) den = tp4_fold<17>(p, base, 4 * x, v);
+    else den = merge_vals<4,17>(p.partial, p.stats, base, 17, 4 * x, true, false, p.scale_log2, v, 16);
+    const float sc = den > 0.f ? p.out_scale / den : 0.f;
+    __nv_bfloat162 o2[2] = {__floats2bfloat162_rn(v[0]*sc,v[1]*sc),
+                            __floats2bfloat162_rn(v[2]*sc,v[3]*sc)};
+    *reinterpret_cast<uint2*>(&a[row][4*x]) = *reinterpret_cast<uint2*>(o2);
+  }
+  __syncthreads();
+  if (warp >= VS / 8) return;
+  // Full-warp matrix loads. The first R rows contain merged latents.
+  // The remaining rows map to the same read-only zero row.
+  const int mi = lane / 8, lr = lane % 8, ar = min((mi & 1) * 8 + lr, R);
+  float sx=0.f, sy=0.f;
+#pragma unroll
+  for (int c=0; c<kDim / kChunk; ++c) {
+    float acc[4] = {};
+#pragma unroll
+    for (int i=0; i<kChunk/32; ++i) {
+      const int k = c*(kChunk/32)+i;
+      uint32_t a0[4], a1[4];
+      ldsm_x4_p(a0, smem_addr(&a[ar][32*k + (mi >> 1)*8]));
+      ldsm_x4_p(a1, smem_addr(&a[ar][32*k + (mi >> 1)*8 + 16]));
+      mma_bf16(acc, a0, b[k].x, b[k].y);
+      mma_bf16(acc, a1, b[k].z, b[k].w);
+    }
+    sx += acc[0];
+    sy += acc[1];
+  }
+  if (g < R) {
+    const int v = h * kV + VS * j + 8 * warp + 2 * t;
+    *reinterpret_cast<__nv_bfloat162*>(p.out + (r+g)*p.out_stride + v) = __floats2bfloat162_rn(sx,sy);
+  }
+}
+
 // TP4 six-row verify: load each 64x512 weight slice once for R rows.
 // Each 128-thread group merges one latent row. All 8 projection warps
 // use all R live rows in their MMA tile, retaining the original split order.
@@ -1393,6 +1503,20 @@ struct Binding {
                 static_cast<const __nv_bfloat16*>(w.data_ptr()), static_cast<__nv_bfloat16*>(out.data_ptr()),
                 out.stride(0), static_cast<int>(splits), static_cast<int>(flags), static_cast<float>(out_scale),
                 static_cast<float>(scale_log2), static_cast<int>(heads)};
+    // W_UV arrives in BF16 B-fragment order. Never dispatch a regular
+    // projection on this buffer, even for malformed direct FFI calls.
+    if (flags & 2097152) {
+      RuntimeCheck(heads == 16 && wt && vs == 64 && splits == 17 && (rows == 1 || rows == 6),
+                   "packed MUV requires TP4 with one or six rows and 17 splits");
+      if (rows == 1) {
+        LaunchKernel(dim3(4, 16, 1), 256, out.device(), 0)
+            .config({.use_pdl = true})(h67_reg_muv<1, 64, 0>, p);
+      } else {
+        LaunchKernel(dim3(4, 16, 2), 384, out.device(), 0)
+            .config({.use_pdl = true})(h67_reg_muv<3, 64, 1>, p);
+      }
+      return;
+    }
     // The new flags are local to the MUV epilogue. Other shapes keep
     // the one-row kernel, including draft decode and short prefill.
     if (heads == 16 && (rows == 6 || rows == 1) && wt && vs == 64 && splits == 17 && (flags & 32768) && (flags & 1)) {

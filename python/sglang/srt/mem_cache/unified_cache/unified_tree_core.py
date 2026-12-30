@@ -462,6 +462,8 @@ class _InsertWalkState(msgspec.Struct):
 
     phase: _InsertPhase
     node: UnifiedTreeNode
+    # Whole aligned input. total_prefix_length indexes both, including when
+    # an action suspends the walk and execution resumes on another node.
     key: RadixKey
     value: torch.Tensor
     params: InsertParams
@@ -1010,13 +1012,36 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         key = params.key
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
-        if len(key) == 0:
-            return self._empty_match_result
-        key = key.page_aligned(self.page_size)
-        if len(key) == 0:
+        if len(key) < self.page_size:
             return self._empty_match_result
 
+        # The read-only walk stops at a partial page, and match_at rounds
+        # every result to a page. No copy of the aligned prompt is needed.
         return self._match_prefix_helper(key, params)
+
+    def _match_child_at(
+        self, node: UnifiedTreeNode, key: RadixKey, offset: int
+    ) -> tuple[Optional[UnifiedTreeNode], int]:
+        children = node.children
+        if not children:
+            return None, 0
+        page = self.page_size
+        if page >= 64 and len(children) == 1:
+            # A chain of checkpoints has no competing branches. Avoid
+            # boxing and hashing a page of integers just to select one child.
+            child = next(iter(children.values()))
+            if (
+                child.key.extra_key != key.extra_key
+                or child.key.cache_salt != key.cache_salt
+                or child.key.is_bigram != key.is_bigram
+            ):
+                return None, 0
+        else:
+            child = children.get(key.child_key_at(offset, page))
+            if child is None:
+                return None, 0
+        matched = child.key.match_at(key, offset, page_size=page)
+        return (child, matched) if matched else (None, 0)
 
     def _create_match_validators(
         self, params: MatchPrefixParams, match_device_only: bool
@@ -1035,7 +1060,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # match for scheduler prefix indices and locking.
         node = self.root_node
         key_offset = 0
-        child_key = key.child_key_at(key_offset, self.page_size)
         value: list[torch.Tensor] = []
         best_match_node = node
         best_match_device_node = node
@@ -1071,14 +1095,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 best_match_device_value_len = len(value)
                 best_match_device_node = node
 
-        while key_offset < len(key) and child_key in node.children:
-            child = node.children[child_key]
+        while key_offset + self.page_size <= len(key):
+            child, prefix_len = self._match_child_at(node, key, key_offset)
+            if child is None:
+                break
 
             # HiCache: dead node (evicted + not backuped) — stop traversal
             if child.evicted and not child.backuped:
                 break
 
-            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
             full_kv_hit_length += prefix_len
             if prefix_len < len(child.key):
                 node, action = self._split_node(child.key, child, prefix_len)
@@ -1092,8 +1117,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node = child
             _update_best_if_valid(node)
             key_offset += prefix_len
-            if key_offset < len(key):
-                child_key = key.child_key_at(key_offset, self.page_size)
 
         return self._match_post_processor(
             params,
@@ -1456,16 +1479,18 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
-        if child_key not in state.node.children:
+        start = state.total_prefix_length
+        if start == len(key):
+            state.phase = _InsertPhase.COMMIT
+            return
+        node, prefix_len = self._match_child_at(state.node, key, start)
+        if node is None:
             state.phase = _InsertPhase.COMMIT
             return
         step_actions = state.pending_actions
-        node = state.node.children[child_key]
         # Under joint_lru an access to only the prefix keeps the suffix's recency.
         suffix_time = node.last_access_time if self.joint_lru is not None else None
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
         if prefix_len < len(node.key):
             suffix = node
             node, action = self._split_node(node.key, node, prefix_len)
@@ -1478,7 +1503,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if node.evicted:
             self._unevict_node_on_insert(
                 node,
-                state.value[:prefix_len],
+                state.value[start : start + prefix_len],
                 session_id=state.params.session_id,
             )
             state.result.record_adopted_range(
@@ -1513,7 +1538,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node = state.overlap_node
         assert node is not None
         prefix_len = state.overlap_prefix_len
-        value_slice = state.value[:prefix_len]
+        start = state.total_prefix_length
+        value_slice = state.value[start : start + prefix_len]
         consumed_from = prefix_len
         for component in self.components:
             comp_consumed_from = component.update_component_on_insert_overlap(
@@ -1562,8 +1588,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
-        state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0
         state.phase = _InsertPhase.WALK
@@ -1574,16 +1598,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # value alone; auxiliary components (SWA, Mamba) may legitimately hold
         # only a tombstone for this span (e.g. the whole leaf is outside the SWA
         # window). Materialize it anyway so the Full KV stays cacheable.
-        if len(state.key):
+        # Only a new leaf needs an owned suffix. Slicing the entire remaining
+        # key after every hit is quadratic for a chain of small checkpoints.
+        start = state.total_prefix_length
+        if start < len(state.key):
             state.result.record_adopted_range(
                 BASE_COMPONENT_TYPE,
-                state.total_prefix_length,
-                state.total_prefix_length + len(state.key),
+                start,
+                len(state.key),
             )
             state.target_node = self._add_new_node(
                 state.node,
-                state.key,
-                state.value,
+                state.key[start:] if start else state.key,
+                state.value[start:] if start else state.value,
                 priority=state.priority,
                 session_id=state.params.session_id,
                 rotation_base=state.params.rotation_base,

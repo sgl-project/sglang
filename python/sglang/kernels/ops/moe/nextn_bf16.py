@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
@@ -35,6 +37,9 @@ def _verify_layout() -> None:
 @cache_once
 def prepare_nextn_bf16():
     _verify_layout()
+    flags = ["--use_fast_math"]
+    if os.environ.get("SGLANG_OPT_NEXTN_TP4_M1_SCHEDULE") == "1":
+        flags.append("-DSGL_NEXTN_TP4_M1_SCHEDULE")
     return load_jit(
         "nextn_bf16_deferred",
         cuda_files=["moe/nextn_bf16.cuh"],
@@ -42,7 +47,7 @@ def prepare_nextn_bf16():
             ("route", "NextNBf16Kernel::route"),
             ("run", "NextNBf16Kernel::run"),
         ],
-        extra_cuda_cflags=["--use_fast_math"],
+        extra_cuda_cflags=flags,
         cuda_arch_policy="specific",
     )
 

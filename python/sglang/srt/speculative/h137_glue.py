@@ -172,14 +172,15 @@ def ring_publish_on() -> bool:
 
 @triton.jit
 def _ring_publish_kernel(ring_a, ring_b, slot_ptr, a, b, buf, idx, nsl, NA: tl.constexpr, NB: tl.constexpr,
+                         STRIDE_A: tl.constexpr, STRIDE_B: tl.constexpr,
                          NI: tl.constexpr, SIZE: tl.constexpr, BLOCK: tl.constexpr, IBLOCK: tl.constexpr):
     """h79_glue._ring_commit_kernel, then buf[idx[i]] = nsl[i] (cast to buf's dtype) for i < NI."""
     slot = tl.load(slot_ptr)
     offs = tl.arange(0, BLOCK)
     va = tl.load(a + offs, mask=offs < NA)
-    tl.store(ring_a + slot * NA + offs, va, mask=offs < NA)
+    tl.store(ring_a + slot * STRIDE_A + offs, va, mask=offs < NA)
     vb = tl.load(b + offs, mask=offs < NB)
-    tl.store(ring_b + slot * NB + offs, vb, mask=offs < NB)
+    tl.store(ring_b + slot * STRIDE_B + offs, vb, mask=offs < NB)
     io = tl.arange(0, IBLOCK)
     rows = tl.load(idx + io, mask=io < NI, other=0).to(tl.int64)
     vals = tl.load(nsl + io, mask=io < NI, other=0)
@@ -192,13 +193,18 @@ def ring_commit_publish(ring_a, ring_b, slot, a, b, size, buf, static_indices, n
     """``h79_glue.ring_commit(...)`` + ``h44_glue.publish_in_graph(fm, static_indices, new_seq_lens)``
     (``buf`` = fm.new_seq_lens_buf) in one launch. False = not applicable (nothing launched)."""
     if (
-        not (ring_a.is_contiguous() and ring_b.is_contiguous() and a.is_contiguous() and b.is_contiguous())
+        not (a.is_contiguous() and b.is_contiguous())
         or ring_a.dtype != a.dtype
         or ring_b.dtype != b.dtype
         or ring_a.shape[1:] != a.shape
         or ring_b.shape[1:] != b.shape
         or ring_a.shape[0] != size
         or ring_b.shape[0] != size
+        or size < 1
+        or not ring_a[0].is_contiguous()
+        or not ring_b[0].is_contiguous()
+        or ring_a.stride(0) < a.numel()
+        or ring_b.stride(0) < b.numel()
         or slot.dtype != torch.int64
         or slot.numel() != 1
         or max(a.numel(), b.numel()) > 4096
@@ -219,7 +225,8 @@ def ring_commit_publish(ring_a, ring_b, slot, a, b, size, buf, static_indices, n
     block = max(16, triton.next_power_of_2(max(a.numel(), b.numel(), 1)))
     ni = static_indices.numel()
     _ring_publish_kernel[(1,)](ring_a, ring_b, slot, a, b, buf, static_indices, new_seq_lens, NA=a.numel(),
-                               NB=b.numel(), NI=ni, SIZE=size, BLOCK=block,
+                               NB=b.numel(), STRIDE_A=ring_a.stride(0), STRIDE_B=ring_b.stride(0),
+                               NI=ni, SIZE=size, BLOCK=block,
                                IBLOCK=max(16, triton.next_power_of_2(ni)), num_warps=1)
     if not _logged_rp:
         _logged_rp.append(1)
@@ -382,7 +389,58 @@ def _h137_prelude_kernel(
 
 def _ranges(t):
     a = t.data_ptr()
-    return a, a + t.numel() * t.element_size()
+    extent = t.numel()
+    if extent and not t.is_contiguous():
+        extent = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+    return a, a + extent * t.element_size()
+
+
+@triton.jit
+def _compact_prelude_kernel(
+    sources, destinations, mapping, map_row, map_pos, track,
+    lengths, index, static_len, live_len, scalar, encoded,
+    SIZES: tl.constexpr, STARTS: tl.constexpr, BITS: tl.constexpr,
+    MAP_S0: tl.constexpr, MAP_S1: tl.constexpr,
+    HAS_SCALAR: tl.constexpr, BLOCK: tl.constexpr,
+):
+    # One warp per contiguous block. Assign CTAs only to live blocks, so a
+    # one-element field doesn't occupy a 4096-element launch rectangle.
+    pid = tl.program_id(0)
+    if pid == 0:
+        row = tl.load(index).to(tl.int64)
+        val = tl.load(lengths + row)
+        tl.store(static_len, val)
+        tl.store(live_len, val)
+        if HAS_SCALAR:
+            tl.store(scalar, encoded >> 4)
+        pos = map_pos >> 4
+        request = tl.load(map_row).to(tl.int64)
+        slot = tl.load(mapping + request * MAP_S0 + tl.maximum(pos, 0).to(tl.int64) * MAP_S1)
+        tl.store(track, tl.where(pos >= 0, slot, tl.zeros_like(slot)))
+    for i in tl.static_range(len(SIZES)):
+        if (pid >= STARTS[i]) & (pid < STARTS[i + 1]):
+            offsets = (pid - STARTS[i]) * BLOCK + tl.arange(0, BLOCK)
+            src = sources[i]
+            dst = destinations[i]
+            # Preserve raw bits, including floating point payloads. The only
+            # cross-type copies admitted by _h44_args are integer casts.
+            if BITS[i] == 8:
+                src = src.to(tl.pointer_type(tl.uint8))
+                dst = dst.to(tl.pointer_type(tl.uint8))
+            elif BITS[i] == 16:
+                src = src.to(tl.pointer_type(tl.uint16))
+                dst = dst.to(tl.pointer_type(tl.uint16))
+            elif BITS[i] == 32:
+                src = src.to(tl.pointer_type(tl.uint32))
+                dst = dst.to(tl.pointer_type(tl.uint32))
+            elif BITS[i] == 64:
+                src = src.to(tl.pointer_type(tl.uint64))
+                dst = dst.to(tl.pointer_type(tl.uint64))
+            values = tl.load(src + offsets, mask=offsets < SIZES[i], other=0)
+            tl.store(dst + offsets, values, mask=offsets < SIZES[i])
+
+
+_COMPACT_PRELUDE = _on("SGLANG_OPT_SPEC_COMPACT_PRELUDE")
 
 
 def prelude(dsts, srcs, int_dsts, int_values, pending, gather_dst, gathers) -> bool:
@@ -427,6 +485,28 @@ def prelude(dsts, srcs, int_dsts, int_values, pending, gather_dst, gathers) -> b
             if a < d and c < b:
                 return False
     g_enc = tuple(16 * int(p) + 3 for p in pending.positions)
+    if (
+        _COMPACT_PRELUDE
+        and len(g_enc) == 1
+        and len(gathers) == 1
+        and gathers[0][1].numel() == 1
+        and (not encoded or (len(encoded) == 1 and len(encoded[0]) == 1))
+        and all(t.is_contiguous() for t in (*srcs, *dsts))
+    ):
+        starts = [1]
+        for n in sizes:
+            starts.append(starts[-1] + (n + 127) // 128)
+        _compact_prelude_kernel[(starts[-1],)](
+            tuple(srcs), tuple(dsts), pending.mapping, pending.req_pool_indices, g_enc[0],
+            gather_dst, *gathers[0], int_dsts[0] if encoded else gather_dst,
+            encoded[0][0] if encoded else 3, tuple(sizes), tuple(starts), tuple(bit_widths),
+            pending.mapping.stride(0), pending.mapping.stride(1), bool(encoded),
+            BLOCK=128, num_warps=1,
+        )
+        if not _logged_pf:
+            _logged_pf.append(1)
+            logger.info("Compact spec prelude: %d fields in %d CTAs", len(sizes), starts[-1])
+        return True
     _h137_prelude_kernel[(len(dsts) + 1, max(1, triton.cdiv(largest, 256)))](
         tuple(srcs),
         tuple(dsts),

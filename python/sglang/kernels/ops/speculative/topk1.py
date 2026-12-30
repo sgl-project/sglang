@@ -453,3 +453,71 @@ def draft_topk1_argmax_from_partials(partials: torch.Tensor):
         draft_tokens=None,
         draft_token_column=0,
     )
+
+
+@triton.jit
+def _draft_topk1_seed_kernel(
+    partials, partials_stride, candidates, probs, ids, source, rows, seeds,
+    WIDTH: tl.constexpr, TILE: tl.constexpr, BLOCK: tl.constexpr, USE_PDL: tl.constexpr,
+):
+    tile = tl.program_id(1)
+    if tile == 0:
+        # Reuse the unmodified partials reducer with its original launch shape
+        # along axis zero, including the NaN and equal-value tie rules.
+        _draft_topk1_partials_finalize_kernel(
+            partials, partials_stride, candidates, probs, ids, ids, ids, 0, 0,
+            NAN_FIRST=True, ADVANCE_POSITIONS=False, WRITE_DRAFT_TOKEN=False,
+            BLOCK=BLOCK, USE_PDL=USE_PDL,
+        )
+    else:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
+        row = tl.program_id(0).to(tl.int64)
+        which = tl.load(rows + row).to(tl.int64)
+        cols = (tile - 1) * TILE + tl.arange(0, TILE)
+        mask = cols < WIDTH
+        vals = tl.load(source + which * WIDTH + cols, mask, other=-1)
+        tl.store(seeds + row * WIDTH + cols, vals, mask)
+
+
+def try_topk1_argmax_with_seed(partials, source, rows, token_width):
+    """Fuse stock argmax and the last accepted DSA row gather on TP4 GLM."""
+    if (
+        partials.device.type != "cuda"
+        or partials.device != source.device
+        or partials.device != rows.device
+        or partials.dtype != torch.float32
+        or partials.ndim != 2
+        or partials.stride(1) != 1
+        or partials.shape[1] % DRAFT_TOPK1_PARTIAL_LANES
+        or not 4 <= partials.shape[1] <= 256
+        or source.dtype != torch.int32
+        or source.ndim != 2
+        or source.shape[1] not in (2048, 2051)
+        or not source.is_contiguous()
+        or rows.dtype not in (torch.int32, torch.int64)
+        or rows.ndim != 1
+        or not rows.is_contiguous()
+        or not 1 <= rows.shape[0] <= 8
+        or partials.shape[0] != rows.shape[0]
+        or token_width not in (5, 6)
+        or source.shape[0] < token_width * rows.shape[0]
+        or any(t.is_neg() for t in (partials, source, rows))
+    ):
+        return None
+    # select_index is the same valid [0, N) index used by the original
+    # index_select. Each request owns token_width rows in the buffer.
+    b = rows.numel()
+    width = source.shape[1]
+    candidates = partials.shape[1] // DRAFT_TOPK1_PARTIAL_LANES
+    probs = torch.empty((b, 1), dtype=torch.float32, device=partials.device)
+    ids = torch.empty((b, 1), dtype=torch.int64, device=partials.device)
+    seeds = torch.empty((b, width), dtype=torch.int32, device=partials.device)
+    pdl = is_arch_support_pdl()
+    tile = 128
+    _draft_topk1_seed_kernel[(b, 1 + triton.cdiv(width, tile))](
+        partials, partials.stride(0), candidates, probs, ids, source, rows, seeds,
+        WIDTH=width, TILE=tile, BLOCK=triton.next_power_of_2(candidates), USE_PDL=pdl,
+        num_warps=1, **({"launch_pdl": True} if pdl else {}),
+    )
+    return probs, ids, seeds

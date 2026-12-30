@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import os
 
 import torch
 
 QA, KVA, DN = 1536, 512, 256
+PAIR_CAST = os.environ.get("SGLANG_OPT_DSA_ABSORB_PAIR_CAST", "0") == "1"
 
 SOURCE = r"""
 typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned short u16; typedef unsigned char u8;
@@ -129,6 +131,16 @@ static __device__ __forceinline__ u32 f2e4m3(float f) {
   return (u32)pair & 255u;
 }
 
+#if PAIR_CAST
+// PTX packs the first operand high and the second operand low. Both
+// epilogues receive rounded BF16 values, including in the absorbed Q path.
+static __device__ __forceinline__ u32 pack_fp8(u32 lo, u32 hi) {
+  u16 pair;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(pair) : "f"(bf2f(hi)), "f"(bf2f(lo)));
+  return (u32)pair;
+}
+#endif
+
 // KV rows: CTA b < M writes token b (one warp, 16 elements per lane)
 static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
   if (p.kvw && (int)blockIdx.x < M) {
@@ -138,8 +150,12 @@ static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
     u32 e[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
+#if PAIR_CAST
+      e[j] = pack_fp8(o[2*j], o[2*j] >> 16) | (pack_fp8(o[2*j+1], o[2*j+1] >> 16) << 16);
+#else
       e[j] = f2e4m3(bf2f(o[2 * j])) | (f2e4m3(bf2f(o[2 * j] >> 16)) << 8) | (f2e4m3(bf2f(o[2 * j + 1])) << 16) |
              (f2e4m3(bf2f(o[2 * j + 1] >> 16)) << 24);
+#endif
     const long long slot = p.loc_i32 ? (long long)((const int*)p.loc)[b] : p.loc[b];
     if (slot != 0) *(uint4*)(p.kv + slot * p.kv_stride + l * 16) = make_uint4(e[0], e[1], e[2], e[3]);
   }
@@ -375,10 +391,23 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
 #pragma unroll
     for (int c = 0; c < CPW; ++c)
 #pragma unroll
+#if PAIR_CAST
+      for (int i = 0; i < 2; ++i) {
+        // One m16n8 fragment puts two columns of the same query in a lane.
+        const int col = rk * CB + (ct0 + 8 * c) * 16 + g, n = 2 * tq + i;
+        if (n < M) {
+          const u32 pair = pack_fp8(f2bf(acc2[c][i]), f2bf(acc2[c][i+2]));
+          u8* dst = p.qout + (n * p.nh + h) * 512 + col;
+          dst[0] = (u8)pair;
+          dst[8] = (u8)(pair >> 8);
+        }
+      }
+#else
       for (int i = 0; i < 4; ++i) {
         const int col = rk * CB + (ct0 + 8 * c) * 16 + g + 8 * (i >> 1), n = 2 * tq + (i & 1);
         if (n < M) p.qout[(n * p.nh + h) * 512 + col] = (u8)f2e4m3(bf2f(f2bf(acc2[c][i])));
       }
+#endif
   }
   pdl_trigger();
   TS(p, 4);
@@ -411,6 +440,9 @@ def _kernels(cph: int, nst: int, evf: int = 1, wkreg: int = 0, qfirst: int = 1):
     major, minor = torch.cuda.get_device_capability()
     opts = ("-std=c++17", f"-DCPH={cph}", f"-DNST={nst}", f"-DEVF={evf}", f"-DWKREG={wkreg}", f"-DQFIRST={qfirst}")
     name = f"h146_abs6_v7sat_c{cph}_s{nst}_e{evf}_w{wkreg}_q{qfirst}"
+    if PAIR_CAST:
+        name += "_pair"
+        opts += ("-DPAIR_CAST=1",)
     cubin = jit.compile_source(SOURCE, name, f"sm_{major}{minor}a", opts)
     mt, ct = 16 // cph, 32 // cph
     smem = nst * 16384 + 8 * 3088 + 128 + 16 * 32 * 8 + 8 * 32 * 16 + 2 * nst * 8 + 8

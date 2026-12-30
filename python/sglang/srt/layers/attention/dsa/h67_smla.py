@@ -220,7 +220,29 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
     return out
 
 
-def consume(attn_output, w_vc, out):
+_PACKED_MUV = (
+    os.environ.get("SGLANG_OPT_DSA_TP4_PACKED_MUV", "0") == "1"
+    and MUV_VS == 64 and FLAGS == 609
+)
+_PACKED_LOGGED = set()
+
+
+def pack_muv_weight(w):
+    """One extra 4 MiB tensor per qualifying layer, built before graph capture."""
+    if (
+        not _PACKED_MUV or not w.is_cuda or w.dtype != torch.bfloat16
+        or w.shape != (16, 512, 256) or w.stride() != (131072, 1, 512)
+        or torch.cuda.get_device_capability(w.device) != (10, 3)
+    ):
+        return None
+    return (
+        w.detach().transpose(1, 2).view(16, 32, 8, 16, 4, 4, 2)
+        .permute(0, 1, 3, 2, 5, 4, 6).contiguous()
+        .view(16, 256, 512).transpose(1, 2)
+    )
+
+
+def consume(attn_output, w_vc, out, packed_w_vc=None):
     """In project_mla_values: if the backend deferred the merge of ``attn_output``, run merge + W_UV into ``out``
     [rows, 16*256] BF16 and return True."""
     pend = _PENDING[0]
@@ -251,6 +273,19 @@ def consume(attn_output, w_vc, out):
             and torch.cuda.get_device_capability(out.device) == (10, 3)
         ):
             flags |= 32768 if warp_merge else (_MUV_ROWS - 1) * 8192
+        if (
+            _PACKED_MUV and packed_w_vc is not None and rows in (1, 6) and splits == 17
+            and packed_w_vc.device == w_vc.device == out.device
+            and w_vc.dtype == packed_w_vc.dtype == torch.bfloat16
+            and w_vc.shape == packed_w_vc.shape == (16, 512, 256)
+            and w_vc.stride() == packed_w_vc.stride() == (131072, 1, 512)
+            and torch.cuda.get_device_capability(out.device) == (10, 3)
+        ):
+            flags = FLAGS | 2097152
+            w_vc = packed_w_vc
+            if rows not in _PACKED_LOGGED:
+                _PACKED_LOGGED.add(rows)
+                logger.info("H67 TP4 packed MUV active at %d row(s)", rows)
         _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, flags, MUV_VS)
         return True
     _module().mvc(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS, 0)

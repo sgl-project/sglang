@@ -1059,15 +1059,24 @@ class SchedulerBatchResultProcessor:
         return retained, rejected
 
     def resolve_output_ids(
-        self, result: GenerationBatchResult, batch: ScheduleBatch
+        self,
+        result: GenerationBatchResult,
+        batch: ScheduleBatch,
+        *,
+        ready_rows: Optional[List[bool]] = None,
     ) -> List[List[int]]:
         """Per row, the output ids ``result`` adds to req.output_ids, memoized on
-        it. Advances the grammar FSM, cutting a decode run where it terminates."""
+        it. Advances the grammar FSM, cutting a decode run where it terminates.
+        Decode passes its row snapshot after synchronizing the result copy.
+        Early callers at a sampling barrier still wait here."""
         if result.output_ids is not None:
             return result.output_ids
-        still_in_batch_rows = self._rows_still_in_batch(batch)
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
+        if ready_rows is None:
+            still_in_batch_rows = self._rows_still_in_batch(batch)
+            if result.copy_done is not None:
+                result.copy_done.synchronize()
+        else:
+            still_in_batch_rows = ready_rows
         next_token_ids = result.next_token_ids
         # CUDA workers return a tensor, MLX a host list[int].
         if torch.is_tensor(next_token_ids):
@@ -1303,7 +1312,9 @@ class SchedulerBatchResultProcessor:
         logits_output: LogitsProcessorOutput,
     ) -> Tuple[List[List[int]], Optional[List[float]]]:
         next_token_logprobs = None
-        output_ids = self.resolve_output_ids(result, batch)
+        output_ids = self.resolve_output_ids(
+            result, batch, ready_rows=still_in_batch_rows
+        )
         if not batch.spec_algorithm.is_none():
             self._settle_spec_v2_verify(result, batch, still_in_batch_rows, output_ids)
 
