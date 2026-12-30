@@ -492,15 +492,12 @@ impl ToolStream {
                 self.emitted += 1;
             }
         }
-        // A parser may flush held prose with a standalone marker. Restore the frame
-        // boundary so the processor can filter the marker without losing prose.
+        // A standalone marker can flush held prose. Drop only the marker chunk.
         if self.emitted != 0
-            && normal.len() > text.len()
             && markers.contains(&text.trim())
             && let Some(prefix) = normal.strip_suffix(&text)
         {
-            emit(prefix.to_owned(), None);
-            normal = text;
+            normal.truncate(prefix.len());
         }
         if !normal.is_empty()
             || choice.delta.role.is_some()
@@ -776,11 +773,12 @@ mod tests {
 
         let input = chunks
             .iter()
-            .map(|text| {
+            .enumerate()
+            .map(|(i, text)| {
                 annotated_choices(vec![ChatChoiceStream {
                     index: 0,
                     delta: chat_delta(Some((*text).into()), None, None),
-                    finish_reason: None,
+                    finish_reason: (i + 1 == chunks.len()).then_some(FinishReason::Stop),
                     logprobs: None,
                     token_ids: None,
                 }])
@@ -818,6 +816,20 @@ mod tests {
         let (_, normal) =
             futures::executor::block_on(parse_tool_calls("qwen", &text, None)).unwrap();
         assert_eq!(normal.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn qwen_post_call_marker_preserves_held_text_and_finish() {
+        let call = r#"<tool_call>{"name":"get_weather","arguments":{}}</tool_call>"#;
+        for (tail, expected) in [("<|im_end|>", "<"), ("foo>", "<foo>")] {
+            let frames = stream_weather("qwen", &[call, "after<", tail]);
+            let text = |s: &str| Some(ChatCompletionMessageContent::Text(s.into()));
+            assert_eq!(frames.len(), 3);
+            assert!(frames[0].delta.tool_calls.is_some());
+            assert_eq!(frames[1].delta.content, text("after"));
+            assert_eq!(frames[2].delta.content, text(expected));
+            assert_eq!(frames[2].finish_reason, Some(FinishReason::ToolCalls));
+        }
     }
 
     #[test]
