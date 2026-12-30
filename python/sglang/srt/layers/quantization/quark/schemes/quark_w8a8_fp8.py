@@ -5,16 +5,19 @@ from typing import Any, Callable, Optional, cast
 import torch
 from torch.nn import Parameter
 
-from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
+from sglang.srt.environ import envs
 from sglang.srt.layers.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    Fp8LinearInput,
     apply_fp8_linear,
     cutlass_fp8_supported,
     normalize_e4m3fn_to_e4m3fnuz,
+    supports_hip_rowwise_fp8_linear,
     use_aiter_bpreshuffle_gemm,
 )
 from sglang.srt.layers.quantization.quark.schemes import QuarkLinearScheme
@@ -50,6 +53,7 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
             not self.is_static_input_scheme and self.input_qscheme == "per_channel"
         )
         self.out_dtype = torch.get_default_dtype()
+        self._shared_qsa_fp8_enabled = envs.SGLANG_OPT_QWEN4_SHARED_ATTN_QUANT.get()
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -57,6 +61,7 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         return 89
 
     def process_weights_after_loading(self, layer) -> None:
+        layer._quark_fp8_rows_supported = False
         # If per tensor, when we have a fused module (e.g. QKV) with per
         # tensor scales (thus N scales being passed to the kernel),
         # requantize so we can always run per tensor
@@ -133,6 +138,35 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         else:
             layer.input_scale = None
 
+        layer._quark_fp8_rows_supported = (
+            self._shared_qsa_fp8_enabled
+            and supports_hip_rowwise_fp8_linear()
+            and self.per_token
+            and self.weight_qscheme == "per_channel"
+            and self.out_dtype == torch.bfloat16
+            and layer.weight.dtype == fp8_dtype
+            and layer.weight_scale.shape == (layer.weight.shape[1], 1)
+            and layer.weight_scale.numel() > 1
+        )
+
+    def accepts_fp8_rows(
+        self, layer: torch.nn.Module, x: tuple[torch.Tensor, ...] | None = None
+    ) -> bool:
+        if not layer._quark_fp8_rows_supported:
+            return False
+        if x is None:
+            return True
+        if len(x) != 2:
+            return False
+        data, scales = x
+        return (
+            data.ndim == 2
+            and data.dtype == fp8_dtype
+            and data.shape[1] == layer.weight.shape[0]
+            and scales.dtype == torch.float32
+            and scales.shape == (data.shape[0], 1)
+        )
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -144,6 +178,7 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
     ):
         output_size_per_partition = sum(output_partition_sizes)
         layer.logical_widths = output_partition_sizes
+        layer._quark_fp8_rows_supported = False
 
         # WEIGHT
         weight = ModelWeightParameter(
@@ -190,16 +225,14 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: Fp8LinearInput,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # Activations must be a plain bf16 tensor: per-channel FP8 (weight_scale
-        # [N, 1]) is gated off the aiter fused RMSNorm+quant kernel upstream by
-        # _is_block_scale_fp8, so the per-token quant happens in apply_fp8_linear.
-        # The one exception is the per-token (fp8, scale [M, 1]) pair that the
-        # Qwen3.5 producers send to the gfx950 small-M FP8 GEMM (smallm_fp8_gfx950).
         input_scale = layer.input_scale
-        if isinstance(x, tuple) and _use_aiter and smallm_fp8_gemm_enabled():
+        if isinstance(x, tuple) and self.accepts_fp8_rows(layer, x):
+            x, input_scale = x
+        elif isinstance(x, tuple) and _use_aiter and smallm_fp8_gemm_enabled():
+            # Qwen3.5 small-M producers use the existing gfx950 tuple contract.
             x, input_scale = x
             assert (
                 self.per_token
