@@ -84,6 +84,15 @@ export const config = (() => {
     const result = { serve: "unverified", request: "unverified" };
     if (tp !== 1) return result;
 
+    if (s.profile === "rtx_sol" && rtxSol(s)) {
+      result.serve = "offline";
+      const cache = quad5090(s) ? "s6_joint" : "off";
+      if (s.mode === "text" && s.clip === "five" && quality === "high" && s.cache === cache) {
+        result.request = "offline";
+      }
+      return result;
+    }
+
     const dense = s.profile === "dense";
     const fp8 = s.profile === "fp8_dense" || s.profile === "fp8_sol";
     const official = s.checkpoint === "official";
@@ -607,7 +616,7 @@ export const config = (() => {
         if (sol) {
           warnings.push("Check for MAGI-2 Sol attention active in the worker log. Short inputs and video references can fall back to FlashAttention.");
           if (rtx) {
-            warnings.push("See Multi-GPU RTX recipes for the 5s offline comparison. On a stall, disable expert prefetch.");
+            warnings.push("See Multi-GPU RTX recipes for 5s timings and memory. On a stall, disable expert prefetch.");
             if (profile === "nvfp4_cost") warnings.push("Set INT4_DIR to the INT4 V1 download directory to restore BF16 projections. Remove --component-paths.dense and its value to use the community checkpoint alone.");
           } else {
             if (s.clip === "low" && s.mode === "text") warnings.push("This 540p clip is too short for sparse attention and runs dense. Use FP8 experts instead.");

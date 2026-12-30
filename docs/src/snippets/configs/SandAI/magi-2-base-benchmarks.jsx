@@ -35,6 +35,14 @@ export const benchmarks = (() => {
     mode: "text",
   };
 
+  const RTX_SOL = {
+    profile: "rtx_sol",
+    tp_size: 1,
+    quality: ["auto", "high"],
+    mode: "text",
+    clip: "five",
+  };
+
   return {
     kind: "diffusion",
     hasAudio: true,
@@ -50,6 +58,7 @@ export const benchmarks = (() => {
     shortOptionLabels: {
       clip: {
         smoke: "2s · 720p",
+        five: "5s · 720p",
         full: "10s · 720p",
         low: "10s · 540p",
         long: "30s · 720p",
@@ -59,6 +68,7 @@ export const benchmarks = (() => {
         s5: "W8-S5",
         s4: "W9-S4",
         s6: "S6",
+        s6_joint: "S6 joint",
       },
     },
     methodologyNote:
@@ -91,6 +101,36 @@ export const benchmarks = (() => {
       },
     ],
     entries: [
+      {
+        match: { ...RTX_SOL, hw: "rtxpro6000", gpus_per_node: 2, checkpoint: "gptq_int4", cache: "off" },
+        label: "INT4 + Sol D4 · 5s 720p",
+        sglang_version: "d3bb399d (#62942)",
+        weights_revision: "RadixArk/MAGI-2-INT4 V1",
+        latency_s: 483.48,
+        peak_vram_gib: 59.47,
+        quality: { psnr_db: 20.98, lpips: 0.2513, pcm_cos: 0.9696 },
+        notes: "Host RAM 289.04 GiB (combined PSS at request end). Warmed offline run. Quality vs B300 BF16.",
+      },
+      {
+        match: { ...RTX_SOL, hw: "rtxpro6000", gpus_per_node: 2, checkpoint: "nvfp4_prequant", cache: "off" },
+        label: "NVFP4 mixed + Sol D2 · 5s 720p",
+        sglang_version: "6d3a2d02 (#62942)",
+        weights_revision: "MAGI-2-NVFP4 @ 95c0f349 + INT4 V1 dense",
+        latency_s: 404.45,
+        peak_vram_gib: 61.90,
+        quality: { psnr_db: 19.34, lpips: 0.3292, pcm_cos: 0.8921 },
+        notes: "Host RAM 290.43 GiB (combined PSS at request end). Warmed offline run. Quality vs B300 BF16.",
+      },
+      {
+        match: { ...RTX_SOL, hw: "rtx5090", gpus_per_node: 4, checkpoint: "gptq_int4", cache: "s6_joint" },
+        label: "INT4 + Sol D4 + S6 joint · 5s 720p",
+        sglang_version: "d3bb399d (#62942)",
+        weights_revision: "RadixArk/MAGI-2-INT4 V1",
+        latency_s: 260.09,
+        peak_vram_gib: 31.74,
+        quality: { psnr_db: 22.18, lpips: 0.2204, pcm_cos: 0.9644 },
+        notes: "Host RAM 353.63 GiB (peak combined PSS). First offline request. Quality vs B300 BF16.",
+      },
       // ---- 4 x B300 ----
       {
         match: { ...OFFICIAL_BF16, hw: "b300", gpus_per_node: 4, profile: "dense", clip: "full", cache: "off" },

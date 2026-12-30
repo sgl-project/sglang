@@ -71,7 +71,7 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
-For **two RTX PRO 6000s or four RTX 5090s**, see the [5-second RTX comparison and commands](#multi-gpu-rtx-recipes).
+For **two RTX PRO 6000s or four RTX 5090s**, see the [multi-GPU RTX timings and memory](#multi-gpu-rtx-recipes).
 
 **Single-GPU memory** is shown as **peak VRAM / peak host RAM** in GiB (NVML / process RSS, including mapped files). See [offline single-GPU commands](#single-gpu-options) for one-shot `sglang generate` examples.
 
@@ -359,24 +359,22 @@ Set `"quality":"high"` and `"enable_cache_dit":true` on the request. Check for `
 
 ### Multi-GPU RTX recipes
 
-Install [Sol with LSE support](#try-sol-on-nvidia-gpus). In the [command builder](#1-quick-start), choose **Sol + expert prefetch**, **Text** and **5s**. Use local NVMe and leave room for the OS above the measured host memory.
+Install [Sol with LSE support](#try-sol-on-nvidia-gpus). In the [command builder](#1-quick-start), select **Sol + expert prefetch**, **Text**, **5s** and the Cache-DiT setting below. For NVFP4 mixed, also set `INT4_DIR` for the [INT4 V1](#gptq-int4-experts) BF16 dense projections.
 
 <table>
-  <thead><tr><th>GPUs and weights</th><th>Dense steps</th><th>Cache-DiT</th><th>FA → Sol (s)</th><th>Speedup</th><th>GPU / host (GiB)</th></tr></thead>
+  <thead><tr><th>GPUs</th><th>Weights</th><th>Cache-DiT</th><th>Time (s)</th><th>Peak VRAM/GPU (GiB)</th><th>Host RAM (GiB)</th></tr></thead>
   <tbody>
-    <tr><td>2× PRO 6000 · INT4</td><td>4</td><td>Off</td><td>1052.59 → 483.48</td><td>2.18×</td><td>59.47 / 289.04</td></tr>
-    <tr><td>2× PRO 6000 · NVFP4 mixed</td><td>2</td><td>Off</td><td>1109.32 → 404.45</td><td>2.74×</td><td>61.90 / 290.43</td></tr>
-    <tr><td>4× 5090 · INT4</td><td>4</td><td>S6 joint</td><td>528.57 → 260.09</td><td>2.03×</td><td>31.74 / 353.63</td></tr>
+    <tr><td>2× PRO 6000</td><td>INT4</td><td>Off</td><td>483.48</td><td>59.47</td><td>289.04</td></tr>
+    <tr><td>2× PRO 6000</td><td>NVFP4 mixed</td><td>Off</td><td>404.45</td><td>61.90</td><td>290.43</td></tr>
+    <tr><td>4× 5090</td><td>INT4</td><td>S6 joint</td><td>260.09</td><td>31.74</td><td>353.63</td></tr>
   </tbody>
 </table>
 
-[Offline runs and commands](https://github.com/sgl-project/sglang/pull/62942) cover one 720p clip through decoding, excluding loading and MP4 packaging. Memory shows peak VRAM per GPU and combined process PSS. PRO results use historical FA baselines with on-demand transfers. The NVFP4 run also switches W4A4 to mixed and restores BF16 projections from the [INT4 V1](#gptq-int4-experts) dense shards.
+[Offline timings](https://github.com/sgl-project/sglang/pull/62942) cover one 720p clip through decoding, excluding loading and MP4 encoding. Host RAM is combined process PSS, measured at request end on PRO 6000 (warmed) and at peak on 5090 (first request).
 
-Both 5090 runs use prefetch. S6 skips audio and video together and nearly fills 32 GiB. Disable Cache-DiT for more VRAM headroom.
+S6 joint skips six steps for both audio and video. Turn it off for more VRAM headroom on the 5090.
 
-**Lower host RAM.** For the RTX recipes above, keep `--layerwise-prefetch-size experts=1` and add `--pin-cpu-memory false` to the server command. This streams packed experts from checkpoint files and maps text encoder weights where possible. Use local NVMe. Cache misses can make each step much slower.
-
-In a 50-frame, 720p, one-step INT4 check with Cache-DiT off, peak combined process PSS was **53.9 GiB on 2× PRO 6000** and **117.4 GiB on 4× 5090**. PSS includes mapped files and excludes unmapped filesystem cache. Allow extra RAM for the OS and longer clips.
+**Lower host RAM.** On local NVMe, add `--pin-cpu-memory false` with `--layerwise-prefetch-size experts=1`. A one-step INT4 check (50 frames, 720p, Cache-DiT off) peaked at **53.9 GiB** on 2× PRO 6000 and **117.4 GiB** on 4× 5090. Budget extra RAM for longer clips and filesystem cache. Cache misses can slow generation.
 
 <a id="sol-mi355x" />
 
