@@ -283,7 +283,7 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
-    from sglang.srt.hardware_backend.npu.moe.topk import ascend_ops_topk, try_mega_gate
+    from sglang.srt.hardware_backend.npu.moe.topk import try_mega_gate
 else:
     pass
 
@@ -1877,6 +1877,11 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
         return final_hidden_states
 
+    def _deepep_topk(self, hidden_states, logits, input_ids, forward_batch):
+        if self.is_hash:
+            return self.topk(hidden_states, logits, input_ids=input_ids)
+        return self.topk(hidden_states, logits)
+
     def forward_deepep(
         self,
         hidden_states: torch.Tensor,
@@ -1893,17 +1898,13 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
-            ascend_ops = _is_npu and self.moe_a2a_backend.is_ascend_ops()
             topk_output = None
-            if ascend_ops:
+            if _is_npu and self.moe_a2a_backend.is_ascend_ops():
                 topk_output = try_mega_gate(
                     self, hidden_states, input_ids_global, forward_batch
                 )
-
-            # Launch the shared FFN between the regular gate and TopK for overlap.
             if topk_output is None:
                 router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-
             if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
@@ -1920,22 +1921,10 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-
             if topk_output is None:
-                if self.is_hash:
-                    topk_output = self.topk(
-                        hidden_states, router_logits, input_ids=input_ids_global
-                    )
-                elif ascend_ops:
-                    topk_output = ascend_ops_topk(
-                        self,
-                        hidden_states,
-                        router_logits,
-                        input_ids_global,
-                        forward_batch,
-                    )
-                else:
-                    topk_output = self.topk(hidden_states, router_logits)
+                topk_output = self._deepep_topk(
+                    hidden_states, router_logits, input_ids_global, forward_batch
+                )
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,

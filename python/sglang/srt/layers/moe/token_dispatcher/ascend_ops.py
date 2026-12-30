@@ -155,7 +155,6 @@ class _MegaMoEState:
     buffer_capacity: int
     valid_topk_ids: bool = False
     ep_size: int = 0
-    padding_expert_start: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -184,7 +183,6 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.hidden_size = moe_runner_config.hidden_size
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
-        self.mega_gate_output = None
         self._pad_buffers: dict[tuple, tuple] = {}
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
@@ -350,7 +348,6 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
                 valid_topk_ids=valid_topk_ids,
-                padding_expert_start=self.ep_rank * self.num_local_experts,
                 ep_size=self.ep_size,
             ),
         )

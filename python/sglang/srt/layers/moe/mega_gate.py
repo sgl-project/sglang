@@ -29,7 +29,6 @@ class MegaGateRouting(NamedTuple):
     topk_weights: Optional[torch.Tensor]
     topk_ids: Optional[torch.Tensor]
     routed_scaling_factor: float
-    # True only when MegaMoE consumes the buffer instead of returned tensors.
     in_buffer: bool
 
 
@@ -105,7 +104,7 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     )
 
 
-def captures_routed_experts(moe) -> bool:
+def _captures_routed_experts(moe) -> bool:
     return (
         not moe.is_hash
         and moe.topk.topk_config.allow_routed_experts_capture
@@ -153,6 +152,21 @@ def mega_gate_forward_scope(forward_batch):
 
 def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_batch):
     """(valid-row mask, image-token mask) for the gate, built once per forward."""
+    if is_npu():
+        from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+            _get_active_mask,
+            get_image_mask,
+        )
+
+        valid = image = None
+        if bound is not None:
+            valid = _get_active_mask(num_tokens, bound.flatten(), dtype=torch.bool)
+        if image_input_ids is not None:
+            image = get_image_mask(
+                num_tokens, image_input_ids, moe.config.image_token_id
+            )
+        return valid, image
+
     cache = getattr(forward_batch, _ROW_MASKS_ATTR, None)
     key = (
         num_tokens,
@@ -182,7 +196,7 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
 
 
 def run_mega_gate(
-    moe, hidden_states, input_ids, buf=None, forward_batch=None, *, ascend_ops=False
+    moe, hidden_states, input_ids, buf=None, forward_batch=None
 ) -> Optional[MegaGateRouting]:
     bound, dispatch_info = moe.topk.routing_inputs()
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
@@ -192,24 +206,20 @@ def run_mega_gate(
         return None
     if moe.is_hash and input_ids is None:
         return None
-
     num_tokens = hidden_states.shape[0]
     use_image = (
         not moe.is_hash
         and moe.gate.e_score_correction_bias_vl is not None
         and input_ids is not None
     )
-    image_input_ids = input_ids if use_image else None
-    if ascend_ops:
-        from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
-
-        valid, image = npu_topk.mega_gate_row_masks(
-            moe, num_tokens, bound, image_input_ids
-        )
-    else:
-        valid, image = _gate_row_masks(
-            moe, num_tokens, bound, image_input_ids, hidden_states.device, forward_batch
-        )
+    valid, image = _gate_row_masks(
+        moe,
+        num_tokens,
+        bound,
+        input_ids if use_image else None,
+        hidden_states.device,
+        forward_batch,
+    )
     hash_ids = None
     if moe.is_hash:
         token_ids = input_ids[:num_tokens]
@@ -217,29 +227,20 @@ def run_mega_gate(
             token_ids = torch.where(valid, token_ids, 0)
         hash_ids = moe.topk.tid2eid[token_ids].to(torch.int64)
 
-    simulate = not moe.is_hash and routing_simulation_enabled()
-    use_gpu_buffer = buf is not None and not captures_routed_experts(moe)
-    gate_out = None
-    to_physical_map = logical_count = None
-    if use_gpu_buffer:
-        gate_out = (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
-    elif ascend_ops:
-        gate_out = npu_topk.try_get_mega_gate_output(
-            moe, num_tokens, dispatch_info=dispatch_info, simulate=simulate
-        )
-
-    if gate_out is not None and dispatch_info is not None:
-        # Both MegaMoE providers consume physical IDs directly from their buffers.
-        to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
-
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
+    in_buffer = buf is not None and not _captures_routed_experts(moe)
+    to_physical_map = logical_count = None
+    if in_buffer and dispatch_info is not None:
+        # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
+        # under EPLB the gate must map logical ids in-kernel to stay on this path.
+        to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
     weights, ids = bf16_mega_gate(
         hidden_states,
         moe.gate.weight,
         moe.config.num_experts_per_tok,
         routed_scaling_factor=(
-            routed_scaling_factor if use_gpu_buffer or fused_in_topk else 1.0
+            routed_scaling_factor if in_buffer or fused_in_topk else 1.0
         ),
         ep_rank=get_parallel().moe_ep_rank,
         bias=moe.gate.e_score_correction_bias,
@@ -249,9 +250,13 @@ def run_mega_gate(
         hash_topk_ids=hash_ids,
         to_physical_map=to_physical_map,
         logical_count=logical_count,
-        out=gate_out,
+        out=(
+            (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
+            if in_buffer
+            else None
+        ),
     )
-    if simulate:
+    if not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]
         apply_routing_simulation(
             ids,
@@ -262,34 +267,25 @@ def run_mega_gate(
             layer_id=moe.layer_id,
             num_token_non_padded=bound,
             weight_scale=(
-                routed_scaling_factor if use_gpu_buffer and not fused_in_topk else 1.0
+                routed_scaling_factor if in_buffer and not fused_in_topk else 1.0
             ),
             to_physical_map=to_physical_map,
             logical_count=logical_count,
         )
-    if use_gpu_buffer:
-        get_global_expert_distribution_recorder().on_select_experts(topk_ids=ids)
+    if in_buffer:
+        get_global_expert_distribution_recorder().on_select_experts(
+            topk_ids=buf.topk_idx[:num_tokens]
+        )
+        return MegaGateRouting(None, None, 1.0, True)
+
+    if is_npu():
+        from sglang.srt.hardware_backend.npu.moe.topk import finalize_mega_gate_ids
+
+        ids = finalize_mega_gate_ids(moe, ids, valid, dispatch_info)
         return MegaGateRouting(
-            topk_weights=None, topk_ids=None, routed_scaling_factor=1.0, in_buffer=True
+            weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
         )
 
-    if not ascend_ops:
-        ids, weights = _finalize_gpu_routing(
-            moe, hidden_states, ids, weights, bound, dispatch_info
-        )
-    elif gate_out is None:
-        # Only the direct-write provider accepts int64 IDs with -1 padding.
-        ids = npu_topk.finalize_mega_gate_ids(moe, ids, valid, dispatch_info)
-
-    return MegaGateRouting(
-        topk_weights=weights,
-        topk_ids=ids,
-        routed_scaling_factor=1.0 if fused_in_topk else routed_scaling_factor,
-        in_buffer=False,
-    )
-
-
-def _finalize_gpu_routing(moe, hidden_states, ids, weights, bound, dispatch_info):
     if moe.is_hash:
         config = TopKConfig(
             top_k=moe.topk.topk,
@@ -313,4 +309,6 @@ def _finalize_gpu_routing(moe, hidden_states, ids, weights, bound, dispatch_info
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_ids
         )
-    return ids, weights
+    return MegaGateRouting(
+        weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
+    )
