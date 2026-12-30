@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from sglang.srt import runtime_context as rc
-from sglang.srt.arg_groups.overrides import resolved_view
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation import role_shape
 from sglang.srt.environ import envs
@@ -17,6 +17,14 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class _Tree(UnifiedRadixCache):
+    """The tree as far as its role goes: off by configuration or not."""
+
+    def __init__(self, configured_off=False):
+        self._disable = configured_off
+        self.follow_role()
 
 
 class KeptTree(unittest.TestCase):
@@ -65,10 +73,7 @@ class KeptTree(unittest.TestCase):
                 self.launch(**moe)
 
     def cache(self, configured_off=False):
-        tree = object.__new__(UnifiedRadixCache)
-        tree._disable = configured_off
-        tree.follow_role()
-        return tree
+        return _Tree(configured_off)
 
     def publish(self, mode, **more):
         rc.get_context().set_server_args(

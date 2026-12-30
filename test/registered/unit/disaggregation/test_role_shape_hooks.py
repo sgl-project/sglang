@@ -7,7 +7,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from sglang.srt import runtime_context as rc
-from sglang.srt.arg_groups.overrides import resolved_view
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation import role_shape
 from sglang.srt.environ import envs
