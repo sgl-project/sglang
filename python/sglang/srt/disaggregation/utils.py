@@ -43,6 +43,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 
 if TYPE_CHECKING:
@@ -898,7 +899,7 @@ class MetadataBuffers:
                 (size, 16),
                 dtype=torch.int32,
                 device=device,
-                pin_memory=device == "cpu" and torch.cuda.is_available(),
+                pin_memory=device == "cpu" and is_pin_memory_available(),
             )
             self.cached_tokens = torch.zeros(
                 (size, 16), dtype=torch.int32, device=device
