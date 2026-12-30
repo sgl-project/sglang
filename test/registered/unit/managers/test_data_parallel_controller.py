@@ -593,6 +593,21 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
 
 
 class TestRoundRobinScheduler(CustomTestCase):
+    def test_disconnected_worker_rejects_request_without_blocking(self):
+        with get_context().override_server_args(enable_fault_tolerance=True):
+            for rank in (None, 0):
+                with self.subTest(rank=rank):
+                    ctl = _make_controller(1)
+                    ctl.send_to_tokenizer = MagicMock()
+                    ctl.workers[0].send_pyobj.side_effect = zmq.Again()
+                    req = _req(routed_dp_rank=rank)
+                    ctl.round_robin_scheduler(req)
+                    (send,) = ctl.workers[0].send_pyobj.call_args_list
+                    (reject,) = ctl.send_to_tokenizer.send_pyobj.call_args_list
+                    self.assertEqual(send.kwargs["flags"], zmq.NOBLOCK)
+                    self.assertEqual(reject.args[0].rid, req.rid)
+                    self.assertEqual(reject.args[0].finished_reason["status_code"], 503)
+
     def test_routed_dp_rank_bypasses_counter(self):
         """External dp-rank routing must not advance the counter."""
         ctl = _make_controller(num_dp_ranks=4)

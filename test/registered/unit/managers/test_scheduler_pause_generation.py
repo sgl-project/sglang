@@ -39,7 +39,6 @@ from sglang.srt.managers.scheduler_components.inflight_steps import (
     InflightStep,
     InflightSteps,
 )
-from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import PoolStats
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -125,7 +124,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.pause_state = PauseState()
+        scheduler.init_pause_state()
         scheduler.kv_release_gate = None
         scheduler.mm_feature_receive_budget = None
         scheduler.enable_skip_finishing_decode = False

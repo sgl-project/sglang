@@ -4,6 +4,7 @@ import contextlib
 import logging
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence, Union
 
 import msgspec
@@ -11,6 +12,7 @@ import torch
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.utils import get_global_tcp_store
+from sglang.srt.fault_tolerance.utils import get_ft_strategy, poll_ft_rank_faults
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -20,6 +22,7 @@ from sglang.srt.utils import is_cpu, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.eplb_manager import EPLBManager
+    from sglang.srt.eplb.expert_location import ExpertLocationMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +226,12 @@ class ElasticEPStateManager:
             elif get_exec().moe.moe_a2a_backend == "mooncake":
                 cls._on_scale = cls._on_scale_mooncake
                 cls._poll_faults = cls._poll_faults_mooncake
+
+            if (
+                get_ft_strategy() == "pause"
+                and (buffer_cls := _get_retire_buffer_cls()) is not None
+            ):
+                cls._poll_faults = partial(poll_ft_rank_faults, inst, buffer_cls)
 
             inst.ep_join_rank_offset = get_parallel().ep_join_rank_offset
             if get_exec().moe.is_ep_joiner:
@@ -964,6 +973,15 @@ def _get_retire_buffer_cls():
     return None
 
 
+def mask_inactive_ep_peers() -> None:
+    """Skip failed peers in the existing dispatch buffer without retiring EP slots."""
+    buffer_cls = _get_retire_buffer_cls()
+    if buffer_cls is not None and (state := buffer_cls._state()).buffer is not None:
+        buffer_cls._mask_unwired(
+            state, list(ElasticEPStateManager.get_inactive_ranks())
+        )
+
+
 def _pre_a2a_retire(retiree_global_ranks: List[int]) -> None:
     """Disconnect survivor peers before retiring the old cohort."""
     if not torch.distributed.is_initialized():
@@ -1399,35 +1417,34 @@ def join_faulted_rank_process_groups() -> None:
     _refresh_ep_members()
 
 
-def get_healthy_expert_location_src_rank(
-    *, invoked_in_elastic_ep_rejoin_path: bool
-) -> int:
-    world_group = get_parallel().world_group
-    # NOTE: do not key off the launch-time `ep_join_mode` here.
-    # A rank that was started as a rejoin rank may later act as a healthy
-    # rank in a subsequent recovery cycle.
-    local_rejoin_flag = bool(invoked_in_elastic_ep_rejoin_path)
-    gathered_rejoin_flags = world_group.all_gather_object(local_rejoin_flag)
-
-    for rank_in_group, is_rejoin_rank in enumerate(gathered_rejoin_flags):
-        if not is_rejoin_rank:
-            return world_group.ranks[rank_in_group]
-
-    raise RuntimeError(
-        "No healthy rank found for broadcasting expert location metadata. "
-        "All ranks are marked as elastic_ep_rejoin."
-    )
+def gather_recovered_expert_mapping(
+    metadata: ExpertLocationMetadata, rank: int
+) -> torch.Tensor:
+    # A survivor's map has placeholders for failed ranks. Each rank owns
+    # the only reliable mapping for the weights in its local slots.
+    mapping = metadata.physical_to_logical_map_cpu
+    local = mapping.chunk(metadata.ep_size, dim=1)[rank].contiguous()
+    return torch.cat(get_parallel().world_group.all_gather_object(local), dim=1)
 
 
 def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
+    if not detect_rank_change():
+        return False
+    return rebalance_after_rank_fault(eplb_manager=eplb_manager)
+
+
+def detect_rank_change() -> bool:
     elastic_ep_state = ElasticEPStateManager.instance()
     # Not mid-resize: is_active_equal_last's sync can hang on a departing/arriving peer.
     if elastic_ep_state is None or ElasticEPStateManager.is_scale_pending():
         return False
     # Polled on the host, not inside the combine, so replayed decode graphs reach it.
     ElasticEPStateManager.poll_faults()
-    if elastic_ep_state.is_active_equal_last():
-        return False
+    return not elastic_ep_state.is_active_equal_last()
+
+
+def rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
+    elastic_ep_state = ElasticEPStateManager.instance()
     elastic_ep_state.snapshot_active_to_last()
     elastic_ep_state.sync_active_to_cpu()
     # Snapshot, then stand down if a stall cleared our own bit: the rendezvous skips us.
