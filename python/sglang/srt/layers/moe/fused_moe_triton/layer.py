@@ -324,7 +324,9 @@ def create_moe_dispatcher(
             use_fp8_dispatch=output_dtype is DispatcherOutputDtype.FP8,
             activation_scale_block_size=(
                 32
-                if isinstance(quant_method, Fp8MoEMethod) and quant_method.use_mxfp8
+                if isinstance(quant_method, Fp8MoEMethod)
+                and quant_method.use_mxfp8
+                and not quant_method.convert_mxfp8_to_block
                 else 128
             ),
         )
@@ -1580,11 +1582,12 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,
             )
-        elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
+        if isinstance(method, Fp8MoEMethod) and self.use_flashinfer_trtllm_moe:
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 clear_mxfp8_shuffle_index_cache,
@@ -1926,6 +1929,7 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,

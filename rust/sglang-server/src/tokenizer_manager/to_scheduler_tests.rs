@@ -359,6 +359,7 @@ fn total_tokens_over_context_is_rejected() {
     assert!(msg.contains("total of 103 tokens"), "{msg}");
     assert!(msg.contains("3 tokens from the input"), "{msg}");
     assert!(msg.contains("100 tokens for the completion"), "{msg}");
+    assert!(!msg.contains("reserved"), "{msg}");
     // Exactly filling the window is allowed (Python compares with `>`).
     g.sampling_params.max_new_tokens = Some(7);
     assert!(check_total_tokens(&mut g, &limits).is_ok());
@@ -402,8 +403,7 @@ fn omitted_max_new_tokens_under_a_context_length_passes_a_near_limit_prompt() {
     }
 }
 
-/// The reserved slots (eagle draft tokens) count as input, so a request can be
-/// rejected for them even when the prompt alone would fit.
+/// Draft slots reduce the completion budget without inflating the prompt length.
 #[test]
 fn reserved_tokens_count_toward_the_limit() {
     let limits = Limits {
@@ -419,8 +419,30 @@ fn reserved_tokens_count_toward_the_limit() {
         },
         ..Default::default()
     };
-    let msg = check_total_tokens(&mut g, &limits).unwrap_err().to_string();
-    assert!(msg.contains("8 tokens from the input"), "{msg}");
+    let Err(Error::Validation(msg)) = check_total_tokens(&mut g, &limits) else {
+        panic!("the draft reservation should put the request over the limit");
+    };
+    assert_eq!(
+        msg,
+        "Requested token count exceeds the model's maximum context length. \
+         This model's maximum context length is 10 tokens on this server. \
+         You requested a total of 6 tokens: 3 tokens from the input messages and \
+         3 tokens for the completion. With 5 tokens reserved for speculative decoding, \
+         at most 2 completion tokens fit. Please reduce the number of tokens in the \
+         input messages or the completion to fit within the limit."
+    );
+
+    g.sampling_params.max_new_tokens = Some(2);
+    check_total_tokens(&mut g, &limits).unwrap();
+    assert_eq!(g.sampling_params.max_new_tokens, Some(2));
+
+    g.sampling_params.max_new_tokens = Some(3);
+    let truncating = Limits {
+        allow_auto_truncate: true,
+        ..limits
+    };
+    check_total_tokens(&mut g, &truncating).unwrap();
+    assert_eq!(g.sampling_params.max_new_tokens, Some(2));
 }
 
 /// `--allow-auto-truncate` opts into clamping instead of rejecting; with no
