@@ -37,6 +37,9 @@ _SHA256_HEX_LENGTH = 64
 _MEDIA_ENVELOPE_FIELDS = frozenset(
     {"type", "format", "url", "image", "video", "audio", "content_hash"}
 )
+_EXECUTION_ROLE_HF_CONFIG_KEYS = frozenset(
+    {"encoder_only", "language_only", "language_model_only"}
+)
 # per-process random nonce plus monotonic counter for unique 256-bit uncached ids
 _UNCACHED_IDENTITY_PID = os.getpid()
 _UNCACHED_IDENTITY_NONCE = os.urandom(16)
@@ -168,11 +171,20 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
-    if image._exif:
-        try:
-            snapshot.info["exif"] = image.getexif().tobytes()
-        except Exception:
-            pass
+    exif = getattr(image, "_exif", None)
+    if exif is not None:
+        # Cached Pillow Exif is authoritative once accessed; prevent stale
+        # copied XMP/EXIF bytes from resurrecting cleared or edited orientation.
+        snapshot.info.pop("xmp", None)
+        snapshot.info.pop("XML:com.adobe.xmp", None)
+        snapshot.info.pop("Raw profile type exif", None)
+        if exif:
+            try:
+                snapshot.info["exif"] = exif.tobytes()
+            except Exception:
+                snapshot.info.pop("exif", None)
+        else:
+            snapshot.info.pop("exif", None)
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -669,7 +681,15 @@ def build_processor_fingerprint(
         if isinstance(processor, PreprocessFingerprintProvider)
         else {}
     )
-    hf_payload = hf_config.to_dict() if hf_config is not None else {}
+    hf_payload = (
+        {
+            key: value
+            for key, value in hf_config.to_dict().items()
+            if key not in _EXECUTION_ROLE_HF_CONFIG_KEYS
+        }
+        if hf_config is not None
+        else {}
+    )
     try:
         model_rev = get_model().revision
     except ValueError:

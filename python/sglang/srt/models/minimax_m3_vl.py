@@ -374,13 +374,20 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         params_dict = dict(self.named_parameters())
         vit_qkv_weights: dict = {}
         vit_qkv_biases: dict = {}
+        encoder_only = bool(
+            getattr(
+                self,
+                "encoder_only",
+                getattr(self.config, "encoder_only", False),
+            )
+        )
 
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
 
             if name.startswith("language_model."):
-                if self.config.encoder_only or self.model is None:
+                if encoder_only or self.model is None:
                     continue
                 self._load_llm_weight(
                     name[len("language_model.") :],

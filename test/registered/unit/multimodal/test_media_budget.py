@@ -262,3 +262,43 @@ def test_run_to_completion_drops_a_queued_job_when_cancelled():
 
     asyncio.run(cancel_while_queued())
     assert ran == []
+
+
+def test_clear_inherited_media_budget_and_admitted_buffer_variants():
+    """Worker budget reset, single PIL inputs, multi-buffer scopes, nesting, and
+    exact object-identity accounting must all work without TypeError or double charging."""
+    from PIL import Image
+    from sglang.srt.multimodal.media_budget import (
+        charge_media_buffer,
+        clear_inherited_media_budget,
+        decoding_admitted_media,
+        decoding_admitted_media_buffers,
+        media_budget,
+    )
+
+    clear_inherited_media_budget()
+    buf_a = b"a" * 64
+    buf_b = b"b" * 64
+    buf_c = b"c" * 64
+    # Single PIL image and post-reset charging/admission must never raise TypeError.
+    with decoding_admitted_media(Image.new("RGB", (4, 4))):
+        charge_media_buffer(buf_a)
+    with decoding_admitted_media(buf_a):
+        charge_media_buffer(buf_a)
+
+    # Exact object-identity accounting and nesting under a tight byte budget.
+    with media_budget(len(buf_a) + len(buf_b) + 8):
+        charge_media_buffer(buf_a)
+        charge_media_buffer(buf_b)
+        # Re-charging admitted buffers and nested admitted buffers must stay within budget.
+        with decoding_admitted_media_buffers([buf_a, buf_b, Image.new("RGB", (2, 2))]):
+            charge_media_buffer(buf_a)
+            charge_media_buffer(buf_b)
+            with decoding_admitted_media(buf_c):
+                charge_media_buffer(buf_c)
+            # Distinct bytes copy with equal content is NOT admitted and exceeds budget.
+            with pytest.raises(ValueError):
+                charge_media_buffer(bytes(bytearray(buf_a)))
+        # Exiting scope restores charging for buf_a as well.
+        with pytest.raises(ValueError):
+            charge_media_buffer(buf_a)

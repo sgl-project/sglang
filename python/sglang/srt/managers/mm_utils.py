@@ -514,46 +514,61 @@ def embed_mm_inputs(
             embedder = getattr(multimodal_model, f"get_{modality_id}_feature", None)
         if len(items) != 0:
             assert embedder is not None, f"no embedding method found for {modality}"
-            placeholder_tensor = _sorted_pad_values_tensor(
-                items=items, device=input_ids.device
+            has_pre = any(item.precomputed_embeddings is not None for item in items)
+            has_raw = any(item.precomputed_embeddings is None for item in items)
+            item_groups = (
+                (
+                    [item for item in items if item.precomputed_embeddings is not None],
+                    [item for item in items if item.precomputed_embeddings is None],
+                )
+                if has_pre and has_raw
+                else (items,)
             )
-            # calculate per request items length offset
-            items_size = [0]
-            items_offsets = []
-            for req_items in per_req_items:
-                mm_items = [
-                    item for item in req_items if item.is_modality(modality=modality)
-                ]
-                items_size.append(items_size[-1] + len(mm_items))
-                items_offsets.append(
-                    flatten_nested_list([item.offsets for item in mm_items])
+            for group_items in item_groups:
+                group_ids = {id(item) for item in group_items} if has_pre and has_raw else None
+                placeholder_tensor = _sorted_pad_values_tensor(
+                    items=group_items, device=input_ids.device
+                )
+                # calculate per request items length offset
+                items_size = [0]
+                items_offsets = []
+                for req_items in per_req_items:
+                    mm_items = [
+                        item
+                        for item in req_items
+                        if item.is_modality(modality=modality)
+                        and (group_ids is None or id(item) in group_ids)
+                    ]
+                    items_size.append(items_size[-1] + len(mm_items))
+                    items_offsets.append(
+                        flatten_nested_list([item.offsets for item in mm_items])
+                    )
+
+                # TODO(esarafian): when EVS prunes tokens this returns a new
+                # input_ids, so forward_batch.input_ids keeps the pad values there
+                # and per-layer embeddings still differ from HF.
+                embedding, mask, input_ids = get_embedding_and_mask(
+                    data_embedding_func=embedder,
+                    embedding_items=group_items,
+                    placeholder_tensor=placeholder_tensor,
+                    input_ids=input_ids,
+                    items_size=items_size,
+                    prefix_length=extend_prefix_lens,
+                    extend_length=extend_seq_lens,
+                    items_offset_list=items_offsets,
+                    owner_rids=owner_rids,
                 )
 
-            # TODO(esarafian): when EVS prunes tokens this returns a new
-            # input_ids, so forward_batch.input_ids keeps the pad values there
-            # and per-layer embeddings still differ from HF.
-            embedding, mask, input_ids = get_embedding_and_mask(
-                data_embedding_func=embedder,
-                embedding_items=items,
-                placeholder_tensor=placeholder_tensor,
-                input_ids=input_ids,
-                items_size=items_size,
-                prefix_length=extend_prefix_lens,
-                extend_length=extend_seq_lens,
-                items_offset_list=items_offsets,
-                owner_rids=owner_rids,
-            )
-
-            if use_deepstack.get(modality, None) and embedding is not None:
-                embedding, deepstack_embedding = (
-                    multimodal_model.separate_deepstack_embeds(embedding)
-                )
-                deepstack_embeddings += [deepstack_embedding]
-            else:
-                deepstack_embeddings += [None]
-            modalities += [modality]
-            embeddings += [embedding]
-            masks += [mask]
+                if use_deepstack.get(modality, None) and embedding is not None:
+                    embedding, deepstack_embedding = (
+                        multimodal_model.separate_deepstack_embeds(embedding)
+                    )
+                    deepstack_embeddings += [deepstack_embedding]
+                else:
+                    deepstack_embeddings += [None]
+                modalities += [modality]
+                embeddings += [embedding]
+                masks += [mask]
 
     # 3. Get input embeddings
     # Models may read input_ids after this routine (e.g. per-layer N-gram

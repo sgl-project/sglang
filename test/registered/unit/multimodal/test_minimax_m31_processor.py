@@ -743,6 +743,7 @@ class _TokenizerStub:
 def _build_real_m31_processor(
     testcase: CustomTestCase,
     *,
+    hf_config=None,
     image_config=None,
     video_config=None,
     max_size=(672, 672),
@@ -756,10 +757,50 @@ def _build_real_m31_processor(
         MiniMaxM3VLProcessor.IMAGE_END_TOKEN: 13,
     }
     tokenizer = _TokenizerStub(tok_map)
-    hf_processor = SimpleNamespace(
-        tokenizer=tokenizer,
-        image_processor=image_processor,
-        video_processor=MiniMaxM31VideoProcessor(max_size=max_size),
+    class _HFProcessorStub:
+        def __init__(self, tok, img_proc, vid_proc):
+            self.tokenizer = tok
+            self.image_processor = img_proc
+            self.video_processor = vid_proc
+
+        def __call__(
+            self,
+            text=None,
+            images=None,
+            videos=None,
+            return_tensors="pt",
+            images_kwargs=None,
+            **kwargs,
+        ):
+            out = {}
+            if text is not None:
+                raw_text = text[0] if isinstance(text, list) else text
+                ids = self.tokenizer.encode(raw_text, add_special_tokens=False)
+                out["input_ids"] = torch.tensor([ids], dtype=torch.long)
+            if images is not None:
+                img_out = self.image_processor(
+                    images=images,
+                    return_tensors=return_tensors,
+                    **(images_kwargs or {}),
+                )
+                out.update(img_out)
+                if text is not None:
+                    grids = img_out["image_grid_thw"].tolist()
+                    expanded = []
+                    g_idx = 0
+                    for tid in out["input_ids"][0].tolist():
+                        if tid == 10 and g_idx < len(grids):
+                            t, h, w = grids[g_idx]
+                            g_idx += 1
+                            n = (t * h * w) // (self.image_processor.merge_size**2)
+                            expanded.extend([12] + [10] * n + [13])
+                        else:
+                            expanded.append(tid)
+                    out["input_ids"] = torch.tensor([expanded], dtype=torch.long)
+            return out
+
+    hf_processor = _HFProcessorStub(
+        tokenizer, image_processor, MiniMaxM31VideoProcessor(max_size=max_size)
     )
 
     def fake_base_init(proc, _hf_cfg, _srv_args, hf_proc, *args, **kwargs):
@@ -778,6 +819,7 @@ def _build_real_m31_processor(
         proc.mm_preprocess_cache = None
         proc._video_decode_device = "cpu"
         proc._gpu_image_decode_override = False
+        proc.disable_fast_image_processor = True
         proc._pixel_values_dtype = None
         proc.FEATURE_NAMES = [
             "pixel_values",
@@ -804,7 +846,7 @@ def _build_real_m31_processor(
         testcase.addCleanup(proc.hash_executor.shutdown)
 
     with patch.object(BaseMultimodalProcessor, "__init__", fake_base_init):
-        processor = processor_cls(None, None, hf_processor)
+        processor = processor_cls(hf_config, None, hf_processor)
     processor.feature_dtype = torch.bfloat16
     return processor
 
@@ -823,11 +865,31 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
         return "data:image/png;base64," + base64.b64encode(raw).decode()
 
     def test_colocated_decode_metadata_and_epd_share_exact_hash_and_tokens(self):
-        colocated = _build_real_m31_processor(self)
-        decode_meta = _build_real_m31_processor(
-            self, video_config={"fps": 2.0, "max_frames": 64}
+        class _RoleHfConfig:
+            def __init__(self, *, encoder_only=False, language_only=False):
+                self._payload = {
+                    "model_type": "minimax_m3_vl",
+                    "architectures": ["MiniMaxM3SparseForConditionalGeneration"],
+                    "vision_config": {"patch_size": 14},
+                    "encoder_only": encoder_only,
+                    "language_only": language_only,
+                    "language_model_only": False,
+                }
+
+            def to_dict(self):
+                return dict(self._payload)
+
+        colocated = _build_real_m31_processor(
+            self, hf_config=_RoleHfConfig(language_only=True)
         )
-        epd_enc = _build_real_m31_processor(self)
+        decode_meta = _build_real_m31_processor(
+            self,
+            hf_config=_RoleHfConfig(language_only=False),
+            video_config={"fps": 2.0, "max_frames": 64},
+        )
+        epd_enc = _build_real_m31_processor(
+            self, hf_config=_RoleHfConfig(encoder_only=True)
+        )
 
         img_a = self._png_data_url(500, 900, seed=7)
         img_b = ImageData(
@@ -876,10 +938,12 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
 
         epd_grids = []
         epd_hashes = []
+        epd_keys = []
         for idx, (src, dig) in enumerate(zip(sources, digests)):
             snap, plan, grid, item_hash = epd_enc.epd_image_identity(src, dig)
             epd_grids.append(grid)
             epd_hashes.append(item_hash)
+            epd_keys.append(plan.key)
             pix, grid_thw = epd_enc.epd_preprocess_image(snap, plan)
             self.assertEqual(grid_thw.tolist(), [grid])
             torch.testing.assert_close(pix, full_out.mm_items[idx].feature)
@@ -888,12 +952,26 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
             prompt_ids,
             torch.tensor(epd_grids, dtype=torch.long),
             epd_hashes,
+            artifact_keys=epd_keys,
+        )
+        colocated.finalize_cache_identities(full_out)
+        decode_meta.finalize_cache_identities(meta_out)
+        epd_enc.finalize_cache_identities(epd_out)
+        self.assertEqual(
+            colocated._ensure_processor_fingerprint(),
+            epd_enc._ensure_processor_fingerprint(),
         )
         self.assertEqual(epd_out.input_ids, full_out.input_ids)
         self.assertEqual(epd_out.padded_input_ids, full_out.padded_input_ids)
+        self.assertEqual(meta_out.padded_input_ids, full_out.padded_input_ids)
         for full_it, meta_it, epd_it in zip(
             full_out.mm_items, meta_out.mm_items, epd_out.mm_items
         ):
+            self.assertEqual(len(full_it.identity), 32)
+            self.assertEqual(full_it.identity, meta_it.identity)
+            self.assertEqual(full_it.identity, epd_it.identity)
+            self.assertEqual(full_it.cache_key, meta_it.cache_key)
+            self.assertEqual(full_it.cache_key, epd_it.cache_key)
             self.assertEqual(full_it.hash, meta_it.hash)
             self.assertEqual(full_it.hash, epd_it.hash)
             self.assertEqual(full_it.pad_value, meta_it.pad_value)
@@ -906,8 +984,10 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
             prompt_ids,
             torch.tensor(epd_grids, dtype=torch.long),
             epd_hashes,
+            artifact_keys=epd_keys,
             as_array=True,
         )
+        epd_enc.finalize_cache_identities(epd_arr_out)
         self.assertEqual(list(epd_arr_out.input_ids), full_out.input_ids)
         self.assertEqual(list(epd_arr_out.padded_input_ids), full_out.padded_input_ids)
 
@@ -1269,6 +1349,468 @@ class TestMiniMaxM31HeaderIdentityAndExifParity(CustomTestCase):
             )
 
 
+    def test_snapshot_pil_clears_stale_exif_xmp_and_failed_serialization(self):
+        """In-place EXIF clearing, XMP orientation suppression, and failed EXIF
+        serialization must not leave stale orientation bytes in PIL snapshots."""
+        proc = _build_real_m31_processor(self)
+        base_img = _asymmetric_quadrant_image(96, 48)
+        xmp = (
+            b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+            b'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            b'<rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" '
+            b'tiff:Orientation="6"/></rdf:RDF></x:xmpmeta><?xpacket end="w"?>'
+        )
+        ex_in = Image.Exif()
+        ex_in[ExifTags.Base.Orientation] = 6
+        buf = io.BytesIO()
+        base_img.save(buf, format="JPEG", exif=ex_in.tobytes(), xmp=xmp)
+        raw_jpeg_xmp = buf.getvalue()
+
+        with Image.open(io.BytesIO(raw_jpeg_xmp)) as opened:
+            opened.load()
+            _, _, grid_before, hash_before = proc.epd_image_identity(opened)
+            self.assertEqual(grid_before, [1, 16, 8])
+
+            opened.getexif().clear()
+            snap = snapshot_media(opened)
+            self.assertNotIn("exif", snap.data.info)
+            self.assertNotIn("xmp", snap.data.info)
+            self.assertIsNone(snap.data.getexif().get(ExifTags.Base.Orientation))
+
+            id_snap, plan, grid, item_hash = proc.epd_image_identity(opened)
+            self.assertEqual(grid, [1, 8, 16])
+            self.assertNotEqual(item_hash, hash_before)
+            epd_pix, epd_thw = proc.epd_preprocess_image(id_snap, plan)
+            self.assertEqual(epd_thw.tolist(), [[1, 8, 16]])
+
+            prompt_ids = [101, 10, 103]
+            out_meta = asyncio.run(
+                proc.process_mm_metadata_async(
+                    image_data=[opened],
+                    audio_data=None,
+                    input_text=list(prompt_ids),
+                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                )
+            )
+            out_full = asyncio.run(
+                proc.process_mm_data_async(
+                    image_data=[opened],
+                    audio_data=None,
+                    input_text=list(prompt_ids),
+                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                )
+            )
+            self.assertEqual(out_meta.input_ids, out_full.input_ids)
+            self.assertEqual(out_meta.padded_input_ids, out_full.padded_input_ids)
+            self.assertEqual(out_meta.mm_items[0].identity, out_full.mm_items[0].identity)
+            self.assertEqual(out_meta.mm_items[0].hash, item_hash)
+            self.assertEqual(out_full.mm_items[0].hash, item_hash)
+            torch.testing.assert_close(
+                epd_pix, out_full.mm_items[0].feature, atol=0.0, rtol=0.0
+            )
+
+        with Image.open(io.BytesIO(raw_jpeg_xmp)) as opened_err:
+            opened_err.load()
+            opened_err.getexif()[ExifTags.Base.Orientation] = 1
+            with patch.object(
+                Image.Exif, "tobytes", side_effect=RuntimeError("corrupt exif")
+            ):
+                snap_err = snapshot_media(opened_err)
+            self.assertNotIn("exif", snap_err.data.info)
+            self.assertIsNone(snap_err.data.getexif().get(ExifTags.Base.Orientation))
+
+    def test_encoder_hook_and_string_prompt_preserve_server_do_resize_false(self):
+        """Production preprocess_for_encoder, full string/token paths, and header
+        metadata must produce identical grids and pixels when do_resize=False."""
+        from sglang.srt.multimodal.processors.minimax_m3_vl import (
+            preprocess_for_encoder,
+        )
+
+        proc = _build_real_m31_processor(self, image_config={"do_resize": False})
+        raw_png = self._png_bytes(112, 84, seed=41)
+        pil_img = Image.open(io.BytesIO(raw_png)).convert("RGB")
+
+        snap, plan, header_grid, header_hash = proc.epd_image_identity(raw_png)
+        self.assertEqual(header_grid, [1, 6, 8])
+
+        enc_out = preprocess_for_encoder(
+            [pil_img],
+            Modality.IMAGE,
+            processor=proc._processor,
+            mm_process_config={"image": {"do_resize": False}},
+        )
+        self.assertEqual(enc_out["image_grid_thw"].tolist(), [[1, 6, 8]])
+
+        full_tok = asyncio.run(
+            proc.process_mm_data_async(
+                image_data=[raw_png],
+                audio_data=None,
+                input_text=[101, 10, 103],
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        full_str = asyncio.run(
+            proc.process_mm_data_async(
+                image_data=[raw_png],
+                audio_data=None,
+                input_text="hi ]<]image[>[ bye",
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        meta_out = asyncio.run(
+            proc.process_mm_metadata_async(
+                image_data=[raw_png],
+                audio_data=None,
+                input_text=[101, 10, 103],
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        self.assertEqual(
+            full_tok.mm_items[0].model_specific_data["image_grid_thw"].tolist(),
+            [[1, 6, 8]],
+        )
+        self.assertEqual(
+            full_str.mm_items[0].model_specific_data["image_grid_thw"].tolist(),
+            [[1, 6, 8]],
+        )
+        self.assertEqual(meta_out.input_ids, full_tok.input_ids)
+        self.assertEqual(full_tok.mm_items[0].hash, header_hash)
+        self.assertEqual(full_str.mm_items[0].hash, header_hash)
+        torch.testing.assert_close(
+            enc_out["pixel_values"].to(proc.feature_dtype),
+            full_tok.mm_items[0].feature,
+            atol=0.0,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            full_str.mm_items[0].feature,
+            full_tok.mm_items[0].feature,
+            atol=0.0,
+            rtol=0.0,
+        )
+
+        # Discriminating conflicting server config: an aligned 840x420 image
+        # shrinks to 224x112 ([1, 8, 16]) or 672x336 ([1, 24, 48]) if resizing is
+        # re-enabled, so native [1, 30, 60] + exact pixel parity proves per-item
+        # do_resize=False survives super().process_mm_data on the string path.
+        large_png = self._png_bytes(840, 420, seed=43)
+        conflict_proc = _build_real_m31_processor(
+            self, image_config={"do_resize": True, "max_size": (224, 224)}
+        )
+        per_item_no_resize = {"image": large_png, "do_resize": False}
+        conflict_tok = asyncio.run(
+            conflict_proc.process_mm_data_async(
+                image_data=[per_item_no_resize],
+                audio_data=None,
+                input_text=[101, 10, 103],
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        conflict_str = asyncio.run(
+            conflict_proc.process_mm_data_async(
+                image_data=[per_item_no_resize],
+                audio_data=None,
+                input_text="hi ]<]image[>[ bye",
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        self.assertEqual(
+            conflict_str.mm_items[0].model_specific_data["image_grid_thw"].tolist(),
+            [[1, 30, 60]],
+        )
+        torch.testing.assert_close(
+            conflict_str.mm_items[0].feature,
+            conflict_tok.mm_items[0].feature,
+            atol=0.0,
+            rtol=0.0,
+        )
+
+    def test_png_header_planning_skips_pixel_decode_and_tiff_falls_back(self):
+        """Header planning must avoid decoding PNG pixels (plain and post-IDAT eXIf)
+        and conservatively fall back on orientation-6 TIFF instead of double-swapping."""
+        import struct
+        import zlib
+
+        proc = _build_real_m31_processor(self)
+        base_img = _asymmetric_quadrant_image(96, 48)
+        plain_buf = io.BytesIO()
+        base_img.save(plain_buf, format="PNG")
+        plain_png = plain_buf.getvalue()
+
+        ex_in = Image.Exif()
+        ex_in[ExifTags.Base.Orientation] = 6
+        exif_bytes = ex_in.tobytes()
+        exif_payload = exif_bytes[6:] if exif_bytes.startswith(b"Exif\x00\x00") else exif_bytes
+        chunk = (
+            struct.pack(">I", len(exif_payload))
+            + b"eXIf"
+            + exif_payload
+            + struct.pack(">I", zlib.crc32(b"eXIf" + exif_payload) & 0xFFFFFFFF)
+        )
+        post_idat_png = plain_png[:-12] + chunk + plain_png[-12:]
+
+        with patch.object(
+            Image.Image, "load", side_effect=AssertionError("PNG header planning must not decode pixels")
+        ):
+            _, plan_plain, grid_plain, _ = proc.epd_image_identity(plain_png)
+            _, plan_exif, grid_exif, _ = proc.epd_image_identity(post_idat_png)
+        self.assertEqual(grid_plain, [1, 8, 16])
+        self.assertEqual(grid_exif, [1, 16, 8])
+        self.assertNotEqual(plan_plain.key, plan_exif.key)
+
+        full_exif = asyncio.run(
+            proc.process_mm_data_async(
+                image_data=[post_idat_png],
+                audio_data=None,
+                input_text=[101, 10, 103],
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        self.assertEqual(
+            full_exif.mm_items[0].model_specific_data["image_grid_thw"].tolist(),
+            [[1, 16, 8]],
+        )
+
+        tiff_buf = io.BytesIO()
+        base_img.save(tiff_buf, format="TIFF", tiffinfo={ExifTags.Base.Orientation: 6})
+        tiff_bytes = tiff_buf.getvalue()
+        self.assertIsNone(proc.epd_image_identity(tiff_bytes))
+        full_tiff = asyncio.run(
+            proc.process_mm_data_async(
+                image_data=[tiff_bytes],
+                audio_data=None,
+                input_text=[101, 10, 103],
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        self.assertEqual(
+            full_tiff.mm_items[0].model_specific_data["image_grid_thw"].tolist(),
+            [[1, 16, 8]],
+        )
+
+        # PNG with eXIf lacking Orientation + XMP Orientation=6, and PNG with
+        # compressed Raw profile type exif Orientation=6 must both fall back
+        # conservatively from header planning and decode to [1, 16, 8].
+        from PIL import PngImagePlugin
+
+        ex_sw = Image.Exif()
+        ex_sw[ExifTags.Base.Software] = "TestSoft"
+        xmp_xml = (
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+            'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" '
+            'tiff:Orientation="6"/></rdf:RDF></x:xmpmeta>'
+        )
+        info_xmp = PngImagePlugin.PngInfo()
+        info_xmp.add_itxt("XML:com.adobe.xmp", xmp_xml)
+        buf_sw_xmp = io.BytesIO()
+        base_img.save(buf_sw_xmp, format="PNG", exif=ex_sw.tobytes(), pnginfo=info_xmp)
+        png_sw_xmp = buf_sw_xmp.getvalue()
+        self.assertIsNone(proc.epd_image_identity(png_sw_xmp))
+        out_sw_xmp = asyncio.run(
+            proc.process_mm_data_async(
+                image_data=[png_sw_xmp],
+                audio_data=None,
+                input_text=[101, 10, 103],
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        self.assertEqual(
+            out_sw_xmp.mm_items[0].model_specific_data["image_grid_thw"].tolist(),
+            [[1, 16, 8]],
+        )
+
+        raw_prof_hex = exif_bytes.hex()
+        info_raw = PngImagePlugin.PngInfo()
+        info_raw.add_text(
+            "Raw profile type exif",
+            f"\nexif\n{len(exif_bytes):8d}\n{raw_prof_hex}\n",
+            zip=True,
+        )
+        buf_raw_prof = io.BytesIO()
+        base_img.save(buf_raw_prof, format="PNG", pnginfo=info_raw)
+        png_raw_prof = buf_raw_prof.getvalue()
+        self.assertIsNone(proc.epd_image_identity(png_raw_prof))
+        out_raw_prof = asyncio.run(
+            proc.process_mm_data_async(
+                image_data=[png_raw_prof],
+                audio_data=None,
+                input_text=[101, 10, 103],
+                request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+            )
+        )
+        self.assertEqual(
+            out_raw_prof.mm_items[0].model_specific_data["image_grid_thw"].tolist(),
+            [[1, 16, 8]],
+        )
+
+    def test_full_256bit_identity_budget_expansion_and_resize_validation(self):
+        """Full 256-bit artifact keys distinguish colliding 64-bit hashes, admitted
+        snapshots avoid media-budget double-charging, metadata checks wrapper/length
+        strictly, and resize/audio bounds are validated."""
+        from sglang.srt.multimodal.media_budget import media_budget
+
+        proc = _build_real_m31_processor(self)
+        key_a = "sha256:" + "aa" * 8 + "11" * 24
+        key_b = "sha256:" + "aa" * 8 + "22" * 24
+        out_a = proc.build_epd_image_output(
+            [101, 10, 103],
+            torch.tensor([[1, 2, 2]], dtype=torch.long),
+            [0xAAAAAAAAAAAAAAAA],
+            artifact_keys=[key_a],
+        )
+        out_b = proc.build_epd_image_output(
+            [101, 10, 103],
+            torch.tensor([[1, 2, 2]], dtype=torch.long),
+            [0xAAAAAAAAAAAAAAAA],
+            artifact_keys=[key_b],
+        )
+        self.assertEqual(out_a.mm_items[0].hash, out_b.mm_items[0].hash)
+        self.assertNotEqual(out_a.mm_items[0].identity, out_b.mm_items[0].identity)
+
+        # Without artifact_keys, metadata-only items get unique uncached identities
+        # and tensor-backed items hash actual tensor contents (no scalar collision).
+        uncached_1 = proc.build_epd_image_output(
+            [101, 10, 103], torch.tensor([[1, 2, 2]], dtype=torch.long), [None]
+        )
+        uncached_2 = proc.build_epd_image_output(
+            [101, 10, 103], torch.tensor([[1, 2, 2]], dtype=torch.long), [None]
+        )
+        self.assertNotEqual(
+            uncached_1.mm_items[0].identity, uncached_2.mm_items[0].identity
+        )
+        emb_1 = proc.build_epd_image_output(
+            [101, 10, 103],
+            torch.tensor([[1, 2, 2]], dtype=torch.long),
+            [42],
+            embeddings=[torch.zeros((1, 8))],
+        )
+        emb_2 = proc.build_epd_image_output(
+            [101, 10, 103],
+            torch.tensor([[1, 2, 2]], dtype=torch.long),
+            [42],
+            embeddings=[torch.ones((1, 8))],
+        )
+        self.assertNotEqual(emb_1.mm_items[0].identity, emb_2.mm_items[0].identity)
+
+        raw_png = self._png_bytes(96, 48, seed=53)
+        with media_budget(len(raw_png) + 64):
+            budget_out = asyncio.run(
+                proc.process_mm_data_async(
+                    image_data=[raw_png],
+                    audio_data=None,
+                    input_text=[101, 10, 103],
+                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                )
+            )
+        self.assertEqual(len(budget_out.mm_items), 1)
+
+        # Fallback snapshots (orientation-6 TIFF alone and mixed PNG + TIFF) must
+        # also reuse their already-charged buffers without double-charging.
+        tiff_buf = io.BytesIO()
+        _asymmetric_quadrant_image(96, 48).save(
+            tiff_buf, format="TIFF", tiffinfo={ExifTags.Base.Orientation: 6}
+        )
+        raw_tiff = tiff_buf.getvalue()
+        with media_budget(len(raw_tiff) + 64):
+            tiff_out = asyncio.run(
+                proc.process_mm_data_async(
+                    image_data=[raw_tiff],
+                    audio_data=None,
+                    input_text=[101, 10, 103],
+                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                )
+            )
+        self.assertEqual(len(tiff_out.mm_items), 1)
+        with media_budget(len(raw_png) + len(raw_tiff) + 64):
+            mixed_out = asyncio.run(
+                proc.process_mm_data_async(
+                    image_data=[raw_png, raw_tiff],
+                    audio_data=None,
+                    input_text=[101, 10, 102, 10, 103],
+                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                )
+            )
+        self.assertEqual(len(mixed_out.mm_items), 2)
+
+        # Complete _tm_process_mm_data metadata->full fallback on static PD decode
+        # (language_only=False) must also stay within a single-copy media budget.
+        from sglang.srt import runtime_context as rc_mod
+        from sglang.srt.managers import tokenizer_manager as tm_mod
+
+        tm_stub = SimpleNamespace(
+            mm_processor=proc,
+            max_req_input_len=None,
+            _skip_decode_mm_receiver=False,
+        )
+        with rc_mod.get_context().override_server_args(
+            disaggregation_mode="decode",
+            enable_pd_role_switch=False,
+            language_only=False,
+            decode_mm_metadata_only=True,
+        ):
+            tiff_req = SimpleNamespace(
+                image_data=[raw_tiff],
+                audio_data=None,
+                video_data=None,
+                mm_content_hashes=None,
+            )
+            with media_budget(len(raw_tiff) + 64):
+                fb_tiff = asyncio.run(
+                    tm_mod._tm_process_mm_data(tm_stub, tiff_req, [101, 10, 103])
+                )
+            self.assertEqual(len(fb_tiff.mm_items), 1)
+
+            mixed_req = SimpleNamespace(
+                image_data=[raw_png, raw_tiff],
+                audio_data=None,
+                video_data=None,
+                mm_content_hashes=None,
+            )
+            with media_budget(len(raw_png) + len(raw_tiff) + 64):
+                fb_mixed = asyncio.run(
+                    tm_mod._tm_process_mm_data(
+                        tm_stub, mixed_req, [101, 10, 102, 10, 103]
+                    )
+                )
+            self.assertEqual(len(fb_mixed.mm_items), 2)
+
+        with self.assertRaisesRegex(ValueError, "Expanded media tokens"):
+            proc.build_epd_image_output(
+                [101, 10, 10, 103],
+                torch.tensor([[1, 2, 4]], dtype=torch.long),
+                [1],
+            )
+        with self.assertRaisesRegex(ValueError, "context length"):
+            proc.build_epd_image_output(
+                [101, 10, 103],
+                torch.tensor([[1, 8, 16]], dtype=torch.long),
+                [1],
+                max_req_input_len=10,
+            )
+
+        with self.assertRaisesRegex(ValueError, "does not accept audio"):
+            asyncio.run(
+                proc.process_mm_data_async(
+                    image_data=None,
+                    audio_data=[b"fake-audio"],
+                    input_text=[101, 103],
+                    request_obj=SimpleNamespace(mm_content_hashes=None, video_data=None),
+                )
+            )
+        bad_zero_proc = _build_real_m31_processor(
+            self, image_config={"max_pixels": 0}
+        )
+        with self.assertRaisesRegex(ValueError, "positive integer"):
+            bad_zero_proc.epd_image_identity(raw_png)
+        min_pix_proc = _build_real_m31_processor(
+            self, image_config={"min_pixels": 62720, "max_pixels": 200704}
+        )
+        _, _, grid_min, _ = min_pix_proc.epd_image_identity(raw_png)
+        self.assertGreaterEqual(grid_min[1] * grid_min[2] * 14 * 14, 62720)
+
+
 class TestProcessorBypassAndBaseCleanup(CustomTestCase):
     def test_base_processor_does_not_redeclare_precompute_hash_default(self):
         self.assertIn(
@@ -1597,8 +2139,7 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
             time_stats=APIServerReqTimeStats(), abort_sent=False
         )
         with rc_mod.get_context().override_server_args(**disagg_fields):
-            if mgr._epd_dispatch_enabled(req):
-                mgr._handle_epd_disaggregation_encode_request(req)
+            mgr._handle_epd_disaggregation_encode_request(req)
             return asyncio.run(mgr._tokenize_one_request(req))
 
     def test_server_args_and_vision_tower_skip_policy(self):
@@ -1671,6 +2212,39 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
                     fake_cfg, quant_config=None
                 )
                 self.assertIsNotNone(adaptive_model.vision_tower)
+
+            bare_cfg = SimpleNamespace(
+                vision_config={"hidden_size": 64, "image_size": 56, "patch_size": 14},
+                text_config=SimpleNamespace(
+                    hidden_size=128,
+                    vocab_size=256,
+                    sparse_attention_config=None,
+                    num_local_experts=0,
+                ),
+                projector_hidden_size=128,
+                language_only=True,
+            )
+            with rc_mod.get_context().override_server_args(
+                enable_adaptive_dispatch_to_encoder=False
+            ):
+                bare_model = m3_model_mod.MiniMaxM3SparseForConditionalGeneration(
+                    bare_cfg, quant_config=None
+                )
+                inner = torch.nn.Module()
+                inner.embed_tokens = torch.nn.Module()
+                inner.embed_tokens.weight = torch.nn.Parameter(
+                    torch.zeros(2, 2), requires_grad=False
+                )
+                inner.start_layer = 0
+                inner.end_layer = 1
+                bare_model.model = inner
+                expected_embed = torch.full((2, 2), 7.0)
+                bare_model.load_weights(
+                    [("language_model.model.embed_tokens.weight", expected_embed)]
+                )
+                self.assertTrue(
+                    torch.equal(bare_model.model.embed_tokens.weight, expected_embed)
+                )
 
     def test_minimax_m3_static_decode_with_and_without_language_only_or_flag(self):
         from sglang.srt.managers.io_struct import GenerateReqInput
@@ -2107,6 +2681,227 @@ class TestDecodeMmMetadataActivationAndFallbacks(CustomTestCase):
             self.assertTrue(any("Decode batch" in line for line in cm.output))
             self.assertFalse(any("waiting-image-req" in line for line in cm.output))
 
+
+    def test_language_only_rejects_local_fallback_when_vision_tower_skipped(self):
+        """Non-adaptive language-only workers reject local fallback with 503 when
+        the architecture skips its tower, preserve Qwen2-Audio/adaptive/static-decode
+        paths, normalize MiniMax precomputed embeddings across scheduler selection,
+        and handle EmbeddingReqInput and stale wait flags safely."""
+        import fastapi
+        from sglang.srt import runtime_context as rc_mod
+        from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+        from sglang.srt.managers.mm_schedule import _get_precomputed_embedding
+        from sglang.srt.multimodal.modality import MultimodalInputFormat
+
+        raw_jpeg = _jpeg_with_exif_orientation(_asymmetric_quadrant_image(96, 48), 1)
+
+        for label, mode, role_switch, arch, backend in (
+            (
+                "prefill_m3_zmq_sched",
+                "prefill",
+                False,
+                "MiniMaxM3SparseForConditionalGeneration",
+                "zmq_to_scheduler",
+            ),
+            (
+                "prefill_qwen_zmq_sched",
+                "prefill",
+                False,
+                "Qwen2VLForConditionalGeneration",
+                "zmq_to_scheduler",
+            ),
+            (
+                "prefill_m3_zmq_tok",
+                "prefill",
+                False,
+                "MiniMaxM3SparseForConditionalGeneration",
+                "zmq_to_tokenizer",
+            ),
+            (
+                "role_switch_decode_m3",
+                "decode",
+                True,
+                "MiniMaxM3SparseForConditionalGeneration",
+                "zmq_to_scheduler",
+            ),
+            (
+                "prefill_dots3_zmq_sched",
+                "prefill",
+                False,
+                "Dots3NoteForCausalLM",
+                "zmq_to_scheduler",
+            ),
+            (
+                "prefill_kimi_vl_zmq_sched",
+                "prefill",
+                False,
+                "KimiVLForConditionalGeneration",
+                "zmq_to_scheduler",
+            ),
+        ):
+            with self.subTest(case=label):
+                proc = (
+                    _build_real_m31_processor(self)
+                    if "MiniMax" in arch
+                    else self._make_unsupported_processor()
+                )
+                if "MiniMax" not in arch:
+                    self.addCleanup(proc.hash_executor.shutdown)
+                mgr, _, cfg, _, _, _ = self._init_tm_and_scheduler(
+                    mm_processor=proc,
+                    mode=mode,
+                    architectures=(arch,),
+                    language_only=True,
+                    enable_pd_role_switch=role_switch,
+                    enable_adaptive_dispatch_to_encoder=False,
+                    encoder_urls=(),
+                    encoder_transfer_backend=backend,
+                )
+                self.assertTrue(mgr.mm_needs_remote_encoder)
+                if backend == "zmq_to_scheduler":
+                    mgr.mm_receiver.send_encode_request.side_effect = (
+                        lambda obj, **kw: setattr(obj, "need_wait_for_mm_inputs", False)
+                    )
+                img_req = GenerateReqInput(
+                    text="hi ]<]image[>[ bye" if "MiniMax" in arch else "hi <image> bye",
+                    image_data=[raw_jpeg],
+                )
+                with self.assertRaises(fastapi.HTTPException) as ctx:
+                    self._run_tm_request(mgr, cfg, img_req)
+                self.assertEqual(ctx.exception.status_code, 503)
+
+                emb_req = EmbeddingReqInput(
+                    text="hi ]<]image[>[ bye" if "MiniMax" in arch else "hi <image> bye",
+                    image_data=[raw_jpeg],
+                )
+                with rc_mod.get_context().override_server_args(**cfg):
+                    with self.assertRaises(fastapi.HTTPException) as emb_ctx:
+                        asyncio.run(mgr._tokenize_one_request(emb_req))
+                self.assertEqual(emb_ctx.exception.status_code, 503)
+
+                if "MiniMax" in arch:
+                    supplied = torch.arange(64, dtype=torch.float32).reshape(2, 32)
+                    precomp_req = GenerateReqInput(
+                        input_ids=[101, 12, 10, 10, 13, 103],
+                        image_data=[
+                            {
+                                "format": "precomputed_embedding",
+                                "feature": supplied,
+                            }
+                        ],
+                        need_wait_for_mm_inputs=True,
+                    )
+                    precomp_out = self._run_tm_request(mgr, cfg, precomp_req)
+                    self.assertFalse(precomp_req.need_wait_for_mm_inputs)
+                    item = precomp_out.mm_inputs.mm_items[0]
+                    self.assertEqual(item.format, MultimodalInputFormat.PRECOMPUTED_EMBEDDING)
+                    self.assertIsNone(item.feature)
+                    self.assertIsNotNone(item.precomputed_embeddings)
+                    selected = _get_precomputed_embedding(
+                        items=[item],
+                        items_size=[0, 1],
+                        items_offset_list=[0, 1],
+                        prefix_length=[0],
+                        extend_length=[len(precomp_out.input_ids)],
+                    )
+                    self.assertIsNotNone(selected)
+                    torch.testing.assert_close(
+                        selected, supplied.to(torch.bfloat16), atol=0.0, rtol=0.0
+                    )
+
+                    bad_rows_req = GenerateReqInput(
+                        input_ids=[101, 12, 10, 10, 13, 103],
+                        image_data=[
+                            {
+                                "format": "precomputed_embedding",
+                                "feature": torch.ones((3, 32), dtype=torch.bfloat16),
+                            }
+                        ],
+                    )
+                    with self.assertRaisesRegex(ValueError, "expected 2"):
+                        self._run_tm_request(mgr, cfg, bad_rows_req)
+
+                    mixed_req = GenerateReqInput(
+                        text="hi ]<]image[>[ ]<]image[>[ bye",
+                        image_data=[
+                            raw_jpeg,
+                            {
+                                "format": "precomputed_embedding",
+                                "feature": torch.ones((2, 32), dtype=torch.bfloat16),
+                            },
+                        ],
+                    )
+                    with self.assertRaisesRegex(ValueError, "Cannot mix precomputed"):
+                        self._run_tm_request(mgr, cfg, mixed_req)
+
+        # Dispatch-policy eligibility: Qwen2-Audio keeps its local audio encoder
+        # under --language-only, so mm_needs_remote_encoder stays False.
+        audio_proc = self._make_unsupported_processor()
+        self.addCleanup(audio_proc.hash_executor.shutdown)
+        mgr_audio, _, cfg_audio, _, _, _ = self._init_tm_and_scheduler(
+            mm_processor=audio_proc,
+            mode="prefill",
+            architectures=("Qwen2AudioForConditionalGeneration",),
+            language_only=True,
+            enable_adaptive_dispatch_to_encoder=False,
+            encoder_urls=(),
+        )
+        self.assertFalse(mgr_audio.mm_needs_remote_encoder)
+        mgr_audio.mm_receiver.send_encode_request.side_effect = (
+            lambda obj, **kw: setattr(obj, "need_wait_for_mm_inputs", False)
+        )
+        audio_out = self._run_tm_request(
+            mgr_audio,
+            cfg_audio,
+            GenerateReqInput(text="hi <image> bye", image_data=[raw_jpeg]),
+        )
+        self.assertEqual(audio_proc.full_calls, 1)
+        self.assertEqual(list(audio_out.input_ids), [101, 10, 10, 103])
+
+        # Adaptive dispatch loads local vision tower -> local fallback runs end-to-end.
+        proc_adapt = _build_real_m31_processor(self)
+        mgr_adapt, _, cfg_adapt, _, _, _ = self._init_tm_and_scheduler(
+            mm_processor=proc_adapt,
+            mode="prefill",
+            language_only=True,
+            enable_adaptive_dispatch_to_encoder=True,
+            encoder_urls=(),
+        )
+        self.assertFalse(mgr_adapt.mm_needs_remote_encoder)
+        mgr_adapt.mm_receiver.send_encode_request.side_effect = (
+            lambda obj, **kw: setattr(obj, "need_wait_for_mm_inputs", False)
+        )
+        adapt_out = self._run_tm_request(
+            mgr_adapt,
+            cfg_adapt,
+            GenerateReqInput(text="hi ]<]image[>[ bye", image_data=[raw_jpeg]),
+        )
+        self.assertEqual(len(adapt_out.mm_inputs.mm_items), 1)
+        self.assertIsNotNone(adapt_out.mm_inputs.mm_items[0].feature)
+
+        # Static pure-PD Decode with non-MiniMax processor only needs CPU token
+        # expansion (never runs ViT) -> mm_needs_remote_encoder stays False.
+        unsupported = self._make_unsupported_processor()
+        self.addCleanup(unsupported.hash_executor.shutdown)
+        mgr_dec, _, cfg_dec, _, _, _ = self._init_tm_and_scheduler(
+            mm_processor=unsupported,
+            mode="decode",
+            architectures=("Qwen2VLForConditionalGeneration",),
+            language_only=True,
+            enable_pd_role_switch=False,
+            encoder_urls=(),
+        )
+        self.assertFalse(mgr_dec.mm_needs_remote_encoder)
+        mgr_dec.mm_receiver.send_encode_request.side_effect = lambda obj, **kw: setattr(
+            obj, "need_wait_for_mm_inputs", False
+        )
+        dec_out = self._run_tm_request(
+            mgr_dec,
+            cfg_dec,
+            GenerateReqInput(text="hi <image> bye", image_data=[raw_jpeg]),
+        )
+        self.assertEqual(unsupported.full_calls, 1)
+        self.assertEqual(list(dec_out.input_ids), [101, 10, 10, 103])
 
 if __name__ == "__main__":
     unittest.main()

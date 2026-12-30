@@ -304,6 +304,7 @@ def _is_uint8_rgb_media(media: Any) -> bool:
 
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+    normalize_precomputed_embeddings = True
     pixel_values_in_model_dtype = True
     supports_packed_image_artifacts = True
     causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
