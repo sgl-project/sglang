@@ -1768,6 +1768,7 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
     # multi-rank replicas exit (_FatalDistributedForward), single-rank returns OutputBatch.
     def _run_worker_raising(err: Exception, replica_world_size: int):
         worker = gpu_worker_mod.GPUWorker.__new__(gpu_worker_mod.GPUWorker)
+        worker.pipeline = object()
         worker.is_output_rank = True
         worker.server_args = SimpleNamespace(
             pipeline_config=SimpleNamespace(supports_auto_residency=False)
@@ -1785,7 +1786,10 @@ def test_ring_ulysses_review_invariants_and_failure_guards(monkeypatch):
             is_warmup=False,
             extra={},
             metrics=None,
-            trace_ctx=None,
+            trace_ctx=SimpleNamespace(
+                trace_slice_start=lambda *args, **kwargs: None,
+                trace_slice_end=lambda *args, **kwargs: None,
+            ),
             log=lambda **kwargs: None,
         )
         with (
