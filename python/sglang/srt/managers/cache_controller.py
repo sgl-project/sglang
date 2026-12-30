@@ -58,7 +58,7 @@ from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -633,6 +633,8 @@ class HiCacheController:
         deadline = time.monotonic() + STORAGE_STOP_JOIN_S
         for thread in threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread is self.prefetch_io_aux_thread:
+                self.prefetch_sync_queue.put_nowait(None)
 
     def _stop_storage_threads(self):
         """Stop storage prefetch/backup threads and drain internal queues.
@@ -788,6 +790,7 @@ class HiCacheController:
         self.storage_config = self._generate_storage_config(
             model_name,
             storage_backend_extra_config,
+            storage_backend=storage_backend,
             kv_sharded_store=kv_sharded_store,
         )
         self.storage_backend_type = storage_backend
@@ -951,10 +954,16 @@ class HiCacheController:
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         *,
+        storage_backend: Optional[str] = None,
         kv_sharded_store: bool = False,
     ):
-        if storage_backend_extra_config is None:
-            storage_backend_extra_config = {}
+        storage_backend_extra_config = dict(storage_backend_extra_config or {})
+        if storage_backend in ("file", "fast_file"):
+            file_storage_path = get_serving().file_storage_path
+            if file_storage_path:
+                storage_backend_extra_config.setdefault(
+                    "file_storage_path", file_storage_path
+                )
 
         parallel = get_parallel()
         if is_dp_attention_enabled():
@@ -969,6 +978,7 @@ class HiCacheController:
         # DeepSeekV4TokenToKVPool has compressed MLA-style rank-replicated cache
         # data. storage only needs rank 0 to write it back.
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
         device = self.mem_pool_device
         router = getattr(device, "layer_router", None)
@@ -1019,7 +1029,30 @@ class HiCacheController:
                 or attn_cp_size == 1
                 or parallel.attn_tp_rank == 0
             )
-        unified_plan = self._build_unified_plan(model_name, attn_cp_size)
+        unified_plan = unified_pool_plans = None
+        if (
+            isinstance(device, (DeepSeekV4TokenToKVPool, DSATokenToKVPool))
+            and get_memory().hicache_storage_key_scheme == "unified"
+        ):
+            if attn_cp_size > 1 or dcp_size > 1:
+                raise NotImplementedError(
+                    "DeepSeek native page_unified storage does not support CP or DCP."
+                )
+            from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
+
+            build = (
+                hybrid_pool_assembler.build_dsv4_unified_pool_plans
+                if is_compressed_mla_model
+                else hybrid_pool_assembler.build_dsa_unified_pool_plans
+            )
+            unified_pool_plans = build(
+                model_name or "",
+                self.mem_pool_device,
+                self.mem_pool_host,
+                self.page_size,
+            )
+        else:
+            unified_plan = self._build_unified_plan(model_name, attn_cp_size)
         unified_chunk_spans = None
         if unified_plan is not None:
             # Keys are layer-major/head-minor; the physical page is head-major.
@@ -1046,6 +1079,7 @@ class HiCacheController:
             extra_config=storage_backend_extra_config,
             unified_suffixes=(unified_plan.suffixes if unified_plan else None),
             unified_chunk_spans=unified_chunk_spans,
+            unified_pool_plans=unified_pool_plans,
             dcp_size=dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
             logical_page_size=self.page_size if dcp_size > 1 else None,
