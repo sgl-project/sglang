@@ -353,7 +353,11 @@ register_op(
     module="msa_v1.decode_plan",
 )
 
-for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
+for _fn in (
+    "fp4_index_logits_paged",
+    "fp4_index_logits_paged_compact",
+    "finish_paged_indexer_topk",
+):
     register_op(
         f"attention.{_fn}",
         KernelBackend.TRITON,
