@@ -8,15 +8,9 @@ Registry: nightly-accuracy-test-8-gpu-amd-grok2 suite
 import os
 import unittest
 
-from sglang.srt.utils import kill_process_tree
+from sglang.test.amd.gsm8k import check_grok_accuracy
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.gsm8k_utils import run_gsm8k_accuracy as run_gsm8k_benchmark
-from sglang.test.test_utils import (
-    DEFAULT_URL_FOR_TEST,
-    is_in_ci,
-    popen_launch_server,
-    write_github_step_summary,
-)
+from sglang.test.test_utils import DEFAULT_URL_FOR_TEST
 
 # Register for AMD CI - GROK2 accuracy tests (~25 min)
 register_amd_ci(
@@ -41,56 +35,13 @@ class TestGrok2EvalAMD(unittest.TestCase):
 
     def test_grok2_accuracy(self):
         """Test Grok-2 with GSM8K completion benchmark."""
-        env = os.environ.copy()
-        env["RCCL_MSCCL_ENABLE"] = "0"
-        env["SGLANG_USE_AITER"] = "1"
-        env["SGLANG_INT4_WEIGHT"] = "0"
-
-        other_args = [
-            "--tp",
-            "8",
-            "--quantization",
-            "fp8",
-            "--attention-backend",
-            "aiter",
-            "--mem-fraction-static",
-            "0.85",
-            "--tokenizer-path",
+        check_grok_accuracy(
+            self,
+            "GROK2 (MI300X)",
+            GROK2_MODEL_PATH,
             GROK2_TOKENIZER_PATH,
-            "--trust-remote-code",
-        ]
-
-        process = popen_launch_server(
-            model=GROK2_MODEL_PATH,
-            base_url=self.base_url,
-            timeout=3600,
-            other_args=other_args,
-            env=env,
+            int4_weight="0",
         )
-
-        try:
-            acc, latency = run_gsm8k_benchmark(
-                self.base_url, num_questions=self.num_questions
-            )
-            passed = acc >= self.accuracy_threshold
-            status = "✅ PASS" if passed else "❌ FAIL"
-            print(f"  accuracy={acc:.3f} threshold={self.accuracy_threshold} {status}")
-
-            summary = f"### GROK2 (MI300X)\n\n"
-            summary += f"| Model | Accuracy | Threshold | Status |\n"
-            summary += f"| ----- | -------- | --------- | ------ |\n"
-            summary += f"| {GROK2_MODEL_PATH} | {acc:.3f} | {self.accuracy_threshold} | {status} |\n"
-
-            if is_in_ci():
-                write_github_step_summary(summary)
-
-            self.assertGreaterEqual(
-                acc,
-                self.accuracy_threshold,
-                f"Accuracy {acc:.3f} below threshold {self.accuracy_threshold}",
-            )
-        finally:
-            kill_process_tree(process.pid)
 
 
 if __name__ == "__main__":
