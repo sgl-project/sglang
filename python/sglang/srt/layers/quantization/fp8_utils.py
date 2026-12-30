@@ -3763,7 +3763,12 @@ def apply_fp8_linear(
                 bias=bias,
             )
             return _process_scaled_mm_output(output, input_2d.shape, output_shape)
-        output = gemm_a8w8_bpreshuffle(
+        gemm = (
+            smallm_fp8_gemm
+            if smallm_fp8_gemm_supported(input_2d, weight.T, x_scale, orig_dtype)
+            else gemm_a8w8_bpreshuffle
+        )
+        output = gemm(
             XQ=input_2d,
             WQ=weight.T,
             x_scale=x_scale,
