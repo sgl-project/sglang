@@ -21,10 +21,8 @@ from sglang.srt.multimodal.inkling2 import (
     image_processing,
 )
 from sglang.srt.multimodal.inkling2 import processor as processor_module
-from sglang.srt.multimodal.inkling2.processor import (
-    IMAGE_TOKEN_ID,
-    Inkling2MultimodalProcessor,
-)
+from sglang.srt.multimodal.inkling2.processor import Inkling2MultimodalProcessor
+from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -205,12 +203,31 @@ def test_processor_init_resolves_the_server_argument(
     assert built.image_encode_threads == expected
 
 
-def test_assemble_items_match_with_the_pool(images):
-    processor = Inkling2MultimodalProcessor.__new__(Inkling2MultimodalProcessor)
-    processor.image_processor = Inkling2ImageProcessor()
-    processor.IMAGE_TOKEN_ID = IMAGE_TOKEN_ID
+def test_assemble_items_match_with_the_pool(monkeypatch, images):
+    monkeypatch.setattr(
+        processor_module.BaseMultimodalProcessor,
+        "__init__",
+        lambda self, *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        processor_module,
+        "get_mm",
+        lambda: types.SimpleNamespace(mm_image_encode_threads=0),
+    )
+    monkeypatch.setattr(
+        processor_module,
+        "get_serving",
+        lambda: types.SimpleNamespace(tokenizer_worker_num=1),
+    )
+    processor = Inkling2MultimodalProcessor(
+        types.SimpleNamespace(vision_config=object()),
+        None,
+        types.SimpleNamespace(image_processor=Inkling2ImageProcessor()),
+    )
     input_ids = [5, IMAGE_TOKEN_ID, 6, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, 7]
     # a processor built without a server encodes sequentially (class default 0)
+    assert Inkling2MultimodalProcessor.image_encode_threads == 0
+    # --mm-image-encode-threads 0 encodes sequentially
     assert processor.image_encode_threads == 0
     base = processor.assemble(list(input_ids), images[:3])
     processor.image_encode_threads = 8
