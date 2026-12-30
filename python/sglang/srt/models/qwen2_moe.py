@@ -796,7 +796,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         *,
         defer_finalize: bool = False,
     ):
-        if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
+        if (
+            _use_aiter
+            and self.enable_shared_expert_fusion
+            and not defer_finalize
+            and not envs.SGLANG_TP_BROADCAST_TOPK.get()
+        ):
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:
                 return self.experts(hidden_states, topk_output)
