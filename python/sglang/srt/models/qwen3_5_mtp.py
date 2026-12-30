@@ -661,7 +661,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                         # Skip expert weight if not handled by current rank
                         if is_expert_weight:
                             continue
-                        
+
                         # 3) Regular non-stacked / non-expert parameters, use default loader
                         if name.endswith(ignore_suffixes) and name not in params_dict:
                             continue

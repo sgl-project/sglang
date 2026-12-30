@@ -1345,7 +1345,7 @@ class Qwen3NextForCausalLM(nn.Module):
         )
         parts = defaultdict(set)
         touched_mtp_param = False
-        
+
         try:
             for name, loaded_weight in weights:
                 if self._is_unused_checkpoint_weight(name, is_mtp):
@@ -1387,7 +1387,10 @@ class Qwen3NextForCausalLM(nn.Module):
                     replaced_name = name.replace(weight_name, param_name)
                     validate_quant_param_compatibility(replaced_name, params_dict)
                     # Skip loading extra bias for GPTQ models.
-                    if replaced_name.endswith(".bias") and replaced_name not in params_dict:
+                    if (
+                        replaced_name.endswith(".bias")
+                        and replaced_name not in params_dict
+                    ):
                         continue
                     # Skip layers on other devices.
                     # if is_pp_missing_parameter(name, self):
