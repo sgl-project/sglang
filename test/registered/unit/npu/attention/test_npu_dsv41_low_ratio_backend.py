@@ -82,7 +82,7 @@ class _Ds41Stub(ModuleType):
     """Stand-in for the entry points ``_ds41_ops`` returns.
 
     Only the metadata entry points are exercised by these tests; each returns
-    a real int32 tensor so the graph-buffer ``torch.zeros_like`` probe works.
+    a real int32 tensor for the persistent graph buffers.
     """
 
     def __init__(self):
@@ -97,8 +97,10 @@ class _Ds41Stub(ModuleType):
 
     @staticmethod
     def mixed_quant_sparse_flash_mla_metadata_dsl(*args, **kwargs):
-        # The operator returns (2 * cube_core_num,) int32.
-        return torch.zeros(48, dtype=torch.int32)
+        # Even empty queries need an enabled core for the output write.
+        table = torch.zeros(48, dtype=torch.int32)
+        table[0] = 1
+        return table
 
     @staticmethod
     def quant_lightning_indexer_metadata_dsl(*args, **kwargs):
@@ -1409,10 +1411,13 @@ class TestGraphBuffers(CustomTestCase):
         self.assertEqual(metadata.dsv41_win_sparse_indices.shape, (4, 1, 128))
         self.assertEqual(metadata.dsv41_win_topk_length.shape, (4, 1))
         self.assertEqual(metadata.dsv41_cmp_topk_length_c2.shape, (4, 1))
-        # MQSMLA metadata is (2 * cube cores,), not the V4 fixed 1024.
-        self.assertEqual(metadata.kernel_metadata["win_metadata"].shape, (48,))
-        self.assertEqual(metadata.kernel_metadata["c1a_metadata"].shape, (48,))
-        self.assertEqual(metadata.kernel_metadata["c2a_metadata"].shape, (48,))
+        schedules = {}
+        for key in ("win_metadata", "c1a_metadata", "c2a_metadata"):
+            table = metadata.kernel_metadata[key]
+            self.assertEqual(table.shape, (48,))
+            self.assertEqual(table[0].item(), 1)
+            schedules[key] = table
+            table.zero_()
         # QLI metadata is the fixed 1024.
         self.assertEqual(metadata.kernel_metadata["c1a_qli_metadata"].shape, (1024,))
         self.assertEqual(metadata.kernel_metadata["c2a_qli_metadata"].shape, (1024,))
@@ -1422,6 +1427,9 @@ class TestGraphBuffers(CustomTestCase):
         lengths = metadata.dsv41_win_topk_length
         lengths.fill_(3)
         backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
+        for key, table in schedules.items():
+            self.assertIs(metadata.kernel_metadata[key], table)
+            self.assertEqual(table[0].item(), 1)
         self.assertIs(metadata.dsv41_win_sparse_indices, indices)
         self.assertIs(metadata.dsv41_win_topk_length, lengths)
         self.assertTrue((lengths == 3).all())

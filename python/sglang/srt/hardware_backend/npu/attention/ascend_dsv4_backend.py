@@ -2593,13 +2593,7 @@ class LowRatioCompressAscendBackendMixin:
                 # capture reads the zero-length seeding, which skips the side.
                 cmp_topk_length=getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}"),
             )
-        # Breakable prefill reuses eager setup, which sets self.graph_mode to False.
-        # Check for the live-row mask to cover both decode and prefill graphs.
-        has_graph_live_mask = getattr(fm, "dsv41_live_mask_buf", None) is not None
-        # The DSL skips rows with no keys. Keep stale NaNs out of MegaGate.
-        clear_output = has_graph_live_mask and envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
-        allocate = torch.zeros if clear_output else torch.empty
-        attn_out = allocate(
+        attn_out = torch.empty(
             attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
         )
         lse = torch.empty((0,), dtype=torch.float32, device=attention_q.device)
@@ -2968,10 +2962,13 @@ class LowRatioCompressAscendBackendMixin:
                 has_cmp_kv=ratio > 0,
             )
             key = f"kernel_metadata_{attention_type}"
+            # Warmup needs a valid schedule even for zero-length rows:
+            # MQSMLA only clears empty rows assigned to a core.
             buf = self.graph_metadata.get(key)
             if buf is None or buf.shape != probe.shape:
-                buf = torch.zeros_like(probe)
+                buf = torch.empty_like(probe)
                 self.graph_metadata[key] = buf
+            buf.copy_(probe)
             metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
         for ratio in self._dsv41_low_ratios():
             probe = ds41.quant_lightning_indexer_metadata_dsl(
