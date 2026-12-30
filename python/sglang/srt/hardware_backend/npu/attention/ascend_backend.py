@@ -426,6 +426,7 @@ class AscendAttnBackend(AttentionBackend):
         self.forward_metadata = None
         self.device = model_runner.device
         self.is_draft_worker = model_runner.is_draft_worker
+        self.is_dspark = model_runner.spec_algorithm.is_dspark()
         self.speculative_step_id = speculative_step_id
         self.speculative_step_offset_npu = torch.tensor(
             speculative_step_id + 1, device="npu"
@@ -633,18 +634,17 @@ class AscendAttnBackend(AttentionBackend):
             self.sparse_kv_manager = None
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
         self.use_fias_v2_bsnd = (
-            get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
-            and model_runner.spec_algorithm.is_dspark()
+            get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False") and self.is_dspark
         )
         self.use_paged_mtp = (
             get_bool_env_var("ASCEND_USE_PAGED_MTP", "False")
             and model_runner.is_draft_worker
-            and model_runner.spec_algorithm.is_dspark()
+            and self.is_dspark
         )
         self.use_flash_mla = (
             self.use_mla
             and not self.is_draft_worker
-            and model_runner.spec_algorithm.is_dspark()
+            and self.is_dspark
             and get_bool_env_var("SGLANG_NPU_USE_FLASH_MLA", "False")
         )
         if self.use_flash_mla:
@@ -761,7 +761,7 @@ class AscendAttnBackend(AttentionBackend):
         hf_config = model_runner.model_config.hf_config
         self.dspark_dsa_ragged_verify = (
             is_glm_moe_dsa(hf_config)
-            and model_runner.spec_algorithm.is_dspark()
+            and self.is_dspark
             and not model_runner.is_draft_worker
         )
         if not self.dspark_dsa_ragged_verify:
@@ -1729,6 +1729,13 @@ class AscendAttnBackend(AttentionBackend):
         ):
             # These backends update their KV lengths in place before replay.
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
+        elif (
+            forward_mode.is_target_verify()
+            and self.is_dspark
+            and not self.dense_mla_dcp_target
+        ):
+            # DSpark graph accept reads the original prefix after attention adds the verify window.
+            metadata.seq_lens = torch.empty_like(seq_lens)
         else:
             metadata.seq_lens = seq_lens
         if self.dense_mla_dcp_target and forward_mode.is_target_verify():
