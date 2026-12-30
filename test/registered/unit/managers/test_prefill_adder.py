@@ -22,7 +22,6 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
-from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     BlockConstraint,
@@ -2339,6 +2338,10 @@ class TestPrefillAdder(CustomTestCase):
 
     def test_state_miss_counts_only_the_admitted_part_of_each_chunk(self):
         """A cancelled prefill must not charge the unprocessed part of a state miss."""
+        from sglang.srt.managers.scheduler_components.metrics_reporter import (
+            PrefillStats,
+        )
+
         req = self._create_delayer_req(16)
         req.prefix_len = req.num_matched_prefix_tokens = 2
         req.full_kv_hit_length = 12
