@@ -2673,7 +2673,11 @@ class KVCacheConfigurator:
         # Only the DSA layout has a packed record; dense MLA and ModelSlim KV
         # pools keep their own layouts.
         kv_capability = (
-            resolve_npu_kv_capability(self.kv_cache_dtype) if is_dsa_model else None
+            resolve_npu_kv_capability(
+                self.kv_cache_dtype, kv_cache_dtype_str=self.kv_cache_dtype_str
+            )
+            if is_dsa_model
+            else None
         )
         dsa_pool_kwargs = {}
         if is_dsa_model and get_dsa_index_kpool(self.model_config.hf_config) > 1:
@@ -2781,6 +2785,7 @@ class KVCacheConfigurator:
             indexer_quant_mode=resolve_indexer_quant_mode(
                 self.server_args.indexer_kv_cache_dtype,
                 self.kv_cache_dtype,
+                main_kv_cache_dtype_str=self.kv_cache_dtype_str,
                 kpool_compressed=get_dsa_index_kpool(self.model_config.hf_config) > 1
                 and get_dsa_index_kpool_compress(self.model_config.hf_config),
             ),
@@ -3343,6 +3348,17 @@ class KVCacheConfigurator:
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
                 qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
+            )
+        if self.kv_cache_dtype_str == "hif8":
+            from sglang.srt.hardware_backend.npu.kv_capability import (
+                resolve_npu_kv_capability,
+            )
+
+            full_pool_class = partial(
+                full_pool_class,
+                kv_capability=resolve_npu_kv_capability(
+                    self.kv_cache_dtype, kv_cache_dtype_str=self.kv_cache_dtype_str
+                ),
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(

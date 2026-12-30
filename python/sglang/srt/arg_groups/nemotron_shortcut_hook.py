@@ -49,7 +49,12 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
         kv_cache_dtype = defaults["kv_cache_dtype"] = "nvfp4"
     if cfg.speculative_algorithm is not None:
         defaults.update(
-            _mtp_defaults(cfg, text_config, is_mistral_large_5=is_mistral_large_5)
+            _mtp_defaults(
+                cfg,
+                text_config,
+                is_mistral_large_5=is_mistral_large_5,
+                moe_runner_backend=moe_runner_backend,
+            )
         )
         # The checkpoint has no KV-cache scales for the MTP head.
         if kv_cache_dtype == "nvfp4" and cfg.speculative_draft_kv_cache_dtype is None:
@@ -104,7 +109,13 @@ def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     return defaults
 
 
-def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> dict:
+def _mtp_defaults(
+    cfg: Any,
+    text_config: Any,
+    *,
+    is_mistral_large_5: bool,
+    moe_runner_backend: str = "flashinfer_cutedsl",
+) -> dict:
     defaults = {}
     if cfg.speculative_draft_model_path is None:
         defaults["speculative_draft_model_path"] = cfg.model_path
@@ -115,9 +126,12 @@ def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> di
     ):
         defaults["speculative_draft_kv_cache_dtype"] = "bfloat16"
     if cfg.speculative_moe_runner_backend is None:
-        defaults["speculative_moe_runner_backend"] = (
-            "flashinfer_cutedsl" if is_mistral_large_5 else "triton"
-        )
+        if is_mistral_large_5:
+            defaults["speculative_moe_runner_backend"] = (
+                "marlin" if moe_runner_backend == "marlin" else "flashinfer_cutedsl"
+            )
+        else:
+            defaults["speculative_moe_runner_backend"] = "triton"
     if (
         cfg.speculative_num_steps is None
         and cfg.speculative_eagle_topk is None
