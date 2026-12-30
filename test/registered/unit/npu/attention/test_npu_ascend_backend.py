@@ -800,6 +800,29 @@ class TestGenerateAlibiBias(CustomTestCase):
 
 
 class TestPrefillMetadata(CustomTestCase):
+    def test_arch35_page_gather_requires_opt_in_and_non_speculative_extend(self):
+        flag = envs.SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER
+        use_gather = ascend_backend._use_prefill_page_table_gather
+        self.assertFalse(flag.default)
+        with patch.object(ascend_backend, "is_npu_arch35", return_value=True):
+            with flag.override(False):
+                self.assertFalse(use_gather(ForwardMode.EXTEND))
+            with flag.override(True):
+                for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                    self.assertTrue(use_gather(mode))
+                for mode in (
+                    ForwardMode.DECODE,
+                    ForwardMode.IDLE,
+                    ForwardMode.TARGET_VERIFY,
+                    ForwardMode.DRAFT_EXTEND_V2,
+                ):
+                    self.assertFalse(use_gather(mode))
+        with (
+            flag.override(True),
+            patch.object(ascend_backend, "is_npu_arch35", return_value=False),
+        ):
+            self.assertFalse(use_gather(ForwardMode.EXTEND))
+
     def test_prefill_metadata_uses_host_lengths(self):
         from sglang.srt.hardware_backend.npu.attention import ascend_backend as mod
 
@@ -826,7 +849,8 @@ class TestPrefillMetadata(CustomTestCase):
         ):
             backend = AscendAttnBackend(runner)
 
-        lengths = torch.tensor([128, 129], dtype=torch.int32)
+        # A partial last page and repeated, out-of-order request slots.
+        lengths = torch.tensor([128, 129, 64], dtype=torch.int32)
         device_lengths = MagicMock(wraps=lengths.clone())
         device_lengths.max.side_effect = AssertionError("device scalar read")
         device_extend_lengths = MagicMock()
@@ -837,20 +861,30 @@ class TestPrefillMetadata(CustomTestCase):
             seq_lens=device_lengths,
             seq_lens_cpu=lengths,
             extend_seq_lens=device_extend_lengths,
-            extend_seq_lens_cpu=[128, 1],  # The second request has 128 cached tokens.
-            req_pool_indices=torch.tensor([1, 0]),
+            extend_seq_lens_cpu=[128, 1, 1],
+            req_pool_indices=torch.tensor([1, 0, 1], dtype=torch.int32),
         )
 
-        backend.init_forward_metadata(batch)
-
-        metadata = backend.forward_metadata
-        torch.testing.assert_close(
-            metadata.block_tables, torch.tensor([[3, 4, 5], [0, 1, 2]])
-        )
-        torch.testing.assert_close(
-            metadata.extend_seq_lens_cpu_int, torch.tensor([128, 1], dtype=torch.int32)
-        )
-        self.assertIs(metadata.extend_seq_lens, device_extend_lengths)
+        for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            batch.forward_mode = mode
+            batch.seq_lens = device_lengths if mode == ForwardMode.EXTEND else lengths
+            for enabled, arch35 in ((False, True), (True, False), (True, True)):
+                with (
+                    self.subTest(mode=mode, enabled=enabled, arch35=arch35),
+                    envs.SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER.override(enabled),
+                    patch.object(mod, "is_npu_arch35", return_value=arch35),
+                ):
+                    backend.init_forward_metadata(batch)
+                    metadata = backend.forward_metadata
+                    torch.testing.assert_close(
+                        metadata.block_tables,
+                        torch.tensor([[3, 4, 5], [0, 1, 2], [3, 4, 5]]),
+                    )
+                    torch.testing.assert_close(
+                        metadata.extend_seq_lens_cpu_int,
+                        torch.tensor([128, 1, 1], dtype=torch.int32),
+                    )
+                    self.assertIs(metadata.extend_seq_lens, device_extend_lengths)
 
 
 class TestMlaPrefixCacheDcp(CustomTestCase):

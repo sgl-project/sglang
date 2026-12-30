@@ -141,6 +141,14 @@ def _is_ngram_verify(spec_info: Optional[SpecInput]) -> bool:
     )
 
 
+def _use_prefill_page_table_gather(mode: ForwardMode) -> bool:
+    return (
+        envs.SGLANG_ENABLE_NPU_PREFILL_PAGE_TABLE_GATHER.get()
+        and mode.is_extend_without_speculative()
+        and is_npu_arch35()
+    )
+
+
 def _expand_dsa_sparse_indices(topk_indices: torch.Tensor) -> torch.Tensor:
     """Expand [T, K] to [T, 1, K] for NPU sparse attention."""
     if topk_indices.dim() == 2:
@@ -1129,12 +1137,24 @@ class AscendAttnBackend(AttentionBackend):
                     and forward_batch.spec_info is not None
                 ):
                     seq_lens_max += self.speculative_step_id + 1
-            self.forward_metadata.block_tables = (
-                self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, :seq_lens_max
-                ][:, :: self.page_size]
-                // self.page_size
-            )
+            if _use_prefill_page_table_gather(forward_batch.forward_mode):
+                # Gather page columns directly during NPU prefill.
+                page_tokens = self.req_to_token_pool.req_to_token[
+                    :, : seq_lens_max : self.page_size
+                ]
+                self.forward_metadata.block_tables = (
+                    page_tokens.index_select(
+                        0, forward_batch.req_pool_indices.to(torch.int64)
+                    )
+                    // self.page_size
+                )
+            else:
+                self.forward_metadata.block_tables = (
+                    self.req_to_token_pool.req_to_token[
+                        forward_batch.req_pool_indices, :seq_lens_max
+                    ][:, :: self.page_size]
+                    // self.page_size
+                )
             # Encoder replay keeps SWA in the request window, so the paged
             # full-to-SWA mapping does not exist.
             if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:

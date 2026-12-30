@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 indexer_weight_stream = None
 gva_is_inited = False
+ACL_DEV_ATTR_NPU_ARCH = 601
 
 
 def is_npu_op_supported(operator: Callable) -> bool:
@@ -47,7 +48,7 @@ def _is_npu_arch(arch: int) -> bool:
     try:
         import acl
 
-        arch_id, ret = acl.rt.get_device_info(0, 601)
+        arch_id, ret = acl.rt.get_device_info(0, ACL_DEV_ATTR_NPU_ARCH)
     except Exception:
         pass
     else:

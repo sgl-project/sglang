@@ -3772,7 +3772,7 @@ class TestV41PrefillCapability(unittest.TestCase):
 class TestV41PrefillAdmission(unittest.TestCase):
     def test_mixed_and_over_context_batches_are_rejected(self):
         backend = _low_ratio_backend()
-        backend.max_context_len = 10
+        backend.max_kv_len = 10
         mixed = SimpleNamespace(
             forward_mode=SimpleNamespace(is_mixed=lambda: True, is_idle=lambda: False),
             _original_forward_mode=None,
@@ -3796,7 +3796,7 @@ class TestV41PrefillAdmission(unittest.TestCase):
         ok = SimpleNamespace(
             forward_mode=SimpleNamespace(is_mixed=lambda: False, is_idle=lambda: False),
             _original_forward_mode=None,
-            seq_lens_cpu=torch.tensor([9], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([10], dtype=torch.int32),
         )
         self.assertTrue(backend.can_run_prefill_cuda_graph(ok))
         self.assertTrue(backend.vote_prefill_cuda_graph(ok))

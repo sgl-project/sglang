@@ -12,14 +12,16 @@ import atexit
 import ctypes
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from functools import cached_property
+from typing import Callable, Optional
 
 import torch
 from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import EngramPoolConfig
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
     get_exec,
@@ -127,6 +129,43 @@ class EngramOffloadManager:
             owner * self.rows_per_slot
             + table.block_offset // table.entry_bytes
             + ids % table.rows
+        )
+
+    @cached_property
+    def _fused_encode(self) -> Optional[Callable]:
+        try:
+            from sgl_kernel_npu.operators.embedding import engram_offload_encode
+        except ImportError:
+            return None
+        return engram_offload_encode
+
+    def encode_ids_into(
+        self,
+        ids: torch.Tensor,
+        table: EngramOffloadTable,
+        buffers: _OffloadForwardBuffers,
+    ) -> None:
+        if not (
+            envs.SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE.get()
+            and is_npu_arch35()
+            and ids.dtype == torch.int64
+            and self._fused_encode is not None
+        ):
+            # Layer IDs can be a strided [T, L, H] slice.
+            encoded = self.encode_ids(ids, table)
+            buffers.ids[: ids.numel()].view(ids.shape).copy_(encoded)
+            buffers.count.fill_(ids.numel())
+            return
+
+        self.prepare_owners(ids.device)
+        self._fused_encode(
+            ids,
+            self._owners,
+            buffers.ids,
+            buffers.count,
+            table_rows=table.rows,
+            rows_per_slot=self.rows_per_slot,
+            block_off=table.block_offset // table.entry_bytes,
         )
 
     def finish_load(self, layer_index: int) -> None:
@@ -523,6 +562,14 @@ class NpuEngramOffloadBackend:
         )
         return _OffloadForwardBuffers(count, self._table.entry_bytes, device)
 
+    @cached_property
+    def _fused_dequant(self) -> Optional[Callable]:
+        try:
+            from sgl_kernel_npu.operators.embedding import engram_offload_dequant
+        except ImportError:
+            return None
+        return engram_offload_dequant
+
     def gather(self, indices: torch.Tensor) -> torch.Tensor:
         """indices [T, n_hash_cols] -> bf16 [T, n_hash_cols, head_dim]."""
         assert self._finalized, "engram offload rows are not flushed yet"
@@ -559,10 +606,7 @@ class NpuEngramOffloadBackend:
                 ],
                 dim=0,
             )
-        # Layer IDs are a strided [T, L, H] slice; preserve [T, H] for copy_.
-        encoded = self._manager.encode_ids(indices, self._table)
-        buffers.ids[:count].view(indices.shape).copy_(encoded)
-        buffers.count.fill_(count)
+        self._manager.encode_ids_into(indices, self._table, buffers)
         ret = self._manager.entry_gather(
             buffers.staging,
             buffers.ids,
@@ -572,6 +616,31 @@ class NpuEngramOffloadBackend:
         if ret != 0:
             raise RuntimeError(f"[engram_offload] entry_gather failed with code {ret}")
         staged = buffers.staging[: count * self._table.entry_bytes]
+        if (
+            envs.SGLANG_ENABLE_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT.get()
+            and is_npu_arch35()
+            and self._code_dtype == torch.float8_e4m3fn
+            and self._table.entry_bytes == self._dim
+            and self._dim >= FP8_BLOCK_SIZE
+            and self._dim & (self._dim - 1) == 0
+            and indices.dtype == torch.int64
+            and self._scale is not None
+            and self._scale.is_contiguous()
+            and self._fused_dequant is not None
+        ):
+            out = torch.empty(
+                (num_tokens, num_cols, self._dim),
+                dtype=torch.bfloat16,
+                device=indices.device,
+            )
+            self._fused_dequant(
+                staged,
+                self._scale.view(torch.uint8),
+                indices,
+                out,
+                num_embed=self._scale.shape[0],
+            )
+            return out
         # A5 has no E8M0 cast; use the device-table path's byte decoder.
         rows = (
             staged.view(self._code_dtype)

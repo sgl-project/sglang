@@ -43,7 +43,8 @@ the runner's admission sends those batches to the eager path.
 from __future__ import annotations
 
 import abc
-from typing import TYPE_CHECKING, Dict, Optional, Self
+from functools import cached_property
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Self
 
 import torch
 
@@ -469,6 +470,14 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.index_page_tables = {}
         self.swa_shared_with_full = False
 
+    @cached_property
+    def _fused_window(self) -> Optional[Callable]:
+        try:
+            from sgl_kernel_npu.operators.indexer import fill_window_and_cmp_lengths
+        except ImportError:
+            return None
+        return fill_window_and_cmp_lengths
+
     def _allocate_fields(
         self, *, backend, seed: ForwardMetadata, context_len: int
     ) -> None:
@@ -584,24 +593,45 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 pos_dst=self.positions[ratio],
                 loc_dst=self.locs[ratio],
             )
-        backend._dsv41_fill_window_buffers(
-            positions=self.positions_token,
-            live_mask=self.live_mask,
-            indices=self.win_sparse_indices,
-            lengths=self.win_topk_length,
-        )
-        for ratio in self.ratios:
-            backend._dsv41_fill_cmp_lengths(
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if (
+            envs.SGLANG_ENABLE_NPU_DSV41_FUSED_PREFILL_WINDOW.get()
+            and self.positions_token.device.type == "npu"
+            and is_npu_arch35()
+            and self.win_sparse_indices.shape[-1] <= 1024
+            and all(ratio in (1, 2) for ratio in self.ratios)
+            and self._fused_window is not None
+        ):
+            self._fused_window(
                 positions=self.positions_token,
                 live_mask=self.live_mask,
-                dst=self.cmp_topk_length[ratio],
-                ratio=ratio,
+                win_indices=self.win_sparse_indices,
+                win_lengths=self.win_topk_length,
+                cmp_c1=self.cmp_topk_length.get(1),
+                cmp_c2=self.cmp_topk_length.get(2),
+                index_topk=int(backend._dsv4_index_topk),
             )
+        else:
+            backend._dsv41_fill_window_buffers(
+                positions=self.positions_token,
+                live_mask=self.live_mask,
+                indices=self.win_sparse_indices,
+                lengths=self.win_topk_length,
+            )
+            for ratio in self.ratios:
+                backend._dsv41_fill_cmp_lengths(
+                    positions=self.positions_token,
+                    live_mask=self.live_mask,
+                    dst=self.cmp_topk_length[ratio],
+                    ratio=ratio,
+                )
 
         _copy_table(self.full_block_table, live.block_tables, "full_block_table")
         if not self.swa_shared_with_full:
             _copy_table(self.swa_page_table, live.swa_page_table, "swa_page_table")
-        self._refresh_index_page_tables(backend)
+        self._refresh_index_page_tables(backend, live)
 
         _copy_1d(
             self.cycle_state_block_table,
@@ -626,7 +656,8 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         )
         self._copy_kernel_metadata(dispatch, strict=True)
 
-    def _refresh_index_page_tables(self, backend) -> None:
+    def _refresh_index_page_tables(self, backend, live: ForwardMetadata) -> None:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
         from sglang.srt.layers.attention.dsv4.metadata import (
             expand_index_page_table,
         )
@@ -635,12 +666,24 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         )
 
         for ratio, dst in self.index_page_tables.items():
-            expanded = expand_index_page_table(
-                self.full_block_table,
-                full_page_size=int(backend.page_size),
-                compress_ratio=ratio,
-                index_page_size=DSV41_INDEX_PAGE_SIZE,
+            # Reuse live metadata only when it covers the complete graph table.
+            expanded = (
+                getattr(live, f"c{ratio}_index_page_table", None)
+                if is_npu_arch35()
+                else None
             )
+            if (
+                expanded is None
+                or live.block_tables is None
+                or live.block_tables.shape != self.full_block_table.shape
+                or expanded.shape != dst.shape
+            ):
+                expanded = expand_index_page_table(
+                    self.full_block_table,
+                    full_page_size=int(backend.page_size),
+                    compress_ratio=ratio,
+                    index_page_size=DSV41_INDEX_PAGE_SIZE,
+                )
             _copy_table(dst, expanded, f"c{ratio}_index_page_table")
 
     def _fill_idle(self, backend) -> None:

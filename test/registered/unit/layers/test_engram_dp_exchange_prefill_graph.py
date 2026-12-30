@@ -24,6 +24,7 @@ def _make_embedding(lookup):
     # nn.Module.__setattr__ needs the module dicts; skip __init__ and set them.
     torch.nn.Module.__init__(emb)
     emb.lookup = lookup
+    emb._column_exchange_phase = None
     emb.dim = DIM
     return emb
 
