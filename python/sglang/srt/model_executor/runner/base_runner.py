@@ -369,14 +369,19 @@ class BaseRunner(ABC):
         ):
             schedule = get_schedule()
             limit = min(
-                512,
+                2048,
                 mr.model_config.context_len,
-                schedule.max_total_tokens or 512,
+                schedule.max_total_tokens or 2048,
                 max_prefill_buffer_tokens() or schedule.max_prefill_tokens,
             )
             # dual_gemm compiles per token count up to 16. Larger GEMMs change kernel at
-            # counts between the capture sizes, such as 33.
-            sizes = [*range(1, 65), *generate_prefill_cuda_graph_batch_sizes(limit)]
+            # counts between the capture sizes, such as 33. Qwen4 has other kernels
+            # above 1024 tokens, which one long run compiles.
+            sizes = [
+                *range(1, 65),
+                *generate_prefill_cuda_graph_batch_sizes(min(limit, 512)),
+                limit,
+            ]
             for n in sorted({ceil_align(n, align) for n in sizes}):
                 if n <= limit:
                     runs.append((ForwardMode.EXTEND, 1, n))
