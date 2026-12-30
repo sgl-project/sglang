@@ -1,4 +1,4 @@
-"""Top-k v2 plan and transforms under the B200 admission policy (sm_100)."""
+"""Top-k v2 plan and transforms under the Blackwell wave admission policy (sm_100, sm_103)."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ NONE = 0xFFFFFFFF  # cluster_threshold when no row goes to the pool
 
 
 def _has_b200_policy() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         return False
     from sglang.kernels.jit.utils.arch import _jit_cuda_version
     from sglang.kernels.jit.utils.occupancy import (
@@ -50,7 +50,8 @@ def _has_b200_policy() -> bool:
 
 
 requires_b200 = pytest.mark.skipif(
-    not _has_b200_policy(), reason="the B200 policy needs sm_100 with a C8 cluster pool"
+    not _has_b200_policy(),
+    reason="the wave policy needs sm_100 or sm_103 with a C8 cluster pool",
 )
 
 
@@ -84,7 +85,7 @@ def test_plan_static_threshold(static_threshold: int, expected) -> None:
 
 
 # Lengths per batch that move rows between Streaming and the pool: empty, partial
-# and full pools, the default-table fallback, and B200-only admission.
+# and full pools, the default-table fallback, and wave-only admission.
 GRAPH_SETS = {
     64: [
         _mix(64),
@@ -211,7 +212,7 @@ def test_b200_plan_graph_replay_cutoff_ties() -> None:
 @requires_b200
 @torch.inference_mode()
 def test_b200_admission_kpool_matches_streaming() -> None:
-    """GLM k-pool decode reads the same plan over pool lengths: the rows the B200
+    """GLM k-pool decode reads the same plan over pool lengths: the rows the wave
     admission pools select the same slots as when every row streams."""
     batch, pool_size, group_topk = 64, 4, 512
     lens = _mix(batch, (16, 65536), rest=8192)
@@ -250,8 +251,8 @@ def test_b200_admission_kpool_matches_streaming() -> None:
 @requires_b200
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_b200_topk_modes(mode: int) -> None:
-    """test_topk_v2's mode check on sm_100: the Blackwell small-batch cluster floor
-    and the B200 admission (64 x 131072) in every top-k mode."""
+    """test_topk_v2's mode check on sm_100 and sm_103: the Blackwell small-batch cluster floor
+    and the wave admission (64 x 131072) in every top-k mode."""
     with envs.SGLANG_TOPK_V2_MODE.override(mode):
         proc = subprocess.run(
             [sys.executable, test_topk_v2.__file__, "--mode-check"],

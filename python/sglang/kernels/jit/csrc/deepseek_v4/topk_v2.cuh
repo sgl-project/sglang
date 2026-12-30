@@ -671,11 +671,6 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
 #define SGL_TOPK_V2_MAX_C16_OCC1 0
 #endif
 
-#ifndef SGL_TOPK_V2_DEVICE_SM100
-// The device itself is sm_100; a family build compiles sm_103 as SGL_CUDA_ARCH 1000 too.
-#define SGL_TOPK_V2_DEVICE_SM100 0
-#endif
-
 constexpr uint32_t kNumPersistentClusters = SGL_TOPK_V2_MAX_C8_OCC2;
 constexpr uint32_t kMaxCluster16BatchSize = SGL_TOPK_V2_MAX_C16_OCC1;
 constexpr uint32_t kClusterMaxBatch = 512;
@@ -835,16 +830,14 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   struct Pair {
     uint32_t threshold;
     uint32_t max_batch_size;
-    uint32_t max_b200_batch_size = kNotCandidate;
+    uint32_t max_wave_batch_size = kNotCandidate;
   };
 #if SGL_ARCH_BLACKWELL_OR_GREATER
-  // B200 and B300 can report the same cluster count and share an sm_100 family build, so
-  // the B200-tuned third column is selected by the device (SGL_TOPK_V2_DEVICE_SM100).
   constexpr uint32_t N = kNumPersistentClusters;
-  constexpr bool kB200Policy = SGL_TOPK_V2_DEVICE_SM100 && N > 0;
+  constexpr bool kWavePolicy = N > 0;
   constexpr Pair kCandidates[] = {
-      // Tuned on B300 (second column) and B200 (third) with the exact paths. The B200 caps
-      // are in pool waves of N clusters: one wave, just past one, 1.5 and 2 waves, then 4.
+      // Tuned on B300 (second column) and B200 (third) with the exact paths. The third-column
+      // caps are in pool waves of N clusters: one wave, just past one, 1.5 and 2 waves, then 4.
       // The kReg4MaxSeqLen row is never chosen; it counts the rows that stream.
       {kReg4MaxSeqLen, kNotCandidate, kNotCandidate},
       {kPoolMinSeqLen, kNotCandidate, N - 1},
@@ -856,7 +849,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
       {229376, 99, 4 * N - 4},
   };
 #else  // tuned on H200
-  constexpr bool kB200Policy = false;
+  constexpr bool kWavePolicy = false;
   constexpr Pair kCandidates[] = {
       {65536, 30},
       {98304, 45},
@@ -867,17 +860,17 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   };
 #endif
   constexpr uint32_t kNumCandidates = std::size(kCandidates);
-  // The B200 batch window scales with the pool (64..128 at 33 clusters).
-  constexpr uint32_t kB200MinBatch = 2 * kNumPersistentClusters - 2;
-  constexpr uint32_t kB200MaxBatch = 4 * kNumPersistentClusters - 4;
-  // Rows before kFirstDefault only feed the B200 policy.
+  // The window starts at 64 rows: measured on B200, B300 (33 clusters) and GB300 (36).
+  constexpr uint32_t kWaveMinBatch = 64;
+  constexpr uint32_t kWaveMaxBatch = 4 * kNumPersistentClusters - 4;
+  // Rows before kFirstDefault only feed the wave policy.
   constexpr uint32_t kFirstDefault = [](const auto& candidates) {
     uint32_t j = 0;
     while (candidates[j].max_batch_size == kNotCandidate)
       ++j;
     return j;
   }(kCandidates);
-  static_assert(!kB200Policy || kCandidates[0].threshold == kReg4MaxSeqLen);
+  static_assert(!kWavePolicy || kCandidates[0].threshold == kReg4MaxSeqLen);
 
   __shared__ uint32_t s_counts[kNumCandidates];
   __shared__ uint32_t s_threshold;
@@ -891,8 +884,8 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
       s_count = UINT32_MAX;
     }
   } else {
-    const bool use_b200 = kB200Policy && batch_size >= kB200MinBatch && batch_size <= kB200MaxBatch;
-    const uint32_t first = use_b200 ? 0 : kFirstDefault;
+    const bool use_wave = kWavePolicy && batch_size >= kWaveMinBatch && batch_size <= kWaveMaxBatch;
+    const uint32_t first = use_wave ? 0 : kFirstDefault;
     if (tx < kNumCandidates) s_counts[tx] = 0;
     __syncthreads();
     for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
@@ -912,8 +905,8 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
 #else
       uint32_t chosen = kCandidates[kNumCandidates - 1].threshold;
 #endif
-      uint32_t accum = 0, chosen_count = 0, b200_chosen = UINT32_MAX, b200_admitted = 0;
-      bool fits = true, b200_fits = use_b200;
+      uint32_t accum = 0, chosen_count = 0, wave_chosen = UINT32_MAX, wave_admitted = 0;
+      bool fits = true, wave_fits = use_wave;
 #pragma unroll
       for (uint32_t i = 0; i < kNumCandidates; ++i) {
         const auto j = kNumCandidates - 1 - i;
@@ -921,25 +914,25 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
         const auto& c = kCandidates[j];
         accum += s_counts[j];  // # items with seq_len > kCandidates[j].threshold
         fits = fits && accum <= c.max_batch_size;
-        b200_fits = b200_fits && accum <= c.max_b200_batch_size;
+        wave_fits = wave_fits && accum <= c.max_wave_batch_size;
         if (j == kNumCandidates - 1) chosen_count = accum;  // rows past the Hopper fallback threshold
         if (fits && c.max_batch_size != kNotCandidate) {
           chosen = c.threshold;
           chosen_count = accum;
         }
-        if (b200_fits && c.max_b200_batch_size != kNotCandidate) {
-          b200_chosen = c.threshold;
-          b200_admitted = accum;
+        if (wave_fits && c.max_wave_batch_size != kNotCandidate) {
+          wave_chosen = c.threshold;
+          wave_admitted = accum;
         }
       }
-      // Measured on B200: pooling the medium rows only the B200 column admits is a loss while
+      // Measured on B200: pooling the medium rows only the wave column admits is a loss while
       // any row wider than kReg4MaxSeqLen still streams (accum counts them all). At the default
       // thresholds its caps only admit more long rows, a win whatever streams beside them; the
       // smaller threshold keeps a default admission its walk passed over.
-      if (use_b200 && (b200_chosen >= kCandidates[kFirstDefault].threshold || b200_admitted == accum) &&
-          b200_chosen < chosen) {
-        chosen = b200_chosen;
-        chosen_count = b200_admitted;
+      if (use_wave && (wave_chosen >= kCandidates[kFirstDefault].threshold || wave_admitted == accum) &&
+          wave_chosen < chosen) {
+        chosen = wave_chosen;
+        chosen_count = wave_admitted;
       }
       s_threshold = chosen;
       // No row past the chosen threshold: an empty pool, without the scans.
@@ -966,7 +959,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
   assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
   const bool pooled = seq_len > cluster_threshold;
-  // Rows the default table admits, beside the medium rows only the B200 column adds.
+  // Rows the default table admits, beside the medium rows only the wave column adds.
   const bool is_long = pooled && seq_len > kCandidates[kFirstDefault].threshold;
   const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled && !is_long);
   const uint32_t ballot_long = __ballot_sync(device::warp::kFullMask, is_long);

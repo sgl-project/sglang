@@ -572,7 +572,7 @@ def _mode_check() -> None:
             (4, 65536),
             (12, 40960),
             (34, 131076),
-            (64, 131072),  # on B200 the pool takes all 64 rows (B200 admission)
+            (64, 131072),  # on Blackwell the pool takes all 64 rows (wave admission)
             (1, 131072),  # ROCm: the split path
         ]:
             torch.manual_seed(_narrow_seed(dist, batch, seq))
