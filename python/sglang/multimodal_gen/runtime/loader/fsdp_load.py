@@ -810,9 +810,20 @@ def load_model_from_full_model_state_dict(
         custom_param_sd, reverse_param_names_mapping = preconverted_state_dict
 
     if stream is None:
-        # All ranks must process the same keys in the same order.
+        # All ranks must process the same keys in the same order. A source leaves the
+        # dict as it is read, so a parameter filled by a copy does not hold both.
+        # FP8 scales stay, since dequantization looks them up by name.
         entries = (
-            (name, custom_param_sd[name], None) for name in sorted(custom_param_sd)
+            (
+                name,
+                (
+                    custom_param_sd[name]
+                    if name.endswith(".weight_scale")
+                    else custom_param_sd.pop(name)
+                ),
+                None,
+            )
+            for name in sorted(custom_param_sd)
         )
 
     sharded_sd = {}

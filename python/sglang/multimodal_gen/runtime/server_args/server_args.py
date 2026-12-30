@@ -3043,9 +3043,10 @@ class ServerArgs(DisaggServerArgsMixin):
             action=StoreBoolean,
             default=ServerArgs.direct_gpu_weight_loading,
             help="Load the full unquantized DiT checkpoint state dict directly "
-            "onto GPU before assigning model parameters. This may reduce startup "
-            "time depending on the model, but temporarily requires checkpoint "
-            "weights and model weights to coexist on GPU. Disabled by default.",
+            "onto GPU before assigning model parameters. Compatible tensors become "
+            "the parameters, and the others are freed one by one as they are "
+            "converted. The effect on startup time depends on the model. Disabled "
+            "by default.",
         )
         parser.add_argument(
             "--cpu-offload-components",

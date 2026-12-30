@@ -358,6 +358,38 @@ class TestDeviceTensorCastAsRead(unittest.TestCase):
             {tensor.dtype for tensor in state_dict.values()}, {torch.bfloat16}
         )
 
+    def test_a_copied_source_is_released_before_the_next_copy(self):
+        sources: list[weakref.ref] = []
+        alive_at_each_copy: list[int] = []
+
+        def copy_weight(param, loaded_weight):
+            alive_at_each_copy.append(sum(ref() is not None for ref in sources))
+            param.data.copy_(loaded_weight)
+
+        model = _UniformDtypeModel()
+        for name in ("a", "b", "c"):
+            param = nn.Parameter(torch.empty(4, device="meta"))
+            param.weight_loader = copy_weight
+            model.register_parameter(name, param)
+
+        def read():
+            for index, name in enumerate(("a", "b", "c")):
+                tensor = torch.full((4,), float(index))
+                sources.append(weakref.ref(tensor))
+                yield name, tensor
+
+        fsdp_load.load_model_from_full_model_state_dict(
+            model,
+            read(),
+            checkpoint_load_device=torch.device("cpu"),
+            param_dtype=torch.float32,
+            strict=True,
+            param_names_mapping=fsdp_load.get_param_names_mapping({}),
+        )
+
+        self.assertEqual(alive_at_each_copy, [3, 2, 1])
+        self.assertEqual([param[0].item() for param in model.parameters()], [0, 1, 2])
+
     def test_host_quantized_and_unknown_tensors_are_left_alone(self):
         cast = fsdp_load._cast_device_tensor_as_read(
             {
