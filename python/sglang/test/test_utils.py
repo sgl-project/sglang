@@ -1637,7 +1637,7 @@ def run_bench_server_batch(
     try:
         return run_benchmark(server_args=server_args, bench_args=bench_args)
     finally:
-        kill_process_tree(process.pid)
+        terminate_and_kill_process_tree(process)
 
 
 def lcs(X, Y):

@@ -196,6 +196,16 @@ def draft_kv_ring_rows_per_req(
     return -(-span // dcp_size) + 1
 
 
+def draft_kv_ring_holds_whole_heads(pool, draft_model_config) -> bool:
+    """Whether each rank's draft KV rows hold every KV head of the draft, as with
+    a single-KV-head draft at any TP size. Such rows are the same on every rank,
+    so PD can send them between different attention TP sizes unsliced."""
+    head_num = getattr(pool, "head_num", None)
+    return head_num is not None and head_num == int(
+        draft_model_config.get_total_num_kv_heads()
+    )
+
+
 def draft_kv_ring_paged_rows_per_req(
     *, window_left: int, block_size: int, page_size: int
 ) -> int:
@@ -245,6 +255,60 @@ def draft_kv_ring_pool_rows_from_config(
     )
 
 
+def draft_kv_ring_overhead_bytes(
+    draft_runner,
+    *,
+    draft_parallel_layout=None,
+    req_to_token_rows: int,
+) -> int:
+    """Fixed bytes of a per-request draft KV ring charged against the target KV budget."""
+    if draft_runner is None or not get_spec().speculative_dflash_draft_kv_ring:
+        return 0
+    from sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers import (
+        draft_loc_space_scale,
+    )
+    from sglang.srt.speculative.dflash_utils import dflash_draft_cell_size_per_token
+
+    attn_tp_size = (
+        draft_parallel_layout.attn_tp_size
+        if draft_parallel_layout is not None
+        else get_parallel().attn_tp_size
+    )
+    draft_model_config = draft_runner.model_config
+    draft_num_layers = int(draft_runner.layer_info.num_effective_layers)
+    cell_size = dflash_draft_cell_size_per_token(
+        draft_model_config=draft_model_config,
+        draft_num_layers=draft_num_layers,
+        draft_kv_cache_dtype=draft_runner.kv_cache_dtype,
+        tp_size=attn_tp_size,
+    )
+    if cell_size <= 0:
+        return 0
+    loc_scale = (
+        draft_loc_space_scale(
+            hf_config=draft_model_config.hf_config,
+            use_mla_backend=True,
+            dcp_size=get_parallel().attn_dcp_size,
+        )
+        if draft_runner.use_mla_backend
+        else 1
+    )
+    page_size = get_schedule().page_size * loc_scale
+    rows = draft_kv_ring_pool_rows_from_config(
+        draft_model_config.hf_config,
+        req_to_token_rows=req_to_token_rows,
+        page_size=page_size,
+    )
+    # The pool adds one padding page.
+    ring_bytes = (rows + page_size) * cell_size
+    logger.info(
+        "Draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+        rows,
+        ring_bytes / (1 << 30),
+    )
+    return ring_bytes
+
+
 class DFlashDraftKVRing:
     def __init__(
         self,
@@ -257,8 +321,11 @@ class DFlashDraftKVRing:
         dcp_rank: int,
         pool,
         page_size: Optional[int] = None,
+        whole_heads: bool = False,
     ):
         self.rows_per_req = rows_per_req
+        # Every rank's rows hold all the draft's KV heads (draft_kv_ring_holds_whole_heads).
+        self.whole_heads = whole_heads
         self.dcp_size = dcp_size
         self.window_left = window_left
         self.dcp_rank = dcp_rank
