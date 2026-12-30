@@ -250,9 +250,10 @@ class TestTryDcpPack(CustomTestCase):
         src = np.array([1, 5, 9, 13], dtype=np.int64)
         pack_offset = 4 * item_len
         mgr = object.__new__(NixlKVManager)
+        mgr.dcp_size = 2
         mgr.kv_args = SimpleNamespace(kv_data_ptrs=[kv.data_ptr()], num_draft_entries=0)
         dst = SimpleNamespace(
-            layout=nixl_peer_layout(dcp_rank=1, dcp_size=2),
+            layout=nixl_peer_layout(dcp_rank=3, dcp_size=4),
             dcp_token_item_lens=[item_len],
         )
         with (
@@ -265,7 +266,7 @@ class TestTryDcpPack(CustomTestCase):
             ) as copy_mock,
         ):
             packed = mgr._pack_dcp_rank_once(buf, dst, src, {})
-            dst.layout = nixl_peer_layout(dcp_rank=1, dcp_size=4)
+            dst.layout = nixl_peer_layout(dcp_rank=3, dcp_size=8)
             overflow = mgr._pack_dcp_rank_once(buf, dst, src, {})
 
         self.assertIsNone(overflow)

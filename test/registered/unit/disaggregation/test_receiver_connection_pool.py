@@ -116,6 +116,7 @@ def _fetching_receiver(connection_pool):
     receiver.prefill_info = PrefillServerInfo(
         attn_tp_size=1,
         attn_cp_size=1,
+        attn_dcp_size=1,
         dp_size=1,
         pp_size=1,
         page_size=None,

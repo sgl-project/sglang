@@ -6,6 +6,7 @@ from typing import List, Optional, Tuple
 
 import msgspec
 
+from sglang.srt.disaggregation.common.dcp.topology import PeerRoles
 from sglang.srt.disaggregation.common.peer import Peer, PeerLayout
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys
 from sglang.srt.disaggregation.nixl.transport import NixlRemoteBuffers
@@ -46,6 +47,7 @@ class NixlPeer(Peer, frozen=True, eq=False):
     keys: BufferKeys
     # Parallel to keys.state; False where the decode left a tensor unregistered.
     state_registered: Tuple[Tuple[bool, ...], ...]
+    dcp_roles: PeerRoles | None = None
     dcp_dst_region_indices: Optional[List[int]] = None
     dst_homogeneous_mem_kind: Optional[str] = None
     kv_xfer_segments: Optional[List[KVXferPreparedSegment]] = None

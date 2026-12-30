@@ -156,6 +156,7 @@ class TestNixlAbortNotification(
         manager.kv_args = SimpleNamespace(
             kv_data_ptrs=[0x1000, 0x1100] if dcp else [0x1000],
             num_draft_entries=int(dcp),
+            draft_rows_dcp_collapsed=False,
             page_size=4,
             kv_data_lens=[64, 64] if dcp else [64],
             kv_item_lens=[16, 16] if dcp else [16],

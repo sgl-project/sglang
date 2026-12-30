@@ -24,10 +24,6 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.common.dcp.plan import (
-    build_dcp_token_transfer_plan,
-    dcp_pack_windows,
-)
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG
 from sglang.srt.disaggregation.common.messages import (
@@ -1342,7 +1338,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return peer
         decode_only_spec_dec = n_dst > n_src
 
-        if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
+        if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank, peer.dcp_roles):
             dst_indices = resolve_dcp_dst_entry_indices(
                 self.kv_args.kv_layer_ids,
                 layout.kv_layer_ids,
@@ -1679,6 +1675,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
                         # One rank per decode slot writes the aux row.
                         if self._is_aux_writer(
+                            roles=peer.dcp_roles,
                             dst_tp_rank=peer.layout.tp_rank,
                             dst_attn_tp_size=peer.layout.attn_tp_size,
                         ):
@@ -1856,9 +1853,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     f"NIXL DSA KV format mismatch: prefill={src_format}, decode={dst_format}"
                 )
             is_mla = self.is_mla_backend or self.is_hybrid_mla_backend
-            if not self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank) and (
-                is_mla or self.attn_tp_size == layout.attn_tp_size
-            ):
+            if not self.requires_dcp_relayout(
+                layout.dcp_size, layout.dcp_rank, self._dcp_roles(layout)
+            ) and (is_mla or self.attn_tp_size == layout.attn_tp_size):
                 src = self.kv_args.kv_item_lens
                 indices = self._build_transfer_dst_indices(
                     layout=layout,
@@ -1903,7 +1900,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
     def _import_peer(self, registration: KVArgsRegisterInfo) -> NixlPeer:
         layout = registration.layout
-        if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
+        roles = self._dcp_roles(layout)
+        if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank, roles):
             self._init_dcp_pack_buffers_once(layout.dcp_size)
         remote = self.transport.import_buffers(
             registration.desc, registration.export_keys
@@ -1914,6 +1912,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             remote=remote,
             layout_rejection=None,
             layout=layout,
+            dcp_roles=roles,
             dcp_token_item_lens=None,
             keys=registration.keys,
             state_registered=registration.state_registered,
@@ -2253,35 +2252,30 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         worker_index: int,
     ) -> None:
         """Pack each DCP rank once per window and send it to all matching peers."""
-        if kv_chunk.num_kv_tokens is None:
-            raise ValueError("PD DCP transfer requires num_kv_tokens")
         pack_buffer = (
             self._dcp_pack_buffers[worker_index]
             if self._dcp_pack_buffers
             and not self._dcp_pack_buffers[worker_index].nixl_poisoned
             else None
         )
-        windows = dcp_pack_windows(
-            kv_chunk.index_slice.start or 0,
-            kv_chunk.num_kv_tokens,
-            page_size=self.kv_args.page_size,
-            max_tokens=self._dcp_pack_max_tokens,
-        )
+        windows = self._dcp_pack_windows(kv_chunk)
         for pages, src_page_offset, num_kv_tokens in windows:
             packed_source_by_dcp_rank = {}
             for peer, req in dcp_reqs:
                 layout = peer.layout
-                plan = build_dcp_token_transfer_plan(
+                plan = self._build_dcp_plan(
                     kv_chunk.prefill_kv_indices[pages],
                     req.dst_kv_indices,
-                    physical_page_size=self.kv_args.page_size,
-                    dcp_size=layout.dcp_size,
-                    dcp_rank=layout.dcp_rank,
+                    dst_dcp_size=layout.dcp_size,
+                    dst_dcp_rank=layout.dcp_rank,
+                    roles=peer.dcp_roles,
                     src_page_offset=src_page_offset,
                     decode_prefix_len=req.decode_prefix_len or 0,
                     num_kv_tokens=num_kv_tokens,
                     draft_rows_collapsed=layout.draft_rows_dcp_collapsed,
                 )
+                if plan.empty():
+                    continue
                 packed_src = self._pack_dcp_rank_once(
                     pack_buffer,
                     peer,
@@ -2303,24 +2297,26 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         so they reuse one packed source while sending to distinct destination GPUs.
         """
         rank = peer.layout.dcp_rank
+        if pack_buffer is None or src_token_indices.size == 0:
+            return None
         if rank in packed_source_by_dcp_rank:
             return packed_source_by_dcp_rank[rank]
-        if pack_buffer is None or src_token_indices.size == 0:
-            packed_source_by_dcp_rank[rank] = None
-            return None
 
         from sglang.srt.disaggregation.common.dcp.pack import try_pack_dcp_src
 
         token_item_lens = peer.dcp_token_item_lens
         assert token_item_lens is not None
         num_target = len(self.kv_args.kv_data_ptrs) - self.kv_args.num_draft_entries
-        rank_stride = pack_buffer.get_size() // peer.layout.dcp_size
+        region = rank // self.dcp_size
+        rank_stride = pack_buffer.get_size() // max(
+            1, peer.layout.dcp_size // self.dcp_size
+        )
         packed_source_by_dcp_rank[rank] = try_pack_dcp_src(
             pack_buffer=pack_buffer,
             kv_data_ptrs=self.kv_args.kv_data_ptrs[:num_target],
             src_token_indices=src_token_indices,
             token_item_lens=token_item_lens[:num_target],
-            pack_offset_bytes=rank * rank_stride,
+            pack_offset_bytes=region * rank_stride,
             pack_capacity_bytes=rank_stride,
         )
         return packed_source_by_dcp_rank[rank]
@@ -2994,6 +2990,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 local_tp_rank_in_group=local_tp_rank_in_group,
                 conv_shard_groups=conv_shard_groups,
             )
+            if not blocks:
+                continue
             copies.append(
                 Copy(
                     src=src_keys[i],
@@ -3004,7 +3002,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                 )
             )
-        self._transfer_copies(peer, copies)
+        if copies:
+            self._transfer_copies(peer, copies)
 
     def _send_swa_state_slice(
         self,
@@ -3148,6 +3147,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_keys = _nth(peer.keys.state, i)
 
             if st == StateType.MAMBA:
+                if peer.dcp_roles and not peer.dcp_roles.sends_state:
+                    continue
                 if self.state_tp_size != decode_tp_size:
                     if 0 in src_dims:
                         raise RuntimeError(
@@ -3187,6 +3188,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         dst_keys=dst_keys,
                     )
             elif st == StateType.DSA_TAIL:
+                if peer.dcp_roles and not peer.dcp_roles.sends_replicated_state:
+                    continue
                 self._send_slot_state(
                     peer,
                     src_lens,
@@ -3201,6 +3204,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 StateType.CORRECTOR_RING,
                 StateType.REQUEST_ROW,
             ):
+                if peer.dcp_roles and not self._should_send_dcp_replicated_state(
+                    st, peer.dcp_roles
+                ):
+                    continue
                 # PP stages without the draft register empty components.
                 if not src_ptrs or not dst_keys:
                     continue

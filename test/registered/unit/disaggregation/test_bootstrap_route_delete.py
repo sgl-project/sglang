@@ -79,6 +79,7 @@ def row(dp_rank, rank_port, **more):
         attn_tp_size=1,
         attn_tp_rank=0,
         attn_cp_size=1,
+        attn_dcp_size=1,
         attn_cp_rank=0,
         attn_dp_size=2,
         attn_dp_rank=dp_rank,
