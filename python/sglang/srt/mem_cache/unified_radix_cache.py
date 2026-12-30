@@ -3929,27 +3929,26 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
 
         storage_hit_count = 0
-        if not self.cache_controller.prefetch_rate_limited():
-            operation = PrefetchOperation(
-                CacheRequestHandle("__storage_hit_query__", 0),
-                prefetch_key,
-                last_hash,
-                prefix_keys,
-                storage_read_metadata=self._storage_read_metadata(
-                    kv_hints,
+        try:
+            if not self.cache_controller.prefetch_rate_limited():
+                operation = PrefetchOperation(
+                    CacheRequestHandle("__storage_hit_query__", 0),
                     prefetch_key,
-                    matched_prefix_tokens,
                     last_hash,
-                    media_identity,
-                ),
-            )
-            try:
+                    prefix_keys,
+                    storage_read_metadata=self._storage_read_metadata(
+                        kv_hints,
+                        prefetch_key,
+                        matched_prefix_tokens,
+                        last_hash,
+                        media_identity,
+                    ),
+                )
                 _, storage_hit_count = self.cache_controller._storage_hit_query(
                     operation
                 )
-            except Exception as e:
-                logger.warning("HiCache storage hit query failed: %s", e)
-                storage_hit_count = 0
+        except Exception as e:
+            logger.warning("HiCache storage hit query failed: %s", e)
         storage_hit_count_tensor = torch.tensor(storage_hit_count, dtype=torch.int)
         self._all_reduce_attn_groups(
             storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
@@ -4006,6 +4005,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         local_ready = 1
+        storage_read_metadata = None
         rate_limited = False
         anchor_lock_params = None
         handed_off = False
@@ -4077,13 +4077,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
         try:
             if local_ready == 1:
-                # Buffer mode holds no tree state during the fetch: buffers are
-                # operation-owned, so the anchor needs no pin.
-                if not buffer_mode:
-                    anchor_lock_params = self.inc_host_lock_ref(
-                        last_host_node_id
-                    ).to_dec_params()
                 try:
+                    # Buffer mode holds no tree state during the fetch: buffers are
+                    # operation-owned, so the anchor needs no pin.
+                    if not buffer_mode:
+                        anchor_lock_params = self.inc_host_lock_ref(
+                            last_host_node_id
+                        ).to_dec_params()
                     for ct in self.tree_components:
                         if ct == BASE_COMPONENT_TYPE:
                             continue
@@ -4127,6 +4127,14 @@ class UnifiedRadixCache(BasePrefixCache):
                     )
                     aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
                     aux_xfers.extend(sidecar_xfers)
+                    # Bind the namespace before any rank queues the read.
+                    storage_read_metadata = self._storage_read_metadata(
+                        kv_hints,
+                        prefetch_key,
+                        matched_prefix_tokens,
+                        last_hash,
+                        media_identity,
+                    )
                 except Exception as e:
                     logger.warning(
                         "HiCache prefetch preparation failed for rid=%s: %s",
@@ -4136,17 +4144,15 @@ class UnifiedRadixCache(BasePrefixCache):
                     local_ready = 0
 
             if has_collectives:
-                # Reduce readiness, rate-limit decline, wait expiration, and
-                # ticket decision (distinguishing None / False / True) across
-                # intra-stage ranks so submit_prefetch and
-                # storage_prefetch_retries stay 100% identical on every rank.
+                # A retry re-enters collectives. Only retry if every rank was
+                # ready or rate limited. Preserve None vs False on a prior ticket.
                 sub_has_bool = (
                     submission is not None and submission.decision is not None
                 )
                 sync_vec = torch.tensor(
                     [
                         local_ready,
-                        -int(rate_limited),
+                        int(local_ready or rate_limited),
                         -int(wait_expired),
                         -int(submission is not None),
                         -int(sub_has_bool),
@@ -4156,7 +4162,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
                 self._all_reduce_attn_groups(sync_vec, torch.distributed.ReduceOp.MIN)
                 agreed_ready = int(sync_vec[0].item())
-                agreed_rate_limited = int(-sync_vec[1].item()) == 1
+                can_retry = bool(sync_vec[1].item())
                 any_wait_expired = int(-sync_vec[2].item()) == 1
                 any_submission = int(-sync_vec[3].item()) == 1
                 any_sub_bool = int(-sync_vec[4].item()) == 1
@@ -4167,10 +4173,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     return agreed_sub_bool if any_sub_bool else None
             else:
                 agreed_ready = local_ready
-                agreed_rate_limited = rate_limited
+                can_retry = rate_limited
 
             if agreed_ready == 0:
-                if agreed_rate_limited:
+                if can_retry:
                     # Paced: the limiter clears as transfers finish, not on the next pass.
                     self.storage_prefetch_retries.poll_miss(req_id, storage_hit_end)
                 return
@@ -4198,13 +4204,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 aux_xfers or None,
                 assume_stored=assume_stored,
                 media_identity=media_identity,
-                storage_read_metadata=self._storage_read_metadata(
-                    kv_hints,
-                    prefetch_key,
-                    matched_prefix_tokens,
-                    last_hash,
-                    media_identity,
-                ),
+                storage_read_metadata=storage_read_metadata,
                 **event_kwargs,
             )
             operation = submission.operation

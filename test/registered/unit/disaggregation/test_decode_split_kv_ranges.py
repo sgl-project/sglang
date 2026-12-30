@@ -27,6 +27,8 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
+from sglang.srt.disaggregation.decode_kv_ranges import DecodeRestoreLimits
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import (
     CacheOperation,
@@ -49,7 +51,6 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import match_kv_cache, release_kv_cache
-from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -239,25 +240,65 @@ class _SplitKVFixtureMixin:
             sampling_params=SamplingParams(max_new_tokens=8),
         )
 
-    def _make_prealloc_queue(self):
-        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        pq.req_to_token_pool = self.pool
-        pq.token_to_kv_pool_allocator = self.allocator
-        pq.token_to_kv_pool = None
-        pq.tree_cache = self.cache
-        pq.scheduler = SimpleNamespace(
+    def _make_prealloc_queue(self, cache=None):
+        cache = self.cache if cache is None else cache
+        allocator = cache.token_to_kv_pool_allocator
+        scheduler = SimpleNamespace(
             enable_decode_hicache=True,
             enable_hisparse=False,
+            hisparse_coordinator=None,
             tp_worker=SimpleNamespace(is_hybrid_swa=False),
+            random_seed=0,
+            device_module=SimpleNamespace(is_available=lambda: False),
         )
-        pq.preallocator = DecodePreallocator(
-            pq.req_to_token_pool,
-            pq.token_to_kv_pool_allocator,
-            reserve=0,
-            tree_cache=pq.tree_cache,
-            bind_window_tails=False,
-        )
-        return pq
+        with (
+            get_context().override_server_args(disaggregation_enable_kv_checksum=False),
+            get_parallel().override(
+                attn_tp_group=SimpleNamespace(cpu_group=None),
+                tp_rank=0,
+                pp_rank=0,
+                attn_tp_rank=0,
+            ),
+            patch.object(DecodePreallocQueue, "_init_kv_manager", return_value=None),
+            patch(
+                "sglang.srt.disaggregation.decode.binds_window_tails",
+                return_value=False,
+            ),
+        ):
+            return DecodePreallocQueue(
+                req_to_token_pool=cache.req_to_token_pool,
+                token_to_kv_pool_allocator=allocator,
+                draft_token_to_kv_pool=None,
+                req_to_metadata_buffer_idx_allocator=None,
+                metadata_buffers=None,
+                scheduler=scheduler,
+                request_retirer=None,
+                transfer_queue=SimpleNamespace(enable_staging=False),
+                tree_cache=cache,
+                gpu_id=0,
+                bootstrap_port=0,
+                max_total_num_tokens=allocator.size,
+                num_reserved_decode_tokens=0,
+                transfer_backend=TransferBackend.FAKE,
+                draft_kv_ring=None,
+            )
+
+    def _make_transfer_queue(self, group=None, scheduler=None):
+        if scheduler is None:
+            scheduler = SimpleNamespace(enable_decode_hicache=True)
+        scheduler.spec_algorithm = None
+        scheduler.feed_watchdog = MagicMock()
+        with get_parallel().override(
+            attn_tp_group=SimpleNamespace(cpu_group=group),
+            tp_rank=0,
+        ):
+            return DecodeTransferQueue(
+                req_to_metadata_buffer_idx_allocator=SimpleNamespace(free=MagicMock()),
+                metadata_buffers=None,
+                scheduler=scheduler,
+                request_retirer=None,
+                tree_cache=self.cache,
+            )
 
 
 class TestDisjointKVRangeSplitting(_SplitKVFixtureMixin, CustomTestCase):
@@ -306,14 +347,18 @@ class TestDisjointKVRangeSplitting(_SplitKVFixtureMixin, CustomTestCase):
                     patch.object(self.cache, "get_last_hash_value", return_value="h"),
                     patch.object(
                         self.cache, "query_storage_hit_length", return_value=256
-                    ),
+                    ) as query,
                 ):
                     pm = self.queue._build_decode_prefix_match(
                         req, result, fill_len=640, align_size=128
                     )
                 self.assertEqual(pm.l1_prefix_len, 128)
                 self.assertEqual(pm.available_l2_host_hit_length, 128)
-                self.assertEqual(pm.available_l3_storage_hit_length, 256)
+                self.assertEqual(
+                    pm.available_l3_storage_hit_length, 256 if ratio else 0
+                )
+                if not ratio:
+                    query.assert_not_called()
                 self.assertEqual(pm.l2_host_hit_length, exp_l2)
                 self.assertEqual(pm.l3_storage_hit_length, exp_l3)
                 self.assertEqual(pm.decode_prefix_len, exp_prefix)
@@ -442,24 +487,7 @@ class TestDisjointKVRangeSplitting(_SplitKVFixtureMixin, CustomTestCase):
         paged_cache.writing_check()
         paged_cache.evict(EvictParams(num_tokens=256))
 
-        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        pq.req_to_token_pool = paged_pool
-        pq.token_to_kv_pool_allocator = paged_alloc
-        pq.token_to_kv_pool = None
-        pq.tree_cache = paged_cache
-        pq.scheduler = SimpleNamespace(
-            enable_decode_hicache=True,
-            enable_hisparse=False,
-            tp_worker=SimpleNamespace(is_hybrid_swa=False),
-        )
-        pq.preallocator = DecodePreallocator(
-            pq.req_to_token_pool,
-            pq.token_to_kv_pool_allocator,
-            reserve=0,
-            tree_cache=pq.tree_cache,
-            bind_window_tails=False,
-        )
-
+        pq = self._make_prealloc_queue(paged_cache)
         req = self._make_req(rid="dcp-prealloc", length=512)
         with (
             get_parallel().override(attn_dcp_size=2),
@@ -476,66 +504,25 @@ class TestDisjointKVRangeSplitting(_SplitKVFixtureMixin, CustomTestCase):
         paged_cache.sanity_check()
         self.cache.sanity_check()
 
-    def test_prefetch_and_load_back_threshold_clamping_and_contiguity_check(self):
-        self._init_fixture(page_size=64, load_back_threshold=128)
-        self._seed_l1_and_l2(l1_len=64, l1_plus_l2_len=192)
-        self.cache.enable_storage = True
-        self.cache.prefetch_threshold = 128
-
-        req = self._make_req(rid="thresh", length=512)
-        # 1) selected_l3 below prefetch_threshold -> dropped; remaining l2 below
-        #    load_back_threshold -> both dropped to (0, 0).
-        l2, l3 = self.queue._select_decode_restore_span(
-            req,
-            l1_prefix_len=0,
-            l2_host_hit_length=64,
-            l3_storage_hit_length=64,
-            fill_len=512,
-            align_size=64,
-        )
-        self.assertEqual((l2, l3), (0, 0))
-
-        # 2) selected_l3 dropped, remaining l2 misaligned to align_size=128 ->
-        #    re-aligned down to 0 even when load_back_threshold is small.
-        self.cache.load_back_threshold = 10
-        l2, l3 = self.queue._select_decode_restore_span(
-            req,
-            l1_prefix_len=0,
-            l2_host_hit_length=64,
-            l3_storage_hit_length=64,
-            fill_len=512,
-            align_size=128,
-        )
-        self.assertEqual((l2, l3), (0, 0))
-
-        # 3) selected_l3 dropped, remaining l2 >= load_back_threshold and aligned -> kept.
-        l2, l3 = self.queue._select_decode_restore_span(
-            req,
-            l1_prefix_len=0,
-            l2_host_hit_length=128,
-            l3_storage_hit_length=64,
-            fill_len=512,
-            align_size=64,
-        )
-        self.assertEqual((l2, l3), (128, 0))
-
-        # 4) A custom override returning a non-contiguous span (hole in L2) is rejected.
-        class _BadSelectorQueue(_QueueHarness):
-            def _select_decode_restore_span(self, req, **kwargs):
-                return (64, 128)  # skips part of avail_l2=128 while taking L3
-
-        bad_q = _BadSelectorQueue(self.cache)
-        result = match_kv_cache(req, self.cache, req.origin_input_ids)
-        req.lock = self.cache.lock(result.last_device_node)
-        with (
-            patch.object(self.cache, "is_backuped", return_value=True),
-            patch.object(self.cache, "get_last_hash_value", return_value="h"),
-            patch.object(self.cache, "query_storage_hit_length", return_value=128),
+    def test_l3_requires_full_pages_and_an_aligned_loadable_prefix(self):
+        for available_l2, page, align, threshold, target, expected in (
+            (64, 64, 64, 128, 128, (0, 0)),
+            (64, 64, 128, 10, 128, (0, 0)),
+            (64, 128, 256, 10, 256, (0, 0)),
+            (128, 64, 64, 10, 192, (128, 0)),
+            (128, 64, 64, 10, 256, (128, 128)),
         ):
-            with self.assertRaises(ValueError):
-                bad_q._build_decode_prefix_match(req, result, fill_len=512)
-        self.cache.unlock(req.lock)
-        self.cache.sanity_check()
+            with self.subTest(available_l2=available_l2, align=align, target=target):
+                limits = DecodeRestoreLimits(
+                    l1_prefix_len=0,
+                    available_l2=available_l2,
+                    available_l3=256,
+                    page_size=page,
+                    align_size=align,
+                    prefetch_threshold=128,
+                    load_back_threshold=threshold,
+                )
+                self.assertEqual(limits.split(target), expected)
 
     def test_mamba_single_writer_and_checkpoint_boundary_alignment(self):
         self._init_fixture(page_size=64, load_back_threshold=10)
@@ -1035,11 +1022,8 @@ class TestFailedReadIsolation(_RestoreFixture):
         )
 
         # DecodeTransferQueue.publish_pending_metadata must not publish after restore failure.
-        tq = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        tq.queue = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
+        tq = self._make_transfer_queue()
         move([dr], tq.queue)
-        tq.gloo_group = object()
-        tq.scheduler = SimpleNamespace(enable_decode_hicache=True)
         with patch(
             "sglang.srt.disaggregation.decode.all_reduce_flags",
             side_effect=lambda flags, group, op: flags,
@@ -1186,25 +1170,14 @@ class TestFailedReadIsolation(_RestoreFixture):
             prefix_match=pm,
         )
 
-        # Build a minimal DecodeTransferQueue wired to real release_kv_cache.
-        tq = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        tq.queue = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda x: x.req)
-        tq._deferred_releases = IndexedReqList(
-            ListKind.PD_RELEASING, req_of=lambda x: x[0].req
-        )
+        tq = self._make_transfer_queue()
         move([dr], tq.queue)
-        tq.gloo_group = object()
-        tq.tp_rank = 0
-        tq.tree_cache = self.cache
-        tq.enable_staging = False
-        tq.enable_host_receive = False
         tq.enable_deferred_kv_release = True
         tq.deferred_kv_release_timeout = 30.0
         tq.metadata_buffers = SimpleNamespace(
             bootstrap_room=torch.zeros((4, 1), dtype=torch.int64),
             clear_slot=MagicMock(),
         )
-        tq.req_to_metadata_buffer_idx_allocator = SimpleNamespace(free=MagicMock())
         tq._unregister_staging_room = MagicMock()
 
         released_checkpoints = []
@@ -1722,40 +1695,19 @@ class TestFailedReadIsolation(_RestoreFixture):
             self.queue._clean_hicache_prefetch_resources(dr_ok)
             self.cache.unlock(req_ok.lock)
 
-    def test_ongoing_load_back_three_tuple_upstream_stub_compatibility(self):
-        """Mirror test_hicache_load_back_timing.py's minimal 3-tuple stub on CPU."""
-        from sglang.srt.managers.cache_controller import HiCacheAck
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-
-        ack = HiCacheAck(
-            start_event=_Event(done=True),
-            finish_event=_Event(done=True),
-            node_ids=[1, 2],
-            num_tokens=256,
-            timing_enabled=False,
-            num_tokens_by_pool={"kv": 256},
-        )
-        stub = object.__new__(UnifiedRadixCache)
-        stub.components = {}
-        stub.cache_controller = SimpleNamespace(ack_load_queue=[ack])
-        stub.ongoing_load_back = {
-            node_id: (object(), None, None) for node_id in ack.node_ids
-        }
-        stub.buffer_pipeline = None
-        stub.tree_core = SimpleNamespace(
-            write_back_duplicate_reclaim_digest=0, finish_load_back=MagicMock()
-        )
-        stub.dec_lock_ref = MagicMock()
-        stub.dec_host_lock_ref = MagicMock()
-        stub.metrics_collector = MagicMock()
-        stub.pp_rank = 0
-        stub._all_reduce = MagicMock()
-
-        stub.loading_check()
-        self.assertEqual(stub.cache_controller.ack_load_queue, [])
-        self.assertEqual(stub.ongoing_load_back, {})
-        self.assertEqual(stub.dec_lock_ref.call_count, 2)
-        self.assertEqual(stub.dec_host_lock_ref.call_count, 2)
+    def test_loading_check_retires_three_field_receipts(self):
+        self._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=256)
+        dr, _ = self._prealloc_split_req(0, ratio=1.0, length=384)
+        self.queue._process_hicache_local_restores([dr])
+        self.assertTrue(self.cache.ongoing_load_back)
+        for node_id, receipt in self.cache.ongoing_load_back.items():
+            self.cache.ongoing_load_back[node_id] = tuple(receipt)
+        self._complete_dma()
+        self.assertFalse(self.controller.ack_load_queue)
+        self.assertFalse(self.cache.ongoing_load_back)
+        self.queue._clean_hicache_prefetch_resources(dr)
+        self.cache.unlock(dr.req.lock)
+        self.cache.sanity_check()
 
 
 if __name__ == "__main__":

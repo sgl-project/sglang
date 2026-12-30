@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -13,6 +12,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.decode_kv_ranges import DecodeRestoreLimits
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
@@ -26,6 +26,8 @@ from sglang.srt.mem_cache.common import _req_radix_key
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode import DecodeRequest
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
 
@@ -92,42 +94,6 @@ class HiCacheRestoreResult(Enum):
 def _bigram_boundary_tokens(tree_cache) -> int:
     # An EAGLE tree keys N bigrams with N + 1 token ids; prefix lengths count bigrams.
     return int(tree_cache.tree_core.is_eagle)
-
-
-def _align_restore_tokens(l1_prefix_len: int, restore_tokens: int, align: int) -> int:
-    """Align ``l1_prefix_len + restore_tokens`` down to a multiple of ``align``."""
-    if restore_tokens <= 0:
-        return 0
-    if align <= 1:
-        return restore_tokens
-    aligned_end = ((l1_prefix_len + restore_tokens) // align) * align
-    return max(0, aligned_end - l1_prefix_len)
-
-
-def _clamp_span_thresholds(
-    tree_cache: Any,
-    *,
-    l1_prefix_len: int,
-    selected_l2: int,
-    selected_l3: int,
-    align: int,
-) -> tuple[int, int]:
-    """Enforce alignment, prefetch_threshold, and load_back_threshold on a span."""
-    total = _align_restore_tokens(l1_prefix_len, selected_l2 + selected_l3, align)
-    if total <= 0:
-        return (0, 0)
-    l2 = min(selected_l2, total)
-    l3 = total - l2
-
-    prefetch_threshold = getattr(tree_cache, "prefetch_threshold", 0) or 0
-    if 0 < l3 < prefetch_threshold:
-        l3 = 0
-        l2 = _align_restore_tokens(l1_prefix_len, l2, align)
-
-    load_back_threshold = getattr(tree_cache, "load_back_threshold", 0) or 0
-    if 0 < l2 + l3 < load_back_threshold:
-        return (0, 0)
-    return (l2, l3)
 
 
 def _is_pp_multi_stage(owner: Any) -> bool:
@@ -199,19 +165,98 @@ def _all_reduce_min_ints(values: List[int], groups: Any) -> List[int]:
     return [int(v) for v in tensor.tolist()]
 
 
-def _drop_l3_and_recheck_l2(tree_cache: Any, prefix_match: DecodePrefixMatch) -> None:
-    """Clear L3 after a declined/failed prefetch and re-validate L2 against alignment and threshold."""
-    prefix_match.l3_storage_hit_length = 0
-    prefix_match.prefetch_registered = False
-    if prefix_match.l2_host_hit_length > 0:
-        prefix_match.l2_host_hit_length = _align_restore_tokens(
-            prefix_match.l1_prefix_len,
-            prefix_match.l2_host_hit_length,
-            prefix_match.align_size,
+def _storage_anchor(
+    tree_cache: UnifiedRadixCache, node: NodeId, req: Req
+) -> tuple[str | None, list[str] | None] | None:
+    try:
+        last_hash = tree_cache.get_last_hash_value(node)
+        prefix_keys = (
+            tree_cache.get_prefix_hash_values(node)
+            if tree_cache.hicache_storage_pass_prefix_keys
+            else None
         )
-        load_back_threshold = getattr(tree_cache, "load_back_threshold", 0) or 0
-        if 0 < prefix_match.l2_host_hit_length < load_back_threshold:
-            prefix_match.l2_host_hit_length = 0
+        return last_hash, prefix_keys
+    except Exception as e:
+        logger.warning("HiCache L3 anchor unavailable for rid=%s: %s", req.rid, e)
+        return None
+
+
+def _query_decode_storage(
+    tree_cache: UnifiedRadixCache,
+    req: Req,
+    *,
+    node: NodeId | None,
+    matched_len: int,
+    max_prefix_len: Optional[int],
+    groups: list[Any],
+) -> int:
+    anchor = None
+    if node is not None and (tree_cache.is_backuped(node) or tree_cache.is_root(node)):
+        anchor = _storage_anchor(tree_cache, node, req)
+
+    # The storage query itself is collective. Every rank must probe the same suffix.
+    if groups:
+        eligible, min_end, neg_max_end = _all_reduce_min_ints(
+            [int(anchor is not None), matched_len, -matched_len], groups
+        )
+        if not eligible or min_end != -neg_max_end:
+            return 0
+    if anchor is None:
+        return 0
+
+    try:
+        kv_hints = getattr(req, "kv_hints", None)
+        matched_prefix = None
+        if (
+            req.extra_key is not None or req.cache_salt is not None
+        ) and tree_cache.forwards_kv_hint_actions(kv_hints):
+            matched_prefix = req.origin_input_ids[:matched_len]
+        return tree_cache.query_storage_hit_length(
+            node,
+            req.origin_input_ids[matched_len:max_prefix_len],
+            *anchor,
+            extra_key=req.extra_key,
+            cache_salt=req.cache_salt,
+            kv_hints=kv_hints,
+            matched_prefix_tokens=matched_prefix,
+        )
+    except Exception as e:
+        logger.warning("HiCache L3 hit query failed for rid=%s: %s", req.rid, e)
+        return 0
+
+
+def _agree_on_restore_span(
+    limits: DecodeRestoreLimits, l2: int, l3: int, groups: list[Any]
+) -> tuple[int, int]:
+    # Ranks may have different L1 hits. Agree on an absolute end, not a length.
+    l1 = limits.l1_prefix_len
+    end, use_l3 = _all_reduce_min_ints([l1 + l2 + l3, int(l3 > 0)], groups)
+    target = end - l1
+    if not use_l3:
+        target = min(target, limits.available_l2)
+    l2, l3 = limits.split(target)
+
+    # Dropping a short L3 or L2 on one rank can shrink the common boundary.
+    final_end, use_l3 = _all_reduce_min_ints([l1 + l2 + l3, int(l3 > 0)], groups)
+    remaining = max(0, final_end - l1)
+    l2 = min(l2, remaining)
+    return l2, remaining - l2 if use_l3 else 0
+
+
+def _drop_l3_and_recheck_l2(tree_cache: Any, prefix_match: DecodePrefixMatch) -> None:
+    limits = DecodeRestoreLimits(
+        l1_prefix_len=prefix_match.l1_prefix_len,
+        available_l2=prefix_match.l2_host_hit_length,
+        available_l3=0,
+        page_size=tree_cache.page_size,
+        align_size=prefix_match.align_size,
+        prefetch_threshold=0,
+        load_back_threshold=getattr(tree_cache, "load_back_threshold", 0) or 0,
+    )
+    prefix_match.l2_host_hit_length, prefix_match.l3_storage_hit_length = limits.split(
+        prefix_match.l2_host_hit_length
+    )
+    prefix_match.prefetch_registered = False
 
 
 def _poll_load_back_event(
@@ -260,67 +305,6 @@ def _poll_load_back_event(
 class DecodeHiCachePreallocMixin:
     """HiCache hooks for ``DecodePreallocQueue``: issue prefetch + reserve tokens."""
 
-    def _select_decode_restore_span(
-        self,
-        req: Req,
-        *,
-        l1_prefix_len: int,
-        l2_host_hit_length: int,
-        l3_storage_hit_length: int,
-        fill_len: Optional[int] = None,
-        align_size: int = 1,
-    ) -> tuple[int, int]:
-        """Choose the contiguous ``(selected_l2, selected_l3)`` restore span.
-
-        Splits missing KV pages into two disjoint ranges at an ``align_size``-aligned
-        boundary ``decode_prefix_len = l1_prefix_len + selected_l2 + selected_l3``:
-          - Storage / HiCache restore range: ``[l1_prefix_len, decode_prefix_len)``
-          - Prefill RDMA transfer range: ``[decode_prefix_len, fill_len)``
-
-        Subclasses (e.g. adaptive KV source selectors) may override this seam.
-        """
-        avail_l2 = max(0, int(l2_host_hit_length))
-        avail_l3 = max(0, int(l3_storage_hit_length))
-        if fill_len is not None:
-            max_from_fill = max(0, int(fill_len) - l1_prefix_len)
-            avail_l2 = min(avail_l2, max_from_fill)
-            avail_l3 = min(avail_l3, max_from_fill - avail_l2)
-        avail_total = avail_l2 + avail_l3
-        if avail_total <= 0:
-            return (0, 0)
-
-        align = max(1, int(align_size))
-        ratio = float(envs.SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO.get())
-        if math.isnan(ratio):
-            ratio = 1.0
-        ratio = min(1.0, max(0.0, ratio))
-
-        if ratio <= 0.0:
-            target_restore = 0
-        elif ratio >= 1.0:
-            target_restore = avail_total
-        else:
-            target_restore = int(avail_total * ratio)
-
-        max_restore_pages = envs.SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES.get()
-        if max_restore_pages is not None:
-            max_restore_tokens = max(0, int(max_restore_pages)) * align
-            target_restore = min(target_restore, max_restore_tokens)
-
-        selected_total = _align_restore_tokens(l1_prefix_len, target_restore, align)
-        if selected_total <= 0:
-            return (0, 0)
-
-        selected_l2 = min(avail_l2, selected_total)
-        selected_l3 = selected_total - selected_l2
-        return _clamp_span_thresholds(
-            self.tree_cache,
-            l1_prefix_len=l1_prefix_len,
-            selected_l2=selected_l2,
-            selected_l3=selected_l3,
-            align=align,
-        )
-
     def _build_decode_prefix_match(
         self,
         req: Req,
@@ -330,141 +314,58 @@ class DecodeHiCachePreallocMixin:
         fill_len: Optional[int] = None,
         align_size: Optional[int] = None,
     ) -> DecodePrefixMatch:
-        """Convert a ``match_kv_cache`` result into ``DecodePrefixMatch``.
-
-        Performs the optional L3 storage hit length query when decode-side
-        HiCache is enabled and the last host node is backed up, then selects
-        the disjoint local restore span via ``_select_decode_restore_span``.
-        """
         prefix_indices = self.tree_cache.prefix_device_indices(req)
-        if not self.scheduler.enable_decode_hicache:
+        enabled = self.scheduler.enable_decode_hicache
+        groups = _intra_stage_groups(self) if enabled else []
+        # A rank with no local hit must still participate in peer admission.
+        if not enabled or (
+            not groups
+            and not result.host_hit_length
+            and not self.tree_cache.enable_storage
+        ):
             return DecodePrefixMatch(
                 prefix_indices=prefix_indices,
                 l2_host_hit_length=0,
                 l3_storage_hit_length=0,
                 last_device_node=result.last_device_node,
+                align_size=(align_size or self.tree_cache.page_size) if enabled else 1,
             )
 
         l1_prefix_len = len(prefix_indices)
         available_l2 = max(0, int(result.host_hit_length))
-        local_l1_plus_l2 = l1_prefix_len + available_l2
-
-        supports_mamba_fn = getattr(self.tree_cache, "supports_mamba", None)
-        supports_mamba = bool(callable(supports_mamba_fn) and supports_mamba_fn())
-        pp_multi_stage = _is_pp_multi_stage(self)
-
-        # Skip decode-side L3 storage restoration for hybrid Mamba caches
-        # (sparse L3 checkpoints cannot be verified via assume_stored) and for
-        # multi-stage PP (avoids cross-stage PP collectives during admission).
-        last_host_node = None
-        local_l3_eligible = False
-        if self.tree_cache.enable_storage and not supports_mamba and not pp_multi_stage:
-            last_host_node = result.last_host_node
-            if last_host_node is not None and (
-                self.tree_cache.is_backuped(last_host_node)
-                or self.tree_cache.is_root(last_host_node)
-            ):
-                local_l3_eligible = True
-
-        groups = _intra_stage_groups(self)
-        if groups:
-            min_eligible, min_l1_plus_l2, neg_max_l1_plus_l2 = _all_reduce_min_ints(
-                [int(local_l3_eligible), local_l1_plus_l2, -local_l1_plus_l2], groups
-            )
-            max_l1_plus_l2 = -neg_max_l1_plus_l2
-            can_query_l3 = min_eligible == 1 and min_l1_plus_l2 == max_l1_plus_l2
-        else:
-            min_l1_plus_l2 = local_l1_plus_l2
-            can_query_l3 = local_l3_eligible
-
-        available_l3 = 0
-        if can_query_l3:
-            matched_len = local_l1_plus_l2
-            suffix_tokens = req.origin_input_ids[matched_len:max_prefix_len]
-            try:
-                last_hash = self.tree_cache.get_last_hash_value(last_host_node)
-                prefix_keys = (
-                    self.tree_cache.get_prefix_hash_values(last_host_node)
-                    if self.tree_cache.hicache_storage_pass_prefix_keys
-                    else None
-                )
-                kv_hints = getattr(req, "kv_hints", None)
-                forwards_hints_fn = getattr(
-                    self.tree_cache, "forwards_kv_hint_actions", None
-                )
-                available_l3 = max(
-                    0,
-                    int(
-                        self.tree_cache.query_storage_hit_length(
-                            last_host_node,
-                            suffix_tokens,
-                            last_hash,
-                            prefix_keys,
-                            extra_key=req.extra_key,
-                            cache_salt=req.cache_salt,
-                            kv_hints=kv_hints,
-                            # Only a namespaced binding reads the matched prefix.
-                            matched_prefix_tokens=(
-                                req.origin_input_ids[:matched_len]
-                                if (
-                                    req.extra_key is not None
-                                    or req.cache_salt is not None
-                                )
-                                and callable(forwards_hints_fn)
-                                and forwards_hints_fn(kv_hints)
-                                else None
-                            ),
-                        )
-                    ),
-                )
-            except Exception as e:
-                logger.warning(
-                    "HiCache L3 hit query failed for rid=%s: %s; degrading to L1/L2 only",
-                    req.rid,
-                    e,
-                )
-                available_l3 = 0
-
-        effective_align = (
-            max(1, int(getattr(self.tree_cache, "page_size", 1) or 1))
-            if align_size is None
-            else max(1, int(align_size))
+        supports_mamba = self.tree_cache.supports_mamba()
+        ratio = envs.SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO.get()
+        max_pages = envs.SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES.get()
+        restore_disabled = ratio <= 0 or (max_pages is not None and max_pages <= 0)
+        # Mamba checkpoints can be sparse. PP stages enter admission at different times.
+        probe_storage = (
+            self.tree_cache.enable_storage
+            and not supports_mamba
+            and not _is_pp_multi_stage(self)
+            and not restore_disabled
         )
-        select_fn = getattr(self, "_select_decode_restore_span", None)
-        if select_fn is not None:
-            selected_l2, selected_l3 = select_fn(
-                req,
-                l1_prefix_len=l1_prefix_len,
-                l2_host_hit_length=available_l2,
-                l3_storage_hit_length=available_l3,
-                fill_len=fill_len,
-                align_size=effective_align,
-            )
-        else:
-            selected_l2, selected_l3 = (
-                DecodeHiCachePreallocMixin._select_decode_restore_span(
-                    self,
-                    req,
-                    l1_prefix_len=l1_prefix_len,
-                    l2_host_hit_length=available_l2,
-                    l3_storage_hit_length=available_l3,
-                    fill_len=fill_len,
-                    align_size=effective_align,
-                )
-            )
-        if not (
-            0 <= selected_l2 <= available_l2
-            and 0 <= selected_l3 <= available_l3
-            and (selected_l3 == 0 or selected_l2 == available_l2)
-        ):
-            raise ValueError(
-                "Invalid decode restore span "
-                f"(selected_l2={selected_l2}, selected_l3={selected_l3}) for "
-                f"(available_l2={available_l2}, available_l3={available_l3})"
-            )
+        available_l3 = _query_decode_storage(
+            self.tree_cache,
+            req,
+            node=result.last_host_node if probe_storage else None,
+            matched_len=l1_prefix_len + available_l2,
+            max_prefix_len=max_prefix_len,
+            groups=groups,
+        )
 
-        # For hybrid Mamba caches, a split inside L2 must land on a recoverable
-        # Mamba checkpoint boundary so rematch never fails. (L3 is disabled.)
+        limits = DecodeRestoreLimits(
+            l1_prefix_len=l1_prefix_len,
+            available_l2=available_l2,
+            available_l3=available_l3,
+            page_size=self.tree_cache.page_size,
+            align_size=max(1, align_size or self.tree_cache.page_size),
+            prefetch_threshold=getattr(self.tree_cache, "prefetch_threshold", 0) or 0,
+            load_back_threshold=getattr(self.tree_cache, "load_back_threshold", 0) or 0,
+        )
+        target = limits.budget(fill_len=fill_len, ratio=ratio, max_pages=max_pages)
+        selected_l2, selected_l3 = limits.split(target)
+
+        # A partial L2 hit must end at a recoverable Mamba checkpoint.
         if supports_mamba and 0 < selected_l2 < available_l2:
             candidate_len = l1_prefix_len + selected_l2
             probe_len = candidate_len + _bigram_boundary_tokens(self.tree_cache)
@@ -479,51 +380,12 @@ class DecodeHiCachePreallocMixin:
             )
             recoverable_end = probe.device_prefix_len + probe.host_hit_length
             if recoverable_end < candidate_len:
-                selected_l2, selected_l3 = _clamp_span_thresholds(
-                    self.tree_cache,
-                    l1_prefix_len=l1_prefix_len,
-                    selected_l2=max(0, recoverable_end - l1_prefix_len),
-                    selected_l3=0,
-                    align=effective_align,
-                )
+                selected_l2, selected_l3 = limits.split(recoverable_end - l1_prefix_len)
 
         if groups:
-            local_end = l1_prefix_len + selected_l2 + selected_l3
-            agreed_end, agreed_has_l3 = _all_reduce_min_ints(
-                [local_end, int(selected_l3 > 0)], groups
+            selected_l2, selected_l3 = _agree_on_restore_span(
+                limits, selected_l2, selected_l3, groups
             )
-            if not can_query_l3:
-                agreed_end = min(agreed_end, min_l1_plus_l2)
-                agreed_has_l3 = 0
-            if agreed_end != local_end or (agreed_has_l3 == 0 and selected_l3 > 0):
-                target_restore = max(0, agreed_end - l1_prefix_len)
-                selected_l2 = min(available_l2, target_restore)
-                selected_l3 = (
-                    min(available_l3, target_restore - selected_l2)
-                    if agreed_has_l3 == 1 and selected_l2 == available_l2
-                    else 0
-                )
-                selected_l2, selected_l3 = _clamp_span_thresholds(
-                    self.tree_cache,
-                    l1_prefix_len=l1_prefix_len,
-                    selected_l2=selected_l2,
-                    selected_l3=selected_l3,
-                    align=effective_align,
-                )
-            final_end, final_has_l3 = _all_reduce_min_ints(
-                [l1_prefix_len + selected_l2 + selected_l3, int(selected_l3 > 0)],
-                groups,
-            )
-            if final_end != l1_prefix_len + selected_l2 + selected_l3 or (
-                final_has_l3 == 0 and selected_l3 > 0
-            ):
-                target_restore = max(0, final_end - l1_prefix_len)
-                selected_l2 = min(available_l2, target_restore)
-                selected_l3 = (
-                    min(available_l3, target_restore - selected_l2)
-                    if final_has_l3 == 1 and selected_l2 == available_l2
-                    else 0
-                )
 
         return DecodePrefixMatch(
             prefix_indices=prefix_indices,
@@ -533,7 +395,7 @@ class DecodeHiCachePreallocMixin:
             last_host_node=(result.last_host_node if selected_l3 > 0 else None),
             available_l2_host_hit_length=available_l2,
             available_l3_storage_hit_length=available_l3,
-            align_size=effective_align,
+            align_size=limits.align_size,
         )
 
     def _start_hicache_prefetch(
@@ -559,33 +421,23 @@ class DecodeHiCachePreallocMixin:
             and callable(getattr(cc, "prefetch_rate_limited", None))
             and cc.prefetch_rate_limited()
         )
-        local_can_submit = int(not _is_pp_multi_stage(self) and not rate_limited)
-        if groups:
-            (agreed_can_submit,) = _all_reduce_min_ints([local_can_submit], groups)
-        else:
-            agreed_can_submit = local_can_submit
-        if agreed_can_submit == 0:
+        anchor = None
+        if not _is_pp_multi_stage(self) and not rate_limited:
+            anchor = _storage_anchor(self.tree_cache, prefix_match.last_host_node, req)
+        (can_submit,) = _all_reduce_min_ints([int(anchor is not None)], groups)
+        if not can_submit or anchor is None:
             _drop_l3_and_recheck_l2(self.tree_cache, prefix_match)
             return
 
         try:
             matched_len = prefix_match.l1_prefix_len + prefix_match.l2_host_hit_length
-            last_hash = self.tree_cache.get_last_hash_value(prefix_match.last_host_node)
-            prefix_keys = (
-                self.tree_cache.get_prefix_hash_values(prefix_match.last_host_node)
-                if self.tree_cache.hicache_storage_pass_prefix_keys
-                else None
-            )
-            # Only prefetch up to the selected split point, plus the bigram
-            # boundary token, never reading pages assigned to prefill transfer.
-            prefetch_end = matched_len + prefix_match.l3_storage_hit_length
+            prefetch_end = prefix_match.decode_prefix_len
             boundary_tokens = _bigram_boundary_tokens(self.tree_cache)
             ticketed = self.tree_cache.prefetch_from_storage(
                 req.cache_request_handle,
                 prefix_match.last_host_node,
                 req.origin_input_ids[matched_len : prefetch_end + boundary_tokens],
-                last_hash,
-                prefix_keys,
+                *anchor,
                 matched_prefix_tokens=req.origin_input_ids[:matched_len],
                 extra_key=req.extra_key,
                 cache_salt=req.cache_salt,
@@ -596,26 +448,21 @@ class DecodeHiCachePreallocMixin:
             prefix_match.prefetch_registered = self.tree_cache.has_ongoing_prefetch(
                 req.cache_request_handle
             )
-            if not (prefix_match.prefetch_registered or ticketed):
-                # Declined (below prefetch_threshold or rate limited): nothing loads.
-                _drop_l3_and_recheck_l2(self.tree_cache, prefix_match)
+            accepted = prefix_match.prefetch_registered or bool(ticketed)
         except Exception as e:
-            logger.warning(
-                "HiCache L3 prefetch failed for rid=%s: %s; falling back to L2-only LoadingBack",
-                req.rid,
-                e,
-            )
-            _drop_l3_and_recheck_l2(self.tree_cache, prefix_match)
+            logger.warning("HiCache L3 prefetch failed for rid=%s: %s", req.rid, e)
+            accepted = False
 
-        if groups:
-            local_l3 = prefix_match.l3_storage_hit_length
-            (agreed_l3,) = _all_reduce_min_ints([local_l3], groups)
-            if agreed_l3 == 0 and local_l3 > 0:
-                if prefix_match.prefetch_registered:
-                    self.tree_cache.finish(
-                        req.cache_request_handle, CacheRequestOutcome.ABORT
-                    )
-                _drop_l3_and_recheck_l2(self.tree_cache, prefix_match)
+        agreed, neg_registered = _all_reduce_min_ints(
+            [int(accepted), -int(prefix_match.prefetch_registered)], groups
+        )
+        if not agreed:
+            # Abandoning a cache request is itself rank-consistent.
+            if neg_registered:
+                self.tree_cache.finish(
+                    req.cache_request_handle, CacheRequestOutcome.ABORT
+                )
+            _drop_l3_and_recheck_l2(self.tree_cache, prefix_match)
 
     def _hicache_pending_restore_tokens(self) -> int:
         """Total device tokens reserved for pending HiCache L2/L3 load_back."""

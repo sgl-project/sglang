@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from test_decode_split_kv_ranges import (
     _MutableReceiver,
     _RestoreFixture,
@@ -18,7 +17,6 @@ from test_decode_split_kv_ranges import (
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import (
     DecodeRequest,
-    DecodeTransferQueue,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
@@ -44,6 +42,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
@@ -486,31 +485,21 @@ class TestSplitKVRecovery(_RestoreFixture):
         self.cache.unlock(req_a.lock)
         self.cache.sanity_check()
 
-    def test_tp_rank1_storage_failure_aborts_all_ranks_without_exposing_kv(self):
+    def _run_two_ranks(self, worker):
         with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(_tp_failed_read_worker, args=(directory + "/store",), nprocs=2)
+            fork_ranks(worker, args=(directory + "/store",), nprocs=2)
+
+    def test_tp_rank1_storage_failure_aborts_all_ranks_without_exposing_kv(self):
+        self._run_two_ranks(_tp_failed_read_worker)
 
     def test_tp_fallback_consensus_on_l3_query_and_prefetch_error(self):
-        with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(
-                _tp_fallback_consensus_worker, args=(directory + "/store",), nprocs=2
-            )
+        self._run_two_ranks(_tp_fallback_consensus_worker)
 
     def test_tp_round2_consensus_and_deferred_release_false_protection(self):
-        with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(
-                _tp_round2_consensus_and_gate_worker,
-                args=(directory + "/store",),
-                nprocs=2,
-            )
+        self._run_two_ranks(_tp_round2_consensus_and_gate_worker)
 
     def test_pp_staggered_stage0_admission_does_not_deadlock(self):
-        with tempfile.TemporaryDirectory() as directory:
-            mp.spawn(
-                _pp_staggered_admission_worker,
-                args=(directory + "/store",),
-                nprocs=2,
-            )
+        self._run_two_ranks(_pp_staggered_admission_worker)
 
 
 def _tp_failed_read_worker(rank, store):
@@ -644,7 +633,7 @@ def _tp_fallback_consensus_worker(rank, store):
         case.cache.unlock(req1.lock)
 
         # 2) Both ranks select l3=256, then Rank 1's prefetch fails while Rank 0
-        #    registers an ongoing prefetch. Rank 0 must abort its prefetch and
+        #    registers an ongoing prefetch. Both must abandon the attempt and
         #    both ranks must converge on identical decode_prefix_len (with
         #    load_back_threshold re-checked on L2).
         case.cache.load_back_threshold = 200  # L2=128 alone is below threshold!
@@ -672,12 +661,9 @@ def _tp_fallback_consensus_worker(rank, store):
             patch.object(case.cache, "finish") as mock_finish,
         ):
             case.queue._start_hicache_prefetch(req2, pm2)
-            if rank == 0:
-                mock_finish.assert_called_once_with(
-                    req2.cache_request_handle, CacheRequestOutcome.ABORT
-                )
-            else:
-                mock_finish.assert_not_called()
+            mock_finish.assert_called_once_with(
+                req2.cache_request_handle, CacheRequestOutcome.ABORT
+            )
 
         case.assertEqual(pm2.l3_storage_hit_length, 0)
         case.assertEqual(pm2.l2_host_hit_length, 0)
@@ -751,36 +737,53 @@ def _tp_round2_consensus_and_gate_worker(rank, store):
         )
         case.assertEqual(hit_len, 0)
 
-        # 3) Single-rank prefetch_rate_limited() inside prefetch_from_storage must
-        #    synchronize 0/0 submit_prefetch, leak zero host locks, AND keep
-        #    storage_prefetch_retries identical across all TP ranks.
+        # Namespace binding also precedes the collective storage hit decision.
+        case.controller._storage_hit_query = MagicMock(return_value=(None, 256))
+        with patch.object(
+            case.cache,
+            "_storage_read_metadata",
+            side_effect=ValueError("invalid metadata") if rank == 0 else None,
+            return_value=None,
+        ):
+            case.assertEqual(
+                case.cache.query_storage_hit_length(l2_node, case.tokens[256:512]), 0
+            )
+
+        # Retry only if capacity was the sole obstacle across all ranks.
         l2_obj = case.cache.tree_core.node_by_id(l2_node)
         host_ref_before = l2_obj.component_data[ComponentType.FULL].host_lock_ref
         case.controller.get_prefetch_submission = MagicMock(return_value=None)
-        case.controller.prefetch_rate_limited = MagicMock(return_value=(rank == 1))
         case.controller.submit_prefetch = MagicMock()
-        req_rl = case._make_req(rid="tp-rate-limit", length=512)
-        case.cache.prefetch_from_storage(
-            req_rl.cache_request_handle,
-            l2_node,
-            case.tokens[256:512],
-            last_hash="h",
-            matched_prefix_tokens=case.tokens[:256],
-            storage_hit_end=512,
-        )
-        case.controller.submit_prefetch.assert_not_called()
-        case.assertEqual(
-            l2_obj.component_data[ComponentType.FULL].host_lock_ref, host_ref_before
-        )
-        retry_state = (
-            dict(case.cache.storage_prefetch_retries._retries)
-            if hasattr(case.cache.storage_prefetch_retries, "_retries")
-            else repr(case.cache.storage_prefetch_retries.__dict__)
-        )
-        gathered_retries = [None, None]
-        dist.all_gather_object(gathered_retries, retry_state, group=dist.group.WORLD)
-        case.assertEqual(gathered_retries[0], gathered_retries[1])
-        case.assertTrue(bool(retry_state))
+        for limited, failed in ((True, False), (True, True), (False, True)):
+            case.controller.prefetch_rate_limited.return_value = limited and rank == 1
+            req = case._make_req(rid=f"prefetch-{limited}-{failed}", length=512)
+            with patch.object(
+                case.cache,
+                "_storage_read_metadata",
+                side_effect=ValueError("invalid metadata")
+                if failed and rank == 0
+                else None,
+                return_value=None,
+            ):
+                case.cache.prefetch_from_storage(
+                    req.cache_request_handle,
+                    l2_node,
+                    case.tokens[256:512],
+                    last_hash="h",
+                    matched_prefix_tokens=case.tokens[:256],
+                    storage_hit_end=512,
+                )
+            case.controller.submit_prefetch.assert_not_called()
+            case.assertEqual(
+                l2_obj.component_data[ComponentType.FULL].host_lock_ref, host_ref_before
+            )
+            waiting = [req_asym, req]
+            retries = case.cache.storage_prefetch_retries
+            case.assertFalse(retries.pop_ready(waiting, interval=1, max_attempts=2))
+            case.assertEqual(
+                retries.pop_ready(waiting, interval=1, max_attempts=2),
+                [] if failed else [(req, 512)],
+            )
 
         # 3a) Under has_collectives, wait.expired takes precedence over
         #     get_prefetch_submission, and submission.decision=None is preserved
@@ -987,12 +990,9 @@ def _tp_round2_consensus_and_gate_worker(rank, store):
                 HiCacheRestoreResult.FAILED if rank == 0 else HiCacheRestoreResult.READY
             ),
         )
-        tq = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        tq.queue = SimpleNamespace(items=lambda: [dr_gate])
+        tq = case._make_transfer_queue(group=dist.group.WORLD)
+        move([dr_gate], tq.queue)
         tq.enable_deferred_kv_release = False
-        tq.gloo_group = dist.group.WORLD
-        tq.metadata_buffers = None
-        tq.scheduler = SimpleNamespace(enable_decode_hicache=True)
 
         polls_mid = tq._poll_with_metadata_gate()
         case.assertEqual(polls_mid, [KVPoll.Transferring])
@@ -1021,27 +1021,21 @@ def _check_pp_dual_range_release(rank, group):
         dr.metadata_buffer_index = 0
         case.assertEqual(dr.prefix_match.restore_token_count, 128)
 
-        scheduler = SchedulerPPMixin.__new__(SchedulerPPMixin)
+        scheduler = SchedulerPPMixin()
         scheduler.pp_group = SimpleNamespace(is_first_rank=rank == 0)
         scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = group
         scheduler.enable_decode_hicache = True
         scheduler.enable_hisparse = False
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
-        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue = case._make_transfer_queue(group=group, scheduler=scheduler)
         scheduler.disagg_decode_transfer_queue = queue
-        queue.scheduler = scheduler
-        queue.tree_cache = case.cache
-        queue.queue = IndexedReqList(ListKind.PD_RECEIVING, req_of=lambda d: d.req)
         move([dr], queue.queue)
-        queue.enable_staging = queue.enable_host_receive = False
         queue.enable_deferred_kv_release = False
-        queue.gloo_group = group
         queue.resolve_deferred_releases = MagicMock()
         queue._unregister_staging_room = MagicMock()
         queue.metadata_buffers = SimpleNamespace(
             bootstrap_room=torch.ones((1, 1), dtype=torch.int64), clear_slot=MagicMock()
         )
-        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(free=MagicMock())
         queue._commit_transfer_to_req = queue._commit_hicache_local_restore_to_req
 
         def receive():
