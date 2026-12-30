@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
-    ChatModel, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Responder, TokenPieces, lower_chat,
-    lower_completion,
+    ChatModel, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Responder, TokenPieces, Unsupported,
+    lower_chat, lower_completion,
 };
 use sglang_processor::{
     ChatFormatter, ChatFormatterOptions, load_tokenizer, resolve_model_file, select_chat_formatter,
@@ -151,9 +151,10 @@ fn check_case(
             .map(|(body, responder)| (body, Responder::Completion(Box::new(responder)))),
     };
     let (generate, mut responder) = match (lowered, case["unsupported"].as_bool()) {
-        (Err(reason), _)
-            if checkpoint.is_none() && matches!(reason.0, "no_tokenizer" | "render") =>
-        {
+        (Err(Unsupported("no_tokenizer")), None) if checkpoint.is_none() => {
+            return Ok(false);
+        }
+        (Err(Unsupported("render")), Some(true)) if checkpoint.is_none() => {
             return Ok(false);
         }
         (Err(_), Some(true)) => return Ok(true),
