@@ -335,7 +335,8 @@ class GenerateReqInput:
     # sampled from: after temperature and top-k/top-p/min-p, renormalized.
     return_sampling_logprobs: Optional[Union[List[bool], bool]] = None
     # Whether to return each output token's sampling support with its logprobs
-    # under that distribution. Also sets return_sampling_logprobs.
+    # under that distribution. Also sets return_sampling_logprobs. A cumulative
+    # stream returns the support in its last chunk only.
     return_sampling_mask: Optional[Union[List[bool], bool]] = None
     # Removed: any value but None is rejected.
     sampling_logprobs_mode: Optional[Any] = None

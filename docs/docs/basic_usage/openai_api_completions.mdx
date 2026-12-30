@@ -421,7 +421,7 @@ idx = np.frombuffer(
 - `return_sampling_logprobs: true` adds `output_token_sampling_logprobs` to `meta_info`: one float per output token.
 - `return_sampling_mask: true` adds `output_sampling_mask_logprobs`: one row per output token, each entry `[logprob, token_id]` for a token the sampler could have drawn. Unlike a `top_logprobs` entry it carries no text, whatever `return_text_in_logprobs` is. It also turns on `return_sampling_logprobs`.
 
-Chat completions require `stream: false`. The native `/generate` API takes the same two flags.
+Chat completions require `stream: false`. The native `/generate` API takes the same two flags. Its stream returns `output_sampling_mask_logprobs` in the last chunk only, because every chunk otherwise repeats all earlier rows; with `--incremental-streaming-output`, each chunk carries the rows of its own tokens.
 
 The request must limit its candidates in one of two ways:
 
