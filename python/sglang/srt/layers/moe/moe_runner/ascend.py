@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.moe.routing import (
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
+    NPUUnquantMoEMethod,
     NPUW4A4MXFP4MoEMethod,
     NPUW4A8Int8MoEMethod,
     NPUW4A8MXFP4MoEMethod,
@@ -58,11 +59,9 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     ):
         return False
     if has_clamp:
-        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
-            raise NotImplementedError(
-                "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
-            )
-        return False  # Keep main's separate MXFP8/W4A8 clamped activation.
+        if isinstance(kernel, NPUW4A4MXFP4MoEMethod) and config.activation != "silu":
+            raise NotImplementedError("W4A4 swiglu_limit requires SiLU.")
+        return False
     if config.activation == "situ":
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
@@ -244,11 +243,19 @@ class AscendRunnerCore(MoeRunnerCore):
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
         elif (
-            isinstance(kernel, _NPUBlockFp8MoEKernel)
+            # W4A4 quantizes the clipped floating output immediately before W2.
+            isinstance(
+                kernel,
+                (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod, NPUW4A4MXFP4MoEMethod),
+            )
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
         ):
-            self.activation = NPUSwigluWithLimit(config.swiglu_limit)
+            inner = NPUSwigluWithLimit(config.swiglu_limit)
+            if getattr(config, "use_tp_all_gather_activation", False):
+                self.activation = AllGatherActivationWrapper(inner, dim=-1)
+            else:
+                self.activation = inner
         elif get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
             # DeepEP / Ascend Ops path: the dispatcher hands over tokens grouped
             # by expert, so use a unified kernel that decides quantisation.
@@ -256,10 +263,12 @@ class AscendRunnerCore(MoeRunnerCore):
                 kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
             )
             if config.activation == "situ":
+                from sgl_kernel_npu.operators import activation
+
                 beta = config.gemm1_alpha if config.gemm1_alpha is not None else 4.0
-                if (
-                    isinstance(kernel, NPUW4A8MXFP4MoEMethod)
-                    and envs.SGLANG_NPU_MOE_SITU_MXFP8_FUSED.get()
+                # Older wheels leave MXFP8 quantization to the down projection.
+                if isinstance(kernel, NPUW4A8MXFP4MoEMethod) and hasattr(
+                    activation, "situ_mxfp8_quant"
                 ):
                     if config.gemm1_clamp_limit is None:
                         raise ValueError(
@@ -305,7 +314,23 @@ class AscendRunnerCore(MoeRunnerCore):
                     # gemm1_alpha and gemm1_clamp_limit to the triton kernel.
                     inner = NPUSwigluOAI(moe_runner_config=config)
                 elif config.activation == "silu":
-                    if config.gemm1_clamp_limit is not None:
+                    if (
+                        config.gemm1_alpha is not None
+                        and config.gemm1_clamp_limit is not None
+                        and config.gemm1_beta == 1.0
+                        and config.is_gated
+                        and not config.gate_up_interleaved
+                        and isinstance(w13_kernel, NPUUnquantMoEMethod)
+                        and isinstance(kernel, NPUUnquantMoEMethod)
+                    ):
+                        # MiniMax stores gate and up in contiguous halves. The
+                        # grouped OAI kernel also accepts standard routing rows.
+                        inner = NPUSwigluDeepEPKernel(
+                            need_quant=False,
+                            alpha=config.gemm1_alpha,
+                            limit=config.gemm1_clamp_limit,
+                        )
+                    elif config.gemm1_clamp_limit is not None:
                         inner = NPUSwigluStepAndMul(
                             clamp_limit=config.gemm1_clamp_limit
                         )
@@ -380,8 +405,11 @@ class AscendRunnerCore(MoeRunnerCore):
 
             # --- Activation ---
             # Grouped-row activations require dispatch metadata.
+            activation = self.activation
+            if isinstance(activation, AllGatherActivationWrapper):
+                activation = activation.inner
             if isinstance(
-                self.activation,
+                activation,
                 (
                     NPUSwigluDeepEPKernel,
                     NPUSitu,
@@ -684,20 +712,12 @@ def pre_permute_deepep_ll_to_ascend(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> AscendRunnerInput:
-    (
-        hidden_states,
-        hidden_states_scale,
-        topk_ids,
-        topk_weights,
-        group_list,
-        _,
-    ) = dispatch_output
-    group_list = group_list.to(torch.int64)
-    running_state["topk_ids"] = topk_ids
-    running_state["topk_weights"] = topk_weights
+    group_list = dispatch_output.masked_m.to(torch.int64)
+    running_state["topk_ids"] = dispatch_output.topk_ids
+    running_state["topk_weights"] = dispatch_output.topk_weights
     return AscendRunnerInput(
-        hidden_states=hidden_states,
-        hidden_states_scale=hidden_states_scale,
+        hidden_states=dispatch_output.hidden_states,
+        hidden_states_scale=dispatch_output.hidden_states_scale,
         expert_tokens=group_list,
         group_list_type=1,
     )

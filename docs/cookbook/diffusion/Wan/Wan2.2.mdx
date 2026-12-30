@@ -4,11 +4,12 @@ description: "Deploy Wan2.2 video generation models with SGLang - MoE architectu
 metatags:
     description: "Deploy Wan2.2 video generation models with SGLang - MoE architecture, cinematic aesthetics, and efficient 720P@24fps generation."
 modalities: [video]
+use_cases: [video-generation]
+capabilities: [t2v, i2v, avatar, moe]
+highlights: ["TI2V / S2V", "720p @ 24 fps", "cinematic motion"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "T2V / I2V / TI2V / S2V", "MoE", "720p @ 24 fps", "cinematic motion"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><a href="/cookbook/browse/by-modality?tag=avatar">Avatar</a><span>TI2V / S2V</span><span>720p @ 24 fps</span><span>cinematic motion</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Wan/wan22.jsx';
@@ -35,6 +36,15 @@ for image-to-video generation. Use `Wan-AI/Wan2.2-I2V-A14B-Diffusers` when I2V
 quality is the priority.
 </Warning>
 
+The registry also recognizes these variants. Check their requirements before
+reusing a deployment command for the standard checkpoints.
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| FastWan | `FastVideo/FastWan2.2-TI2V-5B-Diffusers`<br/>`FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers` |
+| TurboWan | `IPostYellow/TurboWan2.2-I2V-A14B-Diffusers` |
+| NVFP4 | `nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4` |
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
@@ -55,11 +65,40 @@ See [Performance Optimization](/docs/sglang-diffusion/performance-optimization) 
 - `--sp-degree {SP_SIZE}`: Sequence parallelism size (typically should match the number of GPUs)
 - `--ulysses-degree {ULYSSES_DEGREE}`: The degree of DeepSpeed-Ulysses-style SP in USP
 - `--ring-degree {RING_DEGREE}`: The degree of ring attention-style SP in USP
+- `--quantization convrot_int8 --quantization-ignored-layers proj_out`: Data-free INT8 for both A14B experts; at 832x480x81 on 1 GPU it reduces peak VRAM from 87.5 to 60.6 GiB (T2V) and from 88.1 to 61.8 GiB (I2V) and generation is about 1.2x faster; see [ConvRot INT8 Quantization](#4-2-5-convrot-int8-quantization)
 
 Wan2.2 also supports the optional [UMT5 padding trim](/cookbook/diffusion/Wan/Wan2.1#optional-umt5-padding-trim).
 `SGLANG_DIFFUSION_WAN_TEXT_PADDING=max` remains the default; `longest` and
 `bucket` change encoder shapes and can change the generated video for the
 same seed. They do not shorten the DiT's input or denoising work.
+
+### 3.3 Single-node NVIDIA BF16 scaling recipes (`v1.0.1`)
+
+For resident BF16 serving of `Wan-AI/Wan2.2-T2V-A14B-Diffusers` at 720p (`1280x720`) on NVIDIA datacenter GPUs with `lmsysorg/sglang:v1.0.1`, use `--performance-mode speed` (keeps both 14B BF16 experts resident without CPU/layerwise offload, equivalent to `--dit-cpu-offload false`) and scale across GPUs with CFG parallelism (`--cfg-parallel-size`, which supersedes `--enable-cfg-parallel`) plus Ulysses sequence parallelism (`--ulysses-degree`, with `--tp-size 1`):
+
+```bash
+sglang serve \
+  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --num-gpus <NUM_GPUS> \
+  --cfg-parallel-size <CFG_PARALLEL_SIZE> \
+  --ulysses-degree <ULYSSES_DEGREE> \
+  --warmup-resolutions 1280x720 \
+  --performance-mode speed \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+| Hardware | GPUs | `--cfg-parallel-size` | `--ulysses-degree` | `--tp-size` | Extra server flags |
+| --- | --- | --- | --- | --- | --- |
+| B200 / B300 | 1 | `1` | `1` | `1` | — |
+| B200 / B300 / H200 | 2 | `2` | `1` | `1` | — |
+| B200 / B300 / H200 | 4 | `2` | `2` | `1` | — |
+| B200 / B300 / H200 | 8 | `2` | `4` | `1` | — |
+| H100 (80 GB) | 4 | `1` | `4` | `1` | Disable CFG parallel; `CFG=2 × Ulysses=2` OOMs at 720p on 80 GB |
+| H100 (80 GB) | 8 | `2` | `4` | `1` | `--warmup-num-frames 21` (triggers 8-rank sharded VAE decode during warmup so NCCL buffers allocate before live 80 GB requests) |
+
+- **Runtime defaults in `v1.0.1` (omitted from the picker and command above):** `Wan2_2_T2V_A14B_Config` defaults `--flow-shift` to `12.0` (`I2V-A14B` and `TI2V-5B` default to `5.0`); `--tp-size 1`, `--encoder-parallel auto`, `--enable-torch-compile false`, and resident DiT (`--dit-cpu-offload false` under `--performance-mode speed`) are also runtime defaults.
+- `--warmup-resolutions 1280x720`: pre-warms the 720p serving shape at startup instead of the default 480p warmup. On 8×H100 (80 GB), add `--warmup-num-frames 21` so warmup crosses Wan's sharded-decode frame threshold instead of staying at the default 17-frame warmup.
 
 ## 4. Model Invocation
 
@@ -305,6 +344,85 @@ sglang generate \
 ```
 
 Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 480x832, 33 frames: `Q4_K_M` (3.2 GiB) peaks at 14.0 GB, 20.1 dB PSNR against BF16 with the same seed. The two-expert A14B models take one file per expert: `--component-weights-paths.transformer <HighNoise.gguf>` and `--component-weights-paths.transformer_2 <LowNoise.gguf>`.
+
+
+#### 4.2.5 ConvRot INT8 Quantization
+
+`--quantization convrot_int8` quantizes both A14B experts online at load time
+(data-free W8A8 [ConvRot](/docs/sglang-diffusion/quantization#convrot-int8)) from
+the stock BF16 checkpoint: with `--quantization-ignored-layers proj_out`, 400 of
+the 401 eligible linears per expert go to INT8 (26.17 -> 13.09 GiB each) and the
+output head stays in BF16. No calibration data and no quantized checkpoint are
+needed. The
+published [ModelOpt FP8/NVFP4 transformers](/docs/sglang-diffusion/quantization#validated-modelopt-checkpoints)
+cover only T2V-A14B, so this is the quantized path for I2V-A14B.
+
+```shell Command
+# T2V
+sglang generate \
+  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --quantization convrot_int8 \
+  --quantization-ignored-layers proj_out \
+  --prompt "A curious raccoon" \
+  --save-output
+
+# I2V
+sglang generate \
+  --model-path Wan-AI/Wan2.2-I2V-A14B-Diffusers \
+  --quantization convrot_int8 \
+  --quantization-ignored-layers proj_out \
+  --image-path /path/to/first_frame.jpg \
+  --prompt "The man in the picture slowly turns his head, his expression enigmatic and otherworldly. The camera performs a slow, cinematic dolly out, focusing on his face." \
+  --save-output
+```
+
+Native inference at [SGLang `c5bf3aafbc22`](https://github.com/sgl-project/sglang/commit/c5bf3aafbc229e887eb6a6f01045b8f90a7dee13)
+on 1, 2 and 4 GB200 GPUs at 832x480, 81 frames, 30 steps, CFG 5, seed 42, six
+prompts, all components resident (`--performance-mode manual`, no offload),
+cache-dit and torch.compile off. E2E is the mean of six requests after one
+warm-up; loading is excluded. The 1- and 2-GPU rows are the mean of two
+same-time BF16/ConvRot pairs with the GPUs swapped, because slots on one node
+differ by up to 10 percent; the 4-GPU rows are the mean of two rounds.
+Same-seed outputs are bit-identical across runs on one build. Peak is the
+runtime peak per GPU, not a minimum VRAM requirement.
+
+| Variant | GPUs | Flags | BF16 E2E (s) | ConvRot INT8 E2E (s) | Speedup | Peak per GPU (GiB) |
+| --- | ---: | --- | ---: | ---: | ---: | --- |
+| T2V | 1 | none | 113.2 | 96.5 | 1.17x | 87.5 -> 60.6 |
+| I2V | 1 | none | 109.0 | 92.9 | 1.17x | 88.1 -> 61.8 |
+| T2V | 2 | `--enable-cfg-parallel` | 57.6 | 49.0 | 1.18x | 73.0 -> 46.6 |
+| I2V | 2 | `--enable-cfg-parallel` | 58.6 | 50.2 | 1.17x | 77.2 -> 50.2 |
+| T2V | 4 | `--enable-cfg-parallel --ulysses-degree 2` | 29.6 | 25.0 | 1.19x | 65.4 -> 38.7 |
+| I2V | 4 | `--enable-cfg-parallel --ulysses-degree 2` | 30.7 | 25.9 | 1.19x | 67.8 -> 41.0 |
+
+The per-GPU saving at every layout is the two experts' INT8 weights. Same-seed
+outputs are approximate, not bit-exact with BF16: over the six prompts PSNR /
+SSIM / LPIPS to BF16 is 21.4 dB / 0.768 / 0.149 (T2V) and 28.1 dB / 0.915 /
+0.048 (I2V) at 1 GPU, with similar values at 2 and 4 GPUs; keeping `proj_out`
+in BF16 adds 2 to 4 dB on the hardest T2V prompts. See the
+[quantization page](/docs/sglang-diffusion/quantization#convrot-int8) for how
+this compares with the spread BF16 shows against itself across parallel
+layouts.
+
+On one H100 NVL 94 GB (CC 9.0; the node caps the board at 310 W) the same
+recipe and workload at 1 GPU measured 1.23x (T2V) and 1.20x (I2V) with the same
+peak memory; BF16 fits resident on the 94 GB part.
+
+Notes:
+
+- Both experts are quantized; `--quantization-ignored-layers` matches module
+  paths in both (`proj_out`, `blocks.0.ffn`, ...).
+- The fused INT8 kernels are JIT-compiled once per machine (about a minute,
+  needs nvcc) for CC 9.0 (H100/H200), 10.0 (B200/GB200) and 12.0 / 12.1
+  (RTX PRO 6000 Blackwell, RTX 50 series, DGX Spark).
+- CC 10.3 (B300/GB300) is refused by the JIT backend on purpose (Blackwell
+  Ultra's INT8 tensor-core rate makes W8A8 a slowdown, see
+  [ConvRot INT8](/docs/sglang-diffusion/quantization#convrot-int8)); there the
+  quantized option for T2V-A14B is the
+  [ModelOpt FP8/NVFP4 transformers](/docs/sglang-diffusion/quantization#validated-modelopt-checkpoints),
+  and I2V-A14B has no validated quantized path today.
+- Loading stages the BF16 weights on the GPU before quantizing them; the load
+  peak stays below the runtime peak.
 
 ## 5. Benchmark
 

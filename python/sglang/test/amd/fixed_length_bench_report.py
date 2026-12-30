@@ -2,7 +2,7 @@
 
 The record is a list with one entry per server cell, as
 ``fixed_length_bench_common`` writes it: the cell's GSM8K gate and the
-``bench_serving`` result of each (ISL, OSL, concurrency) point it ran.
+``server_traffic`` result of each (ISL, OSL, concurrency) point it ran.
 Standard library only.
 """
 
