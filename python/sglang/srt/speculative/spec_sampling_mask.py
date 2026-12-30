@@ -66,6 +66,7 @@ def validate_spec_sampling_mask_request(
 
 
 class SpeculativeSamplingMaskCapture(msgspec.Struct):
+    # One row per batch index.
     target_probs: torch.Tensor | None
     batch_indices: torch.Tensor
     max_top_k: int
@@ -86,23 +87,39 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             ..., torch.Tensor
         ] = build_speculative_verify_target_probs,
     ) -> SpeculativeSamplingMaskCapture | None:
-        """Rebuild the verified target policy after acceptance; returns None
-        when no request in the batch captures sampling output."""
-        if sampling_info.sampling_mask_batch_indices is None:
+        """Rebuild the captured rows' verified target policy after acceptance;
+        returns None when no request in the batch captures sampling output."""
+        batch_indices = sampling_info.sampling_mask_batch_indices
+        if batch_indices is None:
             return None
         target_probs = None
         if not sampling_info.facts.all_greedy:
+            if batch_indices.numel() < bs:
+                next_token_logits = (
+                    next_token_logits.unflatten(0, (bs, draft_token_num))
+                    .index_select(0, batch_indices)
+                    .flatten(0, 1)
+                )
+                sampling_info = msgspec.structs.replace(
+                    sampling_info,
+                    **{
+                        name: getattr(sampling_info, name).index_select(
+                            0, batch_indices
+                        )
+                        for name in ("temperatures", "top_ks", "top_ps", "min_ps")
+                    },
+                )
             target_probs = build_target_probs(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
                 draft_token_num=draft_token_num,
-                bs=bs,
+                bs=batch_indices.numel(),
                 max_top_k=draft_input.max_top_k,
                 uniform_top_k_value=draft_input.uniform_top_k_value,
             )
         return cls(
             target_probs=target_probs,
-            batch_indices=sampling_info.sampling_mask_batch_indices,
+            batch_indices=batch_indices,
             max_top_k=max(sampling_info.sampling_mask_top_ks),
             greedy_mask=greedy_mask,
             support_capture_indices=sampling_info.sampling_support_logprobs_capture_indices,
@@ -135,7 +152,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         else:
             # Zero when no row returns a mask, which selects no candidates.
             max_top_k = min(int(self.max_top_k), self.target_probs.shape[-1])
-            target_probs = self.target_probs.index_select(0, batch_indices)
+            target_probs = self.target_probs
             support_probs, support_tokens = torch.topk(
                 target_probs, k=max_top_k, dim=-1
             )
