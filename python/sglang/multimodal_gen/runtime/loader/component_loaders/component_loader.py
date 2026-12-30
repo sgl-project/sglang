@@ -158,6 +158,7 @@ class ComponentLoader(ABC):
 
     # diffusers or transformers (a tuple lists several accepted spellings)
     expected_library: str | tuple[str, ...] = ""
+    supports_encoder_only_vae_load: bool = False
 
     _loaders_registered = False
 
@@ -395,6 +396,16 @@ class ComponentLoader(ABC):
         if self.should_skip_component_load(server_args, component_name):
             return self.load_skipped_stub(
                 component_model_path, server_args, component_name
+            )
+        if (
+            get_module_role(self.structural_component_name(component_name))
+            == RoleType.DECODER
+            and server_args.vae_load_mode == VAELoadMode.ENCODER_ONLY.value
+            and not self.supports_encoder_only_vae_load
+        ):
+            raise ComponentCheckpointUnsupportedError(
+                f"{type(self).__name__} does not support --vae-load-mode "
+                f"encoder_only for component {component_name!r}"
             )
         self.component_load_precision(server_args, component_name)
         component_weight_override = self.resolve_component_weight_override(

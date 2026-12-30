@@ -188,7 +188,7 @@ def maybe_optimize_minimax_h3_vae(
     the cuDNN SDPA and the CUDA QK RMSNorm+RoPE fusion do not apply there."""
     from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3VideoVAE
 
-    if not isinstance(vae, MiniMaxH3VideoVAE):
+    if not isinstance(vae, MiniMaxH3VideoVAE) or vae.decoder is None:
         return vae
     # One gate drives the model's batched decode and the attention fusion;
     # registering it here keeps batching to the platforms this installer runs on.

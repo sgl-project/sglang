@@ -62,6 +62,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
 )
 from sglang.multimodal_gen.runtime.loader.skipped_component import (
     SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
     SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
@@ -305,7 +306,11 @@ def _skip_load_or_decode_error(
     if server_args.vae_load_mode != VAELoadMode.FULL.value:
         for req in batch:
             if not req.rollout or req.rollout_return_generated_output:
-                return SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR
+                return (
+                    SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR
+                    if server_args.vae_load_mode == VAELoadMode.NONE.value
+                    else SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR
+                )
     return _skip_decode_error(stages, batch, disagg_mode=server_args.disagg_mode)
 
 

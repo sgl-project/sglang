@@ -30,14 +30,21 @@ SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR = (
     "supports rollout requests with rollout=True and "
     "rollout_return_generated_output=False"
 )
+SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR = (
+    "Server started with --vae-load-mode encoder_only has no VAE decoder loaded "
+    "and only supports rollout requests with rollout=True and "
+    "rollout_return_generated_output=False"
+)
 SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR = (
     "Server started with --vae-load-mode none has no VAE loaded and cannot "
-    "encode conditioning or reference media"
+    "encode conditioning or reference media; use --vae-load-mode encoder_only "
+    "to keep the VAE encoder loaded"
 )
 
 SKIP_LOAD_CLIENT_ERROR_MESSAGES: tuple[str, ...] = (
     SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
     SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
     SKIP_VAE_LOAD_ENCODING_UNSUPPORTED_ERROR,
 )
 
@@ -61,6 +68,14 @@ class SkippedComponentStub(nn.Module):
 
 def is_skipped_component(module: Any) -> bool:
     return isinstance(module, SkippedComponentStub)
+
+
+def is_encoder_only_vae(module: Any) -> bool:
+    return (
+        getattr(module, "encoder", None) is not None
+        and getattr(module, "decoder", None) is None
+        and getattr(module, "checkpoint_key_filter", None) is not None
+    )
 
 
 def has_skipped_dit(modules: Mapping[str, Any]) -> bool:

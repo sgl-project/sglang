@@ -119,6 +119,7 @@ class VAELoadMode(str, Enum):
     """Startup weight-loading mode for VAE components."""
 
     FULL = "full"
+    ENCODER_ONLY = "encoder_only"
     NONE = "none"
 
     @classmethod
@@ -363,7 +364,7 @@ class ServerArgs(DisaggServerArgsMixin):
     output_store_backend_extra_config: str | None = None
     # Skip loading denoiser / DiT weights at startup (for 0-step rollout servers that only emit noise + conditioning).
     skip_dit_load: bool = False
-    # Startup weight-loading policy for VAE components ("full" or "none").
+    # Startup weight-loading policy for VAE components ("full", "encoder_only", or "none").
     vae_load_mode: str = VAELoadMode.FULL.value
 
     pipeline_config: PipelineConfig = field(default_factory=PipelineConfig, repr=False)
@@ -2921,11 +2922,13 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.vae_load_mode,
             help=(
                 "Startup weight-loading mode for decoder/VAE components: 'full' "
-                "loads all weights; 'none' skips loading decoder-role components "
-                "handled by VAELoader (vae, video_vae, audio_vae; other decoder "
-                "slots such as vocoder, turbo_vae, and diffusion_decoder fail "
-                "closed at startup) for rollout-only servers without decoding or "
-                "VAE reference encoding."
+                "loads all weights; 'encoder_only' keeps VAE encoders loaded "
+                "while skipping decoder weights (e.g. ref2va/i2v/i2i rollout "
+                "servers); 'none' skips loading decoder-role components handled "
+                "by VAELoader (vae, video_vae, audio_vae; other decoder slots "
+                "such as vocoder, turbo_vae, and diffusion_decoder fail closed "
+                "at startup) for rollout-only servers without decoding or VAE "
+                "reference encoding."
             ),
         )
 
