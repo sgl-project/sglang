@@ -501,7 +501,7 @@ class MegaMoeInput(NamedTuple):
         setattr(rows, MEGA_MOE_INPUT_TAG, (self.buf, self.num_tokens))
 
 
-def mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
+def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     tag = getattr(rows, MEGA_MOE_INPUT_TAG, None)
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
 
@@ -830,7 +830,7 @@ def run_mega_routed_experts(
             )
         if not (
             routing_in_buffer
-            and mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+            and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
         ):
             mega_moe_pre_dispatch(
                 hidden_states,

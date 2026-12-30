@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 from sglang.srt.hardware_backend.npu.moe.mega_moe import _BUFFER_NAME
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.layers.moe.mega_moe import MegaMoeInput, mega_moe_input_in_buffer
+from sglang.srt.layers.moe.mega_moe import MegaMoeInput, _mega_moe_input_in_buffer
 from sglang.srt.layers.moe.utils import is_sbo_enabled, is_tbo_enabled
 from sglang.srt.runtime_context import get_buffer, get_exec, get_parallel
 
@@ -173,7 +173,7 @@ def _stage_tile(
         # An idle rank still joins the collective, with no local inputs.
         return
 
-    if not mega_moe_input_in_buffer(hidden_states, buffer, num_rows):
+    if not _mega_moe_input_in_buffer(hidden_states, buffer, num_rows):
         _stage_activations(buffer, hidden_states, quantize)
 
     # Direct MegaGate outputs are contiguous prefix views from route_slots().
