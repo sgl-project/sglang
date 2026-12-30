@@ -212,40 +212,17 @@ def _auto_tokenizer_from_pretrained(tokenizer_name, *args, **common_kwargs):
 
 
 def _resolve_tokenizers_backend(tokenizer_name, *args, **common_kwargs):
-    """Resolve generic ``TokenizersBackend`` to a proper tokenizer class.
-
-    In transformers v5, ``AutoTokenizer`` falls back to ``TokenizersBackend``
-    when the model_type has no tokenizer mapping.  This retries with
-    ``use_fast=False``, then attempts loading by the class declared in
-    ``tokenizer_config.json``.  May still return a ``TokenizersBackend``
-    if all retries fail (with a warning).
-    """
-    logger.debug(
-        "Tokenizer loaded as generic TokenizersBackend for %s, "
-        "retrying with use_fast=False",
-        tokenizer_name,
+    # Transformers v5 AutoTokenizer discards use_fast, so retry only with
+    # the declared class, which may still use the flag.
+    common_kwargs["use_fast"] = False
+    tokenizer = _load_tokenizer_by_declared_class(
+        tokenizer_name, *args, **common_kwargs
     )
-    common_kwargs = {**common_kwargs, "use_fast": False}
-    try:
-        tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer_name, *args, **common_kwargs
-        )
-    except (ValueError, TypeError, OSError, ImportError, RuntimeError) as e:
-        raise RuntimeError(
-            f"Retry with use_fast=False for {tokenizer_name} also failed "
-            f"(initial load returned TokenizersBackend): {e}"
-        ) from e
 
-    if type(tokenizer).__name__ == _TOKENIZERS_BACKEND:
-        tokenizer = (
-            _load_tokenizer_by_declared_class(tokenizer_name, *args, **common_kwargs)
-            or tokenizer
-        )
-
-    if type(tokenizer).__name__ == _TOKENIZERS_BACKEND:
+    if tokenizer is None or type(tokenizer).__name__ == _TOKENIZERS_BACKEND:
         if common_kwargs.get("trust_remote_code"):
             logger.warning(
-                "Tokenizer for %s is still TokenizersBackend after retries "
+                "Tokenizer for %s is still TokenizersBackend after class resolution "
                 "with --trust-remote-code. Model-specific tokenizer attributes "
                 "may be missing.",
                 tokenizer_name,
@@ -644,8 +621,9 @@ def get_tokenizer(
                 type(tokenizer).__name__ == _TOKENIZERS_BACKEND
                 and tokenizer_backend != "fastokens"
             ):
-                tokenizer = _resolve_tokenizers_backend(
-                    tokenizer_name, *args, **common_kwargs
+                tokenizer = (
+                    _resolve_tokenizers_backend(tokenizer_name, *args, **common_kwargs)
+                    or tokenizer
                 )
 
         if tokenizer is not None:
