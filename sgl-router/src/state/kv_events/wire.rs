@@ -19,6 +19,7 @@
 //! This module deserializes those bytes into Rust types and exposes a single
 //! [`decode_event_batch`] entry point.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -72,8 +73,8 @@ pub struct BlockStored {
     pub lora_id: Option<i64>,
     pub lora_name: Option<String>,
     pub cache_salt: Option<String>,
-    /// Whether `token_ids` arrived as `[t_i, t_{i+1}]` pairs, i.e. the worker's
-    /// block-hash mode; the index uses it to pick the query hasher.
+    /// Whether `token_ids` contains flattened `[t_i, t_{i+1}]` pairs.
+    /// The index uses this to pick the query hasher.
     pub is_bigram: bool,
     /// Storage tier (`"GPU"`, `"CPU_PINNED"`, `"DISK"`, `"EXTERNAL"`).
     /// Optional in the Python schema (`= None` default), so it may be
@@ -123,23 +124,62 @@ pub enum DecodeError {
 /// typed [`DecodeError::PayloadTooLarge`] in [`decode_event_batch`].
 const PAYLOAD_TOO_LARGE_TAG: &str = "kv_events::wire::PAYLOAD_TOO_LARGE";
 
+impl BlockStored {
+    fn apply_lookahead<E: de::Error>(mut self, lookahead: Lookahead) -> Result<WireEvent, E> {
+        let n = self.token_ids.len();
+        let width = self.block_size as usize;
+        if self.is_bigram
+            || !lookahead.valid
+            || n == 0
+            || lookahead.tokens.len() != self.block_hashes.len()
+            || width.checked_mul(self.block_hashes.len()) != Some(n)
+        {
+            return Err(E::custom(
+                "lookahead_token_ids requires nonempty integer lists for complete flat blocks",
+            ));
+        }
+        let len = 2 * n;
+        if len > MAX_TOKENS_PER_EVENT {
+            return Err(E::custom(format!(
+                "{PAYLOAD_TOO_LARGE_TAG}:token_ids:{len}:{MAX_TOKENS_PER_EVENT}"
+            )));
+        }
+        if lookahead.multiple {
+            return Ok(WireEvent::Unsupported(self));
+        }
+
+        // Expand backwards in place. Each block ends with its own lookahead,
+        // even when the next block starts with a different token.
+        self.token_ids.resize(len, 0);
+        for (block, mut next) in lookahead.tokens.into_iter().enumerate().rev() {
+            let start = block * width;
+            for i in (start..start + width).rev() {
+                let token = self.token_ids[i];
+                self.token_ids[2 * i] = token;
+                self.token_ids[2 * i + 1] = next;
+                next = token;
+            }
+        }
+        self.is_bigram = true;
+        Ok(WireEvent::Routed(KvCacheEvent::BlockStored(self)))
+    }
+}
+
 /// Decode a single ZMQ payload frame from SGLang's `ZmqEventPublisher`.
 ///
 /// The payload is the `payload` arg to `_pub.send_multipart((topic, seq,
 /// payload))` — the topic and 8-byte big-endian sequence number are separate
 /// frames and are NOT part of the msgpack input here.
 ///
-/// Caps the per-event `block_hashes` and `token_ids` lengths
-/// ([`MAX_HASHES_PER_EVENT`], [`MAX_TOKENS_PER_EVENT`]) so a misbehaving
-/// worker — or a corrupted msgpack length prefix — cannot trigger an
-/// unbounded allocation in the router.
+/// Bound the number of block hashes and lookahead lists by [`MAX_HASHES_PER_EVENT`]
+/// and the expanded token count by [`MAX_TOKENS_PER_EVENT`]. A corrupted
+/// msgpack length prefix must not trigger an unbounded allocation.
 pub fn decode_event_batch(bytes: &[u8]) -> Result<KvEventBatch, DecodeError> {
     match rmp_serde::from_slice::<KvEventBatch>(bytes) {
         Ok(b) => Ok(b),
         Err(e) => {
             // Rewrap the size-cap sentinel into the typed variant. The
-            // sentinel string is set by `BoundedI64Vec` / `BoundedU32Vec`
-            // below; everything else is a true msgpack decode failure.
+            // bounded field decoders use this tag for size violations.
             let s = e.to_string();
             if let Some(rest) = s.strip_prefix(PAYLOAD_TOO_LARGE_TAG) {
                 // Format: "<TAG>:<field>:<len>:<cap>"
@@ -150,6 +190,7 @@ pub fn decode_event_batch(bytes: &[u8]) -> Result<KvEventBatch, DecodeError> {
                     if let (Ok(len), Ok(cap)) = (len.parse::<usize>(), cap.parse::<usize>()) {
                         let field = match field {
                             "block_hashes" => "block_hashes",
+                            "lookahead_token_ids" => "lookahead_token_ids",
                             "token_ids" => "token_ids",
                             // Unknown — fall through to Msgpack.
                             _ => return Err(DecodeError::Msgpack(e)),
@@ -163,13 +204,60 @@ pub fn decode_event_batch(bytes: &[u8]) -> Result<KvEventBatch, DecodeError> {
     }
 }
 
-/// Newtype wrapping `Vec<i64>` whose `Deserialize` impl rejects sequences
+/// rmp-serde exposes a MessagePack bin to deserialize_seq as a sequence of
+/// synthetic u8s. Real array elements go through the MessagePack deserializer,
+/// which unwraps a newtype even for a positive fixint. Serde's byte adapter
+/// sends the bare u8 instead. Check only the first element. An empty list
+/// already fails the complete-block check for an explicit lookahead.
+///
+/// Keeping deserialize_seq preserves legacy byte sequences and UTF-8 errors.
+/// deserialize_any would also expose invalid MessagePack strings as bytes.
+fn next_id<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
+    seq: &mut A,
+    from_bin: &mut Option<bool>,
+) -> Result<Option<T>, A::Error> {
+    if from_bin.is_some() {
+        return seq.next_element();
+    }
+    struct First<T>(T, bool);
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for First<T> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V<T>(std::marker::PhantomData<T>);
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+                type Value = First<T>;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an ID or a binary byte")
+                }
+                fn visit_newtype_struct<D: Deserializer<'de>>(
+                    self,
+                    d: D,
+                ) -> Result<Self::Value, D::Error> {
+                    T::deserialize(d).map(|value| First(value, false))
+                }
+                fn visit_u8<E: de::Error>(self, byte: u8) -> Result<Self::Value, E> {
+                    T::deserialize(de::value::U8Deserializer::new(byte))
+                        .map(|value| First(value, true))
+                }
+            }
+            d.deserialize_newtype_struct("FirstId", V(std::marker::PhantomData))
+        }
+    }
+    Ok(seq.next_element::<First<T>>()?.map(|First(id, binary)| {
+        *from_bin = Some(binary);
+        id
+    }))
+}
+
+/// Wrapper around `Vec<i64>` whose `Deserialize` impl rejects sequences
 /// announcing more than [`MAX_HASHES_PER_EVENT`] elements *before* doing
 /// the per-element work. Required because `rmp-serde` pre-sizes the
 /// destination `Vec` from the msgpack length prefix; a malicious or
 /// corrupted prefix would otherwise prompt a multi-gigabyte allocation.
 #[derive(Debug, Clone, PartialEq)]
-struct BoundedI64Vec(Vec<i64>);
+struct BoundedI64Vec {
+    ids: Vec<i64>,
+    from_bin: bool,
+}
 
 impl<'de> Deserialize<'de> for BoundedI64Vec {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -178,11 +266,11 @@ impl<'de> Deserialize<'de> for BoundedI64Vec {
     {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Vec<i64>;
+            type Value = BoundedI64Vec;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a msgpack array of i64 values")
             }
-            fn visit_seq<A>(self, mut seq: A) -> Result<Vec<i64>, A::Error>
+            fn visit_seq<A>(self, mut seq: A) -> Result<BoundedI64Vec, A::Error>
             where
                 A: SeqAccess<'de>,
             {
@@ -197,7 +285,8 @@ impl<'de> Deserialize<'de> for BoundedI64Vec {
                     Some(h) => Vec::with_capacity(h),
                     None => Vec::new(),
                 };
-                while let Some(v) = seq.next_element::<i64>()? {
+                let mut from_bin = None;
+                while let Some(v) = next_id::<i64, _>(&mut seq, &mut from_bin)? {
                     if out.len() >= MAX_HASHES_PER_EVENT {
                         return Err(de::Error::custom(format!(
                             "{PAYLOAD_TOO_LARGE_TAG}:block_hashes:{}:{MAX_HASHES_PER_EVENT}",
@@ -206,11 +295,129 @@ impl<'de> Deserialize<'de> for BoundedI64Vec {
                     }
                     out.push(v);
                 }
-                Ok(out)
+                Ok(BoundedI64Vec {
+                    ids: out,
+                    from_bin: from_bin.unwrap_or(false),
+                })
             }
         }
-        let v = deserializer.deserialize_seq(V)?;
-        Ok(BoundedI64Vec(v))
+        deserializer.deserialize_seq(V)
+    }
+}
+
+/// The tag and ownership can follow this field in a MessagePack map.
+#[derive(Default)]
+struct Lookahead {
+    tokens: Vec<u32>,
+    valid: bool,
+    multiple: bool,
+}
+
+impl<'de> Deserialize<'de> for Lookahead {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut value = Self::default();
+        value.valid = d.deserialize_any(LookaheadPart::Blocks(&mut value))?;
+        Ok(value)
+    }
+}
+
+/// Validate every token but retain at most one per block.
+enum LookaheadPart<'a> {
+    Blocks(&'a mut Lookahead),
+    Block(&'a mut Lookahead),
+    Token(&'a mut u32),
+}
+
+impl<'de> de::DeserializeSeed<'de> for LookaheadPart<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        // deserialize_seq would let rmp-serde treat a binary string as a list.
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LookaheadPart<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a nonempty list of lookahead tokens per block")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let cap = match self {
+            Self::Blocks(_) => MAX_HASHES_PER_EVENT,
+            _ => MAX_TOKENS_PER_EVENT,
+        };
+        if let Some(len) = seq.size_hint().filter(|&n| n > cap) {
+            return Err(de::Error::custom(format!(
+                "{PAYLOAD_TOO_LARGE_TAG}:lookahead_token_ids:{len}:{cap}"
+            )));
+        }
+        match self {
+            Self::Blocks(out) => {
+                let mut valid = true;
+                while let Some(ok) = seq.next_element_seed(LookaheadPart::Block(out))? {
+                    valid &= ok;
+                }
+                Ok(valid)
+            }
+            Self::Block(out) => {
+                if out.tokens.len() == MAX_HASHES_PER_EVENT {
+                    return Err(de::Error::custom(format!(
+                        "{PAYLOAD_TOO_LARGE_TAG}:lookahead_token_ids:{}:{MAX_HASHES_PER_EVENT}",
+                        out.tokens.len() + 1
+                    )));
+                }
+                let mut token = 0;
+                let first = seq.next_element_seed(LookaheadPart::Token(&mut token))?;
+                let mut valid = first == Some(true);
+                while let Some(ok) = seq.next_element_seed(LookaheadPart::Token(&mut token))? {
+                    out.multiple = true;
+                    valid &= ok;
+                }
+                out.tokens.push(token);
+                Ok(valid)
+            }
+            Self::Token(_) => {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+        }
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<bool, E> {
+        if let Self::Token(out) = self {
+            *out = value as u32;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<bool, E> {
+        self.visit_u64(value as u64)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        IgnoredAny::deserialize(d)?;
+        Ok(false)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_bytes<E>(self, _: &[u8]) -> Result<bool, E> {
+        Ok(false)
     }
 }
 
@@ -297,7 +504,11 @@ impl<'de> Deserialize<'de> for TokenCell {
 /// (unigram) token ids and bigram `[t_i, t_{i+1}]` pairs via [`TokenCell`],
 /// flattening the latter.
 #[derive(Debug, Clone, PartialEq)]
-struct BoundedU32Vec(Vec<u32>, bool);
+struct BoundedU32Vec {
+    ids: Vec<u32>,
+    is_bigram: bool,
+    from_bin: bool,
+}
 
 impl<'de> Deserialize<'de> for BoundedU32Vec {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -328,7 +539,8 @@ impl<'de> Deserialize<'de> for BoundedU32Vec {
                 // Each element is either a scalar token id (unigram) or a
                 // `[t_i, t_{i+1}]` pair (bigram); flatten both into `out`.
                 let mut is_bigram = false;
-                while let Some(cell) = seq.next_element::<TokenCell>()? {
+                let mut from_bin = None;
+                while let Some(cell) = next_id::<TokenCell, _>(&mut seq, &mut from_bin)? {
                     let push = |t: u32, out: &mut Vec<u32>| -> Result<(), A::Error> {
                         if out.len() >= MAX_TOKENS_PER_EVENT {
                             return Err(de::Error::custom(format!(
@@ -349,7 +561,11 @@ impl<'de> Deserialize<'de> for BoundedU32Vec {
                         }
                     }
                 }
-                Ok(BoundedU32Vec(out, is_bigram))
+                Ok(BoundedU32Vec {
+                    ids: out,
+                    is_bigram,
+                    from_bin: from_bin.unwrap_or(false),
+                })
             }
         }
         deserializer.deserialize_seq(V)
@@ -385,7 +601,7 @@ impl<'de> Deserialize<'de> for KvEventBatch {
                 let events: Vec<WireEvent> = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::missing_field("events"))?;
-                let events = events.into_iter().filter_map(|event| event.0).collect();
+                let events = WireEvent::routed(events);
                 // attn_dp_rank may be present-as-nil, present-as-int, or
                 // omitted entirely under msgspec's `omit_defaults`.
                 let attn_dp_rank: Option<u32> = seq.next_element()?.unwrap_or(None);
@@ -404,9 +620,56 @@ impl<'de> Deserialize<'de> for KvEventBatch {
     }
 }
 
-/// One decoded event, or `None` when `ownership` names a storage backend
-/// (e.g. KVCR DRAM): that is not the worker's GPU or host cache, so it is dropped.
-struct WireEvent(Option<KvCacheEvent>);
+enum WireEvent {
+    BackendOwned,
+    Unsupported(BlockStored),
+    Routed(KvCacheEvent),
+}
+
+impl WireEvent {
+    fn routed(events: Vec<Self>) -> Vec<KvCacheEvent> {
+        let mut skipped = HashMap::<_, HashSet<i64>>::new();
+        let mut unsupported = 0usize;
+        let mut dependent = 0usize;
+        let routed = events
+            .into_iter()
+            .filter_map(|wire| match wire {
+                Self::BackendOwned => None,
+                Self::Unsupported(store) => {
+                    unsupported += 1;
+                    let key = (store.lora_name.filter(|s| !s.is_empty()), store.cache_salt);
+                    skipped.entry(key).or_default().extend(store.block_hashes);
+                    None
+                }
+                Self::Routed(KvCacheEvent::BlockStored(store)) if !skipped.is_empty() => {
+                    let key = (
+                        store.lora_name.clone().filter(|s| !s.is_empty()),
+                        store.cache_salt.clone(),
+                    );
+                    if let Some(hashes) = skipped.get_mut(&key) {
+                        // An unknown parent normally attaches at root. A known skipped
+                        // parent must not turn a continuation into a prompt prefix.
+                        if store.parent_block_hash.is_some_and(|h| hashes.contains(&h)) {
+                            dependent += 1;
+                            hashes.extend(store.block_hashes);
+                            return None;
+                        }
+                        // A later valid announcement can establish the missing parent.
+                        for hash in &store.block_hashes {
+                            hashes.remove(hash);
+                        }
+                    }
+                    Some(KvCacheEvent::BlockStored(store))
+                }
+                Self::Routed(event) => Some(event),
+            })
+            .collect();
+        if unsupported != 0 {
+            tracing::debug!(unsupported, dependent, "skipped KV stores in event batch");
+        }
+        routed
+    }
+}
 
 impl<'de> Deserialize<'de> for WireEvent {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -420,6 +683,7 @@ impl<'de> Deserialize<'de> for WireEvent {
             BlockHashes,
             ParentBlockHash,
             TokenIds,
+            LookaheadTokenIds,
             BlockSize,
             LoraId,
             LoraName,
@@ -446,6 +710,7 @@ impl<'de> Deserialize<'de> for WireEvent {
                             "block_hashes" => EventField::BlockHashes,
                             "parent_block_hash" => EventField::ParentBlockHash,
                             "token_ids" => EventField::TokenIds,
+                            "lookahead_token_ids" => EventField::LookaheadTokenIds,
                             "block_size" => EventField::BlockSize,
                             "lora_id" => EventField::LoraId,
                             "lora_name" => EventField::LoraName,
@@ -477,6 +742,7 @@ impl<'de> Deserialize<'de> for WireEvent {
                 let mut block_hashes: Option<BoundedI64Vec> = None;
                 let mut parent_block_hash: Option<i64> = None;
                 let mut token_ids: Option<BoundedU32Vec> = None;
+                let mut lookahead_token_ids: Option<Lookahead> = None;
                 let mut block_size: Option<u32> = None;
                 let mut lora_id: Option<i64> = None;
                 let mut lora_name: Option<String> = None;
@@ -490,6 +756,7 @@ impl<'de> Deserialize<'de> for WireEvent {
                         // Optional fields may be present as nil or omitted entirely.
                         EventField::ParentBlockHash => parent_block_hash = map.next_value()?,
                         EventField::TokenIds => token_ids = Some(map.next_value()?),
+                        EventField::LookaheadTokenIds => lookahead_token_ids = map.next_value()?,
                         EventField::BlockSize => block_size = Some(map.next_value()?),
                         EventField::LoraId => lora_id = map.next_value()?,
                         EventField::LoraName => lora_name = map.next_value()?,
@@ -502,28 +769,37 @@ impl<'de> Deserialize<'de> for WireEvent {
                     }
                 }
                 let tag = tag.ok_or_else(|| de::Error::missing_field("type"))?;
-                let is_bigram = token_ids.as_ref().is_some_and(|tokens| tokens.1);
                 let event = match tag.as_str() {
-                    "BlockStored" => Ok(KvCacheEvent::BlockStored(BlockStored {
-                        block_hashes: block_hashes
-                            .ok_or_else(|| de::Error::missing_field("block_hashes"))?
-                            .0,
-                        parent_block_hash,
-                        token_ids: token_ids
-                            .ok_or_else(|| de::Error::missing_field("token_ids"))?
-                            .0,
-                        block_size: block_size
-                            .ok_or_else(|| de::Error::missing_field("block_size"))?,
-                        lora_id,
-                        lora_name,
-                        cache_salt,
-                        is_bigram,
-                        medium,
-                    })),
+                    "BlockStored" => {
+                        let hashes =
+                            block_hashes.ok_or_else(|| de::Error::missing_field("block_hashes"))?;
+                        let tokens =
+                            token_ids.ok_or_else(|| de::Error::missing_field("token_ids"))?;
+                        if ownership.is_none()
+                            && lookahead_token_ids.is_some()
+                            && (hashes.from_bin || tokens.from_bin)
+                        {
+                            return Err(de::Error::custom(
+                                "explicit lookahead requires arrays for block_hashes and token_ids",
+                            ));
+                        }
+                        Ok(KvCacheEvent::BlockStored(BlockStored {
+                            block_hashes: hashes.ids,
+                            parent_block_hash,
+                            token_ids: tokens.ids,
+                            block_size: block_size
+                                .ok_or_else(|| de::Error::missing_field("block_size"))?,
+                            lora_id,
+                            lora_name,
+                            cache_salt,
+                            is_bigram: tokens.is_bigram,
+                            medium,
+                        }))
+                    }
                     "BlockRemoved" => Ok(KvCacheEvent::BlockRemoved(BlockRemoved {
                         block_hashes: block_hashes
                             .ok_or_else(|| de::Error::missing_field("block_hashes"))?
-                            .0,
+                            .ids,
                         medium,
                     })),
                     "AllBlocksCleared" => Ok(KvCacheEvent::AllBlocksCleared),
@@ -532,7 +808,15 @@ impl<'de> Deserialize<'de> for WireEvent {
                         &["BlockStored", "BlockRemoved", "AllBlocksCleared"],
                     )),
                 }?;
-                Ok(WireEvent(ownership.is_none().then_some(event)))
+                if ownership.is_some() {
+                    return Ok(WireEvent::BackendOwned);
+                }
+                match (event, lookahead_token_ids) {
+                    (KvCacheEvent::BlockStored(store), Some(lookahead)) => {
+                        store.apply_lookahead(lookahead)
+                    }
+                    (event, _) => Ok(WireEvent::Routed(event)),
+                }
             }
         }
 
@@ -789,6 +1073,154 @@ mod tests {
             }
             other => panic!("expected BlockStored, got {other:?}"),
         }
+    }
+
+    fn block_stored_with_lookahead(
+        hashes: &[i64],
+        tokens: &[u32],
+        lookahead: &[u8],
+        extra: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut event = Vec::new();
+        write_event_map(
+            &mut event,
+            "BlockStored",
+            block_stored_field_count(None, extra) + 1,
+        );
+        write_key(&mut event, "lookahead_token_ids");
+        event.extend_from_slice(lookahead);
+        write_block_stored_fields(
+            &mut event,
+            hashes,
+            Some(42),
+            |buf| write_u32_array(buf, tokens),
+            2,
+            None,
+            None,
+            extra,
+        );
+        event
+    }
+
+    /// Each block uses its own tail, even if it differs from the next block's first token.
+    #[test]
+    fn lookahead_matches_bigram_pairs() {
+        for n in 1..=2 {
+            let hashes = &[111, 222][..n];
+            let pairs = &[(10, 20), (20, 30), (40, 50), (50, 60)][..2 * n];
+            let legacy = build_block_stored_bigram_bytes(hashes, Some(42), pairs, 2, None, None);
+            let mut tails = Vec::new();
+            mp::write_array_len(&mut tails, n as u32).unwrap();
+            for &tail in &[30, 60][..n] {
+                write_u32_array(&mut tails, &[tail]);
+            }
+            let event =
+                block_stored_with_lookahead(hashes, &[10, 20, 40, 50][..2 * n], &tails, &[]);
+            let bytes = build_batch_bytes(1.0, &[event, legacy], None, true);
+            let batch = decode_event_batch(&bytes).unwrap();
+            assert_eq!(batch.events[0], batch.events[1]);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_bigram_lookahead() {
+        for lookahead in [
+            &[0x91, 0x90][..],
+            &[0x91, 0x92, 30, 0xc3],
+            &[0x91, 0xc4, 2, 30, 40],
+        ] {
+            let event = block_stored_with_lookahead(&[111], &[10, 20], lookahead, &[]);
+            let bytes = build_batch_bytes(1.0, &[event], None, true);
+            assert!(matches!(
+                decode_event_batch(&bytes),
+                Err(DecodeError::Msgpack(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn explicit_lookahead_requires_arrays_before_skipping_a_parent() {
+        let child = build_block_stored_bytes(&[66], Some(65), &[11, 21], 2, None, None);
+        let other = build_block_stored_bytes(&[99], None, &[1, 2], 2, None, None);
+        let decode = |hashes: &[u8], tokens: &[u8], tail: &[u8]| {
+            let mut store = Vec::new();
+            write_event_map(&mut store, "BlockStored", 4);
+            write_key(&mut store, "block_hashes");
+            store.extend_from_slice(hashes);
+            write_key(&mut store, "token_ids");
+            store.extend_from_slice(tokens);
+            write_key(&mut store, "block_size");
+            mp::write_uint(&mut store, 2).unwrap();
+            write_key(&mut store, "lookahead_token_ids");
+            store.extend_from_slice(tail);
+            let events = [store, child.clone(), other.clone()];
+            decode_event_batch(&build_batch_bytes(1.0, &events, None, true))
+        };
+        let hashes = &[0x91, 0xcc, 65];
+        let tokens = &[0x92, 0xcc, 10, 20];
+        let multiple = &[0x91, 0x92, 30, 40];
+        let batch = decode(hashes, tokens, multiple).unwrap();
+        assert!(
+            matches!(&batch.events[..], [KvCacheEvent::BlockStored(b)] if b.block_hashes == [99])
+        );
+        for (h, t) in [
+            (&[0xc4, 1, 65][..], tokens.as_slice()),
+            (hashes.as_slice(), &[0xc4, 2, 10, 20]),
+        ] {
+            for tail in [&[0x91, 0x91, 30][..], multiple] {
+                assert!(matches!(decode(h, t, tail), Err(DecodeError::Msgpack(_))));
+            }
+            // Without an explicit lookahead, retain the old binary sequence behavior.
+            assert_eq!(decode(h, t, &[0xc0]).unwrap().events.len(), 3);
+        }
+    }
+
+    #[test]
+    fn unsupported_store_preserves_removal_and_clear() {
+        let store = block_stored_with_lookahead(&[1], &[10, 20], &[0x91, 0x92, 30, 40], &[]);
+        let remove = build_block_removed_bytes(&[7], None);
+        let clear = build_all_blocks_cleared_bytes();
+        let bytes = build_batch_bytes(1.0, &[remove, store, clear], None, true);
+        let batch = decode_event_batch(&bytes).unwrap();
+        assert!(matches!(&batch.events[..],
+            [KvCacheEvent::BlockRemoved(r), KvCacheEvent::AllBlocksCleared] if r.block_hashes == [7]
+        ));
+    }
+
+    #[test]
+    fn skipped_parent_cannot_turn_a_descendant_into_a_root() {
+        let store = |hash, parent| {
+            build_block_stored_bytes(&[hash], Some(parent), &[10, 20], 2, None, None)
+        };
+        let skipped = block_stored_with_lookahead(&[1], &[10, 20], &[0x91, 0x92, 30, 40], &[]);
+        let events = [skipped, store(2, 1), store(3, 2), store(4, 99)];
+        let batch = decode_event_batch(&build_batch_bytes(1.0, &events, None, true)).unwrap();
+        assert!(matches!(&batch.events[..],
+            [KvCacheEvent::BlockStored(b)] if b.block_hashes == [4] && b.parent_block_hash == Some(99)
+        ));
+    }
+
+    /// A lookahead on a foreign store must not hide a framework eviction or clear.
+    #[test]
+    fn ignored_lookahead_preserves_other_events() {
+        let long = [0x91, 0x92, 30, 40]; // [[30, 40]]
+        let owned = block_stored_with_lookahead(&[1], &[10, 20], &long, &[("ownership", "kvcr")]);
+        let mut remove = Vec::new();
+        write_event_map(&mut remove, "BlockRemoved", 2);
+        write_key(&mut remove, "block_hashes");
+        write_i64_array(&mut remove, &[7]);
+        write_key(&mut remove, "lookahead_token_ids");
+        remove.extend_from_slice(&long);
+        let mut clear = Vec::new();
+        write_event_map(&mut clear, "AllBlocksCleared", 1);
+        write_key(&mut clear, "lookahead_token_ids");
+        clear.extend_from_slice(&long);
+
+        let bytes = build_batch_bytes(1.0, &[remove, owned, clear], None, true);
+        let batch = decode_event_batch(&bytes).unwrap();
+        assert!(matches!(&batch.events[..],
+            [KvCacheEvent::BlockRemoved(r), KvCacheEvent::AllBlocksCleared] if r.block_hashes == [7]
+        ));
     }
 
     #[test]
