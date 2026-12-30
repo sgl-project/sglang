@@ -6022,6 +6022,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
         meta_info["completion_tokens"] = len(output_ids)
         if is_stream and self.incremental_streaming_output:
+            # This chunk repeats the last token, so its metadata covers only that one.
+            _slice_streaming_output_meta_info(meta_info, max(0, len(output_ids) - 1))
             output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
         out = {
             "text": text,

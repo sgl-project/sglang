@@ -724,7 +724,14 @@ class TestAbortOutputPayload(CustomTestCase):
     def test_abort_output_ids_match_the_streaming_mode(self):
         """Only incremental streaming collapses the abort chunk to the last
         token; cumulative chunks supersede, so they carry the whole generation.
+        The sampling metadata covers the same tokens.
         """
+        chunk = SamplingMaskChunk(
+            selected_logprobs=np.asarray([-0.5, -1.0, -2.0], dtype=np.float32),
+            lengths=np.asarray([1, 1, 1], dtype=np.int32),
+            token_ids=np.asarray([5, 6, 7], dtype=np.int32),
+            support_logprobs=np.asarray([-0.5, -1.0, -2.0], dtype=np.float32),
+        )
         cases = [
             ("incremental stream", True, True, [7]),
             ("cumulative stream", True, False, [5, 6, 7]),
@@ -737,14 +744,25 @@ class TestAbortOutputPayload(CustomTestCase):
                 rid = f"abort_output_ids_{name}"
                 state = _make_req_state(rid)
                 state.obj.stream = is_stream
+                state.obj.return_sampling_logprobs = True
+                state.obj.return_sampling_mask = True
+                state.obj.return_flat_raw_sampling_mask = False
                 state.output_ids = [5, 6, 7]
+                _add_sampling_output_to_meta_info({}, state, chunk, finished=False)
                 tm.rid_to_state[rid] = state
 
                 tm._handle_abort_req(_make_abort_req(rid))
 
                 out = state.out_list[0]
                 self.assertEqual(out["output_ids"], expected)
-                self.assertEqual(out["meta_info"]["completion_tokens"], 3)
+                meta_info = out["meta_info"]
+                self.assertEqual(meta_info["completion_tokens"], 3)
+                logprobs = [-0.5, -1.0, -2.0][-len(expected) :]
+                self.assertEqual(meta_info["output_token_sampling_logprobs"], logprobs)
+                self.assertEqual(
+                    meta_info["output_sampling_mask_logprobs"],
+                    [[pair] for pair in zip(logprobs, expected)],
+                )
 
     def test_abort_with_routed_experts_returns_no_output(self):
         """An abort echo has no routed-experts rows, so a request that asked
