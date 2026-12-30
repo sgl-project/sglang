@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -34,12 +35,19 @@ def _jit_hc_combine_module(
             "Must be a multiple of 2048."
         )
     args = make_cpp_args(hc_count, hidden_size, is_arch_support_pdl(), dtype)
+    branch_parallel = (
+        hc_count == 4
+        and hidden_size == 2048
+        and dtype == torch.bfloat16
+        and current_arch().is_sm(9, 0)
+    )
+    combine_args = make_cpp_args(*args, branch_parallel)
     return load_jit(
         "hc_combine",
-        *args,
+        *combine_args,
         cuda_files=["elementwise/hc_combine.cuh"],
         cuda_wrappers=[
-            ("hc_combine", f"HcCombineKernel<{args}>::run"),
+            ("hc_combine", f"HcCombineKernel<{combine_args}>::run"),
             ("hc_combine_split", f"HcCombineSplitKernel<{args}>::run"),
         ],
     )
