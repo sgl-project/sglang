@@ -4,7 +4,6 @@ import logging
 import re
 from collections import deque
 from dataclasses import dataclass
-from enum import Enum
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
@@ -15,6 +14,13 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.glm_xml import (
+    ARG_PAIR_RE,
+    ARG_VALUE_END_TAG,
+    KEY_START_STATES,
+    StreamState,
+    unique_argument_pairs,
+)
 from sglang.srt.function_call.utils import (
     get_schema_properties,
     infer_type_from_json_schema,
@@ -22,19 +28,6 @@ from sglang.srt.function_call.utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-_ARG_VALUE_END_TAG = "</arg_value>"
-
-
-class StreamState(str, Enum):
-    """State machine states for XML to JSON streaming conversion."""
-
-    INIT = "INIT"
-    BETWEEN = "BETWEEN"
-    IN_KEY = "IN_KEY"
-    WAITING_VALUE = "WAITING_VALUE"
-    IN_VALUE = "IN_VALUE"
-
 
 # Root keywords that can constrain a property beyond its own `properties` entry.
 _ROOT_PROPERTY_CONSTRAINTS = (
@@ -174,7 +167,7 @@ def _is_potential_json_null(value: str) -> bool:
 
     value_part = stripped[:tag_start].rstrip()
     tag_part = stripped[tag_start:]
-    return "null".startswith(value_part) and _ARG_VALUE_END_TAG.startswith(tag_part)
+    return "null".startswith(value_part) and ARG_VALUE_END_TAG.startswith(tag_part)
 
 
 def get_argument_type(
@@ -279,8 +272,10 @@ def parse_arguments(
     # Strategy 3: ast.literal_eval
     try:
         parsed_value = safe_literal_eval(json_value)
+        # Tool arguments are sent as JSON, so Python-only literals fall back to text.
+        json.dumps(parsed_value)
         return parsed_value, True
-    except (ValueError, SyntaxError):
+    except (ValueError, SyntaxError, TypeError):
         pass
 
     # Strategy 4: Treat as string
@@ -328,10 +323,7 @@ class Glm4MoeDetector(BaseFormatDetector):
         self.func_detail_regex = re.compile(
             r"\A<tool_call>(.*?)(?:\\n|\n)(.*)</tool_call>", re.DOTALL
         )
-        self.func_arg_regex = re.compile(
-            r"<arg_key>(.*?)</arg_key>(?:\\n|\s)*<arg_value>(.*?)</arg_value>",
-            re.DOTALL,
-        )
+        self.func_arg_regex = ARG_PAIR_RE
         self.current_tool_id = -1
         self.current_tool_name_sent = False
         self._streamed_raw_length = 0
@@ -366,7 +358,7 @@ class Glm4MoeDetector(BaseFormatDetector):
         self._current_key = ""
         self._current_value = ""
         self._xml_tag_buffer = ""
-        self._is_first_param = True
+        self._emitted_keys: set[str] = set()
         self._value_started = False
         self._cached_value_type: Optional[str] = (
             None  # Cache the value type for consistency
@@ -399,7 +391,7 @@ class Glm4MoeDetector(BaseFormatDetector):
                     continue
                 func_name = (func_detail.group(1) or "").strip()
                 func_args = func_detail.group(2) if func_detail.group(2) else ""
-                pairs = self.func_arg_regex.findall(func_args)
+                pairs = unique_argument_pairs(func_args)
 
                 # Parse arguments using shared method
                 arguments = self._parse_argument_pairs(pairs, func_name, tools)
@@ -520,30 +512,35 @@ class Glm4MoeDetector(BaseFormatDetector):
         for char in raw_increment:
             self._xml_tag_buffer += char
 
-            if self._stream_state in [StreamState.INIT, StreamState.BETWEEN]:
-                if self._xml_tag_buffer.endswith("<arg_key>"):
-                    self._stream_state = StreamState.IN_KEY
-                    self._current_key = ""
-                    self._xml_tag_buffer = ""
-                    json_output += "{" if self._is_first_param else ", "
-                    self._is_first_param = False
+            if self._stream_state in KEY_START_STATES and self._xml_tag_buffer.endswith(
+                "<arg_key>"
+            ):
+                if self._stream_state == StreamState.INIT:
+                    json_output += "{"
+                self._stream_state = StreamState.IN_KEY
+                self._xml_tag_buffer = ""
 
             elif self._stream_state == StreamState.IN_KEY:
                 if self._xml_tag_buffer.endswith("</arg_key>"):
                     self._current_key = self._xml_tag_buffer[:-10].strip()
                     self._xml_tag_buffer = ""
                     self._stream_state = StreamState.WAITING_VALUE
-                    json_output += (
-                        json.dumps(self._current_key, ensure_ascii=False) + ": "
-                    )
 
             elif self._stream_state == StreamState.WAITING_VALUE:
                 if self._xml_tag_buffer.endswith("<arg_value>"):
+                    self._xml_tag_buffer = ""
+                    if self._current_key in self._emitted_keys:
+                        self._stream_state = StreamState.SKIP_VALUE
+                        continue
+                    if self._emitted_keys:
+                        json_output += ", "
+                    self._emitted_keys.add(self._current_key)
+                    json_output += (
+                        json.dumps(self._current_key, ensure_ascii=False) + ": "
+                    )
                     self._stream_state = StreamState.IN_VALUE
                     self._current_value = ""
-                    self._xml_tag_buffer = ""
                     self._value_started = False
-                    # Determine and cache the value type at the start
                     self._cached_value_type = self._get_value_type(
                         func_name, self._current_key, tools
                     )
@@ -553,8 +550,8 @@ class Glm4MoeDetector(BaseFormatDetector):
                     )
 
             elif self._stream_state == StreamState.IN_VALUE:
-                if self._xml_tag_buffer.endswith(_ARG_VALUE_END_TAG):
-                    final_value = self._xml_tag_buffer[: -len(_ARG_VALUE_END_TAG)]
+                if self._xml_tag_buffer.endswith(ARG_VALUE_END_TAG):
+                    final_value = self._xml_tag_buffer[: -len(ARG_VALUE_END_TAG)]
                     self._current_value += final_value
 
                     # Use cached value type for consistency
@@ -587,10 +584,9 @@ class Glm4MoeDetector(BaseFormatDetector):
                     self._cached_value_type = None  # Reset cached type
                     self._cached_value_allows_null = False
                 else:
-                    closing_tag = _ARG_VALUE_END_TAG
                     is_potential_closing = len(self._xml_tag_buffer) <= len(
-                        closing_tag
-                    ) and closing_tag.startswith(self._xml_tag_buffer)
+                        ARG_VALUE_END_TAG
+                    ) and ARG_VALUE_END_TAG.startswith(self._xml_tag_buffer)
 
                     if not is_potential_closing:
                         content = self._xml_tag_buffer
@@ -629,6 +625,15 @@ class Glm4MoeDetector(BaseFormatDetector):
                                 json_output += content
                                 self._current_value += content
                                 self._xml_tag_buffer = ""
+
+            elif self._stream_state == StreamState.SKIP_VALUE:
+                if self._xml_tag_buffer.endswith(ARG_VALUE_END_TAG):
+                    self._xml_tag_buffer = ""
+                    self._stream_state = StreamState.BETWEEN
+                else:
+                    self._xml_tag_buffer = self._xml_tag_buffer[
+                        -len(ARG_VALUE_END_TAG) :
+                    ]
 
         return json_output
 
@@ -683,6 +688,20 @@ class Glm4MoeDetector(BaseFormatDetector):
 
                 func_name = func_name_raw.strip()
                 func_args_raw = func_args_raw.strip() if func_args_raw else ""
+
+                # detect_and_parse drops a call to a tool the request does not
+                # define; stream nothing for it either, and drop its text once
+                # the call is closed.
+                if not self.current_tool_name_sent and self._drops_undefined_tool(
+                    func_name, tools
+                ):
+                    if is_tool_end == self.eot_token:
+                        logger.warning(
+                            "Model attempted to call undefined function: %s",
+                            func_name,
+                        )
+                        self._buffer = current_text[match_end:]
+                    return StreamingParseResult(normal_text="", calls=[])
 
                 # Initialize state if this is the first tool call
                 if self.current_tool_id == -1:
@@ -749,35 +768,19 @@ class Glm4MoeDetector(BaseFormatDetector):
                             )
 
                     if is_tool_end == self.eot_token:
-                        if self._is_first_param:
-                            empty_object = "{}"
-                            calls.append(
-                                ToolCallItem(
-                                    tool_index=self.current_tool_id,
-                                    name=None,
-                                    parameters=empty_object,
-                                )
+                        # The first key opens the object even if its value is missing.
+                        suffix = "{}" if self._stream_state == StreamState.INIT else "}"
+                        calls.append(
+                            ToolCallItem(
+                                tool_index=self.current_tool_id,
+                                name=None,
+                                parameters=suffix,
                             )
-                            self.streamed_args_for_tool[self.current_tool_id] += (
-                                empty_object
-                            )
-                        else:
-                            # The streamed outer `{` is only closed here; a
-                            # trailing "}" may belong to a nested object value.
-                            closing_brace = "}"
-                            calls.append(
-                                ToolCallItem(
-                                    tool_index=self.current_tool_id,
-                                    name=None,
-                                    parameters=closing_brace,
-                                )
-                            )
-                            self.streamed_args_for_tool[self.current_tool_id] += (
-                                closing_brace
-                            )
+                        )
+                        self.streamed_args_for_tool[self.current_tool_id] += suffix
 
                         try:
-                            pairs = self.func_arg_regex.findall(func_args_raw)
+                            pairs = unique_argument_pairs(func_args_raw)
                             if pairs:
                                 arguments = self._parse_argument_pairs(
                                     pairs, func_name, tools
@@ -1346,3 +1349,16 @@ def generate_glm_grammar(
         deduped_lines.append(line)
 
     return "\n".join(deduped_lines)
+
+
+@lru_cache(maxsize=1)
+def glm47_thinking_grammar_prefix() -> str:
+    grammar = generate_glm_grammar(
+        enable_thinking=True,
+        functions=None,
+        special_tokens=GlmSpecialTokenConfig(),
+        chat_template_version="glm47",
+        accommodate_chat_template=True,
+        allow_multiple_assistant_turns=False,
+    )
+    return grammar.split("\ntext_without_special_tokens ::=", 1)[0] + "\n"

@@ -24,7 +24,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _norm(dtype=torch.bfloat16):
@@ -70,8 +70,10 @@ def provider(monkeypatch):
     monkeypatch.setattr(custom, "can_fuse_all_reduce", lambda m, h: True)
     plain = Mock(return_value=(torch.ones(2, 8), torch.full((2, 8), 2.0)))
     finalize = Mock(return_value=(torch.ones(2, 8), torch.full((2, 8), 3.0)))
-    monkeypatch.setattr(custom, "all_reduce_residual_norm", plain)
-    monkeypatch.setattr(custom, "moe_finalize_all_reduce_residual_norm", finalize)
+    monkeypatch.setattr(custom.ar_fusion, "all_reduce_residual_norm", plain)
+    monkeypatch.setattr(
+        custom.ar_fusion, "moe_finalize_all_reduce_residual_norm", finalize
+    )
     rows = Layout(frozenset())
     plan = SimpleNamespace(
         norm=_norm(),

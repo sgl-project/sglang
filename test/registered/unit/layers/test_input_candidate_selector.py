@@ -23,8 +23,8 @@ from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
-    Req,
     ScheduleBatch,
     compute_extend_logprob_start_len,
 )
@@ -52,7 +52,9 @@ class _StridedProcessor(InputLogprobProcessor):
     # leave through pinned host copies.
     pinned_copy = False
 
-    def _can_borrow_logprob_memory(self, chunk_size, borrow_logits):
+    def _can_borrow_logprob_memory(
+        self, chunk_size, borrow_logits, lm_head_scratch_bytes=(0, 0)
+    ):
         return self.pinned_copy
 
     def select_input_candidates(
@@ -195,9 +197,7 @@ class TestInputCandidateSelector(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         processor = processor_cls(SimpleNamespace(vocab_size=vocab_size))
-        hook = processor.input_logprob_processor
-        hook.enable_logprobs_chunk = True
-        return processor, hook
+        return processor, processor.input_logprob_processor
 
     def _check_selected(self, hook, passes, selector, k, logits, first):
         """The (output, sequence) passes of one request hold, in order, what

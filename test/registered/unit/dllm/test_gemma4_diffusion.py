@@ -25,8 +25,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 class TestGemma4DiffusionWeightLoading(unittest.TestCase):
     def test_missing_weight_warning_ignores_quant_derived_params(self):
-        model = DiffusionGemmaForBlockDiffusion.__new__(DiffusionGemmaForBlockDiffusion)
-        torch.nn.Module.__init__(model)
+        model = torch.nn.Module()
         model.text_config = SimpleNamespace(
             layer_types=[], num_experts=0, tie_word_embeddings=True
         )
@@ -40,14 +39,17 @@ class TestGemma4DiffusionWeightLoading(unittest.TestCase):
         )
         model.register_buffer("derived_cache", torch.ones(1), persistent=False)
 
-        with patch("sglang.srt.models.gemma4_diffusion.logger.warning") as warning:
-            model.load_weights([])
+        with self.assertLogs(
+            "sglang.srt.models.gemma4_diffusion", level="WARNING"
+        ) as logs:
+            DiffusionGemmaForBlockDiffusion.load_weights(model, [])
 
-        self.assertEqual(warning.call_args.args[1], ["learned_weight"])
+        self.assertEqual(
+            [record.args[0] for record in logs.records], [["learned_weight"]]
+        )
 
     def test_per_expert_quantized_and_full_attn_k_to_v_loading(self):
-        model = DiffusionGemmaForBlockDiffusion.__new__(DiffusionGemmaForBlockDiffusion)
-        torch.nn.Module.__init__(model)
+        model = torch.nn.Module()
         model.text_config = SimpleNamespace(
             layer_types=["full_attention"], num_experts=2, tie_word_embeddings=True
         )
@@ -104,7 +106,8 @@ class TestGemma4DiffusionWeightLoading(unittest.TestCase):
             patch.object(model, "named_buffers", return_value=[]),
             patch("sglang.srt.models.gemma4_diffusion.logger.warning") as warning,
         ):
-            loaded = model.load_weights(
+            loaded = DiffusionGemmaForBlockDiffusion.load_weights(
+                model,
                 [
                     (
                         "model.decoder.layers.0.experts.0.gate_proj.weight",
@@ -146,7 +149,7 @@ class TestGemma4DiffusionWeightLoading(unittest.TestCase):
                         "model.decoder.layers.0.self_attn.k_proj.k_scale",
                         torch.tensor([10.0]),
                     ),
-                ]
+                ],
             )
 
         warning.assert_not_called()
