@@ -73,6 +73,8 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     target-specific provider on this out-of-tree platform.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
+    ``supports_decode_context_parallel``: SRT can create decode context-parallel
+    groups on this platform.
     ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
@@ -88,6 +90,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_pynccl: bool = False
     supports_megakernel: bool = False
     supports_flashinfer: bool = False
+    supports_decode_context_parallel: bool = False
     prefill_only_noop_kv_pool: bool = False
     supported_speculative_algorithms: frozenset[str] = frozenset()
 

@@ -63,9 +63,6 @@ from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
-from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
-    NewTokenRatioTracker,
-)
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
@@ -102,7 +99,6 @@ from sglang.srt.multimodal.modality import Modality as Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 if TYPE_CHECKING:
     from typing import Any
@@ -304,7 +300,7 @@ def decode_retraction_order(reqs: List[Req]) -> List[int]:
 @capacity_decision
 def retract_decode(
     *, batch: ScheduleBatch, request_retirer: RequestRetirer
-) -> Tuple[List[Req], float, List[Req]]:
+) -> Tuple[List[Req], List[Req]]:
     """Retract the decoding requests when there is not enough memory."""
     sorted_indices = decode_retraction_order(batch.reqs)
     sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
@@ -352,12 +348,7 @@ def retract_decode(
 
     batch.filter_batch(keep_indices=sorted_indices)
 
-    # Reqs in batch are filtered
-    new_estimate_ratio = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
-        batch.reqs
-    )
-
-    return retracted_reqs, new_estimate_ratio, reqs_to_abort
+    return retracted_reqs, reqs_to_abort
 
 
 def token_id_rows_for_extend(
@@ -1124,11 +1115,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
 
-        # Per-request sampling state is built at each launch.
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
-
     def _prepare_prefill_tracking(self) -> None:
         self._clear_tracking()
         checkpoints = prepare_prefill_checkpoints(
@@ -1333,12 +1319,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.req_pool_indices_cpu = torch.empty(0, dtype=torch.int64)
         self.seq_lens_sum = 0
         self.extend_num_tokens = 0
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_launch_state(
-            [], SamplingRows.empty(self.device), num_prefill_rows=0
+        self.sampling_info = SamplingBatchInfo.empty(
+            vocab_size=self.model_config.vocab_size, device=self.device
         )
 
     def prepare_for_decode(self):
