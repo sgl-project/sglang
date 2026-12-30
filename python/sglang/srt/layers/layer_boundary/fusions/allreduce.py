@@ -157,7 +157,7 @@ def attn_input_fusions(plan, read=NORM_QUANT_READOUT) -> Tuple[Callable, ...]:
             plan,
             fuses_quant=fuses_quant,
             keep_bf16=fuses_quant and read.fp8_input is Fp8Input.TUPLE_AND_BF16,
-            quant_format=read.quant_format if declares_quant else "",
+            declared_quant_format=read.quant_format if declares_quant else "",
         ),
     )
 
@@ -171,12 +171,14 @@ def fused_attn_input(
     *,
     fuses_quant: bool,
     keep_bf16: bool,
+    declared_quant_format: str = "",
     quant_format: str = "",
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """Complete the sum the previous layer left, add it to the residual and
     apply the input norm in one aiter or flashinfer kernel; None when the
-    kernel does not take this batch. The optional FP8 result follows the consumer read declaration;
-    the separate ``quant_format`` path remains the read adapter's responsibility."""
+    kernel does not take this batch. The quantized result follows the format the
+    attention passes this forward (``quant_format``), else the one its read
+    declared at construction (``declared_quant_format``)."""
     if (
         not isinstance(owed, UnreducedOutput)
         # The kernel does not add it.
@@ -185,6 +187,7 @@ def fused_attn_input(
         or owed.group is not post_experts_reduction_group()
     ):
         return None
+    quant_format = quant_format or declared_quant_format
     hidden_states = owed.partial
     if not (
         aiter_ar_fusion_applies(hidden_states, forward_batch)

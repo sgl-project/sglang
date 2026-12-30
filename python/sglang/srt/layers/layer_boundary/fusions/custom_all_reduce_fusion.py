@@ -92,7 +92,13 @@ class CustomAllReduceFusion:
         return self._run_finalize(handoff, residual, gamma, self.final_norm_eps)
 
     def _finalize_add_norm(
-        self, plan, owed, residual, forward_batch, post_residual_addition
+        self,
+        plan,
+        owed,
+        residual,
+        forward_batch,
+        post_residual_addition,
+        quant_format="",
     ):
         if not isinstance(owed, MoeDeferredFinalize):
             return None
@@ -116,7 +122,13 @@ class CustomAllReduceFusion:
         return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
 
     def _all_reduce_add_norm(
-        self, plan, owed, residual, forward_batch, post_residual_addition
+        self,
+        plan,
+        owed,
+        residual,
+        forward_batch,
+        post_residual_addition,
+        quant_format="",
     ):
         if not isinstance(owed, UnreducedOutput) or owed.group is None:
             return None
