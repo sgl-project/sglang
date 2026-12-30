@@ -144,6 +144,23 @@ class TestOffloaderFactory(CustomTestCase):
 
 
 class TestOffloaderContract(CustomTestCase):
+    def test_distinct_parameter_views_keep_their_layout(self):
+        """Independent weights sharing storage must retain their own strides."""
+        model = torch.nn.Sequential(
+            torch.nn.Linear(2, 2, bias=False), torch.nn.Linear(2, 2, bias=False)
+        )
+        weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        model[0].weight = torch.nn.Parameter(weight)
+        model[1].weight = torch.nn.Parameter(weight.T)
+        inputs = torch.tensor([[1.0, 0.0]])
+        expected = model(inputs)
+
+        state = offloader._get_offloaded_device_state(
+            model.state_dict(keep_vars=True).items(), torch.device("cpu")
+        )
+        output = torch.func.functional_call(model, state, (inputs,))
+        torch.testing.assert_close(output, expected)
+
     def test_default_placement_keeps_model_identity(self):
         """Runners without a provider must keep serving the loaded model object."""
         model = torch.nn.Module()
