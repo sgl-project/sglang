@@ -57,7 +57,13 @@ from sglang.srt.layers.layer_boundary.residual import (
     ResidualUpdate,
     bind_read,
 )
-from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLAIN_ADD
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    NORM_READOUT,
+    PLAIN_ADD,
+    Fp8Input,
+    NormQuantReadout,
+    try_fused_allreduce_residual_norm_cuda_fp8_group,
+)
 from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
@@ -157,6 +163,26 @@ def _reduce_update_read(
     )
     if result is not None:
         return result
+    if (
+        quant_format == "fp8_ue8m0"
+        and post_residual_addition is None
+        and update.is_plain_add
+        and isinstance(read, NormQuantReadout)
+        and read.fp8_input is not Fp8Input.TUPLE_AND_BF16
+        and residual is not None
+        and group in (SumGroup.ATTN_TP, SumGroup.TP)
+    ):
+        fused_quant = try_fused_allreduce_residual_norm_cuda_fp8_group(
+            _sum_group(group),
+            hidden_states,
+            residual,
+            norm,
+            forward_batch,
+            post_residual_addition=post_residual_addition,
+            quant_format=quant_format,
+        )
+        if fused_quant is not None:
+            return fused_quant
     for fused in fusions:
         result = fused(hidden_states, residual, forward_batch)
         if result is not None:
@@ -401,6 +427,27 @@ def _run_entry(
             )
             if result is not None:
                 return result
+            if (
+                call.get("quant_format") == "fp8_ue8m0"
+                and call.get("post_residual_addition") is None
+                and update.is_plain_add
+                and isinstance(read, NormQuantReadout)
+                and read.fp8_input is not Fp8Input.TUPLE_AND_BF16
+                and isinstance(owed, UnreducedOutput)
+                and owed.group is not None
+                and residual is not None
+            ):
+                fused_quant = try_fused_allreduce_residual_norm_cuda_fp8_group(
+                    owed.group,
+                    owed.partial,
+                    residual,
+                    norm,
+                    forward_batch,
+                    post_residual_addition=call.get("post_residual_addition"),
+                    quant_format=call.get("quant_format", ""),
+                )
+                if fused_quant is not None:
+                    return fused_quant
             for fused in carried_fusions:
                 result = fused(
                     owed, residual, forward_batch, call.get("post_residual_addition")

@@ -14,6 +14,7 @@
 """The plain residual: add and RMSNorm, and the fused all-reduce + add + norm
 kernels."""
 
+import logging
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional
@@ -42,6 +43,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
+    get_device_sm,
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
@@ -54,9 +56,13 @@ _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
 _is_sm90_supported = _is_cuda and get_platform().is_sm90
 _is_sm100_supported = _is_cuda and get_platform().is_sm100
+# Restrict fused push AR+RMSNorm+FP8 dispatch to SM100/SM103 (excludes SM107).
+_is_sm100_or_sm103_supported = _is_sm100_supported and get_device_sm() in (100, 103)
 _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
+
+logger = logging.getLogger(__name__)
 
 
 if _use_aiter:
@@ -335,6 +341,300 @@ def _update_and_read_residual_cuda_fp8_group(
         norm.variance_epsilon,
         residual=residual,
     )
+
+
+_FUSED_AR_FP8_MAX_TOKENS = 384
+_UNSET = object()
+# Empirically calibrated BF16 payload-byte crossover (M * H * 2) on Blackwell NVLink 5:
+# TP=2 always stays 1-shot; TP=4 crosses at 440 KiB (M=44@H=5120, M=28@H=8192);
+# TP=8 crosses at 160 KiB (M=16@H=5120, M=20@H=4096, M=10@H=8192).
+_FUSED_AR_FP8_TWO_SHOT_MIN_BYTES = {2: 1 << 60, 4: 440 * 1024, 8: 160 * 1024}
+
+
+def should_use_fused_ar_fp8_two_shot(
+    world_size: int, num_tokens: int, hidden_size: int
+) -> bool:
+    """Rank-uniform 1-shot vs 2-shot selection for fused AR + RMSNorm + FP8 quant."""
+    if world_size <= 2:
+        return False
+    payload_bytes = num_tokens * hidden_size * 2
+    return payload_bytes >= _FUSED_AR_FP8_TWO_SHOT_MIN_BYTES.get(world_size, 440 * 1024)
+
+
+def sync_fused_ar_fp8_hook_eligibility(
+    model: torch.nn.Module,
+    tp_group=None,
+    attn_tp_group=None,
+) -> None:
+    """Synchronize per-RMSNorm hook/dumper disable flags, ``small_m_w8a16``
+    projection eligibility, and per-group push communicator availability.
+
+    Collective participation is decided strictly from group-wide configuration
+    (``use_custom_allreduce``) across ``tp_group`` and ``attn_tp_group`` before
+    checking local SM capability or communicator instances. Communicator
+    availability is voted per collective group over ``g.cpu_group`` so an
+    ``IPCManager`` failure on one attention-TP pair only falls back on that
+    group instead of disabling fusion on healthy sibling pairs.
+    """
+    if not isinstance(model, nn.Module):
+        return
+
+    import torch.distributed as dist
+
+    from sglang.srt.debug_utils.dumper import dumper
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    if tp_group is None:
+        try:
+            parallel = get_parallel()
+            tp_group = parallel.tp_group
+            if attn_tp_group is None:
+                attn_tp_group = parallel.attn_tp_group
+        except Exception:
+            tp_group = None
+    elif attn_tp_group is None:
+        try:
+            parallel = get_parallel()
+            if parallel.tp_group is tp_group:
+                attn_tp_group = parallel.attn_tp_group
+        except Exception:
+            pass
+
+    def _group_config_allows_custom_ar(g) -> bool:
+        return (
+            g is not None
+            and g.world_size > 1
+            and g.cpu_group is not None
+            and bool(g.use_custom_allreduce)
+        )
+
+    def _has_active_push_comm(g) -> bool:
+        ca_comm = g.ca_comm
+        return (
+            isinstance(ca_comm, CustomAllReduceV2)
+            and not ca_comm.disabled
+            and ca_comm._max_push_size > 0
+        )
+
+    dist_ready = dist.is_available() and dist.is_initialized()
+    candidate_groups = []
+    if dist_ready:
+        for g in (tp_group, attn_tp_group):
+            if _group_config_allows_custom_ar(g) and all(
+                g is not existing for existing in candidate_groups
+            ):
+                candidate_groups.append(g)
+
+    sync_group = candidate_groups[0] if candidate_groups else None
+    if sync_group is None:
+        if (tp_group is not None and tp_group.world_size > 1) or (
+            attn_tp_group is not None and attn_tp_group.world_size > 1
+        ):
+            return
+        if not _is_sm100_or_sm103_supported:
+            return
+
+    norms = [m for m in model.modules() if type(m) is RMSNorm]
+    w8a16_layers = [m for m in model.modules() if hasattr(m, "small_m_w8a16")]
+    if not norms and not w8a16_layers:
+        return
+
+    global_disable = int(
+        (not _is_sm100_or_sm103_supported)
+        or dumper.may_enable
+        or bool(nn.modules.module._global_forward_hooks)
+        or bool(nn.modules.module._global_forward_pre_hooks)
+    )
+    n_norms = len(norms)
+    n_w8a16 = len(w8a16_layers)
+    norm_offset = 1
+    w8a16_offset = norm_offset + n_norms
+    flags = torch.empty(w8a16_offset + n_w8a16, dtype=torch.int32)
+    flags[0] = global_disable
+    for idx, norm in enumerate(norms):
+        flags[norm_offset + idx] = int(
+            bool(norm._forward_hooks) or bool(norm._forward_pre_hooks)
+        )
+    for idx, layer in enumerate(w8a16_layers):
+        flags[w8a16_offset + idx] = int(not bool(layer.small_m_w8a16))
+
+    if sync_group is not None:
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=sync_group.cpu_group)
+
+    comm_vote = torch.empty(2, dtype=torch.int32)
+    for g in candidate_groups:
+        has_comm = int(_has_active_push_comm(g))
+        comm_vote[0] = has_comm
+        comm_vote[1] = 1 - has_comm
+        dist.all_reduce(comm_vote, op=dist.ReduceOp.MAX, group=g.cpu_group)
+        any_has = bool(comm_vote[0].item())
+        any_missing = bool(comm_vote[1].item())
+        group_comm_ready = any_has and not any_missing
+        g._fused_ar_fp8_comm = g.ca_comm if group_comm_ready else None
+        if _is_sm100_or_sm103_supported and not group_comm_ready:
+            logger.warning(
+                "Disabling fused push AllReduce+RMSNorm+FP8 on group %s "
+                "(ranks=%s, active_push_comm=%s, missing_push_comm=%s); "
+                "falling back to unfused collective + norm.",
+                g.unique_name,
+                g.ranks,
+                any_has,
+                any_missing,
+            )
+
+    any_global = bool(flags[0].item())
+    for idx, norm in enumerate(norms):
+        norm._fused_ar_fp8_disabled_by_hooks = any_global or bool(
+            flags[norm_offset + idx].item()
+        )
+    for idx, layer in enumerate(w8a16_layers):
+        layer.small_m_w8a16 = not bool(flags[w8a16_offset + idx].item())
+
+
+def try_fused_allreduce_residual_norm_cuda_fp8_group(
+    group,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm: torch.nn.Module,
+    forward_batch: ForwardBatch,
+    post_residual_addition: Optional[torch.Tensor] = None,
+    quant_format: str = "",
+):
+    """Try Blackwell (SM100/SM103) single-kernel TP push AllReduce + Residual Add
+    + RMSNorm + 1x128 UE8M0 FP8 group quant reusing ``group.ca_comm``'s push plane.
+
+    Callers emitting ``quant_format == "fp8_ue8m0"`` have already verified
+    ``fp8_group_quant_fusion_allowed()``. Returns ``((output_q, output_s),
+    residual_out)`` when fused, or ``None`` to keep the caller's existing path.
+    """
+    if (
+        not _is_sm100_or_sm103_supported
+        or quant_format != "fp8_ue8m0"
+        or post_residual_addition is not None
+        or residual is None
+        or group is None
+        or partial.ndim != 2
+    ):
+        return None
+
+    num_tokens, hidden_size = partial.shape
+    if (
+        num_tokens <= 0
+        or num_tokens > _FUSED_AR_FP8_MAX_TOKENS
+        or hidden_size < 256
+        or hidden_size % 256 != 0
+    ):
+        return None
+
+    ca_comm = group.__dict__.get("_fused_ar_fp8_comm", _UNSET)
+    if ca_comm is _UNSET:
+        ca_comm = group.ca_comm
+    if ca_comm is None:
+        return None
+
+    from sglang.kernels.fused_op import get_fused_op_backend
+    from sglang.kernels.ops.communication.fused_all_reduce.push import (
+        all_reduce_residual_norm_fp8_group_quant_ue8m0,
+    )
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+    from sglang.srt.layers.communication.ar_fusion import get_cluster_size
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        is_in_breakable_cuda_graph,
+    )
+    from sglang.srt.runtime_context import get_observability
+
+    if (
+        not isinstance(ca_comm, CustomAllReduceV2)
+        or ca_comm.disabled
+        or ca_comm.forced_algo is not None
+        or ca_comm.world_size not in (2, 4, 8)
+        or num_tokens * hidden_size * 2 > ca_comm._max_push_size
+        # Keep existing path on the two TP=8, H=4096 buckets where confirmation
+        # sweeps measured a slight regression (M=8 and M=20).
+        or (ca_comm.world_size == 8 and hidden_size == 4096 and num_tokens in (8, 20))
+    ):
+        return None
+
+    pymscclpp_comm = group.pymscclpp_comm
+    if pymscclpp_comm is not None and pymscclpp_comm.should_mscclpp_allreduce(partial):
+        return None
+
+    exec_ctx = get_exec()
+    obs_ctx = get_observability()
+    if (
+        type(norm) is not RMSNorm
+        or not norm.has_weight
+        or norm.cast_x_before_out_mul
+        or norm.override_orig_dtype is not None
+        or norm.fp32_residual
+        or norm.variance_size_override is not None
+        or (norm._forward_method or norm._resolve_forward_method()) != norm.forward_cuda
+        or norm.is_torch_compile
+        or getattr(norm, "x_pad_to_multiple", 0) > 0
+        or bool(obs_ctx.forward_hooks)
+        or obs_ctx.debug_tensor_dump_output_folder is not None
+        or bool(getattr(norm, "_fused_ar_fp8_disabled_by_hooks", False))
+        or exec_ctx.comm.enable_layerwise_nvtx_marker
+        or get_fused_op_backend() is not None
+        or forward_batch.can_run_tbo
+        or is_in_breakable_cuda_graph()
+        or exec_ctx.comm.enable_quant_communications
+        or flashinfer_ar_fusion_applies(num_tokens)
+        or exec_ctx.comm.flashinfer_allreduce_fusion_backend == "cutedsl"
+        or partial.dtype != torch.bfloat16
+        or not partial.is_cuda
+        or norm.weight.dtype != torch.bfloat16
+        or norm.weight.device != partial.device
+        or norm.weight.ndim != 1
+        or norm.weight.shape[0] != hidden_size
+        or residual.dtype != torch.bfloat16
+        or residual.device != partial.device
+        or residual.shape != partial.shape
+    ):
+        return None
+
+    try:
+        cluster_size = get_cluster_size(hidden_size)
+    except ValueError:
+        return None
+
+    # Normalize contiguity/16B alignment after the rank-uniform collective decision.
+    def _ensure_aligned(t: torch.Tensor) -> torch.Tensor:
+        if t.is_contiguous():
+            return t if t.data_ptr() % 16 == 0 else t.clone()
+        return t.contiguous()
+
+    partial_in = _ensure_aligned(partial)
+    weight_in = _ensure_aligned(norm.weight.data)
+    residual_in = _ensure_aligned(residual)
+    copy_back_residual = (
+        residual_in is not residual
+        and residual.stride(1) == 1
+        and (num_tokens == 1 or residual.stride(0) >= hidden_size)
+    )
+
+    two_shot = should_use_fused_ar_fp8_two_shot(
+        ca_comm.world_size, num_tokens, hidden_size
+    )
+    quant_out, res_out = all_reduce_residual_norm_fp8_group_quant_ue8m0(
+        ca_comm.obj,
+        partial_in,
+        residual_in,
+        weight_in,
+        norm.variance_epsilon,
+        cluster_size=cluster_size,
+        two_shot=two_shot,
+        residual_out=residual_in,
+    )
+    if copy_back_residual:
+        residual.copy_(res_out)
+        res_out = residual
+    return quant_out, res_out
 
 
 def _norm_quant_kernel(quant_format: str):
