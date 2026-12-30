@@ -101,7 +101,6 @@ from sglang.srt.multimodal.modality import Modality as Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 if TYPE_CHECKING:
     from typing import Any
@@ -1122,10 +1121,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
 
-        # Per-request sampling state is built at each launch.
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
         if prefill_capacity is not None:
             # A raw-K/V prefill can bind its rows after the other batch inputs
             # are ready, so a preparation failure leaves no reservation.
@@ -1340,12 +1335,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.req_pool_indices_cpu = torch.empty(0, dtype=torch.int64)
         self.seq_lens_sum = 0
         self.extend_num_tokens = 0
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_launch_state(
-            [], SamplingRows.empty(self.device), num_prefill_rows=0
+        self.sampling_info = SamplingBatchInfo.empty(
+            vocab_size=self.model_config.vocab_size, device=self.device
         )
 
     def prepare_for_decode(self):

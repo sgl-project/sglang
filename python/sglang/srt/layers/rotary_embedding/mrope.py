@@ -265,8 +265,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
         if (
-            _is_hip
-            and self.mrope_section
+            self.mrope_section
             and fused_set_kv_buffer_arg is None
             and positions.is_contiguous()
             and query.ndim == 2

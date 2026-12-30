@@ -1,87 +1,122 @@
-"""Unit tests for srt/sampling/sampling_batch_info.py — no server, no model loading."""
+"""Sampling pipeline stage ordering, grammar-mask dispatch, and SamplingBatchInfo launch state."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
 
-import dataclasses
 import unittest
-from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
     DisallowedTokensLogitsProcessor,
+    apply_custom_logit_processor,
 )
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
-from sglang.srt.sampling.penalties import PenaltyRows
+from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
-from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.srt.sampling.sampling_pipeline import (
     SamplingPipeline,
     VerifyStep,
     _adjust_before_watermark,
 )
 from sglang.srt.sampling.verify_rows import VerifyRows
-from sglang.test.sampling_test_utils import dense_logit_bias_rows
+from sglang.test.sampling_test_utils import (
+    build_penalty_rows,
+    dense_logit_bias_rows,
+    make_sampling_req,
+    publish_sampling_context,
+)
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB_SIZE = 32
 DEVICE = "cpu"
 
 
-# Helper: construct a minimal SamplingBatchInfo
-def _tables_step(additive, scaling=None):
-    """A step whose penalty tables are given."""
-    step = SimpleNamespace(logit_penalties=lambda: (additive, scaling))
-    step.apply = partial(PenaltyRows.apply, step)
-    return step
-
-
 def _make_info(**overrides):
-    """Create a SamplingBatchInfo with sane defaults for testing."""
     return SamplingBatchInfo(vocab_size=VOCAB_SIZE, device=DEVICE, **overrides)
 
 
-def _rows(**overrides):
-    """Gathered rows with no seeds, penalties, or watermark unless given."""
-    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
-    return rows._replace(**{"facts": SamplingFacts(), **overrides})
+def _real_penalties(reqs):
+    pool = PenaltyStatePool(VOCAB_SIZE, DEVICE)
+    pool.alloc(reqs)
+    pool.reset_history(reqs)
+    return build_penalty_rows(reqs, pool)
 
 
-def _grammar(vocab_mask, apply_vocab_mask):
-    """An active grammar whose step mask is `vocab_mask`."""
-    grammar = MagicMock(finished=False)
-    grammar.is_terminated.return_value = False
-    grammar.allocate_vocab_mask.return_value = vocab_mask
-    grammar.move_vocab_mask.side_effect = lambda mask, device: mask
-    grammar.apply_vocab_mask.side_effect = apply_vocab_mask
-    return grammar
+class _StepGrammar(BaseGrammarObject):
+    def __init__(self, vocab_mask, on_apply):
+        super().__init__()
+        self._vocab_mask = vocab_mask
+        self._on_apply = on_apply
+
+    def allocate_vocab_mask(self, vocab_size, batch_size, device):
+        return self._vocab_mask
+
+    def fill_vocab_mask(self, vocab_mask, idx):
+        pass
+
+    @staticmethod
+    def move_vocab_mask(vocab_mask, device):
+        return vocab_mask
+
+    def apply_vocab_mask(self, logits, vocab_mask):
+        self._on_apply(logits, vocab_mask)
 
 
-# SamplingPipeline
+class _BatchedGrammar(BaseGrammarObject):
+    def __init__(self, *, finished=False, terminated=False):
+        super().__init__()
+        self.finished = finished
+        self._terminated = terminated
+
+    def is_terminated(self):
+        return self._terminated
+
+    def allocate_vocab_mask(self, vocab_size, batch_size, device):
+        return torch.zeros((batch_size, vocab_size), dtype=torch.int32, device=device)
+
+    def fill_vocab_mask(self, vocab_mask, idx):
+        raise AssertionError(
+            "serial fill_vocab_mask must not run for a batched backend"
+        )
+
+    @staticmethod
+    def fill_vocab_mask_batched(entries, vocab_mask):
+        for entry in entries:
+            vocab_mask[entry.row, entry.row] = 1
+
+    @staticmethod
+    def move_vocab_mask(vocab_mask, device):
+        return vocab_mask.to(device)
+
+
 class TestSamplingPipelineOrder(CustomTestCase):
     def test_sample_runs_every_stage_in_one_fixed_order(self):
         """The NaN probe reads the model's logits before the stages, which run in
         non-speculative sampling's order; the custom processor and sanitize also
-        process the watermark's logprob logits."""
+        process the watermark's logprob logits, and Sampler receives forward_batch."""
         events = []
-        info = _make_info()
-        info.grammars = [
-            _grammar(
-                torch.zeros(1, 4),
-                lambda logits, vocab_mask: events.append("grammar"),
-            )
-        ]
-        info.penalties = SimpleNamespace(
-            apply=lambda logits: events.append("penalty"),
-            commit=lambda token_ids: events.append("penalty commit"),
+        seen_forward_batches = []
+        info = _make_info(
+            grammars=[
+                _StepGrammar(
+                    torch.zeros(1, 4),
+                    lambda logits, vocab_mask: events.append("grammar"),
+                )
+            ],
+            penalties=SimpleNamespace(
+                apply=lambda logits: events.append("penalty"),
+                commit=lambda token_ids: events.append("penalty commit"),
+            ),
+            facts=SamplingFacts(custom_logit_processor=True),
         )
         logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
         logprob_logits = torch.zeros(1, 4)
@@ -102,8 +137,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
             def commit(self, token_ids):
                 events.append("watermark commit")
 
-        def sampler(*args, logprob_logits):
+        def sampler(*args, logprob_logits, forward_batch=None, **_kwargs):
             events.append("sampler")
+            seen_forward_batches.append(forward_batch)
             return torch.tensor([0])
 
         pipeline = SamplingPipeline(
@@ -118,7 +154,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
             positions=torch.tensor([0]),
             forward_mode=SimpleNamespace(is_decode=lambda: True),
         )
-        info.facts = SamplingFacts(custom_logit_processor=True)
         module = "sglang.srt.sampling.sampling_pipeline"
         with (
             patch(
@@ -144,6 +179,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         ):
             pipeline.sample(logits_output, forward_batch, observer=None)
 
+        self.assertEqual(seen_forward_batches, [forward_batch])
         self.assertEqual(
             events,
             [
@@ -248,10 +284,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
 
     def test_sampler_draws_request_filtered_rows_unfiltered(self):
         """Rows whose request filters the watermark already ran reach the sampler
-        with top_p=1 and min_p=0; the batch keeps its params."""
-        filters = dict(
-            top_ps=torch.tensor([0.75, 0.5]), min_ps=torch.tensor([0.25, 0.125])
-        )
+        with top_p=1 and min_p=0; the frozen batch info keeps its params."""
 
         class Watermark:
             request_filtered_rows = torch.tensor([0])
@@ -271,7 +304,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
             drawn_with.append(sampler_info)
             return torch.tensor([0, 0])
 
-        info = _make_info(**filters)
+        info = _make_info(
+            top_ps=torch.tensor([0.75, 0.5]), min_ps=torch.tensor([0.25, 0.125])
+        )
         pipeline = SamplingPipeline(
             sampler=sampler,
             watermark=SimpleNamespace(bind_sample=lambda forward_batch: Watermark()),
@@ -291,32 +326,34 @@ class TestSamplingPipelineOrder(CustomTestCase):
         self.assertEqual(drawn_with[0].top_ps.tolist(), [1.0, 0.5])
         self.assertEqual(drawn_with[0].min_ps.tolist(), [0.0, 0.125])
         self.assertEqual(info.top_ps.tolist(), [0.75, 0.5])
+        self.assertEqual(info.min_ps.tolist(), [0.25, 0.125])
 
     def test_observer_sees_production_constraint_boundary(self):
         events = []
 
         class Observer:
             def before_grammar(self, logits, sampling_info):
-                events.append(("before", logits.clone()))
+                events.append(logits.clone())
                 return object()
 
-        grammar = _grammar(
+        req = make_sampling_req(output_ids=range(VOCAB_SIZE), presence_penalty=-1.0)
+        grammar = _StepGrammar(
             torch.ones(1, VOCAB_SIZE),
             lambda logits, vocab_mask: logits.fill_(-4.0),
         )
-        info = _make_info()
-        info.penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
-        info.grammars = [grammar]
-        info.logit_bias = dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0))
+        info = _make_info(
+            penalties=_real_penalties([req]),
+            grammars=[grammar],
+            logit_bias=dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0)),
+        )
         logits = torch.zeros(1, VOCAB_SIZE)
 
         state = _adjust_before_watermark(logits, info, observer=Observer())
 
         self.assertIsNotNone(state)
-        self.assertTrue(torch.equal(events[0][1], torch.ones_like(logits)))
         self.assertEqual(len(events), 1)
+        self.assertTrue(torch.equal(events[0], torch.ones_like(logits)))
         self.assertTrue(torch.equal(logits, torch.full_like(logits, -2.0)))
-        grammar.apply_vocab_mask.assert_called_once()
 
     def test_observer_path_preserves_production_logit_transforms(self):
         class Observer:
@@ -324,33 +361,32 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 return object()
 
         def make_info():
-            grammar = _grammar(
+            req = make_sampling_req(
+                output_ids=[0, 1, 1, 5, 10],
+                frequency_penalty=0.5,
+                repetition_penalty=1.4,
+            )
+            grammar = _StepGrammar(
                 torch.linspace(-2.0, 0.0, VOCAB_SIZE).unsqueeze(0),
                 lambda logits, vocab_mask: logits.add_(vocab_mask),
             )
-            info = _make_info()
-            info.penalties = _tables_step(
-                torch.linspace(-0.5, 0.5, VOCAB_SIZE).unsqueeze(0),
-                torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(0),
+            return _make_info(
+                penalties=_real_penalties([req]),
+                grammars=[grammar],
+                logit_bias=dense_logit_bias_rows(
+                    torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
+                ),
             )
-            info.grammars = [grammar]
-            info.logit_bias = dense_logit_bias_rows(
-                torch.linspace(0.0, 1.0, VOCAB_SIZE).unsqueeze(0)
-            )
-            return info
 
-        ordinary = make_info()
-        observed = make_info()
         ordinary_logits = torch.linspace(-3.0, 3.0, VOCAB_SIZE).unsqueeze(0)
         observed_logits = ordinary_logits.clone()
 
-        _adjust_before_watermark(ordinary_logits, ordinary, observer=None)
-        _adjust_before_watermark(observed_logits, observed, observer=Observer())
+        _adjust_before_watermark(ordinary_logits, make_info(), observer=None)
+        _adjust_before_watermark(observed_logits, make_info(), observer=Observer())
 
         self.assertTrue(torch.equal(observed_logits, ordinary_logits))
 
 
-# build_grammar_mask
 class TestBuildGrammarMask(CustomTestCase):
     def test_no_grammars_builds_no_mask(self):
         for grammars in (None, [], [None, None]):
@@ -358,172 +394,119 @@ class TestBuildGrammarMask(CustomTestCase):
                 build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
             )
 
-    def test_batched_fill_skips_serial_loop(self):
-        """A backend with a batched kernel must not also run the serial fill."""
-        active = MagicMock()
-        active.finished = False
-        active.is_terminated.return_value = False
-        active.allocate_vocab_mask.return_value = torch.zeros(2, VOCAB_SIZE)
-        active.move_vocab_mask.return_value = torch.zeros(2, VOCAB_SIZE)
-
-        other = MagicMock()
-        other.finished = False
-        other.is_terminated.return_value = False
-
-        build_grammar_mask([active, other], vocab_size=VOCAB_SIZE, device=DEVICE)
-
-        # The batched call happened with both active rows; serial fill skipped.
-        active.fill_vocab_mask_batched.assert_called_once()
-        entries, _mask = active.fill_vocab_mask_batched.call_args.args
-        self.assertEqual([e.row for e in entries], [0, 1])
-        active.fill_vocab_mask.assert_not_called()
-        other.fill_vocab_mask.assert_not_called()
-
-
-# copy_for_forward
-class TestCopyForForward(CustomTestCase):
-    def test_copy_matches_dataclasses_replace(self):
-        """The one-dict-update copy holds exactly what dataclasses.replace holds,
-        and leaves the step's penalty tables to sampling."""
-        info = _make_info()
-        step = MagicMock()
-        info.penalties = step
-        copied = info.copy_for_forward()
-        replaced = dataclasses.replace(info)
-        step.logit_penalties.assert_not_called()
-        self.assertIs(type(copied), SamplingBatchInfo)
-        self.assertIsNot(copied, info)
-        self.assertEqual(copied.__dict__.keys(), replaced.__dict__.keys())
-        for name, value in replaced.__dict__.items():
-            self.assertIs(copied.__dict__[name], value, name)
-        # The copy skips __init__: a __post_init__ or an init=False field would
-        # make it differ from dataclasses.replace.
-        self.assertNotIn("__post_init__", dir(SamplingBatchInfo))
-        self.assertTrue(all(f.init for f in dataclasses.fields(SamplingBatchInfo)))
+    def test_batched_fill_dispatches_active_rows_and_skips_serial_loop(self):
+        """A backend overriding fill_vocab_mask_batched fills only active rows
+        and never invokes per-row fill_vocab_mask."""
+        grammars = [
+            _BatchedGrammar(),
+            _BatchedGrammar(finished=True),
+            _BatchedGrammar(terminated=True),
+            _BatchedGrammar(),
+        ]
+        grammar_mask = build_grammar_mask(
+            grammars, vocab_size=VOCAB_SIZE, device=DEVICE
+        )
+        self.assertIsNotNone(grammar_mask)
+        expected = torch.zeros((4, VOCAB_SIZE), dtype=torch.int32)
+        expected[0, 0] = 1
+        expected[3, 3] = 1
+        self.assertTrue(torch.equal(grammar_mask.vocab_mask, expected))
 
 
 class TestStepBuilds(CustomTestCase):
     def setUp(self):
         super().setUp()
-        # These read a flag from the exec bag; give each test a mutable
-        # stand-in so it does not depend on a published (or leaked) process
-        # context.
-        self._exec_ns = SimpleNamespace(
-            features=SimpleNamespace(enable_custom_logit_processor=False),
-        )
-        exec_patch = patch(
-            "sglang.srt.sampling.sampling_batch_info.get_exec",
-            return_value=self._exec_ns,
-        )
-        exec_patch.start()
-        self.addCleanup(exec_patch.stop)
-
-    def _make_req(
-        self,
-        top_k=-1,
-        freq=0.0,
-        presence=0.0,
-        min_tokens=0,
-        stop_ids=None,
-        eos_id=2,
-        mask_mode=None,
-    ):
-        req = MagicMock()
-        req.sampling_params.top_k = top_k
-        req.sampling_params.frequency_penalty = freq
-        req.sampling_params.presence_penalty = presence
-        req.sampling_params.min_new_tokens = min_tokens
-        req.sampling_params.logit_bias = None
-        req.sampling_params.stop_token_ids = stop_ids
-        req.sampling_params.custom_params = None
-        req.custom_logit_processor = None
-        req.grammar = None
-        req.return_sampling_mask = mask_mode is not None
-        req.sampling_logprobs_mode = mask_mode
-        req.tokenizer.additional_stop_token_ids = None
-        req.tokenizer.eos_token_id = eos_id
-        return req
+        publish_sampling_context(self)
 
     def test_mask_rows(self):
         """Mask rows index the batch; support rows index the mask rows."""
         reqs = [
-            self._make_req(top_k=5),
-            self._make_req(top_k=7, mask_mode="full"),
-            self._make_req(top_k=50, mask_mode="support"),
-            self._make_req(top_k=3, mask_mode="support"),
+            make_sampling_req(top_k=5),
+            make_sampling_req(
+                top_k=7, return_sampling_mask=True, sampling_logprobs_mode="full"
+            ),
+            make_sampling_req(
+                top_k=50, return_sampling_mask=True, sampling_logprobs_mode="support"
+            ),
+            make_sampling_req(
+                top_k=3, return_sampling_mask=True, sampling_logprobs_mode="support"
+            ),
         ]
-        info = _make_info()
-        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(reqs, vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1, 2, 3])
         self.assertEqual(
             info.sampling_support_logprobs_capture_indices.tolist(), [1, 2]
         )
         self.assertEqual(info.sampling_mask_top_ks, [1, 7, 50, 3])
 
-        info.set_launch_state(reqs[:2], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(
+            reqs[:2], vocab_size=VOCAB_SIZE, device=DEVICE
+        )
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1])
         self.assertIsNone(info.sampling_support_logprobs_capture_indices)
 
-        info.set_launch_state(reqs[:1], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(
+            reqs[:1], vocab_size=VOCAB_SIZE, device=DEVICE
+        )
         self.assertIsNone(info.sampling_mask_batch_indices)
         self.assertIsNone(info.sampling_mask_top_ks)
 
-    def test_builtin_page_guard_reaches_logits_with_external_processors_disabled(self):
-        from array import array
-
-        from sglang.srt.sampling.custom_logit_processor import (
-            apply_custom_logit_processor,
+    def test_builtin_page_guard_runs_without_external_processor_flag(self):
+        page_guard_req = make_sampling_req(
+            origin_input_ids=[7, 20],
+            output_ids=[7, 10, 11, 12, 13],
+            custom_logit_processor=UOCR_PAGE_GUARD_PROCESSOR,
+            custom_params=dict(page_token_id=7, eos_token_id=1, max_page_tokens=3),
         )
-
-        req = self._make_req()
-        req.origin_input_ids = array("q", [7, 20])
-        req.output_ids = array("q", [7, 10, 11, 12, 13])
-        req.uocr_doc = None
-        req.page_guard_state = None
-        req.custom_logit_processor = UOCR_PAGE_GUARD_PROCESSOR
-        req.sampling_params.custom_params = dict(
-            __req__=req,
-            page_token_id=7,
-            eos_token_id=1,
-            max_page_tokens=3,
+        info = SamplingBatchInfo.for_launch(
+            [page_guard_req], vocab_size=VOCAB_SIZE, device=DEVICE
         )
-        info = _make_info()
-        info.set_launch_state([req], _rows(), num_prefill_rows=0)
         self.assertTrue(info.facts.custom_logit_processor)
         logits = torch.zeros(1, VOCAB_SIZE)
         apply_custom_logit_processor(logits, info)
         self.assertEqual(torch.isfinite(logits[0]).nonzero().flatten().tolist(), [1])
-        self.assertFalse(self._exec_ns.features.enable_custom_logit_processor)
+
+        external_req = make_sampling_req(
+            custom_logit_processor=DisallowedTokensLogitsProcessor.to_str()
+        )
+        external_info = SamplingBatchInfo.for_launch(
+            [external_req], vocab_size=VOCAB_SIZE, device=DEVICE
+        )
+        self.assertFalse(external_info.facts.custom_logit_processor)
+        self.assertIsNone(external_info.custom_logit_processors)
 
     def test_grammars_are_set_only_when_a_request_has_one(self):
-        reqs = [self._make_req(), self._make_req()]
-        info = _make_info()
-        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        reqs = [make_sampling_req(), make_sampling_req()]
+        info = SamplingBatchInfo.for_launch(reqs, vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertIsNone(info.grammars)
         self.assertFalse(info.facts.grammar)
 
         grammar = object()
         reqs[1].grammar = grammar
-        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(reqs, vocab_size=VOCAB_SIZE, device=DEVICE)
         self.assertEqual(info.grammars, [None, grammar])
         self.assertTrue(info.facts.grammar)
 
     def test_stage_facts_follow_the_rows_and_keep_the_param_facts(self):
-        info = _make_info()
         greedy = SamplingFacts(all_greedy=True)
-        info.set_launch_state(
-            [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+        info = SamplingBatchInfo.for_launch(
+            [make_sampling_req()],
+            vocab_size=VOCAB_SIZE,
+            device=DEVICE,
+            facts=greedy,
         )
         self.assertEqual(info.facts, greedy)
 
         penalties = object()
-        rows = _rows(
+        info = SamplingBatchInfo.for_launch(
+            [make_sampling_req()],
+            vocab_size=VOCAB_SIZE,
+            device=DEVICE,
             facts=greedy,
             penalties=penalties,
             watermark=object(),
             sampling_seeds=torch.zeros(1, dtype=torch.int64),
         )
-        info.set_launch_state([self._make_req()], rows, num_prefill_rows=0)
         self.assertIs(info.penalties, penalties)
         self.assertEqual(
             info.facts,
@@ -531,43 +514,34 @@ class TestStepBuilds(CustomTestCase):
         )
 
         with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
-            info.set_launch_state(
-                [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+            info = SamplingBatchInfo.for_launch(
+                [make_sampling_req()],
+                vocab_size=VOCAB_SIZE,
+                device=DEVICE,
+                facts=greedy,
             )
         self.assertTrue(info.facts.edits_logits)
 
-    def test_external_processor_still_requires_the_enable_flag(self):
-        req = self._make_req()
-        req.custom_logit_processor = DisallowedTokensLogitsProcessor.to_str()
-        info = _make_info()
-        info.set_launch_state([req], _rows(), num_prefill_rows=0)
-        self.assertFalse(info.facts.custom_logit_processor)
-        self.assertIsNone(info.custom_logit_processors)
-
     def test_custom_logit_processor_grouping(self):
-        """Test deserialization and grouping of custom logit processors."""
-        self._exec_ns.features.enable_custom_logit_processor = True
+        publish_sampling_context(self, enable_custom_logit_processor=True)
 
-        proc_str = DisallowedTokensLogitsProcessor.to_str()
-        req1 = self._make_req()
-        req1.custom_logit_processor = proc_str
-        req1.sampling_params.custom_params = {"token_ids": [1]}
-        req2 = self._make_req()
-        req2.custom_logit_processor = None  # no processor
-        req2.sampling_params.custom_params = None
+        req1 = make_sampling_req(
+            custom_logit_processor=DisallowedTokensLogitsProcessor.to_str(),
+            custom_params={"token_ids": [1]},
+        )
+        req2 = make_sampling_req()
 
-        info = _make_info()
-        info.set_launch_state([req1, req2], _rows(), num_prefill_rows=0)
+        info = SamplingBatchInfo.for_launch(
+            [req1, req2], vocab_size=VOCAB_SIZE, device=DEVICE
+        )
 
         self.assertTrue(info.facts.custom_logit_processor)
-        self.assertIsNotNone(info.custom_logit_processors)
         self.assertEqual(len(info.custom_logit_processors), 1)
         entry = info.custom_logit_processors[0]
         self.assertIsInstance(entry.processor, DisallowedTokensLogitsProcessor)
         self.assertEqual(entry.rows_host, [0])
         self.assertEqual(entry.rows.tolist(), entry.rows_host)
         self.assertEqual(entry.rows.dtype, torch.long)
-        # custom_params should be collected for all reqs
         self.assertEqual(len(info.custom_params), 2)
 
 
