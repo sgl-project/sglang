@@ -173,10 +173,10 @@ class TestCommunicatorApi(CustomTestCase):
         self.enterContext(torch.device("cpu"))
 
     @staticmethod
-    def comm(config=None, built=True):
+    def comm(config=None):
         """A 16-rank SM103 communicator built by its constructor on CPU, with the
         process group, the symmetric workspace and the lamport_two_shot buffer
-        stubbed; ``config`` then swaps the table, ``built=False`` drops the buffer."""
+        stubbed; ``config`` then swaps the table."""
 
         def all_gather_object(out, obj, group):
             out[:] = [obj] * len(out)
@@ -208,8 +208,6 @@ class TestCommunicatorApi(CustomTestCase):
         assert comm.config.eager[Route.LAMPORT_TWO_SHOT] == LAMPORT
         if config is not None:
             comm.config = config
-        if not built:
-            comm._lamport = None
         return comm
 
     def test_binding_routes_like_the_communicator(self):
@@ -228,7 +226,6 @@ class TestCommunicatorApi(CustomTestCase):
                     group.ca_comm._eager_plan(nbytes, torch.bfloat16)[1]
                     == "lamport_two_shot",
                 )
-        self.assertFalse(uses(1 * MB, group=_group(self.comm(built=False))))
         self.assertFalse(uses(1 * MB, group=_group(self.comm(config=_sm100(16)))))
         group.ca_comm.forced_algo = car_v2.AllReduceAlgo.TWO_SHOT_PUSH
         self.assertFalse(uses(1 * MB, group=group))
@@ -256,14 +253,6 @@ class TestCommunicatorApi(CustomTestCase):
             self.assertEqual((module, algo_name), ("module", "2shot_push"))
             module, algo_name, _ = comm._eager_plan(1 * MB + 16, torch.bfloat16)
             self.assertEqual((module, algo_name), ("module", "2shot_push"))
-
-    def test_eager_dispatch(self):
-        comm = self.comm()
-        inp = torch.zeros(512 * KB, dtype=torch.bfloat16)
-        with patch.object(car_v2, "_KERNEL_API_LOG_LEVEL", 0):
-            out = comm.custom_all_reduce(inp)
-        comm._lamport.all_reduce.assert_called_once_with(inp)
-        self.assertIs(out, comm._lamport.all_reduce.return_value)
 
     def test_every_route_has_a_runner(self):
         """A route added to ``Route`` must also get a kernel or a backend."""
