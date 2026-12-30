@@ -71,8 +71,16 @@ def _expert_recording_configured() -> bool:
     return get_exec().moe.expert_distribution_recorder_mode is not None
 
 
-def mega_gate_output(moe, rows: int):
-    """Keep separate routing tensors for tiled or recorded batches."""
+def try_get_mega_gate_output(
+    moe,
+    rows: int,
+    *,
+    dispatch_info: "ExpertLocationDispatchInfo | None",
+    simulate: bool,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return reusable (IDs, weights) only for final, unrecorded routes."""
+    if dispatch_info is not None or simulate or mega_gate.captures_routed_experts(moe):
+        return None
     provider = moe.experts.dispatcher.fused_experts
     if provider is None or rows > provider.capacity or _expert_recording_configured():
         return None
