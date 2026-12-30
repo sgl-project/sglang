@@ -58,6 +58,8 @@ class SWAKVPool(BaseSWAKVPool):
     without adding model-specific behavior to the pool selector.
     """
 
+    kv_label_routing = "full_and_window"
+
     def __init__(
         self,
         size: int,
