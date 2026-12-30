@@ -41,6 +41,8 @@ def _canonical_fp32_reference(
     shared: torch.Tensor | None,
     top_k: int,
     group,
+    *,
+    round_routed: bool = False,
 ) -> torch.Tensor:
     from sglang.kernels.ops.moe.moe_finalize_fuse_shared import (
         moe_finalize_fuse_shared,
@@ -50,8 +52,15 @@ def _canonical_fp32_reference(
     local_tokens = total_tokens // world
     hidden = shared.shape[1] if shared is not None else gemm2_out.shape[1]
     full = moe_finalize_fuse_shared(
-        gemm2_out, perm_idx, weights, shared, top_k, enable_pdl=False
+        gemm2_out,
+        perm_idx,
+        weights,
+        None if round_routed else shared,
+        top_k,
+        enable_pdl=False,
     )
+    if round_routed:
+        full = full[:, :hidden] + shared
     if shared is None and full.shape[1] > hidden:
         full = full[:, :hidden].contiguous()
     # Gather every rank's finalized shard for `rank` and sum in canonical 0..world-1 FP32 order.
@@ -139,7 +148,7 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
                 f"max_diff={(out.float() - ref.float()).abs().max().item()}"
             )
 
-        # 2. CUDA Graph capture + 10x replay with exact parity.
+        # 2. Native BF16 rounding before the shared add under graph replay.
         T, H, K = 1024, 6144, 8
         T_local = T // world
         gen = torch.Generator(device=device).manual_seed(7777 + rank)
@@ -155,26 +164,20 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
             torch.randn((T, H), dtype=torch.bfloat16, device=device, generator=gen)
             * 0.25
         )
-        cg_ref = _canonical_fp32_reference(
-            rank, world, gemm2_out, perm_idx, weights, shared, K, group
-        )
+        cg_inputs = (gemm2_out, perm_idx, weights, shared, K)
         cg_out = torch.empty((T_local, H), dtype=torch.bfloat16, device=device)
 
         s = torch.cuda.Stream(device=device)
         s.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(s):
-            moe_finalize_cp_reduce_scatter(
-                cg_out, gemm2_out, perm_idx, weights, shared, K, ws
-            )
+            moe_finalize_cp_reduce_scatter(cg_out, *cg_inputs, ws, round_routed=True)
         torch.cuda.current_stream(device).wait_stream(s)
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            moe_finalize_cp_reduce_scatter(
-                cg_out, gemm2_out, perm_idx, weights, shared, K, ws
-            )
+            moe_finalize_cp_reduce_scatter(cg_out, *cg_inputs, ws, round_routed=True)
         for step in range(6):
             # Mutate input payloads between graph replays to verify fresh peer reads.
             torch.manual_seed(500 + step * 31 + rank)
@@ -182,7 +185,7 @@ def _gpu_worker(rank: int, world: int, port: int) -> None:
             weights.uniform_(0.1, 1.0)
             shared.normal_()
             cg_ref = _canonical_fp32_reference(
-                rank, world, gemm2_out, perm_idx, weights, shared, K, group
+                rank, world, *cg_inputs, group, round_routed=True
             )
             cg_out.zero_()
             g.replay()

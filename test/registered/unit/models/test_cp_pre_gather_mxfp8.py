@@ -1,7 +1,8 @@
-"""Unit tests for DeepseekV2MoE.cp_pre_gather_mxfp8 boundary eligibility (CPU-only)."""
+"""Unit tests for DeepseekV2MoE MXFP8 CP boundary eligibility (CPU-only)."""
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -368,6 +369,53 @@ def test_cp_pre_gather_mxfp8_breakable_capture_admission(
 
     assert (out is not None) is expected
     assert calls["quant"] == (1 if expected else 0)
+
+
+@pytest.mark.parametrize(
+    "rows,converted,target,explicit_limit,fused",
+    [
+        (16384, True, True, None, True),
+        (32768, True, True, None, True),
+        (32776, True, True, None, False),
+        (16384, True, True, 192, False),
+        (16384, True, False, None, False),
+        (16384, False, True, None, False),
+    ],
+)
+def test_block_mxfp8_cp_finalize(
+    monkeypatch, rows, converted, target, explicit_limit, fused
+):
+    _install_stubs(monkeypatch, cp_size=8)
+    monkeypatch.setattr(deepseek_v2, "accepts_mxfp8_swizzled_input", lambda _: False)
+    moe = _make_moe()
+    cls = deepseek_v2.DeepseekV2MoE
+    x = torch.ones((rows, 8), dtype=torch.bfloat16)
+    moe.experts = Mock(**vars(moe.experts), return_value=x.clone())
+    moe.experts.runner_backend = deepseek_v2.MoeRunnerBackend.FLASHINFER_TRTLLM
+    moe.experts.quant_method = Mock(
+        spec=deepseek_v2.Fp8MoEMethod, block_fp8_as_mxfp8=converted, use_mxfp8=converted
+    )
+    moe.reduce_results = moe._rounded_prefill_finalize = False
+    moe._deferred_finalize_max_tokens = explicit_limit or 192
+    moe._deferred_finalize_max_tokens_explicit = explicit_limit is not None
+    moe._effective_deferred_finalize_max_tokens = (
+        cls._effective_deferred_finalize_max_tokens.__get__(moe)
+    )
+    moe._maybe_quant_moe_input_once = lambda x: None
+    moe._can_overlap_deferred_shared = lambda x: False
+    moe._forward_shared_experts = lambda *args, **kwargs: x
+    moe._finalize_normal_output = cls._finalize_normal_output.__get__(moe)
+    moe.routed_scaling_factor = 2.5
+    scatter = Mock()
+    scatter.finalize.return_value = x[: rows // 8]
+    out = cls.forward_normal(moe, x, cp_finalize_target=scatter if target else None)
+    if fused:
+        assert out is scatter.finalize.return_value
+        scatter.finalize.assert_called_once_with(
+            moe.experts.forward_deferred_finalize.return_value, x, round_routed=True
+        )
+    else:
+        assert torch.equal(out, x + x)
 
 
 if __name__ == "__main__":

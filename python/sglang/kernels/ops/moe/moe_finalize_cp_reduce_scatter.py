@@ -503,6 +503,8 @@ def moe_finalize_cp_reduce_scatter(
     shared_output: Optional[torch.Tensor],
     top_k: int,
     workspace: _CpFinalizeWorkspace,
+    *,
+    round_routed: bool = False,
 ) -> torch.Tensor:
     """Fused finalize + optional shared add + equal-shard ReduceScatter into ``out``."""
     total_tokens = out.shape[0] * workspace.world_size
@@ -524,6 +526,7 @@ def moe_finalize_cp_reduce_scatter(
         workspace.rank,
         workspace.ws_bytes,
         workspace.flag_stride,
+        round_routed,
     )
     return out
 
@@ -533,7 +536,9 @@ class CpFinalizeScatterTarget(NamedTuple):
     workspace: _CpFinalizeWorkspace
     owned_output: bool = False
 
-    def finalize(self, deferred, shared: Optional[torch.Tensor]) -> torch.Tensor:
+    def finalize(
+        self, deferred, shared: Optional[torch.Tensor], *, round_routed: bool = False
+    ) -> torch.Tensor:
         top_k = int(deferred.top_k)
         raw_rows = deferred.gemm2_out
         raw_indices = deferred.expanded_idx_to_permuted_idx
@@ -615,6 +620,9 @@ class CpFinalizeScatterTarget(NamedTuple):
                 finalize_flashinfer_trtllm_deferred_output,
             )
 
+            if round_routed and shared is not None:
+                routed = finalize_flashinfer_trtllm_deferred_output(deferred, None)
+                return routed[:, : shared.shape[1]].add_(shared)
             return finalize_flashinfer_trtllm_deferred_output(deferred, shared)
 
         from sglang.srt.utils.log_utils import print_info_once
@@ -628,6 +636,7 @@ class CpFinalizeScatterTarget(NamedTuple):
             shared,
             top_k,
             self.workspace,
+            round_routed=round_routed,
         )
 
 

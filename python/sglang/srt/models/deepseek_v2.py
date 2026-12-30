@@ -145,6 +145,7 @@ from sglang.srt.layers.moe.topk import (
     is_routed_scaling_factor_fused_in_topk,
 )
 from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
     RoutingMethodType,
     adds_replicated_output_to_partial,
     filter_moe_weight_param_global_expert,
@@ -157,7 +158,7 @@ from sglang.srt.layers.moe.utils import (
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     emit_transposed_bpreshuffle_scale,
@@ -2107,11 +2108,16 @@ class DeepseekV2MoE(nn.Module):
             return vision_topk(self, router_logits, input_ids_global)
         return self.topk(hidden_states, router_logits, **topk_kwargs)
 
-    def _effective_deferred_finalize_max_tokens(self) -> int:
+    def _effective_deferred_finalize_max_tokens(
+        self, *, cp_block_mxfp8: bool = False
+    ) -> int:
         if (
             not self._deferred_finalize_max_tokens_explicit
             and self.experts.runner_backend is not None
-            and self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            and (
+                cp_block_mxfp8
+                or self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            )
         ):
             return 32768
         return self._deferred_finalize_max_tokens
@@ -2503,12 +2509,25 @@ class DeepseekV2MoE(nn.Module):
                 )
             )
         )
-        deferred_finalize_max_tokens = self._effective_deferred_finalize_max_tokens()
+        # Converted block-FP8 experts use the same routed MXFP8 ABI. Only extend
+        # deferral when the CP exit can also consume the reduce-scatter.
+        cp_block_mxfp8 = (
+            cp_finalize_target is not None
+            and self.experts.runner_backend == MoeRunnerBackend.FLASHINFER_TRTLLM
+            and isinstance(self.experts.quant_method, Fp8MoEMethod)
+            and self.experts.quant_method.block_fp8_as_mxfp8
+        )
+        deferred_finalize_max_tokens = self._effective_deferred_finalize_max_tokens(
+            cp_block_mxfp8=cp_block_mxfp8
+        )
         deferred_finalize = (
             _is_cuda
             and hidden_states.shape[0] > 0
             and self.experts.runner_backend is not None
-            and self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            and (
+                cp_block_mxfp8
+                or self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+            )
             and not skip_shared_experts
             and not self._fuse_shared_experts_inside_sbo
             and not self._shared_expert_tp1
@@ -2636,7 +2655,9 @@ class DeepseekV2MoE(nn.Module):
                 and not self.reduce_results
                 and not self._shared_expert_tp1
             ):
-                return cp_finalize_target.finalize(final_hidden_states, shared_output)
+                return cp_finalize_target.finalize(
+                    final_hidden_states, shared_output, round_routed=cp_block_mxfp8
+                )
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 finalize_flashinfer_trtllm_deferred_output,
             )
@@ -3081,7 +3102,6 @@ class DeepseekV2MoE(nn.Module):
     def compute_routed_moe_prequant_eligible(self) -> Tuple[bool, str]:
         """Whether the routed experts can consume group-128 FP8."""
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
-        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 
         if not _is_cuda:
             return False, "not CUDA"

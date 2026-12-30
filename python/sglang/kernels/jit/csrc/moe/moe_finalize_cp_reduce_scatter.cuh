@@ -110,6 +110,7 @@ struct Params {
   uint32_t rank;
   uint32_t flag_stride;
   uint32_t ws_ctas;
+  bool round_routed;
 };
 
 template <typename TW, uint32_t K, bool kHasShared>
@@ -183,6 +184,11 @@ SGL_DEVICE Pairs finalize_with_prefetch(
 #pragma unroll
   for (uint32_t e = 0; e < kPairs; ++e) {
     if constexpr (kHasShared) {
+      // Native TRT-LLM finalize materializes BF16 before the separate shared add.
+      if (p.round_routed) {
+        out[e] = __hadd2(cast<bf16x2_t>(acc[e]), cur.shared[e]);
+        continue;
+      }
       const auto sh = cast<fp32x2_t>(cur.shared[e]);
       acc[e].x += sh.x;
       acc[e].y += sh.y;
@@ -361,7 +367,8 @@ struct MoeFinalizeCpReduceScatterKernel {
       const tvm::ffi::TensorView cta_epochs,
       int64_t rank,
       int64_t ws_bytes,
-      int64_t flag_stride) {
+      int64_t flag_stride,
+      bool round_routed) {
     using namespace host;
     namespace d = device::moe_finalize_cp_rs;
 
@@ -543,6 +550,7 @@ struct MoeFinalizeCpReduceScatterKernel {
     p.rank = static_cast<uint32_t>(rank);
     p.flag_stride = static_cast<uint32_t>(flag_stride);
     p.ws_ctas = num_ctas;
+    p.round_routed = round_routed;
 
     LaunchKernel(num_ctas, d::kBlockSize, dev)(kernel, p);
   }
