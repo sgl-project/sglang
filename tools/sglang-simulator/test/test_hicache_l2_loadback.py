@@ -773,6 +773,22 @@ def test_profile_metrics_use_visible_l2_load_latency(
             64,
         )
 
+        l3_clock_calls = []
+        sched.enable_hicache_storage = True
+        sched.running_batch = SimpleNamespace(reqs=[])
+        sched.waiting_queue = []
+        sched.disagg_decode_prealloc_queue = None
+        sched.disagg_decode_transfer_queue = None
+        sched.tree_cache.cache_controller.storage_backend = SimpleNamespace(
+            on_offline_clock=lambda clock, **kw: l3_clock_calls.append((clock, kw))
+        )
+        sched.mbs = [None, None]
+        sched.get_new_batch_prefill()
+        assert l3_clock_calls[-1][1]["all_stages"] is True
+        sched.mbs = [object(), None]
+        sched.get_new_batch_prefill()
+        assert l3_clock_calls[-1][1]["all_stages"] is False
+
 
 @pytest.mark.parametrize(
     ("io_backend", "expected_visible_load"),

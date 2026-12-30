@@ -49,7 +49,7 @@ def _notify_offline_l3_clock(
     *,
     starting: bool = False,
     finished: bool = False,
-    sync_from_leader: bool = False,
+    all_stages: bool = False,
 ) -> None:
     if not getattr(scheduler, "enable_hicache_storage", False):
         return
@@ -60,8 +60,12 @@ def _notify_offline_l3_clock(
     backend = getattr(backend, "_backend", backend)
     hook = getattr(backend, "on_offline_clock", None)
     if hook is not None:
-        clock = 0.0 if sync_from_leader else StateManager.get_global_clock()
-        hook(clock, starting=starting, finished=finished)
+        hook(
+            StateManager.get_global_clock(),
+            starting=starting,
+            finished=finished,
+            all_stages=all_stages,
+        )
 
 
 def _extract_simulation_timing(result):
@@ -458,6 +462,24 @@ class C_SchedulerHook(BaseHook):
                 tree_cache, "host_memory_mode", None
             ) == "buffer_only" and not getattr(tree_cache, "ongoing_prefetch", None)
 
+        def _has_pending_hicache_writes(scheduler) -> bool:
+            if not getattr(scheduler, "enable_hicache_storage", False):
+                return False
+            tree_cache = getattr(scheduler, "tree_cache", None)
+            controller = getattr(tree_cache, "cache_controller", None)
+            if controller is None or not getattr(controller, "enable_storage", False):
+                return False
+            backup_q = getattr(controller, "backup_queue", None)
+            ack_backup_q = getattr(controller, "ack_backup_queue", None)
+            return bool(
+                getattr(tree_cache, "queued_backups", None)
+                or getattr(tree_cache, "ongoing_write_through", None)
+                or getattr(controller, "write_queue", None)
+                or getattr(controller, "ack_write_queue", None)
+                or (backup_q is not None and not backup_q.empty())
+                or (ack_backup_q is not None and not ack_backup_q.empty())
+            )
+
         def process_timed_result(self, batch, result, *args, **kwargs):
             has_reqs = batch is not None and bool(getattr(batch, "reqs", None))
             if has_reqs:
@@ -787,6 +809,9 @@ class C_SchedulerHook(BaseHook):
         def account_new_batch(scheduler, new_batch, running_batch) -> None:
             """Record queueing for an admitted batch, or move an idle clock."""
             now = time.time()
+            has_inflight_pp_mb = any(
+                mb is not None for mb in getattr(scheduler, "mbs", ())
+            )
             if new_batch is not None:
                 for req in new_batch.reqs:
                     req_stats = request_stats_manager.get_req_stats(req.rid)
@@ -804,9 +829,6 @@ class C_SchedulerHook(BaseHook):
                 StateManager.set_current_inference_dur(advance)
             else:
                 # Idle stage, there are some requests pendding in the future queue.
-                has_inflight_pp_mb = any(
-                    mb is not None for mb in getattr(scheduler, "mbs", ())
-                )
                 if (
                     C_SchedulerHook.REQ_DISPATCHER.has_next()
                     and not getattr(scheduler, "result_queue", ())
@@ -816,13 +838,23 @@ class C_SchedulerHook(BaseHook):
                     next_created_time = (
                         C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
                     )
-                    if getattr(
-                        scheduler, "enable_hicache_storage", False
-                    ) and _can_drain_hicache_locally(scheduler):
-                        for _ in range(2):
-                            scheduler._process_hicache_events(
-                                should_retry_storage_prefetch=False
-                            )
+                    if getattr(scheduler, "enable_hicache_storage", False):
+                        if _can_drain_hicache_locally(scheduler):
+                            for _ in range(3):
+                                scheduler._process_hicache_events(
+                                    should_retry_storage_prefetch=False
+                                )
+                        else:
+                            waits = getattr(scheduler, "_sim_idle_write_waits", 0)
+                            if _has_pending_hicache_writes(scheduler) and waits < 200:
+                                scheduler._sim_idle_write_waits = waits + 1
+                                wait_t0 = time.time()
+                                time.sleep(0.0005)
+                                StateManager.record_prediction_time(
+                                    time.time() - wait_t0
+                                )
+                                return
+                            scheduler._sim_idle_write_waits = 0
                     # Host work can consume the idle gap; do not charge it again after the jump.
                     last_real_time = StateManager.get_last_real_time_ts()
                     if last_real_time and not ConfigManager.ignore_cpu_overhead():
@@ -833,25 +865,22 @@ class C_SchedulerHook(BaseHook):
                         max(StateManager.get_global_clock(), next_created_time + 1e-6)
                     )
                     StateManager.set_last_real_time_ts(now)
-            _notify_offline_l3_clock(scheduler)
-
-        def _sync_idle_pp_l3_clock(scheduler) -> None:
-            if (
-                not is_pp_rank_zero()
-                and not scheduler.running_batch.reqs
-                and not any(mb is not None for mb in getattr(scheduler, "mbs", ()))
-            ):
-                _notify_offline_l3_clock(scheduler, sync_from_leader=True)
+            pipeline_idle = (
+                new_batch is None
+                and len(running_batch.reqs) == 0
+                and not has_inflight_pp_mb
+                and not getattr(scheduler, "result_queue", ())
+                and not _has_pending_hicache_writes(scheduler)
+            )
+            _notify_offline_l3_clock(scheduler, all_stages=pipeline_idle)
 
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
-            _sync_idle_pp_l3_clock(self)
             start = time.perf_counter()
             result = original_get_new_batch_prefill(self, *args, **kwargs)
             C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST = (
                 time.perf_counter() - start
             )
             if not is_pp_rank_zero():
-                _sync_idle_pp_l3_clock(self)
                 return result
 
             # Accept both a plan wrapper and a direct batch return value.
