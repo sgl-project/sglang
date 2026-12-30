@@ -239,6 +239,43 @@ class TestBatchSizeRouting(CustomTestCase):
         # A batch larger than every captured BS keeps its own value -> top slot.
         self.assertEqual(params._route(100).candidate_steps, [0])
 
+    def test_every_reachable_padded_graph_is_retained(self):
+        sizes = [1, 4, 12, 24, 40, 72, 128]
+        for explicit in (None, sizes):
+            reference = AdaptiveSpeculativeParams(initial_steps=3)
+            reference.set_cuda_graph_bs(explicit)
+            params = AdaptiveSpeculativeParams(initial_steps=3, capture_bs=sizes)
+            params.set_cuda_graph_bs(explicit)
+            expected = {step: set() for step in reference.candidate_steps}
+            for raw in range(1, max(sizes) + 1):
+                padded = min(size for size in sizes if size >= raw)
+                self.assertEqual(
+                    params.get_steps_for_batch(raw), reference.get_steps_for_batch(raw)
+                )
+                for step in reference._route(raw).candidate_steps:
+                    expected[step].add(padded)
+            for step, buckets in expected.items():
+                self.assertEqual(params.cuda_graph_bs_for_step(step), sorted(buckets))
+
+    def test_capture_buckets_do_not_change_raw_batch_routing(self):
+        sizes = [7, 8, 30, 32, 60, 64, 128]
+        params = AdaptiveSpeculativeParams(initial_steps=3, capture_bs=sizes)
+        params.set_cuda_graph_bs(None)
+        self.assertEqual(params.get_steps_for_batch(31), 3)
+        self.assertEqual(params.get_steps_for_batch(63), 1)
+        self.assertIn(32, params.cuda_graph_bs_for_step(3))
+        self.assertIn(64, params.cuda_graph_bs_for_step(1))
+        self.assertNotIn(128, params.cuda_graph_bs_for_step(7))
+
+    def test_explicit_padding_preserves_existing_step_policy(self):
+        sizes = [7, 8, 30, 32, 60, 64, 128]
+        params = AdaptiveSpeculativeParams(initial_steps=3, capture_bs=sizes)
+        params.set_cuda_graph_bs(sizes)
+        self.assertEqual(params.get_steps_for_batch(31), 1)
+        self.assertEqual(params.get_steps_for_batch(63), 0)
+        self.assertNotIn(32, params.cuda_graph_bs_for_step(3))
+        self.assertNotIn(64, params.cuda_graph_bs_for_step(1))
+
     def test_cuda_graph_bs_for_step_prunes_unreachable_graphs(self):
         params = self._params()
         params.set_cuda_graph_bs([4, 8, 16, 32])

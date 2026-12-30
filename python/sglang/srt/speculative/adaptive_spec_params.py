@@ -274,9 +274,11 @@ class AdaptiveSpeculativeParams:
         self,
         initial_steps: int,
         cfg_path: str | None = None,
+        capture_bs: list[int] | None = None,
     ):
         cfg, bs_entries = _load_adaptive_config(cfg_path)
         self._bs_list: list[int] = sorted(bs_entries)
+        self._capture_bs = capture_bs
         self._slots: dict[int, AdaptiveStepSlot] = {}
         self._cuda_graph_bs: list[int] | None = None
 
@@ -318,18 +320,23 @@ class AdaptiveSpeculativeParams:
         return None
 
     def cuda_graph_bs_for_step(self, step: int) -> list[int] | None:
-        """Return cuda_graph_bs values that can reach *step* at runtime.
-
-        Returns ``None`` when CUDA graphs are disabled (``set_cuda_graph_bs``
-        was never called or was called with ``None``).
-        """
-        if self._cuda_graph_bs is None:
-            return None
-        return [
-            v
-            for v in self._cuda_graph_bs
-            if step in self._slots[self._find_closest_bs(v)].candidate_steps
-        ]
+        """Keep a graph if any raw batch in its padding interval can use it."""
+        if not self._capture_bs:
+            if self._cuda_graph_bs is None:
+                return None
+            sizes = self._cuda_graph_bs
+        else:
+            sizes = sorted(self._capture_bs)
+        keep = []
+        previous = 0
+        for size in sizes:
+            if any(
+                step in self._route(raw).candidate_steps
+                for raw in range(previous + 1, size + 1)
+            ):
+                keep.append(size)
+            previous = size
+        return keep
 
     def _route(self, batch_size: int) -> AdaptiveStepSlot:
         """Map *batch_size* → pad to CUDA-graph BS → closest slot."""

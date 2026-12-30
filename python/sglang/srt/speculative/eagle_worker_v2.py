@@ -24,7 +24,10 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
-from sglang.srt.layers.dp_attention import require_mlp_tp_gather
+from sglang.srt.layers.dp_attention import (
+    get_cuda_graph_batch_size_alignment,
+    require_mlp_tp_gather,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -34,6 +37,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
     check_cuda_graph_backend,
+    with_phase,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -292,11 +296,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
     def _init_adaptive_controller(self) -> Optional[AdaptiveController]:
         if not get_spec().speculative_adaptive:
             return None
+        config = get_exec().graph.cuda_graph_config
         return AdaptiveController(
             self,
             AdaptiveSpeculativeParams(
                 initial_steps=self.speculative_num_steps,
                 cfg_path=get_spec().speculative_adaptive_config,
+                capture_bs=config.decode.bs if config is not None else None,
             ),
         )
 
@@ -1554,6 +1560,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         cuda_graph_bs: list[int] | None = None,
     ):
         """Temporarily override server_args and worker attributes for graph capture."""
+        config = get_exec().graph.cuda_graph_config
         backup = (
             self.speculative_num_steps,
             self.speculative_num_draft_tokens,
@@ -1576,19 +1583,25 @@ class EAGLEWorkerV2(BaseSpecWorker):
             speculative_num_steps=speculative_num_steps,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
         )
-        if cuda_graph_bs is not None:
-            # BS-aware adaptive spec may prune cuda_graph_bs to an empty list
-            # for steps that no BS range uses (e.g. step=1). Disable graph
-            # capture for those steps; restore in finally so subsequent steps
-            # are not affected.
-            get_context().override(
-                "adaptive_spec.capture_override",
-                cuda_graph_bs_decode=cuda_graph_bs,
-                **({"disable_cuda_graph": True} if not cuda_graph_bs else {}),
-            )
-        self._rebuild_topk1_chain_buffers()
-
         try:
+            # Per-step subsets can become empty after token-row alignment.
+            # Keep the full capture list for aligned runners.
+            if cuda_graph_bs is not None and get_cuda_graph_batch_size_alignment() == 1:
+                # Graph runners read the resolved decode phase, not the CLI list.
+                changes = {"cuda_graph_bs_decode": cuda_graph_bs}
+                if not cuda_graph_bs:
+                    changes["disable_cuda_graph"] = True
+                if config is not None:
+                    decode = (
+                        {"bs": cuda_graph_bs, "max_bs": max(cuda_graph_bs)}
+                        if cuda_graph_bs
+                        else {"backend": Backend.DISABLED}
+                    )
+                    changes["cuda_graph_config"] = with_phase(
+                        config, Phase.DECODE, **decode
+                    )
+                get_context().override("adaptive_spec.capture_override", **changes)
+            self._rebuild_topk1_chain_buffers()
             yield
         finally:
             (
@@ -1607,6 +1620,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 speculative_num_draft_tokens=backup[9],
                 cuda_graph_bs_decode=backup[10],
                 disable_cuda_graph=backup[11],
+                cuda_graph_config=config,
             )
             self._rebuild_topk1_chain_buffers()
 

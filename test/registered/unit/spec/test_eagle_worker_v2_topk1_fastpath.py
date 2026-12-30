@@ -8,11 +8,13 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_common import (
@@ -157,6 +159,50 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
         worker.speculative_num_steps = 2
         worker.speculative_num_draft_tokens = 3
         return worker
+
+    def test_adaptive_capture_restores_graph_config_on_error(self):
+        worker = self._make_adaptive_worker(object())
+        config = CudaGraphConfig()
+        config.decode.bs = [1, 2, 4, 8]
+        config.decode.max_bs = 8
+        get_context().override("test.capture", cuda_graph_config=config)
+        before = get_exec().graph
+        with patch(
+            "sglang.srt.speculative.eagle_worker_v2.get_cuda_graph_batch_size_alignment",
+            return_value=1,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                with worker._override_worker_state(3, 4, cuda_graph_bs=[1, 4]):
+                    active = get_exec().graph.cuda_graph_config
+                    self.assertEqual(active.decode.bs, [1, 4])
+                    self.assertEqual(active.decode.max_bs, 4)
+                    self.assertEqual(active.prefill, config.prefill)
+                    self.assertEqual(config.decode.bs, [1, 2, 4, 8])
+                    raise RuntimeError("capture failed")
+            self.assertEqual(get_exec().graph.cuda_graph_config, config)
+            with worker._override_worker_state(1, 2, cuda_graph_bs=[]):
+                active = get_exec().graph.cuda_graph_config
+                self.assertEqual(active.decode.backend, Backend.DISABLED)
+            self.assertEqual(get_exec().graph.cuda_graph_config, config)
+            self.assertEqual(
+                get_exec().graph.disable_cuda_graph, before.disable_cuda_graph
+            )
+            self.assertEqual(
+                get_exec().graph.cuda_graph_bs_decode, before.cuda_graph_bs_decode
+            )
+
+    def test_aligned_capture_keeps_full_graph_config(self):
+        worker = self._make_adaptive_worker(object())
+        config = CudaGraphConfig()
+        config.decode.bs = [4, 8]
+        config.decode.max_bs = 8
+        get_context().override("test.capture", cuda_graph_config=config)
+        with patch(
+            "sglang.srt.speculative.eagle_worker_v2.get_cuda_graph_batch_size_alignment",
+            return_value=4,
+        ):
+            with worker._override_worker_state(3, 4, cuda_graph_bs=[1]):
+                self.assertEqual(get_exec().graph.cuda_graph_config, config)
 
     def test_override_worker_state_restores_runner_attn_backend(self):
         # build_adaptive_runtime_state runs init_attention_backend inside this
