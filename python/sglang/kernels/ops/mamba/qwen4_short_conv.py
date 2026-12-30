@@ -128,7 +128,7 @@ def fused_qwen4_short_conv_state(
     return conv_input
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _qwen4_varlen_conv_kernel(
     x_ptr,
     weight_ptr,
