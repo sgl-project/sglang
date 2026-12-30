@@ -82,8 +82,10 @@ _EXPORTS: dict[str, str] = {
     "triton_group_norm_silu": "norm.group_norm_silu_triton",
     "can_use_group_norm_silu_4d": "norm.group_norm_silu_twopass_triton",
     "can_use_group_norm_silu_rows": "norm.group_norm_silu_twopass_triton",
+    "can_use_magi2_rmsnorm_act_pad_npu": "norm.magi2_turbo_vae_npu_triton",
     "group_norm_silu_4d": "norm.group_norm_silu_twopass_triton",
     "group_norm_silu_rows": "norm.group_norm_silu_twopass_triton",
+    "magi2_rmsnorm_act_pad_ncdhw_npu": "norm.magi2_turbo_vae_npu_triton",
     "can_use_fused_layernorm_modulate": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
     "can_use_fused_qk_head_layernorm": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
     "fused_layernorm_modulate": "sglang.kernels.kda_kernels.layernorm_modulate_triton",
@@ -729,6 +731,11 @@ for _symbol in (
 _register(
     "npu_grouped_experts",
     KernelBackend.TORCH_NPU,
+    frozenset({CapabilityRequirement.NPU}),
+)
+_register(
+    "magi2_rmsnorm_act_pad_ncdhw_npu",
+    KernelBackend.TRITON,
     frozenset({CapabilityRequirement.NPU}),
 )
 _register("magi2_unpack_bf16", KernelBackend.TRITON, spec.CUDA_OR_HIP)
