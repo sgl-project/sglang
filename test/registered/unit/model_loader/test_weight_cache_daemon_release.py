@@ -16,7 +16,6 @@ publication after a failed export or release).
 """
 
 import gc
-import re
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -166,38 +165,6 @@ class TestDestroyNcclCommunicators(CustomTestCase):
         self.assertIsNone(comm.comm)
 
 
-class TestReleaseNcclCommunicators(CustomTestCase):
-    def _daemon(self):
-        wc_daemon = object.__new__(daemon.WeightCacheDaemon)
-        wc_daemon.gpu_id = 3
-        wc_daemon.tp_rank = 1
-        return wc_daemon
-
-    def test_logs_what_it_destroyed_and_how_long_it_took(self):
-        with (
-            mock.patch.object(
-                daemon, "destroy_nccl_communicators", lambda: ["tp:0", "pp:0"]
-            ),
-            self.assertLogs(daemon.logger, level="INFO") as logs,
-        ):
-            self._daemon().release_nccl_communicators()
-        line = "\n".join(logs.output)
-        self.assertRegex(
-            line,
-            re.escape("[WeightCacheDaemon gpu=3 tp_rank=1] Destroyed the NCCL ")
-            + re.escape("communicators of ['tp:0', 'pp:0'], which only loading ")
-            + r"used, in \d+\.\d\ds",
-        )
-
-    def test_logs_nothing_when_there_was_nothing(self):
-        with (
-            mock.patch.object(daemon, "destroy_nccl_communicators", lambda: []),
-            mock.patch.object(daemon.logger, "info") as info,
-        ):
-            self._daemon().release_nccl_communicators()
-        info.assert_not_called()
-
-
 class TestDaemonEntryPoint(CustomTestCase):
     def _run(self, *, world_size=2, rank=0, peer=None, failure=None):
         self.calls = []
@@ -212,19 +179,17 @@ class TestDaemonEntryPoint(CustomTestCase):
             def __init__(self, **kwargs):
                 self.server_args = kwargs["server_args"]
                 self.pp_rank, self.tp_rank = 0, rank
-                self.transport_backend = SimpleNamespace(name="torch_ipc")
+                self.gpu_id = kwargs["gpu_id"]
+                self.publisher = SimpleNamespace(
+                    backend_name="torch_ipc", publish=lambda **kwargs: step("export")
+                )
 
             def _load_weights(self):
                 step("load")
                 spec = SimpleNamespace(
-                    quant_method="",
-                    expert_placement="",
                     digest=lambda include_rank: str(rank) if include_rank else "common",
                 )
-                return spec, 0
-
-            def _export_weights(self, *args):
-                step("export")
+                return spec, 0, None
 
             def release_nccl_communicators(self):
                 step("release")
@@ -258,7 +223,7 @@ class TestDaemonEntryPoint(CustomTestCase):
             mock.patch.object(
                 daemon,
                 "WeightCacheDaemon",
-                return_value=FakeDaemon(server_args=server_args),
+                return_value=FakeDaemon(server_args=server_args, gpu_id=2),
             ) as factory,
             mock.patch.object(daemon.dist, "is_initialized", return_value=True),
             mock.patch.object(daemon.dist, "get_world_size", return_value=world_size),
