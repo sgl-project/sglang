@@ -1,6 +1,7 @@
 """CPU tests for the order of snapshot loading (weight_cache/snapshot_loader.py)."""
 
 import contextlib
+import ctypes
 import os
 import threading
 import unittest
@@ -26,6 +27,7 @@ from sglang.srt.weight_cache import (
 )
 from sglang.srt.weight_cache.config import build_load_spec
 from sglang.srt.weight_cache.coordinator import RankMessage, decode_payloads, sync_ranks
+from sglang.srt.weight_cache.peer_registry import PeerRegistry
 from sglang.srt.weight_cache.protocol import weight_cache_incompatibility
 from sglang.srt.weight_cache.schema import (
     SNAPSHOT_REVISION,
@@ -40,6 +42,7 @@ from sglang.srt.weight_cache.snapshot_loader import (
     SelectedVersion,
     SnapshotLookupResult,
 )
+from sglang.srt.weight_cache.sources import peer as peer_mod
 from sglang.srt.weight_cache.transport import WeightTransport
 from sglang.srt.weight_cache.utils import resolve_load_group, shares_weights
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -113,6 +116,26 @@ class _TinyModel(nn.Module):
 
     def post_load_weights(self):
         self.post_processed = True
+
+
+class _ByteCopyEngine:
+    def __init__(self):
+        self.registered = {}
+
+    def register_memory(self, ptr, size):
+        self.registered[ptr] = size
+        return 0
+
+    def unregister_memory(self, ptr):
+        del self.registered[ptr]
+        return 0
+
+    def batch_transfer_sync_read(self, session, local, remote, sizes):
+        assert session == "seed"
+        for dst, src, size in zip(local, remote, sizes, strict=True):
+            assert self.registered[dst] == self.registered[src] == size
+            ctypes.memmove(dst, src, size)
+        return 0
 
 
 class _MemoryTransport(WeightTransport):
@@ -572,6 +595,71 @@ class TestWeightSnapshotLoader(CustomTestCase):
             self.assertIs(owner.publish_snapshot(), manifest)
             with self.assertRaisesRegex(RuntimeError, "load_model"):
                 owner.publish_snapshot()
+
+    def test_peer_registered_snapshot_round_trip(self):
+        """Seed warmup must not change private bytes, and stale reads must fail."""
+        engine = _ByteCopyEngine()
+        cfg = _load_config(
+            group=None,
+            remote_instance_weight_loader_backend="transfer_engine",
+            remote_instance_weight_loader_transfer_engine=engine,
+            remote_instance_weight_loader_transfer_engine_session_id="seed",
+            remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
+            remote_instance_weight_loader_seed_instance_service_port=30000,
+        )
+        publisher = peer_mod.PeerPublisher(cfg)
+        source = peer_mod.PeerSource(cfg, required=True)
+        spec = _spec(tp_size=1)
+        tag = spec.digest()
+        expected = {"proj": [1, 2, 3, 4], "buf": [10, 20]}
+        storages = {k: torch.tensor(v, dtype=torch.uint8) for k, v in expected.items()}
+        metadata = {
+            "proj": StorageMeta(nbytes=4, device="cpu", sharing="shared_ro"),
+            "buf": StorageMeta(nbytes=2, device="cpu"),
+        }
+
+        def read(url, tag=None, version=None):
+            return registry.lookup(tag=tag, version=version)
+
+        with (
+            contextlib.closing(publisher.get_export_transport()) as export,
+            mock.patch.object(peer_mod, "_read", read),
+            mock.patch.object(
+                peer_mod, "qwen3_snapshot_support", config.snapshot_support
+            ),
+        ):
+            manifest = _manifest(spec_digest=tag, storages=metadata)
+            regions = export.publish(storages=storages, storages_meta=metadata)
+            manifest = msgspec.structs.replace(manifest, source=regions)
+            publisher.stage(tag=tag, manifest=manifest)
+            publisher.commit(group_tag=tag, version=manifest.version)
+            registry = PeerRegistry.from_shards([publisher.startup_shard()], tp_size=1)
+            seed_regions = engine.registered.copy()
+            storages["buf"].zero_()
+
+            source.discover_publication(
+                model_config=_model_config(),
+                device_config=_CPU,
+                get_spec=lambda: spec,
+                collective=False,
+            )
+            version = source.get_committed_version(group_tag=tag)
+            self.assertIsNone(
+                source.lookup(tag="missing", version=version, device_config=_CPU)
+            )
+            found, reader = source.lookup(tag=tag, version=version, device_config=_CPU)
+            with contextlib.closing(reader):
+                copied = reader.fetch(manifest=found, device=_CPU.device, storage=None)
+            self.assertEqual(engine.registered, seed_regions)
+            self.assertEqual({k: v.tolist() for k, v in copied.items()}, expected)
+
+            found, reader = source.lookup(tag=tag, version=version, device_config=_CPU)
+            registry = msgspec.structs.replace(registry, version="restarted")
+            with contextlib.closing(reader):
+                with self.assertRaisesRegex(RuntimeError, "snapshot changed"):
+                    reader.fetch(manifest=found, device=_CPU.device, storage=None)
+                self.assertEqual(engine.registered, seed_regions)
+        self.assertFalse(engine.registered)
 
     def test_peer_hit_can_publish_to_store_and_reload_without_raw_weights(self):
         def install(*, skeleton, storages, **kwargs):

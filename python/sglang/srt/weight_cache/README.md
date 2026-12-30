@@ -16,7 +16,7 @@ require a new model loader.
 WeightSnapshotLoader
 ├── SnapshotSource
 │   ├── LocalDaemonSource
-│   ├── PeerSource           (future)
+│   ├── PeerSource
 │   ├── StorageSource        (future)
 │   └── ModelExpressSource   (future)
 ├── SnapshotPublisher

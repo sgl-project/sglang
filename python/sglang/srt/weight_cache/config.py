@@ -415,6 +415,14 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
 
 def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
     """Restrict local VMM publications and readers to the verified layout."""
+    return qwen3_snapshot_support(spec)
+
+
+def qwen3_snapshot_support(spec: LoadSpec) -> Optional[str]:
+    return _qwen3_layout_error(spec) or snapshot_support(spec)
+
+
+def _qwen3_layout_error(spec: LoadSpec) -> Optional[str]:
     if not (
         spec.model_class == _QWEN3
         and current_platform.is_cuda()
@@ -426,8 +434,8 @@ def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
         == spec.attn_dcp_size
         == 1
     ):
-        return "Local VMM snapshots require dense CUDA BF16 Qwen3 with TP only"
-    return snapshot_support(spec)
+        return "Snapshots require dense CUDA BF16 Qwen3 with TP only"
+    return None
 
 
 def supports_vmm_snapshot(spec: LoadSpec, load_format: str) -> bool:
