@@ -168,4 +168,13 @@ def prepared_sage_ulysses_forward(
         transport = _get_transport(group, query, used_sequence, backend)
     operands = transport.exchange(query, key, value)
     output = attention(operands)
-    return transport.gather(output)[0]
+    try:
+        return transport.gather(output)[0]
+    except Exception:
+        # FlashInfer propagates PCIe registration failures to every rank.
+        cache_key = (group, query.device, backend)
+        cached = _TRANSPORTS.get(cache_key)
+        if cached is not None and cached[1] is transport:
+            del _TRANSPORTS[cache_key]
+            transport.close()
+        raise

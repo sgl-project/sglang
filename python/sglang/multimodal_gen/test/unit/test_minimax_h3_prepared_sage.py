@@ -591,6 +591,9 @@ def prepared_communicator(monkeypatch, flashinfer_comm):
             calls.append("prepare")
             return "workspace"
 
+        def scatter_qkv(self, q, k, v, **kwargs):
+            return q
+
         def allocate_output(self, operand, op):
             assert operand is output
             assert op == "gather_heads"
@@ -603,7 +606,7 @@ def prepared_communicator(monkeypatch, flashinfer_comm):
             return out
 
         def close(self):
-            pass
+            calls.append("close")
 
     monkeypatch.setattr(flashinfer_comm, "UlyssesCommunicator", Communicator)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
@@ -626,17 +629,32 @@ def test_gather_allocates_once_and_borrows_backend_output(prepared_communicator)
     transport.close()
 
 
-def test_gather_allocation_failure_propagates_without_exchange(
+def test_cached_forward_retires_failed_output_registration_and_retries(
     monkeypatch, prepared_communicator
 ):
+    """A failed output registration must not poison later same-geometry requests."""
     state = prepared_communicator
+    monkeypatch.setattr(adapter, "_TRANSPORTS", {})
+    failed = adapter._get_transport("g", state.query, 117, "pcie")
+    allocate = state.communicator.allocate_output
 
     def fail_allocation(self, operand, op):
         raise RuntimeError("output registration failed")
 
     monkeypatch.setattr(state.communicator, "allocate_output", fail_allocation)
-    transport = adapter._PreparedSageTransport("g", state.query, 117, "pcie")
+    args = (state.query, state.query, state.query)
+    kwargs = dict(
+        group="g", used_sequence=117, attention=lambda _: state.output, backend="pcie"
+    )
     with pytest.raises(RuntimeError, match="output registration failed"):
-        transport.gather(state.output)
-    assert state.calls == ["prepare"]
-    transport.close()
+        adapter.prepared_sage_ulysses_forward(*args, **kwargs)
+    assert state.calls == ["prepare", "close"]
+    assert not adapter._TRANSPORTS
+    assert failed.comm is failed.workspace is failed.encoded is failed.gathered is None
+
+    monkeypatch.setattr(state.communicator, "allocate_output", allocate)
+    returned = adapter.prepared_sage_ulysses_forward(*args, **kwargs)
+    recovered = adapter._get_transport("g", state.query, 117, "pcie")
+    assert recovered is not failed
+    assert returned.data_ptr() == recovered.gathered.data_ptr()
+    adapter.shutdown_prepared_sage_ulysses()
