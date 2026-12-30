@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
@@ -571,7 +572,7 @@ def should_skip_vision_tower(config: Any = None) -> bool:
         return False
     if config is not None and getattr(config, "language_model_only", False):
         return True
-    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
+    # shortcut: positional NCCL remote_instance loading requires matching seed/client parameter layouts (mismatched or pre-digest seeds fail fast via /weights_checker nccl_param_names_digest before build_group; use transfer_engine for cross-role seeding)
     return is_pure_pd_decode()
 
 
@@ -723,6 +724,16 @@ class Resources(_FlagGroupBase):
     # Accessors with bespoke semantics (grow-only, per-device keys) manage
     # their entries directly.
     buffers: dict = msgspec.field(default_factory=dict)
+    cpu_video_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="sglang-cpu-video"
+        )
+    )
+    cpu_video_admission_executor: ThreadPoolExecutor = msgspec.field(
+        default_factory=lambda: ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="sglang-cpu-video-admission"
+        )
+    )
     # Persistent reusable CUDA events for non-EP DP TBO, keyed by
     # (kind, subbatch) — see dp_attention._tbo_event for why reuse matters.
     tbo_event_pool: dict = msgspec.field(default_factory=dict)
@@ -770,6 +781,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Only set while capturing the paired DSpark target on Ascend.
+        "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,
@@ -792,6 +805,8 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # Scoped to one Ascend 950 MoE call, from routing through combine.
+        "npu_mega_moe_shared_args": None,
         # One-shot NPU router contract: TopK emits valid, distinct expert ids on
         # every row (including zero-weight padded rows). Consumed by ascend_ops.
         "npu_moe_valid_topk_ids": False,
@@ -821,6 +836,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_mega_moe_shared_args",
             "npu_moe_valid_topk_ids",
         }
     )
@@ -2224,6 +2240,28 @@ def published_quantization() -> Optional[str]:
     from sglang.srt.arg_groups.overrides import resolution_result
 
     return resolution_result(get_server_args(), "quantization")
+
+
+def is_swa_ratio_caller_supplied() -> bool:
+    """Whether ``swa_full_tokens_ratio`` was set by CLI, ServerArgs, or override."""
+    from sglang.srt.arg_groups.overrides import caller_supplied
+
+    field = "swa_full_tokens_ratio"
+    server_args = _CONTEXT._server_args
+    if server_args is None:
+        return False
+    for _source, fields in reversed(_CONTEXT._overrides_log):
+        if field in fields:
+            return fields[field] is not None
+    for source, declared in reversed(
+        getattr(server_args, "_resolved_overrides", None) or ()
+    ):
+        if source == "override_server_args" and field in declared:
+            return declared[field] is not None
+    raw = getattr(server_args, "_raw_input", None)
+    if raw is not None and field in raw:
+        return caller_supplied(server_args, field)
+    return getattr(server_args, field, None) is not None
 
 
 def reports_expert_balancedness() -> bool:

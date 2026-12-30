@@ -70,11 +70,9 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     ):
         return False
     if has_clamp:
-        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
-            raise NotImplementedError(
-                "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
-            )
-        return False  # Keep main's separate MXFP8/W4A8 clamped activation.
+        if isinstance(kernel, NPUW4A4MXFP4MoEMethod) and config.activation != "silu":
+            raise NotImplementedError("W4A4 swiglu_limit requires SiLU.")
+        return False
     if config.activation == "situ":
         return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
@@ -262,7 +260,11 @@ class AscendRunnerCore(MoeRunnerCore):
         ):
             self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
         elif (
-            isinstance(kernel, (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod))
+            # W4A4 quantizes the clipped floating output immediately before W2.
+            isinstance(
+                kernel,
+                (_NPUBlockFp8MoEKernel, NPUUnquantMoEMethod, NPUW4A4MXFP4MoEMethod),
+            )
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
         ):
