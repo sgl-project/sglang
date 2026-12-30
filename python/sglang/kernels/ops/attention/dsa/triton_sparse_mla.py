@@ -2212,6 +2212,16 @@ def triton_sparse_mla_fwd(
                 d_v=d_v,
                 return_lse=return_lse,
             )
+    if not kv_mxfp4 and not return_lse:
+        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx942 import (
+            sparse_mla_prefill_gfx942,
+            supports_sparse_mla_prefill_gfx942,
+        )
+
+        if supports_sparse_mla_prefill_gfx942(q_nope, q_rope, kv, indices, d_v):
+            return sparse_mla_prefill_gfx942(
+                q_nope, q_rope, kv, indices, sm_scale, max_topk_length
+            )
     if not kv_mxfp4 and base_ctas > num_cu and is_gfx95_supported():
         from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
             sparse_mla_prefill_gfx950,
