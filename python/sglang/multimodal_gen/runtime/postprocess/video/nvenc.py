@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import math
 import os
@@ -20,6 +21,19 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 _MAX_IDLE_SESSIONS = 4
+
+
+def _detach_exception(exc: BaseException) -> BaseException:
+    exc.__traceback__ = None
+    exc.__cause__ = None
+    exc.__context__ = None
+    exc.__suppress_context__ = True
+    try:
+        return copy.copy(exc)
+    except Exception:
+        return RuntimeError(f"{type(exc).__name__}: {exc}")
+
+
 _idle_sessions: OrderedDict[tuple[int, int, int, int, int], _NvencSession] = (
     OrderedDict()
 )
@@ -251,29 +265,26 @@ class NvencVideoEncoder:
         if self._aborted or self._finished or (not allow_closing and self._closing):
             raise RuntimeError("NVENC video encoder is closed")
 
-    def _require_executor_locked(
-        self, *, allow_closing: bool = False
-    ) -> ThreadPoolExecutor:
-        self._ensure_open_locked(allow_closing=allow_closing)
-        executor = self._executor
-        if executor is None:
-            raise RuntimeError("NVENC video encoder is closed")
-        return executor
-
-    def _acquire_active_session(self) -> _NvencSession:
-        with self._state_lock:
-            self._ensure_open_locked(allow_closing=True)
-        session = self._session
-        if session is None or self._muxer is None:
-            raise RuntimeError("NVENC video encoder is closed")
-        return session
-
     @staticmethod
     def _await_future(future) -> None:
         try:
-            future.result()
-        except CancelledError as exc:
-            raise RuntimeError("NVENC video encoder is closed") from exc
+            exc = future.exception()
+        except CancelledError:
+            raise RuntimeError("NVENC video encoder is closed") from None
+        if exc is None:
+            return
+        tb = exc.__traceback__
+        if tb is not None:
+            logger.debug(
+                "NVENC worker failed",
+                exc_info=(type(exc), exc, tb),
+            )
+            del tb
+        # Detach the stored exception and raise a fresh copy without binding it
+        # in this frame so neither `future` nor the raised error forms a cycle
+        # while request GC is deferred.
+        del future
+        raise _detach_exception(exc)
 
     def write(self, frames: torch.Tensor) -> None:
         """Submit [3, T, H, W] CUDA RGB frames, either uint8 or in [0, 1]."""
@@ -302,25 +313,33 @@ class NvencVideoEncoder:
         count = int(frames.shape[1])
         while True:
             with self._state_lock:
-                executor = self._require_executor_locked()
+                self._ensure_open_locked()
                 if (
                     not self._pending
                     or self._queued_frames + count <= self._max_queued_frames
                 ):
                     self._pending.append(
-                        (executor.submit(self._write_frames, frames, ready), count)
+                        (
+                            self._executor.submit(self._write_frames, frames, ready),
+                            count,
+                        )
                     )
                     self._queued_frames += count
                     return
                 future, completed_count = self._pending.popleft()
                 self._queued_frames -= completed_count
-            self._await_future(future)
+            try:
+                self._await_future(future)
+            finally:
+                future = None
 
     def _write_frames(
         self, frames: torch.Tensor, ready: torch.cuda.Event | None = None
     ) -> None:
         with self._session_lock:
-            session = self._acquire_active_session()
+            with self._state_lock:
+                self._ensure_open_locked(allow_closing=True)
+            session = self._session
             stream = session.stream
             if ready is None:
                 stream.wait_stream(torch.cuda.current_stream(self._device))
@@ -384,14 +403,20 @@ class NvencVideoEncoder:
             else:
                 while True:
                     with self._state_lock:
-                        executor = self._require_executor_locked(allow_closing=True)
+                        self._ensure_open_locked(allow_closing=True)
                         if not self._pending:
-                            finish_future = executor.submit(self._finish_encode)
+                            finish_future = self._executor.submit(self._finish_encode)
                             break
                         future, count = self._pending.popleft()
                         self._queued_frames -= count
-                    self._await_future(future)
-                self._await_future(finish_future)
+                    try:
+                        self._await_future(future)
+                    finally:
+                        future = None
+                try:
+                    self._await_future(finish_future)
+                finally:
+                    finish_future = None
         except BaseException:
             self.abort()
             raise
@@ -406,7 +431,9 @@ class NvencVideoEncoder:
 
     def _finish_encode(self) -> None:
         with self._session_lock:
-            session = self._acquire_active_session()
+            with self._state_lock:
+                self._ensure_open_locked(allow_closing=True)
+            session = self._session
             self._mux_packets(session.encoder.EndEncode())
             self._muxer.Finalize()
             session.stream.synchronize()

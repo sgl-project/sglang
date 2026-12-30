@@ -785,48 +785,10 @@ def test_stream_session_abort_mid_open_aborts_and_releases_encoder(tmp_path):
 
 def test_stream_session_abort_after_acquire_does_not_overlap_nvenc_write(tmp_path):
     """Session abort after _acquire_encoder() must not let NVENC write inline concurrently."""
-    import io
-
-    import av
-    import numpy as np
-
-    from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
-        NvencVideoEncoder,
+    from sglang.multimodal_gen.test.unit.test_nvenc_video_encoder import (
+        create_test_nvenc_encoder,
+        patch_cpu_nvenc_cuda,
     )
-
-    buf = io.BytesIO()
-    with av.open(buf, mode="w", format="h264") as container:
-        stream = container.add_stream("libx264", rate=24)
-        stream.width, stream.height, stream.pix_fmt = 16, 16, "yuv420p"
-        frame = av.VideoFrame.from_ndarray(
-            np.zeros((16, 16, 3), dtype=np.uint8), format="rgb24"
-        )
-        for packet in stream.encode(frame):
-            container.mux(packet)
-        for packet in stream.encode(None):
-            container.mux(packet)
-    headers = buf.getvalue()
-
-    class _FakeMuxer:
-        def SetUniformPtsIncrement(self, inc: int) -> None:
-            pass
-
-        def MuxVideoPacket(self, *args, **kwargs) -> None:
-            pass
-
-        def Finalize(self) -> None:
-            pass
-
-    class _FakeNvc:
-        def GetMediaFormat(self, path: str) -> str:
-            return "mp4"
-
-        def FFmpegMuxer(self, **kwargs) -> _FakeMuxer:
-            return _FakeMuxer()
-
-    class _FakeStream:
-        def synchronize(self) -> None:
-            pass
 
     stage = MediaEncodeStage()
     req = _make_req()
@@ -843,71 +805,39 @@ def test_stream_session_abort_after_acquire_does_not_overlap_nvenc_write(tmp_pat
     max_active = 0
     write_calls = 0
     encoder_refs: list[weakref.ReferenceType[Any]] = []
-    use_cuda = torch.cuda.is_available()
-    device = torch.device("cuda", 0) if use_cuda else torch.device("cpu")
 
-    def factory(path: str, frames: torch.Tensor, kwargs: dict[str, Any]):
-        fake_session = SimpleNamespace(
-            key=(0, 16, 16, 24, 25),
-            nvc=_FakeNvc(),
-            stream=_FakeStream(),
-            encoder=SimpleNamespace(GetSequenceParams=lambda: headers),
-            frame_count=0,
-        )
-        if use_cuda:
-            enc = NvencVideoEncoder(
-                path, fake_session, cache_hit=False, max_queued_frames=4
-            )
-        else:
-            with patch.object(torch, "device", return_value=device):
-                enc = NvencVideoEncoder(
-                    path, fake_session, cache_hit=False, max_queued_frames=4
-                )
+    with _gc_disabled(), patch_cpu_nvenc_cuda() as device, ExitStack() as stack:
 
-        def tracked_write_frames(chunk, ready=None):
-            nonlocal active, max_active, write_calls
-            with guard:
-                active += 1
-                write_calls += 1
-                max_active = max(max_active, active)
-                is_first = write_calls == 1
-            try:
-                if is_first:
-                    worker_entered.set()
-                    assert release_worker.wait(timeout=5.0)
-            finally:
+        def factory(path: str, frames: torch.Tensor, kwargs: dict[str, Any]):
+            enc = create_test_nvenc_encoder(path, max_queued_frames=4)
+
+            def tracked_write_frames(chunk, ready=None):
+                nonlocal active, max_active, write_calls
                 with guard:
-                    active -= 1
+                    active += 1
+                    write_calls += 1
+                    max_active = max(max_active, active)
+                    is_first = write_calls == 1
+                try:
+                    if is_first:
+                        worker_entered.set()
+                        assert release_worker.wait(timeout=5.0)
+                finally:
+                    with guard:
+                        active -= 1
 
-        orig_shutdown = enc._executor.shutdown
+            orig_shutdown = enc._executor.shutdown
 
-        def tracked_shutdown(*args, _orig=orig_shutdown, **kwargs):
-            shutdown_entered.set()
-            return _orig(*args, **kwargs)
+            def tracked_shutdown(*args, _orig=orig_shutdown, **kwargs):
+                shutdown_entered.set()
+                return _orig(*args, **kwargs)
 
-        enc._write_frames = tracked_write_frames
-        stack.enter_context(
-            patch.object(enc._executor, "shutdown", side_effect=tracked_shutdown)
-        )
-        encoder_refs.append(weakref.ref(enc))
-        return enc
-
-    with _gc_disabled(), ExitStack() as stack:
-        if not use_cuda:
+            enc._write_frames = tracked_write_frames
             stack.enter_context(
-                patch.object(
-                    torch.cuda,
-                    "Event",
-                    side_effect=lambda: SimpleNamespace(record=lambda _stream: None),
-                )
+                patch.object(enc._executor, "shutdown", side_effect=tracked_shutdown)
             )
-            stack.enter_context(
-                patch.object(
-                    torch.cuda,
-                    "current_stream",
-                    return_value=_FakeStream(),
-                )
-            )
+            encoder_refs.append(weakref.ref(enc))
+            return enc
 
         session = stage.open_stream_session(
             str(save_path),
