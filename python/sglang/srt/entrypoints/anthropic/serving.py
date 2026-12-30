@@ -55,6 +55,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     WebSearchToolResultBlock,
     is_server_tool,
 )
+from sglang.srt.entrypoints.anthropic.threads import AnthropicThreads
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -758,9 +759,12 @@ class AnthropicServing:
     OpenAI-compatible chat completion infrastructure.
     """
 
-    def __init__(self, openai_serving_chat: OpenAIServingChat):
+    def __init__(
+        self, openai_serving_chat: OpenAIServingChat, thread_cache_mb: int = 0
+    ):
         self.openai_serving_chat = openai_serving_chat
         self._merge_inline_system = not openai_serving_chat.supports_inline_system
+        self._threads = AnthropicThreads(thread_cache_mb << 20)
 
     async def handle_messages(
         self,
@@ -768,6 +772,11 @@ class AnthropicServing:
         raw_request: Request,
     ) -> Union[JSONResponse, StreamingResponse]:
         """Main entry point for /v1/messages endpoint."""
+        if request.thread is not None:
+            return await self._threads.handle(
+                request, raw_request, self.handle_messages
+            )
+
         try:
             chat_request = self._convert_to_chat_completion_request(request)
         except asyncio.CancelledError:

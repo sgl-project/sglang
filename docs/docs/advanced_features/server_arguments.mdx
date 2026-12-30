@@ -383,6 +383,12 @@ The Python frontend keeps its legacy behavior for now: `--ssl-certfile` and `--s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`200`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--anthropic-thread-cache-mb`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Host memory in MB for Anthropic <a href="/docs/basic_usage/anthropic_api#message-threads">message threads</a> on <code>/v1/messages</code>, counted as request and reply JSON. 0 keeps no history and rejects requests carrying <code>thread</code>. Unsupported with prefill-decode disaggregation or more than one tokenizer worker.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
 </tbody>
 </table>
 

@@ -279,6 +279,29 @@ defeats radix prefix-cache reuse; see the section above.
 beta. Verify `ANTHROPIC_DEFAULT_*_MODEL` uses the `[1m]` suffix, and that the loaded model's native context
 is 1M (GLM-5.2 is 1048576; pass `--context-length` only to cap it, not to extend).
 
+## Message Threads
+
+With [message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) (beta) a
+client sends the conversation, system prompt and tools once, then only the new messages and the previous
+response `id`. Start the server with `--anthropic-thread-cache-mb` to enable them:
+
+```bash Command
+sglang serve --model-path <model> --anthropic-thread-cache-mb 512
+```
+
+Without the flag no history is kept, and a request carrying `thread` gets the
+`thread_unsupported_request` error.
+
+- Threads live in the server process and expire after 10 idle minutes. After expiry, eviction, a restart,
+  or on another replica, a `continue` answers `thread_not_found` and the client sends the whole
+  conversation again, which the SDK thread helper does by itself.
+- Threads are separated by the request's `Authorization` / `x-api-key` headers and `cache_salt`.
+- A response `id` can be continued once. A failed or dropped turn does not use it up.
+- Every `continue` must repeat the `create` request's `model`, `tool_choice`, `thinking`, `output_config`
+  and `anthropic-beta` values.
+- The budget counts request and reply JSON bytes; parsed objects use somewhat more memory.
+- Not supported with prefill-decode disaggregation, more than one tokenizer worker, or the Rust server.
+
 ## Parameters
 
 The `/v1/messages` endpoint accepts the standard Anthropic Messages API parameters. Refer to the

@@ -107,6 +107,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import (
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
+        validate_anthropic_threads,
         validate_experimental_sgl_marlin,
         validate_metrics_server_port,
         validate_prefill_decode_interval,
@@ -117,6 +118,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(validate_prefill_decode_interval, server_args)
     run_hook(validate_response_store, server_args)
+    run_hook(validate_anthropic_threads, server_args)
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)
     run_hook(validate_metrics_server_port, server_args)

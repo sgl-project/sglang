@@ -6656,6 +6656,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
         "speculative_token_map_record": ["--speculative-token-map-record"],
+        "anthropic_thread_cache_mb": ["--anthropic-thread-cache-mb", "512"],
     }
 
     @staticmethod

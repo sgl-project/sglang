@@ -415,7 +415,8 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Initialize Anthropic-compatible serving handler
     fast_api_app.state.anthropic_serving = AnthropicServing(
-        fast_api_app.state.openai_serving_chat
+        fast_api_app.state.openai_serving_chat,
+        thread_cache_mb=_global_state.tokenizer_manager.server_args.anthropic_thread_cache_mb,
     )
 
     # Initialize System One compatible decision handler
