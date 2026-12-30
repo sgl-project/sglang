@@ -1,3 +1,4 @@
+import inspect
 from copy import copy
 from dataclasses import dataclass
 from itertools import accumulate
@@ -21,6 +22,26 @@ from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+_CHUNK_KDA_TOTAL_CHUNKS_CACHE: tuple[object, bool] = (None, False)
+
+
+def _chunk_kda_fwd_supports_total_chunks(fn=None) -> bool:
+    global _CHUNK_KDA_TOTAL_CHUNKS_CACHE
+    target = chunk_kda_fwd if fn is None else fn
+    cached_fn, supported = _CHUNK_KDA_TOTAL_CHUNKS_CACHE
+    if cached_fn is target:
+        return supported
+    try:
+        params = inspect.signature(target).parameters
+        supported = "total_chunks" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        supported = False
+    _CHUNK_KDA_TOTAL_CHUNKS_CACHE = (target, supported)
+    return supported
+
+
 @dataclass
 class _FlashKDAPrefillPlan:
     cu_seqlens: torch.Tensor
@@ -33,8 +54,9 @@ class _FlashKDAPrefillPlan:
 class _AscendKDAExtendKernel:
     """Ascend KDA prefill with slot-indexed SSM state."""
 
+    chunk_size: int = 64
     uses_state_checkpoints: bool = False
-    wants_int64_query_start_loc: bool = False
+    wants_int64_query_start_loc: bool = True
 
     def __init__(self, use_flash_kda: bool = False):
         self.flash_kda = None
@@ -164,12 +186,15 @@ class _AscendKDAExtendKernel:
         dt_bias: Optional[torch.Tensor],
         lower_bound: Optional[float] = None,
         return_intermediate_states: bool = False,
+        query_start_loc_i64: Optional[torch.Tensor] = None,
+        total_chunks: Optional[int] = None,
+        track_ssm_h_src: Optional[torch.Tensor] = None,
         flash_plan_cache: Optional[dict] = None,
         flash_host_lengths: Optional[list[int]] = None,
         flash_tracking=None,
         **kwargs,
     ):
-        chunk_size = 64
+        chunk_size = self.chunk_size
         plan = None
         if (
             self.flash_kda is not None
@@ -220,7 +245,22 @@ class _AscendKDAExtendKernel:
         gather_indices = source_indices.clamp_min(0)
         # aclnnIndexSelect can reject a per-layer view's nonzero storage offset on A5.
         initial_state = ssm_states[gather_indices].to(dtype=torch.float32).contiguous()
+        output_h = return_intermediate_states and (
+            track_ssm_h_src is None or track_ssm_h_src.numel() > 0
+        )
         if plan is None:
+            cu_seqlens = (
+                query_start_loc_i64.contiguous()
+                if query_start_loc_i64 is not None
+                else query_start_loc.to(dtype=torch.int64).contiguous()
+            )
+            fwd_kwargs = {}
+            if (
+                total_chunks is not None
+                and cu_seqlens is not None
+                and _chunk_kda_fwd_supports_total_chunks()
+            ):
+                fwd_kwargs["total_chunks"] = total_chunks
             outputs = chunk_kda_fwd(
                 q,
                 k,
@@ -230,13 +270,14 @@ class _AscendKDAExtendKernel:
                 scale=k.shape[-1] ** -0.5,
                 initial_state=initial_state,
                 output_final_state=True,
-                cu_seqlens=query_start_loc.to(dtype=torch.int64).contiguous(),
+                cu_seqlens=cu_seqlens,
                 chunk_size=chunk_size,
                 layout="BSND",
                 safe_gate=False,
                 use_gate_in_kernel=False,
                 state_v_first=True,
-                output_h=return_intermediate_states,
+                output_h=output_h,
+                **fwd_kwargs,
             )
             out, final_state, chunk_states = outputs[0], outputs[1], outputs[10]
         else:
@@ -251,7 +292,7 @@ class _AscendKDAExtendKernel:
                 lower_bound=lower_bound,
                 initial_state=initial_state,
                 plan=plan,
-                output_h=return_intermediate_states,
+                output_h=output_h,
                 flash_tracking=flash_tracking,
             )
         valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
@@ -302,6 +343,34 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel(
             use_flash_kda=envs.SGLANG_NPU_FLASH_KDA.get()
         )
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata(forward_batch)
+        metadata = self.forward_metadata
+        metadata.kda_total_chunks = None
+        metadata.kda_total_tokens = None
+        if (
+            not forward_batch.forward_mode.is_extend_without_speculative()
+            or forward_batch.tbo_parent_token_range is not None
+        ):
+            return
+
+        # Match the packed CPU lengths used to construct query_start_loc.
+        # A split TBO batch may still carry its parent's lengths.
+        lengths = forward_batch.extend_seq_lens_cpu
+        if (
+            lengths is not None
+            and len(lengths) > 0
+            and len(lengths) + 1 == metadata.query_start_loc.numel()
+            and all(length >= 0 for length in lengths)
+        ):
+            total_tokens = sum(int(length) for length in lengths)
+            if total_tokens > 0:
+                chunk_size = _AscendKDAExtendKernel.chunk_size
+                metadata.kda_total_chunks = sum(
+                    (int(length) + chunk_size - 1) // chunk_size for length in lengths
+                )
+                metadata.kda_total_tokens = total_tokens
 
     def _get_conv_weights_t(
         self, layer: RadixLinearAttention, dtype: torch.dtype
@@ -457,6 +526,16 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
         track_ssm = self.forward_metadata.has_mamba_track_mask
+        track_ssm_h_src = self.forward_metadata.track_ssm_h_src if track_ssm else None
+        need_intermediate_states = track_ssm and (
+            track_ssm_h_src is None or track_ssm_h_src.numel() > 0
+        )
+        kda_total_chunks = getattr(self.forward_metadata, "kda_total_chunks", None)
+        if (
+            kda_total_chunks is not None
+            and getattr(self.forward_metadata, "kda_total_tokens", None) != q.shape[1]
+        ):
+            kda_total_chunks = None
         tracking = self.forward_metadata
         flash_plan_cache = None
         if self.kernel_dispatcher.extend_kernel.flash_kda is not None:
@@ -482,15 +561,21 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            query_start_loc_i64=getattr(
+                self.forward_metadata, "query_start_loc_i64", None
+            ),
+            total_chunks=kda_total_chunks,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             is_spec_decode=forward_batch.forward_mode.is_draft_extend_v2(),
-            return_intermediate_states=track_ssm,
+            return_intermediate_states=need_intermediate_states,
             flash_plan_cache=flash_plan_cache,
             flash_tracking=(
-                tracking if track_ssm and flash_plan_cache is not None else None
+                tracking
+                if need_intermediate_states and flash_plan_cache is not None
+                else None
             ),
             flash_host_lengths=(
                 forward_batch.extend_seq_lens_cpu
@@ -499,13 +584,14 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 and forward_batch.tbo_parent_token_range is None
                 else None
             ),
-            track_ssm_h_src=(
-                self.forward_metadata.track_ssm_h_src if track_ssm else None
-            ),
+            track_ssm_h_src=track_ssm_h_src,
         )
 
         if track_ssm:
-            core_attn_out, h = core_attn_out
+            if need_intermediate_states:
+                core_attn_out, h = core_attn_out
+            else:
+                h = None
             self._track_mamba_state_extend(forward_batch, h, ssm_states, tracking)
         return core_attn_out
 
@@ -518,6 +604,9 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         b: torch.Tensor,
     ) -> torch.Tensor:
         """Run fixed-width DSpark verify with Ascend-native state snapshots."""
+        if mixed_qkv.shape[0] == 0:
+            return mixed_qkv.new_empty((1, 0, layer.num_v_heads, layer.head_v_dim))
+
         metadata = self.forward_metadata
         seq_len = mixed_qkv.shape[0]
         query_start_loc = metadata.query_start_loc
