@@ -1,5 +1,6 @@
 """Exercise commit, inverse publication and recovery with two independent interpreters' namespaces."""
 
+import asyncio
 import hashlib
 import sys
 from types import ModuleType, SimpleNamespace
@@ -8,6 +9,7 @@ import msgspec
 import pytest
 import torch
 from sglang_live_update import package_root, recorder, stages, swap
+from sglang_live_update.host import Admission, LiveUpdateMiddleware
 from sglang_live_update.kernels import KernelBuild, TritonKernelAdapter
 from sglang_live_update.manager import (
     LiveUpdateManager,
@@ -20,6 +22,8 @@ from sglang_live_update.manager import (
 from sglang_live_update.plan import Level
 from sglang_live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang_live_update.source_tree import SourceTree
+
+from sglang.srt.managers.io_struct import parse_live_update_http_json
 
 MODEL = "srt/models/example.py"
 SAMPLER = "srt/layers/sampler.py"
@@ -152,6 +156,25 @@ def engine(tmp_path):
     tree.write({MODEL: OLD, SAMPLER: SAMPLE})
     group = Group(tree)
     return tree, group, LiveUpdateManager(tree, group, **FLAGS)
+
+
+@pytest.mark.parametrize(
+    "phase,config",
+    [
+        (Phase.RESTART, {"tp_size": 4}),
+        (Phase.COMMIT, {"page_size": 32}),
+        (Phase.COMMIT, {"chunked_prefill_size": True}),
+    ],
+)
+def test_rejected_config_preserves_code_undo(engine, phase, config):
+    tree, group, mgr = engine
+    original = tree.digest()
+    assert mgr.commit(original, files={SAMPLER: SAMPLE.replace("x+1", "x+2")}).success
+    result = mgr.execute(phase, base_digest=tree.digest(), config=config)
+    assert not result.success and result.error_code == "bad_request"
+    assert not group.restarts
+    assert mgr.rollback(base_digest=tree.digest()).success
+    assert tree.digest() == original
 
 
 def test_noop_and_runtime_inverse_preserve_identity(engine, monkeypatch):
@@ -311,6 +334,44 @@ def test_triton_does_not_execute_module_and_activation_is_atomic(tmp_path, monke
     assert modules[0].op.fn(2) == 3
 
 
+def test_http_object_and_websocket_root_path():
+    assert (
+        parse_live_update_http_json(
+            b'{"phase":"commit","allow_fallback":true}'
+        ).allow_fallback
+        is True
+    )
+    for body in (
+        b"[]",
+        b'{"allow_fallback":1}',
+        b'{"allow_fallback":"yes"}',
+        b'{"unknown":true}',
+    ):
+        with pytest.raises((ValueError, msgspec.DecodeError)):
+            parse_live_update_http_json(body)
+
+    async def run():
+        sent = []
+
+        async def send(msg):
+            sent.append(msg)
+
+        async def app(scope, receive, send):
+            await send("passed")
+
+        tm = SimpleNamespace(live_update_manager=SimpleNamespace(is_unhealthy=True))
+        middleware = LiveUpdateMiddleware(app, Admission(tm))
+        await middleware({"type": "websocket", "path": "/ws"}, None, send)
+        await middleware(
+            {"type": "http", "root_path": "/metrics", "path": "/metrics/live_update"},
+            None,
+            send,
+        )
+        assert sent == [{"type": "websocket.close", "code": 1013}, "passed"]
+
+    asyncio.run(run())
+
+
 def test_prepare_rechecks_the_plan_and_undo_does_not_snapshot(engine, monkeypatch):
     tree, group, mgr = engine
     base = tree.digest()
@@ -394,6 +455,222 @@ def test_client_refresh_fails_before_publication_or_quiesce(engine, full):
     assert tree.digest() == base and mgr.status().ready
 
 
+@pytest.mark.parametrize("root", ["/ready", "/metrics-ns", "/health"])
+def test_actual_asgi_route_and_admin_enforcement(engine, monkeypatch, root):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from sglang.srt.entrypoints import http_server
+    from sglang.srt.managers import tokenizer_control_mixin as mixin
+    from sglang.srt.utils.auth import add_api_key_middleware
+
+    tree, _, mgr = engine
+    tm = mixin.TokenizerControlMixin()
+    tm.rid_to_state = {}
+    tm.auto_create_handle_loop = lambda: None
+    tm.live_update_manager = mgr
+    tm.live_update_admission = Admission(tm)
+    monkeypatch.setattr(
+        http_server, "_global_state", SimpleNamespace(tokenizer_manager=tm)
+    )
+    monkeypatch.setattr(
+        mixin,
+        "get_exec",
+        lambda: SimpleNamespace(features=SimpleNamespace(enable_live_update=True)),
+    )
+    app = FastAPI()
+    monkeypatch.setattr(
+        http_server, "get_serving", lambda: SimpleNamespace(admin_api_key="secret")
+    )
+    app.post("/live_update")(http_server.live_update)
+    app.add_middleware(LiveUpdateMiddleware, admission=tm.live_update_admission)
+    add_api_key_middleware(app, get_keys=lambda: ("user", "secret"))
+    with TestClient(app, root_path=root) as client:
+        url = root + "/live_update"
+        assert client.post(url, json={"phase": "status"}).status_code == 401
+        client.headers["authorization"] = "Bearer user"
+        assert client.post(url, json={"phase": "commit"}).status_code == 401
+        client.headers["authorization"] = "Bearer secret"
+        assert (
+            client.post(
+                url, json={"phase": "commit", "allow_fallback": "yes"}
+            ).status_code
+            == 400
+        )
+        info = client.post(url, json={"phase": "capabilities"}).json()
+        assert "supported_kernel_families" in info["capabilities"]
+        result = client.post(
+            url,
+            json={
+                "phase": "commit",
+                "base_digest": tree.digest(),
+                "files": {SAMPLER: SAMPLE.replace("+1", "+4")},
+            },
+        ).json()
+        assert result["success"] and result["level"] == "Runtime"
+        assert (
+            client.post(url, json={"phase": "rollback"}).json()["graph_action"]
+            == "undo"
+        )
+        refresh = client.post(
+            url, json={"phase": "restart", "force_reload_weights": True}
+        ).json()
+        assert refresh["success"] and refresh["level"] == "warm restart"
+        assert refresh["reload_weights"] and refresh["plan"]["reload_weights"]
+
+
+def test_request_id_isolates_late_rank_replies():
+    from sglang_live_update.host import HttpWorkerSupervisor
+
+    async def run():
+        async def send(req):
+            host.receive(SimpleNamespace(rid="stale"))
+            host.receive(SimpleNamespace(rid=req.rid))
+
+        tm = SimpleNamespace(_async_dispatch_to_scheduler=send)
+        host = HttpWorkerSupervisor(tm, None, [])
+        assert (await host._exchange(SimpleNamespace(rid="fresh"))).rid == "fresh"
+        assert not host.waiters
+
+    asyncio.run(run())
+
+
+def test_replacement_exit_cancels_pending_warmup_and_does_not_reject_slow_worker():
+    from sglang_live_update.host import HttpWorkerSupervisor
+
+    async def run():
+        alive = True
+        child = SimpleNamespace(pid=5, is_alive=lambda: alive)
+        group = SimpleNamespace(scheduler_procs=[child], detokenizer_procs=[])
+        tm = SimpleNamespace(
+            event_loop=asyncio.get_running_loop(), _live_update_teardown_active=True
+        )
+        host = HttpWorkerSupervisor(
+            tm, SimpleNamespace(scheduler_result=group, generation=2), []
+        )
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            return await host._exchange(SimpleNamespace(rid="probe"))
+
+        async def send(_):
+            pass
+
+        tm._async_dispatch_to_scheduler = send
+        await asyncio.to_thread(host._on_loop, asyncio.sleep(0.15), 5)
+        waiting = asyncio.create_task(asyncio.to_thread(host._on_loop, hang(), 5))
+        await started.wait()
+        alive = False
+        with pytest.raises(RuntimeError, match="exited"):
+            await asyncio.wait_for(waiting, 2)
+        assert not host.waiters
+
+    asyncio.run(run())
+
+
+def test_replacement_peer_exit_during_scheduler_load():
+    from sglang.srt.entrypoints.engine import _wait_for_scheduler_ready
+
+    polls = []
+
+    def check_alive():
+        if polls:
+            raise RuntimeError("detokenizer exited")
+
+    pipe = SimpleNamespace(poll=lambda timeout: polls.append(timeout))
+    with pytest.raises(RuntimeError, match="detokenizer exited"):
+        _wait_for_scheduler_ready(
+            [pipe], [SimpleNamespace(is_alive=lambda: True)], check_alive=check_alive
+        )
+    assert len(polls) == 1
+
+
+def test_every_rank_must_echo_the_confirmed_version_before_publication():
+    from sglang_live_update.warm_restart import (
+        WarmRestartCoordinator,
+        WarmRestartHandles,
+    )
+
+    ranks = [SimpleNamespace(pid=1), SimpleNamespace(pid=2)]
+    group = SimpleNamespace(
+        scheduler_infos=[
+            {"live_weight_source": ("model", "auto", version), "max_req_input_len": 9}
+            for version in ("new", "old")
+        ],
+        all_child_pids=[],
+        wait_for_ready=lambda: None,
+    )
+    h = WarmRestartHandles(
+        None, lambda *_: (None, None), None, None, group, weight_version="new"
+    )
+    coordinator = WarmRestartCoordinator(
+        h,
+        port_args_factory=lambda _: None,
+        launch_schedulers_fn=lambda *_: (group, ranks),
+        launch_detokenizers_fn=lambda **_: ([], []),
+        watchdog_factory=None,
+        set_global_state_fn=None,
+        server_up_status=None,
+    )
+    with pytest.raises(RuntimeError, match="weight source and version"):
+        coordinator._spawn(None)
+
+
+def test_acknowledged_settings_and_intake_are_rebased_on_each_generation():
+    from sglang_live_update.host import HttpWorkerSupervisor
+
+    from sglang.srt.managers.load_snapshot import PushedToRanks
+    from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+
+    async def run():
+        calls = []
+        accepted = True
+        state = {"max_running_requests_cap": 1}
+
+        async def apply(req):
+            calls.append(dict(req.server_args))
+            return [SimpleNamespace(updated=accepted)]
+
+        async def read():
+            return [dict(state)]
+
+        tm = SimpleNamespace(
+            auto_create_handle_loop=lambda: None,
+            server_args=SimpleNamespace(max_running_requests_cap=None),
+            is_generation=False,
+            get_internal_state=read,
+            set_internal_state_communicator=apply,
+        )
+        tm.set_internal_state = TokenizerControlMixin.set_internal_state.__get__(tm)
+        host = tm.live_update_transport = HttpWorkerSupervisor(tm, None, [])
+        req = SimpleNamespace(
+            server_args={"max_running_requests_cap": 1, "one_shot": 1}
+        )
+        assert await tm.set_internal_state(req) == [True]
+        accepted = False
+        req.server_args = {"max_running_requests_cap": 6}
+        assert await tm.set_internal_state(req) == [False]
+        assert host.scheduler_settings == state
+        tm.pushed_to_ranks = tm.all_pushed_to_ranks = PushedToRanks(1)
+        accepted = True
+        for _ in range(2):
+            old = tm.pushed_to_ranks
+            await host._warm()
+            assert calls[-1] == state
+            assert tm.pushed_to_ranks is tm.all_pushed_to_ranks
+            assert tm.pushed_to_ranks is not old and tm.pushed_to_ranks.get(0) == (0, 0)
+        state["max_running_requests_cap"] = 2
+        with pytest.raises(RuntimeError, match="did not restore"):
+            await host._warm()
+        state["max_running_requests_cap"] = None
+        await tm.set_internal_state(SimpleNamespace(server_args=dict(state)))
+        await host._warm()
+        assert calls[-1] == state
+
+    asyncio.run(run())
+
+
 def test_cached_plans_and_geometry_reset_across_generations(monkeypatch):
     import weakref
 
@@ -430,6 +707,215 @@ def test_cached_plans_and_geometry_reset_across_generations(monkeypatch):
         generation = resets.run_resets(graph=True)
         resets.verify(generation)
         assert not any((plans, late, copies, owner.cache))
+
+
+def test_repeated_recapture_without_spare_replaces_backend_once(monkeypatch):
+    from sglang_live_update import worker
+
+    runner = SimpleNamespace(
+        attn_backend=object(), eager_runner=None, decode_cuda_graph_runner=None
+    )
+    owners = [runner.attn_backend]
+
+    def create():
+        runner.attn_backend = object()
+        owners.append(runner.attn_backend)
+
+    def capture():
+        assert runner.attn_backend is owners[-1]
+
+    adapter = worker.SchedulerAdapter(
+        SimpleNamespace(
+            tp_worker=SimpleNamespace(model_runner=runner),
+            init_all_attention_backends=create,
+            init_all_cuda_graphs=capture,
+        )
+    )
+    monkeypatch.setattr(worker.pool, "_teardown_borrow_pool", lambda: None)
+    monkeypatch.setattr(worker, "_bind_pool", lambda _: None)
+    monkeypatch.setattr(adapter, "_prewarm", lambda: None)
+    for i in range(1, 5):
+        adapter._detach()
+        assert runner.attn_backend is None
+        if i % 2 == 0:
+            adapter.init_all_attention_backends()
+        adapter.init_all_cuda_graphs()
+        assert len(owners) == i + 1 and owners[-1] is not owners[-2]
+
+
+def test_metadata_capture_receives_key_and_reset_recovers(monkeypatch):
+    from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
+
+    glue = MetadataGlueGraph("cpu")
+    glue.disabled = True
+    glue.reset()
+    assert glue.disabled
+    from sglang_live_update.worker import _reset_glue
+
+    _reset_glue(SimpleNamespace(_metadata_glue=glue))
+    assert not glue.disabled
+    keys = []
+    monkeypatch.setattr(
+        glue, "_capture", lambda backend, batch, state, key: keys.append(key)
+    )
+    backend = SimpleNamespace(
+        attn_backend_list=None, requires_eager_metadata_for=lambda mode: False
+    )
+    glue._states["key"] = {"graph": None, "warmups": glue.NUM_WARMUP}
+    glue.run(backend, SimpleNamespace(forward_mode=None), "key")
+    assert keys == ["key"]
+
+
+@pytest.mark.parametrize("mode", ["off", "daemon", "client"])
+def test_worker_restart_preserves_snapshot_until_explicit_refresh(mode):
+    from sglang_live_update.warm_restart import (
+        WarmRestartCoordinator,
+        WarmRestartHandles,
+    )
+
+    from sglang.srt.environ import envs
+
+    events = []
+    tm = SimpleNamespace()
+
+    def spawn(*args):
+        group = SimpleNamespace(
+            scheduler_procs=[],
+            all_child_pids=[1, 2],
+            scheduler_infos=[{"max_req_input_len": 500}],
+            wait_for_ready=lambda: events.append("ready"),
+        )
+        return group, []
+
+    handles = WarmRestartHandles(
+        None,
+        lambda *_: (tm, None),
+        None,
+        None,
+        spawn()[0],
+        weight_cache_enabled=mode != "off",
+    )
+    host = WarmRestartCoordinator(
+        handles,
+        port_args_factory=lambda _: None,
+        launch_schedulers_fn=spawn,
+        launch_detokenizers_fn=lambda **kw: ([], []),
+        watchdog_factory=lambda *a: SimpleNamespace(
+            start=lambda: None, stop=lambda: None
+        ),
+        set_global_state_fn=lambda *a: None,
+        server_up_status="up",
+        refresh_weight_daemon_fn=(
+            (lambda: events.append("refresh")) if mode == "daemon" else None
+        ),
+        on_teardown_state_fn=lambda active: events.append(active),
+        kill_fn=lambda pid, sig: events.append(("kill", pid)),
+        reap_fn=lambda pid: events.append(("join", pid)),
+    )
+
+    def restart(tree, reload):
+        return host.warm_restart(
+            tree_digest=tree,
+            forward_digest="f",
+            reload_weights=reload,
+            invalidate_graph_archive=True,
+            ready=lambda: events.append("verified"),
+        )
+
+    with (
+        envs.SGLANG_LIVE_UPDATE_GEN.override(0),
+        envs.SGLANG_LIVE_UPDATE_WEIGHT_GEN.override(""),
+    ):
+        assert restart("first", False)["reused_weight_cache"] is (mode != "off")
+        assert events == [
+            True,
+            ("kill", 1),
+            ("kill", 2),
+            ("join", 1),
+            ("join", 2),
+            "ready",
+            "verified",
+            False,
+        ]
+        assert restart("new", False)["reused_weight_cache"] is (mode != "off")
+        assert events.count("refresh") == 0
+        if mode == "client":
+            before = events.copy()
+            with pytest.raises(RuntimeError, match="refresh the external"):
+                restart("new", True)
+            assert events == before and envs.SGLANG_LIVE_UPDATE_GEN.get() == 2
+            return
+
+        assert not restart("new", True)["reused_weight_cache"]
+        assert envs.SGLANG_LIVE_UPDATE_GEN.get() == 3
+        assert envs.SGLANG_LIVE_UPDATE_WEIGHT_GEN.get() == (
+            "daemon:1" if mode == "daemon" else ""
+        )
+        assert events.count("refresh") == int(mode == "daemon")
+
+
+def test_locked_status_and_unhealthy_read_never_wait_for_writer(engine):
+    _, _, manager = engine
+    admission = Admission(SimpleNamespace(live_update_manager=manager))
+    with manager.lock:
+        assert not admission.closed
+        assert manager.execute("status").status.ready
+        assert manager.execute("prepare").error_code == "busy"
+
+
+def test_admin_startup_exclusions_are_validated_at_launch(monkeypatch):
+    from collections import defaultdict
+
+    from sglang.srt.arg_groups import validation_hook as vh
+    from sglang.srt.environ import envs
+    from sglang.srt.server_args import ServerArgs
+
+    class Config(defaultdict):
+        def __getattr__(self, name):
+            # Do not hide a renamed flag behind the fixture's default value.
+            if name not in ServerArgs.__struct_fields__:
+                raise AttributeError(name)
+            return self[name]
+
+    cfg = Config(
+        lambda: None,
+        enable_live_update=True,
+        device="cuda",
+        admin_api_key="admin",
+        disaggregation_mode="null",
+        nnodes=1,
+        pp_size=1,
+        dcp_size=1,
+        dp_size=1,
+        tokenizer_worker_num=1,
+        detokenizer_worker_num=1,
+    )
+    monkeypatch.setattr(vh, "resolving_view", lambda raw: raw)
+    monkeypatch.setattr(
+        vh, "get_platform", lambda: SimpleNamespace(is_cuda=True, is_hip=False)
+    )
+    monkeypatch.setattr(vh, "attn_dp_enabled_of", lambda raw: False)
+    with envs.SGLANG_RUST_SERVER.override(False):
+        for mode in ("daemon", "off", "client"):
+            cfg["weight_cache_mode"] = mode
+            vh.validate_live_update(cfg)
+        for key, value in {
+            "enable_pd_role_switch": True,
+            "enable_megakernel": True,
+            "skip_tokenizer_init": True,
+            "cuda_graph_persistence": "save",
+            "cuda_graph_persistence_config": {},
+        }.items():
+            before = cfg[key]
+            cfg[key] = value
+            with pytest.raises(ValueError, match="enable-live-update"):
+                vh.validate_live_update(cfg)
+            cfg[key] = before
+    with (
+        envs.SGLANG_RUST_SERVER.override(True),
+        pytest.raises(ValueError, match="RUST_SERVER"),
+    ):
+        vh.validate_live_update(cfg)
 
 
 def test_rank_wire_rejects_missing_outcome_and_out_of_order_finalize(engine):
@@ -1017,6 +1503,37 @@ def test_quiesce_timeout_has_a_separate_abort_budget(engine, monkeypatch):
     assert all(not r.closed for r in group.ranks) and not group.restarts
 
 
+def test_http_auto_deadline_and_explicit_restart_bound(engine, monkeypatch):
+    from sglang_live_update import manager
+
+    tree, group, mgr = engine
+    assert parse_live_update_http_json(b'{"phase":"commit"}').deadline_s is None
+    assert (
+        parse_live_update_http_json(b'{"phase":"commit","deadline_s":120}').deadline_s
+        == 120
+    )
+    for bad in (True, False, -1, 0, float("inf"), float("nan")):
+        assert mgr.restart(deadline_s=bad).error_code == "bad_request"
+    clock = [0.0]
+    monkeypatch.setattr(manager, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    budgets = []
+
+    def timeout(**kw):
+        budgets.append(kw["deadline_s"])
+        clock[0] += kw["deadline_s"]
+        raise TimeoutError("restart exhausted")
+
+    monkeypatch.setattr(group, "warm_restart", timeout)
+    result = mgr.restart(deadline_s=5)
+    assert budgets[0] == 5 and budgets[1] > 1000
+    assert result.error_code == "unhealthy" and not mgr.status().ready
+    assert mgr.prepare({MODEL: OLD}, tree.digest()).error_code == "unhealthy"
+    monkeypatch.setattr(
+        group, "warm_restart", lambda **kw: budgets.append(kw["deadline_s"])
+    )
+    assert mgr.restart().success and mgr.status().ready and budgets[-1] > 1000
+
+
 def test_python_swap_compiles_once_and_rolls_back(monkeypatch):
     old = "def run(): return 1"
     new = "def run(): return 2"
@@ -1122,6 +1639,55 @@ def test_publication_verification_failure_restores_disk(engine, monkeypatch):
     assert not result.success and tree.read(SAMPLER) == SAMPLE
     assert tree.active_digest() == mgr.digest == base and mgr.status().ready
     assert mgr.restart().success
+
+
+def test_paused_generation_does_not_block_resume_and_warmup_cleanup():
+    from sglang_live_update.host import HttpWorkerSupervisor
+
+    async def run():
+        tm = SimpleNamespace(
+            is_pause=True,
+            rid_to_state={},
+            is_generation=True,
+            server_args=SimpleNamespace(skip_server_warmup=False),
+        )
+        admission = Admission(tm)
+        assert (await admission.execute(Phase.RESTART, None)).error_code == "busy"
+        assert admission.writer is None
+        tm.is_pause = False
+
+        async def warm(request):
+            request.rid = "warm"
+            tm.rid_to_state[request.rid] = object()
+            raise asyncio.CancelledError()
+            yield
+
+        tm.generate_request = warm
+        tm.rid_to_state["other"] = object()
+        with pytest.raises(asyncio.CancelledError):
+            await HttpWorkerSupervisor(tm, None, [])._warm()
+        assert set(tm.rid_to_state) == {"other"}
+
+    asyncio.run(run())
+
+
+def test_disk_reload_replaces_resolved_worker_source_only():
+    from sglang_live_update.host import HttpWorkerSupervisor
+
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    args = SimpleNamespace(_resolved_overrides=[("start", {"model_path": "A"})])
+    tm = SimpleNamespace(
+        server_args=args, served_model_name="B", config_value=lambda _: "version-B"
+    )
+    handles = SimpleNamespace(server_args=args)
+    host = HttpWorkerSupervisor(tm, handles, [])
+    host.coordinator = SimpleNamespace(warm_restart=lambda **kw: None)
+    host.disk_source = ("B", "safetensors")
+    host.warm_restart(deadline_s=1)
+    assert resolution_result(args, "model_path") == "A"
+    assert resolution_result(handles.server_args, "model_path") == "B"
+    assert handles.disk_source == ("B", "safetensors", "version-B")
 
 
 def test_rmsnorm_rebuild_clears_derived_dispatch_only(monkeypatch):

@@ -108,6 +108,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
         validate_experimental_sgl_marlin,
+        validate_live_update,
         validate_metrics_server_port,
         validate_prefill_decode_interval,
         validate_response_store,
@@ -139,6 +140,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
         run_post_process_pass(server_args, resolve_boundary_reduction)
         finalize_prefill_token_budget(server_args)
+        run_hook(validate_live_update, server_args)
         return
 
     from sglang.srt.arg_groups.model_path_hook import (
@@ -464,6 +466,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # Elastic live serving depends on the final graph and overlap settings.
     run_hook(handle_elastic_ep, server_args)
+    run_hook(validate_live_update, server_args)
 
     # Reads the final speculative, overlap, offload and parallel settings.
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop

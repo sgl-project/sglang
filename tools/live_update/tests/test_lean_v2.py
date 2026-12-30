@@ -12,12 +12,23 @@ from sglang_live_update import (
     package_root,
     plan,
     recorder,
+    stages,
     swap,
 )
 from sglang_live_update.kernels import TritonKernelAdapter
+from sglang_live_update.manager import (
+    LiveUpdateManager,
+    RankStep,
+    RankUpdater,
+)
 from sglang_live_update.plan import FileChange, Level
 from sglang_live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang_live_update.source_tree import SourceTree
+from sglang_live_update.warm_restart import (
+    WarmRestartCoordinator,
+    WarmRestartHandles,
+)
+from sglang_live_update.worker import handle_detokenizer_live_update
 
 
 def test_hardlink_copy_never_mutates_origin(tmp_path):
@@ -399,6 +410,218 @@ def test_planner_multi_role_and_general_routing(tmp_path):
     assert p_unused.live_eligible and p_unused.level == Level.SWAP_ONLY
 
 
+class _DummyScheduler:
+    def __init__(self):
+        self.gate = False
+        self.flushed = 0
+        self.reentered = 0
+
+    def is_fully_idle(self):
+        return True
+
+    def set_live_update_gate(self, closed):
+        self.gate = closed
+
+    def flush_cache(self):
+        self.flushed += 1
+        return True
+
+    def capture_model_signature(self):
+        return b"sig"
+
+    def verify_model_signature(self, baseline):
+        assert baseline == b"sig"
+
+    def request_event_loop_reentry(self):
+        self.reentered += 1
+
+
+class _FakeSupervisor:
+    def __init__(self, rank_updater, records, roster, detok_modules):
+        self.updater = rank_updater
+        self.records = records
+        self.roster = roster
+        self.detok_modules = detok_modules
+        self.detok_swaps = 0
+        self.detok_undos = 0
+        self.rank_steps = []
+
+    def expected_processes(self):
+        return self.roster
+
+    def collect_records(self, deadline_s=30.0):
+        return self.records
+
+    def collect_observers(self, deadline_s=30.0):
+        return [r for r in self.records if not r.is_rank]
+
+    def run_rank_step(
+        self, tx_id, step, deadline_s=120.0, plan=None, kernel_builds=(), **kwargs
+    ):
+        self.rank_steps.append(step)
+        reply = self.updater.handle_step(
+            tx_id,
+            step,
+            kwargs.get("old_files"),
+            kwargs.get("files"),
+            plan,
+            kernel_builds,
+            kwargs.get("stash_epoch", ""),
+            kwargs.get("min_free_bytes", 0),
+        )
+        return [reply]
+
+    def run_detokenizer_step(
+        self,
+        tx_id,
+        step,
+        deadline_s=30.0,
+        old_files=None,
+        files=None,
+        stash_epoch="",
+    ):
+        from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
+
+        req = LiveUpdateWorkerReqInput(
+            rid="r",
+            tx_id=tx_id,
+            step=step,
+            old_files=old_files or {},
+            files=files or {},
+            stash_epoch=stash_epoch,
+        )
+        saved = {}
+        try:
+            for p, m in self.detok_modules.items():
+                mod_name = "sglang." + p[:-3].replace("/", ".")
+                saved[mod_name] = sys.modules.get(mod_name)
+                sys.modules[mod_name] = m
+            out = handle_detokenizer_live_update(req)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        for row in out.replies:
+            if not row.get("ok"):
+                raise RuntimeError(row.get("error"))
+        if step == "detokenizer_swap":
+            self.detok_swaps += 1
+        elif step == "detokenizer_undo":
+            self.detok_undos += 1
+        return out
+
+    def warm_restart(self, **kwargs):
+        raise AssertionError("warm_restart should not be called for live swaps")
+
+
+def test_manager_http_and_detokenizer_live_swap_and_rollback(tmp_path):
+    pkg = tmp_path / "sglang"
+    http_rel = "srt/entrypoints/http_demo.py"
+    detok_rel = "srt/managers/detok_demo.py"
+    http_v1 = "async def handle(x):\n    return x + 1\n"
+    http_v2 = "async def handle(x):\n    return x + 10\n"
+    detok_v1 = "def decode(x):\n    return f'v1:{x}'\n"
+    detok_v2 = "def decode(x):\n    return f'v2:{x}'\n"
+
+    for rel, src in ((http_rel, http_v1), (detok_rel, detok_v1)):
+        p = pkg / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(src, encoding="utf-8")
+
+    http_mod = types.ModuleType("sglang.srt.entrypoints.http_demo")
+    http_mod.__file__ = str(pkg / http_rel)
+    exec(compile(http_v1, http_mod.__file__, "exec", dont_inherit=True), vars(http_mod))
+
+    detok_mod = types.ModuleType("sglang.srt.managers.detok_demo")
+    detok_mod.__file__ = str(pkg / detok_rel)
+    exec(
+        compile(detok_v1, detok_mod.__file__, "exec", dont_inherit=True),
+        vars(detok_mod),
+    )
+
+    recs, roster = _make_records(
+        http_loaded=(http_rel,),
+        http_funcs={f"{http_rel}::handle": {Stage.SERVE: ()}},
+        detok_loaded=(detok_rel,),
+        detok_funcs={f"{detok_rel}::decode": {Stage.SERVE: ()}},
+        rank_loaded=(),
+    )
+    rank_rec = next(r for r in recs if r.is_rank)
+    sched = _DummyScheduler()
+    updater = RankUpdater(0, sched, pid=102, snapshot_fn=lambda: rank_rec)
+    sup = _FakeSupervisor(updater, recs, roster, {detok_rel: detok_mod})
+    tree = SourceTree(str(pkg))
+    mgr = LiveUpdateManager(
+        tree,
+        sup,
+        backend_certified=True,
+        allow_live_runtime=True,
+        http_module_resolver=lambda p: http_mod if p == http_rel else None,
+    )
+
+    # 1. HTTP-only commit & rollback: ZERO rank SWAP_AND_FLUSH or KV cache flush!
+    base = mgr.digest
+    r1 = mgr.commit(base, files={http_rel: http_v2})
+    assert r1.success, r1.message
+    assert asyncio.run(http_mod.handle(5)) == 15
+    assert sched.flushed == 0
+    assert RankStep.SWAP_AND_FLUSH not in sup.rank_steps
+
+    u1 = mgr.rollback()
+    assert u1.success, u1.message
+    assert asyncio.run(http_mod.handle(5)) == 6
+
+    # 2. Detokenizer-only commit & rollback: ZERO rank SWAP_AND_FLUSH or KV cache flush!
+    r2 = mgr.commit(mgr.digest, files={detok_rel: detok_v2})
+    assert r2.success, r2.message
+    assert detok_mod.decode("ok") == "v2:ok"
+    assert sup.detok_swaps == 1
+    assert sched.flushed == 0
+
+    u2 = mgr.rollback()
+    assert u2.success, u2.message
+    assert detok_mod.decode("ok") == "v1:ok"
+    assert sup.detok_undos == 1
+
+
+def test_external_refresh_is_refused_before_teardown():
+    events = []
+    handles = WarmRestartHandles(
+        server_args=None,
+        init_tokenizer_manager_fn=None,
+        run_scheduler_process_fn=None,
+        run_detokenizer_process_fn=None,
+        scheduler_result=types.SimpleNamespace(
+            all_child_pids=[], scheduler_procs=[], detokenizer_procs=[]
+        ),
+        weight_cache_enabled=True,
+    )
+    coord = WarmRestartCoordinator(
+        handles,
+        port_args_factory=lambda _: None,
+        launch_schedulers_fn=None,
+        launch_detokenizers_fn=None,
+        watchdog_factory=None,
+        set_global_state_fn=None,
+        server_up_status="UP",
+        refresh_weight_daemon_fn=None,
+        on_teardown_state_fn=events.append,
+    )
+    with pytest.raises(
+        RuntimeError, match="refresh the external WeightCacheDaemon"
+    ) as ei:
+        coord.warm_restart(
+            tree_digest="t",
+            forward_digest="f",
+            reload_weights=True,
+            invalidate_graph_archive=True,
+        )
+    assert getattr(ei.value, "preflight_only", False) is True
+    assert not events and handles.generation == 0
+
+
 def test_p0_6_real_sglang_files_with_duplicate_defs_hot_swap():
     """Real http_server.py, tokenizer_manager.py, and model_runner.py must diff cleanly."""
     pkg = package_root()
@@ -565,6 +788,456 @@ def test_p1_1_nested_recorder_scopes_preserve_both_stages(tmp_path):
         if recorder._STATE and recorder._STATE.tool_id is not None:
             recorder._STATE.monitor(False)
         recorder._STATE = old_state
+
+
+def test_p0_1_p0_2_p0_3_p0_7_transaction_consistency(tmp_path):
+    pkg = tmp_path / "sglang_tx"
+    http_rel = "srt/entrypoints/http_tx.py"
+    detok_rel = "srt/managers/detok_tx.py"
+    rank_rel = "srt/layers/rank_tx.py"
+    http_v1 = "async def h(x):\n    return x + 1\n"
+    http_v2 = "async def h(x):\n    return x + 2\n"
+    detok_v1 = "def d(x):\n    return x + 1\n"
+    detok_v2 = "def d(x):\n    return x + 2\n"
+    rank_v1 = "class R:\n    def __init__(self):\n        self.a = 1\n"
+    rank_v2 = "class R:\n    def __init__(self):\n        self.a = 2\n"
+
+    for rel, src in ((http_rel, http_v1), (detok_rel, detok_v1), (rank_rel, rank_v1)):
+        p = pkg / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(src, encoding="utf-8")
+
+    http_mod = types.ModuleType("sglang.srt.entrypoints.http_tx")
+    http_mod.__file__ = str(pkg / http_rel)
+    exec(compile(http_v1, http_mod.__file__, "exec", dont_inherit=True), vars(http_mod))
+
+    detok_mod = types.ModuleType("sglang.srt.managers.detok_tx")
+    detok_mod.__file__ = str(pkg / detok_rel)
+    exec(
+        compile(detok_v1, detok_mod.__file__, "exec", dont_inherit=True),
+        vars(detok_mod),
+    )
+
+    recs, roster = _make_records(
+        http_loaded=(http_rel,),
+        http_funcs={f"{http_rel}::h": {Stage.SERVE: ()}},
+        detok_loaded=(detok_rel,),
+        detok_funcs={f"{detok_rel}::d": {Stage.SERVE: ()}},
+        rank_loaded=(rank_rel,),
+    )
+    rank_rec = next(r for r in recs if r.is_rank)
+    sched = _DummyScheduler()
+    updater = RankUpdater(0, sched, pid=102, snapshot_fn=lambda: rank_rec)
+
+    class _TxSup(_FakeSupervisor):
+        def __init__(self):
+            super().__init__(updater, recs, roster, {detok_rel: detok_mod})
+            self.restarts = []
+            self.fail_step = None
+
+        def run_rank_step(
+            self, tx_id, step, deadline_s=120.0, plan=None, kernel_builds=(), **kwargs
+        ):
+            if self.fail_step == step:
+                self.fail_step = None
+                raise TimeoutError("injected finalize timeout")
+            return super().run_rank_step(
+                tx_id, step, deadline_s, plan, kernel_builds, **kwargs
+            )
+
+        def warm_restart(self, **kwargs):
+            self.restarts.append(kwargs)
+            # Simulate replacing the old worker process with a fresh RankUpdater.
+            self.updater = RankUpdater(
+                0, _DummyScheduler(), pid=102, snapshot_fn=lambda: rank_rec
+            )
+
+    sup = _TxSup()
+    tree = SourceTree(str(pkg))
+    mgr = LiveUpdateManager(
+        tree,
+        sup,
+        backend_certified=True,
+        allow_live_runtime=True,
+        http_module_resolver=lambda p: http_mod if p == http_rel else None,
+    )
+
+    # P0-1: Mixed HTTP + rank constructor warm restart MUST swap HTTP too!
+    r_mix = mgr.commit(
+        mgr.digest,
+        files={http_rel: http_v2, rank_rel: rank_v2},
+        allow_fallback=True,
+    )
+    assert r_mix.success and r_mix.graph_action == "restart"
+    assert asyncio.run(http_mod.h(1)) == 3
+    assert len(sup.restarts) == 1
+
+    # Roll back that mixed warm restart -> HTTP reverts back to v1!
+    u_mix = mgr.rollback()
+    assert u_mix.success and asyncio.run(http_mod.h(1)) == 2
+
+    # P0-2: Live commit HTTP v1->v2, then inject FINALIZE timeout during rollback ->
+    # recovery MUST restore HTTP back to v2 to match restarted workers!
+    r_live = mgr.commit(mgr.digest, files={http_rel: http_v2})
+    assert r_live.success and asyncio.run(http_mod.h(1)) == 3
+    sup.fail_step = RankStep.FINALIZE
+    u_fail = mgr.rollback()
+    assert not u_fail.success and u_fail.error_code == "recovered_via_warm_restart"
+    assert asyncio.run(http_mod.h(1)) == 3  # HTTP restored to v2, NEVER mixed with v1!
+    assert tree.read(http_rel) == http_v2
+    # P0-7: Non-corrupt timeout recovery did NOT force reload_weights!
+    assert sup.restarts[-1]["reload_weights"] is False
+
+    # P0-3: Commit detokenizer v1->v2, then fail a second tx during HTTP swap ->
+    # detokenizer pending swap aborts cleanly while tx1 committed undo journal survives!
+    r_det1 = mgr.commit(mgr.digest, files={detok_rel: detok_v2})
+    assert r_det1.success and detok_mod.d(1) == 3
+
+    detok_v3 = "def d(x):\n    return x + 99\n"
+    orig_resolver = mgr._resolve_http
+    mgr._resolve_http = lambda p: (
+        None
+    )  # Force HTTP swap failure after detokenizer swap!
+    r_det2_fail = mgr.commit(mgr.digest, files={detok_rel: detok_v3, http_rel: http_v1})
+    mgr._resolve_http = orig_resolver
+    assert not r_det2_fail.success
+    assert detok_mod.d(1) == 3  # Detokenizer cleanly reverted from v3 back to v2!
+    # And rolling back tx1 (v2->v1) STILL succeeds because _DETOK_COMMITTED survived!
+    u_det1 = mgr.rollback()
+    assert u_det1.success, u_det1.message
+    assert detok_mod.d(1) == 2
+
+
+def test_r2_audit_regressions(tmp_path):
+    """Regression coverage for every Round-2 GPT-6.3 P0/P1 finding."""
+    pkg = package_root()
+
+    # Loader-like names alone do not establish a worker startup dependency.
+    recs, roster = _make_records(
+        rank_loaded=(
+            "srt/layers/quantization/fp8_utils.py",
+            "srt/layers/linear.py",
+        ),
+        with_daemon=True,
+    )
+    recs_daemon = list(recs)
+    recs_daemon[-1] = StageRecord(
+        pid=103,
+        role=ProcessRole.WEIGHT_DAEMON,
+        rank=0,
+        generation=0,
+        coverage_complete=True,
+        functions={
+            "srt/weight_cache/daemon.py::WeightCacheDaemon.load": {Stage.WEIGHTS: ()}
+        },
+        loaded_files=("srt/weight_cache/daemon.py", "srt/layers/daemon_only_helper.py"),
+    )
+    for rel, fn_name in (
+        (
+            "srt/layers/quantization/fp8_utils.py",
+            "def requant_block_scale_ue8m0_for_deepgemm(",
+        ),
+        ("srt/layers/quantization/fp8_utils.py", "def quant_weight_ue8m0("),
+        ("srt/layers/linear.py", "def _get_shard_size_mapping("),
+    ):
+        src = SourceTree(str(pkg)).read(rel)
+        assert fn_name in src
+        idx = src.index(":\n", src.index(fn_name)) + 2
+        indent = " " * (
+            len(src[idx:].splitlines()[0]) - len(src[idx:].splitlines()[0].lstrip())
+        )
+        new_src = src[:idx] + f"{indent}_probe_r2 = 1\n" + src[idx:]
+        p = plan.plan(
+            [FileChange(path=rel, old=src, new=new_src)],
+            recs_daemon,
+            expected_processes=roster,
+            backend_certified=True,
+            allow_live_runtime=True,
+        )
+        assert p.level == Level.RUNTIME and not p.reload_weights, (rel, fn_name, p)
+
+    p_daemon_only = plan.plan(
+        [
+            FileChange(
+                path="srt/layers/daemon_only_helper.py",
+                old="def h():\n    return 1\n",
+                new="def h():\n    return 2\n",
+            )
+        ],
+        recs_daemon,
+        expected_processes=roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert p_daemon_only.level == Level.SWAP_ONLY and not p_daemon_only.reload_weights
+
+    # Worker startup rebuilds the ranks. Surviving HTTP still needs the swap.
+    shared_recs, shared_roster = _make_records(
+        http_loaded=("srt/configs/shared_cfg.py",),
+        rank_loaded=("srt/configs/shared_cfg.py",),
+        rank_funcs={"srt/configs/shared_cfg.py::validate": {Stage.WEIGHTS: ()}},
+    )
+    p_shared = plan.plan(
+        [
+            FileChange(
+                path="srt/configs/shared_cfg.py",
+                old="def validate(x):\n    return x > 0\n",
+                new="def validate(x):\n    return x >= 0\n",
+            )
+        ],
+        shared_recs,
+        expected_processes=shared_roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert p_shared.level == Level.WARM_RESTART and not p_shared.reload_weights
+    assert "srt/configs/shared_cfg.py" in p_shared.role_files.get(ProcessRole.HTTP, ())
+
+    # R2-P1-1: comment-only and Triton-only edits roll back cleanly with baseline_loaded!
+    triton_recs, triton_roster = _make_records(
+        http_loaded=("kernels/ops/attention/position.py",),
+        rank_loaded=("kernels/ops/attention/position.py",),
+    )
+    p_cmt = plan.plan(
+        [
+            FileChange(
+                path="kernels/ops/attention/position.py",
+                old="def f():\n    return 1\n",
+                new="# note\ndef f():\n    return 1\n",
+            )
+        ],
+        triton_recs,
+        expected_processes=triton_roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert (
+        plan.undo_covered(
+            p_cmt,
+            {"kernels/ops/attention/position.py": "# note\ndef f():\n    return 1\n"},
+            triton_recs,
+            triton_roster,
+            baseline_loaded={
+                "kernels/ops/attention/position.py": frozenset(
+                    {ProcessRole.HTTP, ProcessRole.RANK}
+                )
+            },
+        )
+        is True
+    )
+
+    # R2-P1-4: multimodal mm_utils escalates to FULL_RESTART when loaded!
+    mm_recs, mm_roster = _make_records(http_loaded=("srt/multimodal/mm_utils.py",))
+    p_mm = plan.plan(
+        [
+            FileChange(
+                path="srt/multimodal/mm_utils.py",
+                old="def f(x):\n    return x\n",
+                new="def f(x):\n    return x + 1\n",
+            )
+        ],
+        mm_recs,
+        expected_processes=mm_roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert p_mm.level == Level.FULL_RESTART
+
+    # R2-P0-2: sticky _unhealthy_corrupt survives client-mode recovery error!
+    tpkg = tmp_path / "sticky_pkg"
+    (tpkg / "srt/layers").mkdir(parents=True)
+    (tpkg / "srt/layers/m.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    tree = SourceTree(str(tpkg))
+    r_recs, r_roster = _make_records(rank_loaded=("srt/layers/m.py",))
+    r_rec = next(r for r in r_recs if r.is_rank)
+    up = RankUpdater(0, _DummyScheduler(), pid=102, snapshot_fn=lambda: r_rec)
+
+    class _ClientFailSup(_FakeSupervisor):
+        def __init__(self):
+            super().__init__(up, r_recs, r_roster, {})
+            self.calls = []
+
+        def warm_restart(self, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs["reload_weights"]:
+                raise RuntimeError("No WeightCacheDaemon refresh callback")
+
+    csup = _ClientFailSup()
+    cmgr = LiveUpdateManager(
+        tree, csup, backend_certified=True, allow_live_runtime=True
+    )
+    # Simulate confirmed corruption -> _unhealthy -> subsequent ordinary restart must STILL demand reload=True!
+    try:
+        cmgr._unhealthy(types.SimpleNamespace(corrupt=True))
+    except Exception:
+        pass
+    assert cmgr._unhealthy_corrupt is True
+    rep = cmgr.restart(force_reload_weights=False)
+    assert not rep.success
+    assert csup.calls[-1]["reload_weights"] is True
+    assert cmgr._unhealthy_corrupt is True  # Still sticky!
+
+    # R2-P1-3: lazy proxy with exploding __getattr__ must NOT trigger in clear_sglang_lru_caches!
+    class _ExplodingProxy:
+        def __getattr__(self, name):
+            raise ModuleNotFoundError("flashinfer")
+
+    proxy_mod = types.ModuleType("sglang.srt._test_exploding_proxy_mod")
+    proxy_mod.bad = _ExplodingProxy()
+    sys.modules[proxy_mod.__name__] = proxy_mod
+    try:
+        stages.clear_sglang_lru_caches()
+    finally:
+        sys.modules.pop(proxy_mod.__name__, None)
+
+    # R3-P1-1: Shared model/layer imported by WeightCacheDaemon still hot-swaps forward!
+    daemon_shared_recs = list(recs_daemon)
+    daemon_shared_recs[-1] = StageRecord(
+        pid=103,
+        role=ProcessRole.WEIGHT_DAEMON,
+        rank=0,
+        generation=0,
+        coverage_complete=True,
+        functions={
+            "srt/models/qwen3.py::Qwen3ForCausalLM.load_weights": {Stage.WEIGHTS: ()}
+        },
+        loaded_files=(
+            "srt/weight_cache/daemon.py",
+            "srt/models/qwen3.py",
+            "srt/layers/layernorm.py",
+        ),
+    )
+    daemon_shared_recs[2] = StageRecord(
+        pid=102,
+        role=ProcessRole.RANK,
+        rank=0,
+        generation=0,
+        coverage_complete=True,
+        functions={"srt/layers/layernorm.py::RMSNorm.forward_cuda": {Stage.GRAPHS: ()}},
+        loaded_files=("srt/models/qwen3.py", "srt/layers/layernorm.py"),
+    )
+    ln_src = SourceTree(str(pkg)).read("srt/layers/layernorm.py")
+    ln_new = ln_src.replace(
+        "        if x.numel() == 0:",
+        "        if x.ndim == 0:\n            raise ValueError('bad')\n        if x.numel() == 0:",
+        1,
+    )
+    p_ln = plan.plan(
+        [FileChange(path="srt/layers/layernorm.py", old=ln_src, new=ln_new)],
+        daemon_shared_recs,
+        expected_processes=roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert (
+        p_ln.live_eligible
+        and p_ln.level == Level.MODEL_FORWARD
+        and not p_ln.reload_weights
+    )
+
+    # Unobserved FP8 helper follows the ordinary runtime policy.
+    fp8_src = SourceTree(str(pkg)).read("srt/layers/quantization/fp8_utils.py")
+    idx = fp8_src.index(":\n", fp8_src.index("def per_block_cast_to_fp8(")) + 2
+    fp8_new = fp8_src[:idx] + "    _p_r3 = 1\n" + fp8_src[idx:]
+    p_fp8 = plan.plan(
+        [
+            FileChange(
+                path="srt/layers/quantization/fp8_utils.py", old=fp8_src, new=fp8_new
+            )
+        ],
+        recs_daemon,
+        expected_processes=roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert p_fp8.level == Level.RUNTIME and not p_fp8.reload_weights
+
+    # R3-P0-1: Unloaded semantic edit lazily imported later fails undo_covered!
+    p_unloaded = plan.plan(
+        [
+            FileChange(
+                path="srt/layers/logsumexp.py",
+                old="def f():\n    return 1\n",
+                new="def f():\n    return 2\n",
+            )
+        ],
+        recs,
+        expected_processes=roster,
+        backend_certified=True,
+        allow_live_runtime=True,
+    )
+    assert (
+        p_unloaded.level == Level.SWAP_ONLY
+        and "srt/layers/logsumexp.py" in p_unloaded.semantic_files
+    )
+    recs_loaded, roster_loaded = _make_records(rank_loaded=("srt/layers/logsumexp.py",))
+    assert (
+        plan.undo_covered(
+            p_unloaded,
+            {"srt/layers/logsumexp.py": "def f():\n    return 2\n"},
+            recs_loaded,
+            roster_loaded,
+            baseline_loaded={"srt/layers/logsumexp.py": frozenset()},
+        )
+        is False
+    )
+
+    # Observed startup and graph helpers require different worker actions.
+    r4_recs, r4_roster = _make_records(
+        rank_loaded=(
+            "srt/layers/moe/fused_moe_triton/layer.py",
+            "srt/models/qwen3_5.py",
+            "srt/layers/quantization/unquant.py",
+            "srt/layers/quantization/fp8_utils.py",
+        ),
+        rank_funcs={
+            "srt/layers/moe/fused_moe_triton/layer.py::FusedMoE._load_stacked": {
+                Stage.WEIGHTS: ()
+            },
+            "srt/models/qwen3_5.py::_make_expert_mappings": {Stage.CONSTRUCT: ()},
+            "srt/layers/quantization/unquant.py::UnquantizedLinearMethod.apply_into": {
+                Stage.GRAPHS: ()
+            },
+            "srt/layers/quantization/fp8_utils.py::deepgemm_w8a8_block_fp8_linear_with_fallback": {
+                Stage.GRAPHS: ()
+            },
+        },
+    )
+    for rel, fn_pat, startup in (
+        ("srt/layers/moe/fused_moe_triton/layer.py", "def _load_stacked(", True),
+        ("srt/models/qwen3_5.py", "def _make_expert_mappings(", True),
+        ("srt/layers/quantization/unquant.py", "def apply_into(", False),
+        (
+            "srt/layers/quantization/fp8_utils.py",
+            "def deepgemm_w8a8_block_fp8_linear_with_fallback(",
+            False,
+        ),
+    ):
+        src = SourceTree(str(pkg)).read(rel)
+        assert fn_pat in src
+        idx = src.index(":\n", src.index(fn_pat)) + 2
+        next_line = next(ln for ln in src[idx:].splitlines() if ln.strip())
+        indent = " " * (len(next_line) - len(next_line.lstrip()))
+        new_src = src[:idx] + f"{indent}_p_r4 = 1\n" + src[idx:]
+        p4 = plan.plan(
+            [FileChange(path=rel, old=src, new=new_src)],
+            r4_recs,
+            expected_processes=r4_roster,
+            backend_certified=True,
+            allow_live_runtime=True,
+        )
+        if startup:
+            assert p4.level == Level.WARM_RESTART and not p4.reload_weights, (
+                rel,
+                fn_pat,
+                p4,
+            )
+        else:
+            assert (
+                p4.live_eligible
+                and p4.level == Level.MODEL_FORWARD
+                and not p4.reload_weights
+            ), (rel, fn_pat, p4)
 
 
 if __name__ == "__main__":

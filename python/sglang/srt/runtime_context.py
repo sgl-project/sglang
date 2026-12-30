@@ -203,6 +203,11 @@ def attn_tp_size_of(cfg: Any):
     return parallel_widths_of(cfg)["attn_tp_size"]
 
 
+def live_update_enabled_of(cfg: Any) -> bool:
+    """Only explicit opt-in. Existing standalone workers may have a partial config."""
+    return getattr(cfg, "enable_live_update", False) is True
+
+
 def attn_dp_enabled_of(cfg: Any) -> bool:
     """`attn_dp_enabled`, computed at publish.
 

@@ -316,6 +316,94 @@ def test_inspecting_a_cached_callable_has_no_runtime_hook(tmp_path, monkeypatch)
     assert not st.snapshot().pinned
 
 
+def test_asymmetric_failure_marker_fails_closed_for_writable_weights(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import msgspec
+    from sglang_live_update.host import HttpWorkerSupervisor
+
+    monkeypatch.setattr(recorder, "get_out_dir", lambda: str(tmp_path))
+    alive = SimpleNamespace(is_alive=lambda: True, pid=100)
+    alive1 = SimpleNamespace(is_alive=lambda: True, pid=101)
+    handles = SimpleNamespace(
+        generation=0,
+        scheduler_result=SimpleNamespace(
+            scheduler_procs=[alive, alive1], detokenizer_procs=[]
+        ),
+    )
+    # Only rank 0 writes a corrupt=False marker; rank 1 never reported.
+    marker = tmp_path / "fail-tx1-rank0.json"
+    marker.write_bytes(
+        msgspec.json.encode(
+            {"tx_id": "tx1", "rank": 0, "error": "OOM", "corrupt": False}
+        )
+    )
+    writable_host = HttpWorkerSupervisor(None, handles, [], weights_read_only=False)
+    with pytest.raises(RuntimeError, match="OOM") as exc_w:
+        writable_host._check_rank_failure_markers("tx1")
+    assert exc_w.value.corrupt is True
+
+    # With hardware read-only VMM weights, single-rank OOM stays non-corrupt.
+    marker.write_bytes(
+        msgspec.json.encode(
+            {"tx_id": "tx1", "rank": 0, "error": "OOM", "corrupt": False}
+        )
+    )
+    ro_host = HttpWorkerSupervisor(None, handles, [], weights_read_only=True)
+    with pytest.raises(RuntimeError, match="OOM") as exc_ro:
+        ro_host._check_rank_failure_markers("tx1")
+    assert exc_ro.value.corrupt is False
+
+
+def test_failed_warm_restart_marks_writable_shared_weights_corrupt():
+    from types import SimpleNamespace
+
+    from sglang_live_update.warm_restart import (
+        WarmRestartCoordinator,
+        WarmRestartHandles,
+    )
+
+    group = SimpleNamespace(
+        scheduler_procs=[],
+        detokenizer_procs=[],
+        all_child_pids=[],
+        wait_for_ready=lambda **kw: None,
+    )
+    handles = WarmRestartHandles(
+        server_args=SimpleNamespace(),
+        init_tokenizer_manager_fn=lambda *a: (None, None),
+        run_scheduler_process_fn=None,
+        run_detokenizer_process_fn=None,
+        scheduler_result=group,
+        watchdog=None,
+        weight_cache_enabled=True,
+    )
+    coord = WarmRestartCoordinator(
+        handles,
+        port_args_factory=lambda _: None,
+        launch_schedulers_fn=lambda *a, **kw: (_ for _ in ()).throw(
+            TimeoutError("stuck")
+        ),
+        launch_detokenizers_fn=lambda **kw: [],
+        watchdog_factory=lambda *a: None,
+        set_global_state_fn=lambda *a: None,
+        server_up_status=None,
+        refresh_weight_daemon_fn=lambda: None,
+        read_only_weights=False,
+    )
+    with pytest.raises(TimeoutError) as exc_info:
+        coord.warm_restart(
+            tree_digest="t1",
+            forward_digest="f0",
+            reload_weights=False,
+            invalidate_graph_archive=True,
+        )
+    assert getattr(exc_info.value, "corrupt", False) is True
+    assert not handles.weight_cache_available
+
+
 def test_daemon_peer_mismatch_still_blocks_updates():
     import msgspec
 
@@ -462,6 +550,86 @@ def test_warm_restart_rollback_rejects_freshly_pinned_http_coroutine(tmp_path):
     with pytest.raises(_Failure) as ei:
         mgr._recheck(chg, [vote], 1e18)
     assert ei.value.code == "stale_history"
+
+
+def test_pre_restart_http_drift_and_vmm_timeout_do_not_force_reload(tmp_path):
+    from sglang_live_update.manager import (
+        LiveUpdateManager,
+        PreparedUpdate,
+        _Change,
+        _Failure,
+    )
+    from sglang_live_update.plan import Plan
+    from sglang_live_update.source_tree import SourceTree
+
+    tree = SourceTree(str(tmp_path))
+    tree.write({PATH: "def f(): return 1\n"})
+    d0 = tree.digest()
+    restarts = []
+
+    class Host:
+        weights_read_only = True
+
+        def warm_restart(self, **kw):
+            restarts.append(kw)
+
+        def run_rank_step(self, **kw):
+            return ()
+
+        def expected_processes(self):
+            return ()
+
+    mgr = LiveUpdateManager(
+        tree, Host(), backend_certified=True, allow_live_runtime=True
+    )
+    mgr.seconds = {}
+    p = Plan(
+        level=Level.WARM_RESTART,
+        target_roles=(Role.HTTP, Role.RANK),
+        role_files={Role.HTTP: (PATH,), Role.RANK: (PATH,)},
+    )
+    prep = PreparedUpdate(
+        tx_id="tx-pre",
+        base_digest=d0,
+        candidate_digest=d0,
+        forward_digest=mgr.forward,
+        plan=p,
+    )
+    # Pre-restart HTTP swap failure before _restart ran -> reload_weights=False.
+    chg = _Change(
+        prep,
+        {PATH: "def f(): return 1\n"},
+        {PATH: "def f(): return 2\n"},
+        (),
+        [],
+        restart=True,
+        restart_started=False,
+    )
+    with pytest.raises(_Failure) as ei:
+        mgr._recover(chg, swap.Refused("binding drift"))
+    assert ei.value.code == "recovered_via_warm_restart"
+    assert restarts[-1]["reload_weights"] is False
+
+    # Read-only VMM timeout on live rank mutation -> reload_weights=False.
+    p_live = Plan(
+        level=Level.MODEL_FORWARD,
+        target_roles=(Role.RANK,),
+        role_files={Role.RANK: (PATH,)},
+    )
+    prep_live = PreparedUpdate(
+        tx_id="tx-ro-to",
+        base_digest=d0,
+        candidate_digest=d0,
+        forward_digest=mgr.forward,
+        plan=p_live,
+    )
+    chg_live = _Change(
+        prep_live, {PATH: "def f(): return 1\n"}, {PATH: "def f(): return 2\n"}, (), []
+    )
+    with pytest.raises(_Failure) as ei2:
+        mgr._recover(chg_live, TimeoutError("rank timeout"))
+    assert ei2.value.code == "recovered_via_warm_restart"
+    assert restarts[-1]["reload_weights"] is False
 
 
 def test_byte_check_handles_conjugated_buffers(monkeypatch):

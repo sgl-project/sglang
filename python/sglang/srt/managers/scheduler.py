@@ -58,6 +58,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     install_model_execution_configs,
     is_scheduler_io_rank,
+    live_update_enabled_of,
     publish,
     spawn_world_rank,
 )
@@ -622,6 +623,7 @@ class Scheduler(
 
     # Logical-to-physical KV capacity ratio; defaults to 1 before pool init.
     kv_shard_widening: int = 1
+    live_update_adapter = None
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
@@ -2414,6 +2416,13 @@ class Scheduler(
             ]
         )
 
+        self.live_update_adapter = None
+        if live_update_enabled_of(get_exec().features):
+            from sglang_live_update.worker import init_rank
+
+            self.live_update_adapter = init_rank(self, get_parallel().tp_rank)
+            self._request_dispatcher += self.live_update_adapter.dispatcher
+
     def get_init_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake.
 
@@ -2427,6 +2436,13 @@ class Scheduler(
             "max_req_input_len": self.max_req_input_len,
             "startup_time": self.startup_time,
         }
+
+        if self.live_update_adapter is not None:
+            result_dict["live_weight_source"] = (
+                self.model_config.model_path,
+                get_model().load_format,
+                get_serving().weight_version,
+            )
 
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
@@ -2549,6 +2565,7 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_normal(self):
         """A normal scheduler loop."""
+        gate = getattr(self, "live_update_adapter", None)
         while True:
             if self.gracefully_exit:
                 break
@@ -2558,6 +2575,9 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
+            if gate is not None and gate.closed:
+                gate.wait_for_release()
+                continue
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2598,6 +2618,7 @@ class Scheduler(
             step = self.inflight_steps.popleft()
             self.process_batch_result(step.batch, step.result)
 
+        gate = getattr(self, "live_update_adapter", None)
         while True:
             if self.gracefully_exit:
                 break
@@ -2607,6 +2628,9 @@ class Scheduler(
 
             # Receive requests
             self.ingest_requests()
+            if gate is not None and gate.closed:
+                gate.wait_for_release()
+                continue
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2771,9 +2795,11 @@ class Scheduler(
             for req in list(released):
                 self._add_request_to_queue(req)
         local_reqs = []
-        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+        # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause or live update.
+        adapter = getattr(self, "live_update_adapter", None)
         if (
             not self.pause_state.holds_inputs()
+            and not (adapter is not None and adapter.closed)
             and get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0
@@ -2787,6 +2813,8 @@ class Scheduler(
             received_reqs, stop_at_pause=stop_at_pause
         )
 
+        if adapter is not None:
+            recv_reqs = adapter.filter_requests(recv_reqs)
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
@@ -2798,6 +2826,8 @@ class Scheduler(
         self._last_dispatched_req_ids = set() if track_held_pp_relay else None
         try:
             self.process_input_requests(recv_reqs)
+            if adapter is not None:
+                adapter.after_ingest()
             if track_held_pp_relay:
                 return self._prepare_held_pp_relay_requests(
                     received_reqs, self._last_dispatched_req_ids
@@ -8783,6 +8813,8 @@ def dispatch_event_loop(scheduler: Scheduler):
             scheduler,
             _dispatch_event_loop_once,
         )
+    if (adapter := scheduler.live_update_adapter) is not None:
+        return adapter.run_loop(_dispatch_event_loop_once)
     return _dispatch_event_loop_once(scheduler)
 
 

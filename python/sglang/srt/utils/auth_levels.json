@@ -38,6 +38,7 @@
   "/invocations": "normal",
   "/is_scaling_elastic_ep": "admin_optional",
   "/list_external_corpora": "admin_optional",
+  "/live_update": "admin_force",
   "/liveness": "normal",
   "/load_lora_adapter": "admin_force",
   "/load_lora_adapter_from_tensors": "admin_force",

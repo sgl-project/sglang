@@ -11,3 +11,6 @@ dependencies = ["msgspec", "requests"]
 
 [tool.setuptools]
 packages = ["sglang_live_update"]
+
+[project.scripts]
+sglang-dev = "sglang_live_update.__main__:main"

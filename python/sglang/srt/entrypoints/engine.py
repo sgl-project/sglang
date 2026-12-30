@@ -76,6 +76,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.data_parallel_controller import (
     SCHEDULER_PIDS_ARG,
     run_data_parallel_controller_process,
+    run_scheduler_process,
     run_scheduler_process_with_init_pipe,
 )
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
@@ -114,7 +115,6 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     write_data_for_multi_tokenizer,
 )
 from sglang.srt.managers.req_types import ReturnHiddenStatesMode
-from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.tokenizer_manager import (
     TokenizerManager,
     get_tokenizer_worker_class,
@@ -142,6 +142,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
     get_spec,
+    live_update_enabled_of,
     publish,
     restore_context,
     snapshot_context,
@@ -201,7 +202,7 @@ class SchedulerInitResult:
 
     scheduler_infos: List[Dict[str, Any]]
     all_child_pids: List[int] = dataclasses.field(default_factory=list)
-    wait_for_ready: Callable[[], None] = lambda: None
+    wait_for_ready: Callable[..., None] = lambda: None
     block_until_scheduler_exits: Callable[[], None] = lambda: None
     engine_info_bootstrap_server: Optional[Any] = None
     # Rust-server mode only: a KV bootstrap server the Rust server cannot serve.
@@ -215,6 +216,7 @@ class SchedulerInitResult:
     # Pre-bound listening socket for --metrics-server-port (leader handoff to
     # launch_server; non-inheritable and unbound until uvicorn serves on it).
     reserved_metrics_socket: Optional[socket.socket] = None
+    detokenizer_procs: list[Any] = dataclasses.field(default_factory=list)
 
 
 def init_tokenizer_manager(
@@ -750,7 +752,11 @@ class Engine(EngineScoreMixin, EngineBase):
 
     @classmethod
     def _launch_weight_cache_daemons(
-        cls, server_args: ServerArgs, *, waiting_schedulers=()
+        cls,
+        server_args: ServerArgs,
+        timeout_s: float | None = None,
+        *,
+        waiting_schedulers=(),
     ):
         """Launch weight cache daemon processes for this node's PP×TP ranks.
 
@@ -831,6 +837,8 @@ class Engine(EngineScoreMixin, EngineBase):
                     raise _scheduler_died_error(i, proc)
 
         timeout = get_model().weight_cache_timeout
+        if timeout_s is not None:
+            timeout = min(timeout, max(0.0, timeout_s))
         try:
             for pp_rank, tp_rank, gpu_id, _ in ranks:
                 proc = spawn_weight_cache_daemon(
@@ -1049,8 +1057,13 @@ class Engine(EngineScoreMixin, EngineBase):
         all_child_pids = [proc.pid for proc in scheduler_procs]
         scheduler_infos = []
 
-        def wait_for_ready():
-            infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+        def wait_for_ready(deadline: float | None = None, *, check_alive=None):
+            infos = _wait_for_scheduler_ready(
+                scheduler_pipe_readers,
+                scheduler_procs,
+                deadline=deadline,
+                check_alive=check_alive,
+            )
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
             merge_scheduler_info_layouts(infos)
             scheduler_infos.extend(infos)
@@ -1272,6 +1285,7 @@ class Engine(EngineScoreMixin, EngineBase):
         # the validation stage writes through late resolution, which refuses a
         # record that is already published.
         reserved_metrics_socket = None
+        restore_generation = ExitStack()
         try:
             _check_rust_server_warmups()
             # Reserve --metrics-server-port before PortArgs.init_new and model
@@ -1340,6 +1354,17 @@ class Engine(EngineScoreMixin, EngineBase):
             # Engine that spawned them; shutdown() reaps from there.
             weight_cache_daemon_procs: List = []
             overlap = False
+            live_enabled = live_update_enabled_of(resolving_view(server_args))
+            if live_enabled:
+                generation = envs.SGLANG_LIVE_UPDATE_WEIGHT_GEN
+                if generation.is_set():
+                    restore_generation.callback(generation.set, generation.get())
+                else:
+                    restore_generation.callback(generation.clear)
+                if get_model().weight_cache_mode == "daemon":
+                    generation.set("daemon:0")
+                else:
+                    generation.clear()
             if get_model().weight_cache_mode == "daemon":
                 overlap = (
                     cls is Engine
@@ -1357,6 +1382,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         server_args
                     )
         except BaseException:
+            restore_generation.close()
             if reserved_metrics_socket is not None:
                 reserved_metrics_socket.close()
             restore_context(context_before_publish)
@@ -1498,6 +1524,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 port_args=port_args,
                 run_detokenizer_process_func=run_detokenizer_process_func,
             )
+            if live_enabled:
+                scheduler_init_result.detokenizer_procs = list(detoken_procs)
             for p in detoken_procs:
                 scheduler_init_result.all_child_pids.append(p.pid)
 
@@ -1559,6 +1587,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 weight_cache_daemon_procs,
             )
         except BaseException:
+            restore_generation.close()
             if reserved_metrics_socket is not None:
                 reserved_metrics_socket.close()
             if weight_cache_daemon_procs:
@@ -2232,6 +2261,9 @@ def _abort_worker_startup(procs) -> None:
 def _wait_for_scheduler_ready(
     scheduler_pipe_readers: List,
     scheduler_procs: List,
+    deadline: float | None = None,
+    *,
+    check_alive: Callable[[], object] | None = None,
 ) -> List[Dict]:
     """Wait for the model to finish loading and return scheduler infos.
 
@@ -2241,7 +2273,19 @@ def _wait_for_scheduler_ready(
     scheduler_infos = []
     for i in range(len(scheduler_pipe_readers)):
         while True:
-            if scheduler_pipe_readers[i].poll(timeout=5.0):
+            poll_timeout = 5.0
+            if check_alive is not None:
+                # A replacement detokenizer or weight daemon can fail before
+                # a scheduler finishes loading. Neither writes to this pipe.
+                check_alive()
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(
+                        "Timed out waiting for scheduler processes to become ready"
+                    )
+                poll_timeout = min(poll_timeout, rem)
+            if scheduler_pipe_readers[i].poll(timeout=poll_timeout):
                 try:
                     data = scheduler_pipe_readers[i].recv()
                 except EOFError:
