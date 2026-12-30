@@ -273,6 +273,38 @@ def _get_vae_decode_group_ranks(
     return rank_generator.get_ranks(_VAE_DECODE_PARALLEL_AXES)
 
 
+def _find_reusable_group_coordinator(
+    *,
+    group_ranks: list[list[int]],
+    rank: int,
+    local_rank: int,
+    backend: str,
+    candidates: tuple[GroupCoordinator | None, ...],
+) -> GroupCoordinator | None:
+    if not group_ranks:
+        return None
+    subgroup_sizes = {len(ranks) for ranks in group_ranks}
+    if len(subgroup_sizes) != 1 or 0 in subgroup_sizes:
+        return None
+    target_ranks = next((ranks for ranks in group_ranks if rank in ranks), None)
+    if target_ranks is None:
+        return None
+
+    expected_backend = "gloo" if len(target_ranks) == 1 else str(backend).lower()
+    for candidate in candidates:
+        if candidate is None or candidate.device_group is None:
+            continue
+        if (
+            list(candidate.ranks) == list(target_ranks)
+            and candidate.world_size == len(target_ranks)
+            and candidate.local_rank == local_rank
+            and str(torch.distributed.get_backend(candidate.device_group)).lower()
+            == expected_backend
+        ):
+            return candidate
+    return None
+
+
 def _get_encoder_data_parallel_group_ranks(
     rank_generator: RankGenerator,
 ) -> list[list[int]]:
@@ -662,12 +694,23 @@ def initialize_model_parallel(
 
     global _VAE_DECODE
     assert _VAE_DECODE is None, "VAE decode parallel group is already initialized"
-    _VAE_DECODE = init_parallel_group_coordinator(
-        group_ranks=_get_vae_decode_group_ranks(rank_generator),
+    vae_decode_group_ranks = _get_vae_decode_group_ranks(rank_generator)
+    # Prefer active DiT axis groups over _REPLICA/_WORLD so decode reuses a
+    # communicator already initialized during denoising instead of a cold one.
+    _VAE_DECODE = _find_reusable_group_coordinator(
+        group_ranks=vae_decode_group_ranks,
+        rank=get_world_group().rank,
         local_rank=get_world_group().local_rank,
         backend=backend,
-        parallel_mode="vae_decode",
+        candidates=(_SP, _TP, _PP, _CFG, _TP_SP, _REPLICA, _WORLD),
     )
+    if _VAE_DECODE is None:
+        _VAE_DECODE = init_parallel_group_coordinator(
+            group_ranks=vae_decode_group_ranks,
+            local_rank=get_world_group().local_rank,
+            backend=backend,
+            parallel_mode="vae_decode",
+        )
 
     if vae_parallel_size > 0:
         init_vae_group(dit_parallel_size, vae_parallel_size, backend)
