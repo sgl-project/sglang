@@ -59,10 +59,12 @@ enum class RealKvHashMode : int32_t {
 
 constexpr int kMaxRealKvSources = 4;
 
-constexpr int kRealKvSourceFieldsPerEntry = 3;
+constexpr int kRealKvSourceFieldsPerEntry = 5;
 constexpr int kRealKvSourceFieldPageSize = 0;
-constexpr int kRealKvSourceFieldNumBytesPerToken = 1;
-constexpr int kRealKvSourceFieldReadBytes = 2;
+constexpr int kRealKvSourceFieldTokenStrideBytes = 1;
+constexpr int kRealKvSourceFieldReadBytesPerSegment = 2;
+constexpr int kRealKvSourceFieldNumSegments = 3;
+constexpr int kRealKvSourceFieldSegmentStrideBytes = 4;
 
 }  // namespace canary
 

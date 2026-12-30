@@ -350,8 +350,8 @@ class TestRealKvUsedPerturb(CustomTestCase):
         source = RealKvSource(
             tensor=torch.arange(64, dtype=torch.uint8).view(2, 32),
             page_size=2,
-            num_bytes_per_token=16,
-            read_bytes=16,
+            token_stride_bytes=16,
+            read_bytes_per_segment=16,
         )
         group = make_buffer_group(
             kind=PoolKind.SWA,
@@ -551,6 +551,29 @@ class TestPerturbUtils(CustomTestCase):
         self.assertEqual(result, (2, 0, 0x12))
         self.assertEqual(int(source.tensor[2, 0].item()), 0xED)
         self.assertEqual(int(source.tensor[3, 0].item()), 0x34)
+
+    def test_flip_first_byte_in_wider_dtype_source_flips_exactly_one_byte(
+        self,
+    ) -> None:
+        """Verify byte indexing works on wider-dtype RealKvSource views."""
+        raw = torch.zeros((2, 16), dtype=torch.int16, device=DEFAULT_DEVICE)
+        raw_bytes = raw.view(torch.uint8)
+        raw_bytes[0, 16] = 0x5A
+        source = RealKvSource(
+            tensor=raw,
+            page_size=2,
+            token_stride_bytes=16,
+            read_bytes_per_segment=16,
+        )
+        group = make_buffer_group(kind=PoolKind.FULL, has_real_kv=True)
+        before = raw_bytes.clone()
+
+        result = flip_first_byte_in_source(group=group, source=source, slot_idx=1)
+
+        self.assertEqual(result, (0, 16, 0x5A))
+        diff = raw_bytes != before
+        self.assertEqual(int(diff.sum().item()), 1)
+        self.assertEqual(int(raw_bytes[0, 16].item()), 0xA5)
 
 
 if __name__ == "__main__":
