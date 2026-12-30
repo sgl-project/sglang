@@ -2998,7 +2998,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def poll_hicache_transfers_for_pp(self) -> Dict[str, bool]:
         """Progress local copies before proposing terminal transfers to the next stage."""
-        self.tree_cache.drain_decode_stage_loads()
+        self.tree_cache.drain_decode_stage_acks()
         if not self.queue:
             return {}
         requests = list(self.queue.items())
