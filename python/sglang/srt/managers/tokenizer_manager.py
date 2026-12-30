@@ -5534,18 +5534,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_logprobs_idx: List[int],
         decode_to_text: bool,
     ):
-        # TODO: The current implementation only batches the detokenization for top-k tokens per single position.
-        # We should batch all top-k tokens in all positions.
-        ret = []
-        for i in range(len(token_logprobs_val)):
-            if token_logprobs_val[i]:
-                ret.append(
-                    self.detokenize_logprob_tokens(
-                        token_logprobs_val[i], token_logprobs_idx[i], decode_to_text
-                    )
-                )
+        if not decode_to_text:
+            return [
+                self.detokenize_logprob_tokens(vals, idxs, False) if vals else None
+                for vals, idxs in zip(token_logprobs_val, token_logprobs_idx)
+            ]
+
+        assert self.tokenizer is not None
+        # Decode all top-k tokens across all positions in one batch_decode call
+        # instead of one call per position.
+        flat_ids: List[int] = []
+        spans: List[Optional[Tuple[int, int]]] = []
+        for vals, idxs in zip(token_logprobs_val, token_logprobs_idx):
+            if vals:
+                start = len(flat_ids)
+                flat_ids.extend(idxs)
+                spans.append((start, len(flat_ids)))
             else:
+                spans.append(None)
+        flat_texts = (
+            self.tokenizer.batch_decode([[idx] for idx in flat_ids]) if flat_ids else []
+        )
+        ret = []
+        for (vals, idxs), span in zip(
+            zip(token_logprobs_val, token_logprobs_idx), spans
+        ):
+            if span is None:
                 ret.append(None)
+            else:
+                ret.append(list(zip(vals, idxs, flat_texts[span[0] : span[1]])))
         return ret
 
     def _calculate_spec_decoding_metrics(
