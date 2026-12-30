@@ -258,6 +258,7 @@ _EXPORTS: dict[str, str] = {
     "fused_silu_temporal_pad": "sglang.kernels.kda_kernels.silu_temporal_pad",
     "can_use_fused_situ_softcap_mul": "activation.situ_softcap_mul_bitexact",
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
+    "fused_snake_bitexact": "activation.snake_bitexact",
     "magi2_swiglu7_contiguous": "activation.magi2_swiglu7_triton",
     "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
     # Diffusion attention kernels
@@ -631,6 +632,7 @@ _register("sana_wm_bidirectional_short_conv", KernelBackend.KDA, spec.CUDA_SM10X
 _register(
     "fused_situ_softcap_mul_bitexact", KernelBackend.TRITON, op="situ_softcap_mul"
 )
+_register("fused_snake_bitexact", KernelBackend.TRITON, op="snake")
 _register("fused_bias_silu", KernelBackend.TRITON, op="bias_silu")
 _register("fused_bias_glu", KernelBackend.TRITON, op="bias_glu")
 _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
