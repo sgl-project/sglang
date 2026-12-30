@@ -24,9 +24,19 @@ def get_padding_expert_ids(
     )
 
 
-@functools.cache
+_ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
 def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
-    return torch.arange(rows, dtype=torch.int32, device=device)
+    # Keep old buckets alive for captured graphs that still read them.
+    capacity = 1 << (rows - 1).bit_length()
+    key = (device, capacity)
+    index = _ROW_INDICES.get(key)
+    if index is None:
+        index = torch.arange(capacity, dtype=torch.int32, device=device)
+        if not (is_npu() and torch.npu.is_current_stream_capturing()):
+            _ROW_INDICES[key] = index
+    return index[:rows]
 
 
 def get_num_token_non_padded() -> torch.Tensor | None:

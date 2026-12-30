@@ -587,7 +587,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.mega_mod = mega_moe
         self.routing = routing_metadata
         mega_moe._STATIC_ACTIVE_MASKS.clear()
-        routing_metadata._row_indices.cache_clear()
+        routing_metadata._ROW_INDICES.clear()
         routing_metadata.get_padding_expert_ids.cache_clear()
 
     def _run_layers(
