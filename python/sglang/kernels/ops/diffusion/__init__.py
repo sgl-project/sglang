@@ -115,6 +115,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
+    "can_use_ltx2_pixel_norm_adaln_silu": "norm.ltx2_pixel_norm_adaln_silu_triton",
+    "ltx2_pixel_norm_adaln_silu": "norm.ltx2_pixel_norm_adaln_silu_triton",
     "can_use_fused_rmsnorm_modulation": "norm.rmsnorm_scale_shift_bitexact",
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
@@ -486,6 +488,11 @@ for _symbol in (
     "wan_rmsnorm_silu",
 ):
     _register(_symbol, KernelBackend.TRITON)
+_register(
+    "ltx2_pixel_norm_adaln_silu",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+)
 _register("wan_norm_silu_post", KernelBackend.JIT)
 _register(
     "fused_rmsnorm_scale_shift_bitexact", KernelBackend.TRITON, op="rmsnorm_scale_shift"
