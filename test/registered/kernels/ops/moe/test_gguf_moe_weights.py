@@ -18,6 +18,40 @@ register_musa_ci(est_time=6, suite="nightly-test-1-gpu-musa", nightly=True)
 
 
 class TestGgufMoeWeights(CustomTestCase):
+    @unittest.skipIf(is_musa(), "CUDA GGUF MMQ stride test")
+    @torch.inference_mode()
+    def test_mmq_wide_expert_stride_matches_compact_weights(self):
+        """Widely spaced expert weights must give the same projections as a compact copy."""
+        from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+            moe_align_block_size,
+        )
+
+        wide = getattr(torch.ops.sgl_kernel.ggml_moe_a8, "wide_expert_offsets", None)
+        if wide is None:
+            self.skipTest("Requires the CUDA wheel with 64-bit GGUF MMQ offsets")
+        if torch.cuda.mem_get_info()[0] < (4 << 30) + (512 << 20):
+            self.skipTest("Needs 4.5 GiB free for the strided allocation")
+        q2 = GGMLQuantizationType.Q2_K
+        # Two whole Q2_K blocks per row. Only the small expert views are populated.
+        weights = torch.empty_strided(
+            (5, 32, 168), (1 << 30, 168, 1), dtype=torch.uint8, device="cuda"
+        )
+        weights.zero_()
+        weights[-1].fill_(0x33)  # Finite, nonzero Q2_K scales and codes.
+        x = torch.ones((2, 512), dtype=torch.float16, device="cuda")
+        # Both views reach the same last expert. The second also needs a 64-bit stride argument.
+        for view in (weights, weights[::4]):
+            ids = torch.tensor(
+                [[0], [view.size(0) - 1]], dtype=torch.int32, device="cuda"
+            )
+            layout = moe_align_block_size(ids, 4, view.size(0), pad_expert_ids=True)
+            expected = torch.ops.sgl_kernel.ggml_moe_a8.default(
+                x, view.contiguous(), *layout, q2, 32, 1, 2
+            )
+            actual = wide(x, view, *layout, q2, 32, 1, 2)
+            self.assertFalse(torch.equal(expected[0], expected[1]))
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     @unittest.skipIf(is_musa(), "Local GGUF vector projection is CUDA-only")
     @torch.inference_mode()
     def test_vector_formats_match_native_and_replay_inactive_routes(self):
@@ -82,9 +116,12 @@ class TestGgufMoeWeights(CustomTestCase):
                     # The down projection has one input per original route, while
                     # its IDs retain [original_tokens, original_topk] shape.
                     down = inputs.repeat_interleave(2, dim=0)
+                    expected_down = ggml_moe_a8_vec(
+                        down, packed, ids, 1, quant_type, 17, 6
+                    )
                     torch.testing.assert_close(
                         gguf_moe_a8_vec(down, packed, ids, 1, quant_type, 17, 6),
-                        ggml_moe_a8_vec(down, packed, ids, 1, quant_type, 17, 6),
+                        expected_down,
                         rtol=0,
                         atol=0,
                     )
@@ -92,6 +129,9 @@ class TestGgufMoeWeights(CustomTestCase):
                     with torch.cuda.graph(graph):
                         captured = gguf_moe_a8_vec(
                             inputs, packed, ids, 2, quant_type, 17, 3
+                        )
+                        captured_down = gguf_moe_a8_vec(
+                            down, packed, ids, 1, quant_type, 17, 6
                         )
                     original_pointer = ids.data_ptr()
                     for routes in (
@@ -104,14 +144,22 @@ class TestGgufMoeWeights(CustomTestCase):
                         )
                         inputs.copy_(original)
                         inputs[(ids < 0).all(dim=1)] = float("nan")
+                        down.copy_(original.repeat_interleave(2, dim=0))
+                        down[(ids < 0).flatten()] = float("nan")
+                        # Neither projection may depend on prior output contents.
                         captured.fill_(float("nan"))
+                        captured_down.fill_(float("nan"))
                         graph.replay()
                         live = (ids >= 0).flatten()
-                        self.assertTrue(bool(torch.isfinite(captured).all()))
-                        self.assertEqual(int(torch.count_nonzero(captured[~live])), 0)
-                        torch.testing.assert_close(
-                            captured[live], expected[live], rtol=0, atol=0
-                        )
+                        for output, reference in (
+                            (captured, expected),
+                            (captured_down, expected_down),
+                        ):
+                            self.assertTrue(bool(torch.isfinite(output).all()))
+                            self.assertEqual(int(torch.count_nonzero(output[~live])), 0)
+                            torch.testing.assert_close(
+                                output[live], reference[live], rtol=0, atol=0
+                            )
                         self.assertEqual(ids.data_ptr(), original_pointer)
                     empty = gguf_moe_a8_vec(
                         inputs[:0], packed, ids[:0], 2, quant_type, 17, 0
@@ -122,15 +170,14 @@ class TestGgufMoeWeights(CustomTestCase):
         """Weights round per slot before summation; dropped NaNs contribute zero."""
         device = "musa" if is_musa() else "cuda"
         providers = {}
-        native = resolve_gguf_moe_weights(device)
         if device == "musa":
+            native = resolve_gguf_moe_weights(device)
             self.assertIsNotNone(native, "MUSA kernel tests require a rebuilt provider")
+            providers["aot"] = native
         else:
             from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
 
             providers["triton"] = apply_gguf_moe_weights
-        if native is not None:
-            providers["aot"] = native
         generator = torch.Generator(device=device).manual_seed(836)
         for provider, apply_weights in providers.items():
             for dtype in (torch.float16, torch.bfloat16, torch.float32):
@@ -183,9 +230,8 @@ class TestGgufMoeWeights(CustomTestCase):
     @unittest.skipIf(is_musa(), "CUDA fast-math regression")
     def test_subnormal_operands_and_products(self):
         """A tiny score can produce a normal result even in the SM90 fast-math build."""
-        native = resolve_gguf_moe_weights("cuda")
-        if native is None:
-            self.skipTest("Native GGUF weighting requires a rebuilt kernel provider")
+        from sglang.kernels.ops.moe.gguf_moe_weights import apply_gguf_moe_weights
+
         for dtype in (torch.float32, torch.bfloat16):
             for weight_dtype in (torch.float32, torch.bfloat16):
                 for strided in (False, True):
@@ -224,7 +270,7 @@ class TestGgufMoeWeights(CustomTestCase):
                         self.assertGreater(float(expected[0, 0]), 1e-3)
                         self.assertGreater(float(expected[3, 0]), 1e-3)
                         self.assertNotEqual(float(expected[4, 0]), 0.0)
-                        native(outputs, weights, ids)
+                        apply_gguf_moe_weights(outputs, weights, ids)
                         torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
                         self.assertTrue(
                             torch.equal(outputs.signbit(), expected.signbit())
