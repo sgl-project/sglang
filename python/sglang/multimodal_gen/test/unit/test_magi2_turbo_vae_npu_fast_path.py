@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_decode_quality,
 )
 from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+    Magi2TurboDecoder3d,
     Magi2TurboResnetBlock,
     Magi2TurboUpsample,
     Magi2TurboVAE,
@@ -26,7 +27,6 @@ from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
     rms_norm_channels,
 )
 from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae_npu_opt import (
-    NpuMagi2TurboDecoder3d,
     NpuMagi2TurboResnetBlock,
     NpuMagi2TurboUpsample,
     maybe_optimize_magi2_turbo_vae_npu,
@@ -222,10 +222,13 @@ def test_full_magi2_turbo_vae_quality_gate_and_idempotence(monkeypatch):
 
     opt_vae = maybe_optimize_magi2_turbo_vae_npu(vae)
     assert opt_vae is vae
-    assert isinstance(vae.decoder, NpuMagi2TurboDecoder3d)
+    # Keep Magi2TurboDecoder3d type and named_modules() paths intact for layerwise offload
+    assert isinstance(vae.decoder, Magi2TurboDecoder3d)
+    assert "decoder.up_blocks" in dict(vae.named_modules())
+    assert "forward" in vars(vae.decoder)
     # Calling twice is idempotent
     maybe_optimize_magi2_turbo_vae_npu(vae)
-    assert isinstance(vae.decoder, NpuMagi2TurboDecoder3d)
+    assert isinstance(vae.decoder, Magi2TurboDecoder3d)
 
     with torch.no_grad():
         with use_vae_decode_quality(vae, "exact"):

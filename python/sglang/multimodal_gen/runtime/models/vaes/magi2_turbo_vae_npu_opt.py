@@ -20,6 +20,7 @@ Honors the existing ``VaeFastPathGate`` registered on ``Magi2TurboVAE``:
 from __future__ import annotations
 
 from functools import lru_cache
+from types import MethodType
 
 import torch
 import torch.nn as nn
@@ -29,10 +30,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_magi2_rmsnorm_act_pad_npu,
     magi2_rmsnorm_act_pad_ncdhw_npu,
 )
-from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
-    VaeFastPathGate,
-    register_vae_fast_path_gate,
-)
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
     RESNET_INNER_NORM_EPS,
     Magi2TurboConv3d,
@@ -41,6 +39,7 @@ from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
     Magi2TurboUpsample,
     Magi2TurboVAE,
     pixels_to_uint8_thwc,
+    rms_norm_channels,
     unpatchify,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanUpsample
@@ -206,80 +205,62 @@ class NpuMagi2TurboUpsample(nn.Module):
         return out4.view(b, t, c_out, h2, w2).permute(0, 2, 1, 3, 4).contiguous()
 
 
-class NpuMagi2TurboDecoder3d(nn.Module):
-    """Thin wrapper fusing the final ``norm + silu + pad + conv_out`` on NPU."""
+def _npu_decoder_forward(
+    self: Magi2TurboDecoder3d,
+    x: torch.Tensor,
+    *,
+    is_first_chunk: bool,
+    uint8_thwc_trim: tuple[int, int] | None = None,
+) -> torch.Tensor:
+    if not (
+        _fast_path_active(self._npu_fast_gate)
+        and x.device.type == "npu"
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        return Magi2TurboDecoder3d.forward(
+            self,
+            x,
+            is_first_chunk=is_first_chunk,
+            uint8_thwc_trim=uint8_thwc_trim,
+        )
 
-    def __init__(self, inner: Magi2TurboDecoder3d, gate: VaeFastPathGate) -> None:
-        super().__init__()
-        self.inner = inner
-        self._npu_fast_gate = gate
-        self._pad_out = (inner.conv_out.kernel_t - 1) // 2
+    h = self.conv_in(x)
+    h = self.mid_block(h)
+    for up_block in self.up_blocks:
+        h = up_block(h, is_first_chunk=is_first_chunk)
 
-    def __getattr__(self, name: str):
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            return getattr(self.inner, name)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        *,
-        is_first_chunk: bool,
-        uint8_thwc_trim: tuple[int, int] | None = None,
-    ) -> torch.Tensor:
-        if not (
-            _fast_path_active(self._npu_fast_gate)
-            and x.device.type == "npu"
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-        ):
-            return self.inner(
-                x,
-                is_first_chunk=is_first_chunk,
-                uint8_thwc_trim=uint8_thwc_trim,
-            )
-
-        inner = self.inner
-        h = inner.conv_in(x)
-        h = inner.mid_block(h)
-        for up_block in inner.up_blocks:
-            h = up_block(h, is_first_chunk=is_first_chunk)
-
-        if can_use_magi2_rmsnorm_act_pad_npu(h, pad_t=self._pad_out):
-            c_out = inner.conv_out.conv
-            h_in = magi2_rmsnorm_act_pad_ncdhw_npu(
-                h,
-                eps=RESNET_INNER_NORM_EPS,
-                act_mode=1,
-                pad_t=self._pad_out,
-            )
-            del h
-            h = F.conv3d(
-                h_in,
-                c_out.weight,
-                c_out.bias,
-                c_out.stride,
-                c_out.padding,
-                c_out.dilation,
-                c_out.groups,
-            )
-            del h_in
-        else:
-            from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
-                rms_norm_channels,
-            )
-
-            h = rms_norm_channels(h, eps=RESNET_INNER_NORM_EPS)
-            h = inner.conv_out(inner.conv_act(h))
-
-        out = unpatchify(h, patch_size=inner.patch_size)
+    pad_out = (self.conv_out.kernel_t - 1) // 2
+    if can_use_magi2_rmsnorm_act_pad_npu(h, pad_t=pad_out):
+        c_out = self.conv_out.conv
+        h_in = magi2_rmsnorm_act_pad_ncdhw_npu(
+            h,
+            eps=RESNET_INNER_NORM_EPS,
+            act_mode=1,
+            pad_t=pad_out,
+        )
         del h
-        if uint8_thwc_trim is not None:
-            trim_left, trim_right = uint8_thwc_trim
-            t_end = out.shape[2] - trim_right
-            return pixels_to_uint8_thwc(out[0, :, trim_left:t_end])
-        return out
+        h = F.conv3d(
+            h_in,
+            c_out.weight,
+            c_out.bias,
+            c_out.stride,
+            c_out.padding,
+            c_out.dilation,
+            c_out.groups,
+        )
+        del h_in
+    else:
+        h = rms_norm_channels(h, eps=RESNET_INNER_NORM_EPS)
+        h = self.conv_out(self.conv_act(h))
+
+    out = unpatchify(h, patch_size=self.patch_size)
+    del h
+    if uint8_thwc_trim is not None:
+        trim_left, trim_right = uint8_thwc_trim
+        t_end = out.shape[2] - trim_right
+        return pixels_to_uint8_thwc(out[0, :, trim_left:t_end])
+    return out
 
 
 def _is_eligible_resnet(module: nn.Module) -> bool:
@@ -308,10 +289,7 @@ def _is_eligible_upsample(module: nn.Module) -> bool:
 def _wrap_children(module: nn.Module, gate: VaeFastPathGate) -> int:
     wrapped = 0
     for name, child in list(module.named_children()):
-        if isinstance(
-            child,
-            (NpuMagi2TurboResnetBlock, NpuMagi2TurboUpsample, NpuMagi2TurboDecoder3d),
-        ):
+        if isinstance(child, (NpuMagi2TurboResnetBlock, NpuMagi2TurboUpsample)):
             continue
         if _is_eligible_resnet(child):
             setattr(module, name, NpuMagi2TurboResnetBlock(child, gate))
@@ -328,29 +306,23 @@ def maybe_optimize_magi2_turbo_vae_npu(vae: nn.Module) -> nn.Module:
     """Install quality-gated Ascend NPU fast paths on ``Magi2TurboVAE``."""
     if not isinstance(vae, Magi2TurboVAE):
         return vae
-    if isinstance(vae.decoder, NpuMagi2TurboDecoder3d):
+    if "forward" in vars(vae.decoder):
         return vae
 
-    gate = getattr(vae, "_gpu_fast_gate", None)
-    if not isinstance(gate, VaeFastPathGate):
-        gate = VaeFastPathGate()
-        register_vae_fast_path_gate(vae, gate)
-    wrapped = _wrap_children(vae.decoder, gate)
+    gate = vae._gpu_fast_gate
+    _wrap_children(vae.decoder, gate)
     if (
         isinstance(vae.decoder, Magi2TurboDecoder3d)
         and _is_standard_conv3d(vae.decoder.conv_out)
         and isinstance(vae.decoder.conv_act, nn.SiLU)
     ):
-        vae.decoder = NpuMagi2TurboDecoder3d(vae.decoder, gate)
-        wrapped += 1
+        vae.decoder._npu_fast_gate = gate
+        vae.decoder.forward = MethodType(_npu_decoder_forward, vae.decoder)
 
-    if wrapped == 0:
-        return vae
     return vae
 
 
 __all__ = [
-    "NpuMagi2TurboDecoder3d",
     "NpuMagi2TurboResnetBlock",
     "NpuMagi2TurboUpsample",
     "maybe_optimize_magi2_turbo_vae_npu",

@@ -3378,7 +3378,7 @@ class Magi2VideoVAELoader(_Magi2WeightsLoader):
 
 class Magi2TurboVAELoader(_Magi2WeightsLoader):
     def load_customized(self, component_model_path, server_args, component_name):
-        return load_magi2_turbo_vae(
+        vae = load_magi2_turbo_vae(
             component_path=component_model_path,
             config=server_args.pipeline_config.turbo_vae_config,
             device=self.target_device(
@@ -3390,6 +3390,11 @@ class Magi2TurboVAELoader(_Magi2WeightsLoader):
             )
             or _dit_dtype(server_args, "transformer"),
         )
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_npu():
+            vae = current_platform.optimize_vae(vae)
+        return vae
 
 
 class Magi2AudioVAELoader(_Magi2WeightsLoader):
