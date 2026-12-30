@@ -530,15 +530,20 @@ async fn query_dp_ranks(
     Json(result).into_response()
 }
 
+/// The registry's routes, which decode engines and KV managers on other hosts
+/// reach on the prefill's plaintext listener.
+pub(crate) const ROUTE_PATHS: [&str; 3] = ["/route", "/register_dp_rank", "/query_dp_ranks"];
+
 /// No `/health` here: the merged api router serves it, answering the decode
 /// heartbeat without a generation probe like the standalone Python bootstrap server.
 fn router(state: Arc<Registry>) -> Router {
+    let [route, register_dp_rank_path, query_dp_ranks_path] = ROUTE_PATHS;
     Router::new()
         // Unmatched methods on a routed path get axum's built-in 405, matching
         // Python's explicit method_not_allowed branch.
-        .route("/route", put(route_put).get(route_get))
-        .route("/register_dp_rank", post(register_dp_rank))
-        .route("/query_dp_ranks", post(query_dp_ranks))
+        .route(route, put(route_put).get(route_get))
+        .route(register_dp_rank_path, post(register_dp_rank))
+        .route(query_dp_ranks_path, post(query_dp_ranks))
         .with_state(state)
 }
 
@@ -664,6 +669,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         (
             crate::runtime::start(cfg, None).expect("start runtime"),

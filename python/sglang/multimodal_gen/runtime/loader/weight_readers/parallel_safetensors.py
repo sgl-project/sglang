@@ -326,6 +326,8 @@ class PendingFile:
         self.buffer_index = buffer_index
         self.slab_bytes = slab_bytes
         self.fd = fd
+        self._closed = False
+        self._close_pending = False
         self.remaining = 0
         self.condition = threading.Condition()
 
@@ -337,12 +339,25 @@ class PendingFile:
         with self.condition:
             self.remaining -= 1
             self.condition.notify_all()
+            if not self.remaining and self._close_pending:
+                self.close_fd()
+
+    def close_fd(self) -> None:
+        # An interrupted waiter must leave ownership with the outstanding reads.
+        with self.condition:
+            if self.remaining:
+                self._close_pending = True
+            elif not self._closed:
+                self._closed = True
+                os.close(self.fd)
 
     def wait(self) -> None:
-        with self.condition:
-            while self.remaining:
-                self.condition.wait()
-        os.close(self.fd)
+        try:
+            with self.condition:
+                while self.remaining:
+                    self.condition.wait()
+        finally:
+            self.close_fd()
 
 
 def agree_on_buffer_count(
@@ -381,17 +396,24 @@ def agree_on_read_success(
     path: str,
     device: torch.device,
     group: dist.ProcessGroup | None,
+    *,
+    status_buf: torch.Tensor | None = None,
 ) -> None:
     """Raise on every rank of the group if any rank failed to read its slab.
 
     A rank that raised alone would leave its peers waiting for it in the all-gather.
+    Callers may pass a preallocated 1-element int64 ``status_buf`` on ``device``
+    so error agreement never has to allocate GPU memory right after an OOM.
     """
     if group is not None:
         world_size = dist.get_world_size(group)
         # the lowest failing rank, or world_size when every rank read its slab
-        failed_rank = torch.tensor(
-            [world_size if error is None else dist.get_rank(group)], device=device
-        )
+        val = world_size if error is None else dist.get_rank(group)
+        if status_buf is not None:
+            status_buf.fill_(val)
+            failed_rank = status_buf
+        else:
+            failed_rank = torch.tensor([val], device=device)
         dist.all_reduce(failed_rank, op=dist.ReduceOp.MIN, group=group)
         if error is None and failed_rank.item() < world_size:
             raise RuntimeError(
@@ -533,28 +555,43 @@ def stage_safetensors_on_gpu(
         direct_files += is_direct
         pending = PendingFile(path, buffer_index, slab_bytes, fd)
         buffer = buffers[buffer_index]
-        for file_offset, staged_offset, length in locate_reads(
-            staged_ranges[file_index], reads
-        ):
-            pending.add_read()
-            reader.submit(
-                fd,
-                is_direct,
-                file_offset,
-                length,
-                buffer[staged_offset : staged_offset + length],
-                buffer_free[buffer_index],
-                pending.finish_read,
-            )
+        try:
+            for file_offset, staged_offset, length in locate_reads(
+                staged_ranges[file_index], reads
+            ):
+                pending.add_read()
+                try:
+                    reader.submit(
+                        fd,
+                        is_direct,
+                        file_offset,
+                        length,
+                        buffer[staged_offset : staged_offset + length],
+                        buffer_free[buffer_index],
+                        pending.finish_read,
+                    )
+                except BaseException:
+                    pending.finish_read()
+                    raise
+        except BaseException:
+            # Drain any reads already enqueued before closing fd so worker
+            # threads never read from a closed or reused descriptor.
+            pending.wait()
+            raise
         return pending
 
+    active_pending: PendingFile | None = None
+    upcoming: PendingFile | None = None
     try:
         agree_on_read_success(setup_error, "reader setup", device, group)
         upcoming = start_file(0)
         for file_index in range(len(hf_weights_files)):
             current = upcoming
+            upcoming = None
             if current is not None:
+                active_pending = current
                 current.wait()
+                active_pending = None
             agree_on_read_success(
                 reader.errors[0] if reader.errors else None,
                 hf_weights_files[file_index],
@@ -587,6 +624,15 @@ def stage_safetensors_on_gpu(
             if has_next and (buffer_count == 1 or not tensors):
                 upcoming = start_file(file_index + 1)
     finally:
+        for pending in (active_pending, upcoming):
+            if pending is not None:
+                try:
+                    pending.wait()
+                except Exception:
+                    try:
+                        pending.close_fd()
+                    except OSError:
+                        pass
         if reader is not None:
             reader.close()
         torch.cuda.current_stream().synchronize()

@@ -4,7 +4,6 @@ export const config = {
   supportedHardware: ["h20-3e", "h200", "h800", "h100", "b200", "gb300", "arc_b"],
   hardware: [{ id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" }],
   runModes: (selection) => selection.hw === "arc_b" ? ["python"] : ["python", "docker"],
-  groupHardware: false,
 
   variants: [
     { id: "default", label: "Ling-3.0-tiny" },
