@@ -226,7 +226,8 @@ _DETERMINISTIC_DECODE_SPLITS = 16
 
 
 def _splitk_decode_num_splits() -> Optional[int]:
-    if is_batch_invariant_mode_enabled():
+    # HIP keeps its adaptive count: a fixed one has not been timed there.
+    if is_batch_invariant_mode_enabled() and not is_hip():
         return _DETERMINISTIC_DECODE_SPLITS
     return None
 

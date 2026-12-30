@@ -147,9 +147,18 @@ class TestQsaSplitkDecodeGate(CustomTestCase):
         self.assertFalse(self._gate(device="cpu"))
 
     def test_deterministic_inference_pins_the_split_count(self):
-        for det, want in ((True, backend._DETERMINISTIC_DECODE_SPLITS), (False, None)):
-            with mock.patch.object(
-                backend, "is_batch_invariant_mode_enabled", return_value=det
+        fixed = backend._DETERMINISTIC_DECODE_SPLITS
+        for det, hip, want in (
+            (True, False, fixed),
+            (False, False, None),
+            (True, True, None),
+        ):
+            with (
+                self.subTest(deterministic=det, hip=hip),
+                mock.patch.object(backend, "is_hip", return_value=hip),
+                mock.patch.object(
+                    backend, "is_batch_invariant_mode_enabled", return_value=det
+                ),
             ):
                 self.assertEqual(backend._splitk_decode_num_splits(), want)
 
