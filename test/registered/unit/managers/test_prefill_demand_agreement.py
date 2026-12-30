@@ -23,7 +23,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
-from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
+from sglang.srt.mem_cache.decode_prealloc import (
+    DecodeLoad,
+    DecodePreallocator,
+    ReceiveStatus,
+    RunningCredit,
+    pre_alloc_fill_len,
+)
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
@@ -47,6 +53,7 @@ from sglang.srt.mem_cache.layout.fused_draft import (
 )
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
@@ -612,6 +619,15 @@ class TestDecodeCeiling(CustomTestCase):
         queue.request_retirer = MagicMock()
         return queue
 
+    def _preallocator(self, storage):
+        return DecodePreallocator(
+            storage.requests,
+            storage.allocator,
+            reserve=16,
+            tree_cache=_tree_cache(window=None),
+            bind_window_tails=False,
+        )
+
     def test_ceiling_prices_the_state_slots_a_request_takes(self):
         """BUG REGRESSION. The decode ceiling prices a fresh request's state slots,
         so a request no empty pool can hold is refused, not queued forever."""
@@ -636,12 +652,84 @@ class TestDecodeCeiling(CustomTestCase):
             origin_input_ids=[0] * tight,
             output_ids=[],
             return_logprob=False,
+            sampling_params=SimpleNamespace(max_new_tokens=0),
         )
         with patch("sglang.srt.disaggregation.decode.prepare_abort"):
             self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
         req.origin_input_ids = [0] * (tight - 4)
         with patch("sglang.srt.disaggregation.decode.prepare_abort"):
             self.assertFalse(queue._check_if_req_exceed_kv_capacity(req))
+
+    def test_decode_reserve_is_limited_to_remaining_output_tokens(self):
+        """A prompt that fits with its clipped output budget must not be charged
+        a full decode reserve beyond the tokens it can still generate."""
+        preallocator = self._preallocator(_storage(full_tokens=128))
+        req = FakeReq(
+            rid="short",
+            origin_input_ids=[0] * 120,
+            output_ids=[],
+            sampling_params=SimpleNamespace(max_new_tokens=4),
+        )
+        budget = preallocator.budget(
+            DecodeLoad(
+                active=0,
+                prebuilt=0,
+                running=[],
+                retracted=[],
+                credit=None,
+                restore_tokens=0,
+            ),
+            clip=4,
+        )
+
+        self.assertIsNone(preallocator.ceiling_error(req, capacity=128))
+        status = preallocator.admit_receive(
+            req,
+            allocated=120,
+            resident=0,
+            credit=RunningCredit(full=0, windows=None),
+            budget=budget,
+            clip=4,
+        )
+
+        self.assertIs(status, ReceiveStatus.READY)
+
+    def test_retracted_decode_reserve_counts_only_remaining_output(self):
+        """A retracted request already holds its generated KV; admission must not
+        count that output budget a second time."""
+        preallocator = self._preallocator(_storage(full_tokens=128))
+        req = FakeReq(
+            rid="retracted",
+            origin_input_ids=[0] * 96,
+            output_ids=[0] * 16,
+            sampling_params=SimpleNamespace(max_new_tokens=24),
+        )
+        budget = preallocator.budget(
+            DecodeLoad(
+                active=0,
+                prebuilt=0,
+                running=[],
+                retracted=[],
+                credit=None,
+                restore_tokens=0,
+            ),
+            clip=4096,
+        )
+        allocated = preallocator.alloc_tokens(
+            fill_len=pre_alloc_fill_len(req), prefix_len=0
+        )
+
+        self.assertIsNone(preallocator.ceiling_error(req, capacity=128))
+        status = preallocator.admit_receive(
+            req,
+            allocated=allocated,
+            resident=0,
+            credit=RunningCredit(full=0, windows=None),
+            budget=budget,
+            clip=4096,
+        )
+
+        self.assertIs(status, ReceiveStatus.READY)
 
 
 if __name__ == "__main__":
