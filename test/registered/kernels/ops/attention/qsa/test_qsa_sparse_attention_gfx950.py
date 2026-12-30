@@ -8,6 +8,7 @@ import unittest
 
 import torch
 
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend
 from sglang.srt.layers.attention.qsa.kernel import qsa_sparse_attention_reference
@@ -40,27 +41,30 @@ def _inputs(rows: int, kv_dtype: torch.dtype, seed: int):
     return q.to(torch.bfloat16), k.to(kv_dtype), v.to(kv_dtype), slots
 
 
+def _launch(q, k, v, slots, max_seqlen_q):
+    from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
+        launch_gluon_qsa_sparse_attention_gfx950,
+    )
+
+    return launch_gluon_qsa_sparse_attention_gfx950(
+        q,
+        k,
+        v,
+        slots,
+        scale=_DIM**-0.5,
+        max_seqlen_q=max_seqlen_q,
+        metadata_capacity_rows=None,
+        k_scale=1.0,
+        v_scale=1.0,
+    )
+
+
 @unittest.skipUnless(_ON_GFX950, "gfx950 GPU required")
 class TestQSASparseAttentionGfx950(CustomTestCase):
     def _assert_matches_reference(self, rows, kv_dtype, max_seqlen_q, seed):
-        from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
-            launch_gluon_qsa_sparse_attention_gfx950,
-        )
-
         q, k, v, slots = _inputs(rows, kv_dtype, seed)
-        scale = _DIM**-0.5
-        out = launch_gluon_qsa_sparse_attention_gfx950(
-            q,
-            k,
-            v,
-            slots,
-            scale=scale,
-            max_seqlen_q=max_seqlen_q,
-            metadata_capacity_rows=None,
-            k_scale=1.0,
-            v_scale=1.0,
-        )
-        ref = qsa_sparse_attention_reference(q, k, v, slots, scale)
+        out = _launch(q, k, v, slots, max_seqlen_q)
+        ref = qsa_sparse_attention_reference(q, k, v, slots, _DIM**-0.5)
         self.assertEqual(out.shape, ref.shape)
         self.assertTrue(torch.all(out[0] == 0), "a row with no selection must be 0")
         error = (out.float() - ref.float()).abs().max() / ref.float().abs().max()
@@ -75,6 +79,14 @@ class TestQSASparseAttentionGfx950(CustomTestCase):
         self._assert_matches_reference(
             rows=96, kv_dtype=torch.float8_e4m3fn, max_seqlen_q=0, seed=1
         )
+
+    def test_batch_invariant_mode_keeps_a_row_bit_identical_in_any_batch(self):
+        # Otherwise a small batch splits each row over more workgroups.
+        q, k, v, slots = _inputs(rows=1024, kv_dtype=torch.bfloat16, seed=2)
+        with set_batch_invariant_mode():
+            large = _launch(q, k, v, slots, max_seqlen_q=1)
+            small = _launch(q[:8], k, v, slots[:8], max_seqlen_q=1)
+        self.assertTrue(torch.equal(small, large[:8]))
 
 
 class TestQSASparseAttentionGfx950Switch(CustomTestCase):
