@@ -18,13 +18,17 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     _install_prefill_body,
     _InstalledMegakernel,
     _model_disable_reasons,
+    _offered_entries,
     _requirement_reasons,
     _tokens_per_request,
     check_build,
     deadline_s,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
-from sglang.srt.runtime_context import get_device, get_exec
+from sglang.srt.runtime_context import get_device, get_exec, get_spec
+from sglang.srt.speculative.dspark_components.dspark_config import (
+    get_dspark_sample_from_anchor,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -84,16 +88,26 @@ def install_model_forward(
 
     spec = _on_every_rank(select)
     tokens = _tokens_per_request()
+    if (
+        is_draft
+        and get_spec().speculative_algorithm == "DSPARK"
+        and get_dspark_sample_from_anchor(hf_config)
+    ):
+        tokens -= 1  # as ModelRunner.decode_num_tokens_per_req
     widths = tuple(range(tokens, spec.max_rows + 1, tokens))
     built = _on_every_rank(build)
-    check_build(spec, built, widths)
+    # A draft may offer a sampler alone and leave its forward to SGLang.
+    entries_only = is_draft and not built.widths and bool(_offered_entries(built))
+    check_build(spec, built, widths, entries_only=entries_only)
     binding = _ModelForwardBinding()
     dispatch = _Dispatch(built=built, original=model.forward, binding=binding)
     if spec.prefill_graph and not is_draft:
         _install_prefill_body(model, spec=spec, dispatch=dispatch)
     model.forward = dispatch.wrapped()
     if _decode_graphs_enabled():
-        capture_tail_hooks.append(_CaptureCheck(spec=spec, dispatch=dispatch))
+        capture_tail_hooks.append(
+            _CaptureCheck(spec=spec, dispatch=dispatch, entries_only=entries_only)
+        )
     model.__dict__["_megakernel"] = _InstalledMegakernel(
         built=built, binding=binding, prepare=spec.prepare
     )

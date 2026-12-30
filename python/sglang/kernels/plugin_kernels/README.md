@@ -86,7 +86,8 @@ choice from `register_hooks`. A draft that captures a prefill graph, as EAGLE an
 DMTP drafts do, is refused.
 
 After the decode graphs are captured, the log lists the batch sizes that run the
-provider. Startup fails if none do.
+provider. Startup fails if none do, unless a draft offers only entries such as
+`draft_sampler`.
 
 A target can name a DSpark runtime to supply its own graph runners, and a draft
 can supply `draft_sampler`. SGLang verifies and commits the drafts as long as the

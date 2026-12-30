@@ -1599,9 +1599,14 @@ def _install_spec(
 
 
 def check_build(
-    spec: MegakernelSpec, built: BuiltMegakernel, widths: tuple[int, ...]
+    spec: MegakernelSpec,
+    built: BuiltMegakernel,
+    widths: tuple[int, ...],
+    *,
+    entries_only: bool = False,
 ) -> None:
-    """Refuse a build that differs across TP ranks or covers none of ``widths``."""
+    """Refuse a build that differs across TP ranks or, unless it may offer
+    ``entries_only``, covers none of ``widths``."""
     # Different widths would leave ranks waiting in different collectives, and
     # different entries would run different code around them.
     megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
@@ -1619,7 +1624,7 @@ def check_build(
             if runner not in GRAPH_VARIANT_RUNNERS
         ]
     )
-    if spec.max_rows > 0 and not built.widths:
+    if spec.max_rows > 0 and not built.widths and not entries_only:
         _refuse([f"{spec.name} built no width of {list(widths)}"])
 
 
@@ -2063,8 +2068,16 @@ class _CaptureCheck:
     """Once every decode graph is captured, log the ones that run the megakernel and
     refuse a runner none of whose graphs do."""
 
-    def __init__(self, *, spec: MegakernelSpec, dispatch: _Dispatch):
+    def __init__(
+        self,
+        *,
+        spec: MegakernelSpec,
+        dispatch: _Dispatch,
+        entries_only: bool = False,
+    ):
         self.spec, self.dispatch = spec, dispatch
+        # the build may leave every step to the standard forward
+        self.entries_only = entries_only
         self.is_done = False
 
     def __call__(
@@ -2082,7 +2095,7 @@ class _CaptureCheck:
             self.dispatch.binding.check_capture_aux(runner)
         self.dispatch.binding.assert_live()
         routed = sorted(bs for bs, step in captured.items() if step is not None)
-        if not routed:
+        if not routed and not self.entries_only:
             raise ValueError(
                 f"{active_flag()}: none of the {len(captured)} captured decode graphs "
                 f"(batch sizes {sorted(captured)}) runs {self.spec.name}"

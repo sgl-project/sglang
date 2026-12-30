@@ -585,15 +585,23 @@ class TestModelForwardInstall(CustomTestCase):
     """--model-forward-backend must not leave part of the model on SGLang's forward."""
 
     def _install(
-        self, *, prefill_backend=None, gathered=lambda x: [x], hooks=None, **spec
+        self,
+        *,
+        prefill_backend=None,
+        gathered=lambda x: [x],
+        hooks=None,
+        draft_config=None,
+        **spec,
     ):
+        """Install the target, or a DSpark draft when given its config."""
         graphs = _fakes.default_cuda_graph_config()
         if prefill_backend is not None:
             graphs.prefill.backend = prefill_backend
         args = server_args(
             model_forward_backend="mono",
             cuda_graph_config=graphs,
-            speculative_algorithm=None,
+            speculative_algorithm=None if draft_config is None else "DSPARK",
+            speculative_num_draft_tokens=4,
         )
         publish(args, role="test")
         self.addCleanup(reset_context)
@@ -612,9 +620,9 @@ class TestModelForwardInstall(CustomTestCase):
         ):
             binding.install_megakernel(
                 model=model,
-                hf_config=SimpleNamespace(architectures=[ARCH]),
+                hf_config=SimpleNamespace(architectures=[ARCH], **(draft_config or {})),
                 capture_tail_hooks=[] if hooks is None else hooks,
-                is_draft=False,
+                is_draft=draft_config is not None,
                 server_args=args,
             )
         return model
@@ -628,6 +636,30 @@ class TestModelForwardInstall(CustomTestCase):
             for rows, ran in ((4, "megakernel"), (5, "standard")):
                 step = batch(rows)
                 self.assertEqual(model.forward(step.input_ids, None, step), ran)
+
+    def test_a_dspark_draft_builds_the_rows_it_runs(self):
+        for anchor, rows in ((True, 3), (False, 4)):
+            model = self._install(draft_config={"sample_from_anchor": anchor})
+            self.assertEqual(model.context.tokens_per_request, rows)
+            self.assertEqual(model.context.widths[0], rows)
+
+    def test_only_a_draft_may_offer_a_sampler_alone(self):
+        def build(*_):
+            built = _fakes.FakeBuilt([])
+            built.draft_sampler = print
+            return built
+
+        hooks = []
+        draft = self._install(build=build, draft_config={}, hooks=hooks)
+        self.assertIs(binding.megakernel_draft_sampler(draft), print)
+        step = batch(3)
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            self.assertEqual(draft.forward(step.input_ids, None, step), "standard")
+        with self.assertLogs(binding.logger, "INFO") as logs:
+            hooks[0](SimpleNamespace(capture_bs=[3]), None, step, 3)
+        self.assertIn("batch sizes [] (0 of 1)", "".join(logs.output))
+        with self.assertRaisesRegex(ValueError, "built no width"):
+            self._install(build=build)
 
     def test_a_build_that_differs_across_ranks_is_refused(self):
         def build(*_):
