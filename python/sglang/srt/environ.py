@@ -2228,10 +2228,10 @@ class Envs:
     SGLANG_UOCR_CROP_PREFETCH_MAX_MB = EnvInt(1024)
 
     # ===================================================================
-    # Multimodal CUDA IPC transport
+    # Multimodal device feature transport
     # ===================================================================
-    # Reuse the mapping for the already-allocated bounded CUDA IPC pool. This
-    # has no effect unless CUDA IPC feature transport is explicitly selected.
+    # Reuse the mapping for the already-allocated bounded device pool. This has no
+    # effect unless CUDA IPC or NPU IPC feature transport is explicitly selected.
     SGLANG_USE_IPC_POOL_HANDLE_CACHE = EnvBool(True)
     SGLANG_MM_FEATURE_CACHE_MB = EnvInt(1 * 1024)
     SGLANG_MM_ITEM_MEM_POOL_RECYCLE_INTERVAL_SEC = EnvFloat(0.05)

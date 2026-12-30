@@ -547,6 +547,10 @@ class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
             def is_cuda(self):
                 return True
 
+            @property
+            def device(self):
+                return torch.device("cuda:0")
+
         class _FakeProxy(CudaIpcTensorTransportProxy):
             def __init__(self, source):
                 self.source = source

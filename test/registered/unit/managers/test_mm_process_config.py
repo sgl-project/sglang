@@ -141,7 +141,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         with (
             self._patch_platform(cuda_alike=True, device_type="cuda"),
             patch(
-                "sglang.srt.multimodal.transport.feature_transport._create_cuda_context"
+                "sglang.srt.multimodal.transport.feature_transport._create_device_context"
             ),
         ):
             proc = self._make_processor(
