@@ -41,7 +41,12 @@ from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
+try:
+    from fastokens._compat import _TokenizerShim
+except ImportError:
+    _TokenizerShim = None
+
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 _TRAIN_CORPUS = [
     "the quick brown fox jumps over the lazy dog",
@@ -254,6 +259,12 @@ def _post_processor_sequence(backend, duplicate=False):
     )
 
 
+def _fastokens_tokenizer():
+    tok = _tokenizer(_post_processor_adds_bos)
+    tok._tokenizer = _TokenizerShim(tok._tokenizer.to_str())
+    return tok
+
+
 class TestUnsafeTokenizersFallBack(_EncodeCase):
     def setUp(self):
         super().setUp()
@@ -332,6 +343,12 @@ class TestUnsafeTokenizersFallBack(_EncodeCase):
                 self.assertIsNotNone(ppe._plan_for(tokenizer))
                 self._assert_original_encode(tokenizer, ({},))
 
+    @unittest.skipIf(_TokenizerShim is None, "fastokens package not installed")
+    def test_fastokens_post_processor_falls_back(self):
+        tok = _fastokens_tokenizer()
+        self.assertIsNone(ppe._plan_for(tok))
+        self._assert_original_encode(tok)
+
 
 def _fuzz_segments():
     """Prompts as a renderer hands them over: specials on their own, between
@@ -406,6 +423,39 @@ class TestPromptSegments(_EncodeCase):
         ):
             self._assert_segments_match_encode(tokenizer, segments)
 
+    def test_what_another_caller_sets_on_the_tokenizer_does_not_reach_the_segments(
+        self,
+    ):
+        """A media request turns padding on for the tokenizer while a text request
+        is about to encode: its segments came back padded to the longest one, and
+        the cache kept the padded ids for the requests after it."""
+        segments = ["<|user|>", "hi", "<|assistant|>", "hello world, this is a test"]
+        reference = _tokenizer().encode("".join(segments))
+        encode = ppe._SegmentEncoder._encode
+        settings = {
+            "padding": lambda backend: backend.enable_padding(),
+            "truncation": lambda backend: backend.enable_truncation(2),
+        }
+        for name, set_on in settings.items():
+            with self.subTest(name):
+                tokenizer = _tokenizer()
+
+                def encode_after_the_other_caller(encoder, texts):
+                    set_on(tokenizer._tokenizer)
+                    return encode(encoder, texts)
+
+                with unittest.mock.patch.object(
+                    ppe._SegmentEncoder, "_encode", encode_after_the_other_caller
+                ):
+                    ids = ppe.encode_prompt_segments(tokenizer, segments, {})
+                self.assertEqual(ids, reference)
+                # The next plain call clears the setting; this one reads the cache.
+                tokenizer._tokenizer.no_padding()
+                tokenizer._tokenizer.no_truncation()
+                self.assertEqual(
+                    ppe.encode_prompt_segments(tokenizer, segments, {}), reference
+                )
+
     def _assert_falls_back(self, tokenizer, segments, encode_kwargs):
         with (
             unittest.mock.patch.object(
@@ -422,11 +472,9 @@ class TestPromptSegments(_EncodeCase):
         self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
 
     def test_the_cache_keeps_to_its_token_budget(self):
-        with (
-            unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_TOKENS", 40),
-            unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_ENTRY_TOKENS", 20),
-        ):
-            for i in range(30):
+        # An entry may take an eighth of the budget: 20 of these 160 tokens.
+        with envs.SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS.override(160):
+            for i in range(60):
                 self._assert_segments_match_encode(
                     self.tokenizer, ["<|user|>", f"turn {i} hello world"], ({},)
                 )
@@ -434,7 +482,8 @@ class TestPromptSegments(_EncodeCase):
                 self.tokenizer, ["<|user|>", "hello world " * 30], ({},)
             )
         encoder = ppe._segment_encoder_for(self.tokenizer)
-        self.assertLessEqual(encoder.cached_tokens, 40)
+        self.assertLessEqual(encoder.cached_tokens, 160)
+        self.assertLess(len(encoder.cache), 60)
         self.assertEqual(encoder.cached_tokens, sum(map(len, encoder.cache.values())))
         self.assertNotIn("hello world " * 30, encoder.cache)
 

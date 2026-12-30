@@ -66,7 +66,11 @@ def _run_vision_rank(rank, init_file):
     from sglang.srt.managers.req_types import MultimodalDataItem
     from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration
     from sglang.srt.multimodal.modality import Modality
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_parallel, publish
+    from sglang.srt.server_args import ServerArgs
+
+    # Current main reads the published multimodal transport before DP encoding.
+    publish(ServerArgs(model_path="dummy", tp_size=2), role="test")
 
     dist.init_process_group(
         "gloo",

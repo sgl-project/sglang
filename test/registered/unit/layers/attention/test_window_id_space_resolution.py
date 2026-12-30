@@ -14,7 +14,13 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLayers, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    WindowLayers,
+    WindowLifetime,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -91,8 +97,10 @@ class TestWindowIdSpaceResolution(CustomTestCase):
             ),
             num_runners=1,
             ctx=PlacementContext(
-                host_names=("full", f"window_{target_window}"),
-                target_windows=(target_window,),
+                target_lifetimes=(
+                    FullLifetime(),
+                    WindowLifetime(window=target_window),
+                ),
             ),
             store_dtype=_DTYPE,
         ).placement
