@@ -77,8 +77,8 @@ class TestPerTokenFp8LayerRouting(CustomTestCase):
     def _build_quark_linear(self, K, N, device):
         # A real ColumnParallelLinear, wired to the real Quark W8A8Fp8 scheme via
         # QuarkLinearMethod (which just delegates create/process/apply to the
-        # scheme). tp_size=1 keeps it single-rank (no all-gather / process group).
-        layer = ColumnParallelLinear(K, N, bias=False, tp_size=1, tp_rank=0)
+        # scheme). parallel_group="replicated" keeps it single-rank (no process group).
+        layer = ColumnParallelLinear(K, N, bias=False, parallel_group="replicated")
         layer.scheme = QuarkW8A8Fp8(_WEIGHT_CFG, _INPUT_CFG)
         layer.quant_method = QuarkLinearMethod(
             types.SimpleNamespace(online_scheme=None)
