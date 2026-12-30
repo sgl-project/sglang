@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import atexit
+import errno
 import importlib.util
 import json
 import os
@@ -15,11 +16,13 @@ import time
 import uuid
 from collections import deque
 from contextlib import suppress
+from logging import Logger
 from multiprocessing import shared_memory
 from typing import Sequence
 
 import numpy as np
 
+from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
     X264_PRESET,
     x264_auto_thread_count,
@@ -31,6 +34,7 @@ from sglang.srt.utils.process import available_cpu_count
 logger = init_logger(__name__)
 
 _MAX_CONVERSION_THREADS = 8
+# Authoritative queue limit forwarded to _pyav_worker.py in each `begin` message.
 _MAX_PENDING_FRAMES = 16
 # Bound shared-memory staging per chunk so long high-res clips stay within
 # default 64 MiB container /dev/shm mounts without duplicating the full clip.
@@ -43,6 +47,80 @@ _WORKER_SCRIPT = os.path.join(
 
 _worker_lock = threading.Lock()
 _worker: _PyAVWorker | None = None
+
+
+class PyAVEncodeError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str,
+        err_no: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.err_no = err_no
+        self.detail = detail
+
+
+class PyAVTimeoutError(TimeoutError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str,
+        detail: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.err_no: int | None = None
+        self.detail = detail
+
+
+def _format_error_category(category: str, err_no: int | None = None) -> str:
+    if err_no is None:
+        return category
+    return f"{category}, errno={errno.errorcode.get(err_no, str(err_no))}"
+
+
+def _log_redacted_warning(
+    target_logger: Logger,
+    prefix: str,
+    suffix: str,
+    *,
+    category: str,
+    err_no: int | None = None,
+    detail: str | None = None,
+) -> None:
+    summary = _format_error_category(category, err_no)
+    if diffusion_envs.SGLANG_DIFFUSION_CI_DIAGNOSTICS and detail:
+        target_logger.warning("%s (%s)%s: %s", prefix, summary, suffix, detail)
+    else:
+        target_logger.warning("%s (%s)%s", prefix, summary, suffix)
+
+
+def log_pyav_fallback_warning(target_logger: Logger, exc: Exception) -> None:
+    if isinstance(exc, (PyAVEncodeError, PyAVTimeoutError)):
+        category = exc.category
+        err_no = exc.err_no
+        detail = exc.detail
+    elif isinstance(exc, OSError):
+        category = type(exc).__name__
+        err_no = exc.errno
+        detail = str(exc)
+    else:
+        category = type(exc).__name__
+        err_no = None
+        detail = str(exc)
+    _log_redacted_warning(
+        target_logger,
+        "PyAV video encoding failed",
+        "; falling back to ffmpeg",
+        category=category,
+        err_no=err_no,
+        detail=detail,
+    )
 
 
 class _PyAVWorker:
@@ -79,24 +157,33 @@ class _PyAVWorker:
 
     def request(self, payload: dict, *, timeout: float) -> dict:
         if self.process.stdin is None or self.process.stdout is None:
-            raise RuntimeError("PyAV worker pipes are closed")
+            raise PyAVEncodeError(
+                "PyAV worker pipes are closed",
+                category="worker pipes closed",
+            )
         line = (json.dumps(payload) + "\n").encode("utf-8")
         try:
             self.process.stdin.write(line)
             self.process.stdin.flush()
         except OSError as exc:
-            raise RuntimeError(self._crash_message(f"write failed: {exc}")) from exc
+            raise self._crash_error(
+                "worker write failed",
+                f"write failed: {exc}",
+                err_no=exc.errno,
+            ) from exc
 
         raw = self._read_line(timeout)
         try:
             response = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                self._crash_message(f"malformed worker response: {raw!r}")
+            raise self._crash_error(
+                "worker protocol error",
+                f"malformed worker response: {raw!r}",
             ) from exc
         if not isinstance(response, dict):
-            raise RuntimeError(
-                self._crash_message(f"unexpected worker response: {response!r}")
+            raise self._crash_error(
+                "worker protocol error",
+                f"unexpected worker response: {response!r}",
             )
         return response
 
@@ -106,7 +193,7 @@ class _PyAVWorker:
         if os.name != "posix":
             raw = stdout.readline()
             if not raw:
-                raise RuntimeError(self._crash_message("unexpected EOF"))
+                raise self._crash_error("worker eof", "unexpected EOF")
             return raw
 
         fd = stdout.fileno()
@@ -117,27 +204,40 @@ class _PyAVWorker:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not selector.select(remaining):
-                    raise TimeoutError(
-                        self._crash_message(f"timed out after {timeout:.1f}s")
+                    raise self._crash_error(
+                        "worker timeout",
+                        f"timed out after {timeout:.1f}s",
+                        timeout=True,
                     )
                 chunk = os.read(fd, 4096)
                 if not chunk:
-                    raise RuntimeError(self._crash_message("unexpected EOF"))
+                    raise self._crash_error("worker eof", "unexpected EOF")
                 buf.extend(chunk)
                 newline = buf.find(b"\n")
                 if newline != -1:
                     return bytes(buf[: newline + 1])
 
-    def _crash_message(self, reason: str) -> str:
+    def _crash_error(
+        self,
+        kind: str,
+        reason: str,
+        *,
+        err_no: int | None = None,
+        timeout: bool = False,
+    ) -> PyAVEncodeError | PyAVTimeoutError:
         if self.process.poll() is None:
             with suppress(subprocess.TimeoutExpired):
                 self.process.wait(timeout=0.2)
         self._stderr_thread.join(timeout=0.2)
-        detail = f"PyAV worker {reason} (returncode={self.process.returncode})"
-        stderr = "\n".join(self._stderr_lines)
+        rc = self.process.returncode
+        category = f"{kind}, returncode={rc}"
+        detail = f"PyAV worker {reason} (returncode={rc})"
+        stderr = "\n".join(self._stderr_lines.copy())
         if stderr:
             detail = f"{detail}: {stderr}"
-        return detail
+        if timeout:
+            return PyAVTimeoutError(detail, category=category, detail=detail)
+        return PyAVEncodeError(detail, category=category, err_no=err_no, detail=detail)
 
     def close(self, *, force: bool = False) -> None:
         if self.process.stdin is not None:
@@ -267,6 +367,22 @@ def _copy_frames_to_shm(
         del view
 
 
+def _create_shared_memory(size: int) -> shared_memory.SharedMemory:
+    shm = shared_memory.SharedMemory(create=True, size=size)
+    try:
+        if sys.platform == "linux":
+            # SharedMemory only ftruncates; reserve tmpfs pages up front so
+            # /dev/shm exhaustion raises OSError (ENOSPC) instead of SIGBUS.
+            os.posix_fallocate(shm._fd, 0, shm.size)
+    except BaseException:
+        with suppress(OSError):
+            shm.close()
+        with suppress(FileNotFoundError, OSError):
+            shm.unlink()
+        raise
+    return shm
+
+
 def _send_checked(worker: _PyAVWorker, payload: dict, *, timeout: float) -> dict:
     try:
         response = worker.request(payload, timeout=timeout)
@@ -275,7 +391,14 @@ def _send_checked(worker: _PyAVWorker, payload: dict, *, timeout: float) -> dict
         raise
     if not response.get("ok"):
         error = response.get("error", "unknown worker error")
-        raise RuntimeError(f"PyAV video encoding failed: {error}")
+        error_type = response.get("error_type", "RuntimeError")
+        err_no = response.get("errno")
+        raise PyAVEncodeError(
+            f"PyAV video encoding failed: {error}",
+            category=str(error_type),
+            err_no=err_no if isinstance(err_no, int) else None,
+            detail=str(error),
+        )
     return response
 
 
@@ -300,9 +423,17 @@ def _encode_via_worker(
                 timeout=_ENCODE_TIMEOUT_SECONDS,
             )
             session_open = True
-            warning = begin_resp.get("warning")
-            if warning:
-                logger.warning("%s", warning)
+            audio_warning = begin_resp.get("audio_warning")
+            if isinstance(audio_warning, dict):
+                err_no = audio_warning.get("errno")
+                _log_redacted_warning(
+                    logger,
+                    "Failed to encode MP4 audio, saving silent video",
+                    "",
+                    category=str(audio_warning.get("error_type", "RuntimeError")),
+                    err_no=err_no if isinstance(err_no, int) else None,
+                    detail=audio_warning.get("detail"),
+                )
 
             for start in range(0, len(arrays), chunk_frames):
                 count = min(chunk_frames, len(arrays) - start)
@@ -363,7 +494,13 @@ def save_video_pyav(
 
     audio_arr, selected_sr = _prepare_audio(audio, audio_sample_rate)
     frame_bytes = arrays[0].nbytes
-    chunk_frames = min(len(arrays), max(1, _MAX_SHM_FRAMES_BYTES // frame_bytes))
+    if frame_bytes > _MAX_SHM_FRAMES_BYTES:
+        raise OSError(
+            errno.ENOSPC,
+            f"single video frame ({frame_bytes} bytes) exceeds PyAV "
+            f"shared-memory limit ({_MAX_SHM_FRAMES_BYTES} bytes)",
+        )
+    chunk_frames = min(len(arrays), _MAX_SHM_FRAMES_BYTES // frame_bytes)
     audio_bytes = audio_arr.nbytes if audio_arr is not None else 0
     shm_size = max(chunk_frames * frame_bytes, audio_bytes)
 
@@ -374,7 +511,7 @@ def save_video_pyav(
         f".{filename}.pyav.{os.getpid()}.{uuid.uuid4().hex}.tmp.mp4",
     )
 
-    shm = shared_memory.SharedMemory(create=True, size=shm_size)
+    shm = _create_shared_memory(shm_size)
     try:
         _encode_via_worker(
             shm=shm,
@@ -397,6 +534,7 @@ def save_video_pyav(
                 "conversion_threads": min(
                     _MAX_CONVERSION_THREADS, available_cpu_count()
                 ),
+                "max_pending_frames": _MAX_PENDING_FRAMES,
                 "audio_shape": (
                     list(audio_arr.shape) if audio_arr is not None else None
                 ),

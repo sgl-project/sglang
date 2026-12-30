@@ -281,6 +281,7 @@ def _save_video_output(
         and os.path.splitext(save_file_path)[1].lower() == ".mp4"
     ):
         from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import (
+            log_pyav_fallback_warning,
             save_video_pyav,
         )
 
@@ -307,10 +308,7 @@ def _save_video_output(
             )
             return
         except Exception as exc:
-            video_encoder._remove_quietly(save_file_path)
-            logger.warning(
-                "PyAV video encoding failed (%s); falling back to ffmpeg", exc
-            )
+            log_pyav_fallback_warning(logger, exc)
 
     saved_with_audio = video_encoder._try_save_video_with_audio(
         save_file_path=save_file_path,

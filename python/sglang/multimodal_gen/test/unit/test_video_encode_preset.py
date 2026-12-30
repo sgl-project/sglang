@@ -7,6 +7,7 @@ catches the failure this guards against -- the preset never being passed, and
 ffmpeg silently applying its own default.
 """
 
+import errno
 import importlib.util
 import json
 import logging
@@ -15,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from multiprocessing import shared_memory
 from pathlib import Path
 
 import numpy as np
@@ -481,9 +483,14 @@ def test_pyav_preserves_frame_order_and_resampled_audio_parity(
     assert abs(peak_hz - tone_hz) < 15.0
 
 
-def test_pyav_audio_failure_saves_silent_video(tmp_path, monkeypatch, caplog):
-    """Non-finite audio must fall back to a silent PyAV video rather than failing."""
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_pyav_audio_failure_saves_silent_video(
+    tmp_path, monkeypatch, caplog, diagnostics
+):
+    """Non-finite audio must fall back to a silent PyAV video and redact
+    exception details unless SGLANG_DIFFUSION_CI_DIAGNOSTICS is enabled."""
     av = pytest.importorskip("av")
+    monkeypatch.setenv("SGLANG_DIFFUSION_CI_DIAGNOSTICS", "1" if diagnostics else "0")
     monkeypatch.setattr(
         x264,
         "save_video_ffmpeg",
@@ -503,9 +510,139 @@ def test_pyav_audio_failure_saves_silent_video(tmp_path, monkeypatch, caplog):
         )
 
     assert "saving silent video" in caplog.text
+    assert "ValueError" in caplog.text
+    assert ("non-finite" in caplog.text) is diagnostics
     with av.open(str(saved)) as container:
         assert sum(1 for _ in container.decode(video=0)) == 4
         assert len(container.streams.audio) == 0
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize("mode", ["fallocate_enospc", "frame_exceeds_cap"])
+def test_pyav_low_shm_falls_back_to_ffmpeg(tmp_path, monkeypatch, caplog, mode):
+    """Low /dev/shm (fallocate ENOSPC) or a single frame above the shm cap must
+    clean up any segment before writing to it and fall back cleanly to ffmpeg."""
+    pytest.importorskip("av")
+    frames = [np.full((SIZE, SIZE, 3), 64, dtype=np.uint8) for _ in range(4)]
+    saved = tmp_path / f"{mode}.mp4"
+    created_names: list[str] = []
+    fallocate_calls: list[tuple[int, int, int]] = []
+
+    if mode == "fallocate_enospc":
+        real_shm = shared_memory.SharedMemory
+
+        def tracked_shm(*args, **kwargs):
+            shm = real_shm(*args, **kwargs)
+            created_names.append(shm.name)
+            return shm
+
+        def fail_fallocate(fd, offset, length):
+            fallocate_calls.append((fd, offset, length))
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(pyav_video_encoder.sys, "platform", "linux")
+        monkeypatch.setattr(
+            pyav_video_encoder.shared_memory, "SharedMemory", tracked_shm
+        )
+        monkeypatch.setattr(os, "posix_fallocate", fail_fallocate, raising=False)
+        monkeypatch.setattr(
+            pyav_video_encoder,
+            "_copy_frames_to_shm",
+            lambda *_args, **_kwargs: pytest.fail(
+                "shm mapping must not be touched after fallocate failure"
+            ),
+        )
+    else:
+        monkeypatch.setattr(
+            pyav_video_encoder, "_MAX_SHM_FRAMES_BYTES", frames[0].nbytes - 1
+        )
+        monkeypatch.setattr(
+            pyav_video_encoder.shared_memory,
+            "SharedMemory",
+            lambda *_args, **_kwargs: pytest.fail(
+                "oversized single frame must not allocate shared memory"
+            ),
+        )
+
+    with caplog.at_level(logging.WARNING, logger=output_utils.logger.name):
+        save_materialized_output(
+            MaterializedOutput(sample=None, frames=frames, fps=FPS),
+            DataType.VIDEO,
+            str(saved),
+            x264_preset="ultrafast",
+        )
+
+    assert "OSError, errno=ENOSPC" in caplog.text
+    assert "falling back to ffmpeg" in caplog.text
+    assert saved.is_file() and _x264_options(saved)
+    if mode == "fallocate_enospc":
+        assert len(fallocate_calls) == 1
+        assert fallocate_calls[0][1] == 0
+        assert fallocate_calls[0][2] >= frames[0].nbytes * len(frames)
+        assert len(created_names) == 1
+        with pytest.raises(FileNotFoundError):
+            real_shm(name=created_names[0], create=False)
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="uses POSIX worker script and os.replace"
+)
+@pytest.mark.parametrize("diagnostics", [False, True])
+@pytest.mark.parametrize("failure_kind", ["os_replace_path", "worker_stderr"])
+def test_pyav_fallback_warning_redacts_private_details(
+    tmp_path, monkeypatch, caplog, diagnostics, failure_kind
+):
+    """Fallback warnings must hide path-bearing os.replace errors and worker
+    stderr unless SGLANG_DIFFUSION_CI_DIAGNOSTICS is enabled."""
+    pytest.importorskip("av")
+    monkeypatch.setenv("SGLANG_DIFFUSION_CI_DIAGNOSTICS", "1" if diagnostics else "0")
+    frames = [np.full((SIZE, SIZE, 3), 32, dtype=np.uint8) for _ in range(2)]
+    ffmpeg_calls = []
+
+    def fake_ffmpeg(path, *_args, **_kwargs):
+        ffmpeg_calls.append(path)
+
+    monkeypatch.setattr(x264, "save_video_ffmpeg", fake_ffmpeg)
+
+    if failure_kind == "os_replace_path":
+        secret_token = "private_tenant_dir"
+        output_path = tmp_path / secret_token / "clip.mp4"
+        # Replacing a non-empty directory fails os.replace with IsADirectoryError
+        # whose message contains both the sibling temp path and output_path.
+        output_path.mkdir(parents=True)
+        (output_path / "keep").write_bytes(b"x")
+        expected_summary = "IsADirectoryError, errno=EISDIR"
+    else:
+        secret_token = "private_stderr_path"
+        output_path = tmp_path / "stderr_crash.mp4"
+        wrapper = tmp_path / "failing_pyav_worker.py"
+        wrapper.write_text(
+            "import sys\n"
+            "sys.stdin.readline()\n"
+            f"sys.stderr.write('/var/data/{secret_token}/clip.mp4: fatal\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(1)\n"
+        )
+        pyav_video_encoder._shutdown_worker()
+        monkeypatch.setattr(pyav_video_encoder, "_WORKER_SCRIPT", str(wrapper))
+        expected_summary = "worker eof, returncode=1"
+
+    try:
+        with caplog.at_level(logging.WARNING, logger=output_utils.logger.name):
+            save_materialized_output(
+                MaterializedOutput(sample=None, frames=frames, fps=FPS),
+                DataType.VIDEO,
+                str(output_path),
+                x264_preset="ultrafast",
+            )
+    finally:
+        if failure_kind == "worker_stderr":
+            pyav_video_encoder._shutdown_worker()
+
+    assert ffmpeg_calls == [str(output_path)]
+    assert "falling back to ffmpeg" in caplog.text
+    assert expected_summary in caplog.text
+    assert (secret_token in caplog.text) is diagnostics
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")

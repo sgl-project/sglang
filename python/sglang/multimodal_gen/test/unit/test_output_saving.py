@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import io
 import logging
@@ -74,15 +75,17 @@ def test_video_encoder_selection(tmp_path, monkeypatch, use_pyav, with_audio):
         assert ("audio_path" in kwargs) == with_audio
 
 
-@pytest.mark.parametrize("failure_mode", ["missing_av", "partial_error"])
-def test_pyav_failure_cleans_partial_file_and_falls_back_to_ffmpeg(
-    tmp_path, monkeypatch, caplog, failure_mode
+@pytest.mark.parametrize("diagnostics", [False, True])
+@pytest.mark.parametrize("failure_mode", ["missing_av", "path_error"])
+def test_pyav_failure_falls_back_to_ffmpeg_and_redacts_paths(
+    tmp_path, monkeypatch, caplog, diagnostics, failure_mode
 ):
-    """If av is missing or save_video_pyav fails after writing partial output,
-    save_materialized_output must remove the partial file, warn, and fall back to ffmpeg."""
+    """PyAV fallback must warn with a safe category, gate path-bearing details
+    behind SGLANG_DIFFUSION_CI_DIAGNOSTICS, and save via ffmpeg."""
     from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
 
-    output_path = tmp_path / "fallback.mp4"
+    monkeypatch.setenv("SGLANG_DIFFUSION_CI_DIAGNOSTICS", "1" if diagnostics else "0")
+    output_path = tmp_path / "private_tenant_dir" / "fallback.mp4"
     ffmpeg_calls = []
 
     if failure_mode == "missing_av":
@@ -96,15 +99,18 @@ def test_pyav_failure_cleans_partial_file_and_falls_back_to_ffmpeg(
         )
     else:
 
-        def fail_with_partial(path, *_args, **_kwargs):
-            with open(path, "wb") as f:
-                f.write(b"corrupt-partial-mp4")
-            raise RuntimeError("simulated pyav crash")
+        def fail_with_path(path, *_args, **_kwargs):
+            raise PermissionError(
+                errno.EACCES,
+                "Permission denied",
+                f"{path}.pyav.tmp.mp4",
+                None,
+                path,
+            )
 
-        monkeypatch.setattr(pyav_video_encoder, "save_video_pyav", fail_with_partial)
+        monkeypatch.setattr(pyav_video_encoder, "save_video_pyav", fail_with_path)
 
     def ffmpeg_save(path, *_args, **kwargs):
-        assert not output_path.exists(), "partial PyAV output must be removed first"
         with open(path, "wb") as f:
             f.write(b"ffmpeg-output")
         ffmpeg_calls.append(kwargs)
@@ -123,6 +129,31 @@ def test_pyav_failure_cleans_partial_file_and_falls_back_to_ffmpeg(
     assert len(ffmpeg_calls) == 1
     assert output_path.read_bytes() == b"ffmpeg-output"
     assert "falling back to ffmpeg" in caplog.text
+    if failure_mode == "missing_av":
+        assert "ImportError" in caplog.text
+    else:
+        assert "PermissionError, errno=EACCES" in caplog.text
+        assert ("private_tenant_dir" in caplog.text) is diagnostics
+
+
+def test_pyav_failed_overwrite_preserves_existing_file(tmp_path):
+    """A failed replacement save must not delete a pre-existing MP4."""
+    output_path = tmp_path / "existing.mp4"
+    original = b"existing-mp4-bytes"
+    output_path.write_bytes(original)
+    materialized = MaterializedOutput(sample=None, frames=[_rgb_frame()], fps=24)
+
+    with pytest.raises(ValueError, match="video quality must be between 1 and 10"):
+        save_materialized_output(
+            materialized,
+            DataType.VIDEO,
+            str(output_path),
+            output_compression=0,
+            x264_preset="ultrafast",
+        )
+
+    assert output_path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [output_path]
 
 
 def _rgb_frame() -> np.ndarray:

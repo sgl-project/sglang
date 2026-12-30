@@ -31,9 +31,6 @@ import numpy as np
 from av.codec import Codec
 from av.video.reformatter import VideoReformatter
 
-_MAX_CONVERSION_THREADS = 8
-_MAX_PENDING_FRAMES = 16
-
 
 class _FrameThreadState(threading.local):
     def __init__(self) -> None:
@@ -73,7 +70,7 @@ def _open_shared_memory(name: str) -> shared_memory.SharedMemory:
 
 def _get_frame_executor(max_workers: int) -> ThreadPoolExecutor:
     global _executor, _executor_workers
-    workers = max(1, min(_MAX_CONVERSION_THREADS, max_workers))
+    workers = max(1, max_workers)
     if _executor is not None and _executor_workers != workers:
         _executor.shutdown(wait=True)
         _executor = None
@@ -104,14 +101,16 @@ def _iter_prepared_frames(
     width: int,
     height: int,
     executor: ThreadPoolExecutor,
+    max_pending_frames: int,
 ):
     pending: deque = deque()
+    limit = max(1, max_pending_frames)
     try:
         for index in range(frames_view.shape[0]):
             pending.append(
                 executor.submit(_prepare_frame, frames_view[index], width, height)
             )
-            if len(pending) == _MAX_PENDING_FRAMES:
+            if len(pending) == limit:
                 yield pending.popleft().result()
         while pending:
             yield pending.popleft().result()
@@ -195,6 +194,14 @@ def _open_output_container(
         raise
 
 
+def _error_payload(exc: Exception) -> dict:
+    return {
+        "error_type": type(exc).__name__,
+        "errno": exc.errno if isinstance(exc, OSError) else None,
+        "detail": str(exc),
+    }
+
+
 class _EncodeSession:
     def __init__(
         self,
@@ -209,6 +216,7 @@ class _EncodeSession:
         output_height: int,
         time_base: Fraction,
         executor: ThreadPoolExecutor,
+        max_pending_frames: int,
     ) -> None:
         self.shm: shared_memory.SharedMemory | None = shm
         self.container = container
@@ -220,6 +228,7 @@ class _EncodeSession:
         self.output_height = output_height
         self.time_base = time_base
         self.executor = executor
+        self.max_pending_frames = max(1, max_pending_frames)
         self.frame_index = 0
 
     def encode_chunk(self, count: int) -> None:
@@ -231,7 +240,11 @@ class _EncodeSession:
         try:
             with closing(
                 _iter_prepared_frames(
-                    view, self.output_width, self.output_height, self.executor
+                    view,
+                    self.output_width,
+                    self.output_height,
+                    self.executor,
+                    self.max_pending_frames,
                 )
             ) as prepared:
                 for frame in prepared:
@@ -277,7 +290,7 @@ class _EncodeSession:
                 shm.close()
 
 
-def _begin_session(msg: dict) -> tuple[_EncodeSession, str | None]:
+def _begin_session(msg: dict) -> tuple[_EncodeSession, dict | None]:
     shm = _open_shared_memory(msg["shm_name"])
     temp_file_path = msg["temp_file_path"]
     output_width = int(msg["output_width"])
@@ -287,9 +300,10 @@ def _begin_session(msg: dict) -> tuple[_EncodeSession, str | None]:
     crf = msg["crf"]
     x264_threads = int(msg["x264_threads"])
     executor = _get_frame_executor(int(msg["conversion_threads"]))
+    max_pending_frames = int(msg["max_pending_frames"])
     audio_shape = msg.get("audio_shape")
     audio_sample_rate = msg.get("audio_sample_rate")
-    audio_warning: str | None = None
+    audio_warning: dict | None = None
 
     container = None
     try:
@@ -312,9 +326,7 @@ def _begin_session(msg: dict) -> tuple[_EncodeSession, str | None]:
                         container, shm, tuple(audio_shape), int(audio_sample_rate)
                     )
                 except Exception as exc:
-                    audio_warning = (
-                        f"Failed to encode MP4 audio, saving silent video: {exc}"
-                    )
+                    audio_warning = _error_payload(exc)
                     with suppress(av.FFmpegError, OSError):
                         container.close()
                     container = None
@@ -344,6 +356,7 @@ def _begin_session(msg: dict) -> tuple[_EncodeSession, str | None]:
         output_height=output_height,
         time_base=1 / rate,
         executor=executor,
+        max_pending_frames=max_pending_frames,
     )
     return session, audio_warning
 
@@ -362,10 +375,10 @@ def _serve(proto_out) -> None:
                     if session is not None:
                         session.abort()
                         session = None
-                    session, warning = _begin_session(msg)
+                    session, audio_warning = _begin_session(msg)
                     response = {"ok": True}
-                    if warning is not None:
-                        response["warning"] = warning
+                    if audio_warning is not None:
+                        response["audio_warning"] = audio_warning
                 elif cmd == "frames":
                     if session is None:
                         raise RuntimeError("PyAV worker received frames without begin")
@@ -393,7 +406,11 @@ def _serve(proto_out) -> None:
                 if session is not None:
                     session.abort()
                     session = None
-                response = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                response = {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    **_error_payload(exc),
+                }
 
             proto_out.write((json.dumps(response) + "\n").encode("utf-8"))
             proto_out.flush()
