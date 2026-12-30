@@ -489,9 +489,15 @@ class StreamReader:
 class StreamDestinations:
     """The tensors of the stream, allocated and completed in stream order."""
 
-    def __init__(self, tensors: list[StreamTensor], device: torch.device):
+    def __init__(
+        self,
+        tensors: list[StreamTensor],
+        device: torch.device,
+        destination: Callable[[str], torch.Tensor | None] | None = None,
+    ):
         self.tensors = tensors
         self.device = device
+        self.destination = destination
         self.allocated_count = 0
         # allocated, with bytes that no read or window has covered yet
         self.uncovered: deque[tuple[StreamTensor, torch.Tensor]] = deque()
@@ -511,9 +517,13 @@ class StreamDestinations:
 
     def allocate_next(self) -> tuple[StreamTensor, torch.Tensor]:
         tensor = self.tensors[self.allocated_count]
-        weight = torch.empty(
-            tensor.end - tensor.begin, dtype=torch.uint8, device=self.device
-        )
+        weight = self.destination(tensor.name) if self.destination else None
+        if weight is not None and weight.dtype == tensor.dtype:
+            weight = weight.view(-1).view(torch.uint8)
+        else:
+            weight = torch.empty(
+                tensor.end - tensor.begin, dtype=torch.uint8, device=self.device
+            )
         self.allocated_count += 1
         if weight.numel():
             self.uncovered.append((tensor, weight))
@@ -549,9 +559,10 @@ def read_into_tensors(
     tensors: list[StreamTensor],
     ranges: list[FileRange],
     reader: StreamReader,
+    destination: Callable[[str], torch.Tensor | None] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Read the stream straight into its tensors, without a staging buffer on the GPU."""
-    destinations = StreamDestinations(tensors, reader.device)
+    destinations = StreamDestinations(tensors, reader.device, destination)
     reads = deque(plan_reads(ranges, 0, tensors[-1].end if tensors else 0))
     queued: deque[ReadRequest] = deque()
     without_targets: deque[ReadRequest] = deque()
@@ -761,6 +772,7 @@ def stage_safetensors_on_gpu(
     *,
     key_filter: Callable[[str], bool] | None = None,
     target_dtype: Callable[[str], torch.dtype | None] | None = None,
+    destination: Callable[[str], torch.Tensor | None] | None = None,
     num_threads: int = DEFAULT_NUM_THREADS,
     direct_io: DirectIoMode = "auto",
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -779,6 +791,11 @@ def stage_safetensors_on_gpu(
     try:
         with checkpoint_metadata_check(device, group):
             headers = [read_safetensors_header(path) for path in hf_weights_files]
+            if destination is not None:
+
+                def target_dtype(name: str) -> torch.dtype | None:
+                    return getattr(destination(name), "dtype", None)
+
             tensors, ranges = plan_stream(headers, key_filter, target_dtype)
             for path in hf_weights_files:
                 use_direct_io = direct_io == "always" or (
@@ -813,7 +830,7 @@ def stage_safetensors_on_gpu(
         if group is not None:
             yield from read_through_windows(tensors, ranges, reader, window, group)
         else:
-            yield from read_into_tensors(tensors, ranges, reader)
+            yield from read_into_tensors(tensors, ranges, reader, destination)
     finally:
         if reader is not None:
             reader.close()
@@ -854,9 +871,14 @@ class ParallelSafetensorsReader:
         show_progress: bool = True,
         load_group: dist.ProcessGroup | None = None,
         target_dtype: Callable[[str], torch.dtype | None] | None = None,
+        destination: Callable[[str], torch.Tensor | None] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         if to_cpu or torch.device(device).type != "cuda":
             raise ValueError(f"{self.name} stages on the GPU; got device {device}")
         yield from stage_safetensors_on_gpu(
-            files, load_group, key_filter=key_filter, target_dtype=target_dtype
+            files,
+            load_group,
+            key_filter=key_filter,
+            target_dtype=target_dtype,
+            destination=destination,
         )

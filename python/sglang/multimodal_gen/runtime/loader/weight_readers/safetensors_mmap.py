@@ -50,6 +50,7 @@ class SafetensorsMmapReader:
         show_progress: bool = True,
         load_group: dist.ProcessGroup | None = None,
         target_dtype: Callable[[str], torch.dtype | None] | None = None,
+        destination: Callable[[str], torch.Tensor | None] | None = None,
     ) -> Iterator[tuple[str, torch.Tensor]]:
         for path in tqdm(
             files,

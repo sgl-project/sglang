@@ -365,6 +365,23 @@ class TestParallelSafetensorsParity(CustomTestCase):
                 if direct_io == "never":
                     self.assertEqual(sum(read_bytes), self.kept_bytes(keep))
 
+    def test_converted_tensors_fill_their_destination(self):
+        """A tensor of a dtype that the reader keeps must not be written into memory of
+        another dtype."""
+        destinations = {
+            name: torch.empty(tensor.shape, dtype=torch.bfloat16, device="cuda")
+            for name, tensor in self.expected.items()
+        }
+        loaded = dict(
+            stage_safetensors_on_gpu(self.files, None, destination=destinations.get)
+        )
+        self.assert_matches_safetensors(loaded, float_dtype=torch.bfloat16)
+        for name, tensor in loaded.items():
+            self.assertEqual(
+                tensor.data_ptr() == destinations[name].data_ptr(),
+                self.expected[name].is_floating_point(),
+            )
+
     def test_ranks_split_a_filtered_read(self):
         """Ranks must cut their shares from the same kept bytes, each reading its share
         once. Ranks whose filters differ cannot share and read their own."""

@@ -52,6 +52,7 @@ def checkpoint_weights_iterator(
     to_cpu: bool = True,
     key_filter: Callable[[str], bool] | None = None,
     index_file: str = _DEFAULT_SAFETENSORS_INDEX,
+    destination: Callable[[str], torch.Tensor | None] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Read a materialized component checkpoint, preferring indexed safetensors."""
     files = _list_safetensors_files(
@@ -59,7 +60,7 @@ def checkpoint_weights_iterator(
     )
     if files:
         yield from safetensors_weights_iterator(
-            files, to_cpu=to_cpu, key_filter=key_filter
+            files, to_cpu=to_cpu, key_filter=key_filter, destination=destination
         )
         return
     if os.path.isfile(model_path):
@@ -240,12 +241,14 @@ def safetensors_weights_iterator(
     weight_load_plan: WeightLoadPlan | None = None,
     load_group: torch.distributed.ProcessGroup | None = None,
     target_dtype: Callable[[str], torch.dtype | None] | None = None,
+    destination: Callable[[str], torch.Tensor | None] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
     `load_group` names ranks that all load these files now; a reader may split the
     reads across them. `target_dtype` maps a checkpoint name to the dtype its
-    parameter has. A reader may convert to it while loading.
+    parameter has. A reader may convert to it while loading. `destination` maps it to
+    the memory it is copied to. A reader may write the tensor there.
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -304,6 +307,7 @@ def safetensors_weights_iterator(
         show_progress=enable_tqdm,
         load_group=load_group,
         target_dtype=target_dtype,
+        destination=destination,
     )
 
 

@@ -9,6 +9,7 @@ from torch import nn
 from transformers import AutoConfig, PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models import EncoderConfig
 from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
@@ -77,11 +78,15 @@ from sglang.multimodal_gen.runtime.loader.quantization import (
     resolve_comfy_checkpoint_quantization,
 )
 from sglang.multimodal_gen.runtime.loader.utils import (
+    _list_safetensors_files,
     checkpoint_bytes,
     get_param_names_mapping,
     initialize_model,
     keep_checkpoint_mapped,
     set_default_torch_dtype,
+)
+from sglang.multimodal_gen.runtime.loader.weight_destinations import (
+    record_destinations,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
@@ -604,11 +609,24 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 ".comfy_quant"
             ) and model.should_materialize_checkpoint_weight(name)
 
+        destinations = {}
+        if not to_cpu and envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS:
+            destinations = record_destinations(
+                model.load_weights,
+                _list_safetensors_files(
+                    model_path,
+                    index_file=SAFE_WEIGHTS_INDEX_NAME,
+                    key_filter=include_checkpoint_weight,
+                ),
+                include_checkpoint_weight,
+                torch.get_default_dtype(),
+            )
         yield from checkpoint_weights_iterator(
             model_path,
             to_cpu=to_cpu,
             key_filter=include_checkpoint_weight,
             index_file=SAFE_WEIGHTS_INDEX_NAME,
+            destination=destinations.get,
         )
 
     def load_customized(
@@ -864,6 +882,15 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             if keep_mapping:
                 model._keep_checkpoint_mapping = True
 
+            if direct_gpu_weight_loading and encoder_tp_group.world_size > 1:
+                # a mapped file lets each rank read only its own slices
+                logger.info(
+                    "Loading %r through host memory, since its weights are split "
+                    "across %d GPUs",
+                    component_name,
+                    encoder_tp_group.world_size,
+                )
+                direct_gpu_weight_loading = False
             weights_to_load = {name for name, _ in model.named_parameters()}
             if isinstance(quant_config, GGUFConfig):
                 checkpoint_weights = gguf_weights_iterator(
