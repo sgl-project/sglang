@@ -393,10 +393,14 @@ class TestReceiverControlMessages(CustomTestCase):
         self.assertNotIn("prefill:8998", mgr.prefill_info_table)
 
     def test_a_bound_rebootstrap_keeps_its_own_route(self):
-        """A timeout at the same address expires the shared /route answer. A
-        request already bound to that address still has to reach its prefill,
-        so the receiver's own copy answers first."""
+        """A timeout or a replacement at the same address rewrites the shared
+        /route answer. A request already bound to that address still has to
+        reach the prefill it bootstrapped under, so its own copy decides."""
         mgr = _manager()
+        # A replacement prefill has already registered at this address.
+        mgr.prefill_info_table["prefill:8998"] = SimpleNamespace(
+            prefill_http_port=30001
+        )
         receiver = SimpleNamespace(
             bootstrap_addr="prefill:8998",
             prefill_info=SimpleNamespace(prefill_http_port=30000),
@@ -405,16 +409,6 @@ class TestReceiverControlMessages(CustomTestCase):
         self.assertEqual(
             CommonKVManager._resolve_rebootstrap_prefill_url(mgr, receiver),
             "http://prefill:30000",
-        )
-
-        # Without one of its own it still falls back to the table.
-        receiver.prefill_info = None
-        mgr.prefill_info_table["prefill:8998"] = SimpleNamespace(
-            prefill_http_port=30001
-        )
-        self.assertEqual(
-            CommonKVManager._resolve_rebootstrap_prefill_url(mgr, receiver),
-            "http://prefill:30001",
         )
 
     def test_a_failed_room_skips_the_rebootstrap_post(self):

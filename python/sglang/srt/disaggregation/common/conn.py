@@ -2053,12 +2053,10 @@ class CommonKVManager(BaseKVManager):
         registration. Combining them yields ``http://{host}:{prefill_http_port}``
         with no router-injected ``pd_rebootstrap_prefill_url``.
         """
-        # The receiver's own answer before the table's: a timeout elsewhere at
-        # this address can expire the shared entry while this request is still
-        # bound to the route it bootstrapped under.
-        prefill_info = kv_receiver.prefill_info or self.prefill_info_table.get(
-            kv_receiver.bootstrap_addr
-        )
+        # The receiver's own answer, bound in init() before any policy can get
+        # here: a timeout or a replacement elsewhere at this address must not
+        # move a request that is already talking to one prefill.
+        prefill_info = kv_receiver.prefill_info
         if prefill_info is None or prefill_info.prefill_http_port is None:
             return None
         host = NetworkAddress.parse(kv_receiver.bootstrap_addr).host
