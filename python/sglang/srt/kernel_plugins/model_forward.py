@@ -18,6 +18,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     _model_disable_reasons,
     _requirement_reasons,
     _tokens_per_request,
+    check_build,
     deadline_s,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
@@ -50,6 +51,8 @@ def install_model_forward(
 
     def select():
         spec = load_selected_oot_megakernel(server_args)
+        if spec.prepare is not None:
+            raise ValueError(f"{spec.name} has a prepare hook, which would not run")
         # The spec's checks describe the target; its build validates the draft.
         if not is_draft:
             reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
@@ -71,12 +74,13 @@ def install_model_forward(
             # They capture the layer module, which would still run SGLang's layers.
             raise ValueError(f"prefill graphs require a prefill body from {spec.name}")
         deadline = deadline_s(get_device().watchdog_timeout)
-        return spec.build(
-            model, hf_config, BuildContext((), _tokens_per_request(), deadline)
-        )
+        return spec.build(model, hf_config, BuildContext(widths, tokens, deadline))
 
     spec = _on_every_rank(select)
+    tokens = _tokens_per_request()
+    widths = tuple(range(tokens, spec.max_rows + 1, tokens))
     built = _on_every_rank(build)
+    check_build(spec, built, widths)
     binding = _ModelForwardBinding()
     dispatch = _Dispatch(built=built, original=model.forward, binding=binding)
     if spec.prefill_graph and not is_draft:

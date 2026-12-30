@@ -71,7 +71,9 @@ The plugin registers a `MegakernelSpec` for each model architecture with
 `target="rocm"`. The launcher and workers must resolve the same registration.
 SGLang runs the spec's `register_hooks` before loading weights, then installs the
 target and the draft through the same path. If any tensor-parallel rank fails to
-load or build the provider, startup fails on all of them.
+load or build the provider, or the ranks build different widths or entries,
+startup fails on all of them. A spec with a `prepare` hook is refused, and so is
+`--use-ray`, whose workers do not load plugins.
 
 For breakable prefill graphs, a target sets `prefill_graph=True`, implements
 `SupportsPrefillBody` and calls its transformer module from the outer forward.
@@ -79,7 +81,9 @@ A provider that needs a different KV pool or attention backend changes SGLang's
 choice from `register_hooks`.
 
 A target can name a DSpark runtime to supply its own graph runners, and a draft
-can supply `draft_sampler`. SGLang still verifies and commits the drafts.
+can supply `draft_sampler`. SGLang verifies and commits the drafts as long as the
+runtime's `decode_round` returns `None`; a runtime that returns a result has done
+both itself.
 
 ### Out-of-tree platform selection
 

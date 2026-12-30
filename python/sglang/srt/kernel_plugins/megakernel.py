@@ -49,8 +49,12 @@ def select_oot_megakernel(server_args: ServerArgs) -> None:
     flag = "--enable-megakernel"
     if cfg.model_forward_backend is not None:
         flag = "--model-forward-backend"
-        if not current_platform.is_rocm() or cfg.enable_megakernel:
-            raise ValueError(f"{flag} requires ROCm without --enable-megakernel")
+        if cfg.model_forward_backend != "mono":
+            raise ValueError(f"{flag}: unknown backend {cfg.model_forward_backend!r}")
+        if not current_platform.is_rocm() or cfg.enable_megakernel or cfg.use_ray:
+            raise ValueError(
+                f"{flag} requires ROCm without --enable-megakernel or --use-ray"
+            )
     elif not cfg.enable_megakernel or current_platform.is_cuda():
         return
     elif not (

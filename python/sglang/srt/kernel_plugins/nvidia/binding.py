@@ -1555,26 +1555,7 @@ def _install_spec(
     model.__dict__["_megakernel"] = _InstalledMegakernel(
         built=built, binding=binding, prepare=spec.prepare, tensor_entry=tensor_entry
     )
-    # Different widths would leave ranks waiting in different collectives, and
-    # different entries would run different code around them.
-    megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
-    entries = _offered_entries(built)
-    megakernel_agree(entries, what=f"entries {spec.name} offers")
-    variants = _offered_graph_variants(built)
-    megakernel_agree(
-        sorted((runner, tuple(v.capture_labels)) for runner, v in variants.items()),
-        what=f"graph variants {spec.name} offers",
-    )
-    _refuse(
-        [
-            f"graph_variants names {runner!r}, not a runner of "
-            f"{list(GRAPH_VARIANT_RUNNERS)}"
-            for runner in sorted(variants)
-            if runner not in GRAPH_VARIANT_RUNNERS
-        ]
-    )
-    if spec.max_rows > 0 and not built.widths:
-        _refuse([f"{spec.name} built no width of {list(context.widths)}"])
+    check_build(spec, built, context.widths)
     # Captured kernels keep state derived from the weights that updates cannot refresh.
     model._derived_weight_cache_error = (
         f"Online weight updates are not supported with {FLAG} ({spec.name})"
@@ -1583,6 +1564,7 @@ def _install_spec(
     used_mib = (free_before - torch.cuda.mem_get_info()[0]) / 2**20
     if not built.widths:
         # A spec may cover no step while offering only draft-side entries.
+        entries = _offered_entries(built)
         if built.draft_sampler is not None:
             offers = "draft sampler"
         elif entries:
@@ -1613,6 +1595,31 @@ def _install_spec(
         _install_prefill_body(model, spec=spec, dispatch=dispatch)
     if _decode_graphs_enabled():
         capture_tail_hooks.append(_CaptureCheck(spec=spec, dispatch=dispatch))
+
+
+def check_build(
+    spec: MegakernelSpec, built: BuiltMegakernel, widths: tuple[int, ...]
+) -> None:
+    """Refuse a build that differs across TP ranks or covers none of ``widths``."""
+    # Different widths would leave ranks waiting in different collectives, and
+    # different entries would run different code around them.
+    megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
+    megakernel_agree(_offered_entries(built), what=f"entries {spec.name} offers")
+    variants = _offered_graph_variants(built)
+    megakernel_agree(
+        sorted((runner, tuple(v.capture_labels)) for runner, v in variants.items()),
+        what=f"graph variants {spec.name} offers",
+    )
+    _refuse(
+        [
+            f"graph_variants names {runner!r}, not a runner of "
+            f"{list(GRAPH_VARIANT_RUNNERS)}"
+            for runner in sorted(variants)
+            if runner not in GRAPH_VARIANT_RUNNERS
+        ]
+    )
+    if spec.max_rows > 0 and not built.widths:
+        _refuse([f"{spec.name} built no width of {list(widths)}"])
 
 
 def _installed(model: Optional[torch.nn.Module]) -> Optional[_InstalledMegakernel]:

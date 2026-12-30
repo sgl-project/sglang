@@ -122,6 +122,19 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "registration"):
                     megakernel.check_oot_megakernel_worker(child)
 
+    def test_a_named_forward_refuses_what_it_cannot_run(self):
+        self.register_provider()
+        for options, reason in (
+            ({"model_forward_backend": "auto"}, "unknown backend 'auto'"),
+            ({"model_forward_backend": "mono", "use_ray": True}, "--use-ray"),
+        ):
+            with (
+                self.subTest(options),
+                patch.object(self.platform, "is_rocm", return_value=True),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                self.select(enabled=False, **options)
+
     def test_disabled_flag_skips_selection_even_with_an_exact_registration(self):
         self.register_provider()
         with patch.object(self.platform, "get_megakernel_target") as get_target:

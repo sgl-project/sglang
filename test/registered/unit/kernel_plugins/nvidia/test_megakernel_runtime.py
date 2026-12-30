@@ -579,29 +579,64 @@ class _DSparkWorker:
 class TestModelForwardInstall(CustomTestCase):
     """--model-forward-backend must not leave part of the model on SGLang's forward."""
 
-    def _install(self, *, prefill_backend=None, gathered=lambda error: [error]):
+    def _install(self, *, prefill_backend=None, gathered=lambda x: [x], **spec):
         graphs = _fakes.default_cuda_graph_config()
         if prefill_backend is not None:
             graphs.prefill.backend = prefill_backend
-        args = server_args(model_forward_backend="mono", cuda_graph_config=graphs)
+        args = server_args(
+            model_forward_backend="mono",
+            cuda_graph_config=graphs,
+            speculative_algorithm=None,
+        )
         publish(args, role="test")
         self.addCleanup(reset_context)
-        spec = replace(SPEC, build=lambda *_: _fakes.FakeBuilt([4]))
+        spec = replace(SPEC, **spec)
         gpu = SimpleNamespace(multi_processor_count=160)
+        model = Lm()
         with (
             patch.object(
                 model_forward, "load_selected_oot_megakernel", return_value=spec
             ),
             patch.object(model_forward, "_gather_tp", side_effect=gathered),
+            patch.object(
+                binding, "_gather_tp", side_effect=lambda x, group=None: gathered(x)
+            ),
             patch.object(torch.cuda, "get_device_properties", return_value=gpu),
         ):
             binding.install_megakernel(
-                model=Lm(),
+                model=model,
                 hf_config=SimpleNamespace(architectures=[ARCH]),
                 capture_tail_hooks=[],
                 is_draft=False,
                 server_args=args,
             )
+        return model
+
+    def test_decode_runs_the_provider_at_the_widths_it_built(self):
+        model = self._install()
+        self.assertEqual(model.context.widths, tuple(range(1, SPEC.max_rows + 1)))
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            for rows, ran in ((4, "megakernel"), (5, "standard")):
+                step = batch(rows)
+                self.assertEqual(model.forward(step.input_ids, None, step), ran)
+
+    def test_a_build_that_differs_across_ranks_is_refused(self):
+        def build(*_):
+            built = _fakes.FakeBuilt([4])
+            built.draft_sampler = print
+            return built
+
+        def no_sampler_on_rank_1(value):
+            return [value, ()] if value == ("draft_sampler",) else [value]
+
+        with self.assertRaisesRegex(RuntimeError, "entries fake offers differ"):
+            self._install(build=build, gathered=no_sampler_on_rank_1)
+
+    def test_a_prepare_hook_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "prepare hook"):
+            self._install(prepare=print)
 
     def test_prefill_graphs_cannot_capture_sglangs_layers(self):
         with self.assertRaisesRegex(ValueError, "require a prefill body"):
