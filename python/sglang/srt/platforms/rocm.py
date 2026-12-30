@@ -23,7 +23,19 @@ class RocmDeviceMixin(CudaDeviceMixin):
 class RocmSRTPlatform(RocmDeviceMixin, SRTPlatform):
     """Default in-tree ROCm SRT platform."""
 
+    def get_megakernel_binding(self, server_args):
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.kernel_plugins.model_forward import ModelForwardBinding
+
+        if resolving_view(server_args).model_forward_backend is None:
+            return super().get_megakernel_binding(server_args)
+        return ModelForwardBinding()
+
+    def get_megakernel_target(self):
+        return self.device_name
+
     capabilities = PlatformCapabilities(
+        supports_megakernel=True,
         supports_triton=True,
         graph_capture=True,
         supports_decode_context_parallel=True,
