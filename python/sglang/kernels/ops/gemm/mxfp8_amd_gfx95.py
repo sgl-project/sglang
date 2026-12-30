@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
     MXFP8_VALUE_DTYPE,
     dequant_mxfp8_to_bf16,
@@ -133,6 +134,16 @@ def _run_mxfp8_linear_kernel(
     return out
 
 
+@replay_launches
+def _quantize_and_run_mxfp8_linear_kernel(
+    x: torch.Tensor, w: torch.Tensor, w_scale: torch.Tensor, out_dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # x_q and x_scale are returned so a replay allocates them: replayed launches may
+    # only touch inputs and returned outputs
+    x_q, x_scale = mxfp8_e4m3_quantize(x)
+    return _run_mxfp8_linear_kernel(x_q, x_scale, w, w_scale, out_dtype), x_q, x_scale
+
+
 def dot_scaled_mxfp8_blockscaled_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -170,8 +181,9 @@ def dot_scaled_mxfp8_blockscaled_linear(
     if k % 128 == 0:
         if input_scale is None:
             # Quantize the bf16/fp16 activations per token inside the path.
-            x_q, x_scale = mxfp8_e4m3_quantize(input_2d)
-            kernel_out_dtype = input_2d.dtype
+            out = _quantize_and_run_mxfp8_linear_kernel(
+                input_2d, weight, weight_scale, input_2d.dtype
+            )[0]
         else:
             # Activations already MXFP8-quantized by a fused upstream op.
             assert input_2d.dtype == MXFP8_VALUE_DTYPE, (
@@ -181,11 +193,9 @@ def dot_scaled_mxfp8_blockscaled_linear(
                 m,
                 k // 32,
             ), "input_scale must be UE8M0 uint8 [M, K//32]."
-            x_q, x_scale = input_2d, input_scale
-            kernel_out_dtype = output_dtype
-        out = _run_mxfp8_linear_kernel(
-            x_q, x_scale, weight, weight_scale, kernel_out_dtype
-        )
+            out = _run_mxfp8_linear_kernel(
+                input_2d, input_scale, weight, weight_scale, output_dtype
+            )
     else:
         # dot_scaled tiling needs K % 128 == 0; dequantize fallback otherwise.
         w_bf16 = dequant_mxfp8_to_bf16(weight, weight_scale)
