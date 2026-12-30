@@ -109,6 +109,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
     "channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
     "channel_rmsnorm_silu_nhwc_builders": "norm.channel_rmsnorm_silu_nhwc_jit",
+    "can_use_qwen21_rmsnorm_silu_npu": "norm.qwen_image21_rmsnorm_silu_npu_triton",
+    "qwen21_rmsnorm_silu_npu": "norm.qwen_image21_rmsnorm_silu_npu_triton",
     "is_channels_last_dense": "norm.channel_rmsnorm_silu_nhwc_jit",
     "bias_residual_add": "norm.bias_residual_add_jit",
     "bias_residual_add_builder": "norm.bias_residual_add_jit",
@@ -492,6 +494,11 @@ _register(
     "ltx2_pixel_norm_adaln_silu",
     KernelBackend.TRITON,
     spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+)
+_register(
+    "qwen21_rmsnorm_silu_npu",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.NPU}),
 )
 _register("wan_norm_silu_post", KernelBackend.JIT)
 _register(

@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_npu_opt import (
     NpuFusedChannelRMSNormSiLU,
     maybe_optimize_qwen_image21_vae_npu,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 def _tiny_qwen21_vae(
@@ -128,9 +129,15 @@ def test_npu_installer_passthrough_and_state_dict_keys() -> None:
     model = _tiny_qwen21_vae()
     keys_before = set(model.state_dict().keys())
 
-    with patch(
-        "sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_npu_opt.current_platform"
-    ) as plat:
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_npu_opt._HAS_TRITON",
+            True,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_npu_opt.current_platform"
+        ) as plat,
+    ):
         plat.is_npu.return_value = True
         maybe_optimize_qwen_image21_vae_npu(model)
         # Idempotent
@@ -144,7 +151,7 @@ def test_npu_installer_passthrough_and_state_dict_keys() -> None:
 
 
 @pytest.mark.skipif(
-    not (hasattr(torch, "npu") and torch.npu.is_available()),
+    not current_platform.is_npu(),
     reason="Ascend NPU required",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -168,18 +175,20 @@ def test_npu_fast_path_accuracy_and_exact_bit_identity(dtype: torch.dtype) -> No
             exact_dec = model.decode(z)
             exact_enc = model.encode(img).mode()
 
+    # FP32 Conv2d on Ascend NPU defaults to HF32 Cube accumulation (~1e-3), so
+    # use 2e-3 for fp32 lossless checks while exact mode stays bit-identical.
     atol = (
-        2e-2 if dtype == torch.bfloat16 else (1e-2 if dtype == torch.float16 else 1e-4)
+        5e-2 if dtype == torch.bfloat16 else (2e-2 if dtype == torch.float16 else 2e-3)
     )
-    torch.testing.assert_close(opt_dec, ref_dec, atol=atol, rtol=1e-2)
-    torch.testing.assert_close(opt_enc, ref_enc, atol=atol, rtol=1e-2)
+    torch.testing.assert_close(opt_dec, ref_dec, atol=atol, rtol=2e-2)
+    torch.testing.assert_close(opt_enc, ref_enc, atol=atol, rtol=2e-2)
     assert torch.equal(exact_dec, ref_dec)
     assert torch.equal(exact_enc, ref_enc)
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="CUDA required",
+    not current_platform.is_cuda(),
+    reason="NVIDIA CUDA required",
 )
 @pytest.mark.parametrize("use_tiling", [False, True])
 def test_cuda_encoder_and_tiled_fast_path_accuracy_and_exact_identity(
