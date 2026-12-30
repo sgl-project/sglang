@@ -164,6 +164,8 @@ Several norms look interchangeable and are not. Start here.
 | `fused_scale_residual_rmsnorm_scale_shift_bitexact` | Triton | bit-exact, incl. the preceding residual-gate add | as above |
 | `fused_layernorm_modulate` | Triton | bit-exact vs aten `vectorized_layer_norm` | bf16, `N % 4 == 0`, 16B-aligned |
 | `fused_norm_scale_shift` / `fused_scale_residual_norm_scale_shift` | CuTe-DSL | fp32 statistics, close | fp16/bf16/fp32, LN or RMS, many broadcast modes |
+| `fused_norm_scale_shift_triton` / `fused_gated_residual_norm_scale_shift_triton` | Triton | fp32 statistics, close | SAIL through SM89, including per-frame modulation |
+| `fused_norm_tanh_mul_add_triton` / `fused_norm_tanh_mul_add_norm_scale_triton` | Triton | second norm reads the rounded residual | Z-Image gates on SAIL through SM89 |
 | `flydsl_norm_scale_shift` / `flydsl_fused_residual_norm_scale_shift` | FlyDSL | close | **ROCm gfx950 only** |
 | `try_fused_scale_residual_norm_scale_shift_nvfp4` | JIT CUDA | matches the selected NVFP4 producer contract | Qwen residual LayerNorm/modulation + FC1 NVFP4 quantization |
 | `fuse_layernorm_scale_shift_gate_select01_kernel` | Triton | close | per-token select between two modulation rows (Qwen-Image) |
@@ -190,6 +192,11 @@ Several norms look interchangeable and are not. Start here.
 | `triton_one_pass_rms_norm` | Triton | close | standalone RMSNorm, one pass |
 
 ### Residual gating
+
+On SAIL devices through SM89, `SGLANG_DIFFUSION_NORM_BACKEND=auto` selects
+Triton for supported scale/shift and Z-Image gate operations. Set it to
+`cutedsl` before launch to restore the original paths. An explicit `triton`
+setting does not override the device or architecture checks.
 
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|

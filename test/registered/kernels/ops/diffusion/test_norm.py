@@ -464,6 +464,61 @@ def _cute_reference(residual, x, gate, weight, bias, scale, shift, norm_type, ep
     return _apply_scale_shift(norm, scale, shift).to(original_dtype), residual_out
 
 
+@pytest.mark.parametrize("width", [3072, 4096])
+@pytest.mark.parametrize("norm_type", NORM_TYPES)
+def test_triton_norm_frame_broadcast(width, norm_type):
+    """Per-frame modulation must restart at each batch boundary for both tile layouts."""
+    from sglang.kernels.ops.diffusion import (
+        fused_gated_residual_norm_scale_shift_triton,
+        fused_norm_scale_shift_triton,
+    )
+
+    shape = (2, 6, 3, width)
+    x = _make_tensor("BSD", shape, torch.bfloat16)
+    residual = torch.randn_like(x)
+    weight = _make_tensor("D", shape, torch.float32)
+    gate = _make_tensor("B1D", shape, torch.float32)
+    scale = _make_tensor("BF1D", shape, torch.float32)
+    shift = torch.randn_like(scale)
+    args = (weight, None, scale, shift, norm_type, EPS)
+    expected, _ = _cute_reference(None, x, None, *args)
+    actual = fused_norm_scale_shift_triton(x, *args)
+    atol, rtol = _tol(x.dtype)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    expected, expected_res = _cute_reference(residual, x, gate, *args)
+    actual, res = fused_gated_residual_norm_scale_shift_triton(residual, x, gate, *args)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    torch.testing.assert_close(res, expected_res, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("width", [3072, 4096])
+def test_triton_gate_rounded_residual(width):
+    """The second RMSNorm must read the BF16 residual returned by the first gate."""
+    from sglang.kernels.ops.diffusion import (
+        fused_norm_tanh_mul_add_norm_scale_triton,
+        fused_norm_tanh_mul_add_triton,
+    )
+
+    shape = (2, 6, 1, width)
+    x = _make_tensor("BSD", shape, torch.bfloat16)
+    weight = _make_tensor("D", shape, torch.float32)
+    residual = torch.randn_like(x)
+    gate = _make_tensor("B1D", shape, torch.float32)
+    scale = torch.randn_like(gate)
+    args = (x, weight, None, gate, residual)
+    norm = F.rms_norm(x.float(), (width,), weight, EPS)
+    expected = (norm * gate.tanh() + residual.float()).to(x.dtype)
+    single = fused_norm_tanh_mul_add_triton(*args, "rms", EPS)
+    first, second = fused_norm_tanh_mul_add_norm_scale_triton(
+        *args, weight, None, scale, "rms", EPS
+    )
+    atol, rtol = _tol(x.dtype)
+    torch.testing.assert_close(single, expected, atol=atol, rtol=rtol)
+    torch.testing.assert_close(first, expected, atol=atol, rtol=rtol)
+    reference = F.rms_norm(first.float(), (width,), weight, EPS) * (1 + scale)
+    torch.testing.assert_close(second, reference.to(x.dtype), atol=atol, rtol=rtol)
+
+
 @torch.no_grad()
 def _run_cute(
     with_residual,

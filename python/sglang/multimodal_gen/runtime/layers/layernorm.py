@@ -44,6 +44,7 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER
 from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sail
 
 # An opaque op to torch.compile, as srt.models.utils registers it: a bare JIT
 # launch graph-breaks every layer that normalizes q/k.
@@ -55,6 +56,18 @@ _is_npu = current_platform.is_npu()
 _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
+
+
+def _use_sail_triton_norm() -> bool:
+    if not _is_cuda or not is_sail() or torch.cuda.get_device_capability() > (8, 9):
+        return False
+    backend = envs.SGLANG_DIFFUSION_NORM_BACKEND.lower()
+    if backend not in ("auto", "cutedsl", "triton"):
+        raise ValueError(f"Invalid SGLANG_DIFFUSION_NORM_BACKEND: {backend!r}")
+    return backend != "cutedsl"
+
+
+USE_SAIL_TRITON_NORM = _use_sail_triton_norm()
 _use_rocm_flydsl = envs.SGLANG_USE_ROCM_FLYDSL
 # SGLANG_ROCM_TRITON_NORM_SCALE_SHIFT=true is set on the serve command line by whoever
 # wants the FP32-compute Triton LayerNorm + scale/shift on ROCm Wan. It is off by
@@ -728,7 +741,14 @@ class _ScaleResidualNormScaleShift(CustomOp):
             )
             return self.forward_native(residual, x, gate, shift, scale)
 
-        from sglang.kernels.ops.diffusion import fused_scale_residual_norm_scale_shift
+        if USE_SAIL_TRITON_NORM:
+            from sglang.kernels.ops.diffusion import (
+                fused_gated_residual_norm_scale_shift_triton as fused_scale_residual_norm_scale_shift,
+            )
+        else:
+            from sglang.kernels.ops.diffusion import (
+                fused_scale_residual_norm_scale_shift,
+            )
 
         if isinstance(gate, int) and gate != 1:
             raise ValueError(
@@ -1008,7 +1028,12 @@ class _NormScaleShift(CustomOp):
             )
             return self.forward_native(x, shift, scale)
 
-        from sglang.kernels.ops.diffusion import fused_norm_scale_shift
+        if USE_SAIL_TRITON_NORM:
+            from sglang.kernels.ops.diffusion import (
+                fused_norm_scale_shift_triton as fused_norm_scale_shift,
+            )
+        else:
+            from sglang.kernels.ops.diffusion import fused_norm_scale_shift
 
         return fused_norm_scale_shift(
             x.contiguous(),
