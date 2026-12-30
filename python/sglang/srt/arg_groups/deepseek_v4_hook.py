@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
+    EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
@@ -98,18 +99,36 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         config = dataclasses.replace(config, pool=config.pool or EngramPoolConfig())
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
-    if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
-        cfg.attn_dp_size <= 1 or not get_platform().is_cuda
+    if config.lookup == EngramLookup.ALL_GATHER and (
+        not (get_platform().is_hip and is_gfx95_supported())
+        or cfg.tp_size == 1
+        or cfg.attn_dp_size > 1
     ):
         raise ValueError(
-            f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
+            "--engram-config: lookup 'all_gather' needs ROCm on gfx950, "
+            "--tp-size above 1 and no DP attention."
         )
-    if config.lookup == EngramLookup.ALL_TO_ALL:
+    cp_all_to_all = (
+        config.lookup == EngramLookup.ALL_TO_ALL
+        and cfg.enable_prefill_cp
+        and cfg.tp_size > 1
+        and cfg.attn_dp_size == 1
+        and config.placement == EngramPlacement.CPU
+        and config.replication == EngramReplication.NONE
+    )
+    if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
+        (cfg.attn_dp_size <= 1 and not cp_all_to_all) or not get_platform().is_cuda
+    ):
+        raise ValueError(
+            f"--engram-config: lookup {config.lookup!r} needs DP attention on CUDA "
+            "or, for all_to_all, TP-sized prefill CP with per-rank CPU tables."
+        )
+    if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.ALL_GATHER):
         text_config = model_config_of(server_args).hf_text_config
         columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
         if cols_per_rank(columns, cfg.tp_size) is None:
             raise ValueError(
-                f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
+                f"--engram-config: lookup {config.lookup!r} needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
     # CUDA host tables open one mapping through /proc within a TP group.
@@ -140,18 +159,6 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
 def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
-
-    # FlashMLA sparse prefill (SGLANG_OPT_FLASHMLA_SPARSE_PREFILL, default on)
-    # currently returns incorrect output for DeepSeek-V4-Flash on ROCm/HIP
-    # (MI355X), which breaks the disaggregation nightly. Keep the previous
-    # (dense prefill) behavior on ROCm until the sparse kernel is validated
-    # there;
-    if get_platform().is_hip and not envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.is_set():
-        logger.warning(
-            "Disabling SGLANG_OPT_FLASHMLA_SPARSE_PREFILL by default on ROCm/HIP "
-            f"for {model_arch}; set it explicitly to override."
-        )
-        envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.set(False)
 
     # The kv-cache dtype default moved to the resolution pipeline
     # (arg_groups/overrides.py: _deepseek_v4_kv_cache_dtype), invoked here at
@@ -324,13 +331,6 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
             f"DeepSeekV4 CP supports moe_a2a_backend in {supported_a2a_backends}, "
             f"got {cfg.moe_a2a_backend!r}."
         )
-    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
-        # The CP-aware sparse prefill chunk cache is validated on V4.1 only.
-        logger.warning(
-            "Disabling SGLANG_OPT_FLASHMLA_SPARSE_PREFILL because DeepSeekV4 "
-            "context parallelism is enabled."
-        )
-        envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.set(False)
     logger.warning(
         f"Enable Context Parallel for DeepSeekV4, "
         f"strategy={cfg.cp_strategy}, "
@@ -371,6 +371,13 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    # Engram gathers IDs over CP before reducing embeddings over the full TP group.
+    if is_npu() and cfg.enable_prefill_cp and cfg.attn_dp_size != 1:
+        raise ValueError(
+            "DeepSeek-V4.1 prefill CP on NPU requires --attn-dp-size 1 "
+            f"(got {cfg.attn_dp_size}). Disable --enable-prefill-cp "
+            "to use multiple attention DP replicas."
+        )
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
@@ -477,6 +484,29 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "DP attention is supported when "
                 "both servers use the same block size and target/draft KV layout."
             )
+
+    if cfg.enable_decoder_swa_bounded_replay and is_npu() and not _is_npu_arch35():
+        if (
+            cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+            or cfg.enable_prefill_cp
+            or cfg.attn_cp_size != 1
+            or cfg.dcp_size != 1
+            or cfg.enable_mixed_chunk
+            or lora
+            or cfg.disaggregation_mode == "decode"
+        ):
+            raise ValueError(
+                "Ascend decoder SWA bounded replay requires eager prefill without "
+                "CP, mixed chunks or LoRA. Enable it on the prefill server only."
+            )
+        if attn_dp_enabled_of(cfg) and cfg.moe_a2a_backend not in (
+            "none",
+            "ascend_ops",
+        ):
+            raise ValueError(
+                "Ascend decoder SWA replay with DP requires none or ascend_ops"
+            )
+        return
 
     incompatible = (
         (
