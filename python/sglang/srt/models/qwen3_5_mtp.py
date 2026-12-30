@@ -42,7 +42,12 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER, Qwen3_5ForCausalLM
-from sglang.srt.models.utils import validate_mtp_loaded_weights
+from sglang.srt.models.utils import (
+    _SHARED_MTP_PREFIXES,
+    begin_mtp_full_weight_load,
+    record_mtp_loaded_weights,
+    validate_mtp_loaded_weights,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -425,15 +430,13 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         )
 
     def begin_full_weight_load(self) -> None:
-        self._last_loaded_params = set()
-        self._last_incomplete_params = set()
+        begin_mtp_full_weight_load(self)
+
+    def mark_full_weight_load_complete(self) -> None:
+        self._has_loaded_mtp_weights = True
 
     def validate_loaded_weights(self) -> None:
-        validate_mtp_loaded_weights(
-            self,
-            self._last_loaded_params,
-            incomplete_params=self._last_incomplete_params,
-        )
+        validate_mtp_loaded_weights(self)
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
@@ -497,176 +500,189 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             m[0] for m in (*stacked_params_mapping, *expert_params_mapping)
         )
         parts = defaultdict(set)
+        touched_mtp_param = False
 
-        for name, loaded_weight in weights:
-            # The last-stage MTP draft cannot share the target embedding on PP0.
-            # Load the checkpoint embedding into its retained local copy instead
-            # of leaving the torch.empty() allocation uninitialized.
-            if name in _EMBEDDING_WEIGHT_NAMES:
-                param_name = "model.embed_tokens.weight"
-                if param_name in params_dict:
-                    param = params_dict[param_name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
-                    weight_loader(param, loaded_weight)
-                    loaded_params.add(param_name)
-                continue
-
-            if self.is_unused_checkpoint_weight(name):
-                continue
-
-            if name.startswith("mtp."):
-                # Remove the mtp. prefix for processing
-                name = name.replace("mtp.", "model.")
-
-                name = name.replace("model.fc", "fc")
-                name = name.replace("model.pre_fc", "pre_fc")
-
-            if ".self_attn." in name:
-                name = name.replace(".self_attn", "")
-            if is_npu() and ".fa_" in name:
-                name = maybe_remap_kv_scale_name(name, params_dict)
-                if name is None:
-                    continue
-
-            if num_fused_shared_experts > 0 and "mlp.shared_expert." in name:
-                # Map mlp.shared_expert.xx_proj to mlp.experts.{num_experts}.xx_proj
-                name = name.replace(
-                    "mlp.shared_expert.",
-                    f"mlp.experts.{num_experts}.",
-                )
-
-            is_fused_expert = (
-                "experts.gate_up_proj" in name or "experts.down_proj" in name
-            )
-            current_expert_params_mapping = (
-                fused_expert_params_mapping
-                if is_fused_expert
-                else expert_params_mapping
-            )
-
-            # 1) Process stacked parameters (q_proj/k_proj/v_proj & gate_proj/up_proj)
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                # Skip non-matching weights
-                if weight_name not in name:
-                    continue
-
-                # Skip MoE experts.* here, handled separately below
-                if "mlp.experts" in name:
-                    continue
-
-                name_mapped = name.replace(weight_name, param_name)
-
-                # Skip loading extra parameters for GPTQ/modelopt models.
-                if (
-                    name_mapped.endswith(ignore_suffixes)
-                    and name_mapped not in params_dict
-                ):
-                    continue
-
-                if name_mapped not in params_dict:
-                    continue
-
-                param = params_dict[name_mapped]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight, shard_id)
-                loaded_params.add(name_mapped)
-                parts[name_mapped, param_name].add(shard_id)
-                break
-            else:
-                # 2) Process MoE expert weights (including fused experts)
-                is_expert_weight = False
-
-                for mapping in current_expert_params_mapping:
-                    param_name, weight_name, expert_id, shard_id = mapping
-                    if weight_name not in name:
-                        continue
-
-                    is_expert_weight = True
-                    name_mapped = name.replace(weight_name, param_name)
-
-                    # Fused experts: single checkpoint weight contains multiple experts
-                    if is_fused_expert and num_experts is not None:
-                        if (
-                            name_mapped.endswith(ignore_suffixes)
-                            and name_mapped not in params_dict
-                        ):
-                            continue
-                        if name_mapped not in params_dict:
-                            break
-                        if "experts.gate_up_proj" in name:
-                            # gate_up_proj fused: split into w1 / w3
-                            loaded_w1, loaded_w3 = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_w1,
-                                "w1",
-                            )
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_w3,
-                                "w3",
-                            )
-                            parts[name_mapped, "experts.w13_"].update(
-                                (e, s)
-                                for e in range(loaded_weight.shape[0])
-                                for s in ("w1", "w3")
-                            )
-                        else:
-                            # down_proj fused: distribute entire weight
-                            load_fused_expert_weights(
-                                name_mapped,
-                                params_dict,
-                                loaded_weight,
-                                shard_id,
-                            )
-                            parts[name_mapped, "experts.w2_"].update(
-                                (e, "w2") for e in range(loaded_weight.shape[0])
-                            )
-                    else:
-                        # Non-fused expert, load by expert_id/shard
-                        if (
-                            name_mapped.endswith(ignore_suffixes)
-                            and name_mapped not in params_dict
-                        ):
-                            continue
-                        if name_mapped not in params_dict:
-                            break
-                        param = params_dict[name_mapped]
-                        weight_loader = param.weight_loader
-                        weight_loader(
-                            param,
-                            loaded_weight,
-                            name_mapped,
-                            shard_id=shard_id,
-                            expert_id=expert_id,
-                        )
-                        parts[name_mapped, param_name].add((expert_id, shard_id))
-                    loaded_params.add(name_mapped)
-                    break
-                else:
-                    # Skip expert weight if not handled by current rank
-                    if is_expert_weight:
-                        continue
-
-                    # 3) Regular non-stacked / non-expert parameters, use default loader
-                    if name.endswith(ignore_suffixes) and name not in params_dict:
-                        continue
-
-                    if name in params_dict:
-                        param = params_dict[name]
+        try:
+            for name, loaded_weight in weights:
+                # The last-stage MTP draft cannot share the target embedding on PP0.
+                # Load the checkpoint embedding into its retained local copy instead
+                # of leaving the torch.empty() allocation uninitialized.
+                if name in _EMBEDDING_WEIGHT_NAMES:
+                    param_name = "model.embed_tokens.weight"
+                    if param_name in params_dict:
+                        param = params_dict[param_name]
                         weight_loader = getattr(
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
-                        loaded_params.add(name)
+                        loaded_params.add(param_name)
+                    continue
+
+                if self.is_unused_checkpoint_weight(name):
+                    continue
+
+                if name.startswith("mtp."):
+                    # Remove the mtp. prefix for processing
+                    name = name.replace("mtp.", "model.")
+
+                    name = name.replace("model.fc", "fc")
+                    name = name.replace("model.pre_fc", "pre_fc")
+
+                if ".self_attn." in name:
+                    name = name.replace(".self_attn", "")
+                if is_npu() and ".fa_" in name:
+                    name = maybe_remap_kv_scale_name(name, params_dict)
+                    if name is None:
+                        continue
+
+                if num_fused_shared_experts > 0 and "mlp.shared_expert." in name:
+                    # Map mlp.shared_expert.xx_proj to mlp.experts.{num_experts}.xx_proj
+                    name = name.replace(
+                        "mlp.shared_expert.",
+                        f"mlp.experts.{num_experts}.",
+                    )
+
+                is_fused_expert = (
+                    "experts.gate_up_proj" in name or "experts.down_proj" in name
+                )
+                current_expert_params_mapping = (
+                    fused_expert_params_mapping
+                    if is_fused_expert
+                    else expert_params_mapping
+                )
+
+                # 1) Process stacked parameters (q_proj/k_proj/v_proj & gate_proj/up_proj)
+                for param_name, weight_name, shard_id in stacked_params_mapping:
+                    # Skip non-matching weights
+                    if weight_name not in name:
+                        continue
+
+                    # Skip MoE experts.* here, handled separately below
+                    if "mlp.experts" in name:
+                        continue
+
+                    name_mapped = name.replace(weight_name, param_name)
+
+                    # Skip loading extra parameters for GPTQ/modelopt models.
+                    if (
+                        name_mapped.endswith(ignore_suffixes)
+                        and name_mapped not in params_dict
+                    ):
+                        continue
+
+                    if name_mapped not in params_dict:
+                        continue
+                    param = params_dict[name_mapped]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    if not name_mapped.startswith(_SHARED_MTP_PREFIXES):
+                        touched_mtp_param = True
+                    weight_loader(param, loaded_weight, shard_id)
+                    loaded_params.add(name_mapped)
+                    parts[name_mapped, param_name].add(shard_id)
+                    break
+                else:
+                    # 2) Process MoE expert weights (including fused experts)
+                    is_expert_weight = False
+
+                    for mapping in current_expert_params_mapping:
+                        param_name, weight_name, expert_id, shard_id = mapping
+                        if weight_name not in name:
+                            continue
+
+                        is_expert_weight = True
+                        name_mapped = name.replace(weight_name, param_name)
+
+                        # Fused experts: single checkpoint weight contains multiple experts
+                        if is_fused_expert and num_experts is not None:
+                            if (
+                                name_mapped.endswith(ignore_suffixes)
+                                and name_mapped not in params_dict
+                            ):
+                                continue
+                            if name_mapped not in params_dict:
+                                break
+                            touched_mtp_param = True
+                            if "experts.gate_up_proj" in name:
+                                # gate_up_proj fused: split into w1 / w3
+                                loaded_w1, loaded_w3 = loaded_weight.chunk(2, dim=-2)
+                                load_fused_expert_weights(
+                                    name_mapped,
+                                    params_dict,
+                                    loaded_w1,
+                                    "w1",
+                                )
+                                load_fused_expert_weights(
+                                    name_mapped,
+                                    params_dict,
+                                    loaded_w3,
+                                    "w3",
+                                )
+                                parts[name_mapped, "experts.w13_"].update(
+                                    (e, s)
+                                    for e in range(loaded_weight.shape[0])
+                                    for s in ("w1", "w3")
+                                )
+                            else:
+                                # down_proj fused: distribute entire weight
+                                load_fused_expert_weights(
+                                    name_mapped,
+                                    params_dict,
+                                    loaded_weight,
+                                    shard_id,
+                                )
+                                parts[name_mapped, "experts.w2_"].update(
+                                    (e, "w2") for e in range(loaded_weight.shape[0])
+                                )
+                        else:
+                            # Non-fused expert, load by expert_id/shard
+                            if (
+                                name_mapped.endswith(ignore_suffixes)
+                                and name_mapped not in params_dict
+                            ):
+                                continue
+                            if name_mapped not in params_dict:
+                                break
+                            param = params_dict[name_mapped]
+                            weight_loader = param.weight_loader
+                            touched_mtp_param = True
+                            weight_loader(
+                                param,
+                                loaded_weight,
+                                name_mapped,
+                                shard_id=shard_id,
+                                expert_id=expert_id,
+                            )
+                            parts[name_mapped, param_name].add((expert_id, shard_id))
+                        loaded_params.add(name_mapped)
+                        break
                     else:
-                        logger.warning_once(
-                            f"Parameter {name} not found in params_dict, skip loading"
-                        )
+                        # Skip expert weight if not handled by current rank
+                        if is_expert_weight:
+                            continue
+                        
+                        # 3) Regular non-stacked / non-expert parameters, use default loader
+                        if name.endswith(ignore_suffixes) and name not in params_dict:
+                            continue
+
+                        if name in params_dict:
+                            param = params_dict[name]
+                            weight_loader = getattr(
+                                param, "weight_loader", default_weight_loader
+                            )
+                            if not name.startswith(_SHARED_MTP_PREFIXES):
+                                touched_mtp_param = True
+                            weight_loader(param, loaded_weight)
+                            loaded_params.add(name)
+                        else:
+                            logger.warning_once(
+                                f"Parameter {name} not found in params_dict, skip loading"
+                            )
+        except BaseException:
+            if touched_mtp_param:
+                self._has_loaded_mtp_weights = False
+            raise
 
         incomplete_params = {
             name
@@ -674,9 +690,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             if len(got) < num_parts[param_name]
         }
         loaded_params -= incomplete_params
-        self._last_incomplete_params.update(incomplete_params)
-        self._last_loaded_params.update(loaded_params)
-        self._last_incomplete_params -= self._last_loaded_params
+        record_mtp_loaded_weights(self, loaded_params, incomplete_params)
         return loaded_params
 
 

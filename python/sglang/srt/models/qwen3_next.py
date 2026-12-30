@@ -75,6 +75,7 @@ from sglang.srt.models.qwen2_moe import (
     num_fusable_qwen_shared_experts,
     qwen_shared_experts_fusion_disable_reason,
 )
+from sglang.srt.models.utils import _SHARED_MTP_PREFIXES, record_mtp_loaded_weights
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import (
@@ -1343,117 +1344,130 @@ class Qwen3NextForCausalLM(nn.Module):
             m[0] for m in (*stacked_params_mapping, *expert_params_mapping)
         )
         parts = defaultdict(set)
-        for name, loaded_weight in weights:
-            if self._is_unused_checkpoint_weight(name, is_mtp):
-                continue
-            if is_mtp:
-                if name in [
-                    "mtp.fc.weight",
-                    "mtp.pre_fc_norm_embedding.weight",
-                    "mtp.pre_fc_norm_hidden.weight",
-                ]:
-                    name = name.replace("mtp.", "")
-                else:
-                    name = name.replace("mtp", "model")
-
-            if ".self_attn." in name:
-                name = name.replace(".self_attn", "")
-
-            if self.enable_shared_expert_fusion and "mlp.shared_expert." in name:
-                name = name.replace(
-                    "mlp.shared_expert.",
-                    f"mlp.experts.{self.config.num_experts}.",
-                )
-
-            # Remap modelopt FP8 KV cache scale names:
-            # checkpoint: k_proj.k_scale / v_proj.v_scale
-            # model:      attn.k_scale   / attn.v_scale
-            if name.endswith(".k_proj.k_scale"):
-                name = name.replace(".k_proj.k_scale", ".attn.k_scale")
-            elif name.endswith(".v_proj.v_scale"):
-                name = name.replace(".v_proj.v_scale", ".attn.v_scale")
-
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
+        touched_mtp_param = False
+        
+        try:
+            for name, loaded_weight in weights:
+                if self._is_unused_checkpoint_weight(name, is_mtp):
                     continue
+                if is_mtp:
+                    if name in [
+                        "mtp.fc.weight",
+                        "mtp.pre_fc_norm_embedding.weight",
+                        "mtp.pre_fc_norm_hidden.weight",
+                    ]:
+                        name = name.replace("mtp.", "")
+                    else:
+                        name = name.replace("mtp", "model")
 
-                # TODO(fix mtp loading)
-                if "mlp.experts" in name:
-                    continue
+                if ".self_attn." in name:
+                    name = name.replace(".self_attn", "")
 
-                replaced_name = name.replace(weight_name, param_name)
-                validate_quant_param_compatibility(replaced_name, params_dict)
-                # Skip loading extra bias for GPTQ models.
-                if replaced_name.endswith(".bias") and replaced_name not in params_dict:
-                    continue
-                # Skip layers on other devices.
-                # if is_pp_missing_parameter(name, self):
-                #     continue
-                if replaced_name not in params_dict:
-                    continue
-                name = replaced_name
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader")
-                weight_loader(param, loaded_weight, shard_id)
-                loaded_params.add(name)
-                parts[name, param_name].add(shard_id)
-                break
-            else:
-                for mapping in expert_params_mapping:
-                    param_name, weight_name, expert_id, shard_id = mapping
+                if self.enable_shared_expert_fusion and "mlp.shared_expert." in name:
+                    name = name.replace(
+                        "mlp.shared_expert.",
+                        f"mlp.experts.{self.config.num_experts}.",
+                    )
+
+                # Remap modelopt FP8 KV cache scale names:
+                # checkpoint: k_proj.k_scale / v_proj.v_scale
+                # model:      attn.k_scale   / attn.v_scale
+                if name.endswith(".k_proj.k_scale"):
+                    name = name.replace(".k_proj.k_scale", ".attn.k_scale")
+                elif name.endswith(".v_proj.v_scale"):
+                    name = name.replace(".v_proj.v_scale", ".attn.v_scale")
+
+                for param_name, weight_name, shard_id in stacked_params_mapping:
                     if weight_name not in name:
                         continue
+
+                    if "mlp.experts" in name:
+                        continue
+
                     replaced_name = name.replace(weight_name, param_name)
+                    validate_quant_param_compatibility(replaced_name, params_dict)
+                    # Skip loading extra bias for GPTQ models.
+                    if replaced_name.endswith(".bias") and replaced_name not in params_dict:
+                        continue
                     # Skip layers on other devices.
                     # if is_pp_missing_parameter(name, self):
                     #     continue
-                    # Skip loading extra bias for GPTQ models.
-                    if (
-                        replaced_name.endswith(".bias")
-                        or replaced_name.endswith("_bias")
-                    ) and replaced_name not in params_dict:
+                    if replaced_name not in params_dict:
                         continue
                     name = replaced_name
                     param = params_dict[name]
-
                     weight_loader = getattr(param, "weight_loader")
-                    weight_loader(
-                        param,
-                        loaded_weight,
-                        name,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                    )
+                    if is_mtp and not name.startswith(_SHARED_MTP_PREFIXES):
+                        touched_mtp_param = True
+                    weight_loader(param, loaded_weight, shard_id)
                     loaded_params.add(name)
-                    parts[name, param_name].add((expert_id, shard_id))
+                    parts[name, param_name].add(shard_id)
                     break
                 else:
-                    validate_quant_param_compatibility(name, params_dict)
-                    # Skip loading extra bias for GPTQ models.
-                    if name.endswith(".bias") and name not in params_dict:
-                        continue
-                    # if is_pp_missing_parameter(name, self):
-                    #     continue
+                    for mapping in expert_params_mapping:
+                        param_name, weight_name, expert_id, shard_id = mapping
+                        if weight_name not in name:
+                            continue
+                        replaced_name = name.replace(weight_name, param_name)
+                        # Skip layers on other devices.
+                        # if is_pp_missing_parameter(name, self):
+                        #     continue
+                        # Skip loading extra bias for GPTQ models.
+                        if (
+                            replaced_name.endswith(".bias")
+                            or replaced_name.endswith("_bias")
+                        ) and replaced_name not in params_dict:
+                            continue
+                        name = replaced_name
+                        param = params_dict[name]
 
-                    if name.endswith("_scale") and name not in params_dict:
-                        assert abs(loaded_weight.item() - 1.0) < 1e-6, (
-                            f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
+                        weight_loader = getattr(param, "weight_loader")
+                        if is_mtp:
+                            touched_mtp_param = True
+                        weight_loader(
+                            param,
+                            loaded_weight,
+                            name,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
                         )
-                        continue
-                    param = params_dict[name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
-                    weight_loader(param, loaded_weight)
-                    loaded_params.add(name)
+                        loaded_params.add(name)
+                        parts[name, param_name].add((expert_id, shard_id))
+                        break
+                    else:
+                        validate_quant_param_compatibility(name, params_dict)
+                        # Skip loading extra bias for GPTQ models.
+                        if name.endswith(".bias") and name not in params_dict:
+                            continue
+                        # if is_pp_missing_parameter(name, self):
+                        #     continue
+
+                        if name.endswith("_scale") and name not in params_dict:
+                            assert abs(loaded_weight.item() - 1.0) < 1e-6, (
+                                f"Expected 1.0, got {loaded_weight.item()} in skipped {name}"
+                            )
+                            continue
+                        param = params_dict[name]
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        if is_mtp and not name.startswith(_SHARED_MTP_PREFIXES):
+                            touched_mtp_param = True
+                        weight_loader(param, loaded_weight)
+                        loaded_params.add(name)
+        except BaseException:
+            if is_mtp and touched_mtp_param:
+                self._has_loaded_mtp_weights = False
+            raise
+
         incomplete_params = {
             name
             for (name, param_name), got in parts.items()
             if len(got) < num_parts[param_name]
         }
-        if is_mtp:
-            self._last_incomplete_params.update(incomplete_params)
         loaded_params -= incomplete_params
+        if is_mtp:
+            record_mtp_loaded_weights(self, loaded_params, incomplete_params)
         return loaded_params
 
     @classmethod

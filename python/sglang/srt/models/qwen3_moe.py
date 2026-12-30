@@ -68,6 +68,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
 from sglang.srt.models.qwen2_moe import Qwen2MoeModel
+from sglang.srt.models.utils import _SHARED_MTP_PREFIXES, record_mtp_loaded_weights
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     LazyValue,
@@ -1131,109 +1132,121 @@ class Qwen3MoeForCausalLM(nn.Module):
             m[0] for m in (*stacked_params_mapping, *expert_params_mapping)
         )
         parts = defaultdict(set)
+        touched_mtp_param = False
 
-        for name, loaded_weight in weights:
-            if self._is_unused_checkpoint_weight(name, is_mtp):
-                continue
-            if is_mtp:
-                if name in [
-                    "mtp.fc.weight",
-                    "mtp.pre_fc_norm_embedding.weight",
-                    "mtp.pre_fc_norm_hidden.weight",
-                ]:
-                    name = name.replace("mtp.", "")
-                else:
-                    name = name.replace("mtp", "model")
+        try:
+            for name, loaded_weight in weights:
+                if self._is_unused_checkpoint_weight(name, is_mtp):
+                    continue
+                if is_mtp:
+                    if name in [
+                        "mtp.fc.weight",
+                        "mtp.pre_fc_norm_embedding.weight",
+                        "mtp.pre_fc_norm_hidden.weight",
+                    ]:
+                        name = name.replace("mtp.", "")
+                    else:
+                        name = name.replace("mtp", "model")
 
-            layer_id = get_layer_id(name)
-            if (
-                layer_id is not None
-                and hasattr(self.model, "start_layer")
-                and (
-                    layer_id < self.model.start_layer
-                    or layer_id >= self.model.end_layer
-                )
-            ):
-                continue
-
-            if _is_npu and ".fa_" in name:
-                name = maybe_remap_kv_scale_name(name, params_dict)
-                if name is None:
-                    continue
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                # Skip non-stacked layers and experts (experts handled below).
-                if weight_name not in name:
-                    continue
-                # We have mlp.experts[0].gate_proj in the checkpoint.
-                # Since we handle the experts below in expert_params_mapping,
-                # we need to skip here BEFORE we update the name, otherwise
-                # name will be updated to mlp.experts[0].gate_up_proj, which
-                # will then be updated below in expert_params_mapping
-                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
-                if "mlp.experts" in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if name not in params_dict:
+                layer_id = get_layer_id(name)
+                if (
+                    layer_id is not None
+                    and hasattr(self.model, "start_layer")
+                    and (
+                        layer_id < self.model.start_layer
+                        or layer_id >= self.model.end_layer
+                    )
+                ):
                     continue
 
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                loaded_params.add(name)
-                parts[name, param_name].add(shard_id)
-                break
-            else:
-                # Track if this is an expert weight to enable early skipping
-                is_expert_weight = False
-
-                for mapping in expert_params_mapping:
-                    param_name, weight_name, expert_id, shard_id = mapping
+                if _is_npu and ".fa_" in name:
+                    name = maybe_remap_kv_scale_name(name, params_dict)
+                    if name is None:
+                        continue
+                for param_name, weight_name, shard_id in stacked_params_mapping:
+                    # Skip non-stacked layers and experts (experts handled below).
                     if weight_name not in name:
                         continue
-
-                    # Mark as expert weight regardless of whether we can process it
-                    is_expert_weight = True
-
+                    # We have mlp.experts[0].gate_proj in the checkpoint.
+                    # Since we handle the experts below in expert_params_mapping,
+                    # we need to skip here BEFORE we update the name, otherwise
+                    # name will be updated to mlp.experts[0].gate_up_proj, which
+                    # will then be updated below in expert_params_mapping
+                    # for mlp.experts[0].gate_gate_up_proj, which breaks load.
+                    if "mlp.experts" in name:
+                        continue
                     name = name.replace(weight_name, param_name)
-                    if name not in params_dict:
-                        # Expert weight not on this rank, will be skipped below
-                        continue
-
-                    param = params_dict[name]
-                    weight_loader = param.weight_loader
-                    weight_loader(
-                        param,
-                        loaded_weight,
-                        name,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                    )
-                    loaded_params.add(name)
-                    parts[name, param_name].add((expert_id, shard_id))
-                    break
-                else:
-                    if is_expert_weight:
-                        # This is an expert weight but not mapped to this rank, skip all remaining processing
-                        continue
-
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
                     if name not in params_dict:
                         continue
 
-                    if name in params_dict.keys():
+                    param = params_dict[name]
+                    weight_loader = param.weight_loader
+                    if is_mtp and not name.startswith(_SHARED_MTP_PREFIXES):
+                        touched_mtp_param = True
+                    weight_loader(param, loaded_weight, shard_id)
+                    loaded_params.add(name)
+                    parts[name, param_name].add(shard_id)
+                    break
+                else:
+                    # Track if this is an expert weight to enable early skipping
+                    is_expert_weight = False
+
+                    for mapping in expert_params_mapping:
+                        param_name, weight_name, expert_id, shard_id = mapping
+                        if weight_name not in name:
+                            continue
+
+                        # Mark as expert weight regardless of whether we can process it
+                        is_expert_weight = True
+
+                        name = name.replace(weight_name, param_name)
+                        if name not in params_dict:
+                            # Expert weight not on this rank, will be skipped below
+                            continue
+
                         param = params_dict[name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
+                        weight_loader = param.weight_loader
+                        if is_mtp:
+                            touched_mtp_param = True
+                        weight_loader(
+                            param,
+                            loaded_weight,
+                            name,
+                            shard_id=shard_id,
+                            expert_id=expert_id,
                         )
-                        weight_loader(param, loaded_weight)
                         loaded_params.add(name)
+                        parts[name, param_name].add((expert_id, shard_id))
+                        break
                     else:
-                        logger.warning(f"Parameter {name} not found in params_dict")
+                        if is_expert_weight:
+                            # This is an expert weight but not mapped to this rank, skip all remaining processing
+                            continue
+
+                        # Skip loading extra bias for GPTQ models.
+                        if name.endswith(".bias") and name not in params_dict:
+                            continue
+                        if name not in params_dict:
+                            continue
+
+                        if name in params_dict.keys():
+                            param = params_dict[name]
+                            weight_loader = getattr(
+                                param, "weight_loader", default_weight_loader
+                            )
+                            if is_mtp and not name.startswith(_SHARED_MTP_PREFIXES):
+                                touched_mtp_param = True
+                            weight_loader(param, loaded_weight)
+                            loaded_params.add(name)
+                        else:
+                            logger.warning(f"Parameter {name} not found in params_dict")
+        except BaseException:
+            if is_mtp and touched_mtp_param:
+                self._has_loaded_mtp_weights = False
+            raise
 
         if not hasattr(self, "routed_experts_weights_of_layer"):
             self.routed_experts_weights_of_layer = LazyValue(
@@ -1250,9 +1263,9 @@ class Qwen3MoeForCausalLM(nn.Module):
             for (name, param_name), got in parts.items()
             if len(got) < num_parts[param_name]
         }
-        if is_mtp:
-            self._last_incomplete_params.update(incomplete_params)
         loaded_params -= incomplete_params
+        if is_mtp:
+            record_mtp_loaded_weights(self, loaded_params, incomplete_params)
         return loaded_params
 
     @classmethod

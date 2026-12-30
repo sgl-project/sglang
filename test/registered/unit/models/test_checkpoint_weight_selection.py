@@ -112,12 +112,46 @@ class TestQwenCheckpointSelection(CustomTestCase):
 
 
 class TestQwenMtpWeightLoadValidation(CustomTestCase):
+    _TINY_CFG = dict(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        num_experts=2,
+        num_experts_per_tok=1,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        max_position_embeddings=32,
+        partial_rotary_factor=1.0,
+        # Pure-PyTorch RoPE avoids platform-specific rotary kernels on CPU.
+        rope_scaling=dict(
+            rope_type="longrope",
+            short_factor=[1.0] * 4,
+            long_factor=[1.0] * 4,
+            factor=1.0,
+            original_max_position_embeddings=32,
+        ),
+    )
+
     @classmethod
     def setUpClass(cls):
         from sglang.test.layer_ut_utils import setup_single_process_dist
 
         super().setUpClass()
         setup_single_process_dist(cls)
+
+    def setUp(self):
+        from sglang.srt.runtime_context import get_context, get_flags
+
+        super().setUp()
+        self.enterContext(get_context().override_server_args(device="cpu"))
+        self.enterContext(
+            get_flags().moe.override(a2a_backend=None, runner_backend=None)
+        )
+        self.enterContext(torch.device("cpu"))
 
     @staticmethod
     def _checkpoint(model):
@@ -141,8 +175,8 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
             else:
                 yield key, weight
 
-    @staticmethod
-    def _cases():
+    @classmethod
+    def _cases(cls):
         from transformers import Qwen3MoeConfig
 
         from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
@@ -153,63 +187,41 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
         from sglang.srt.models.qwen3_next_mtp import Qwen3NextForCausalLMMTP
         from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
 
-        tiny = dict(
-            vocab_size=64,
-            hidden_size=16,
-            intermediate_size=32,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            num_key_value_heads=1,
-            head_dim=8,
-            num_experts=2,
-            num_experts_per_tok=1,
-            moe_intermediate_size=16,
-            shared_expert_intermediate_size=16,
-            max_position_embeddings=32,
-            partial_rotary_factor=1.0,
-            # Pure-PyTorch RoPE avoids platform-specific rotary kernels on CPU.
-            rope_scaling=dict(
-                rope_type="longrope",
-                short_factor=[1.0] * 4,
-                long_factor=[1.0] * 4,
-                factor=1.0,
-                original_max_position_embeddings=32,
-            ),
-        )
+        t = cls._TINY_CFG
         return (
-            (Qwen3_5ForCausalLMMTP, Qwen3_5TextConfig(**tiny), "fc.weight"),
+            (Qwen3_5ForCausalLMMTP, Qwen3_5TextConfig(**t), "fc.weight"),
             (
                 Qwen4ExpForCausalLMMTP,
-                Qwen4ExpTextConfig(**tiny, hc_count=2, hc_lowrank=8),
+                Qwen4ExpTextConfig(**t, hc_count=2, hc_lowrank=8),
                 "fc_embedding.weight",
             ),
-            (Qwen3NextForCausalLMMTP, Qwen3NextConfig(**tiny), "model.norm.weight"),
+            (Qwen3NextForCausalLMMTP, Qwen3NextConfig(**t), "model.norm.weight"),
             (
                 Qwen3MoeForCausalLMMTP,
-                Qwen3MoeConfig(**tiny),
+                Qwen3MoeConfig(**t),
                 "pre_fc_norm_hidden.weight",
             ),
         )
 
     def test_full_and_partial_loads(self):
-        """Full loads reject missing MTP weights while partial updates remain allowed."""
+        """Full loads reject missing MTP weights/shards while partial updates pass."""
         from sglang.srt.model_loader.loader import _load_validated_weights
         from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
-        from sglang.srt.runtime_context import get_context, get_flags
 
-        self.enterContext(get_context().override_server_args(device="cpu"))
-        self.enterContext(
-            get_flags().moe.override(a2a_backend=None, runner_backend=None)
-        )
         for cls, config, omitted in self._cases():
-            with self.subTest(model=cls.__name__), torch.device("cpu"):
+            with self.subTest(model=cls.__name__):
+                # __new__ stubs (skipping __init__) must not raise AttributeError.
+                stub = _without_weights(cls, num_experts=2)
+                stub.num_fused_shared_experts = 0
+                stub.enable_shared_expert_fusion = False
+                self.assertEqual(stub.load_weights(()), set())
+
                 model = cls(config)
                 embedding = torch.zeros(config.vocab_size, config.hidden_size)
-                with self.assertRaises(ValueError) as cm:
+                with self.assertRaisesRegex(ValueError, cls.__name__):
                     _load_validated_weights(
                         model, [("model.embed_tokens.weight", embedding)]
                     )
-                self.assertIn(cls.__name__, str(cm.exception))
                 if cls is Qwen3_5ForCausalLMMTP:
                     skipped = [
                         ("mtp.unused.weight", torch.empty(0)),
@@ -220,19 +232,15 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
                 weights = dict(self._checkpoint(model))
                 _load_validated_weights(model, weights.items())
 
-                q_proj_key = next(
-                    k for k in weights if k.endswith(".q_proj.weight")
-                )
-                with self.assertRaises(ValueError) as cm:
+                q_key = next(k for k in weights if k.endswith(".q_proj.weight"))
+                with self.assertRaisesRegex(ValueError, "qkv_proj.weight"):
                     _load_validated_weights(
-                        model,
-                        [(k, v) for k, v in weights.items() if k != q_proj_key],
+                        model, [(k, v) for k, v in weights.items() if k != q_key]
                     )
-                self.assertIn("qkv_proj.weight", str(cm.exception))
 
                 expert1_keys = {k for k in weights if ".experts.1." in k}
                 if expert1_keys:
-                    with self.assertRaises(ValueError) as cm:
+                    with self.assertRaisesRegex(ValueError, "w13_weight"):
                         _load_validated_weights(
                             model,
                             [
@@ -241,13 +249,11 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
                                 if k not in expert1_keys
                             ],
                         )
-                    self.assertIn("w13_weight", str(cm.exception))
 
                 key = "mtp." + omitted.removeprefix("model.")
                 update = torch.zeros_like(weights.pop(key))
-                with self.assertRaises(ValueError) as cm:
+                with self.assertRaisesRegex(ValueError, omitted):
                     _load_validated_weights(model, weights.items())
-                self.assertIn(omitted, str(cm.exception))
 
                 if cls is Qwen3_5ForCausalLMMTP:
                     _load_validated_weights(
@@ -261,46 +267,18 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
         from sglang.srt.configs.shared_experts import SharedExpertsConfig
         from sglang.srt.model_loader.loader import _load_validated_weights
         from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
-        from sglang.srt.runtime_context import get_context, get_flags, get_model
+        from sglang.srt.runtime_context import get_model
 
-        config = Qwen3_5MoeTextConfig(
-            vocab_size=64,
-            hidden_size=16,
-            intermediate_size=32,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            num_key_value_heads=1,
-            head_dim=8,
-            num_experts=2,
-            num_experts_per_tok=1,
-            moe_intermediate_size=16,
-            shared_expert_intermediate_size=16,
-            max_position_embeddings=32,
-            partial_rotary_factor=1.0,
-            rope_scaling=dict(
-                rope_type="longrope",
-                short_factor=[1.0] * 4,
-                long_factor=[1.0] * 4,
-                factor=1.0,
-                original_max_position_embeddings=32,
-            ),
-        )
+        config = Qwen3_5MoeTextConfig(**self._TINY_CFG)
         shared_cfg = SharedExpertsConfig(
             num_fused_shared_experts=1, appended_by_layer=True
         )
-        with (
-            get_context().override_server_args(device="cpu"),
-            get_flags().moe.override(a2a_backend=None, runner_backend=None),
-            get_model().override(shared_experts=shared_cfg),
-            torch.device("cpu"),
-        ):
+        with get_model().override(shared_experts=shared_cfg):
             model = Qwen3_5ForCausalLMMTP(config)
             raw = dict(self._checkpoint(model))
-            hf_weights = {
-                k: v for k, v in raw.items() if ".mlp.experts." not in k
-            }
+            hf = {k: v for k, v in raw.items() if ".mlp.experts." not in k}
             p = "mtp.layers.0.mlp"
-            hf_weights[f"{p}.experts.gate_up_proj"] = torch.stack(
+            hf[f"{p}.experts.gate_up_proj"] = torch.stack(
                 [
                     torch.cat(
                         (
@@ -312,92 +290,84 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
                     for e in range(config.num_experts)
                 ]
             )
-            hf_weights[f"{p}.experts.down_proj"] = torch.stack(
+            hf[f"{p}.experts.down_proj"] = torch.stack(
                 [
                     raw[f"{p}.experts.{e}.down_proj.weight"]
                     for e in range(config.num_experts)
                 ]
             )
             for proj in ("gate", "up", "down"):
-                hf_weights[f"{p}.shared_expert.{proj}_proj.weight"] = raw[
+                hf[f"{p}.shared_expert.{proj}_proj.weight"] = raw[
                     f"{p}.experts.{config.num_experts}.{proj}_proj.weight"
                 ]
 
-            # 1) Intact fused-routed + separate-shared checkpoint passes.
-            _load_validated_weights(model, hf_weights.items())
-
-            # 2) Missing all shared_expert.* fails both w13_weight and w2_weight.
-            fresh = Qwen3_5ForCausalLMMTP(config)
-            no_shared = [
-                (k, v) for k, v in hf_weights.items() if ".shared_expert." not in k
-            ]
+            _load_validated_weights(model, hf.items())
             with self.assertRaisesRegex(
                 ValueError, "w13_weight.*w2_weight|w2_weight.*w13_weight"
             ):
-                _load_validated_weights(fresh, no_shared)
-
-            # 3) Missing only shared_expert.gate_proj.weight fails w13_weight.
-            fresh_2 = Qwen3_5ForCausalLMMTP(config)
-            no_shared_gate = [
-                (k, v)
-                for k, v in hf_weights.items()
-                if k != f"{p}.shared_expert.gate_proj.weight"
-            ]
+                _load_validated_weights(
+                    Qwen3_5ForCausalLMMTP(config),
+                    [(k, v) for k, v in hf.items() if ".shared_expert." not in k],
+                )
             with self.assertRaisesRegex(ValueError, "w13_weight"):
-                _load_validated_weights(fresh_2, no_shared_gate)
+                _load_validated_weights(
+                    Qwen3_5ForCausalLMMTP(config),
+                    [
+                        (k, v)
+                        for k, v in hf.items()
+                        if k != f"{p}.shared_expert.gate_proj.weight"
+                    ],
+                )
 
     def test_online_reload_state_machine(self):
-        """Target-only reloads preserve MTP weights; partial/dirty reloads fail closed."""
-        from sglang.srt.model_loader.loader import _load_validated_weights
-        from sglang.srt.runtime_context import get_context, get_flags
-
-        self.enterContext(get_context().override_server_args(device="cpu"))
-        self.enterContext(
-            get_flags().moe.override(a2a_backend=None, runner_backend=None)
+        """Target-only reloads keep MTP; partial/mid-load failures fail closed."""
+        from sglang.srt.model_loader.loader import (
+            _load_validated_weights,
+            _mark_full_weight_load_complete,
         )
-        for cls, config, omitted in self._cases():
-            with self.subTest(model=cls.__name__), torch.device("cpu"):
-                model = cls(config)
-                weights = dict(self._checkpoint(model))
-                _load_validated_weights(model, weights.items())
-                orig_param = model.get_parameter(omitted).clone()
 
-                # 1) Target-only reload (0 mtp.* keys) preserves existing MTP weights.
-                new_embed = torch.full(
-                    (config.vocab_size, config.hidden_size), 7.0
-                )
+        for cls, config, omitted in self._cases():
+            with self.subTest(model=cls.__name__):
+                # 1) Non-load_weights cold loaders mark readiness; 0-mtp reload passes.
+                model = cls(config)
+                _mark_full_weight_load_complete(model)
+                orig_param = model.get_parameter(omitted).clone()
+                new_embed = torch.full((config.vocab_size, config.hidden_size), 7.0)
                 _load_validated_weights(
                     model, [("model.embed_tokens.weight", new_embed)]
                 )
-                torch.testing.assert_close(
-                    model.get_parameter(omitted), orig_param
-                )
-                if not model.is_unused_checkpoint_weight(
-                    "model.embed_tokens.weight"
-                ):
+                torch.testing.assert_close(model.get_parameter(omitted), orig_param)
+                if not model.is_unused_checkpoint_weight("model.embed_tokens.weight"):
                     torch.testing.assert_close(
                         model.model.embed_tokens.weight, new_embed
                     )
 
-                # 2) Single-shard mtp.* reload fails via _last_incomplete_params
-                # and resets readiness so a subsequent target-only rollback also fails.
-                q_key = next(
-                    k for k in weights if k.endswith(".q_proj.weight")
-                )
-                with self.assertRaisesRegex(ValueError, "qkv_proj.weight"):
+                # 2) Single-shard mtp.* reload fails and blocks target-only rollback.
+                weights = dict(self._checkpoint(model))
+                q_key = next(k for k in weights if k.endswith(".q_proj.weight"))
+                with self.assertRaisesRegex(ValueError, "required MTP weights"):
                     _load_validated_weights(model, [(q_key, weights[q_key])])
+                self.assertTrue(
+                    any("qkv_proj" in n for n in model._last_incomplete_params)
+                )
                 with self.assertRaises(ValueError):
                     _load_validated_weights(
                         model, [("model.embed_tokens.weight", new_embed)]
                     )
 
-                # 3) Full MTP reload restores readiness; missing-key MTP reload fails.
+                # 3) Mid-load_weights exception after writing MTP param resets ready.
                 _load_validated_weights(model, weights.items())
                 omitted_key = "mtp." + omitted.removeprefix("model.")
-                with self.assertRaisesRegex(ValueError, omitted):
+                dirty = torch.full_like(weights[omitted_key], 99.0)
+                with self.assertRaises(AssertionError):
                     _load_validated_weights(
                         model,
-                        [(k, v) for k, v in weights.items() if k != omitted_key],
+                        [(omitted_key, dirty), (omitted_key, torch.empty(0))],
+                    )
+                self.assertFalse(model._has_loaded_mtp_weights)
+                with self.assertRaises(ValueError):
+                    _load_validated_weights(
+                        model, [("model.embed_tokens.weight", new_embed)]
                     )
 
 
