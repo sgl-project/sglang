@@ -254,19 +254,15 @@ class DeepGemmMegaMoE:
     def buffer_key(self, is_draft: bool):
         return self.group, "deepgemm", is_draft, self.low_latency
 
-    def _registered_buffer(self, *, is_draft: bool, rows: int) -> SymmBuffer | None:
+    def route_slots(
+        self, is_draft: bool, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Borrow existing slots. Only a collective call can allocate the buffer."""
         if rows > self.capacity:
             return None
         buffers = get_buffer(_BUFFER_NAME, dict)
         geometry, buffer = buffers.get(self.buffer_key(is_draft), (None, None))
-        return buffer if geometry == self.geometry else None
-
-    def route_slots(
-        self, is_draft: bool, rows: int
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        buffer = self._registered_buffer(is_draft=is_draft, rows=rows)
-        if buffer is None:
+        if geometry != self.geometry:
             return None
         return buffer.topk_idx[:rows], buffer.topk_weights[:rows]
 
