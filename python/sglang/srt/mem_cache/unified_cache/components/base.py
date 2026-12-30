@@ -820,7 +820,12 @@ class TreeComponent(ABC):
         pass
 
     def free_out_of_window_slots(
-        self, req: Req, pre_len: int, insert_params: InsertParams
+        self,
+        req: Req,
+        pre_len: int,
+        insert_params: InsertParams,
+        *,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         pass
 

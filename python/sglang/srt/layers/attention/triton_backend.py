@@ -14,9 +14,6 @@ from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
 from sglang.kernels.ops.attention.metadata_hip import (
     get_num_kv_splits_by_length_triton,
 )
-from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
-    mla_kv_pack_quantize_fp8,
-)
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -345,7 +342,6 @@ class TritonAttnBackend(AttentionBackend):
             _is_hip
             and model_runner.is_draft_worker
             and model_runner.spec_algorithm.is_dflash_family()
-            and not self.use_mla
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
@@ -912,6 +908,7 @@ class TritonAttnBackend(AttentionBackend):
         windows = self.window_lengths
         if (
             self._use_dflash_draft_verify
+            and not self.use_mla
             and not self.verify_reads_window_kv_only
             and (spec_info is None or spec_info.custom_mask is None)
             and not self.runner_ids.reads_are_translated
@@ -1753,6 +1750,10 @@ class TritonAttnBackend(AttentionBackend):
         v: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Pack a materialized dense prefix directly into unit-scale FP8 K/V."""
+        from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
+            mla_kv_pack_quantize_fp8,
+        )
+
         return mla_kv_pack_quantize_fp8(
             k_nope,
             k_pe,
@@ -2214,14 +2215,14 @@ class TritonAttnBackend(AttentionBackend):
         # GQA-packed sliding-window kernel; reads the strided q/k/v directly.
         if (
             self._use_dflash_draft_verify
+            and self.verify_mla_draft_fwd is None
             and k is not None
             and v is not None
             and score_mod is None
             and aux_tensors is None
-            and k_descale == 1.0
-            and v_descale == 1.0
             and self.forward_metadata.custom_mask is None
             and forward_batch.forward_mode.is_target_verify()
+            and q.numel() == q.shape[0] * layer.tp_q_head_num * layer.qk_head_dim
         ):
             from sglang.kernels.ops.attention import dflash_draft_swa_verify as _dsv
 
@@ -2243,6 +2244,8 @@ class TritonAttnBackend(AttentionBackend):
                 logit_cap=logits_soft_cap,
                 xai_temperature_len=layer.xai_temperature_len,
                 score_mod=score_mod,
+                k_scale=k_descale,
+                v_scale=v_descale,
             ):
                 _dsv.draft_swa_verify_fwd(
                     q3,
@@ -2257,6 +2260,8 @@ class TritonAttnBackend(AttentionBackend):
                     self.forward_metadata.max_extend_len,
                     layer.scaling,
                     sliding_window_size,
+                    k_scale=k_descale,
+                    v_scale=v_descale,
                 )
                 return o
 

@@ -151,13 +151,16 @@ def _unit_source(files: Tuple[str, ...], defines: Tuple[str, ...]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def resolve_sources(files: List[str] | None) -> Tuple[str, ...]:
+def resolve_sources(files: list[str] | None) -> tuple[str, ...]:
     """Absolute paths pass through; anything else is relative to ``csrc/``."""
+    # Build a list first so concurrent gc.get_objects() cannot crash tuple resize.
     return tuple(
-        str(
-            path.resolve()
-            if path.is_absolute()
-            else (KERNEL_PATH / "csrc" / path).resolve()
-        )
-        for path in map(pathlib.Path, files or [])
+        [
+            str(
+                path.resolve()
+                if path.is_absolute()
+                else (KERNEL_PATH / "csrc" / path).resolve()
+            )
+            for path in map(pathlib.Path, files or [])
+        ]
     )
