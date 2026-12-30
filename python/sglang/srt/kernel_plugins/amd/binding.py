@@ -237,11 +237,7 @@ def monokernel_disable_reasons(
 
 
 def covered_capture_sizes(
-    *,
-    widths: tuple[int, ...],
-    tokens_per_request: int,
-    sizes: list[int],
-    preserve_existing: bool = False,
+    *, widths: tuple[int, ...], tokens_per_request: int, sizes: list[int]
 ) -> list[int]:
     """Align supported buckets without raising the configured capture ceiling."""
     max_bs = max(sizes, default=0)
@@ -254,8 +250,6 @@ def covered_capture_sizes(
     )
     if not covered:
         return list(sizes)
-    if preserve_existing:
-        return sorted(set(sizes) | set(covered))
     return covered + sorted(b for b in set(sizes) if b > covered[-1])
 
 
@@ -289,13 +283,15 @@ def handle_monokernel(server_args: ServerArgs) -> None:
     explicit_bs = (Phase.DECODE, "bs") in getattr(
         server_args, "_cuda_graph_config_locked", set()
     )
-    if graph.decode.backend != Backend.DISABLED and not explicit_bs:
+    # without padding, a size dropped here would run eagerly
+    if (
+        graph.decode.backend != Backend.DISABLED
+        and not explicit_bs
+        and not cfg.disable_cuda_graph_padding
+    ):
         sizes = list(graph.decode.bs or [])
         new = covered_capture_sizes(
-            widths=spec.widths(isa),
-            tokens_per_request=tokens,
-            sizes=sizes,
-            preserve_existing=bool(cfg.disable_cuda_graph_padding),
+            widths=spec.widths(isa), tokens_per_request=tokens, sizes=sizes
         )
         if sizes and new != sorted(set(sizes)):
             declare_resolution(

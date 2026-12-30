@@ -20,6 +20,8 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     ShapeKey,
     StepMetadata,
 )
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd import binding
 from sglang.srt.kernel_plugins.amd.binding import (
@@ -30,6 +32,7 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_disable_reasons,
 )
 from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
     Phase,
     default_cuda_graph_config,
     with_phase,
@@ -290,27 +293,8 @@ class TestMonokernelFramework(CustomTestCase):
             widths=WIDTHS, tokens_per_request=6, sizes=[1, 2, 3, 4, 8]
         )
         self.assertEqual(sizes, [1, 2, 3, 4, 8])
-        # without padding, sparse widths keep existing exact sizes and union covered ones
-        exact = covered_capture_sizes(
-            widths=(1, 8, 96),
-            tokens_per_request=8,
-            sizes=list(range(1, 13)),
-            preserve_existing=True,
-        )
-        self.assertEqual(exact, list(range(1, 13)))
-        partial_exact = covered_capture_sizes(
-            widths=(8, 16, 96),
-            tokens_per_request=8,
-            sizes=[1, 3, 12],
-            preserve_existing=True,
-        )
-        self.assertEqual(partial_exact, [1, 2, 3, 12])
 
     def test_handle_monokernel_preserves_exact_decode_sizes_when_padding_disabled(self):
-        from sglang.srt.arg_groups.model_override_base import resolving_view
-        from sglang.srt.arg_groups.overrides import declare_resolution
-        from sglang.srt.model_executor.cuda_graph_config import Backend
-
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(architectures=[ARCH], model_type="fake"),
             dtype="bfloat16",
