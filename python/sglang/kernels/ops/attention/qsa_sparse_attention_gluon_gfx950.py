@@ -153,8 +153,6 @@ def _load_tile(
     k_words,
     v_words,
     slots,
-    valid,
-    spare_slot,
     k_row_words,
     v_row_words,
     k_load: gl.constexpr,
@@ -162,10 +160,8 @@ def _load_tile(
     K_WORDS: gl.constexpr,
     V_WORDS: gl.constexpr,
 ):
-    # Lanes without a token read the spare slot, so the gathers need no mask.
-    k_slots = gl.where(valid, slots, spare_slot)
-    v_slots = gl.convert_layout(k_slots, gl.SliceLayout(1, v_load))
-    keys = _gather_rows(k_words, k_slots, k_row_words, k_load, K_WORDS)
+    v_slots = gl.convert_layout(slots, gl.SliceLayout(1, v_load))
+    keys = _gather_rows(k_words, slots, k_row_words, k_load, K_WORDS)
     values = _gather_rows(v_words, v_slots, v_row_words, v_load, V_WORDS)
     return keys, values
 
@@ -349,12 +345,12 @@ def gluon_qsa_sparse_attention_gfx950(
     slot_1, valid_1 = _load_slots(
         row_slots, pos_1, row_length, first + 1, last, slot_layout, BLOCK_N, WIDTH
     )
+    # Lanes without a token read the spare slot, so the gathers need no mask.
+    slots = gl.where(valid_0, slot_0, spare_slot)
     k_tile, v_tile = _load_tile(
         k_words,
         v_words,
-        slot_0,
-        valid_0,
-        spare_slot,
+        slots,
         k_row_words,
         v_row_words,
         k_load,
@@ -369,12 +365,18 @@ def gluon_qsa_sparse_attention_gfx950(
         k_word_smem.store(k_tile)
         v_word_smem.store(v_tile)
         s_valid = gl.convert_layout(valid_0, s_layout)
+        slots = gl.where(valid_1, slot_1, spare_slot)
+        # Slots and positions load before K and V: a wait for a load also waits
+        # for every load issued before it.
+        valid_0 = valid_1
+        slot_1, valid_1 = _load_slots(
+            row_slots, pos_2, row_length, i + 2, last, slot_layout, BLOCK_N, WIDTH
+        )
+        pos_2 = _load_positions(row_positions, i + 3, slot_layout, BLOCK_N, WIDTH)
         k_tile, v_tile = _load_tile(
             k_words,
             v_words,
-            slot_1,
-            valid_1,
-            spare_slot,
+            slots,
             k_row_words,
             v_row_words,
             k_load,
@@ -382,11 +384,6 @@ def gluon_qsa_sparse_attention_gfx950(
             K_WORDS,
             V_WORDS,
         )
-        valid_0 = valid_1
-        slot_1, valid_1 = _load_slots(
-            row_slots, pos_2, row_length, i + 2, last, slot_layout, BLOCK_N, WIDTH
-        )
-        pos_2 = _load_positions(row_positions, i + 3, slot_layout, BLOCK_N, WIDTH)
         m_i, l_i, acc = _attend_tile(
             q_op,
             s_valid,
