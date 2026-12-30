@@ -526,13 +526,12 @@ class CompressedTensorsConfig(QuantizationConfig):
                 # "weight") on channel/tensor W8A8 weights. Ordering only affects
                 # calibration and leaves the checkpoint unchanged; drop it before
                 # validation so older compressed-tensors accepts the config.
-                if (
-                    quant_config_weights.get("actorder") in ("weight", "static")
-                    and quant_config_weights.get("strategy")
-                    not in (
-                        QuantizationStrategy.GROUP,
-                        QuantizationStrategy.TENSOR_GROUP,
-                    )
+                if quant_config_weights.get("actorder") in (
+                    "weight",
+                    "static",
+                ) and quant_config_weights.get("strategy") not in (
+                    QuantizationStrategy.GROUP,
+                    QuantizationStrategy.TENSOR_GROUP,
                 ):
                     quant_config_weights = {
                         **quant_config_weights,
