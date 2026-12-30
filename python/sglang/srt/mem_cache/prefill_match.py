@@ -143,7 +143,7 @@ def take_pending_state_init(
                     ),
                 ),
             )
-            req.linker_offload_skip_prefix_len = restored
+            kv.linker_loaded_prefix_len = restored
     return PendingStateInit(
         cow_rows=cow_rows,
         cow_sources=torch.cat(cow_sources) if cow_sources else None,

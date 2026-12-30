@@ -27,7 +27,11 @@ from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
-from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
+from sglang.srt.mem_cache.prefill_match import (
+    MatchScope,
+    PendingStateInit,
+    take_pending_state_init,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
@@ -214,6 +218,115 @@ class TestRequestEndCheckpoints(CustomTestCase):
                         self.assertTrue((state[:, slot] == len(prefix)).all())
                     self.assertFalse(linker.offload_calls)
                     cache.sanity_check()
+
+    def test_layer_wise_short_extend_retract_resets_offload_skip(self):
+        """Retracting after a short linker extend must not suppress offload on recompute."""
+        cache, allocator, pool = _build(2, page_size=1)
+        linker = _InMemoryUnifiedCacheLinker()
+        cache.init_cache_linker(linker)
+        self.addCleanup(cache.linker.close)
+        prefix = RadixKey(array("q", PROMPT[:12]))
+        hashes = get_storage_hash_str(prefix, page_size=cache.page_size)
+        linker.stored_keys[PoolName.KV].update(hashes)
+        linker.stored_keys[PoolName.MAMBA].add(hashes[-1])
+        req = Req(
+            rid="retract-skip",
+            origin_input_text="",
+            origin_input_ids=array("q", PROMPT[:14]),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=4),
+        )
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            _mamba_cache_chunk_size=4,
+            mamba_track_interval=32,
+            hybrid_cache_checkpoints_level=2,
+        ):
+            req.init_next_round_input(cache)
+            adder = PrefillAdder(
+                page_size=cache.page_size,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=allocator,
+                running_batch=None,
+                new_token_ratio=1.0,
+                rem_input_tokens=64,
+                rem_chunk_tokens=None,
+            )
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            self.assertEqual(req.prefix_len, len(prefix))
+            batch = ScheduleBatch(
+                reqs=[req],
+                tree_cache=cache,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                device=pool.device,
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(mamba_chunk_size=4),
+                    vocab_size=128,
+                    is_encoder_decoder=False,
+                ),
+            )
+            self.assertGreaterEqual(cache.ready_to_load_host_cache(), 0)
+            batch.prepare_for_extend()
+            self.assertEqual(req.kv.linker_loaded_prefix_len, len(prefix))
+            self.assertEqual(cache.finish_external_linker_loads([req]), [])
+
+            # Retract before finish, then drop the prefix from the external store.
+            release_kv_cache(req, cache, checkpoint=False)
+            req.reset_for_retract()
+            self.assertEqual(req.kv.linker_loaded_prefix_len, 0)
+            self.assertEqual(req.kv.mamba_linker_prefix_len, 0)
+            self.assertEqual(_cached_len(cache, PROMPT), 0)
+            linker.stored_keys.clear()
+
+            # Recompute from scratch; the rebuilt prefix must offload in full.
+            req.init_next_round_input(cache)
+            adder = PrefillAdder(
+                page_size=cache.page_size,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=allocator,
+                running_batch=None,
+                new_token_ratio=1.0,
+                rem_input_tokens=64,
+                rem_chunk_tokens=None,
+            )
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            self.assertEqual(req.prefix_len, 0)
+            batch = ScheduleBatch(
+                reqs=[req],
+                tree_cache=cache,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                device=pool.device,
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(mamba_chunk_size=4),
+                    vocab_size=128,
+                    is_encoder_decoder=False,
+                ),
+            )
+            batch.prepare_for_extend()
+            self.assertEqual(req.kv.mamba_last_track_seqlen, len(prefix))
+            req.output_ids.append(99)
+            req.finished_reason = FINISH_LENGTH(length=1)
+            release_kv_cache(req, cache, checkpoint=True)
+
+            self.assertEqual(len(linker.offload_calls), 1)
+            by_pool = {t.name: t for t in linker.offload_calls[0]}
+            self.assertEqual(len(by_pool[PoolName.KV].keys), len(prefix))
+            self.assertIn(PoolName.MAMBA, by_pool)
+            cache.sanity_check()
+
+    def test_discard_prefill_match_clears_mamba_linker_prefix_len(self):
+        cache, _, _ = _build(2, page_size=1)
+        req = Req(
+            rid="discard-linker",
+            origin_input_text="",
+            origin_input_ids=array("q", PROMPT[:14]),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+        )
+        req.kv.mamba_linker_prefix_len = 12
+        scope = MatchScope(previous_kv=req.kv, had_state_slot=False)
+        cache.discard_prefill_match(req, scope)
+        self.assertEqual(req.kv.mamba_linker_prefix_len, 0)
 
     def test_branch_prefill_keeps_tail_after_short_decode(self):
         """A branch must not consume the only snapshot of a short response's

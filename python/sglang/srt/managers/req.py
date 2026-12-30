@@ -229,6 +229,8 @@ class ReqKvInfo:
     mamba_needs_clear: bool = False
     # Depth in the working slot until the first extend after a layer-wise load.
     mamba_linker_prefix_len: int = 0
+    # Prefix restored into this row by the external linker; skipped on offload.
+    linker_loaded_prefix_len: int = 0
 
     def window_dead_lo(self, page_size: int) -> int:
         # Lowest position this request may free itself in any window: above the
@@ -400,6 +402,7 @@ class ReqKvInfo:
         self.mamba_cow_src_index = None
         self.mamba_needs_clear = False
         self.mamba_linker_prefix_len = 0
+        self.linker_loaded_prefix_len = 0
         self.kv_committed_len = 0
 
 

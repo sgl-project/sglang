@@ -910,13 +910,18 @@ class UnifiedRadixCache(BasePrefixCache):
         return result
 
     def _linker_offload_skip_prefix(self, req: Req, token_ids):
-        # Skip uploads delegated to another writer (e.g. PD prefill), keeping local tree inserts.
-        # Convert the request's raw-token skip boundary to page-aligned radix-key units.
+        # Skip uploads delegated to another writer (e.g. PD prefill) or restored
+        # into this row from the linker, keeping local tree inserts.
+        # Convert the raw-token skip boundary to page-aligned radix-key units.
         if self.linker is None:
             return nullcontext()
+        skip_len = max(
+            req.linker_offload_skip_prefix_len,
+            req.kv.linker_loaded_prefix_len,
+        )
         skip_key = RadixKey.from_req(
             req,
-            token_ids[: req.linker_offload_skip_prefix_len],
+            token_ids[:skip_len],
             is_bigram=self.tree_core.is_eagle,
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
