@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Read and publish post-processed Qwen3 weights through an R-Fork seed."""
+"""Read and publish post-processed weights through an R-Fork seed."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from sglang.srt.runtime_context import get_resources, get_serving
 from sglang.srt.utils.auth import bearer_auth_headers
 from sglang.srt.utils.network import NetworkAddress
 
-from ..config import qwen3_snapshot_support
+from ..config import peer_snapshot_support
 from ..schema import SnapshotManifest
 from ..snapshot_loader import (
     SnapshotLookupResult,
@@ -82,7 +82,7 @@ class PeerSource(SnapshotSource):
         if advertised != backend:
             raise ValueError(f"Seed uses {advertised}, requested {backend}")
         spec = get_spec()
-        reason = qwen3_snapshot_support(spec)
+        reason = peer_snapshot_support(spec)
         if reason is not None:
             if self._required:
                 raise ValueError(reason)
@@ -116,7 +116,7 @@ class PeerSource(SnapshotSource):
 
     def validate_fallback(self, *, spec, device_config):
         if self._required and not self._legacy:
-            raise RuntimeError("Seed has no compatible Qwen3 snapshot for this load")
+            raise RuntimeError("Seed has no compatible snapshot for this load")
 
     def on_loaded(self, *, manifest):
         get_resources().peer_snapshot_version = manifest.version
