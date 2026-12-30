@@ -136,6 +136,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_npu,
     logger,
 )
@@ -1792,7 +1793,7 @@ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
         return False
     if _is_cuda:
         return torch.cuda.get_device_capability(x.device) >= (8, 9)
-    return is_gfx95_supported()
+    return is_gfx95_supported() or is_gfx942_supported()
 
 
 def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
