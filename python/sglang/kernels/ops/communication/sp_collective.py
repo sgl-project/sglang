@@ -176,13 +176,20 @@ def _jit_module(world_size: int) -> Module:
 
 
 _COMMS = CommRegistry("sp_collective")
+_NAMED_COMMS: dict[str, CommRegistry] = {}
 
 
-def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
-    """Register the provider of the communicator these ops launch over; it runs on
-    first launch (see ``CommRegistry``).
-    """
-    _COMMS.register(provider, world_size=world_size)
+def register_comm(
+    provider: Callable[[], Communicator], *, world_size: int, key: Optional[str] = None
+) -> None:
+    registry = (
+        _COMMS if key is None else _NAMED_COMMS.setdefault(key, CommRegistry(key))
+    )
+    registry.register(provider, world_size=world_size)
+
+
+def unregister_comm(key: str) -> None:
+    _NAMED_COMMS.pop(key, None)
 
 
 @register_custom_op(mutates_args=["output"])
@@ -194,9 +201,10 @@ def _reduce_scatter_res_op(
     residual_is_local: bool,
     num_blocks: int,
     block_size: int,
+    comm_key: Optional[str] = None,
 ) -> None:
     _jit_module(world_size).reduce_scatter_res(
-        _COMMS.get(world_size),
+        (_COMMS if comm_key is None else _NAMED_COMMS[comm_key]).get(world_size),
         input.view(-1),
         output.view(-1),
         None if residual is None else residual.view(-1),
@@ -270,9 +278,10 @@ def _all_gather_op(
     output: torch.Tensor,
     num_blocks: int,
     block_size: int,
+    comm_key: Optional[str] = None,
 ) -> None:
     _jit_module(world_size).all_gather(
-        _COMMS.get(world_size),
+        (_COMMS if comm_key is None else _NAMED_COMMS[comm_key]).get(world_size),
         input.view(-1),
         output.view(-1),
         num_blocks,
@@ -323,6 +332,7 @@ def reduce_scatter_res(
     residual: Optional[torch.Tensor] = None,
     *,
     tuning: Tuning = DEFAULT_TUNING,
+    comm_key: Optional[str] = None,
 ) -> torch.Tensor:
     residual_is_local = residual is not None and residual.numel() == output.numel()
     _reduce_scatter_res_op(
@@ -333,6 +343,7 @@ def reduce_scatter_res(
         residual_is_local,
         tuning.num_blocks,
         tuning.block_size,
+        comm_key,
     )
     return output
 
@@ -404,6 +415,7 @@ def all_gather(
     output: torch.Tensor,
     *,
     tuning: Tuning = DEFAULT_TUNING,
+    comm_key: Optional[str] = None,
 ) -> torch.Tensor:
     _all_gather_op(
         world_size,
@@ -411,6 +423,7 @@ def all_gather(
         output,
         tuning.num_blocks,
         tuning.block_size,
+        comm_key,
     )
     return output
 
