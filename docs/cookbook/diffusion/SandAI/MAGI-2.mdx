@@ -511,7 +511,7 @@ Use the [Ascend request](#ascend-request) to reproduce the [250-frame measuremen
 
 ### RTX Blackwell
 
-Sol D4 and D2 keep the first four or two steps dense. S6 joint skips the middle 36 blocks on six steps for both audio and video.
+Sol D4 and D2 keep the first four or two steps dense. S6 and S7 joint skip the middle 36 blocks on six or seven steps for both audio and video.
 
 #### Single-GPU options
 
@@ -522,13 +522,15 @@ Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](htt
   <tbody>
     <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>33m 31s</td><td>28.45</td><td>90.63 PSS</td></tr>
     <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>12m 11s</td><td>29.90</td><td>45.08 PSS</td></tr>
     <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 30s</td><td>69.51</td><td>50.35 PSS</td></tr>
     <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D4</td><td>S6 joint</td><td>13m 36s</td><td>90.69</td><td>90.82 PSS</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>8m 11s</td><td>90.51</td><td>49.98 PSS</td></tr>
     <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>FA</td><td>Off</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
   </tbody>
 </table>
 
-VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 run used a 59.2 GiB host with local NVMe. INT4 runs used cached weights. The INT4 FA timings come from an earlier prefetch build. Allow extra RAM for the file cache or expect slower reads.
+VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 runs used a 59.2 GiB host with local NVMe and different cgroup limits (16 GiB for FA, 42 GiB for S7). PSS includes shared mappings and can exceed the cgroup charge. INT4 runs used cached weights. The INT4 FA timings come from an earlier prefetch build. Allow extra RAM for the file cache or expect slower reads.
 
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
 
@@ -569,6 +571,15 @@ sglang generate --model-path "$MODEL_PATH" \
 ```
 </Tab>
 </Tabs>
+
+**Experimental Sol D2 + S7 joint.** [Install Sol](#try-sol-on-nvidia-gpus), then replace `--attention-backend fa` and `--enable-cache-dit false` in either example above with these flags. Keep the example's layer placement. The 5090 stores cache residuals on the CPU and the PRO 6000 keeps them on the GPU. Check visual details and speech against FA. The 5090 sample changed both framing and voice timbre.
+
+```bash
+--attention-backend sol_attn \
+--attention-backend-config '{"tau":1.0,"dense_steps":2,"kv_splits":1}' \
+--enable-cache-dit true \
+--cache-dit-params '{"scm_preset":"magi2_s7","audio_never_skip":false,"taylorseer_order":1}'
+```
 
 #### Multi-GPU RTX recipes
 
