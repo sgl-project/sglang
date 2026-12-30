@@ -3765,6 +3765,11 @@ class SchedulerDisaggregationDecodeMixin:
             self._start_host_restores()
             restores_ready = self._host_restores_ready()
 
+        enable_hisparse = bool(getattr(self, "enable_hisparse", False))
+        hisparse_preloads_ready = (
+            self._hisparse_preloads_ready() if enable_hisparse else set()
+        )
+
         curr_batch_size = running_batch.batch_size()
 
         batch_size = min(self.req_to_token_pool.size, self.get_max_running_requests())
@@ -3792,8 +3797,21 @@ class SchedulerDisaggregationDecodeMixin:
         can_run_list: List[Req] = []
 
         for req in self.waiting_queue:
+            if len(can_run_list) >= num_not_used_batch:
+                break
+            if (
+                enable_hisparse
+                and req.hisparse_preload_event is not None
+                and id(req) not in hisparse_preloads_ready
+            ):
+                if admit_cap is not None:
+                    # DecodeAdmitCap.allowance() grants contiguous queue-head
+                    # positions; do not let a later request consume this head
+                    # request's exemption.
+                    break
+                continue
             # A request restored from host memory waits until its copy has finished.
-            if len(can_run_list) < num_not_used_batch and (
+            if (
                 not host_restore
                 or req.kv.restore_done_event is None
                 or id(req) in restores_ready
@@ -3801,6 +3819,8 @@ class SchedulerDisaggregationDecodeMixin:
                 can_run_list.append(req)
                 if req.kv.restore_done_event is not None:
                     finish_restore_kv_cache(req, self.tree_cache)
+                if enable_hisparse and req.hisparse_preload_event is not None:
+                    self.hisparse_coordinator.finish_preload(req)
                 # `move_preallocated` matched and locked new requests; a retracted or
                 # rebootstrapped one owns its row, and a re-match here takes no lock.
                 if get_disagg().disaggregation_decode_enable_radix_cache:
@@ -3897,6 +3917,33 @@ class SchedulerDisaggregationDecodeMixin:
             return {id(req) for req in pending}
         ready = torch.tensor(
             [int(req.kv.restore_done_event.query()) for req in pending],
+            dtype=torch.int32,
+        )
+        for group in (self.attn_tp_cpu_group, self.attn_cp_cpu_group):
+            if group is not None and torch.distributed.get_world_size(group) > 1:
+                torch.distributed.all_reduce(
+                    ready, op=torch.distributed.ReduceOp.MIN, group=group
+                )
+        return {id(req) for req, done in zip(pending, ready.tolist()) if done}
+
+    def _hisparse_preloads_ready(self: Scheduler) -> set[int]:
+        """Ids of waiting requests whose HiSparse side-stream preload finished
+        on every rank that shares them.
+
+        Mirrors ``_host_restores_ready``: attention-TP and attention-CP ranks
+        agree via MIN all-reduce over a per-request readiness vector, while PP
+        stages admit without a cross-stage collective and order via
+        ``finish_preload()`` on GPU.
+        """
+        pending = [
+            req for req in self.waiting_queue if req.hisparse_preload_event is not None
+        ]
+        if not pending:
+            return set()
+        if get_parallel().pp_size > 1:
+            return {id(req) for req in pending}
+        ready = torch.tensor(
+            [int(req.hisparse_preload_event.query()) for req in pending],
             dtype=torch.int32,
         )
         for group in (self.attn_tp_cpu_group, self.attn_cp_cpu_group):

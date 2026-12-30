@@ -75,6 +75,7 @@ def _make_req(rid="test-req-0", origin_input_ids=None, output_ids=None):
         kv=ReqKvInfo(),
         finished_reason=None,
         hisparse_staging=False,
+        hisparse_preload_event=None,
         staging=False,
     )
     req.finished = lambda: req.finished_reason is not None
@@ -840,6 +841,34 @@ class TestHiSparseUnit(unittest.TestCase):
 
         self._cleanup_req(req, kv_loc, logical_only=True)
         self._assert_sizes_restored(initial, "direct_path")
+
+    def test_request_lifecycle_direct_path_short_async_preload(self):
+        """Short direct-to-host request preloads asynchronously onto device buffer."""
+        initial = self._get_initial_sizes()
+        fill_len = self.page_size * 2
+        req = _make_req("direct-short-req", list(range(fill_len)))
+        self._alloc_req_slot(req)
+
+        kv_loc = self._alloc_kv(req, fill_len, logical_only=True)
+        self._populate_host_pool(req, fill_len)
+        self.coordinator.admit_request_direct(req)
+
+        self.assertFalse(req.hisparse_staging)
+        self.assertIsNotNone(req.hisparse_preload_event)
+        self.coordinator.finish_preload(req)
+        self.assertIsNone(req.hisparse_preload_event)
+
+        device_locs = self.coordinator.req_to_device_buffer[
+            req.kv.req_pool_idx, :fill_len
+        ]
+        tokens = torch.arange(fill_len, dtype=torch.int32, device=DEVICE)
+        for lid in range(LAYER_NUM):
+            self._assert_kv_correct(
+                device_locs, tokens, layer_id=lid, count=fill_len, msg="DirectShort: "
+            )
+
+        self._cleanup_req(req, kv_loc, logical_only=True)
+        self._assert_sizes_restored(initial, "direct_path_short_async_preload")
 
     # ==================================================================
     # Test: PD decode prealloc host page allocation

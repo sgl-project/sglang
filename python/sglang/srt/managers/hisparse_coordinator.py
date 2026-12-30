@@ -744,6 +744,7 @@ class HiSparseCoordinator:
         )
 
         self.write_staging_stream = device_module.Stream()
+        self.preload_stream = device_module.Stream()
         self.decode_backup_stream = device_module.Stream()
         self.ack_staging_queue = IndexedReqList(
             ListKind.HISPARSE_STAGING, req_of=lambda x: x.req
@@ -894,6 +895,7 @@ class HiSparseCoordinator:
         # Drain in-flight transfers so the buffer is idle, then unregister it.
         # See HostKVCache.destroy for why the explicit unregister matters.
         self.write_staging_stream.synchronize()
+        self.preload_stream.synchronize()
         self.decode_backup_stream.synchronize()
         if self.enable_prefetch:
             # Skip-layer copies read the pinned host pool on the prefetch stream.
@@ -987,6 +989,7 @@ class HiSparseCoordinator:
                 :, req.kv.req_pool_idx, : self.device_buffer_size
             ] = -1
             self.spec_swap.invalidate_cache(req.kv.req_pool_idx)
+            req.hisparse_preload_event = None
 
         req.hisparse_staging = False
         self._skip_first_backup[req.kv.req_pool_idx] = True
@@ -998,8 +1001,18 @@ class HiSparseCoordinator:
         return kv_allocated_len
 
     def _preload_to_device_buffer(self, req: Req) -> None:
-        """Preload all tokens from host pool into the device buffer."""
+        """Asynchronously preload all tokens from host pool into the device buffer.
+
+        Runs on ``self.preload_stream`` so short-request PD admissions do not
+        block ``forward_stream`` via ``schedule_stream``.  ``start_event`` on
+        the current stream transitively orders this H2D after
+        ``alloc_device_buffer()`` and any earlier ``release_request()``
+        barriers on ``decode_producer_stream`` and ``decode_backup_stream``.
+        """
         n = self.host_token_len(req.kv.kv_allocated_len)
+        if n <= 0:
+            req.hisparse_preload_event = None
+            return
         host_indices = self.req_to_host_pool[req.kv.req_pool_idx, :n]
         device_locs = self.req_to_device_buffer[req.kv.req_pool_idx, :n]
 
@@ -1008,14 +1021,39 @@ class HiSparseCoordinator:
             if self.is_m3_hisparse
             else range(self.mem_pool_device.layer_num)
         )
-        for layer_id in layer_ids:
-            self.mem_pool_host.load_to_device_per_layer(
-                self.mem_pool_device,
-                host_indices,
-                device_locs,
-                layer_id,
-                io_backend="kernel",
-            )
+
+        start_event = device_module.Event()
+        finish_event = device_module.Event()
+        start_event.record()
+        with device_module.stream(self.preload_stream):
+            start_event.wait(self.preload_stream)
+            for layer_id in layer_ids:
+                self.mem_pool_host.load_to_device_per_layer(
+                    self.mem_pool_device,
+                    host_indices,
+                    device_locs,
+                    layer_id,
+                    io_backend="kernel",
+                )
+            finish_event.record(self.preload_stream)
+            if host_indices.is_cuda:
+                host_indices.record_stream(self.preload_stream)
+            if device_locs.is_cuda:
+                device_locs.record_stream(self.preload_stream)
+        req.hisparse_preload_event = finish_event
+
+    def finish_preload(self, req: Req) -> None:
+        """Order the current stream after a request's async preload and clear it.
+
+        When ``pp_size == 1``, the event already passed ``query()`` across all
+        sharing ranks, so ``wait_event`` is a lightweight GPU-side fence; under
+        PP it orders the upcoming forward on GPU without a cross-stage collective.
+        """
+        event = req.hisparse_preload_event
+        if event is None:
+            return
+        device_module.current_stream().wait_event(event)
+        req.hisparse_preload_event = None
 
     def alloc_device_buffer(self, req: Req) -> None:
         if self.is_dsv4_hisparse:
@@ -1399,6 +1437,14 @@ class HiSparseCoordinator:
         if req.hisparse_staging:
             self._release_staging(req)
             return
+        # Synchronize this request's in-flight preload event before freeing its
+        # device buffer and host slots (host slots may be reused immediately by
+        # an unordered RDMA write), without draining later preloads queued behind
+        # it on preload_stream.
+        preload_event = req.hisparse_preload_event
+        if preload_event is not None:
+            preload_event.synchronize()
+            req.hisparse_preload_event = None
 
         # release resources only after the execution of a potential overlapped batch
         if self.decode_producer_stream is not None:
