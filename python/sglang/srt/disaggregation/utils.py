@@ -1196,10 +1196,26 @@ class MetadataBuffers:
                     )
                 else:
                     self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
-        # Store bootstrap_room for validation on decode side
+        # Store bootstrap_room and logical prefix/prompt chain seals on decode side.
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
         )
+        if (
+            envs.SGLANG_ENABLE_KV_PAGE_SEAL.get()
+            and self.bootstrap_room.shape[1] >= 3
+            and req.origin_input_ids is not None
+        ):
+            from sglang.srt.mem_cache.page_seal import compute_req_chain_seal
+
+            decode_prefix_len = req.disagg_decode_prefix_len
+            self.bootstrap_room[req.metadata_buffer_index, 1] = (
+                compute_req_chain_seal(req, req.origin_input_ids, decode_prefix_len)
+                if decode_prefix_len > 0
+                else 0
+            )
+            self.bootstrap_room[req.metadata_buffer_index, 2] = compute_req_chain_seal(
+                req, req.origin_input_ids, len(req.origin_input_ids)
+            )
 
 
 #########################

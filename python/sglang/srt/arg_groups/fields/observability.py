@@ -208,6 +208,13 @@ class Observability(msgspec.Struct):
         int,
         "Every N forward steps, run a full-pool sweep.",
     ] = 0
+    kv_lifecycle_checksum: A[
+        str,
+        Arg(
+            help="Opt-in physical KV content digest verification across generation, HiCache, retraction, PD, and reuse. 'off' keeps only the zero-cost logical chain seal (default). 'boundary' samples first/last layers on async transfers. 'strict' verifies full valid slices across all layers.",
+            choices=["off", "boundary", "strict"],
+        ),
+    ] = "off"
 
     # -------------------------------------------------------------------------
     # Debug tensor dumps
