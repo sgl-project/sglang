@@ -1,26 +1,551 @@
 #include "common.h"
 #include "flash_attn.h"
 #include "gemm.h"
+#include "workspace.h"
+
+/*
+ * NOTE: CPU AMX Extend Attention (`extend_attention_cpu`)
+ *
+ *  * Adaptive L1/L2 tiling: prepack path selects (32, 256) / (64, 512) / (128, 512) / (64, 1024) / (128, 1024)
+ *    by max_len_extend, concurrency, and max_seq_len_kv; non-prepack path uses (32, 64) / (64, 256) / (128, 256).
+ *
+ *  * cpu::Workspace (64B-aligned, 2 MB hugepage): reserves M-invariant per-thread scratch first, then metadata
+ *    and prepacked K/V buffers.
+ *
+ *  * Cost-model global K/V VNNI-2 prepack: enabled for non-cross-attn, non-tree-mask calls with
+ *    max_seq_len_kv > 64, effective_reuse >= 2.0, and footprint <= 256 MB. Unifies prefix (k_buffer/v_buffer)
+ *    and extend (k_extend/v_extend) into contiguous 16-aligned blocks via 64-token sub-chunks (saturating cores
+ *    even when H_KV == 1), then orders Phase 2 by (head_kv_id, group_id, q_blk) for GQA L2 KV reuse.
+ *
+ *  * Load-balanced scheduling & fast masking: causal zigzag pairing + FLOP-weighted prefix-sum partitioning
+ *    (`parallel_for_cost`), SWA left-boundary block skipping, and per-row `valid_n`/`is_first` softmax pruning.
+ *    (Strided Q is read directly by BRGEMM; per-thread q_buf copy is omitted because small-tile stores stall AMX.)
+ */
 
 namespace {
 
-// [NOTE]: extend attention for CPU
-//   1. BLOCK_M and BLOCK_N tuned for various seq lengths
-//   2. can handle non-contiguous k_extend and v_extend
-//   3. computes attention for prefix and extend separately
-//   4. TODO: apply head dimension blocking to optimize GQA
-//   5. optional tree mask for speculative decoding TARGET_VERIFY (EAGLE topk > 1):
-//      `tree_mask` is a flat [batches * qlen * qlen] bool tensor in
-//      TreeMaskMode::QLEN_ONLY layout, where qlen == extend_seq_lens[bs] ==
-//      max_len_extend (uniform across the batch, equal to draft_token_num).
-//      Row i = query draft token, column j = key draft token; true means query i
-//      may attend key j (each row marks self + ancestors + root). The committed
-//      prefix (stage 1) is implicitly fully visible to every draft token, which
-//      is why the mask only covers the qlen x qlen new-token block; the GPU
-//      FULL_MASK layout carries the prefix columns explicitly but they are
-//      all-true for EAGLE. When tree_mask is absent, stage 2 falls back to the
-//      plain causal mask (correct for non-spec extend and topk == 1 chains).
-//
+// NOTE: `tree_mask` is a flat [batches * qlen * qlen] bool tensor (TreeMaskMode::QLEN_ONLY, qlen == max_len_extend)
+// where row i = query draft token, col j = key draft token; prefix tokens are implicitly visible.
+constexpr size_t kMaxExtendPrepackBytes = 256ULL * 1024 * 1024;
+constexpr int kPrepackSubChunk = 64;
+
+// The window includes the query itself. Cross-attention sees the full encoder.
+inline int right_context(int kv_total, int64_t window, bool is_cross_attn, bool is_causal) {
+  if (is_cross_attn) {
+    return kv_total;
+  }
+  if (is_causal) {
+    return 0;
+  }
+  return window > 0 ? std::min<int64_t>(kv_total, window - 1) : kv_total;
+}
+
+// Pack K tokens in [chunk_start, chunk_start + chunk_len) into VNNI-2 dst (straddling prefix/extend if needed).
+template <typename scalar_t, typename packed_t, typename index_t>
+inline void pack_k_range(
+    scalar_t* __restrict__ dst,
+    const packed_t* __restrict__ k_buffer,
+    const float* __restrict__ k_buf_scale,
+    const scalar_t* __restrict__ k_extend,
+    const index_t* __restrict__ req_to_token_row,
+    int head_kv_id,
+    int chunk_start,
+    int chunk_len,
+    int p_end,
+    int seq_len_prefix,
+    int seq_extend_start_loc,
+    int kv_offset,
+    int head_size,
+    int k_strideN,
+    int k_strideH,
+    int ke_strideN,
+    int ke_strideH,
+    int ld_dst) {
+  const int p_len = std::min(chunk_len, std::max(0, p_end - chunk_start));
+  const int e_len = chunk_len - p_len;
+  if (p_len > 0) {
+    pack_vnni<scalar_t, packed_t, index_t>(
+        /*       dst */ dst,
+        /*       src */ k_buffer + head_kv_id * k_strideH,
+        /* src_scale */ k_buf_scale,
+        /*       ind */ req_to_token_row + chunk_start + kv_offset,
+        /*         N */ p_len,
+        /*         K */ head_size,
+        /*    ld_src */ k_strideN,
+        /*    ld_dst */ ld_dst);
+  }
+  if (e_len > 0) {
+    const int e_start = (chunk_start + p_len) - seq_len_prefix;
+    pack_vnni<scalar_t>(
+        /*    dst */ dst + p_len * 2,
+        /*    src */ k_extend + (seq_extend_start_loc + e_start) * ke_strideN + head_kv_id * ke_strideH,
+        /*      N */ e_len,
+        /*      K */ head_size,
+        /* ld_src */ ke_strideN,
+        /* ld_dst */ ld_dst);
+  }
+}
+
+// Pack V tokens in [chunk_start, chunk_start + chunk_len) into VNNI-2 dst (straddling prefix/extend if needed).
+template <typename scalar_t, typename packed_t, typename index_t>
+inline void pack_v_range(
+    scalar_t* __restrict__ dst,
+    const packed_t* __restrict__ v_buffer,
+    const float* __restrict__ v_buf_scale,
+    const scalar_t* __restrict__ v_extend,
+    const index_t* __restrict__ req_to_token_row,
+    int head_kv_id,
+    int chunk_start,
+    int chunk_len,
+    int p_end,
+    int seq_len_prefix,
+    int seq_extend_start_loc,
+    int kv_offset,
+    int head_size_v,
+    int v_strideN,
+    int v_strideH,
+    int ve_strideN,
+    int ve_strideH) {
+  const int p_len = std::min(chunk_len, std::max(0, p_end - chunk_start));
+  const int e_len = chunk_len - p_len;
+  if (e_len == 0) {
+    pack_vnni2<scalar_t, packed_t, index_t>(
+        /*       dst */ dst,
+        /*       src */ v_buffer + head_kv_id * v_strideH,
+        /* src_scale */ v_buf_scale,
+        /*       ind */ req_to_token_row + chunk_start + kv_offset,
+        /*         K */ p_len,
+        /*         N */ head_size_v,
+        /*    ld_src */ v_strideN,
+        /*    ld_dst */ head_size_v);
+  } else if (p_len == 0) {
+    const int e_start = chunk_start - seq_len_prefix;
+    pack_vnni2<scalar_t>(
+        /*    dst */ dst,
+        /*    src */ v_extend + (seq_extend_start_loc + e_start) * ve_strideN + head_kv_id * ve_strideH,
+        /*      K */ e_len,
+        /*      N */ head_size_v,
+        /* ld_src */ ve_strideN,
+        /* ld_dst */ head_size_v);
+  } else if ((p_len & 1) == 0) {
+    pack_vnni2<scalar_t, packed_t, index_t>(
+        /*       dst */ dst,
+        /*       src */ v_buffer + head_kv_id * v_strideH,
+        /* src_scale */ v_buf_scale,
+        /*       ind */ req_to_token_row + chunk_start + kv_offset,
+        /*         K */ p_len,
+        /*         N */ head_size_v,
+        /*    ld_src */ v_strideN,
+        /*    ld_dst */ head_size_v);
+    pack_vnni2<scalar_t>(
+        /*    dst */ dst + (p_len >> 1) * head_size_v * 2,
+        /*    src */ v_extend + seq_extend_start_loc * ve_strideN + head_kv_id * ve_strideH,
+        /*      K */ e_len,
+        /*      N */ head_size_v,
+        /* ld_src */ ve_strideN,
+        /* ld_dst */ head_size_v);
+  } else {
+    // Odd p_len straddling seq_len_prefix: pack even prefix rows, pair boundary (prefix[last], extend[0]),
+    // then pack remaining extend rows.
+    if (p_len > 1) {
+      pack_vnni2<scalar_t, packed_t, index_t>(
+          /*       dst */ dst,
+          /*       src */ v_buffer + head_kv_id * v_strideH,
+          /* src_scale */ v_buf_scale,
+          /*       ind */ req_to_token_row + chunk_start + kv_offset,
+          /*         K */ p_len - 1,
+          /*         N */ head_size_v,
+          /*    ld_src */ v_strideN,
+          /*    ld_dst */ head_size_v);
+    }
+    scalar_t* __restrict__ pair_dst = dst + ((p_len - 1) >> 1) * head_size_v * 2;
+    const int64_t p_tok = req_to_token_row[chunk_start + kv_offset + p_len - 1];
+    const packed_t* __restrict__ p_row = v_buffer + p_tok * v_strideN + head_kv_id * v_strideH;
+    const scalar_t* __restrict__ e_row = v_extend + seq_extend_start_loc * ve_strideN + head_kv_id * ve_strideH;
+    const float v_sc = (v_buf_scale != nullptr) ? v_buf_scale[0] : 1.0f;
+    for (int d = 0; d < head_size_v; ++d) {
+      if constexpr (std::is_same_v<packed_t, at::Float8_e4m3fn>) {
+        pair_dst[d * 2 + 0] = static_cast<scalar_t>(static_cast<float>(p_row[d]) * v_sc);
+      } else {
+        pair_dst[d * 2 + 0] = static_cast<scalar_t>(p_row[d]);
+      }
+      pair_dst[d * 2 + 1] = e_row[d];
+    }
+    if (e_len > 1) {
+      pack_vnni2<scalar_t>(
+          /*    dst */ dst + ((p_len + 1) >> 1) * head_size_v * 2,
+          /*    src */ v_extend + (seq_extend_start_loc + 1) * ve_strideN + head_kv_id * ve_strideH,
+          /*      K */ e_len - 1,
+          /*      N */ head_size_v,
+          /* ld_src */ ve_strideN,
+          /* ld_dst */ head_size_v);
+    }
+  }
+}
+
+template <typename scalar_t, typename packed_t, typename index_t, int BLOCK_M, int BLOCK_N, bool USE_PREPACK>
+void extend_attention_kernel_impl(
+    scalar_t* __restrict__ o_extend,
+    const scalar_t* __restrict__ q_extend,
+    const scalar_t* __restrict__ k_extend,
+    const scalar_t* __restrict__ v_extend,
+    const packed_t* __restrict__ k_buffer,
+    const packed_t* __restrict__ v_buffer,
+    const float* __restrict__ k_buf_scale,
+    const float* __restrict__ v_buf_scale,
+    const index_t* __restrict__ req_to_token,
+    const int64_t* __restrict__ req_pool_indices,
+    const int64_t* __restrict__ seq_lens,
+    const int64_t* __restrict__ encoder_lens,
+    const index_t* __restrict__ extend_seq_lens,
+    const index_t* __restrict__ extend_start_loc,
+    void* __restrict__ buffer,
+    scalar_t* __restrict__ k_packed,
+    scalar_t* __restrict__ v_packed,
+    const int64_t* __restrict__ kv_seq_offsets,
+    const int32_t* __restrict__ kv_chunks,
+    const int32_t* __restrict__ q_blocks,
+    const int64_t* __restrict__ q_prefix_cost,
+    int total_kv_chunks,
+    int total_q_blocks,
+    int64_t total_kv_padded_tokens,
+    const scalar_t* __restrict__ sinks,
+    const bool* __restrict__ tree_mask,
+    int num_heads,
+    int num_heads_kv,
+    int head_size,
+    int head_size_v,
+    int q_strideM,
+    int q_strideH,
+    int ke_strideN,
+    int ke_strideH,
+    int ve_strideN,
+    int ve_strideH,
+    int k_strideN,
+    int k_strideH,
+    int v_strideN,
+    int v_strideH,
+    float sm_scale,
+    int max_context_len,
+    size_t buffer_size_per_thread,
+    int64_t sliding_window_size,
+    bool is_cross_attn,
+    bool is_causal,
+    bool kv_from_cache,
+    bool has_encoder_lens,
+    bool has_sink) {
+  const int o_strideM = num_heads * head_size_v;
+  const int o_strideH = head_size_v;
+  const int ldb_tmp = std::max(head_size, head_size_v);
+  const int num_groups = num_heads / num_heads_kv;
+  TORCH_CHECK(num_groups * num_heads_kv == num_heads);
+
+  // Phase 1: Parallel single-pass K/V VNNI-2 prepacking across [num_heads_kv, total_kv_chunks].
+  // Splitting each BLOCK_N block into 64-token sub-chunks keeps all cores busy even when H_KV == 1.
+  if constexpr (USE_PREPACK) {
+    at::parallel_for(0, num_heads_kv * total_kv_chunks, 0, [&](int begin, int end) {
+      int head_kv_id{0}, c_idx{0};
+      data_index_init(begin, head_kv_id, num_heads_kv, c_idx, total_kv_chunks);
+
+      for (int i = begin; i < end; ++i) {
+        const int bs = kv_chunks[c_idx * 3 + 0];
+        const int nb = kv_chunks[c_idx * 3 + 1];
+        const int sub = kv_chunks[c_idx * 3 + 2];
+
+        const int seq_len = static_cast<int>(seq_lens[bs]);
+        const int seq_len_extend = static_cast<int>(extend_seq_lens[bs]);
+        const int seq_len_prefix = seq_len - seq_len_extend;
+        const int seq_extend_start_loc = static_cast<int>(extend_start_loc[bs]);
+        const index_t* req_to_token_row = req_to_token + req_pool_indices[bs] * max_context_len;
+        const int kv_offset = has_encoder_lens ? static_cast<int>(encoder_lens[bs]) : 0;
+        const int64_t kv_seq_off = kv_seq_offsets[bs];
+
+        const int n = nb * BLOCK_N;
+        const int kv_block_len = std::min(BLOCK_N, seq_len - n);
+        const int k_ldb = (kv_block_len + 15) & ~15;
+        const int sub_start = sub * kPrepackSubChunk;
+        const int chunk_len = std::min(kPrepackSubChunk, kv_block_len - sub_start);
+        const int chunk_start = n + sub_start;
+        const int p_end = kv_from_cache ? seq_len : seq_len_prefix;
+
+        scalar_t* __restrict__ k_dst =
+            k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size;
+        pack_k_range<scalar_t, packed_t, index_t>(
+            k_dst + sub_start * 2,
+            k_buffer,
+            k_buf_scale,
+            k_extend,
+            req_to_token_row,
+            head_kv_id,
+            chunk_start,
+            chunk_len,
+            p_end,
+            seq_len_prefix,
+            seq_extend_start_loc,
+            kv_offset,
+            head_size,
+            k_strideN,
+            k_strideH,
+            ke_strideN,
+            ke_strideH,
+            k_ldb);
+
+        scalar_t* __restrict__ v_dst =
+            v_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size_v;
+        pack_v_range<scalar_t, packed_t, index_t>(
+            v_dst + (sub_start >> 1) * head_size_v * 2,
+            v_buffer,
+            v_buf_scale,
+            v_extend,
+            req_to_token_row,
+            head_kv_id,
+            chunk_start,
+            chunk_len,
+            p_end,
+            seq_len_prefix,
+            seq_extend_start_loc,
+            kv_offset,
+            head_size_v,
+            v_strideN,
+            v_strideH,
+            ve_strideN,
+            ve_strideH);
+
+        // Zero-pad tail V rows to 16-alignment on the last sub-chunk of the block.
+        if (sub_start + chunk_len == kv_block_len && kv_block_len < k_ldb) {
+          const int64_t packed_rows = (kv_block_len + 1) >> 1;
+          const int64_t target_rows = k_ldb >> 1;
+          if (packed_rows < target_rows) {
+            fill_stub(v_dst + packed_rows * head_size_v * 2, 0.f, (target_rows - packed_rows) * head_size_v * 2);
+          }
+        }
+
+        data_index_step(head_kv_id, num_heads_kv, c_idx, total_kv_chunks);
+      }
+    });
+  }
+
+  // Phase 2: Attention compute ordered by (head_kv_id, group_id, q_blk) for GQA L2 KV reuse,
+  // partitioned across threads by FLOP prefix sum.
+  const int total_tasks = num_heads * total_q_blocks;
+  parallel_for_cost(num_heads, total_q_blocks, q_prefix_cost, total_tasks, [&](int begin, int end) {
+    int head_kv_id{0}, group_id{0}, q_blk{0};
+    data_index_init(begin, head_kv_id, num_heads_kv, group_id, num_groups, q_blk, total_q_blocks);
+
+    const int tid = get_thread_num();
+    float* __restrict__ s_i = reinterpret_cast<float*>(static_cast<char*>(buffer) + tid * buffer_size_per_thread);
+    float* __restrict__ v_prime = s_i + BLOCK_M * BLOCK_N;
+    scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * head_size_v);
+    scalar_t* __restrict__ Btmp = USE_PREPACK ? nullptr : (s_delta + BLOCK_M * BLOCK_N);
+    if constexpr (!USE_PREPACK) {
+      fill_stub(Btmp, 0.f, BLOCK_N * ldb_tmp);
+    }
+
+    alignas(64) float s_prime[BLOCK_M];
+    alignas(64) float m_prime[BLOCK_M];
+
+    for (int i = begin; i < end; ++i) {
+      const int head_id = head_kv_id * num_groups + group_id;
+      const int bs = q_blocks[q_blk * 2 + 0];
+      const int mb = q_blocks[q_blk * 2 + 1];
+
+      const int seq_len = static_cast<int>(seq_lens[bs]);
+      const int seq_len_extend = static_cast<int>(extend_seq_lens[bs]);
+      const int seq_len_prefix = seq_len - seq_len_extend;
+      const int seq_extend_start_loc = static_cast<int>(extend_start_loc[bs]);
+      const index_t* req_to_token_row = req_to_token + req_pool_indices[bs] * max_context_len;
+      const int kv_offset = (has_encoder_lens && !is_cross_attn) ? static_cast<int>(encoder_lens[bs]) : 0;
+      const int64_t kv_seq_off = USE_PREPACK ? kv_seq_offsets[bs] : 0;
+
+      const int m = mb * BLOCK_M;
+      const int m_size = std::min(BLOCK_M, seq_len_extend - m);
+
+      const int kv_total = is_cross_attn ? static_cast<int>(encoder_lens[bs]) : seq_len;
+      const int right = right_context(kv_total, sliding_window_size, is_cross_attn, is_causal);
+      const int kv_end = std::min(kv_total, seq_len_prefix + m + m_size + right);
+      const int kv_start =
+          (!is_cross_attn && sliding_window_size > 0)
+              ? (std::max(0, seq_len_prefix + m - static_cast<int>(sliding_window_size) + 1) / BLOCK_N) * BLOCK_N
+              : 0;
+      const int p_end = (is_cross_attn || kv_from_cache) ? kv_total : seq_len_prefix;
+
+      const scalar_t* __restrict__ q_ptr = q_extend + (seq_extend_start_loc + m) * q_strideM + head_id * q_strideH;
+
+      fill_stub(v_prime, 0.f, m_size * head_size_v);
+      fill_stub(s_prime, 0.f, m_size);
+      fill_stub(m_prime, -std::numeric_limits<scalar_t>::infinity(), m_size);
+
+      for (int n = kv_start; n < kv_end; n += BLOCK_N) {
+        const int n_size = std::min(BLOCK_N, kv_end - n);
+        const int padded_n_size = (n_size + 15) & ~15;
+
+        const scalar_t* __restrict__ k_blk_ptr;
+        int k_ldb;
+        if constexpr (USE_PREPACK) {
+          const int kv_block_len = std::min(BLOCK_N, seq_len - n);
+          k_ldb = (kv_block_len + 15) & ~15;
+          k_blk_ptr =
+              k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size;
+        } else {
+          k_ldb = padded_n_size;
+          pack_k_range<scalar_t, packed_t, index_t>(
+              Btmp,
+              k_buffer,
+              k_buf_scale,
+              k_extend,
+              req_to_token_row,
+              head_kv_id,
+              n,
+              n_size,
+              p_end,
+              seq_len_prefix,
+              seq_extend_start_loc,
+              kv_offset,
+              head_size,
+              k_strideN,
+              k_strideH,
+              ke_strideN,
+              ke_strideH,
+              k_ldb);
+          k_blk_ptr = Btmp;
+        }
+
+        // s_i <- Q @ K
+        at::native::cpublas::brgemm(
+            /* M     */ m_size,
+            /* N     */ padded_n_size,
+            /* K     */ head_size,
+            /* lda   */ q_strideM,
+            /* ldb   */ k_ldb,
+            /* ldc   */ BLOCK_N,
+            /* add_C */ false,
+            /* A     */ q_ptr,
+            /* B     */ k_blk_ptr,
+            /* C     */ s_i);
+
+        const bool has_tree_mask_block = (tree_mask != nullptr) && (n + n_size > seq_len_prefix);
+        const bool mask_right = tree_mask == nullptr && n + n_size > seq_len_prefix + m + right + 1;
+        const bool is_swa_block = !is_cross_attn && (sliding_window_size > 0) &&
+                                  (seq_len_prefix + m + m_size - static_cast<int>(sliding_window_size) > n);
+        const bool is_first = (n == kv_start);
+
+        if (has_tree_mask_block) {
+          // TreeMaskMode::QLEN_ONLY: prefix columns (< seq_len_prefix) are fully visible; extend columns use tree_mask.
+          const int col_start = std::max(0, seq_len_prefix - n);
+          const int ext_col_base = n + col_start - seq_len_prefix;
+          const bool* __restrict__ mask_base =
+              tree_mask + (static_cast<int64_t>(bs) * seq_len_extend + m) * seq_len_extend + ext_col_base;
+          for (int row = 0; row < m_size; ++row) {
+            float* __restrict__ row_ptr = s_i + row * BLOCK_N;
+            const bool* __restrict__ mask_ptr = mask_base + static_cast<int64_t>(row) * seq_len_extend;
+            for (int col = col_start; col < n_size; ++col) {
+              if (!mask_ptr[col - col_start]) {
+                row_ptr[col] = -std::numeric_limits<float>::infinity();
+              }
+            }
+          }
+        }
+
+        for (int row = 0; row < m_size; ++row) {
+          const int q_pos = seq_len_prefix + m + row;
+          int valid_n = mask_right ? std::clamp(q_pos + right + 1 - n, 0, n_size) : n_size;
+          if (is_swa_block) {
+            const int swa_mask_cols = std::max(0, q_pos - static_cast<int>(sliding_window_size) + 1 - n);
+            if (swa_mask_cols >= valid_n) {
+              valid_n = 0;
+            } else if (swa_mask_cols > 0) {
+              fill_stub(s_i + row * BLOCK_N, -std::numeric_limits<float>::infinity(), swa_mask_cols);
+            }
+          }
+          flash_attn_softmax<scalar_t, BLOCK_M, BLOCK_N>::apply(
+              s_i,
+              s_delta,
+              v_prime,
+              s_prime,
+              m_prime,
+              m_size,
+              valid_n,
+              padded_n_size,
+              head_size_v,
+              sm_scale,
+              row,
+              is_first);
+        }
+
+        const scalar_t* __restrict__ v_blk_ptr;
+        if constexpr (USE_PREPACK) {
+          v_blk_ptr =
+              v_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size_v;
+        } else {
+          pack_v_range<scalar_t, packed_t, index_t>(
+              Btmp,
+              v_buffer,
+              v_buf_scale,
+              v_extend,
+              req_to_token_row,
+              head_kv_id,
+              n,
+              n_size,
+              p_end,
+              seq_len_prefix,
+              seq_extend_start_loc,
+              kv_offset,
+              head_size_v,
+              v_strideN,
+              v_strideH,
+              ve_strideN,
+              ve_strideH);
+          if (n_size < padded_n_size) {
+            const int64_t packed_rows = (n_size + 1) >> 1;
+            const int64_t target_rows = padded_n_size >> 1;
+            if (packed_rows < target_rows) {
+              fill_stub(Btmp + packed_rows * head_size_v * 2, 0.f, (target_rows - packed_rows) * head_size_v * 2);
+            }
+          }
+          v_blk_ptr = Btmp;
+        }
+
+        // V' <- s_delta @ V + V'
+        at::native::cpublas::brgemm(
+            /* M     */ m_size,
+            /* N     */ head_size_v,
+            /* K     */ padded_n_size,
+            /* lda   */ BLOCK_N,
+            /* ldb   */ head_size_v,
+            /* ldc   */ head_size_v,
+            /* add_C */ n > kv_start,
+            /* A     */ s_delta,
+            /* B     */ v_blk_ptr,
+            /* C     */ v_prime);
+      }
+
+      scalar_t* __restrict__ out_ptr = o_extend + (seq_extend_start_loc + m) * o_strideM + head_id * o_strideH;
+      for (int row = 0; row < m_size; ++row) {
+        if (has_sink) {
+          s_prime[row] += std::exp(static_cast<float>(sinks[head_id]) - m_prime[row]);
+        }
+        const float s = s_prime[row] > 0.f ? 1.f / s_prime[row] : 0.f;
+        copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
+      }
+
+      data_index_step(head_kv_id, num_heads_kv, group_id, num_groups, q_blk, total_q_blocks);
+    }
+    at::native::cpublas::brgemm_release();
+  });
+}
+
+template <int BLOCK_M, int BLOCK_N>
+inline size_t per_thread_buffer_bytes(int head_size, int head_size_v, bool use_prepack) {
+  static_assert(BLOCK_M <= BLOCK_N, "Make sure BLOCK_M <= BLOCK_N to prevent buffer overflows during causal masking");
+  const size_t btmp_bytes =
+      use_prepack ? 0 : static_cast<size_t>(BLOCK_N) * std::max(head_size, head_size_v) * sizeof(uint16_t);
+  const size_t raw_bytes =
+      /* s_i     */ static_cast<size_t>(BLOCK_M) * BLOCK_N * sizeof(float) +
+      /* v_prime */ static_cast<size_t>(BLOCK_M) * head_size_v * sizeof(float) +
+      /* s_delta */ static_cast<size_t>(BLOCK_M) * BLOCK_N * sizeof(uint16_t) +
+      /* Btmp    */ btmp_bytes;
+  return cpu::align_up_bytes(raw_bytes, cpu::kWorkspaceAlign);
+}
 
 template <typename scalar_t, typename packed_t, typename index_t, int BLOCK_M, int BLOCK_N>
 void extend_attention_kernel_impl(
@@ -38,10 +563,9 @@ void extend_attention_kernel_impl(
     const int64_t* __restrict__ encoder_lens,
     const index_t* __restrict__ extend_seq_lens,
     const index_t* __restrict__ extend_start_loc,
-    const void* __restrict__ buffer,
     const scalar_t* __restrict__ sinks,
     const bool* __restrict__ tree_mask,
-    int batches,
+    int num_seqs,
     int num_heads,
     int num_heads_kv,
     int head_size,
@@ -59,368 +583,215 @@ void extend_attention_kernel_impl(
     float sm_scale,
     int max_num_reqs,
     int max_context_len,
-    int max_total_num_tokens,
     int max_len_extend,
-    int buffer_size_per_thread,
+    int num_threads,
+    int64_t total_kv_padded_tokens,
     int64_t sliding_window_size,
     bool is_prefix_skipped,
     bool is_cross_attn,
     bool is_causal,
     bool kv_from_cache,
     bool has_encoder_lens,
-    bool has_sink) {
-  // strides
-  const int o_strideM = num_heads * head_size_v;
-  const int o_strideH = head_size_v;
-
-  // we use same buffer for packed key and value
-  const int ldb_tmp = std::max(head_size, head_size_v);
-
-  const int num_groups = num_heads / num_heads_kv;
-  TORCH_CHECK(num_groups * num_heads_kv == num_heads);
-
-  // number of blocks along M
-  int MB = div_up(max_len_extend, BLOCK_M);
-
-  // parallel on [batches, num_heads, BM]
-  at::parallel_for(0, batches * num_heads * MB, 0, [&](int begin, int end) {
-    int bs{0}, head_id{0}, mb{0};
-    data_index_init(begin, bs, batches, head_id, num_heads, mb, MB);
-
-    int tid = at::get_thread_num();
-    // s_i: [BLOCK_M, BLOCK_N]
-    float* __restrict__ s_i = reinterpret_cast<float*>((char*)(buffer) + tid * buffer_size_per_thread);
-
-    // v_prime: [BLOCK_M, head_size_v]
-    float* __restrict__ v_prime = s_i + BLOCK_M * BLOCK_N;
-
-    // s_delta: [BLOCK_M, BLOCK_N]
-    scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * head_size_v);
-
-    // Btmp: [BLOCK_N, max(head_size, head_size_v)]
-    scalar_t* __restrict__ Btmp = reinterpret_cast<scalar_t*>(s_delta + BLOCK_M * BLOCK_N);
-
-    // init Btmp just once for each thread to prevent NaN
-    fill_stub(Btmp, 0.f, BLOCK_N * ldb_tmp);
-    fill_stub(s_delta, 0.f, BLOCK_M * BLOCK_N);
-
-    alignas(64) float s_prime[BLOCK_M];
-    alignas(64) float m_prime[BLOCK_M];
-
-    for (int i = begin; i < end; ++i) {
-      // seq_len = prefix + extend
-      int head_kv_id = head_id / num_groups;
-      int seq_len = seq_lens[bs];
-      int seq_len_extend = extend_seq_lens[bs];
-      int seq_len_prefix = seq_len - seq_len_extend;
-      int seq_extend_start_loc = extend_start_loc[bs];
-
-      int req_pool_id = req_pool_indices[bs];
-      const int64_t req_to_token_row_offset = static_cast<int64_t>(req_pool_id) * max_context_len;
-      int kv_offset = (has_encoder_lens && (!is_cross_attn)) ? encoder_lens[bs] : 0;
-      TORCH_CHECK(seq_len_prefix >= 0, "prefix len < 0!");
-      TORCH_CHECK(seq_len <= max_context_len, "seq_len out of scope!");
-      TORCH_CHECK(req_pool_id < max_num_reqs, "req_pool_id out of scope!");
-
-      if (is_prefix_skipped) {
-        TORCH_CHECK(seq_len_prefix == 0, "extend attention: expect seq_len_prefix to be 0, got ", seq_len_prefix);
-      }
-
-      if (tree_mask != nullptr) {
-        // QLEN_ONLY layout assumes a uniform qlen across the batch (TARGET_VERIFY)
-        TORCH_CHECK(
-            seq_len_extend == max_len_extend,
-            "extend attention: tree_mask requires uniform extend_seq_lens, got ",
-            seq_len_extend,
-            " vs ",
-            max_len_extend);
-      }
-
-      // offset and size in MB
-      int m = mb * BLOCK_M;
-      int m_size = std::min(BLOCK_M, seq_len_extend - m);
-
-      if (m_size <= 0) {
-        data_index_step(bs, batches, head_id, num_heads, mb, MB);
-        continue;
-      }
-
-      // get query
-      const scalar_t* __restrict__ q_ptr = q_extend + (seq_extend_start_loc + m) * q_strideM + head_id * q_strideH;
-
-      // init v', s' and m'
-      fill_stub(v_prime, 0.f, m_size * head_size_v);
-      fill_stub(s_prime, 0.f, m_size);
-      fill_stub(m_prime, -std::numeric_limits<scalar_t>::infinity(), m_size);
-      // stage 1: compute scores with prefix
-      // kv_from_cache has no stage 2, so cover the extend range and stop at the diagonal
-      int kv_start = 0;
-      int kv_end = is_cross_attn ? encoder_lens[bs] : (kv_from_cache ? seq_len_prefix + m + m_size : seq_len_prefix);
-      for (int n = kv_start; n < kv_end; n += BLOCK_N) {
-        int n_size = std::min(BLOCK_N, kv_end - n);
-
-        // `n_size` is K in 2nd gemm, pad to TILE_K;
-        const int padded_n_size = div_up(n_size, TILE_K) * TILE_K;
-
-        // get key and pack
-        pack_vnni<scalar_t, packed_t, index_t>(
-            /*    dst */ Btmp,
-            /*    src */ k_buffer + head_kv_id * k_strideH,
-            /* src_scale*/ k_buf_scale,
-            /*    ind */ req_to_token + req_to_token_row_offset + n + kv_offset,
-            /*     N  */ n_size,
-            /*     K  */ head_size,
-            /* ld_src */ k_strideN,
-            /* ld_dst */ BLOCK_N);
-
-        // calculate s_i <- Q @ K
-        at::native::cpublas::brgemm(
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ head_size,
-            /* lda   */ q_strideM,
-            /* ldb   */ BLOCK_N,
-            /* ldc   */ BLOCK_N,
-            /* add_C */ false,
-            /* A     */ q_ptr,
-            /* B     */ Btmp,
-            /* C     */ s_i);
-
-        for (int row = 0; row < m_size; ++row) {
-          bool row_is_empty = false;
-          if (kv_from_cache) {
-            int first_future_col = seq_len_prefix + m + row + 1;
-            if (n >= first_future_col) {
-              row_is_empty = true;
-            } else if (first_future_col < n + n_size) {
-              fill_stub(
-                  s_i + row * BLOCK_N + (first_future_col - n),
-                  -std::numeric_limits<float>::infinity(),
-                  n + n_size - first_future_col);
-            }
-          }
-          if (!row_is_empty && sliding_window_size > 0) {
-            int last_col = seq_len_prefix + row + m - sliding_window_size + 1;
-            if (last_col >= n + n_size) {
-              row_is_empty = true;
-            } else {
-              fill_stub(s_i + row * BLOCK_N, -std::numeric_limits<float>::infinity(), last_col - n);
-            }
-          }
-          if (row_is_empty) {
-            // s_delta is reused across blocks - zero an empty row rather than
-            // skip it, or P @ V below applies the previous block's weights here
-            fill_stub(s_delta + row * BLOCK_N, 0.f, padded_n_size);
-            continue;
-          }
-          flash_attn_softmax<scalar_t, BLOCK_M, BLOCK_N>::apply(
-              s_i, s_delta, v_prime, s_prime, m_prime, m_size, n_size, padded_n_size, head_size_v, sm_scale, row);
-        }
-
-        // get value and pack
-        pack_vnni2<scalar_t, packed_t, index_t>(
-            /*    dst */ Btmp,
-            /*    src */ v_buffer + head_kv_id * v_strideH,
-            /* src_scale*/ v_buf_scale,
-            /*    ind */ req_to_token + req_to_token_row_offset + n + kv_offset,
-            /*     K  */ n_size,
-            /*     N  */ head_size_v,
-            /* ld_src */ v_strideN,
-            /* ld_dst */ head_size_v);
-
-        // calculate V' <- s_delta @ V + V'
-        at::native::cpublas::brgemm(
-            /* M     */ m_size,
-            /* N     */ head_size_v,
-            /* K     */ padded_n_size,  // n_size
-            /* lda   */ BLOCK_N,
-            /* ldb   */ head_size_v,
-            /* ldc   */ head_size_v,
-            /* add_C */ true,
-            /* A     */ s_delta,
-            /* B     */ Btmp,
-            /* C     */ v_prime);
-      }  // loop with seq_len_prefix
-      if (!is_cross_attn && !kv_from_cache) {
-        // The backend includes the query itself in sliding_window_size.
-        int64_t right_window = is_causal ? 0 : seq_len_extend;
-        if (sliding_window_size > 0) {
-          right_window = std::min(right_window, sliding_window_size - 1);
-        }
-        const int num_keys = std::min<int64_t>(seq_len_extend, m + m_size + right_window);
-        for (int n = 0; n < num_keys; n += BLOCK_N) {
-          int n_size = std::min(BLOCK_N, num_keys - n);
-
-          // `n_size` is K in 2nd gemm, pad to TILE_K;
-          const int padded_n_size = div_up(n_size, TILE_K) * TILE_K;
-
-          // get key and pack
-          pack_vnni<scalar_t>(
-              /*    dst */ Btmp,
-              /*    src */ k_extend + (seq_extend_start_loc + n) * ke_strideN + head_kv_id * ke_strideH,
-              /*     N  */ n_size,
-              /*     K  */ head_size,
-              /* ld_src */ ke_strideN,
-              /* ld_dst */ BLOCK_N);
-
-          // calculate s_i <- Q @ K
-          at::native::cpublas::brgemm(
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ head_size,
-              /* lda   */ q_strideM,
-              /* ldb   */ BLOCK_N,
-              /* ldc   */ BLOCK_N,
-              /* add_C */ false,
-              /* A     */ q_ptr,
-              /* B     */ Btmp,
-              /* C     */ s_i);
-
-          // apply tree mask (speculative TARGET_VERIFY) or causal mask
-          if (tree_mask != nullptr) {
-            // [Note] tree mask for EAGLE topk > 1 (TreeMaskMode::QLEN_ONLY).
-            // mask[bs][m + row][n + col] == false -> query draft token (m + row)
-            // may not attend key draft token (n + col); set the score to -inf
-            // before softmax. The tree mask subsumes the causal constraint:
-            // ancestors always precede descendants in the draft token ordering,
-            // so permitted keys satisfy j <= i and the causal `num_keys` bound
-            // above remains valid.
-            const bool* __restrict__ mask_base =
-                tree_mask + (static_cast<int64_t>(bs) * seq_len_extend + m) * seq_len_extend + n;
-            for (int row = 0; row < m_size; ++row) {
-              float* __restrict__ row_ptr = s_i + row * BLOCK_N;
-              const bool* __restrict__ mask_ptr = mask_base + static_cast<int64_t>(row) * seq_len_extend;
-              for (int col = 0; col < n_size; ++col) {
-                if (!mask_ptr[col]) {
-                  row_ptr[col] = -std::numeric_limits<float>::infinity();
-                }
-              }
-            }
-          } else if (n + n_size - 1 > m + right_window) {
-            // A key tile can be entirely outside the window for only some rows.
-            for (int row = 0; row < m_size; ++row) {
-              const int end = std::clamp<int64_t>(m + row - n + right_window + 1, 0, n_size);
-              fill_stub(s_i + row * BLOCK_N + end, -std::numeric_limits<float>::infinity(), n_size - end);
-            }
-          }
-
-          for (int row = 0; row < m_size; ++row) {
-            if (sliding_window_size > 0 && row + m + 1 >= n + sliding_window_size - 1 &&
-                row + m + 1 < n + sliding_window_size + n_size) {
-              fill_stub(
-                  s_i + row * BLOCK_N, -std::numeric_limits<float>::infinity(), row + m - n - sliding_window_size + 1);
-            } else if (sliding_window_size > 0 && row + m + 1 >= n + sliding_window_size) {
-              continue;
-            }
-            flash_attn_softmax<scalar_t, BLOCK_M, BLOCK_N>::apply(
-                s_i, s_delta, v_prime, s_prime, m_prime, m_size, n_size, padded_n_size, head_size_v, sm_scale, row);
-          }
-
-          // get value and pack
-          pack_vnni2<scalar_t>(
-              /*    dst */ Btmp,
-              /*    src */ v_extend + (seq_extend_start_loc + n) * ve_strideN + head_kv_id * ve_strideH,
-              /*     K  */ n_size,
-              /*     N  */ head_size_v,
-              /* ld_src */ ve_strideN,
-              /* ld_dst */ head_size_v);
-
-          // calculate V' <- s_delta @ V + V'
-          at::native::cpublas::brgemm(
-              /* M     */ m_size,
-              /* N     */ head_size_v,
-              /* K     */ padded_n_size,  // n_size
-              /* lda   */ BLOCK_N,
-              /* ldb   */ head_size_v,
-              /* ldc   */ head_size_v,
-              /* add_C */ true,
-              /* A     */ s_delta,
-              /* B     */ Btmp,
-              /* C     */ v_prime);
-        }  // loop with seq_len_extend
-      }
-      scalar_t* __restrict__ out_ptr = o_extend + (seq_extend_start_loc + m) * o_strideM + head_id * o_strideH;
-      for (int row = 0; row < m_size; ++row) {
-        if (has_sink) {
-          s_prime[row] += std::exp(sinks[head_id] - m_prime[row]);
-        }
-        float s = 1 / s_prime[row];
-        copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
-      }
-
-      // move to the next index
-      data_index_step(bs, batches, head_id, num_heads, mb, MB);
+    bool has_sink,
+    bool use_prepack) {
+  int total_kv_chunks = 0;
+  int total_q_blocks = 0;
+  for (int bs = 0; bs < num_seqs; ++bs) {
+    const int sl = static_cast<int>(seq_lens[bs]);
+    const int esl = static_cast<int>(extend_seq_lens[bs]);
+    const int psl = sl - esl;
+    TORCH_CHECK(psl >= 0, "prefix len < 0!");
+    TORCH_CHECK(req_pool_indices[bs] < max_num_reqs, "req_pool_id out of scope!");
+    if (is_prefix_skipped) {
+      TORCH_CHECK(psl == 0, "extend attention: expect seq_len_prefix to be 0, got ", psl);
     }
-    at::native::cpublas::brgemm_release();
+    if (tree_mask != nullptr) {
+      TORCH_CHECK(
+          esl == max_len_extend,
+          "extend attention: tree_mask requires uniform extend_seq_lens, got ",
+          esl,
+          " vs ",
+          max_len_extend);
+    }
+    total_q_blocks += div_up(esl, BLOCK_M);
+    if (use_prepack) {
+      const int nb_cnt = div_up(sl, BLOCK_N);
+      for (int nb = 0; nb < nb_cnt; ++nb) {
+        const int blk_len = std::min(BLOCK_N, sl - nb * BLOCK_N);
+        total_kv_chunks += div_up(blk_len, kPrepackSubChunk);
+      }
+    }
+  }
+  if (total_q_blocks == 0) {
+    return;
+  }
+
+  const size_t sz = per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(head_size, head_size_v, use_prepack);
+  cpu::Workspace ws;
+  // M-invariant per-thread scratch first, then metadata and optional prepacked K/V buffers.
+  const size_t off_buf = ws.reserve_bytes(static_cast<size_t>(num_threads) * sz);
+  const size_t off_q_blk = ws.reserve<int32_t>(static_cast<size_t>(total_q_blocks) * 2);
+  const size_t off_q_cost = ws.reserve<int64_t>(static_cast<size_t>(total_q_blocks) + 1);
+  const size_t off_kv_off = use_prepack ? ws.reserve<int64_t>(num_seqs) : 0;
+  const size_t off_kv_chk = use_prepack ? ws.reserve<int32_t>(static_cast<size_t>(total_kv_chunks) * 3) : 0;
+  const size_t off_kp =
+      use_prepack ? ws.reserve<scalar_t>(static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * head_size) : 0;
+  const size_t off_vp =
+      use_prepack ? ws.reserve<scalar_t>(static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * head_size_v) : 0;
+  ws.allocate();
+
+  int32_t* q_blocks_ptr = ws.ptr<int32_t>(off_q_blk);
+  int64_t* q_cost_ptr = ws.ptr<int64_t>(off_q_cost);
+  int64_t* kv_seq_off_ptr = use_prepack ? ws.ptr<int64_t>(off_kv_off) : nullptr;
+  int32_t* kv_chunks_ptr = use_prepack ? ws.ptr<int32_t>(off_kv_chk) : nullptr;
+
+  int64_t cur_off = 0;
+  int chk_i = 0;
+  int qb_i = 0;
+  int64_t acc_cost = 0;
+  q_cost_ptr[0] = 0;
+  for (int bs = 0; bs < num_seqs; ++bs) {
+    const int sl = static_cast<int>(seq_lens[bs]);
+    const int esl = static_cast<int>(extend_seq_lens[bs]);
+    const int psl = sl - esl;
+    const int kv_total = is_cross_attn ? static_cast<int>(encoder_lens[bs]) : sl;
+    if (use_prepack) {
+      kv_seq_off_ptr[bs] = cur_off;
+      cur_off += (static_cast<int64_t>(sl) + 15) & ~int64_t(15);
+      const int nb_cnt = div_up(sl, BLOCK_N);
+      for (int nb = 0; nb < nb_cnt; ++nb) {
+        const int blk_len = std::min(BLOCK_N, sl - nb * BLOCK_N);
+        const int n_subs = div_up(blk_len, kPrepackSubChunk);
+        for (int sub = 0; sub < n_subs; ++sub) {
+          kv_chunks_ptr[chk_i * 3 + 0] = bs;
+          kv_chunks_ptr[chk_i * 3 + 1] = nb;
+          kv_chunks_ptr[chk_i * 3 + 2] = sub;
+          ++chk_i;
+        }
+      }
+    }
+    const int mb_cnt = div_up(esl, BLOCK_M);
+    for (int mb = 0; mb < mb_cnt; ++mb) {
+      const int mb_idx = (!is_cross_attn && is_causal && sliding_window_size <= 0)
+                             ? ((mb & 1) ? (mb_cnt - 1 - (mb >> 1)) : (mb >> 1))
+                             : mb;
+      const int m = mb_idx * BLOCK_M;
+      const int m_len = std::min(BLOCK_M, esl - m);
+      const int right = right_context(kv_total, sliding_window_size, is_cross_attn, is_causal);
+      const int kv_e = std::min(kv_total, psl + m + m_len + right);
+      const int kv_s = (!is_cross_attn && sliding_window_size > 0)
+                           ? (std::max(0, psl + m - static_cast<int>(sliding_window_size) + 1) / BLOCK_N) * BLOCK_N
+                           : 0;
+      q_blocks_ptr[qb_i * 2 + 0] = bs;
+      q_blocks_ptr[qb_i * 2 + 1] = mb_idx;
+      acc_cost += static_cast<int64_t>(m_len) * std::max(16, kv_e - kv_s);
+      q_cost_ptr[++qb_i] = acc_cost;
+    }
+  }
+
+  AT_DISPATCH_BOOL(use_prepack, USE_PREPACK, [&] {
+    extend_attention_kernel_impl<scalar_t, packed_t, index_t, BLOCK_M, BLOCK_N, USE_PREPACK>(
+        o_extend,
+        q_extend,
+        k_extend,
+        v_extend,
+        k_buffer,
+        v_buffer,
+        k_buf_scale,
+        v_buf_scale,
+        req_to_token,
+        req_pool_indices,
+        seq_lens,
+        encoder_lens,
+        extend_seq_lens,
+        extend_start_loc,
+        ws.ptr<void>(off_buf),
+        USE_PREPACK ? ws.ptr<scalar_t>(off_kp) : nullptr,
+        USE_PREPACK ? ws.ptr<scalar_t>(off_vp) : nullptr,
+        kv_seq_off_ptr,
+        kv_chunks_ptr,
+        q_blocks_ptr,
+        q_cost_ptr,
+        total_kv_chunks,
+        total_q_blocks,
+        total_kv_padded_tokens,
+        sinks,
+        tree_mask,
+        num_heads,
+        num_heads_kv,
+        head_size,
+        head_size_v,
+        q_strideM,
+        q_strideH,
+        ke_strideN,
+        ke_strideH,
+        ve_strideN,
+        ve_strideH,
+        k_strideN,
+        k_strideH,
+        v_strideN,
+        v_strideH,
+        sm_scale,
+        max_context_len,
+        sz,
+        sliding_window_size,
+        is_cross_attn,
+        is_causal,
+        kv_from_cache,
+        has_encoder_lens,
+        has_sink);
   });
 }
 
 }  // anonymous namespace
 
-template <int BLOCK_M, int BLOCK_N>
-inline int resize_buffer(at::Tensor& buffer, int num_threads, int head_size, int head_size_v) {
-  static_assert(BLOCK_M <= BLOCK_N, "Make sure BLOCK_M <= BLOCK_N to prevent buffer overflows during causal masking");
-  const int size_per_thread =
-      /* s_i     */ BLOCK_M * BLOCK_N * sizeof(float) +
-      /* v_prime */ BLOCK_M * head_size_v * sizeof(float) +
-      /* s_delta */ BLOCK_M * BLOCK_N * sizeof(uint16_t) +
-      /* Btmp    */ BLOCK_N * std::max(head_size, head_size_v) * sizeof(uint16_t);
-
-  buffer.resize_({num_threads, size_per_thread});
-  return size_per_thread;
-}
-
-#define LAUNCH_EXTEND_ATTENTION_KERNEL(BLOCK_M, BLOCK_N)                                   \
-  do {                                                                                     \
-    int sz = resize_buffer<BLOCK_M, BLOCK_N>(buffer, num_threads, head_size, head_size_v); \
-                                                                                           \
-    extend_attention_kernel_impl<scalar_t, packed_t, index_t, BLOCK_M, BLOCK_N>(           \
-        o_extend.data_ptr<scalar_t>(),                                                     \
-        q_extend.data_ptr<scalar_t>(),                                                     \
-        k_extend.data_ptr<scalar_t>(),                                                     \
-        v_extend.data_ptr<scalar_t>(),                                                     \
-        k_buffer.data_ptr<packed_t>(),                                                     \
-        v_buffer.data_ptr<packed_t>(),                                                     \
-        k_buf_scale_ptr,                                                                   \
-        v_buf_scale_ptr,                                                                   \
-        req_to_token.data_ptr<index_t>(),                                                  \
-        req_pool_indices.data_ptr<int64_t>(),                                              \
-        seq_lens.data_ptr<int64_t>(),                                                      \
-        encoder_lens_t.data_ptr<int64_t>(),                                                \
-        extend_seq_lens.data_ptr<index_t>(),                                               \
-        extend_start_loc.data_ptr<index_t>(),                                              \
-        buffer.data_ptr(),                                                                 \
-        sinks_tensor.data_ptr<scalar_t>(),                                                 \
-        tree_mask_ptr,                                                                     \
-        num_seqs,                                                                          \
-        num_heads,                                                                         \
-        num_heads_kv,                                                                      \
-        head_size,                                                                         \
-        head_size_v,                                                                       \
-        q_strideM,                                                                         \
-        q_strideH,                                                                         \
-        ke_strideN,                                                                        \
-        ke_strideH,                                                                        \
-        ve_strideN,                                                                        \
-        ve_strideH,                                                                        \
-        k_strideN,                                                                         \
-        k_strideH,                                                                         \
-        v_strideN,                                                                         \
-        v_strideH,                                                                         \
-        sm_scale,                                                                          \
-        max_num_reqs,                                                                      \
-        max_context_len,                                                                   \
-        max_total_num_tokens,                                                              \
-        max_len_extend,                                                                    \
-        sz,                                                                                \
-        sliding_window_size,                                                               \
-        is_prefix_skipped,                                                                 \
-        is_cross_attn,                                                                     \
-        is_causal,                                                                         \
-        kv_from_cache,                                                                     \
-        has_encoder_lens,                                                                  \
-        has_sink);                                                                         \
-  } while (0)
+#define LAUNCH_EXTEND_ATTENTION_KERNEL(BLOCK_M, BLOCK_N)                       \
+  extend_attention_kernel_impl<scalar_t, packed_t, index_t, BLOCK_M, BLOCK_N>( \
+      o_extend.data_ptr<scalar_t>(),                                           \
+      q_extend.data_ptr<scalar_t>(),                                           \
+      k_extend.data_ptr<scalar_t>(),                                           \
+      v_extend.data_ptr<scalar_t>(),                                           \
+      k_buffer.data_ptr<packed_t>(),                                           \
+      v_buffer.data_ptr<packed_t>(),                                           \
+      k_buf_scale_ptr,                                                         \
+      v_buf_scale_ptr,                                                         \
+      req_to_token.data_ptr<index_t>(),                                        \
+      req_pool_indices.data_ptr<int64_t>(),                                    \
+      sl_ptr_meta,                                                             \
+      encoder_lens_t.data_ptr<int64_t>(),                                      \
+      extend_seq_lens.data_ptr<index_t>(),                                     \
+      extend_start_loc.data_ptr<index_t>(),                                    \
+      has_sink ? sinks.value().data_ptr<scalar_t>() : nullptr,                 \
+      tree_mask_ptr,                                                           \
+      num_seqs,                                                                \
+      num_heads,                                                               \
+      num_heads_kv,                                                            \
+      head_size,                                                               \
+      head_size_v,                                                             \
+      q_strideM,                                                               \
+      q_strideH,                                                               \
+      ke_strideN,                                                              \
+      ke_strideH,                                                              \
+      ve_strideN,                                                              \
+      ve_strideH,                                                              \
+      k_strideN,                                                               \
+      k_strideH,                                                               \
+      v_strideN,                                                               \
+      v_strideH,                                                               \
+      sm_scale,                                                                \
+      max_num_reqs,                                                            \
+      max_context_len,                                                         \
+      max_len_extend,                                                          \
+      num_threads,                                                             \
+      total_kv_padded_tokens,                                                  \
+      sliding_window_size,                                                     \
+      is_prefix_skipped,                                                       \
+      is_cross_attn,                                                           \
+      is_causal,                                                               \
+      kv_from_cache,                                                           \
+      has_encoder_lens,                                                        \
+      has_sink,                                                                \
+      use_prepack)
 
 // q_extend, k_extend, v_extend, o_extend: contiguous tensors
 // k_buffer, v_buffer: (prefix + extend) tensors in mem_manager
@@ -438,8 +809,7 @@ inline int resize_buffer(at::Tensor& buffer, int num_threads, int head_size, int
 // extend_start_loc: [num_seqs]
 // encoder_lens: [num_seqs] int64 or None
 // sinks: [num_heads] or None
-// tree_mask: [num_seqs * max_len_extend * max_len_extend] bool or None
-//   TreeMaskMode::QLEN_ONLY tree mask for speculative TARGET_VERIFY; see [NOTE] 5 above.
+// tree_mask: [num_seqs * max_len_extend * max_len_extend] bool or None (TreeMaskMode::QLEN_ONLY)
 void extend_attention_cpu(
     at::Tensor& q_extend,
     const std::optional<at::Tensor>& k_extend_opt,
@@ -541,11 +911,13 @@ void extend_attention_cpu(
     TORCH_CHECK(k_buf_scale > 0.0 && v_buf_scale > 0.0, "float8 static scales must be positive");
   }
   int num_threads = at::get_num_threads();
+  if (num_seqs == 0 || max_len_extend == 0) {
+    return;
+  }
   float k_buf_scale_float = static_cast<float>(k_buf_scale);
   float v_buf_scale_float = static_cast<float>(v_buf_scale);
   const float* k_buf_scale_ptr = kv_dtype == at::ScalarType::Float8_e4m3fn ? &k_buf_scale_float : nullptr;
   const float* v_buf_scale_ptr = kv_dtype == at::ScalarType::Float8_e4m3fn ? &v_buf_scale_float : nullptr;
-  auto buffer = at::empty({}, q_extend.options().dtype(at::kChar));
 
   bool has_encoder_lens = encoder_lens.has_value();
   // Since encoder_lens is not used when it is None, encoder_lens_t can be initialized as any tensor of int64_t dtype.
@@ -555,9 +927,10 @@ void extend_attention_cpu(
     CHECK_EQ(encoder_lens_t.size(0), num_seqs);
   }
   bool has_sink = sinks.has_value();
-  at::Tensor sinks_tensor = has_sink ? sinks.value() : at::empty({num_heads}, q_extend.options());
-  CHECK_DIM(1, sinks_tensor);
-  CHECK_EQ(sinks_tensor.size(0), num_heads);
+  if (has_sink) {
+    CHECK_DIM(1, sinks.value());
+    CHECK_EQ(sinks.value().size(0), num_heads);
+  }
 
   const bool* tree_mask_ptr = nullptr;
   if (tree_mask.has_value()) {
@@ -580,19 +953,64 @@ void extend_attention_cpu(
     tree_mask_ptr = tree_mask_t.data_ptr<bool>();
   }
 
+  const int64_t* sl_ptr_meta = seq_lens.data_ptr<int64_t>();
+  int64_t max_seq_len_kv = 0;
+  int64_t total_kv_padded_tokens = 0;
+  for (int bs = 0; bs < num_seqs; ++bs) {
+    const int64_t sl = sl_ptr_meta[bs];
+    TORCH_CHECK(sl <= max_context_len, "seq_len out of scope!");
+    max_seq_len_kv = std::max(max_seq_len_kv, sl);
+    total_kv_padded_tokens += (sl + 15) & ~int64_t(15);
+  }
+
+  // Choose BLOCK_M to keep >= 4 tasks per thread when possible, then decide global K/V prepack and BLOCK_N.
+  const int64_t tasks_bm128 = static_cast<int64_t>(num_seqs) * num_heads * div_up(max_len_extend, int64_t(128));
+  const int block_m =
+      (max_len_extend <= 64) ? 32 : ((max_len_extend <= 512 || tasks_bm128 < 4 * num_threads) ? 64 : 128);
+  const double avg_mb = static_cast<double>(div_up(max_len_extend, int64_t(block_m)));
+  const int num_groups = num_heads / num_heads_kv;
+  const double effective_reuse = (is_causal ? 0.5 * (avg_mb + 1.0) : avg_mb) * static_cast<double>(num_groups);
+  const size_t prepack_bytes =
+      static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * (head_size + head_size_v) * sizeof(uint16_t);
+  const bool use_prepack = !is_cross_attn && tree_mask_ptr == nullptr && max_seq_len_kv > 64 &&
+                           effective_reuse >= 2.0 && prepack_bytes <= kMaxExtendPrepackBytes;
+  const int block_n =
+      use_prepack ? (block_m == 32 ? 256 : (max_seq_len_kv >= 4096 ? 1024 : 512)) : (block_m == 32 ? 64 : 256);
+
   AT_DISPATCH_REDUCED_FLOATING_TYPES(q_extend.scalar_type(), "extend_attention_kernel", [&] {
     AT_DISPATCH_INDEX_TYPES(index_dtype, "extend_attention_indices", [&] {
       CPU_DISPATCH_PACKED_TYPES(k_buffer.scalar_type(), "extend_attention_packed_types", [&] {
-        if (max_len_extend <= 256) {
-          LAUNCH_EXTEND_ATTENTION_KERNEL(32, 64);
-        } else if (max_len_extend <= 1024) {
-          LAUNCH_EXTEND_ATTENTION_KERNEL(128, 256);
-        } else if (max_len_extend <= 4096) {
-          LAUNCH_EXTEND_ATTENTION_KERNEL(256, 768);
-        } else {  // max_len_extend > 4096
-          LAUNCH_EXTEND_ATTENTION_KERNEL(512, 768);
+        switch ((block_m << 12) | block_n) {
+          case (32 << 12) | 64:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(32, 64);
+            break;
+          case (32 << 12) | 256:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(32, 256);
+            break;
+          case (64 << 12) | 256:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(64, 256);
+            break;
+          case (64 << 12) | 512:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(64, 512);
+            break;
+          case (64 << 12) | 1024:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(64, 1024);
+            break;
+          case (128 << 12) | 256:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(128, 256);
+            break;
+          case (128 << 12) | 512:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(128, 512);
+            break;
+          case (128 << 12) | 1024:
+            LAUNCH_EXTEND_ATTENTION_KERNEL(128, 1024);
+            break;
+          default:
+            TORCH_CHECK(false, "Unexpected extend attention block size: ", block_m, " x ", block_n);
         }
       });
     });
   });
 }
+
+#undef LAUNCH_EXTEND_ATTENTION_KERNEL
