@@ -56,6 +56,7 @@ pub struct EngineProfile {
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<MediaUrlPolicy>,
+    pub modality_support: ModalitySupport,
     pub server_info_missing: bool,
 }
 
@@ -64,6 +65,19 @@ pub struct MediaUrlPolicy {
     pub allowed_domains: Vec<String>,
     pub allow_private: bool,
     pub max_file_bytes: Option<u64>,
+}
+
+/// Which media modalities the engine's model reads, from `/model_info`'s
+/// `has_image_understanding` / `has_audio_understanding` /
+/// `has_video_understanding`. `None` is "no claim" (an engine that predates
+/// a field, or whose `/model_info` did not answer) and never gates a request.
+/// Only `video` gates today; `image`/`audio` wait on an engine-side flag
+/// audit (see `unsupported_modality` in `server/routes/chat.rs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModalitySupport {
+    pub image: Option<bool>,
+    pub audio: Option<bool>,
+    pub video: Option<bool>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -76,6 +90,7 @@ impl From<WireProtocol> for EngineProfile {
             supports_inline_system: false,
             prefill_answers_alone: false,
             media_url_policy: None,
+            modality_support: ModalitySupport::default(),
             server_info_missing: false,
         }
     }
@@ -478,6 +493,7 @@ pub struct Worker {
     supports_inline_system: bool,
     prefill_answers_alone: bool,
     media_url_policy: Option<MediaUrlPolicy>,
+    modality_support: ModalitySupport,
     server_info_missing: bool,
 }
 
@@ -502,6 +518,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             media_url_policy,
+            modality_support,
             server_info_missing,
         } = profile.into();
         let breaker = match cb {
@@ -539,6 +556,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             media_url_policy,
+            modality_support,
             server_info_missing,
         }
     }
@@ -561,6 +579,10 @@ impl Worker {
 
     pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
         self.media_url_policy.as_ref()
+    }
+
+    pub fn modality_support(&self) -> ModalitySupport {
+        self.modality_support
     }
 
     pub(crate) fn server_info_missing(&self) -> bool {
