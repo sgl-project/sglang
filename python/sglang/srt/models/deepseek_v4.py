@@ -3688,6 +3688,19 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 # row count.
                 self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
                 self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
+                if get_platform().is_sm90:
+                    from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
+                        pack_hc_weight_sm103,
+                    )
+
+                    self._hc_attn_sm103_packed = pack_hc_weight_sm103(
+                        self._hc_attn_bf16_parts[0],
+                        self._hc_attn_bf16_parts[1],
+                    )
+                    self._hc_ffn_sm103_packed = pack_hc_weight_sm103(
+                        self._hc_ffn_bf16_parts[0],
+                        self._hc_ffn_bf16_parts[1],
+                    )
             else:
                 from sglang.kernels.ops.layernorm.mhc import split_tf32_hc_weight
                 from sglang.srt.layers.deep_gemm_wrapper.configurer import (
