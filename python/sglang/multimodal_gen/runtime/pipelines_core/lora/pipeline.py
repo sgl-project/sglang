@@ -86,6 +86,7 @@ class _ModuleLoRAUpdate(msgspec.Struct, frozen=True):
     strengths: list[float]
     merge_weights: bool
     adapter_updated: bool
+    adapter_identities: tuple[tuple[str, int | None, int | None], ...]
 
 
 # merge_mode "auto" keeps an adapter unmerged when merging it into the base
@@ -411,6 +412,9 @@ class LoRAPipeline(ComposedPipelineBase):
         self.cur_adapter_strength = {}
         # Track full LoRA config: {module_name: (nickname_list, strength_list)}
         self.cur_adapter_config = {}
+        self._applied_adapter_identity_store: dict[
+            str, tuple[tuple[str, int | None, int | None], ...]
+        ] = {}
         self.lora_layers = {}
         self.lora_layers_critic = {}
         self.lora_layers_transformer_2 = {}
@@ -508,28 +512,11 @@ class LoRAPipeline(ComposedPipelineBase):
         sizes = getattr(getattr(layer, "base_layer", layer), "output_sizes", None)
         return list(sizes) if sizes else None
 
-    def _has_layerwise_offload(
-        self,
-        target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]] | None = None,
-    ) -> bool:
-        names: list[str]
-        if target_modules is not None:
-            names = [module_name for module_name, _ in target_modules]
-        else:
-            names = ["transformer", "transformer_2", "critic"]
-        return any(
-            is_layerwise_offloaded_module(self._lora_module(name)) for name in names
-        )
-
     def _weight_update_context(
         self,
-        target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]] | None = None,
+        target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
     ):
         """Skip disable_offload for layerwise modules while still restoring snapshots."""
-        if target_modules is None:
-            if self._has_layerwise_offload(None):
-                return nullcontext()
-            return self._temporarily_disable_offload(target_modules=None)
         non_layerwise = [
             (module_name, layers)
             for module_name, layers in target_modules
@@ -603,19 +590,18 @@ class LoRAPipeline(ComposedPipelineBase):
         target_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
         merge_weights_by_module: dict[str, bool],
     ) -> bool:
-
         for module_name, lora_layers_dict in target_modules:
+            module = self._lora_module(module_name)
+            if module is not None and is_layerwise_offloaded_module(module):
+                continue
             if merge_weights_by_module[module_name]:
                 return True
             if any(layer.merged for layer in lora_layers_dict.values()):
                 return True
-            module = self._lora_module(module_name)
             if (
                 isinstance(module, torch.nn.Module)
                 and weight_snapshot(module) is not None
             ):
-                return True
-            if module is not None and is_layerwise_offloaded_module(module):
                 return True
         return False
 
@@ -822,6 +808,34 @@ class LoRAPipeline(ComposedPipelineBase):
             raise ValueError("lora_alpha values must be positive integers or null")
         return lora_nicknames, lora_paths, strengths, targets, lora_alphas
 
+    @property
+    def _applied_adapter_identities(
+        self,
+    ) -> dict[str, tuple[tuple[str, int | None, int | None], ...]]:
+        store = self.__dict__.get("_applied_adapter_identity_store")
+        if store is None:
+            store = {}
+            self.__dict__["_applied_adapter_identity_store"] = store
+        return store
+
+    def _adapter_identities(
+        self,
+        nicknames: list[str],
+        paths: list[str | None],
+    ) -> tuple[tuple[str, int | None, int | None], ...]:
+        return tuple(
+            (
+                str(path or self.loaded_adapter_paths.get(nickname, "")),
+                self.loaded_adapter_alphas.get(nickname),
+                (
+                    id(adapter)
+                    if (adapter := self.lora_adapters.get(nickname)) is not None
+                    else None
+                ),
+            )
+            for nickname, path in zip(nicknames, paths)
+        )
+
     def _check_lora_config_matches(
         self,
         module_name: str,
@@ -829,6 +843,7 @@ class LoRAPipeline(ComposedPipelineBase):
         target_strengths: list[float],
         target_merge_weights: bool,
         adapter_updated: bool,
+        target_identities: tuple[tuple[str, int | None, int | None], ...] | None = None,
     ) -> bool:
         """
         Check if current LoRA configuration matches the target configuration.
@@ -850,6 +865,12 @@ class LoRAPipeline(ComposedPipelineBase):
 
         stored_config = self.cur_adapter_config.get(module_name)
         if stored_config is None:
+            return False
+
+        if (
+            target_identities is not None
+            and self._applied_adapter_identities.get(module_name) != target_identities
+        ):
             return False
 
         stored_nicknames, stored_strengths = stored_config
@@ -1404,6 +1425,7 @@ class LoRAPipeline(ComposedPipelineBase):
             self.cur_adapter_path,
             self.cur_adapter_strength,
             self.cur_adapter_config,
+            self._applied_adapter_identities,
         ):
             state.pop(module_name, None)
 
@@ -1444,6 +1466,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 module_name, lora_layers_dict, merge_mode
             )
             module_updated = any(n in updated for n in tgt_nicknames)
+            target_identities = self._adapter_identities(tgt_nicknames, tgt_paths)
             if self._check_lora_config_matches(
                 module_name,
                 tgt_nicknames,
@@ -1463,6 +1486,7 @@ class LoRAPipeline(ComposedPipelineBase):
                     )
                 ),
                 module_updated,
+                target_identities=target_identities,
             ):
                 continue
 
@@ -1475,6 +1499,7 @@ class LoRAPipeline(ComposedPipelineBase):
                     strengths=tgt_strengths,
                     merge_weights=effective_merge,
                     adapter_updated=module_updated,
+                    adapter_identities=target_identities,
                 )
             )
             merge_weights_by_module[module_name] = effective_merge
@@ -1553,6 +1578,7 @@ class LoRAPipeline(ComposedPipelineBase):
             tgt_nicknames.copy(),
             tgt_strengths.copy(),
         )
+        self._applied_adapter_identities[module_name] = update.adapter_identities
         return count
 
     def set_lora(
@@ -1867,6 +1893,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 self.is_lora_merged[module_name] = False
                 self.cur_adapter_strength.pop(module_name, None)
                 self.cur_adapter_config.pop(module_name, None)
+                self._applied_adapter_identities.pop(module_name, None)
                 logger.info("LoRA weights deactivated for %s", module_name)
 
     def _record_merge_strength(self, module_name: str, strength: float) -> None:
@@ -1985,6 +2012,7 @@ class LoRAPipeline(ComposedPipelineBase):
                             layer.disable_lora = True
                     self.cur_adapter_strength.pop(module_name, None)
                     self.cur_adapter_config.pop(module_name, None)
+                    self._applied_adapter_identities.pop(module_name, None)
                     logger.info("Unmerged LoRA weights deactivated for %s", module_name)
                 else:
                     logger.warning(
@@ -2014,6 +2042,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 self.is_lora_merged[module_name] = False
                 self.cur_adapter_strength.pop(module_name, None)
                 self.cur_adapter_config.pop(module_name, None)
+                self._applied_adapter_identities.pop(module_name, None)
             logger.info("LoRA weights unmerged for %s", module_name)
         from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,

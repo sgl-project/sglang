@@ -52,8 +52,6 @@ def bind_layerwise_lora_views(module: torch.nn.Module) -> int:
     enabled_managers = [
         manager for manager in module.layerwise_offload_managers if manager.enabled
     ]
-    if not enabled_managers:
-        return 0
 
     root_ref = weakref.ref(module)
     bound = 0
