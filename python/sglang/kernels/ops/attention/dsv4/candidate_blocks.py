@@ -27,7 +27,7 @@ from .topk import (
 from .utils import make_name
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _candidate_row_lens_kernel(
     LENS,
     NBLOCKS,

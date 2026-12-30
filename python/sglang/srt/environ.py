@@ -213,6 +213,17 @@ class EnvInt(EnvField):
             raise ValueError(f'"{value}" is not a valid integer value')
 
 
+class EnvPositiveIntOrNone(EnvField):
+    """Parse a positive integer, returning None on invalid or non-positive values."""
+
+    def parse(self, value: str) -> Optional[int]:
+        try:
+            parsed = int(value)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+
+
 class _DeprecatedEnvFallback:
     """Mixin for EnvField subclasses: if the canonical env var is not set,
     check *deprecated_name* and emit a FutureWarning before reading it.
@@ -399,7 +410,6 @@ class Envs:
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
-    SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
@@ -891,20 +901,10 @@ class Envs:
     # Hybrid SWA prefix cache: tokens between interior resume points published
     # inside each checkpointed prompt span (a multiple of the page size); a later
     # prompt that diverges inside a chunk resumes from the nearest one. 0 = off.
-    SGLANG_SWA_RESUME_POINT_INTERVAL = EnvInt(0)
-    # An unpublished (optimistic) request keeps only the window behind each
-    # interior resume point, freeing the rows between them, instead of every
-    # row from a floor up: every point stays publishable at points x window rows.
-    SGLANG_SWA_RETAIN_WINDOWS_ONLY = EnvBool(False)
-    # An optimistic (unpublished) prefill chunk inserts its interior resume points
-    # into the device tree at once, with their L3 backup deferred to the request's
-    # publishing insert, instead of keeping their window rows request-owned.
-    SGLANG_SWA_UNPUBLISHED_TREE_POINTS = EnvBool(False)
-    # Interior resume points stay device-only (L1): their nodes back up Full KV
-    # but no SWA window, so L3 SWA writes match a cache without interior points.
-    # A point less than one window before the insert's end still backs up its
-    # window: the end node's tail-only backup would not cover a full window.
-    SGLANG_SWA_INTERIOR_POINTS_L1_ONLY = EnvBool(False)
+    SGLANG_SWA_L1_CHECKPOINT_INTERVAL = EnvIntWithAlias(
+        0, deprecated_name="SGLANG_SWA_RESUME_POINT_INTERVAL"
+    )
+    SGLANG_SWA_L3_CHECKPOINT_INTERVAL = EnvInt(None)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
@@ -1042,6 +1042,9 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # CTA quota of the AOT HiCache KV transfer kernels (sgl_kernel.kvcacheio);
+    # invalid or non-positive values fall back to the stock quota.
+    SGLANG_HICACHE_BLOCK_QUOTA = EnvPositiveIntOrNone(None)
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
@@ -1981,8 +1984,9 @@ class Envs:
     # decode requirement aligned to DeepGEMM's token alignment (1920). Explicit
     # SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK always wins.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_AUTO_SIZE_DECODE_BUFFER = EnvBool(True)
-    # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
-    # residency margin so every cluster can launch beside other streams.
+    # Blackwell MegaMoE uses a whole-grid software barrier. Keep a baseline
+    # residency margin (on top of SMs reserved for concurrent HiCache/HiSparse
+    # kernel IO) so every cluster can launch beside other streams.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     # SM103a (GB300) fast JIT MegaGate for decode batches (M<=192, N=384, K=5120, top_k in {6,8}).
@@ -3204,6 +3208,21 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     ),
     "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
         note="Delayed sampling was removed; it has no replacement."
+    ),
+    "SGLANG_SWA_RETAIN_WINDOWS_ONLY": _DeprecatedEnv(
+        note="Unpublished requests now retain each checkpoint window automatically."
+    ),
+    "SGLANG_SWA_UNPUBLISHED_TREE_POINTS": _DeprecatedEnv(
+        note="Checkpoint windows stay request-owned until publication."
+    ),
+    "SGLANG_SWA_INTERIOR_POINTS_L1_ONLY": _DeprecatedEnv(
+        replacement=(
+            None
+            if envs.SGLANG_SWA_L3_CHECKPOINT_INTERVAL.is_set()
+            else "SGLANG_SWA_L3_CHECKPOINT_INTERVAL"
+        ),
+        transform=lambda value: "0" if value and EnvBool(False).parse(value) else "",
+        note="Set SGLANG_SWA_L3_CHECKPOINT_INTERVAL=0 to keep chunk boundaries.",
     ),
     "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
         note="A unified-memory page move waits for its transfers' own timeouts; "

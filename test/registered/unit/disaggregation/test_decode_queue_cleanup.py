@@ -204,6 +204,206 @@ class TestDecodeQueueCleanup(CustomTestCase):
             queue._ensure_prefill_info({"127.0.0.1:11500": [waiting]})
         self.assertEqual(queue.kv_manager.tries, 1)
 
+    def test_incompatible_canary_peer_is_isolated_from_healthy_peer(self):
+        """Missing or mismatched KV canary labels fail only the bad peer's
+        requests immediately, leaving healthy peers ready and allowing a later
+        retry once the bad peer is fixed. Transient HTTP, transport-backend and
+        wire-version mismatches retain normal retry counting."""
+        from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
+        from sglang.srt.disaggregation.base.conn import KVArgs
+        from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang.srt.disaggregation.utils import setup_state_kv_args, state_wire
+        from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+        from sglang.srt.kv_canary.pd_labels import label_state_entries
+        from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
+        def register(mode):
+            pool = MHATokenToKVPool(
+                size=32,
+                page_size=16,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=16,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            )
+            requests = ReqToTokenPool(
+                size=2, row_width=32, device="cpu", enable_memory_saver=False
+            )
+            alloc = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+            storage = kv_storage_of(requests, alloc)
+            if mode is not None:
+                labels = StaticCanaryStorage.attach(
+                    pool=pool,
+                    config=CanaryConfig(
+                        mode=CanaryMode.RAISE,
+                        ring_capacity=16,
+                        sweep_interval=0,
+                        real_kv_hash_mode=mode,
+                        enable_write_input_assert=False,
+                        enable_verify_token_assert=False,
+                        stats_print_every_n_steps=0,
+                    ),
+                    device=torch.device("cpu"),
+                    kv_token_id_vs_position_offset=0,
+                )
+                storage.bind_label_entries(
+                    label_state_entries(
+                        labels.bands(), page_size=pool.page_size, hash_mode=mode
+                    )
+                )
+            args = KVArgs()
+            args.page_size = pool.page_size
+            args.watermark_policy = None
+            setup_state_kv_args(args, storage)
+            return args
+
+        decode_args = register(RealKvHashMode.PARTIAL)
+        good_wire = state_wire(register(RealKvHashMode.PARTIAL))
+        wrong_wire = state_wire(register(RealKvHashMode.ALL))
+        missing_wire = state_wire(register(None))
+
+        class PeerDirectory:
+            try_ensure_parallel_info = CommonKVManager.try_ensure_parallel_info
+            _check_prefill_state_entries = CommonKVManager._check_prefill_state_entries
+            _check_prefill_canary_labels = CommonKVManager._check_prefill_canary_labels
+            has_parallel_info = CommonKVManager.has_parallel_info
+
+        def make_queue(pp_size=1):
+            mgr = PeerDirectory()
+            mgr.prefill_info_table = {}
+            mgr.transfer_backend = "mooncake"
+            mgr.supported_versions = {1: (1, 1)}
+            mgr.kv_cache_dtype_str = "auto"
+            mgr.kv_layout = mgr.dsv41_spec_layout = mgr.spec_kv_layout = None
+            mgr.attn_tp_size = mgr.dcp_size = 1
+            mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
+            mgr.pp_size, mgr.pp_rank = pp_size, pp_size - 1
+            mgr.kv_args = decode_args
+            mgr._resolve_rank_mapping = lambda info: None
+            return SimpleNamespace(
+                kv_manager=mgr,
+                _max_ensure_retries=3,
+                _ensure_retry_interval=0.0,
+                _ensure_last_attempt_time={},
+            )
+
+        ensure = DecodePreallocQueue._ensure_prefill_info
+
+        def waiting(rid):
+            return DecodeRequest(
+                req=SimpleNamespace(rid=rid),
+                kv_receiver=MagicMock(),
+                awaiting_prefill_dp_rank=True,
+            )
+
+        def response(**fields):
+            body = {
+                "attn_tp_size": 1,
+                "attn_cp_size": 1,
+                "dp_size": 1,
+                "pp_size": 1,
+                "page_size": 16,
+                "kv_cache_dtype": "auto",
+                "follow_bootstrap_room": True,
+                "transfer_backend": "mooncake",
+                "header_vers": [1],
+                "transport_vers": [[1, 1]],
+                **fields,
+            }
+            return SimpleNamespace(status_code=200, headers={}, json=lambda: body)
+
+        good, bad = "127.0.0.1:11501", "127.0.0.1:11502"
+        route = "sglang.srt.disaggregation.common.conn.requests.get"
+        healthy = response(state_wire=good_wire)
+        identity = register(RealKvHashMode.NONE)
+        labels = state_wire(identity)
+        for case, incompatible, compatible in (
+            (
+                "3-to-2",
+                response(attn_tp_size=3, state_wire=labels),
+                response(attn_tp_size=4, state_wire=labels),
+            ),
+            (
+                "2-to-3",
+                response(attn_tp_size=2, state_wire=labels),
+                response(attn_tp_size=1, state_wire=labels),
+            ),
+            ("missing_labels", response(state_wire=missing_wire), healthy),
+            ("no_wire", response(), healthy),
+            ("mismatched_key", response(state_wire=wrong_wire), healthy),
+            (
+                "missing_stage",
+                response(pp_size=2, state_wires=[good_wire, []]),
+                response(pp_size=2, state_wires=[good_wire, good_wire]),
+            ),
+        ):
+            for order in ((bad, good), (good, bad)):
+                with self.subTest(case=case, order=order):
+                    queue = make_queue(compatible.json()["pp_size"])
+                    if case in ("3-to-2", "2-to-3"):
+                        queue.kv_manager.attn_tp_size = 2 if case == "3-to-2" else 3
+                        queue.kv_manager.kv_args = identity
+                    bad_reqs = [waiting("bad-1"), waiting("bad-2")]
+                    good_req = waiting("good")
+                    requests = {bad: bad_reqs, good: [good_req]}
+                    responses = {bad: incompatible, good: compatible}
+
+                    def get(url, timeout):
+                        return responses[url.split("/")[2]]
+
+                    with patch(route, side_effect=get):
+                        ready = ensure(queue, {addr: requests[addr] for addr in order})
+                        self.assertEqual(ready, {good: [good_req]})
+                        self.assertEqual(
+                            set(queue.kv_manager.prefill_info_table), {good}
+                        )
+                        self.assertNotIn(bad, queue._ensure_last_attempt_time)
+                        good_req.kv_receiver.abort.assert_not_called()
+                        for req in bad_reqs:
+                            req.kv_receiver.abort.assert_called_once()
+                            self.assertFalse(req.awaiting_prefill_dp_rank)
+                            self.assertEqual(req.prefill_info_attempts, 0)
+
+                        # A corrected peer must be usable on its next request.
+                        responses[bad] = compatible
+                        recovered = waiting("recovered")
+                        ready = ensure(queue, {bad: [recovered]})
+                        self.assertEqual(ready, {bad: [recovered]})
+                        recovered.kv_receiver.abort.assert_not_called()
+
+        for case, reply in (
+            ("http_500", SimpleNamespace(status_code=500, text="unavailable")),
+            (
+                "transport_mismatch",
+                response(state_wire=good_wire, transfer_backend="nixl"),
+            ),
+            (
+                "version_mismatch",
+                response(
+                    state_wire=good_wire, header_vers=[99], transport_vers=[[99, 99]]
+                ),
+            ),
+        ):
+            with self.subTest(case=case), patch(route, return_value=reply):
+                queue = make_queue()
+                req = waiting("retry")
+                self.assertEqual(ensure(queue, {bad: [req]}), {})
+                self.assertEqual(req.prefill_info_attempts, 1)
+                req.kv_receiver.abort.assert_not_called()
+
+        # Only peer incompatibility should be handled here.
+        for error in (RuntimeError, ValueError):
+            queue = make_queue()
+            queue.kv_manager.try_ensure_parallel_info = MagicMock(
+                side_effect=error("bug")
+            )
+            with self.assertRaisesRegex(error, "bug"):
+                ensure(queue, {bad: [waiting("err")]})
+
 
 class _GateReceiver:
     def __init__(self, poll):
