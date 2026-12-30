@@ -467,10 +467,11 @@ To restrict TCP work and result connections, set `SGLANG_ZMQ_ALLOWED_PEERS`
 on both sides to the peer IPs, including loopback for colocated peers. On
 multi-interface hosts, use `SGLANG_ZMQ_SOURCE_IP` to select the outgoing address.
 
-Keep scheduler and worker ports on a trusted private network. Restricted decoding
-does not authenticate peers, prevent resource-exhaustion attacks, harden every
-pickle transport, or provide durable jobs and transparent recovery after a head
-restart.
+Keep scheduler and worker ports on a trusted private network. Drain jobs and
+upgrade the head and all workers together. They exchange versioned MessagePack
+metadata and reject legacy pickle frames. Stage tensors travel separately.
+MessagePack does not authenticate peers or bound total resource use. A head
+restart still interrupts active jobs.
 
 ### RDMA Flags
 

@@ -263,7 +263,7 @@ jobs:
           name: ${{ inputs.sgl_router_artifact }}
           path: sgl-router-bin
 
-      - name: Build sgl-router if no artifact, and export its path
+      - name: "Build: sgl-router if no artifact, and export its path"
         if: inputs.sgl_router
         run: bash scripts/ci/utils/prepare_sgl_router.sh
 
@@ -402,7 +402,7 @@ jobs:
       # Second pass for the extra block: tests registered with nightly=True.
       # Runs in the same job/container as the key-path pass, so the extra block
       # costs no additional runner allocation.
-      - name: Run extra tests
+      - name: "Run test: extra tests"
         if: ${{ inputs.run_extra_tests }}
         timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
         env:
