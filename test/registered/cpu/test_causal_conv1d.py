@@ -623,9 +623,10 @@ class TestCausalConv1d(CustomTestCase):
             conv_state_ref, conv_state[conv_state_indices, :], atol=atol, rtol=rtol
         )
 
-    def test_kda_decode_after_prefill(self):
+    @parametrize(num_prefill=[1, 6])
+    def test_kda_decode_after_prefill(self, num_prefill):
         """With the KDA state pool, decode steps after a prefill match one long prefill."""
-        num_tokens, num_prefill, dim = 9, 6, 192
+        num_tokens, dim = 9, 192
         x = torch.randn(num_tokens, dim + 16).bfloat16()[:, :dim]
         weight = causal_conv1d_weight_pack(torch.randn(dim, 4))
         pool = MambaPool(
