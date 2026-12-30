@@ -2852,16 +2852,27 @@ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
     freeze_headers = {}
     if freeze_key:
         freeze_headers["Authorization"] = f"Bearer {freeze_key}"
-    try:
-        res = requests.post(
-            server_args.url() + "/freeze_gc",
-            headers=freeze_headers,
-            timeout=10,
-            verify=ssl_verify_of(server_args),
-        )
-        res.raise_for_status()
-    except requests.exceptions.RequestException:
-        logger.warning("post-warmup freeze_gc failed", exc_info=True)
+    # Warmup starts just before Uvicorn binds the HTTP socket. Retry only
+    # connection failures so the normal startup race neither logs a traceback
+    # nor leaves GC unfrozen.
+    for attempt in range(20):
+        try:
+            res = requests.post(
+                server_args.url() + "/freeze_gc",
+                headers=freeze_headers,
+                timeout=10,
+                verify=ssl_verify_of(server_args),
+            )
+            res.raise_for_status()
+            return
+        except requests.exceptions.ConnectionError:
+            if attempt == 19:
+                logger.warning("post-warmup freeze_gc failed", exc_info=True)
+                return
+            time.sleep(0.5)
+        except requests.exceptions.RequestException:
+            logger.warning("post-warmup freeze_gc failed", exc_info=True)
+            return
 
 
 def _mark_server_up(server_args: ServerArgs):
