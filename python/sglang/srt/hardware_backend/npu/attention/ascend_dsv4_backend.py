@@ -2593,6 +2593,8 @@ class LowRatioCompressAscendBackendMixin:
                 # capture reads the zero-length seeding, which skips the side.
                 cmp_topk_length=getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}"),
             )
+        # The DSL attention is caller-allocated: pass the output and the
+        # (unused, empty) softmax-lse tensors explicitly.
         attn_out = torch.empty(
             attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
         )
