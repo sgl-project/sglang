@@ -87,8 +87,18 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
         return False
     # Prefill, decode and verify; draft extend keeps the regular router.
     mode = forward_batch.forward_mode
-    # The routing and the Mega-mHC input go to MegaMoE's buffer, sized to its token cap.
-    max_rows = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    limit = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+    max_rows = limit.get()
+    # AscendOps sizes its route slots from the scheduler, not the CUDA default.
+    if (
+        hidden_states.shape[0] > max_rows
+        and _is_npu
+        and moe.moe_a2a_backend.is_ascend_ops()
+        and not limit.is_set()
+    ):
+        provider = moe.experts.dispatcher.fused_experts
+        if provider is not None:
+            max_rows = provider.capacity
     return (
         (mode.is_decode() or mode.is_extend())
         and moe.mega_gate_supported

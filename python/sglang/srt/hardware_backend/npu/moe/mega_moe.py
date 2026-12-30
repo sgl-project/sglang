@@ -77,23 +77,6 @@ def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dt
     return _get_mega_moe_buffer(device, group, geometry)
 
 
-def deepgemm_workspace_capacity(capacity: int, decode_capacity: int) -> int:
-    """Tile large prefills without splitting a captured graph across host barriers."""
-    from sglang.srt.hardware_backend.npu.moe.deepgemm import LOW_LATENCY_MAX_ROWS
-    from sglang.srt.model_executor.cuda_graph_config import Backend
-    from sglang.srt.runtime_context import get_exec, get_schedule
-
-    tile_rows = LOW_LATENCY_MAX_ROWS
-    # Keep smaller prefills in one launch. Tiling trades host barriers for HBM.
-    if (get_schedule().chunked_prefill_size or 0) < 2 * tile_rows:
-        return capacity
-    prefill = get_exec().graph.cuda_graph_config.prefill
-    if prefill.backend == Backend.BREAKABLE:
-        graph_rows = max(prefill.bs) if prefill.bs else prefill.max_bs or 0
-        tile_rows = max(tile_rows, graph_rows)
-    return min(capacity, max(tile_rows, decode_capacity))
-
-
 def _prepare_deepgemm_workspace(provider, device, is_draft):
     provider.pack_shared_weights()
     return _get_mega_moe_buffer(
@@ -724,7 +707,7 @@ def run_mega_moe(
         buffer = _prepare_deepgemm_workspace(
             state.deepgemm, x.device, config.layer.is_draft
         )
-        return state.deepgemm.run(x, buffer, state, state.max_rows)
+        return state.deepgemm.run(x, buffer, state)
 
     mega_moe, _ = _mega_moe_ops()
 

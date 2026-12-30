@@ -157,7 +157,6 @@ class _MegaMoEState:
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
     deepgemm: Optional[DeepGemmMegaMoE] = field(default=None, kw_only=True)
-    max_rows: int = field(default=0, kw_only=True)
     valid_topk_ids: bool = False
     ep_size: int = 0
 
@@ -190,22 +189,27 @@ class AscendOpsDispatcher(BaseDispatcher):
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
         self.fused_experts = None
-        capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
-        self._dispatch_capacity = capacity
+        self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
-        if self.moe_ascend_ops_config.decode == "low_latency" and capacity > 0:
+        if (
+            self.moe_ascend_ops_config.decode == "low_latency"
+            and self._mc2_capacity > 0
+        ):
             # All decode graph sizes take a slice of the same true/false table.
-            self._mc2_mask = torch.arange(2 * capacity, device="npu") < capacity
+            self._mc2_mask = (
+                torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
+            )
         if self.moe_ascend_ops_config.uses_fused_op:
             self._init_fused_op(moe_runner_config)
-        if self.moe_ascend_ops_config.prefill == "allgather" and (
-            parallel.tp_size != parallel.moe_ep_size
-            or self.num_local_experts * self.ep_size != self.num_experts
-        ):
-            raise ValueError(
-                "NPU AllGather requires TP=EP and contiguous expert "
-                "placement (per-rank fused shared slots included)"
-            )
+        if self.moe_ascend_ops_config.prefill == "allgather":
+            if not (
+                parallel.tp_size == parallel.moe_ep_size
+                and self.num_local_experts * self.ep_size == self.num_experts
+            ):
+                raise ValueError(
+                    "NPU AllGather requires TP=EP and contiguous expert "
+                    "placement (per-rank fused shared slots included)"
+                )
 
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -239,7 +243,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
             self._fused_full_prefill_capacity = self._fused_prefill_capacity
         if self.moe_ascend_ops_config.decode == "fused_op":
-            decode_capacity = self._dispatch_capacity
+            decode_capacity = self._mc2_capacity
             if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
                 raise ValueError(
                     "ascend_ops fused_op decode requires a positive "
@@ -248,18 +252,29 @@ class AscendOpsDispatcher(BaseDispatcher):
                 )
             self._fused_decode_capacity = decode_capacity
 
-        # CANN registers peer memory once per EP group, so both phases share it.
+        # Both phases share a single registered EP workspace.
         self._update_fused_buffer_capacity()
         if self.moe_ascend_ops_config.uses_deepgemm:
             from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
-            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-                deepgemm_workspace_capacity,
+            from sglang.srt.runtime_context import (
+                get_disagg,
+                max_speculative_num_draft_tokens,
             )
 
-            capacity = deepgemm_workspace_capacity(
-                self._fused_buffer_capacity, self._fused_decode_capacity
-            )
-            self.fused_experts = DeepGemmMegaMoE(config, capacity)
+            # Dedicated decode workers never schedule the prefill chunk.
+            pd = get_disagg()
+            requests = get_schedule().max_running_requests
+            if (
+                pd.disaggregation_mode == "decode"
+                and not pd.enable_pd_role_switch
+                and requests is not None
+            ):
+                per_rank = max(1, requests // self.ep_size)
+                self._fused_buffer_capacity = max(
+                    self._fused_decode_capacity,
+                    per_rank * (max_speculative_num_draft_tokens() or 1),
+                )
+            self.fused_experts = DeepGemmMegaMoE(config, self._fused_buffer_capacity)
 
     def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(
@@ -330,40 +345,23 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._combine_fused_op(combine_input.hidden_states, state)
         raise TypeError(f"unknown Ascend Ops forward state: {type(state)!r}")
 
-    def _validate_deepgemm_rows(
-        self, dp_rows: list[int] | None, num_tokens: int, needs_tiling: bool
-    ) -> None:
-        if dp_rows is None or len(dp_rows) != self.ep_size:
-            raise ValueError("DeepGEMM prefill requires per-rank DP row counts")
-        # Short ranks serve their peers with empty tiles after their last local row.
-        if needs_tiling and (min(dp_rows) < 0 or num_tokens > dp_rows[self.ep_rank]):
-            raise ValueError(
-                f"Invalid DeepGEMM tile plan for rank {self.ep_rank}: "
-                f"{num_tokens} local rows, DP bounds {dp_rows}"
-            )
-
     def _dispatch_fused_op(self, hidden_states, topk_weights, topk_ids, is_prefill):
-        num_tokens = hidden_states.shape[0]
-        dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
-        max_rows = max(num_tokens, max(dp_rows)) if dp_rows else num_tokens
-        if self.fused_experts is None:
-            max_supported_rows = (
+        if self.fused_experts is not None:
+            capacity = self._fused_buffer_capacity
+        else:
+            capacity = (
                 self._fused_prefill_capacity
                 if is_prefill
                 else self._fused_decode_capacity
             )
-            buffer_capacity = self._fused_buffer_capacity
-        else:
-            max_supported_rows = self._fused_buffer_capacity
-            buffer_capacity = self.fused_experts.capacity
-            needs_tiling = max_rows > buffer_capacity
-            if is_prefill or needs_tiling:
-                self._validate_deepgemm_rows(dp_rows, num_tokens, needs_tiling)
-        if max_rows > max_supported_rows:
+        num_tokens = hidden_states.shape[0]
+        dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
+        max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"
             raise ValueError(
-                f"ascend_ops fused_op {phase} received up to {max_rows} "
-                f"tokens per rank, exceeding the MegaMoE capacity of {max_supported_rows}"
+                f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
+                f"per rank, exceeding the MegaMoE capacity of {capacity}"
             )
         forward = get_forward()
         valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
@@ -381,11 +379,10 @@ class AscendOpsDispatcher(BaseDispatcher):
                 self.ep_group,
                 topk_ids,
                 topk_weights,
-                buffer_capacity=buffer_capacity,
+                buffer_capacity=self._fused_buffer_capacity,
                 valid_topk_ids=valid_topk_ids,
                 ep_size=self.ep_size,
                 deepgemm=self.fused_experts,
-                max_rows=max_rows,
             ),
         )
 
@@ -399,7 +396,7 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
-        pad_bs = self._dispatch_capacity
+        pad_bs = self._mc2_capacity
         if pad_bs and num_tokens > pad_bs:
             raise ValueError(
                 f"ascend_ops decode got {num_tokens} tokens on this rank but "

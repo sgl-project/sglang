@@ -1635,12 +1635,10 @@ def lm_head_vp_spans_replicas() -> bool:
 
 
 def require_mlp_tp_gather(*, moe_a2a_backend=None):
-    """Keep all DP row counts for MLP gathers or rank-coordinated execution."""
-    from sglang.srt.layers.moe.utils import (
-        MoeA2ABackend,
-        get_moe_a2a_backend,
-        get_moe_ascend_ops_config,
-    )
+    """
+    Check if the input of MLP is obtained by all-gather rather than all-reduce. This only happens when each MLP TP group contains multiple attention DP groups.
+    """
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 
     if moe_a2a_backend is None:
         moe_a2a_backend = get_moe_a2a_backend()
@@ -1694,11 +1692,6 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             or moe_a2a_backend.is_flashinfer_megamoe()
             or (moe_a2a_backend.is_mori() and envs.SGLANG_MORI_RECV_BOUND.get())
             or aiter_megamoe_routes_by_dp_rows(moe_a2a_backend)
-            # DeepGEMM schedules every EP rank for the longest peer's tile count.
-            or (
-                moe_a2a_backend.is_ascend_ops()
-                and get_moe_ascend_ops_config().uses_deepgemm
-            )
             or lm_head_vp_spans_replicas()
         ):
             return True
