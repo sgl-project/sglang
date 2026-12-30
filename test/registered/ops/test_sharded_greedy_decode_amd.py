@@ -267,11 +267,11 @@ def _worker(rank, world, rendezvous):
                     vocab_size=vocab,
                     device="cuda",
                     facts=SamplingFacts(all_greedy=True, logit_bias=True),
-                )
-                info.logit_bias = LogitBiasRows(
-                    rows=torch.tensor([0], device="cuda"),
-                    token_ids=torch.tensor([width + 1], device="cuda"),
-                    values=torch.tensor([100.0], device="cuda"),
+                    logit_bias=LogitBiasRows(
+                        rows=torch.tensor([0], device="cuda"),
+                        token_ids=torch.tensor([width + 1], device="cuda"),
+                        values=torch.tensor([100.0], device="cuda"),
+                    ),
                 )
                 biased_batch = SimpleNamespace(**vars(batch))
                 biased_batch.sampling_info = info
