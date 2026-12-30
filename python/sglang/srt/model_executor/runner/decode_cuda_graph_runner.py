@@ -244,6 +244,7 @@ def build_replay_fb_view(
             else forward_batch.lora_ids + [None] * (bs - len(forward_batch.lora_ids))
         ),
         can_run_decode_cuda_graph=forward_batch.can_run_decode_cuda_graph,
+        gr_paged_metadata=forward_batch.gr_paged_metadata,
         global_num_tokens_cpu=global_num_tokens_cpu,
         dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(),
     )
@@ -1010,6 +1011,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.disable_padding
             else cuda_graph_bs <= self.max_bs
         )
+        if (
+            is_bs_supported
+            and forward_batch.gr_paged_metadata is not None
+            and forward_batch.beam is None
+        ):
+            graph_size = (
+                cuda_graph_bs
+                if self.disable_padding
+                else self._pad_to_bucket(cuda_graph_bs, self.capture_bs)
+            )
+            is_bs_supported = self.attn_backend.can_replay_gr_graph(
+                forward_batch.gr_paged_metadata, graph_size=graph_size
+            )
 
         if self.require_mlp_sync:
             is_bs_supported = (
@@ -1286,6 +1300,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
+        if attn_backend.decode_attention_backend_str == "gr_paged":
+            # Post-capture KV sizing replays this synthetic batch without
+            # any scheduled requests from which to build GR page tables.
+            forward_batch.gr_paged_metadata = attn_backend.prepare_beam_graph_inputs(bs)
 
         # Trip the coordinator so the hisparse code path is captured into the
         # graph; backends read it from self.model_runner.hisparse_coordinator.

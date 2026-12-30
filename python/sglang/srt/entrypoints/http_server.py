@@ -823,6 +823,19 @@ async def ready() -> Response:
     return Response(status_code=status_code)
 
 
+def _probe_sampling_params(max_new_tokens: int) -> dict:
+    params = {"max_new_tokens": max_new_tokens, "temperature": 0.0}
+    if get_exec().kernel.attention_backend == "gr_paged":
+        from sglang.srt.beam_search.trie_config import get_beam_trie_config
+
+        # GR admits only beam requests. A native trie requires its exact depth.
+        trie = get_beam_trie_config(_global_state.tokenizer_manager.model_config)
+        params["beam_width"] = 2
+        if trie is not None:
+            params["max_new_tokens"] = trie.num_codebooks
+    return params
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate(request: Request) -> Response:
@@ -853,7 +866,7 @@ async def health_generate(request: Request) -> Response:
     ):
         return Response(status_code=200)
 
-    sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
+    sampling_params = _probe_sampling_params(1)
     # The manager admits the health-check prefix only on a rid it minted.
     rid = _global_state.tokenizer_manager.create_health_check_rid()
 
@@ -2727,12 +2740,7 @@ def _execute_server_warmup(server_args: ServerArgs):
             )
             kill_process_tree(os.getpid())
             return False
-    json_data = {
-        "sampling_params": {
-            "temperature": 0,
-            "max_new_tokens": max_new_tokens,
-        },
-    }
+    json_data = {"sampling_params": _probe_sampling_params(max_new_tokens)}
     if get_serving().skip_tokenizer_init:
         json_data["input_ids"] = [
             [10, 11, 12] for _ in range(get_parallel().num_dp_ranks)
