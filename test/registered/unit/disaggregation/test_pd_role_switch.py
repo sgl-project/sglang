@@ -888,7 +888,10 @@ class TestPdRoleSwitchPrefixCacheSync(unittest.IsolatedAsyncioTestCase):
                 )
             ]
 
+        recorded = []
+
         def record_updates(source, **fields):
+            recorded.append(fields)
             rc.get_context().override(source, **fields)
 
         manager = SimpleNamespace(
@@ -912,6 +915,13 @@ class TestPdRoleSwitchPrefixCacheSync(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(out_p.success)
         self.assertEqual(manager.disaggregation_mode, DisaggregationMode.PREFILL)
         self.assertFalse(rc.get_memory().disable_radix_cache)
+        self.assertEqual(
+            recorded,
+            [
+                {"disaggregation_mode": "decode", "disable_radix_cache": True},
+                {"disaggregation_mode": "prefill", "disable_radix_cache": False},
+            ],
+        )
 
 
 if __name__ == "__main__":
