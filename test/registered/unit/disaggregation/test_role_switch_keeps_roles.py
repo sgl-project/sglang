@@ -9,7 +9,7 @@ from unittest import mock
 import torch
 
 from sglang.srt import runtime_context as rc
-from sglang.srt.arg_groups.overrides import resolved_view
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.disaggregation import role_shape
@@ -21,6 +21,14 @@ from sglang.srt.speculative import eagle_worker_v2
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class _Tree(UnifiedRadixCache):
+    """The tree as far as its role goes: off by configuration or not."""
+
+    def __init__(self, configured_off=False):
+        self._disable = configured_off
+        self.follow_role()
 
 
 class KeptTree(unittest.TestCase):
@@ -71,10 +79,7 @@ class KeptTree(unittest.TestCase):
                 self.launch(**moe)
 
     def cache(self, configured_off=False):
-        tree = object.__new__(UnifiedRadixCache)
-        tree._disable = configured_off
-        tree.follow_role()
-        return tree
+        return _Tree(configured_off)
 
     def publish(self, mode, **more):
         rc.get_context().set_server_args(
@@ -213,11 +218,16 @@ class KeptTree(unittest.TestCase):
                     **more,
                 )
             )
-            w = object.__new__(eagle_worker_v2.EAGLEWorkerV2)
-            w.draft_runner, w.topk = mock.Mock(), 1
-            w.target_embed_and_head_shared = True
-            w.hot_token_id = torch.arange(8)
-            w._target_worker = NS(model_config=NS(vocab_size=16))
+
+            class Worker(eagle_worker_v2.EAGLEWorkerV2):
+                # what alloc_memory_pool reads up to its check
+                def __init__(self):
+                    self.draft_runner, self.topk = mock.Mock(), 1
+                    self.target_embed_and_head_shared = True
+                    self.hot_token_id = torch.arange(8)
+                    self._target_worker = NS(model_config=NS(vocab_size=16))
+
+            w = Worker()
             with mock.patch.multiple(
                 eagle_worker_v2,
                 alloc_draft_runner_memory_pool=mock.DEFAULT,
