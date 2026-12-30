@@ -306,7 +306,8 @@ class KimiK2Detector(BaseFormatDetector):
 
                 # Stream newly-arrived args, combining the first event with
                 # the freshly-resolved name.
-                if end_idx != -1:
+                self.json_tool_call_complete = end_idx != -1
+                if self.json_tool_call_complete:
                     args_full = buffer[args_start:end_idx]
                 else:
                     args_full = buffer[args_start:]

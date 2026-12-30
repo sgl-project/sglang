@@ -49,14 +49,18 @@ class ToolCallValidator:
                 if function.get("arguments"):
                     call.fragments.append(function["arguments"])
 
-    def finish_choice(self, choice_index: int, incomplete: set[int]) -> None:
-        for index, call in self._pending.pop(choice_index, {}).items():
-            if index not in incomplete:
+    def finish_choice(self, choice_index: int, incomplete: set[int] | None) -> None:
+        calls = self._pending.pop(choice_index, {})
+        # Without a completion marker, only the final call may end mid-JSON.
+        last = next(reversed(calls), None) if incomplete is None else None
+        for index, call in calls.items():
+            if incomplete is None or index not in incomplete:
                 self.validate(
                     choice_index=choice_index,
                     tool_index=index,
                     name=call.name,
                     arguments="".join(call.fragments),
+                    may_be_truncated=index == last,
                 )
 
     def validate(
@@ -66,6 +70,7 @@ class ToolCallValidator:
         tool_index: int,
         name: str | None,
         arguments: str | dict | None,
+        may_be_truncated: bool = False,
     ) -> None:
         validator = self._validators.get(name)
         if validator is None:
@@ -82,6 +87,8 @@ class ToolCallValidator:
                 for part in error.absolute_path
             )
         except json.JSONDecodeError:
+            if may_be_truncated:
+                return
             keyword = "invalid_json"
         except (Unresolvable, RecursionError, re.error):
             keyword = "invalid_schema"

@@ -3117,6 +3117,41 @@ class ServingChatTestCase(CustomTestCase):
                     streamed[call["index"]] += call["function"]["arguments"]
         self.assertEqual([json.loads(args) for args in streamed], arguments)
 
+    def test_tool_call_validation_at_stream_length_limit(self):
+        header = '<tool_call>{"name":"add","arguments":'
+        first = header + '{"a":1}}</tool_call>'
+        k2_header = "<|tool_call_begin|>functions.add:{}<|tool_call_argument_begin|>"
+        k2 = "<|tool_calls_section_begin|>" + k2_header.format(0)
+        k2_next = k2 + '{"a":1}<|tool_call_end|>' + k2_header.format(1)
+
+        async def generate(text):
+            item = _spec_result(0)
+            item["text"] = text
+            item["meta_info"]["finish_reason"] = {"type": "length"}
+            yield item
+
+        # A final flush can turn a truncated argument into valid JSON.
+        for parser, text, keyword in (
+            ("hermes", first, "required"),
+            ("hermes", first + header + '{"a":2', "required"),
+            ("kimi_k2", k2_next + "{", "required"),
+            ("kimi_k2", k2_next + '{"a":2}', "required"),
+            ("kimi_k2", k2 + "bad<|tool_call_end|>", "invalid_json"),
+        ):
+            with self.subTest(parser=parser, text=text):
+                self.chat.tool_call_parser = parser
+                request = _addition_request()
+                request.stream = True
+                request.validate_tool_calls = True
+                self.tm.generate_request = Mock(return_value=generate(text))
+                chunks = self._parse_chunks(self._run_chat_stream(None, request))
+                choices = [c for chunk in chunks for c in chunk["choices"]]
+                self.assertEqual(choices[-1]["finish_reason"], "length")
+                errors = chunks[-1]["sglext"]["tool_call_validation_errors"]
+                self.assertEqual(
+                    [(e["tool_index"], e["keyword"]) for e in errors], [(0, keyword)]
+                )
+
     def test_tool_call_validation_skips_default_and_truncated_output(self):
         """An invalid call only produces a diagnostic after an opted-in natural stop."""
         for finish, enabled in (("stop", False), ("length", True)):
@@ -5886,6 +5921,32 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
             if f["choices"] and f["choices"][0]["finish_reason"]
         ][0]
         self.assertEqual(terminal["finish_reason"], "length")
+
+    def test_tool_call_validation_skips_only_the_truncated_call(self):
+        self.chat.tool_call_parser = "kimi_k3"
+        req = self._req(tools=_addition_request().tools, validate_tool_calls=True)
+        text = (
+            TOOLS_OPEN
+            + '<|open|>call tool="add" index="1"<|sep|><|close|>call<|sep|>'
+            + '<|open|>call tool="add" index="2"<|sep|>'
+        )
+        frames = self._frames(
+            self._stream([self._event(text=text, finish={"type": "length"})], req)
+        )
+        choices = [c for frame in frames for c in frame["choices"]]
+        self.assertEqual(choices[-1]["finish_reason"], "length")
+        self.assertEqual(
+            {
+                call["index"]
+                for c in choices
+                for call in c["delta"].get("tool_calls", [])
+            },
+            {0, 1},
+        )
+        self.assertEqual(
+            frames[-1]["sglext"]["tool_call_validation_errors"],
+            [{"choice_index": 0, "tool_index": 0, "path": "", "keyword": "required"}],
+        )
 
     def test_internal_content_is_ignored_outside_k3(self):
         _use_chat_encoding(self.chat, None)

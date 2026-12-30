@@ -130,6 +130,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     split_web_tool_calls,
 )
 from sglang.srt.environ import envs
+from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
@@ -321,6 +322,17 @@ class _ClosingStreamingResponse(StreamingResponse):
 def _incomplete_tool_call_indices(parser) -> set[int]:
     detector = getattr(parser, "detector", parser)
     return getattr(detector, "incomplete_tool_call_indices", set())
+
+
+def _incomplete_tool_calls_at_limit(parser) -> set[int] | None:
+    """None means the parser streams arguments without tracking call boundaries."""
+    detector = getattr(parser, "detector", parser)
+    if (
+        isinstance(detector, BaseFormatDetector)
+        and detector.json_tool_call_complete is not None
+    ):
+        return set() if detector.json_tool_call_complete else {detector.current_tool_id}
+    return getattr(detector, "incomplete_tool_call_indices", None)
 
 
 def normalize_tool_content(role: str, content):
@@ -4257,6 +4269,10 @@ class OpenAIServingChat(OpenAIServingBase):
                         final_finish_reason = "tool_calls"
                     if validator is not None:
                         validator.finish_choice(idx, incomplete)
+                elif validator is not None and finish_reason_type == "length":
+                    validator.finish_choice(
+                        idx, _incomplete_tool_calls_at_limit(parser_dict.get(idx))
+                    )
 
                 matched_stop = finish_reason_data.get("matched")
                 yield build_sse_content(

@@ -348,9 +348,10 @@ path means the root. For example, if the second call has a string where
 
 The `keyword` names the failed JSON Schema rule. Malformed JSON produces
 `invalid_json`, and an unresolvable schema reference produces `invalid_schema`.
-Validation does not fetch external schemas. Truncated calls and functions
-without a parameter schema are skipped. Keep validating arguments in your
-application before executing a tool.
+Validation does not fetch external schemas. If a stream ends with
+`finish_reason: "length"`, completed calls are still validated. Truncated
+calls and functions without a parameter schema are skipped. Keep validating
+arguments in your application before executing a tool.
 
 ### Define a Tool Function
 
