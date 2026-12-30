@@ -402,29 +402,11 @@ class SamplingMaskTestMixin:
         if hasattr(cls, "process") and cls.process:
             terminate_and_kill_process_tree(cls.process)
 
-    def _post_sampling_logprobs(self, sampling_params):
-        payload = {
-            "text": "The capital of France is",
-            "sampling_params": {
-                "temperature": 1.0,
-                "max_new_tokens": _MAX_NEW_TOKENS,
-                "ignore_eos": True,
-                "sampling_seed": _SAMPLING_SEED,
-                **sampling_params,
-            },
-            "return_logprob": True,
-            "return_sampling_logprobs": True,
-        }
-        response = requests.post(self.base_url + "/generate", json=payload, timeout=60)
-        self.assertEqual(response.status_code, 200, response.text)
-        output = response.json()
-        self.assertNotIn("output_sampling_mask_logprobs", output["meta_info"])
-        return output
-
     def _post_generate(
         self,
         sampling_params,
         return_sampling_mask=True,
+        return_sampling_logprobs=False,
         top_logprobs_num=0,
         custom_logit_processor=None,
         stream=False,
@@ -440,6 +422,7 @@ class SamplingMaskTestMixin:
             "return_logprob": True,
             "top_logprobs_num": top_logprobs_num,
             "return_sampling_mask": return_sampling_mask,
+            "return_sampling_logprobs": return_sampling_logprobs,
             "stream": stream,
         }
         if custom_logit_processor is not None:
@@ -831,7 +814,9 @@ class TestSamplingMaskPacking(CustomTestCase):
         self.assertEqual(output.sampling_mask_output.token_ids.device.type, "cpu")
         SchedulerBatchResultProcessor.materialize_sampling_mask_output(
             [
-                SimpleNamespace(return_sampling_logprobs=flag, return_sampling_mask=flag)
+                SimpleNamespace(
+                    return_sampling_logprobs=flag, return_sampling_mask=flag
+                )
                 for flag in (True, False, True)
             ],
             output,
@@ -951,7 +936,12 @@ class TestSamplingMaskDeterministic(SamplingMaskTestMixin, CustomTestCase):
         response = self._post_generate(sampling_params)
         self.assertEqual(response.status_code, 200, response.text)
         with_mask = response.json()
-        without_mask = self._post_sampling_logprobs(sampling_params)
+        response = self._post_generate(
+            sampling_params, return_sampling_mask=False, return_sampling_logprobs=True
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        without_mask = response.json()
+        self.assertNotIn("output_sampling_mask_logprobs", without_mask["meta_info"])
         self.assertEqual(without_mask["output_ids"], with_mask["output_ids"])
         self.assertEqual(
             without_mask["meta_info"]["output_token_sampling_logprobs"],
@@ -959,7 +949,13 @@ class TestSamplingMaskDeterministic(SamplingMaskTestMixin, CustomTestCase):
         )
 
     def test_sampling_logprobs_without_new_tokens_are_not_aborted(self):
-        output = self._post_sampling_logprobs({"max_new_tokens": 0, "top_k": _TOP_K})
+        response = self._post_generate(
+            {"max_new_tokens": 0, "top_k": _TOP_K},
+            return_sampling_mask=False,
+            return_sampling_logprobs=True,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        output = response.json()
         self.assertEqual(output["meta_info"]["completion_tokens"], 0)
         self.assertEqual(output["output_ids"], [])
         self.assertEqual(output["meta_info"]["output_token_sampling_logprobs"], [])

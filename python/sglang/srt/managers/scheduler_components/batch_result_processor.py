@@ -8,6 +8,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterator,
     List,
     Optional,
     Tuple,
@@ -1724,11 +1725,11 @@ class SchedulerBatchResultProcessor:
         )
         if not isinstance(masks, list):
             # One committed token: a speculative prefill, or a non-speculative step.
-            if num_visible:
-                req.sampling_mask_rows.append(
-                    selected_logprobs, masks, support_logprobs
-                )
-            return
+            selected_logprobs, masks, support_logprobs = (
+                [selected_logprobs],
+                [masks],
+                [support_logprobs],
+            )
         for token in range(num_visible):
             req.sampling_mask_rows.append(
                 selected_logprobs[token], masks[token], support_logprobs[token]
@@ -1744,7 +1745,7 @@ class SchedulerBatchResultProcessor:
         statuses: List[List[int]],
         token_ids: np.ndarray,
         selected_logprobs: np.ndarray,
-        support_logprobs: Optional[np.ndarray],
+        support_rows: Iterator[np.ndarray],
         selected_by_batch: list,
         masks: list,
         support_by_batch: list,
@@ -1753,35 +1754,27 @@ class SchedulerBatchResultProcessor:
         """Speculative rows carry one support per draft position; keep the
         accepted prefix, as a list with one entry per accepted token."""
         assert len(batch_indices) == len(num_accept_tokens)
-        empty_support_ids = np.empty(0, dtype=np.int32)
-        empty_support_logprobs = np.empty(0, dtype=np.float32)
-        support_row = 0
         for row, batch_index in enumerate(batch_indices):
-            captures_support = reqs[batch_index].return_sampling_mask
             num_tokens = num_accept_tokens[row]
+            row_lengths = [0] * num_tokens
+            row_support = np.empty((num_tokens, 0), dtype=np.float32)
+            if reqs[batch_index].return_sampling_mask:
+                row_lengths = lengths[row][:num_tokens]
+                row_support = next(support_rows)
             status = max(statuses[row][:num_tokens])
             status_by_batch[batch_index] = status
             if status == SamplingMaskStatus.OK:
                 selected_by_batch[batch_index] = selected_logprobs[
                     row, :num_tokens
                 ].tolist()
-                if captures_support:
-                    row_lengths = lengths[row][:num_tokens]
-                    masks[batch_index] = [
-                        token_ids[row, token, :length]
-                        for token, length in enumerate(row_lengths)
-                    ]
-                    support_by_batch[batch_index] = [
-                        support_logprobs[support_row, token, :length]
-                        for token, length in enumerate(row_lengths)
-                    ]
-                else:
-                    masks[batch_index] = [empty_support_ids] * num_tokens
-                    support_by_batch[batch_index] = [
-                        empty_support_logprobs
-                    ] * num_tokens
-            if captures_support:
-                support_row += 1
+                masks[batch_index] = [
+                    token_ids[row, token, :length]
+                    for token, length in enumerate(row_lengths)
+                ]
+                support_by_batch[batch_index] = [
+                    row_support[token, :length]
+                    for token, length in enumerate(row_lengths)
+                ]
 
     @staticmethod
     def materialize_sampling_mask_output(
@@ -1793,7 +1786,9 @@ class SchedulerBatchResultProcessor:
             return
 
         sampling_output = output.sampling_mask_output
-        batch_indices = [i for i, req in enumerate(reqs) if req.return_sampling_logprobs]
+        batch_indices = [
+            i for i, req in enumerate(reqs) if req.return_sampling_logprobs
+        ]
         lengths = sampling_output.lengths.tolist()
         statuses = sampling_output.statuses.tolist()
         assert len(batch_indices) == len(lengths)
@@ -1805,8 +1800,9 @@ class SchedulerBatchResultProcessor:
         status_by_batch = [None] * batch_size
         token_ids = sampling_output.token_ids.cpu().numpy()
         selected_logprobs = sampling_output.selected_logprobs.cpu().numpy()
-        support_logprobs = (
-            None
+        # One row per request that returns its mask; the others keep an empty support.
+        support_rows = iter(
+            ()
             if sampling_output.support_logprobs is None
             else sampling_output.support_logprobs.cpu().numpy()
         )
@@ -1819,7 +1815,7 @@ class SchedulerBatchResultProcessor:
                 statuses=statuses,
                 token_ids=token_ids,
                 selected_logprobs=selected_logprobs,
-                support_logprobs=support_logprobs,
+                support_rows=support_rows,
                 selected_by_batch=selected_by_batch,
                 masks=masks,
                 support_by_batch=support_by_batch,
@@ -1827,28 +1823,19 @@ class SchedulerBatchResultProcessor:
             )
         else:
             selected_logprobs = selected_logprobs.tolist()
-            empty_support_ids = np.empty(0, dtype=np.int32)
-            empty_support_logprobs = np.empty(0, dtype=np.float32)
-            support_row = 0
             for row, batch_index in enumerate(batch_indices):
-                captures_support = reqs[batch_index].return_sampling_mask
-                status = int(statuses[row])
-                if not captures_support and status == SamplingMaskStatus.OVERFLOW:
+                status, length = statuses[row], 0
+                row_support = np.empty(0, dtype=np.float32)
+                if reqs[batch_index].return_sampling_mask:
+                    length = lengths[row]
+                    row_support = next(support_rows)
+                elif status == SamplingMaskStatus.OVERFLOW:
                     status = SamplingMaskStatus.OK
                 status_by_batch[batch_index] = status
                 if status == SamplingMaskStatus.OK:
                     selected_by_batch[batch_index] = selected_logprobs[row]
-                    if captures_support:
-                        length = int(lengths[row])
-                        masks[batch_index] = token_ids[row, :length]
-                        support_by_batch[batch_index] = support_logprobs[
-                            support_row, :length
-                        ]
-                    else:
-                        masks[batch_index] = empty_support_ids
-                        support_by_batch[batch_index] = empty_support_logprobs
-                if captures_support:
-                    support_row += 1
+                    masks[batch_index] = token_ids[row, :length]
+                    support_by_batch[batch_index] = row_support[:length]
 
         output.next_token_sampling_logprobs = selected_by_batch
         output.next_token_sampling_mask_idx = masks
