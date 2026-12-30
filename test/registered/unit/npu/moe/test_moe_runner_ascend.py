@@ -124,12 +124,9 @@ class TestMXFP8Activation(CustomTestCase):
             self.assertIs(inputs, quantized)
             return per_token_scale[0]
 
+        quant_ops = _ns(dynamic_mx_quant=MagicMock(return_value=(quantized, scales)))
         with (
-            patch.object(
-                moe_methods.npu_quant_ops,
-                "dynamic_mx_quant",
-                return_value=(quantized, scales),
-            ),
+            patch.object(moe_methods, "npu_quant_ops", quant_ops, create=True),
             patch.object(kernel.matmul, "forward", inspect_gmm_inputs),
         ):
             packed = kernel.apply(_ns(), x, torch.tensor([2]), None, x.dtype, "w2", 0)
