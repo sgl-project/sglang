@@ -2333,6 +2333,9 @@ class TestPrefetchRotation(_TreeCoreBackendCase):
 
 def _fake_mooncake_modules():
     class FakeStore:
+        def __init__(self):
+            self.data = {}
+
         def setup(self, *args, **kwargs):
             return 0
 
@@ -2340,13 +2343,14 @@ def _fake_mooncake_modules():
             return 0
 
         def put(self, key, value, *args):
+            self.data[key] = value
             return 0
 
         def is_exist(self, key):
-            return 1
+            return int(key in self.data)
 
         def get(self, key):
-            return b"warmup"
+            return self.data.get(key, b"")
 
     class ReplicateConfig:
         def __init__(self):
