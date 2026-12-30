@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -65,6 +66,9 @@ from sglang.multimodal_gen.runtime.models.encoders.base import (
     EncoderTensorParallelMixin,
     TextEncoder,
 )
+from sglang.multimodal_gen.runtime.models.encoders.gemma_3 import (
+    Gemma3ForConditionalGeneration,
+)
 from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3ConditioningProjection,
     MiniMaxH3Qwen3VLEncoder,
@@ -122,6 +126,41 @@ def test_encoder_load_copies_checkpoint_into_final_parameters(
         torch.testing.assert_close(
             parameter.cpu(), expected.to(parameter.dtype), rtol=0, atol=0
         )
+
+
+def test_gemma3_does_not_collect_checkpoint_tensors():
+    """A direct GPU load would otherwise keep the language model on the device twice."""
+
+    class LanguageModel(nn.Module):
+        def load_weights(self, weights):
+            return {name for name, _ in weights}
+
+    model = Gemma3ForConditionalGeneration.__new__(Gemma3ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.language_model = LanguageModel()
+    model.vision_tower = nn.Linear(2, 2)
+    refs = []
+
+    def read_weights():
+        for name in (
+            "model.language_model.layers.0.weight",
+            "model.vision_tower.weight",
+            "model.language_model.layers.1.weight",
+            "model.language_model.layers.2.weight",
+            "model.language_model.layers.3.weight",
+        ):
+            # Each of the two loops may still hold its latest tensor.
+            assert sum(ref() is not None for ref in refs) <= 2
+            tensor = torch.ones(2, 2)
+            refs.append(weakref.ref(tensor))
+            yield name, tensor
+            del tensor
+
+    assert model.load_weights(read_weights()) == {
+        "vision_tower.weight",
+        *(f"language_model.layers.{layer}.weight" for layer in range(4)),
+    }
+    assert torch.equal(model.vision_tower.weight, torch.ones(2, 2))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
