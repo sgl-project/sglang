@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass
 from functools import partial
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, NamedTuple, Optional, Sequence
 
 import torch
 
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
-    from sglang.srt.mem_cache.pool_host import HostKVCache, PoolEntry
+    from sglang.srt.mem_cache.pool_host import PoolEntry
 
 from sglang.srt.arg_groups.hicache_hook import UNIFIED_KEY_SCHEME_STORAGE_BACKENDS
 from sglang.srt.arg_groups.kv_shard_hook import (
@@ -56,6 +56,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel, get_serving
@@ -71,6 +72,7 @@ def storage_model_name(
     model_name: Optional[str],
     host_pool: HostKVCache | LogicalHostPool | PageInterleaveHostPool,
     kv_cache_dtype: torch.dtype,
+    extra_format_tags: Sequence[Optional[str]] = (),
 ) -> str:
     """Namespace storage keys by page format and the server's logical KV dtype."""
     if not isinstance(kv_cache_dtype, torch.dtype):
@@ -78,9 +80,12 @@ def storage_model_name(
             "HiCache storage keys require a resolved logical KV cache dtype, "
             f"got {kv_cache_dtype!r}."
         )
+    tags = dict.fromkeys(
+        tag for tag in (host_pool.storage_format_tag, *extra_format_tags) if tag
+    )
     parts = [
         model_name,
-        host_pool.storage_format_tag,
+        *tags,
         f"dtype_{normalize_dtype(kv_cache_dtype)}",
     ]
     return "-".join(part for part in parts if part)
@@ -1114,8 +1119,17 @@ class HiCacheController:
         dcp_size = get_parallel().attn_dcp_size
         # Token KV views carry the server's resolved logical dtype, including
         # FP8 variants that share a uint8 backing buffer.
+        extra_format_tags = tuple(
+            entry.host_pool.storage_format_tag
+            for entry in getattr(self.mem_pool_host, "entries", ())
+            if entry.host_pool is not self.storage_host_pool
+            and isinstance(entry.host_pool, (HostKVCache, PageInterleaveHostPool))
+        )
         model_name = storage_model_name(
-            model_name, self.storage_host_pool, getattr(anchor, "dtype", None)
+            model_name,
+            self.storage_host_pool,
+            getattr(anchor, "dtype", None),
+            extra_format_tags=extra_format_tags,
         )
         storage_writer_override = None
         if kv_sharded_store:

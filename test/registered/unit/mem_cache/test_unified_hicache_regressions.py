@@ -242,6 +242,7 @@ class TestTriPoolAssembly(CustomTestCase):
         composite = SimpleNamespace(
             swa_attn_allocator=swa_allocator,
             state_slots=SimpleNamespace(alloc=Mock(), free=Mock()),
+            state=SimpleNamespace(ckpt_pool=None),
         )
         params = SimpleNamespace(
             page_size=1,

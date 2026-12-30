@@ -485,6 +485,8 @@ class TestHiCacheMambaInt8(CustomTestCase):
                         checkpoint_pool=ckpt_pool,
                     )
                     self.addCleanup(host.destroy)
+                    self.assertEqual(host.temporal_device_layers, [])
+                    self.assertIsNone(host.temporal_device_ptrs)
                     ref_host = MambaPoolHost(
                         info,
                         host_to_device_ratio=2.0,
@@ -533,9 +535,10 @@ class TestHiCacheMambaInt8(CustomTestCase):
                     ckpt_pool.conv[0][:, dst_ckpt].zero_()
 
                     io_stream.wait_stream(torch.cuda.current_stream())
+                    loader = host.make_host_to_device_layer_loader()
                     with torch.cuda.stream(io_stream):
                         for layer_id in range(host.num_mamba_layers):
-                            host.load_to_device_per_layer(
+                            loader(
                                 None,
                                 host_slots,
                                 dst_ckpt,
@@ -552,7 +555,7 @@ class TestHiCacheMambaInt8(CustomTestCase):
                     )
                     self.assertTrue(torch.equal(ckpt_pool.conv[0][:, dst_ckpt], orig_c))
 
-    def test_checkpoint_pool_rejects_mtp_draft_and_side_states(self):
+    def test_checkpoint_pool_rejects_mtp_draft(self):
         info = _make_mamba_buffers(num_layers=2, num_slots=4, device="cuda")
         ckpt_pool = MambaCheckpointPool(
             num_layers=2,
@@ -576,22 +579,110 @@ class TestHiCacheMambaInt8(CustomTestCase):
                 mtp_draft_buffer_infos=(info,),
                 checkpoint_pool=ckpt_pool,
             )
-        side_buf = torch.zeros((4, 8), dtype=torch.bfloat16, device="cuda")
-        side_info = MambaStateBufferInfo(
-            conv=info.conv,
-            temporal=info.temporal,
-            extra_checkpoint_buffers=(side_buf,),
+
+    def test_per_transfer_loader_reuses_prepared_indices_across_layers(self):
+        info = _make_mamba_buffers(
+            num_layers=3, num_slots=5, H=4, d_v=16, d_k=16, device="cpu"
         )
-        with self.assertRaisesRegex(ValueError, "side states"):
-            MambaPoolHost(
-                side_info,
-                host_to_device_ratio=2.0,
-                host_size=0,
-                device_capacity=ckpt_pool.num_slots,
-                layout="page_first",
-                temporal_quant="int8",
-                checkpoint_pool=ckpt_pool,
+        ckpt_pool = MambaCheckpointPool(
+            num_layers=3,
+            num_slots=5,
+            num_heads=4,
+            head_v_dim=16,
+            head_k_dim=16,
+            conv_shapes=[(3, 64)],
+            conv_dtype=torch.bfloat16,
+            temporal_dtype=torch.float32,
+            device="cpu",
+        )
+        torch.manual_seed(42)
+        src_state = torch.randn((3, 2, 4, 16, 16), dtype=torch.float32)
+        ckpt_pool.temporal.store(torch.tensor([1, 4]), src_state)
+        ckpt_pool.conv[0][:, [1, 4]] = torch.randn((3, 2, 3, 64), dtype=torch.bfloat16)
+
+        host = MambaPoolHost(
+            info,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            device_capacity=ckpt_pool.num_slots,
+            pin_memory=False,
+            layout="page_first_direct",
+            temporal_quant="int8",
+            checkpoint_pool=ckpt_pool,
+        )
+        self.addCleanup(host.destroy)
+
+        # Populate packed INT8 host slots directly on CPU.
+        host_slots = torch.tensor([0, 2], dtype=torch.int64)
+        for slot_pos, ckpt_slot in enumerate((1, 4)):
+            h_slot = int(host_slots[slot_pos].item())
+            for lid in range(3):
+                row = host.temporal_buffer[h_slot, lid, 0]
+                row[: host._qdata_bytes] = (
+                    ckpt_pool.temporal.qdata[lid, ckpt_slot]
+                    .contiguous()
+                    .view(torch.uint8)
+                    .reshape(-1)
+                )
+                row[host._scale_offset : host._scale_offset + host._scale_bytes] = (
+                    ckpt_pool.temporal.scale[lid, ckpt_slot]
+                    .contiguous()
+                    .view(torch.uint8)
+                    .reshape(-1)
+                )
+                host.conv_buffer[0][h_slot, lid, 0].copy_(
+                    ckpt_pool.conv[0][lid, ckpt_slot]
+                )
+
+        orig_q = ckpt_pool.temporal.qdata[:, [1, 4]].clone()
+        orig_s = ckpt_pool.temporal.scale[:, [1, 4]].clone()
+        orig_c = ckpt_pool.conv[0][:, [1, 4]].clone()
+        dst_slots = torch.tensor([2, 3], dtype=torch.int32)
+        ckpt_pool.temporal.qdata[:, [2, 3]].zero_()
+        ckpt_pool.temporal.scale[:, [2, 3]].zero_()
+        ckpt_pool.conv[0][:, [2, 3]].zero_()
+
+        seen_contig_ptrs: list[int] = []
+        orig_arange = torch.arange
+        arange_calls = 0
+
+        def counting_arange(*args, **kwargs):
+            nonlocal arange_calls
+            arange_calls += 1
+            return orig_arange(*args, **kwargs)
+
+        def cpu_copy_pf_lf(
+            *,
+            src,
+            dst,
+            src_indices,
+            dst_indices,
+            layer_id,
+            num_layers,
+            io_backend,
+        ):
+            if dst.dtype == torch.uint8:
+                seen_contig_ptrs.append(dst_indices.data_ptr())
+            dst.index_copy_(
+                0,
+                dst_indices.to(dtype=torch.long),
+                src.index_select(0, src_indices.to(dtype=torch.long))[:, layer_id, 0],
             )
+
+        loader = host.make_host_to_device_layer_loader()
+        with (
+            mock.patch.object(host, "_copy_tensor_pf_lf", side_effect=cpu_copy_pf_lf),
+            mock.patch("torch.arange", side_effect=counting_arange),
+        ):
+            for lid in range(3):
+                loader(None, host_slots, dst_slots, lid, io_backend="direct")
+
+        self.assertEqual(arange_calls, 1)
+        self.assertEqual(len(seen_contig_ptrs), 3)
+        self.assertEqual(len(set(seen_contig_ptrs)), 1)
+        self.assertTrue(torch.equal(ckpt_pool.temporal.qdata[:, [2, 3]], orig_q))
+        self.assertTrue(torch.equal(ckpt_pool.temporal.scale[:, [2, 3]], orig_s))
+        self.assertTrue(torch.equal(ckpt_pool.conv[0][:, [2, 3]], orig_c))
 
 
 if __name__ == "__main__":
