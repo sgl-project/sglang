@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import INDEX_K_SLOT_BYTES
+from sglang.kernels.ops.attention.fp4_block16_attention import _e2m1_nibbles_to_f32
 from sglang.kernels.ops.quantization.fp4_indexer_quant import (
     quantize_fp4_indexer_row,
     quantize_fp4_indexer_tensor,
@@ -206,24 +207,6 @@ def gather_fp4_index_k(
 
 
 @triton.jit
-def _e2m1_nibble_to_fp32(code):
-    sign = (code & 8).to(tl.uint32) << 28
-    mag = code & 7
-    e = mag >> 1
-    m = mag & 1
-    mag_bits = tl.where(
-        mag == 0,
-        0,
-        tl.where(
-            mag == 1,
-            0x3F000000,
-            ((126 + e).to(tl.uint32) << 23) | (m.to(tl.uint32) << 22),
-        ),
-    )
-    return (sign | mag_bits).to(tl.float32, bitcast=True)
-
-
-@triton.jit
 def _dequant_fp4_index_k_kernel(
     cache_ptr,
     cache_stride,
@@ -232,7 +215,6 @@ def _dequant_fp4_index_k_kernel(
     n,
     page_size: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
-    IS_HIP: tl.constexpr,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(
         tl.int64
@@ -248,7 +230,7 @@ def _dequant_fp4_index_k_kernel(
         page_base[:, None] + off[:, None] * 64 + boffs[None, :],
         mask=valid[:, None],
         other=0,
-    ).to(tl.uint32)
+    ).to(tl.int32)
     scale_u8 = tl.load(
         page_base[:, None] + page_size * 64 + off[:, None] * 4 + (boffs // 16)[None, :],
         mask=valid[:, None],
@@ -259,18 +241,11 @@ def _dequant_fp4_index_k_kernel(
     scale = tl.where(is_zero_exp, 0x00800000, scale_u8 << 23).to(
         tl.float32, bitcast=True
     )
-    lo = _e2m1_nibble_to_fp32(packed & 0xF)
-    hi = _e2m1_nibble_to_fp32((packed >> 4) & 0xF)
+    lo = _e2m1_nibbles_to_f32(packed & 0xF)
+    hi = _e2m1_nibbles_to_f32((packed >> 4) & 0xF)
     lo_bf16 = (tl.where(is_zero_exp, lo * 0.5, lo) * scale).to(tl.bfloat16)
     hi_bf16 = (tl.where(is_zero_exp, hi * 0.5, hi) * scale).to(tl.bfloat16)
     out = tl.interleave(lo_bf16, hi_bf16)
-    if IS_HIP:
-        bits = out.to(tl.uint16, bitcast=True)
-        out = (
-            tl.where((bits & 0x7FFF) > 0x7F80, 0x7FC0, bits)
-            .to(tl.uint16)
-            .to(tl.bfloat16, bitcast=True)
-        )
     out_cols = tl.arange(0, 128)
     tl.store(
         out_ptr + rows[:, None] * 128 + out_cols[None, :],
@@ -298,7 +273,6 @@ def dequant_fp4_index_k(
             n,
             page_size,
             BLOCK_ROWS=block_rows,
-            IS_HIP=torch.version.hip is not None,
             num_warps=4,
         )
     return out

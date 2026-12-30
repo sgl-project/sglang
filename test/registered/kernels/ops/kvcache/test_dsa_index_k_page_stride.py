@@ -311,8 +311,7 @@ def test_store_past_int32_offsets(writer):
 
 def test_dequant_fp4_index_k_bit_exact():
     """All 4,096 (E2M1 x UE8M0) combinations match the PyTorch reference bitwise."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required")
+    _skip_if_unavailable()
     from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
 
     num_pages = 4
