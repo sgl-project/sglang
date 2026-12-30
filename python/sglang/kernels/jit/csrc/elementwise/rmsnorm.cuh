@@ -135,6 +135,7 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
     }
   }
 
+  [[maybe_unused]] fp32x2_t x_f32[kFusedAdd ? kVecsPerThread : 1][kFusedAdd ? kPacks : 1];
   if constexpr (kFusedAdd) {
     const auto residual_ptr = assume_global(pointer::offset<T>(params.residual, row * params.residual_stride));
     vec_t res[kVecsPerThread];
@@ -146,13 +147,17 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
         res[i].fill(T2{});
       }
     }
-    // the residual stream is 16-bit: the packed add rounds the exact sum once (the same value as
-    // f32(x) + f32(res) rounded to T) and the rounded value is what gets normalized
+    // Keep x + residual in FP32 for variance and normalization (matching FlashInfer's
+    // fused_add_rmsnorm), while storing the 16-bit rounded sum back to the residual stream.
 #pragma unroll
     for (uint32_t i = 0; i < kVecsPerThread; ++i) {
 #pragma unroll
       for (uint32_t j = 0; j < kPacks; ++j) {
-        x[i][j] = ReductionTrait<ReductionOp::SUM, T2>::reduce(x[i][j], res[i][j]);
+        const auto xv = cast<fp32x2_t>(x[i][j]);
+        const auto rv = cast<fp32x2_t>(res[i][j]);
+        const fp32x2_t sum_f32{xv.x + rv.x, xv.y + rv.y};
+        x_f32[i][j] = sum_f32;
+        x[i][j] = cast<T2>(sum_f32);
       }
       if (valid && Tile::in_bound(i, tid)) {
         x[i].store(residual_ptr, i * kThreadsPerRow + tid);
@@ -166,7 +171,11 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   for (uint32_t i = 0; i < kVecsPerThread; ++i) {
 #pragma unroll
     for (uint32_t j = 0; j < kPacks; ++j) {
-      if constexpr (kMixedFMA) {
+      if constexpr (kFusedAdd) {
+        const auto v = x_f32[i][j];
+        acc0 = fmaf(v.x, v.x, acc0);
+        acc1 = fmaf(v.y, v.y, acc1);
+      } else if constexpr (kMixedFMA) {
         const auto& e = unpack(x[i][j]);
         acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
         acc1 = math::fma_f32_bf16(e[1], e[1], acc1);
@@ -198,10 +207,19 @@ __global__ __launch_bounds__(Tile::kNumThreads) void rmsnorm_kernel(const RMSNor
   [[maybe_unused]] const float hf_post = kQuant ? scale_inv : 1.0f;
   const auto scaled = [&](uint32_t i, uint32_t j) -> fp32x2_t {
     if constexpr (kCastXBeforeOutMul) {
-      auto v = cast<fp32x2_t>(x[i][j]);
+      fp32x2_t v;
+      if constexpr (kFusedAdd) {
+        v = x_f32[i][j];
+      } else {
+        v = cast<fp32x2_t>(x[i][j]);
+      }
       const auto w = cast<fp32x2_t>(weight[i][j]);
       v = cast<fp32x2_t>(cast<T2>(fp32x2_t{v.x * r, v.y * r}));
       return fp32x2_t{v.x * w.x * hf_post, v.y * w.y * hf_post};
+    } else if constexpr (kFusedAdd) {
+      const auto v = x_f32[i][j];
+      const auto w = cast<fp32x2_t>(weight[i][j]);
+      return fp32x2_t{v.x * w.x * factor, v.y * w.y * factor};
     } else if constexpr (kMixedFMA) {
       const auto& e = unpack(x[i][j]);
       const auto& g = unpack(weight[i][j]);
