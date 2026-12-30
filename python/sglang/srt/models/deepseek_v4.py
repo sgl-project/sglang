@@ -2218,10 +2218,13 @@ class MQALayer(MqaAttentionBase):
                 and not mode.is_extend_or_draft_extend_or_mixed()
             )
         return (
-            self.compress_ratio in (1, 2)
-            and mode.is_target_verify()
+            (mode.is_decode() or mode.is_target_verify())
+            and not getattr(self, "use_v41f_qkv_lora", False)
             and not is_cp_active(forward_batch)
-            and not _low_ratio_sources_break(attn_backend, forward_batch)
+            and (
+                self.compress_ratio not in (1, 2)
+                or not _low_ratio_sources_break(attn_backend, forward_batch)
+            )
         )
 
     def _forward_prepare_multi_stream_npu(
@@ -2235,15 +2238,26 @@ class MQALayer(MqaAttentionBase):
     ) -> torch.Tensor:
         # V4.1 source layers fork from x before the Q projection. They keep
         # Q on current and use the auxiliary stream for compression and indexing.
+        # V4.1 SWA-only layers (compress_ratio == 0) only overlap SWA KV on
+        # stream_kv and keep Q on current without touching stream_aux.
         assert self.alt_streams is not None
         low_ratio_sources = self.compress_ratio in (1, 2) and (
             self.compressor is not None or self.indexer is not None
         )
+        q_on_current = low_ratio_sources or self.is_dsv41
+        use_aux_stream = low_ratio_sources or not self.is_dsv41
         current_stream = torch.npu.current_stream()
         stream_kv = self.alt_streams[0]
-        stream_aux = self.alt_streams[1]
+        stream_aux = self.alt_streams[1] if use_aux_stream else None
+
+        # Gather/memoize RoPE tables on current before forking so side streams
+        # share immutable tensors without racing on the per-forward memo.
+        cos4, sin4 = self._get_npu_rope_position_cache(
+            forward_batch, positions, x.dtype, inverse=False
+        )
         stream_kv.wait_stream(current_stream)
-        stream_aux.wait_stream(current_stream)
+        if stream_aux is not None:
+            stream_aux.wait_stream(current_stream)
 
         x_linear = x_quant if x_quant is not None else x
         qkv_a: Optional[torch.Tensor] = None
@@ -2256,7 +2270,11 @@ class MQALayer(MqaAttentionBase):
         else:
             q_lora, _ = self.wq_a(x_linear)
         q_lora = self.q_norm(q_lora)
-        q_lora_ready = current_stream.record_event()
+        q_lora_ready = current_stream.record_event() if stream_aux is not None else None
+
+        for t in (x, qkv_a, cos4, sin4):
+            if t is not None:
+                t.record_stream(stream_kv)
 
         # KV block on stream_kv.
         with torch.npu.stream(stream_kv):
@@ -2267,14 +2285,11 @@ class MQALayer(MqaAttentionBase):
             else:
                 kv, _ = self.wkv(x)
             kv = self.kv_norm(kv)
-            cos4_k, sin4_k = self._get_npu_rope_position_cache(
-                forward_batch, positions, kv.dtype, inverse=False
-            )
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
                 kv.unsqueeze(1),
                 None,
-                cos4_k,
-                sin4_k,
+                cos4,
+                sin4,
                 qk_nope_dim=self.qk_nope_head_dim,
             )
             attn_backend.store_cache(
@@ -2284,6 +2299,9 @@ class MQALayer(MqaAttentionBase):
             )
 
         if low_ratio_sources:
+            assert stream_aux is not None
+            for t in (x, q_lora, positions):
+                t.record_stream(stream_aux)
             with torch.npu.stream(stream_aux):
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
@@ -2294,37 +2312,40 @@ class MQALayer(MqaAttentionBase):
                     q_lora_ready=q_lora_ready,
                 )
 
-        with nullcontext() if low_ratio_sources else torch.npu.stream(stream_aux):
-            if not low_ratio_sources:
+        if not q_on_current:
+            assert stream_aux is not None
+            for t in (q_lora, cos4, sin4, q_out):
+                if t is not None:
+                    t.record_stream(stream_aux)
+
+        with nullcontext() if q_on_current else torch.npu.stream(stream_aux):
+            if not q_on_current:
                 stream_aux.wait_event(q_lora_ready)
             q, _ = self.wq_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             if self.q_head_norm:
                 q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
-            cos4_q, sin4_q = self._get_npu_rope_position_cache(
-                forward_batch, positions, q.dtype, inverse=False
-            )
             Dsv4NpuRoPE.apply_rotary_mul_inplace(
                 q,
                 None,
-                cos4_q,
-                sin4_q,
+                cos4,
+                sin4,
                 qk_nope_dim=self.qk_nope_head_dim,
             )
             if q_out is not None:
                 q_out.copy_(q)
-            if not low_ratio_sources:
+            if not q_on_current:
                 q.record_stream(stream_aux)
 
         # V4's independent indexer and compressor stay on current.
-        if not low_ratio_sources and self.indexer is not None:
+        if not q_on_current and self.indexer is not None:
             self.indexer(
                 x=x,
                 q_lora=q_lora,
                 forward_batch=forward_batch,
                 attn_backend=attn_backend,
             )
-        if not low_ratio_sources and self.compressor is not None:
+        if not q_on_current and self.compressor is not None:
             attn_backend.forward_core_compressor(
                 x,
                 forward_batch,
@@ -2333,7 +2354,8 @@ class MQALayer(MqaAttentionBase):
             )
 
         current_stream.wait_stream(stream_kv)
-        current_stream.wait_stream(stream_aux)
+        if stream_aux is not None:
+            current_stream.wait_stream(stream_aux)
         del qkv_a
         return q
 

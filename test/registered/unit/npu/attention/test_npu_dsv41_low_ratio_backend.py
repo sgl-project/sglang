@@ -3802,5 +3802,163 @@ class TestV41PrefillAdmission(unittest.TestCase):
         self.assertTrue(backend.vote_prefill_cuda_graph(ok))
 
 
+class TestDsv41NpuMultiStreamPrepare(unittest.TestCase):
+    def _make_stream_stub(self, name, events):
+        class _Stream:
+            def __init__(self, stream_name):
+                self.name = stream_name
+
+            def wait_stream(self, other):
+                events.append(("wait_stream", self.name, other.name))
+
+            def record_event(self):
+                ev = f"event:{self.name}:{len(events)}"
+                events.append(("record_event", self.name, ev))
+                return ev
+
+            def wait_event(self, ev):
+                events.append(("wait_event", self.name, ev))
+
+        return _Stream(name)
+
+    def _make_layer(self, compress_ratio, streams, *, use_v41f_qkv_lora=False):
+        return SimpleNamespace(
+            is_dsv41=True,
+            layer_id=3,
+            compress_ratio=compress_ratio,
+            alt_streams=streams,
+            use_v41f_qkv_lora=use_v41f_qkv_lora,
+            fuse_wqa_wkv=True,
+            q_lora_rank=4,
+            n_local_heads=2,
+            head_dim=4,
+            qk_nope_head_dim=2,
+            q_head_norm=False,
+            compressor=object() if compress_ratio in (1, 2) else None,
+            indexer=object() if compress_ratio in (1, 2) else None,
+            wqkv_a=lambda x: (torch.ones((x.shape[0], 8)), None),
+            q_norm=lambda q: q + 1.0,
+            kv_norm=lambda kv: kv + 2.0,
+            wq_b=lambda q_lora: (torch.ones((q_lora.shape[0], 8)), None),
+        )
+
+    def test_can_use_npu_multi_stream_gate(self):
+        from sglang.srt.models import deepseek_v4 as dsv4_model
+
+        can_use = dsv4_model.MQALayer._can_use_npu_multi_stream
+        streams = (object(), object())
+        backend = object()
+        with (
+            patch.object(
+                dsv4_model.envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=True
+            ),
+            patch.object(dsv4_model, "is_cp_active", return_value=False),
+            patch.object(dsv4_model, "_low_ratio_sources_break", return_value=False),
+        ):
+            for ratio in (0, 1, 2):
+                layer = self._make_layer(ratio, streams)
+                for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                    fb = SimpleNamespace(forward_mode=mode)
+                    self.assertTrue(can_use(layer, 4, fb, backend))
+                for mode in (ForwardMode.EXTEND, ForwardMode.IDLE):
+                    fb = SimpleNamespace(forward_mode=mode)
+                    self.assertFalse(can_use(layer, 4, fb, backend))
+
+            fused = self._make_layer(1, streams, use_v41f_qkv_lora=True)
+            self.assertFalse(
+                can_use(
+                    fused, 4, SimpleNamespace(forward_mode=ForwardMode.DECODE), backend
+                )
+            )
+
+        with (
+            patch.object(
+                dsv4_model.envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=True
+            ),
+            patch.object(dsv4_model, "is_cp_active", return_value=False),
+            patch.object(dsv4_model, "_low_ratio_sources_break", return_value=True),
+        ):
+            fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+            self.assertFalse(can_use(self._make_layer(1, streams), 4, fb, backend))
+            self.assertTrue(can_use(self._make_layer(0, streams), 4, fb, backend))
+
+    def test_v41_ratio_and_swa_only_stream_schedules(self):
+        from contextlib import contextmanager
+
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+        from sglang.srt.models import deepseek_v4 as dsv4_model
+
+        prepare = dsv4_model.MQALayer._forward_prepare_multi_stream_npu
+        for ratio in (1, 0):
+            with self.subTest(compress_ratio=ratio):
+                events = []
+                cur = self._make_stream_stub("current", events)
+                s_kv = self._make_stream_stub("kv", events)
+                s_aux = self._make_stream_stub("aux", events)
+                active = [cur]
+
+                @contextmanager
+                def _stream_ctx(stream):
+                    prev = active[0]
+                    active[0] = stream
+                    try:
+                        yield
+                    finally:
+                        active[0] = prev
+
+                layer = self._make_layer(ratio, (s_kv, s_aux))
+                rope_calls = []
+
+                def _get_rope(fb, positions, dtype, inverse=False):
+                    rope_calls.append(active[0].name)
+                    t = positions.shape[0]
+                    return torch.ones((t, 1, 1, 2)), torch.zeros((t, 1, 1, 2))
+
+                layer._get_npu_rope_position_cache = _get_rope
+                stored_on = []
+                sources_calls = []
+                backend = SimpleNamespace(
+                    store_cache=lambda **kw: stored_on.append(active[0].name),
+                    forward_low_ratio_sources=lambda **kw: sources_calls.append(
+                        (active[0].name, kw.get("q_lora_ready"))
+                    ),
+                )
+                fake_npu = SimpleNamespace(
+                    current_stream=lambda: active[0],
+                    stream=_stream_ctx,
+                )
+                x = torch.zeros((2, 8))
+                positions = torch.tensor([0, 1])
+                fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+
+                with (
+                    patch.object(dsv4_model.torch, "npu", fake_npu, create=True),
+                    patch.object(
+                        Dsv4NpuRoPE,
+                        "apply_rotary_mul_inplace",
+                        side_effect=lambda *a, **kw: None,
+                    ),
+                    patch.object(torch.Tensor, "record_stream", lambda self, s: None),
+                ):
+                    q = prepare(layer, x, positions, fb, backend)
+
+                self.assertEqual(q.shape, (2, 2, 4))
+                self.assertEqual(rope_calls, ["current"])
+                self.assertEqual(stored_on, ["kv"])
+                if ratio == 1:
+                    self.assertEqual(len(sources_calls), 1)
+                    self.assertEqual(sources_calls[0][0], "aux")
+                    self.assertIsNotNone(sources_calls[0][1])
+                    self.assertIn(("wait_stream", "current", "kv"), events)
+                    self.assertIn(("wait_stream", "current", "aux"), events)
+                else:
+                    self.assertEqual(sources_calls, [])
+                    self.assertIn(("wait_stream", "current", "kv"), events)
+                    self.assertFalse(
+                        any("aux" in str(ev) for ev in events),
+                        f"SWA-only layer should not touch stream_aux: {events}",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
