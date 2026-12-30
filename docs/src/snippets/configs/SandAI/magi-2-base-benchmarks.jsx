@@ -35,13 +35,15 @@ export const benchmarks = (() => {
     mode: "text",
   };
 
-  const RTX_SOL = {
-    profile: "rtx_sol",
+  const RTX_TEXT = {
     tp_size: 1,
     quality: ["auto", "high"],
     mode: "text",
     clip: "five",
   };
+
+  const RTX_W4A4 = { ...RTX_TEXT, gpus_per_node: 1, checkpoint: "nvfp4_prequant", profile: "nvfp4_w4a4", cache: "off" };
+  const RTX_SOL = { ...RTX_TEXT, profile: "rtx_sol" };
 
   return {
     kind: "diffusion",
@@ -101,6 +103,26 @@ export const benchmarks = (() => {
       },
     ],
     entries: [
+      {
+        match: { ...RTX_W4A4, hw: "rtx5090" },
+        label: "1× 5090 · NVFP4 W4A4 · 5s 720p",
+        sglang_version: "aa7e6354",
+        weights_revision: "MAGI-2-NVFP4 @ 95c0f349",
+        latency_s: 3322.43,
+        peak_vram_gib: 28.80,
+        quality: { psnr_db: 14.35, lpips: 0.5791, pcm_cos: 0.9304 },
+        notes: "Host RAM 336.85 GiB (peak RSS). Dense layers offloaded. Warmed offline run. Quality vs B300 BF16.",
+      },
+      {
+        match: { ...RTX_W4A4, hw: "rtxpro6000" },
+        label: "1× PRO 6000 · NVFP4 W4A4 · 5s 720p",
+        sglang_version: "ffa1b548",
+        weights_revision: "MAGI-2-NVFP4 @ 95c0f349",
+        latency_s: 1809.67,
+        peak_vram_gib: 60.68,
+        quality: { psnr_db: 16.60, lpips: 0.4843, pcm_cos: 0.3031 },
+        notes: "Host RAM 300.27 GiB (peak RSS). Dense layers resident. Warmed offline run. Quality vs B300 BF16.",
+      },
       {
         match: { ...RTX_SOL, hw: "rtxpro6000", gpus_per_node: 2, checkpoint: "gptq_int4", cache: "off" },
         label: "INT4 + Sol D4 · 5s 720p",

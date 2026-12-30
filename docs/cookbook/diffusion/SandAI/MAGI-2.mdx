@@ -71,20 +71,23 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
-For **two RTX PRO 6000s or four RTX 5090s**, see the [multi-GPU RTX timings and memory](#multi-gpu-rtx-recipes).
-
-**Single-GPU memory** is shown as **peak VRAM / peak host RAM** in GiB (NVML / process RSS, including mapped files). See [offline single-GPU commands](#single-gpu-options) for one-shot `sglang generate` examples.
+**Single-GPU options.** On one RTX 5090 or RTX PRO 6000 Blackwell, use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](https://huggingface.co/mesmertech/MAGI-2-NVFP4). Both stream experts from host RAM. See [single-GPU commands](#single-gpu-options).
 
 <table>
-  <thead><tr><th>GPU</th><th><a href="https://huggingface.co/RadixArk/MAGI-2-INT4">GPTQ INT4</a></th><th><a href="https://huggingface.co/mesmertech/MAGI-2-NVFP4">NVFP4 W4A4</a></th><th><a href="#single-gpu-options">BF16</a></th></tr></thead>
+  <thead><tr><th>GPU</th><th>Weights</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
   <tbody>
-    <tr><td>RTX PRO 6000 Blackwell (96 GiB)</td><td>44.77 / 285.00 *</td><td>60.68 / 300.27</td><td>—</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td>27.64 / 322.55 *</td><td>28.80 / 336.85</td><td>—</td></tr>
-    <tr><td>H200</td><td>65.37 / 285.88</td><td>—</td><td>54.47 / 739.73</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 *</td><td>—</td><td>27.64</td><td>322.55</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4</td><td>55m 22s</td><td>28.80</td><td>336.85</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 *</td><td>—</td><td>44.77</td><td>285.00</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>30m 10s</td><td>60.68</td><td>300.27</td></tr>
+    <tr><td>H200</td><td>INT4</td><td>23m 24s</td><td>65.37</td><td>285.88</td></tr>
+    <tr><td>H200</td><td>BF16</td><td>—</td><td>54.47</td><td>739.73</td></tr>
   </tbody>
 </table>
 
-\* [Short checks](#gptq-int4-on-hopper-and-rtx-blackwell) may underestimate peak memory. Other entries cover 720p clips of 5 seconds for INT4 and NVFP4 or 2 seconds for BF16.
+\* [Short INT4 checks](#gptq-int4-on-hopper-and-rtx-blackwell) may underestimate memory. BF16 used a 2-second clip. Peaks use NVML and process RSS, including mapped files.
+
+For two RTX PRO 6000s or four RTX 5090s, see [multi-GPU RTX recipes](#multi-gpu-rtx-recipes).
 
 **Verified** means the server or request passed an HTTP test. **Offline tested** means inference ran outside the server. **Not Verified** means no matching test.
 
@@ -190,7 +193,7 @@ Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). The RTX
 
 <Tabs>
 <Tab title="RTX 5090">
-On **RTX 5090 (32 GiB)**, stream experts from host RAM and offload dense layers one at a time. A [5-second W4A4 clip](#nvfp4-on-blackwell) peaked at **28.80 GiB VRAM** and **336.85 GiB host RSS**.
+On one **RTX 5090**, offload dense layers one at a time. A [5-second W4A4 clip](#nvfp4-on-blackwell) took **55m 22s** with **28.80 GiB VRAM** and **336.85 GiB host RAM**.
 
 ```bash RTX 5090, 720p, 2 seconds
 CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
@@ -206,7 +209,7 @@ sglang generate --model-path "$MODEL_PATH" \
 ```
 </Tab>
 <Tab title="RTX PRO 6000">
-On **RTX PRO 6000 Blackwell (96 GiB)**, keep dense layers on GPU and stream experts from host RAM. A [5-second W4A4 clip](#nvfp4-on-blackwell) peaked at **60.68 GiB VRAM** and **300.27 GiB host RSS**.
+On one **RTX PRO 6000 Blackwell**, keep dense layers on the GPU. A [5-second W4A4 clip](#nvfp4-on-blackwell) took **30m 10s** with **60.68 GiB VRAM** and **300.27 GiB host RAM**.
 
 ```bash RTX PRO 6000 Blackwell, 720p, 2 seconds
 CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \

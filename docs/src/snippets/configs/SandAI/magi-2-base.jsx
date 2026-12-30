@@ -84,7 +84,8 @@ export const config = (() => {
     const result = { serve: "unverified", request: "unverified" };
     if (tp !== 1) return result;
 
-    if (s.profile === "rtx_sol" && rtxSol(s)) {
+    const singleW4A4 = RTX.has(s.hw) && n === 1 && s.checkpoint === "nvfp4_prequant" && s.profile === "nvfp4_w4a4";
+    if (singleW4A4 || (s.profile === "rtx_sol" && rtxSol(s))) {
       result.serve = "offline";
       const cache = quad5090(s) ? "s6_joint" : "off";
       if (s.mode === "text" && s.clip === "five" && quality === "high" && s.cache === cache) {
@@ -106,7 +107,6 @@ export const config = (() => {
       (official && hopper && n === 8 && fp8) ||
       (official && hopper && n === 1 && dense) ||
       (s.checkpoint === "gptq_int4" && hopper && [1, 4].includes(n) && s.profile === "gptq_int4") ||
-      (s.checkpoint === "nvfp4_prequant" && RTX.has(s.hw) && n === 1 && s.profile === "nvfp4_w4a4") ||
       (official && s.hw === "mi355x" && n === 8)
     ) {
       result.serve = "offline";
@@ -597,6 +597,10 @@ export const config = (() => {
         }
         if (s.checkpoint === "gptq_int4") {
           warnings.push("Point MODEL_PATH at assembled RadixArk/MAGI-2-INT4 (v1/MAGI-2-int4 + companion codecs). Do not mix BF16 and GPTQ indices.");
+          if (RTX.has(s.hw) && n === 1) {
+            const memory = s.hw === "rtx5090" ? "27.64 GiB VRAM and 322.55 GiB host RAM" : "44.77 GiB VRAM and 285.00 GiB host RAM";
+            warnings.push("Single-GPU INT4 peaked at " + memory + " in a short check. Full clips may need more.");
+          }
         }
         if (s.checkpoint === "nvfp4_prequant") {
           warnings.push("Point MODEL_PATH at assembled mesmertech/MAGI-2-NVFP4 (rev 95c0f349 + companion codecs).");
