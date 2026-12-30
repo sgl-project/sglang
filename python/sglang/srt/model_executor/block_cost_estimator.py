@@ -221,13 +221,16 @@ def _dsv(c, *, layer, n, batch, prefix, new, tp, ep, moe_tp, execution):
     if runs_index:
         if not ratio:
             raise ValueError("A DSV index source must have compressed KV")
-        if layer > c["candidate_source_layer_id"]:
+        source = c["candidate_source_layer_id"]
+        if c["candidate_topk_blocks"] <= 0:
+            source = -1
+        if 0 <= source < layer:
             path = "candidate_consumer"
             pairs = n * c["candidate_topk_blocks"] * c["candidate_block_size"]
         else:
             path = (
                 "candidate_source_full_scan"
-                if layer == c["candidate_source_layer_id"]
+                if layer == source
                 else "full_compressed_scan"
             )
             pairs = _scan_pairs(batch=batch, prefix=prefix, new=new, ratio=ratio)
