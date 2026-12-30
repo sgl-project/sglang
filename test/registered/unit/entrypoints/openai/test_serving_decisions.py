@@ -232,6 +232,7 @@ PROMPT_FIXTURES = {
 class TestDecisions(unittest.IsolatedAsyncioTestCase):
     def test_question_count_is_bounded(self):
         """One request must not fan out into unlimited renders of its input."""
+
         def request(count):
             return DecisionRequest(
                 input="x",
