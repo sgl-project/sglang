@@ -677,16 +677,18 @@ for _op, _target in (
         target=f"sglang.kernels.ops.gemm.{_target}",
     )
 del _op, _target
-# gfx942: the small-M FP8 block-scale linear with fused activation quant
-# that fp8_utils tries before the aiter quant + CK GEMM pair; registered for inventory.
-register_op(
-    "gemm.smallm_fp8_bs_linear_gfx942",
-    KernelBackend.JIT,
-    spec.HIP_ONLY,
-    target=(
-        "sglang.kernels.ops.gemm.smallm_fp8_blockscale_gfx942:try_smallm_fp8_bs_linear"
-    ),
-)
+# gfx942 / gfx950: the small-M FP8 block-scale linear with fused activation quant
+# that fp8_utils tries before the aiter quant + bpreshuffle GEMM pair; registered for inventory.
+for _arch in ("gfx942", "gfx950"):
+    register_op(
+        f"gemm.smallm_fp8_bs_linear_{_arch}",
+        KernelBackend.JIT,
+        spec.HIP_ONLY,
+        target=(
+            f"sglang.kernels.ops.gemm.smallm_fp8_blockscale_{_arch}:try_smallm_fp8_bs_linear"
+        ),
+    )
+del _arch
 register_op(
     "gemm.project_active_codebook_logits",
     KernelBackend.TRITON,

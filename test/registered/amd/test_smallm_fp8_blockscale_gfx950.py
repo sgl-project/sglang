@@ -11,8 +11,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 
-SHAPES = [(5120, 4096), (4608, 4096), (4096, 2048), (2560, 4096), (4096, 1024)]
-MS = (1, 3, 4, 8, 9, 16, 17, 24, 32)
+MS = (1, 3, 8, 12, 13, 16, 17, 32, 33, 48, 49, 64)
 
 
 def _x(m, k):
@@ -46,42 +45,66 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
         materialize = fp8_utils.materialize_bpreshuffle_fp8_scale
         q = fp8_utils.aiter_per1x128_quant
 
-        for n, k in SHAPES:
+        for (n, k), rules in B.SHAPES.items():
+            max_m = rules[-1][0]
             wq = _w(torch.randn(n, k, device="cuda") * 0.5)
-            ws = torch.rand(n // 128, k // 128, device="cuda") * 1e-2 + 1e-3
-            for m in MS:
+            ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2 + 1e-3
+            for m in (*[m for m in MS if m <= max_m], max_m + 1):
                 x = _x(m, k)
+                out = B.try_smallm_fp8_bs_linear(x, wq, ws)
+                if m > max_m:
+                    self.assertIsNone(out, f"{n=} {k=} {m=}")
+                    continue
                 xq, xs = q(x, quant_dtype=torch.float8_e4m3fn, transpose_scale=False)
                 ref = gemm(xq, wq, materialize(xs), ws, dtype=torch.bfloat16)
-                out = B.try_smallm_fp8_bs_linear(x, wq, ws)
                 torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
     def test_quant_bit_exact(self):
         # one-hot weights, unit scales: out[m, n] = bf16(q[m, k] * xs[m, k // 128])
         q = fp8_utils.aiter_per1x128_quant
-        for n, k in SHAPES:
+        for (n, k), rules in B.SHAPES.items():
+            max_m = rules[-1][0]
             col = torch.arange(n, device="cuda") % k
             wq = _w(torch.nn.functional.one_hot(col, k).float())
-            ws = torch.ones(n // 128, k // 128, device="cuda")
-            for m in MS:
+            ws = torch.ones((n + 127) // 128, k // 128, device="cuda")
+            for m in (m for m in MS if m <= max_m):
                 x = _x(m, k)
                 xq, xs = q(x, quant_dtype=torch.float8_e4m3fn, transpose_scale=False)
                 ref = (xq.float() * xs.repeat_interleave(128, 1))[:, col].bfloat16()
                 out = B.try_smallm_fp8_bs_linear(x, wq, ws)
-                self.assertTrue(torch.equal(out, ref), f"{n=} {m=}")
+                self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=}")
+
+    def test_row_stride(self):
+        n, k = 2624, 6144
+        wq = _w(torch.randn(n, k, device="cuda") * 0.5)
+        ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2 + 1e-3
+        for m in (4, 8, 12):
+            wide = torch.zeros(m, k + 64, device="cuda", dtype=torch.bfloat16)
+            wide[:, :k] = _x(m, k)
+            out = B.try_smallm_fp8_bs_linear(wide[:, :k], wq, ws)
+            self.assertIsNotNone(out)
+            ref = B.try_smallm_fp8_bs_linear(wide[:, :k].contiguous(), wq, ws)
+            self.assertTrue(torch.equal(out, ref), f"{m=}")
 
     def test_fallback(self):
         wq = _w(torch.zeros(4096, 2048, device="cuda"))
+        e5 = wq.view(torch.float8_e5m2)
+        e5.is_shuffled = True
+        wide_w = _w(torch.zeros(4096, 4096, device="cuda"))
         ws = torch.ones(32, 16, device="cuda")
         x = _x(4, 2048)
         unaligned = torch.randn(4, 2052, device="cuda").bfloat16()[:, :2048]
-        for bad_x, bad_w in (
-            (_x(33, 2048), wq),
-            (x.half(), wq),
-            (unaligned, wq),
-            (x, wq.view(torch.uint8).view(wq.dtype)),
+        for bad_x, bad_w, bad_ws in (
+            (_x(33, 2048), wq, ws),
+            (x.half(), wq, ws),
+            (unaligned, wq, ws),
+            (x, wq.view(torch.uint8).view(wq.dtype), ws),
+            (x, e5, ws),
+            (x, wide_w, ws),
+            (x, wq, ws.double()),
+            (x, wq, ws[:-1]),
         ):
-            self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, ws))
+            self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, bad_ws))
         with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
 
