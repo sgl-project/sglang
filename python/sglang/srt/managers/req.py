@@ -1790,6 +1790,9 @@ class Req(ReqDllmMixin):
         ] = None
         self._think_implicit_end_match_lens: Optional[List[int]] = None
         self._think_start_match_len = 0
+        self._think_guard_pending_ids: Optional[List[int]] = None
+        self._think_guard_fired_reason: Optional[str] = None
+        self._think_guard_end_seq: Optional[Tuple[int, ...]] = None
 
         # DeepseekOCRNoRepeatNGramLogitProcessor counts markers in the generated prefix.
         self.page_guard_state: Optional[PageGuardState] = None
@@ -1873,6 +1876,9 @@ class Req(ReqDllmMixin):
 
         # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()
+        from sglang.srt.managers.think_guard import reset_think_guard_on_retract
+
+        reset_think_guard_on_retract(self)
 
     def offload_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
         backup_to_cpu(self, req_to_token_pool, token_to_kv_pool_allocator)

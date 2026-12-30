@@ -712,12 +712,32 @@ class TpModelWorker(BaseTpWorker):
 
             if not forward_batch.is_prefill_only:
                 uncommitted_output_ids = None
-                if self._samples_behind_barrier(batch, forward_batch):
-                    pending_output_ids = self.sampling_barrier()
+                from sglang.srt.managers.think_guard import (
+                    apply_think_guard_to_decode_logits,
+                    batch_has_active_think_guard,
+                )
+
+                _has_think_guard = batch is not None and batch_has_active_think_guard(
+                    batch.reqs
+                )
+                if _has_think_guard or self._samples_behind_barrier(
+                    batch, forward_batch
+                ):
+                    pending_output_ids = (
+                        self.sampling_barrier()
+                        if self.sampling_barrier is not None
+                        else {}
+                    )
                     if forward_batch.sampling_info.facts.custom_logit_processor:
                         uncommitted_output_ids = [
                             pending_output_ids.get(req, []) for req in batch.reqs
                         ]
+                    if _has_think_guard:
+                        apply_think_guard_to_decode_logits(
+                            batch.reqs,
+                            logits_output.next_token_logits,
+                            pending_output_ids=pending_output_ids,
+                        )
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
                     logits_output,

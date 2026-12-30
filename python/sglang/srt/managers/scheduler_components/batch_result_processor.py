@@ -256,6 +256,9 @@ def update_req_reasoning_tokens(
             think_end_lookahead_id=lookahead_id,
             think_implicit_end_ids=implicit_end_ids,
         )
+        from sglang.srt.managers.think_guard import maybe_arm_think_guard
+
+        maybe_arm_think_guard(req, think_end_ids, self_opened=True)
         return
 
     if state == InitialReasoningState.OPEN or req.require_reasoning:
@@ -265,6 +268,9 @@ def update_req_reasoning_tokens(
             think_end_lookahead_id=lookahead_id,
             think_implicit_end_ids=implicit_end_ids,
         )
+        from sglang.srt.managers.think_guard import maybe_arm_think_guard
+
+        maybe_arm_think_guard(req, think_end_ids)
         return
 
     think_start_ids = model_config.self_opened_think_start_ids
@@ -276,6 +282,9 @@ def update_req_reasoning_tokens(
             think_end_lookahead_id=lookahead_id,
             think_implicit_end_ids=implicit_end_ids,
         )
+        from sglang.srt.managers.think_guard import maybe_arm_think_guard
+
+        maybe_arm_think_guard(req, think_end_ids, self_opened=True)
         return
 
     req.mark_reasoning_over(0)

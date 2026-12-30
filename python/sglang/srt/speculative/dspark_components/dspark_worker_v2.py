@@ -1543,6 +1543,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
+        from sglang.srt.managers.think_guard import (
+            apply_think_guard_to_verify_logits,
+            batch_has_active_think_guard,
+        )
+
+        _has_think_guard = batch_has_active_think_guard(batch.reqs)
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
             and (proposal.folded or self._standalone_static_accept)
@@ -1553,6 +1559,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
             and not facts.edits_logits
+            and not _has_think_guard
             # The graph accept is greedy: a sampled simulated bonus stays in the graph
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
@@ -1630,6 +1637,19 @@ class DSparkWorkerV2(BaseSpecWorker):
             host_tree=host_tree,
             barrier=self.target_worker.sampling_barrier,
         )
+        if _has_think_guard:
+            if logits_output.vocab_slice is not None:
+                logits_output.materialize_logits()
+                target_logits = logits_output.next_token_logits
+                target_on_shard = False
+                use_vp_sharded = False
+            apply_think_guard_to_verify_logits(
+                batch.reqs,
+                verify_ids_2d,
+                target_logits,
+                stride=self.verify_num_draft_tokens,
+                barrier=self.target_worker.sampling_barrier,
+            )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.
         if facts.edits_logits:

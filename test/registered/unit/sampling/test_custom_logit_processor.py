@@ -25,6 +25,8 @@ from sglang.srt.sampling.custom_logit_processor import (
     CustomLogitProcessor,
     DeepseekOCRNoRepeatNGramLogitProcessor,
     DeepSeekR1ThinkingBudgetLogitProcessor,
+    DeepSeekV4ThinkingBudgetLogitProcessor,
+    DeepSeekV41ThinkingBudgetLogitProcessor,
     DisallowedTokensLogitsProcessor,
     InklingThinkingBudgetLogitProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
@@ -371,6 +373,30 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         # Budget exceeded, last token (100) is not newline → force newline
         self.assertEqual(result[0, NL].item(), 0.0)
         self.assertTrue(torch.isinf(result[0, 0]) and result[0, 0] < 0)
+
+    def test_deepseek_v4_variant_forces_end(self):
+        """Test DeepSeekV4 / V4.1 variant uses 128821/128822 (not 128799 <|System|>)."""
+        self.assertIs(
+            DeepSeekV41ThinkingBudgetLogitProcessor,
+            DeepSeekV4ThinkingBudgetLogitProcessor,
+        )
+        proc = DeepSeekV4ThinkingBudgetLogitProcessor()
+        self.assertEqual(proc.THINKING_START_TOKEN_ID, 128821)
+        self.assertEqual(proc.THINKING_END_TOKEN_ID, 128822)
+        self.assertEqual(proc.NEW_LINE_TOKEN_ID, 201)
+
+        req = _make_req(
+            origin_input_ids=[proc.THINKING_START_TOKEN_ID],
+            output_ids=[100] * 5,
+        )
+        params = [{"thinking_budget": 5, "__req__": req}]
+        for forced in (proc.NEW_LINE_TOKEN_ID, proc.THINKING_END_TOKEN_ID):
+            logits = torch.zeros(1, 130000)
+            result = proc(logits, params)
+            self.assertEqual(
+                torch.isfinite(result[0]).nonzero().flatten().tolist(), [forced]
+            )
+            req.output_ids.append(forced)
 
 
 # DeepseekOCRNoRepeatNGramLogitProcessor
