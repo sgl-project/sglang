@@ -399,7 +399,6 @@ class Envs:
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
-    SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
@@ -878,20 +877,10 @@ class Envs:
     # Hybrid SWA prefix cache: tokens between interior resume points published
     # inside each checkpointed prompt span (a multiple of the page size); a later
     # prompt that diverges inside a chunk resumes from the nearest one. 0 = off.
-    SGLANG_SWA_RESUME_POINT_INTERVAL = EnvInt(0)
-    # An unpublished (optimistic) request keeps only the window behind each
-    # interior resume point, freeing the rows between them, instead of every
-    # row from a floor up: every point stays publishable at points x window rows.
-    SGLANG_SWA_RETAIN_WINDOWS_ONLY = EnvBool(False)
-    # An optimistic (unpublished) prefill chunk inserts its interior resume points
-    # into the device tree at once, with their L3 backup deferred to the request's
-    # publishing insert, instead of keeping their window rows request-owned.
-    SGLANG_SWA_UNPUBLISHED_TREE_POINTS = EnvBool(False)
-    # Interior resume points stay device-only (L1): their nodes back up Full KV
-    # but no SWA window, so L3 SWA writes match a cache without interior points.
-    # A point less than one window before the insert's end still backs up its
-    # window: the end node's tail-only backup would not cover a full window.
-    SGLANG_SWA_INTERIOR_POINTS_L1_ONLY = EnvBool(False)
+    SGLANG_SWA_L1_CHECKPOINT_INTERVAL = EnvIntWithAlias(
+        0, deprecated_name="SGLANG_SWA_RESUME_POINT_INTERVAL"
+    )
+    SGLANG_SWA_L3_CHECKPOINT_INTERVAL = EnvInt(None)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
@@ -957,6 +946,11 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Offload decode destination ZMQ send_metadata serialization and I/O to a
+    # background thread so DP barriers do not stall on per-peer socket locks.
+    SGLANG_ENABLE_DISAGG_DECODE_ASYNC_SEND_METADATA = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    )
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
@@ -1448,6 +1442,10 @@ class Envs:
     SGLANG_AITER_MEGA_RANK_SYNC = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
+    # gfx950 DeepSeek-V4 aiter MegaMoE: route (gate, top-k, EPLB map, pad fill) in one Triton
+    # launch, which on the fixed-slot decode instance also MXFP8-quantizes the MoE input for
+    # MegaMoEV2.forward_prequant (layers/moe/mega_moe_dsv4_router.py). Routing is bit-equal.
+    SGLANG_HIP_DSV4_MEGA_MOE_ROUTER = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough
     # that mem_fraction_static is scaled by 0.85 to leave room for it. Set this to
     # honor an explicitly passed --mem-fraction-static instead. Off by default:
@@ -1514,10 +1512,14 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    # Use FlashKDA for supported NPU KDA prefill shapes.
+    SGLANG_NPU_FLASH_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
+    # Fuse a single replicated MXFP8 shared expert into MegaMoE on Ascend 950.
+    SGLANG_ENABLE_NPU_MEGA_MOE_SHARED = EnvBool(False)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps
@@ -1539,6 +1541,8 @@ class Envs:
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
+    # Share capture scratch only between paired static DSpark decode graphs.
+    SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL = EnvBool(False)
     # BF16 wo_a: use F.linear for single-local-group decode (Flash TP8),
     # retaining the original weight layout. Opt-in for A/B.
     SGLANG_OPT_NPU_BF16_WO_A_GEMM = EnvBool(False)
@@ -1559,8 +1563,6 @@ class Envs:
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
-    # Use the graph-safe Triton-Ascend kernel for masked speculative KV commits.
-    SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE = EnvBool(False)
     # Quantize x to int8 in the dispatch operator (vendor alias consumed by the
     # Ascend DeepEP library; the MTP draft-build scopes override it to False).
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)
@@ -1568,6 +1570,10 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Use CANN FlashAttention with device-side sequence lengths for non-MLA GQA.
+    # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
+    # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
+    SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
 
     # ===================================================================
     # Quantization
@@ -1587,10 +1593,12 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
-    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
-    # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
-    # per-token activations). Any of o_proj and the fused input projection qkv_proj,
-    # f_a_proj, g_a_proj (together; b_proj rides along).
+    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash:
+    # quantize the checkpoint's BF16 KDA projections on load (per-channel weights,
+    # per-token dynamic activations): FP8 on Hopper SM90 (_KdaFp8Config), or
+    # NZ-aligned W8A8 INT8 on Ascend NPU arch22 / A2-A3 (_KdaNpuW8A8Int8Config).
+    # Any of o_proj and the fused input projection qkv_proj, f_a_proj, g_a_proj
+    # (together; b_proj rides along).
     SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
@@ -1927,6 +1935,7 @@ class Envs:
     SGLANG_NIXL_EP_BF16_DISPATCH = EnvBool(False)
     # Unset, mooncake sends fp8, which cannot feed a deep_gemm runner on BF16 weights.
     SGLANG_MOONCAKE_EP_BF16_DISPATCH = EnvBool(False)
+    SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK = EnvInt(128)
     # The [M*top_k, hidden] HBM round trip pays only at small M; 0 disables.
@@ -2073,6 +2082,8 @@ class Envs:
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
+    # Qwen MTP draft prefill with full KV writes and last-token attention/FFN.
+    SGLANG_OPT_NPU_MTP_KV_ONLY_PREFILL = EnvBool(False)
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(_nv_mega_default)
@@ -2212,8 +2223,6 @@ class Envs:
     SGLANG_UOCR_DOC_PREFETCH_MAX_MB = EnvInt(1024)
     # Pinned memory cap for prefetched crops in MiB. Zero stages all crops inline.
     SGLANG_UOCR_CROP_PREFETCH_MAX_MB = EnvInt(1024)
-    # SHM materialization cap in MiB. Zero keeps all requests on the scheduler thread.
-    SGLANG_UOCR_ASYNC_SHM_MAX_MB = EnvInt(4096)
 
     # ===================================================================
     # Multimodal CUDA IPC transport
@@ -2288,6 +2297,9 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # Token budget of the encoded chat-segment cache, per tokenizer; one entry holds at
+    # most an eighth. Full: about 260 MB with large entries, 1 GB with two-token ones.
+    SGLANG_PROMPT_SEGMENT_CACHE_MAX_TOKENS = EnvInt(1 << 23)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 
@@ -2468,6 +2480,10 @@ class Envs:
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+    # gfx950 DeepSeek-V4 attention block (layers/attention/dsv4/hip_attn_block.py): verify
+    # wqkv_a split-K reduce fused with q_norm + quant, bf16 compressor input, and ck_tile
+    # wo_b / wq_b instances for some prefill row counts; bit-equal to the stock path.
+    SGLANG_HIP_DSV4_ATTN_BLOCK = EnvBool(False)
     # gfx950 shared-expert SwiGLU + MXFP8 quant (the native / aiter down_proj operand) on the
     # FlyDSL flat-chunk kernel instead of Triton, from MIN_M rows; bit-equal output.
     SGLANG_HIP_SILU_MXFP8_FLYDSL = EnvBool(False)
@@ -2480,12 +2496,19 @@ class Envs:
     SGLANG_HIP_DSV41_RADIX_TOPK_MIN_WIDTH = EnvInt(40960)
     # Debug: run both top-k paths on every radix call and log rows whose index sets differ.
     SGLANG_DEBUG_DSV41_RADIX_TOPK = EnvBool(False)
+    # gfx950 DSv4 attention projections: tuned per-M routes for wqkv_a (N=2048, K=7168),
+    # and for o_proj a 16-row pre-shuffle of wo_a plus FlyDSL wo_a / wo_b tiles.
+    SGLANG_HIP_DSV4_WQKV_A_GEMM = EnvBool(False)
+    SGLANG_HIP_DSV4_O_PROJ_GEMM = EnvBool(False)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
     # CUDA: fuse inverse RoPE into the UE8M0 FP8 wo_a activation quantization.
     # Off by default; requires the FP8 wo_a path.
     SGLANG_OPT_FP8_WO_A_FUSED_INVROPE = EnvBool(False)
+    # SM103a (GB300): Split-K=2 2-CTA cluster DSMEM MXFP8 wo_a_einsum kernel for
+    # DeepSeek-V4.1 mega attention (M <= 128, G=8, N=1024, K=4096).
+    SGLANG_OPT_DSV41_SM103_WO_A_EINSUM = EnvBool(False)
     # ROCm gfx950 TP-only: overlap wo_b's all-reduce with its GEMM through mori
     # cco. Off by default: it reserves a symmetric window outside torch's
     # allocator, so a run that enables it wants a lower --mem-fraction-static.
@@ -2573,6 +2596,10 @@ class Envs:
     # Use length-dependent splits for global verify attention on gfx950; the split
     # buffers are sized by the context length.
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV = EnvBool(False)
+    # Pipeline depth for long split programs of the above (0 = off), and the
+    # minimum far-key tiles a program needs to use it.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES = EnvInt(0)
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN = EnvInt(64)
     # EP MoE combine sums each rank's own top-k rows per token, then all-reduces
     # the FP32 token sums.
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
@@ -3032,6 +3059,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
             "SGLANG_MINIMAX_NPU_PREFILL_FIA",
             "SGLANG_ML4_DSPARK_STATIC_RUNTIME",
             "SGLANG_NPU_MOE_SITU_MXFP8_FUSED",
+            "SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE",
             "SGLANG_OPT_DFLASH_AUX_OVERLAP",
             "SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY",
             "SGLANG_OPT_DFLASH_COMMIT_METADATA",
@@ -3118,7 +3146,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="Set SGLANG_LOGPROB_CHUNK_SIZE=0 for a single pass."
     ),
     "SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION": _DeprecatedEnv(
-        note="Set SGLANG_UOCR_ASYNC_SHM_MAX_MB=0 to materialize inline."
+        note="Async SHM materialization was removed; SHM features are always materialized inline."
     ),
     "SGLANG_ENABLE_UOCR_CROP_PREFETCH": _DeprecatedEnv(
         note="Set SGLANG_UOCR_CROP_PREFETCH_MAX_MB=0 to stage crops inline."
@@ -3147,9 +3175,27 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_ENABLE_DELAY_SAMPLE": _DeprecatedEnv(
         note="Delayed sampling was removed; it has no replacement."
     ),
+    "SGLANG_SWA_RETAIN_WINDOWS_ONLY": _DeprecatedEnv(
+        note="Unpublished requests now retain each checkpoint window automatically."
+    ),
+    "SGLANG_SWA_UNPUBLISHED_TREE_POINTS": _DeprecatedEnv(
+        note="Checkpoint windows stay request-owned until publication."
+    ),
+    "SGLANG_SWA_INTERIOR_POINTS_L1_ONLY": _DeprecatedEnv(
+        replacement=(
+            None
+            if envs.SGLANG_SWA_L3_CHECKPOINT_INTERVAL.is_set()
+            else "SGLANG_SWA_L3_CHECKPOINT_INTERVAL"
+        ),
+        transform=lambda value: "0" if value and EnvBool(False).parse(value) else "",
+        note="Set SGLANG_SWA_L3_CHECKPOINT_INTERVAL=0 to keep chunk boundaries.",
+    ),
     "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
         note="A unified-memory page move waits for its transfers' own timeouts; "
         "it has no deadline of its own."
+    ),
+    "SGLANG_UOCR_ASYNC_SHM_MAX_MB": _DeprecatedEnv(
+        note="Async SHM materialization was removed; SHM features are always materialized inline."
     ),
 }
 

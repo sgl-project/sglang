@@ -37,8 +37,10 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.mqa import precompile_qsa_mqa_prefill_relative
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
+    precompile_sparse_gqa_paged_prefill,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_fa3_page_table_triton,
     qwen_sparse_fp4_kv_gather_paged_triton,
@@ -2015,6 +2017,33 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         return self._finish_output(output, q.dtype, output_gate)
 
+    def precompile_prefill_kernels(self, attn, indexer, q_dtype) -> None:
+        """Compile the variants that start-up batches miss: they reach only some
+        key-split levels of the scorer and, without a prefix, no paged prefill."""
+        precompile_qsa_mqa_prefill_relative(
+            indexer.index_n_heads,
+            indexer.index_head_dim,
+            self.token_to_kv_pool.qsa_compressed_dtype,
+            self.device,
+        )
+        if self._fp4_kv(attn.layer_id) is None:
+            kv = self.token_to_kv_pool.layer_router.read(attn.layer_id)
+            # The offsets' type is a compile key: int64 from a cumsum, int32 from
+            # prefill CP.
+            offsets_dtypes = [torch.int64]
+            if get_parallel().attn_cp_size > 1:
+                offsets_dtypes.append(torch.int32)
+            for offsets_dtype in offsets_dtypes:
+                precompile_sparse_gqa_paged_prefill(
+                    kv.key(),
+                    kv.value(),
+                    attn.tp_q_head_num,
+                    attn.head_dim,
+                    indexer.token_topk + indexer.compress_ratio - 1,
+                    q_dtype,
+                    offsets_dtype,
+                )
+
     def _forward_extend(
         self,
         q: torch.Tensor,
@@ -3178,7 +3207,7 @@ class QwenSparseMultiStepDraftBackend:
         return torch.tensor(seq_lens_cpu, dtype=torch.int32)
 
     def _step_out_cache_loc(self, forward_batch, step: int):
-        """Mirror EagleDraftWorker.draft_forward's per-step out_cache_loc slice;
+        """Mirror EAGLEWorkerV2.draft_forward's per-step out_cache_loc slice;
         a mismatch makes every QSA step write into the first ``batch_size`` slots."""
 
         out_cache_loc = getattr(forward_batch, "out_cache_loc", None)
@@ -3195,7 +3224,7 @@ class QwenSparseMultiStepDraftBackend:
         if out_cache_loc.numel() != batch_rows * self.topk * steps:
             # Idle/zero-row and non-draft batches do not use the interleaved layout.
             return out_cache_loc
-        # Same expression chain as EagleDraftWorker.draft_forward (views only).
+        # Same expression chain as EAGLEWorkerV2.draft_forward (views only).
         return (
             out_cache_loc.reshape(batch_rows, self.topk, steps)
             .permute(2, 0, 1)
