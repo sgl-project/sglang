@@ -4422,9 +4422,25 @@ class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
     def test_ceiling_never_drops_as_memory_grows(self):
         """A larger GPU must not get a smaller default ceiling, or decode batches
         between the two ceilings run eager only on the larger GPU."""
-        gib = (16, 24, 35, 40, 45, 48, 60, 80, 96, 192)
+        gib = (8, 12, 16, 24, 35, 40, 45, 48, 60, 80, 96, 192)
         ceilings = [self._resolve_decode(g * 1024, 1).max_bs for g in gib]
         self.assertEqual(ceilings, sorted(ceilings), dict(zip(gib, ceilings)))
+
+    def test_default_ceiling_below_20_gib(self):
+        cases = (
+            # (reported MiB, tp_size, expected decode max_bs)
+            (8 * 1024 - 100, 1, 32),  # 8 GiB cards (e.g., RTX 4060/5060)
+            (10 * 1024 - 1, 1, 32),
+            (10 * 1024, 1, 64),
+            (12 * 1024 - 100, 1, 64),  # 12 GiB cards (e.g., RTX 3060/4070)
+            (15360, 1, 64),  # T4 (15 GiB reported)
+            (16 * 1024, 1, 64),  # 16 GiB cards (e.g., RTX 3080 Ti/4080/5080)
+            (20 * 1024 - 1, 1, 64),
+        )
+        for gpu_mem_mb, tp_size, expected in cases:
+            with self.subTest(gpu_mem_mb=gpu_mem_mb, tp_size=tp_size):
+                decode = self._resolve_decode(gpu_mem_mb, tp_size)
+                self.assertEqual((decode.max_bs, decode.bs[-1]), (expected, expected))
 
     def test_default_ceiling_for_20_to_35_gib(self):
         cases = (
@@ -4433,7 +4449,7 @@ class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
             (24 * 1024, 1, 128),  # 4090, A10
             (35 * 1024 - 1, 1, 128),
             (24 * 1024, 4, 160),
-            (20 * 1024 - 1, 1, 8),  # 16 GiB tier, unchanged
+            (20 * 1024 - 1, 1, 64),  # 12–16 GiB tier
         )
         for gpu_mem_mb, tp_size, expected in cases:
             with self.subTest(gpu_mem_mb=gpu_mem_mb, tp_size=tp_size):
