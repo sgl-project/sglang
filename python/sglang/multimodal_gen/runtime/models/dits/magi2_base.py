@@ -2761,9 +2761,7 @@ class _Attention(nn.Module):
         )
 
         ring_state = self._ring_sdma_agreement(SDMA_A2A)
-        if ring_state.all_failed or (
-            check is not None and check in ring_state.mismatched
-        ):
+        if check is not None and check in ring_state.mismatched:
             return False, True
 
         layout = (
