@@ -38,7 +38,7 @@ _COMPACT_INDEX_MIN_SOC_VERSION = 250
 _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple, Optional[torch.Tensor]] = {}
+_MASK_CACHE: dict[tuple, torch.Tensor | tuple | None] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
 _MASK_CACHE_CAPTURING = False
 
