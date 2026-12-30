@@ -289,8 +289,17 @@ class WeightUpdater:
                         )
                     DefaultModelLoader.postprocess_weights(model, target_device)
                 else:
+                    # Target updates precede draft updates; a fine-tuned
+                    # checkpoint without draft weights keeps existing draft
+                    # weights instead of failing and rolling back only draft.
+                    validate_complete = weight_name_filter is None and not getattr(
+                        self.model_config, "is_draft_model", False
+                    )
                     active_loader.load_weights_and_postprocess(
-                        model, iter, target_device
+                        model,
+                        iter,
+                        target_device,
+                        validate_complete=validate_complete,
                     )
             if weight_name_filter is None:
                 model._weights_invalid_error = None

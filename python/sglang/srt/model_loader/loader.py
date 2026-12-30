@@ -1383,8 +1383,12 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     @staticmethod
-    def load_weights_and_postprocess(model, weights, target_device):
-        DefaultModelLoader.load_weights_only(model, weights, target_device)
+    def load_weights_and_postprocess(
+        model, weights, target_device, *, validate_complete: bool = True
+    ):
+        DefaultModelLoader.load_weights_only(
+            model, weights, target_device, validate_complete=validate_complete
+        )
         DefaultModelLoader.postprocess_weights(model, target_device)
 
     @staticmethod
@@ -1591,7 +1595,9 @@ class QuantizedRLModelLoader(DefaultModelLoader):
             return func
         return types.MethodType(func, obj)
 
-    def load_weights_and_postprocess(self, model, weights, target_device):
+    def load_weights_and_postprocess(
+        self, model, weights, target_device, *, validate_complete: bool = True
+    ):
         """
         Initial load: Load BF16 → Record state → Apply FP8 quantization.
         Called ONCE during model initialization.
