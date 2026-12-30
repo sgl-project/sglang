@@ -26,6 +26,7 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
+from sglang.srt.disaggregation.decode import _AsyncMetadataSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
@@ -561,6 +562,48 @@ class TestReceiverControlMessages(CustomTestCase):
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
                     self.assertEqual(info.state_data_lens, [[512]])
+
+    def test_async_metadata_delivery_and_failure(self):
+        """The sender delivers real transfer frames and isolates a failed room."""
+        ok, sent = self._make_receiver("mooncake")
+        cancelled, cancelled_frames = self._make_receiver("mooncake")
+        failed, _ = self._make_receiver("mooncake")
+        after, after_frames = self._make_receiver("mooncake")
+        failed.kv_mgr.failure_lock = threading.Lock()
+        failed.kv_mgr.failure_records = {}
+        ok.init_time = 1.0
+        cancelled._send_cancelled = True
+
+        def fail_send(_frames):
+            raise RuntimeError("socket send failed")
+
+        failed._connect_to_bootstrap_server = lambda _: (
+            SimpleNamespace(send_multipart=fail_send),
+            threading.Lock(),
+        )
+        args = (np.array([2, 4], dtype=np.int32),)
+        kwargs = {"aux_index": 9}
+        sender = _AsyncMetadataSender()
+        try:
+            for receiver in (failed, cancelled, ok):
+                sender.submit(receiver, args, kwargs)
+        finally:
+            sender.close()
+        self.assertGreater(ok.init_time, 1.0)
+        self.assertIsNone(ok.conclude_state)
+        self.assertEqual(cancelled_frames, [])
+        self.assertIsNone(cancelled.init_time)
+        self.assertEqual(failed.conclude_state, KVPoll.Failed)
+        self.assertIn(
+            "socket send failed", failed.kv_mgr.failure_records[failed.bootstrap_room]
+        )
+        sender.submit(after, args, kwargs)
+        self.assertIsNotNone(after.init_time)
+        for frames_by_port in (sent, after_frames):
+            self.assertEqual([port for port, _ in frames_by_port], [6000, 6001, 6002])
+            transfer = mooncake_legacy.parse_transfer(frames_by_port[0][1])
+            self.assertEqual(transfer.dst_kv_indices.tolist(), [2, 4])
+            self.assertEqual(transfer.dst_aux_index, 9)
 
     def test_metadata_wire_is_preserved_for_all_peers(self):
         for backend in self.backends:

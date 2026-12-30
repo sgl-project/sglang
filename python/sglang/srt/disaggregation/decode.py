@@ -2220,28 +2220,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         storage.end_receive_hold(decode_req.req)
         return page_indices, metadata_index, state_indices
 
-    def _send_waits_for_forward(self, *, non_blocking: bool, to_device: bool) -> bool:
-        """Whether the send waits for the forward in flight: under overlap, for a
-        device destination without a pinned readback or a deferred publish."""
-        return (
-            get_schedule().launches_before_result
-            and not self._defer_publish
-            and to_device
-            and not non_blocking
-        )
-
     def _reset_before_send(
-        self, reset_state: Callable[[], None], *, held: bool
+        self, reset_state: Callable[[], None], *, on_forward_stream: bool
     ) -> None:
         """Run ``reset_state`` after the row's previous owner, before the peer.
 
-        Under overlap the previous owner may still have a forward in flight, so a
-        held send resets on the forward stream, before the event it waits for.
+        Under overlap the previous owner may still have a forward in flight.
+        For a device destination published in this iteration, reset on the
+        forward stream before recording the event that gates the send.
         Otherwise none is left: a deferred publish runs an iteration after its
         allocation, without overlap forwards run on this stream, and under PP a
         row is freed only after its owner's result (`d2h_event`, behind this
         stage's forward via `launch_event`)."""
-        if not held:
+        if not on_forward_stream:
             reset_state()
             return
         with self.scheduler.device_module.stream(self.scheduler.forward_stream):
@@ -2277,11 +2268,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not self._defer_publish
             and to_device
         )
-        held = self._send_waits_for_forward(
-            non_blocking=non_blocking, to_device=to_device
-        )
+        held = wait_for_forward and not non_blocking
         if reset_state is not None:
-            self._reset_before_send(reset_state, held=wait_for_forward)
+            self._reset_before_send(reset_state, on_forward_stream=wait_for_forward)
         readback_ready = None
         if non_blocking:
             # Hold the rows until readback finishes, then record them by host ids.
@@ -2384,7 +2373,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req, args, metadata_kwargs
             )
         else:
-            decode_req.kv_receiver.send_metadata(*args, **metadata_kwargs)
+            self.transfer_queue.dispatch_send_metadata(
+                decode_req, args, metadata_kwargs
+            )
         if (
             decode_req.is_rebootstrap
             and get_disagg().disaggregation_decode_allocation_policy == "early"

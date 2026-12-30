@@ -378,6 +378,9 @@ class _HoldingStorage:
     def wire_entries(self):
         return ()
 
+    def set_network_waiter(self, waiter):
+        self.network_waiter = waiter
+
     def record_network_transfer(self, req, *, pages, page_size, states, writes, peer):
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
 
@@ -495,6 +498,9 @@ def _deferring_queue(decode_reqs):
         queue=decode_queue(ListKind.PD_RECEIVING),
         enable_staging=False,
         enable_deferred_kv_release=False,
+        dispatch_send_metadata=lambda entry, args, kwargs: (
+            entry.kv_receiver.send_metadata(*args, **kwargs)
+        ),
     )
     queue.tree_cache = MagicMock()
     queue.tree_cache.full_evictable_size.return_value = 0
@@ -1219,7 +1225,7 @@ class TestPreallocRequired(CustomTestCase):
 
 
 class TestAsyncMetadataSenderAndStaging(CustomTestCase):
-    def test_stage_payload_to_host_and_async_sender(self):
+    def test_stage_payload_to_host_preserves_nested_values(self):
         t = torch.arange(12, dtype=torch.int32).reshape(3, 4)[:, ::2]
         empty = torch.empty((0,), dtype=torch.int32)
 
@@ -1231,6 +1237,7 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         self.assertEqual(staged[0].tolist(), t.tolist())
         self.assertEqual((staged[1][0].shape, staged[1][1:]), ((0,), (None, "raw")))
 
+    def test_async_sender_handles_cancel_failure_and_close(self):
         class _Rx(CommonKVReceiver):
             def __init__(self, room, side_effect=None):
                 self.bootstrap_room = room
@@ -1260,19 +1267,19 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         after.send_metadata.assert_called_once_with("d")
 
     def test_saturated_sender_falls_back_inline(self):
-        """A full worker must deliver the next payload before submit returns."""
+        """A full worker queue delivers the next payload before the worker drains."""
         started = threading.Event()
         release = threading.Event()
-        delivered = []
+        deliveries = []
         sender = _AsyncMetadataSender(max_pending=1)
 
-        def send_stalled(payload, *, timeout_started=False):
+        def send_stalled(payload, *, timeout_started):
             started.set()
-            release.wait(5)
-            delivered.append(payload)
+            if release.wait(5):
+                deliveries.append((payload, threading.get_ident()))
 
-        def send_healthy(payload, *, timeout_started=False):
-            delivered.append(payload)
+        def send_healthy(payload, **kwargs):
+            deliveries.append((payload, threading.get_ident()))
 
         stalled = SimpleNamespace(
             _is_send_cancelled=lambda: False, send_metadata=send_stalled
@@ -1280,16 +1287,17 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         healthy = SimpleNamespace(
             _is_send_cancelled=lambda: False, send_metadata=send_healthy
         )
+        caller = threading.get_ident()
 
         try:
             sender.submit(stalled, ("stalled",), {})
             self.assertTrue(started.wait(5))
             sender.submit(healthy, ("healthy",), {})
-            self.assertEqual(delivered, ["healthy"])
+            self.assertEqual(deliveries, [("healthy", caller)])
         finally:
             release.set()
             sender.close()
-        self.assertEqual(delivered, ["healthy", "stalled"])
+        self.assertEqual([payload for payload, _ in deliveries], ["healthy", "stalled"])
 
 
 class TestNonBlockingMetadataPublishStream(CustomTestCase):

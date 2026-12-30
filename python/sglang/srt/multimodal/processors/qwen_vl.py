@@ -32,6 +32,7 @@ from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.srt.multimodal.cache.identity import (
+    derive_artifact_feature_hash,
     next_uncached_identity,
     resolve_multimodal_item_hashes,
     should_skip_mm_content_hash,
@@ -102,13 +103,17 @@ class QwenVLImagePreprocessArtifact:
     # Host copy of a CUDA feature, made by the preprocessing worker for a
     # retained input; the request itself keeps the CUDA feature.
     cache_feature: Optional[torch.Tensor] = None
+    # true when a GPU OOM retried this image on CPU; never retain in cache
+    cpu_oom_fallback: bool = False
 
     @property
     def has_feature(self) -> bool:
         return self.feature is not None
 
-    def cache_value(self) -> "QwenVLImagePreprocessArtifact":
-        """Keep CPU processor outputs but never retain a CUDA tensor."""
+    def cache_value(self) -> Optional["QwenVLImagePreprocessArtifact"]:
+        """Keep CPU processor outputs, never retain a CUDA tensor or OOM fallback."""
+        if self.cpu_oom_fallback:
+            return None
         if self.feature is None or self.feature.device.type == "cpu":
             return self
         return replace(self, feature=self.cache_feature, cache_feature=None)
@@ -795,9 +800,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 features, grid = self._run_image_processor(
                     processor, entries, image_kwargs, processor_device
                 )
-            return self._split_per_image(
+            split_features, split_grid = self._split_per_image(
                 features, grid, len(entries), self._maybe_offload_features
             )
+            return split_features, split_grid, [("cpu", False)] * len(entries)
 
         factor, min_pixels, max_pixels = self._preprocess_cost_params(
             processor, image_kwargs
@@ -820,7 +826,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         features, grid, len(entries), self._maybe_offload_features
                     )
                     del features
-                return split_features, split_grid
+                return split_features, split_grid, [("gpu", False)] * len(entries)
             except RuntimeError as e:
                 if not is_cuda_out_of_memory(e):
                     raise
@@ -830,13 +836,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             features, grid = self._run_image_processor_on_cpu(
                 processor, entries, image_kwargs
             )
-            return self._split_per_image(features, grid, len(entries), _keep)
+            split_features, split_grid = self._split_per_image(
+                features, grid, len(entries), _keep
+            )
+            return split_features, split_grid, [("cpu", True)] * len(entries)
 
-        feature_parts, grid_parts = [], []
+        feature_parts, grid_parts, statuses = [], [], []
         offload_chunk = self._chunk_output_offload()
         for indices, oversized in groups:
             chunk = [entries[i] for i in indices]
             done = False
+            oom_retried = False
             if not oversized:
                 try:
                     with self._temporary_fast_processor_cuda_pool(processor_device):
@@ -852,14 +862,18 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     logger.warning(
                         "Qwen-VL image preprocessing OOM on a chunk; retrying on CPU"
                     )
+                    oom_retried = True
                 if not done:
                     torch.cuda.empty_cache()
             if not done:
                 f, g = self._run_image_processor_on_cpu(processor, chunk, image_kwargs)
                 f, g = self._split_per_image(f, g, len(chunk), _keep)
+                statuses.extend([("cpu", oom_retried)] * len(chunk))
+            else:
+                statuses.extend([("gpu", False)] * len(chunk))
             feature_parts.extend(f)
             grid_parts.append(g)
-        return feature_parts, torch.cat(grid_parts, dim=0)
+        return feature_parts, torch.cat(grid_parts, dim=0), statuses
 
     @staticmethod
     def _split_per_image(features, image_grid_thw, num_images, offload):
@@ -1028,7 +1042,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         entries: list[MediaArtifactInput],
         image_kwargs: dict[str, Any],
         processor_device: Optional[str],
-    ) -> tuple[list[torch.Tensor], torch.Tensor, list[Optional[dict[str, Any]]]]:
+    ) -> tuple[
+        list[torch.Tensor],
+        torch.Tensor,
+        list[Optional[dict[str, Any]]],
+        list[tuple[str, bool]],
+    ]:
         """Run image preprocessing and losslessly pack single-frame uint8 patches when enabled."""
         plan = self._resolve_packed_image_plan(processor, entries, image_kwargs)
         if plan is not None and plan.direct_uint8:
@@ -1039,20 +1058,20 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 "temporal_patch_size": 1,
                 "_sglang_skip_pixel_cast": True,
             }
-            raw_features, raw_grid = self._run_image_processor_chunked(
+            raw_features, raw_grid, raw_statuses = self._run_image_processor_chunked(
                 processor, entries, direct_kwargs, processor_device
             )
             coerced = self._coerce_direct_uint8_features(
                 raw_features, raw_grid, expected_width=3 * plan.patch_elems
             )
             if coerced is not None:
-                return coerced, raw_grid, [plan.spec] * len(entries)
+                return coerced, raw_grid, [plan.spec] * len(entries), raw_statuses
 
-        features, image_grid_thw = self._run_image_processor_chunked(
+        features, image_grid_thw, statuses = self._run_image_processor_chunked(
             processor, entries, image_kwargs, processor_device
         )
         if plan is None:
-            return features, image_grid_thw, [None] * len(entries)
+            return features, image_grid_thw, [None] * len(entries), statuses
 
         packed_features: list[torch.Tensor] = []
         packed_specs: list[Optional[dict[str, Any]]] = []
@@ -1075,7 +1094,87 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             else:
                 packed_features.append(feature)
                 packed_specs.append(None)
-        return packed_features, image_grid_thw, packed_specs
+        return packed_features, image_grid_thw, packed_specs, statuses
+
+    def _derive_content_bound_feature_hash(
+        self,
+        entry: MediaArtifactInput,
+        feature: torch.Tensor,
+        grid: torch.Tensor,
+        packed_spec: Optional[dict[str, Any]],
+        exec_device: str,
+        oom_retried: bool,
+    ) -> int:
+        decode_backend = self._decoded_media_backend(entry.media)
+        variant = (
+            f"{decode_backend}:{exec_device}:oom_retry"
+            if oom_retried
+            else f"{decode_backend}:{exec_device}"
+        )
+        return derive_artifact_feature_hash(
+            entry.artifact_key,
+            modality=entry.modality.name.lower(),
+            metadata=(
+                tuple(int(v) for v in grid.tolist()),
+                str(feature.dtype),
+                tuple(feature.shape),
+                packed_spec is not None,
+            ),
+            variant=variant,
+        )
+
+    def _resolve_artifact_feature_hashes(
+        self,
+        entries: list[MediaArtifactInput],
+        features: list[torch.Tensor],
+        image_grid_thw: torch.Tensor,
+        packed_specs: list[Optional[dict[str, Any]]],
+        exec_statuses: list[tuple[str, bool]],
+        *,
+        preprocess_cache_enabled: bool,
+    ) -> list[int]:
+        use_batch_only = should_use_batch_only_media_identity(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        )
+        skip_hash = not use_batch_only and should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        )
+        feature_hashes = [0] * len(entries)
+        tensor_indices: list[int] = []
+        tensor_specs = []
+        for idx, (
+            entry,
+            feature,
+            grid,
+            packed_spec,
+            (exec_device, oom_retried),
+        ) in enumerate(
+            zip(entries, features, image_grid_thw, packed_specs, exec_statuses)
+        ):
+            if use_batch_only and entry.uncached_identity is not None:
+                feature_hashes[idx] = int.from_bytes(entry.uncached_identity, "big")
+            elif not use_batch_only and entry.artifact_key_binds_content:
+                feature_hashes[idx] = self._derive_content_bound_feature_hash(
+                    entry, feature, grid, packed_spec, exec_device, oom_retried
+                )
+            elif skip_hash:
+                feature_hashes[idx] = int.from_bytes(next_uncached_identity(), "big")
+            else:
+                tensor_indices.append(idx)
+                tensor_specs.append(
+                    {"feature": (feature, grid), "namespace": entry.artifact_key}
+                )
+        if tensor_specs:
+            computed = resolve_multimodal_item_hashes(
+                tensor_specs,
+                preprocess_cache_enabled=(
+                    False if use_batch_only else preprocess_cache_enabled
+                ),
+                force_compute=use_batch_only,
+            )
+            for idx, digest_int in zip(tensor_indices, computed):
+                feature_hashes[idx] = digest_int
+        return feature_hashes
 
     def prepare_artifact_batch(
         self,
@@ -1098,60 +1197,23 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if processor_device is not None:
                 image_kwargs["device"] = processor_device
 
-        features, image_grid_thw, packed_specs = self._preprocess_image_features(
+        (
+            features,
+            image_grid_thw,
+            packed_specs,
+            exec_statuses,
+        ) = self._preprocess_image_features(
             processor, entries, image_kwargs, processor_device
         )
 
-        preprocess_cache_enabled = self.mm_preprocess_cache.enabled
-        if should_use_batch_only_media_identity(
-            preprocess_cache_enabled=preprocess_cache_enabled
-        ):
-            # reuse deterministic raw-media CPU BLAKE3 identities when available;
-            # fall back to batched feature digests only for entries without one
-            # (e.g. raw CUDA image tensors) so equal inputs still deduplicate in-batch
-            feature_hashes: list[int] = [0] * len(entries)
-            missing_indices: list[int] = []
-            missing_items = []
-            for idx, (entry, feature, grid) in enumerate(
-                zip(entries, features, image_grid_thw)
-            ):
-                if entry.uncached_identity is not None:
-                    feature_hashes[idx] = int.from_bytes(entry.uncached_identity, "big")
-                else:
-                    missing_indices.append(idx)
-                    missing_items.append(
-                        {
-                            "feature": (feature, grid),
-                            "namespace": entry.artifact_key,
-                        }
-                    )
-            if missing_items:
-                missing_hashes = resolve_multimodal_item_hashes(
-                    missing_items,
-                    preprocess_cache_enabled=False,
-                    force_compute=True,
-                )
-                for idx, digest_int in zip(missing_indices, missing_hashes):
-                    feature_hashes[idx] = digest_int
-        elif should_skip_mm_content_hash(
-            preprocess_cache_enabled=preprocess_cache_enabled
-        ):
-            # explicit SGLANG_MM_SKIP_COMPUTE_HASH=1 opt-out emits fresh unique identities
-            feature_hashes = [
-                int.from_bytes(next_uncached_identity(), "big") for _ in entries
-            ]
-        else:
-            # batch GPU BLAKE3 digests across all images in one host sync
-            feature_hashes = resolve_multimodal_item_hashes(
-                [
-                    {
-                        "feature": (feature, grid),
-                        "namespace": entry.artifact_key,
-                    }
-                    for entry, feature, grid in zip(entries, features, image_grid_thw)
-                ],
-                preprocess_cache_enabled=preprocess_cache_enabled,
-            )
+        feature_hashes = self._resolve_artifact_feature_hashes(
+            entries,
+            features,
+            image_grid_thw,
+            packed_specs,
+            exec_statuses,
+            preprocess_cache_enabled=self.mm_preprocess_cache.enabled,
+        )
 
         artifacts = [
             QwenVLImagePreprocessArtifact(
@@ -1169,12 +1231,27 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 ),
                 cache_feature=(
                     copy_to_host(feature)
-                    if entry.retain and feature.device.type == "cuda"
+                    if entry.retain
+                    and not oom_retried
+                    and feature.device.type == "cuda"
                     else None
                 ),
+                cpu_oom_fallback=oom_retried,
             )
-            for entry, feature, grid, feature_hash, packed_spec in zip(
-                entries, features, image_grid_thw, feature_hashes, packed_specs
+            for (
+                entry,
+                feature,
+                grid,
+                feature_hash,
+                packed_spec,
+                (_, oom_retried),
+            ) in zip(
+                entries,
+                features,
+                image_grid_thw,
+                feature_hashes,
+                packed_specs,
+                exec_statuses,
             )
         ]
         return artifacts
@@ -1239,7 +1316,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             )
             if prebind_uncached:
                 item.processor_fingerprint = self.processor_fingerprint
-            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+                item.set_identity(next_uncached_identity())
+            else:
+                item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
             mm_items.append(item)
 
         padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(

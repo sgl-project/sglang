@@ -29,6 +29,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_lora,
     get_model,
@@ -219,6 +220,39 @@ def flashinfer_tactics_cache_for_persistence(
     return str(flashinfer_autotune_cache_path(mr) if root is None else root)
 
 
+def _autotune_cache_key(
+    *,
+    dtype: str | torch.dtype,
+    config_class: Optional[str] = None,
+    extra_parts: tuple[str, ...] = (),
+) -> str:
+    parallel = get_parallel()
+    parts = [
+        str(get_model().model_path),
+        str(dtype),
+        # The served model's method: a draft adds its own via extra_parts.
+        str(target_model_quantization()),
+        str(get_exec().moe.moe_runner_backend),
+        str(parallel.tp_size),
+        str(parallel.pp_size),
+        str(parallel.attn_dp_size),
+        str(parallel.moe_ep_size),
+    ]
+    if config_class is not None:
+        parts.append(config_class)
+    # Retune caches created before FlashInfer's default tactic joined the race.
+    parts.append("candidate_selection=v2_default")
+    parts.append("dummy_tokens=varied")
+    # A different skip policy must not reuse previously tuned tactics.
+    parts.append("skip_ops=" + ",".join(sorted(get_flashinfer_autotune_skip_ops())))
+    disagg_mode = get_disagg().disaggregation_mode
+    if disagg_mode != "null":
+        # Omit "null" to keep non-PD cache keys stable.
+        parts.append(f"disaggregation_mode={disagg_mode}")
+    parts.extend(extra_parts)
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
 def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     import flashinfer
 
@@ -227,28 +261,14 @@ def flashinfer_autotune_cache_path(model_runner: ModelRunner) -> Path:
     arch = f"sm{major}{minor}"
     flashinfer_version = getattr(flashinfer, "__version__", "unknown")
 
-    model_key_parts = [
-        str(get_model().model_path),
-        str(mr.dtype),
-        # The served model's method: a draft adds its own below.
-        str(target_model_quantization()),
-        str(get_exec().moe.moe_runner_backend),
-        str(get_parallel().tp_size),
-        str(get_parallel().pp_size),
-        str(get_parallel().attn_dp_size),
-        str(get_parallel().moe_ep_size),
-        str(mr.model_config.hf_config.__class__.__name__),
-    ]
-    # Retune caches created before FlashInfer's default tactic joined the race.
-    model_key_parts.append("candidate_selection=v2_default")
-    model_key_parts.append("dummy_tokens=varied")
-    # A different skip policy must not reuse previously tuned tactics.
-    skip_ops = get_flashinfer_autotune_skip_ops()
-    model_key_parts.append("skip_ops=" + ",".join(sorted(skip_ops)))
-    if mr.is_draft_worker:
-        model_key_parts.append(f"draft_quant={mr.model_config.quantization}")
-    model_key = "|".join(model_key_parts)
-    cache_key = hashlib.sha256(model_key.encode()).hexdigest()[:16]
+    extra_parts = (
+        (f"draft_quant={mr.model_config.quantization}",) if mr.is_draft_worker else ()
+    )
+    cache_key = _autotune_cache_key(
+        dtype=mr.dtype,
+        config_class=mr.model_config.hf_config.__class__.__name__,
+        extra_parts=extra_parts,
+    )
     cache_dir = (
         Path(envs.SGLANG_CACHE_DIR.get())
         / "flashinfer"
@@ -320,26 +340,10 @@ def flashinfer_managed_autotune_cache_root() -> Path:
     """This rank's store in the parallel layout in scope. Runners attach and tune
     through ``_process_managed_cache_root``, which a draft's narrower scope can't
     change."""
-    skip_ops = get_flashinfer_autotune_skip_ops()
-    model_key = "|".join(
-        [
-            # FlashInfer keys its version and the GPU below the root. A single
-            # rank adds no rank, so data-parallel replicas share one store; each
-            # rank of a multi-rank deployment gets its own (below).
-            str(get_model().model_path),
-            str(get_model().dtype),
-            str(target_model_quantization()),
-            str(get_exec().moe.moe_runner_backend),
-            str(get_parallel().tp_size),
-            str(get_parallel().pp_size),
-            str(get_parallel().attn_dp_size),
-            str(get_parallel().moe_ep_size),
-            "candidate_selection=v2_default",
-            "dummy_tokens=varied",
-            "skip_ops=" + ",".join(sorted(skip_ops)),
-        ]
-    )
-    cache_key = hashlib.sha256(model_key.encode()).hexdigest()[:16]
+    # FlashInfer keys its version and the GPU below the root. A single
+    # rank adds no rank, so data-parallel replicas share one store; each
+    # rank of a multi-rank deployment gets its own (below).
+    cache_key = _autotune_cache_key(dtype=get_model().dtype)
     root = (
         Path(envs.SGLANG_CACHE_DIR.get()).expanduser()
         / "flashinfer"
@@ -367,19 +371,25 @@ def _autotune_run_id() -> str:
     return resources.flashinfer_autotune_run_id
 
 
-def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
+def _process_managed_cache_root(
+    model_runner: ModelRunner, *, refresh: bool = False
+) -> Optional[Path]:
     """The one store this process tunes into and serves from; None keeps the
     per-rank JSON cache.
 
-    The target decides for the process and its draft follows. A draft runs in a
-    narrower layout (``patch_tensor_parallel_group`` under DP attention or
-    attention CP, ``draft_pp_context`` under pipeline stages), whose widths and
-    ranks name another store, or admit the store where the target keeps the JSON
-    cache. Attaching a second store replaces the first for every later lookup in
-    the process.
+    The target decides when attaching and its draft follows; later lookups
+    (capture, persistence, live PD role switches) keep that root so they stay
+    aligned with FlashInfer's attached store. A draft runs in a narrower layout
+    (``patch_tensor_parallel_group`` under DP attention or attention CP,
+    ``draft_pp_context`` under pipeline stages), whose widths and ranks name
+    another store, or admit the store where the target keeps the JSON cache.
+    Attaching a second store replaces the first for every later lookup in the
+    process.
     """
     resources = get_resources()
-    if not model_runner.is_draft_worker or resources.flashinfer_autotune_root is None:
+    if resources.flashinfer_autotune_root is None or (
+        refresh and not model_runner.is_draft_worker
+    ):
         resources.flashinfer_autotune_root = (
             flashinfer_managed_autotune_cache_root()
             if uses_flashinfer_managed_autotune_cache()
@@ -393,7 +403,7 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     mr = model_runner
     # First, so a target decides for the process even when it attaches nothing:
     # its draft then follows it, and never a target of an earlier engine.
-    root = _process_managed_cache_root(mr)
+    root = _process_managed_cache_root(mr, refresh=True)
     if root is None:
         return
     # Else the store would serve tuned tactics to a process that declines them.

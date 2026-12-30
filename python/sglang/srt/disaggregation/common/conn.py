@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.base.conn import (
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
+    DecodeHandshake,
     DeferredBootstrap,
 )
 from sglang.srt.disaggregation.common.header import (
@@ -1395,6 +1396,12 @@ class CommonKVManager(BaseKVManager):
             return None
         if status != KVPoll.Failed:
             if current != KVPoll.Failed:
+                if (
+                    status == KVPoll.WaitingForInput
+                    and current == KVPoll.Bootstrapping
+                    and self.deferred_bootstrap is not None
+                ):
+                    self.deferred_bootstrap.mark_destination(bootstrap_room)
                 # Failed is terminal and sorts lowest, so max() must not see it.
                 new_status = max(current, status)
                 # Stamp before publishing Success. A chunk still staging
@@ -3265,6 +3272,11 @@ class CommonKVSender(BaseKVSender):
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
 
+    def decode_handshake(self) -> Optional[DecodeHandshake]:
+        if self.kv_mgr.deferred_bootstrap is None:
+            return None
+        return self.kv_mgr.deferred_bootstrap.handshake(self.bootstrap_room, self)
+
     def pop_decode_prefix_len(self) -> int:
         decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
             self.bootstrap_room, 0
@@ -3716,6 +3728,9 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         elif self.kv_mgr.defer_decode_allocation and info.attn_cp_size != 1:
             reason = f"{policy} requires peer attention CP1"
+        elif policy == "just_in_time" and info.attn_tp_size != 1:
+            # Each prefill attention TP rank would pace readiness on its own.
+            reason = "just_in_time requires peer attention TP1"
         elif (
             self.kv_mgr.defer_decode_allocation
             and info.required_prefill_response_num
@@ -4263,11 +4278,7 @@ class CommonKVReceiver(BaseKVReceiver):
         """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
         Unlike abort(), does not overwrite the recorded root cause -- callable
         for an already-Failed room whose failure decode did not initiate."""
-        if (
-            not self.abort_notified
-            and hasattr(self, "bootstrap_infos")
-            and self.bootstrap_infos is not None
-        ):
+        if not self.abort_notified and self.bootstrap_infos is not None:
             self._send_abort_notification(force_arm=force_arm)
             self.abort_notified = True
 

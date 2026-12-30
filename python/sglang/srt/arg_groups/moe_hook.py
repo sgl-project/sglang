@@ -108,14 +108,21 @@ def handle_moe_kernel_config(server_args: Any):
             "modelopt_fp4",
             "modelopt_fp8",
             "modelopt_mixed",
+            "w4afp8",
             None,
         ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', or bfloat16 (None)."
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', 'w4afp8', or bfloat16 (None)."
         )
         assert view.ep_size in [
             1,
             cfg.tp_size,
         ], "The expert parallel size must be 1 or the same as the tensor parallel size"
+
+        if view.quantization == "w4afp8" and view.moe_a2a_backend != "none":
+            raise ValueError(
+                "FlashInfer W4AFP8 supports only --moe-a2a-backend none. "
+                "For DeepEP, use --moe-runner-backend cutlass."
+            )
 
     if view.moe_runner_backend == "flashinfer_cutedsl":
         # modelopt_mixed with non-NVFP4 MoE layers is rejected at load time.
@@ -216,9 +223,11 @@ def handle_moe_kernel_config(server_args: Any):
 
     if view.moe_runner_backend == "flashinfer_batch_invariant":
         from sglang.srt.arg_groups.overrides import (
+            _SUPPORTED_BI_MOE_QUANTIZATIONS,
             _effective_moe_quantization,
             _flashinfer_bi_moe_platform_reason,
             _flashinfer_bi_moe_unsupported_arch,
+            _has_mixed_fp4_experts,
             _lora_targets_moe_experts,
         )
 
@@ -227,7 +236,21 @@ def handle_moe_kernel_config(server_args: Any):
                 "--moe-runner-backend flashinfer_batch_invariant requires "
                 "--enable-deterministic-inference."
             )
-        platform_reason = _flashinfer_bi_moe_platform_reason()
+        if _has_mixed_fp4_experts(view):
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                "mixed FP8 checkpoints with MXFP4-packed routed experts "
+                "(is_fp4_experts=True)."
+            )
+        effective_quant = _effective_moe_quantization(view)
+        if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant supports "
+                "quantization in "
+                f"{list(_SUPPORTED_BI_MOE_QUANTIZATIONS)}, "
+                f"got quantization={effective_quant!r}."
+            )
+        platform_reason = _flashinfer_bi_moe_platform_reason(effective_quant)
         if platform_reason is not None:
             raise ValueError(
                 f"--moe-runner-backend flashinfer_batch_invariant {platform_reason}."
@@ -237,12 +260,6 @@ def handle_moe_kernel_config(server_args: Any):
             raise ValueError(
                 "--moe-runner-backend flashinfer_batch_invariant does not support "
                 f"architecture {unsupported_arch!r}."
-            )
-        effective_quant = _effective_moe_quantization(view)
-        if effective_quant is not None:
-            raise ValueError(
-                "--moe-runner-backend flashinfer_batch_invariant currently supports "
-                f"unquantized bfloat16 MoE only, got quantization={effective_quant!r}."
             )
         if view.moe_a2a_backend != "none":
             raise ValueError(
@@ -270,14 +287,12 @@ def handle_moe_kernel_config(server_args: Any):
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _moe_runner_fusion_disable)
 
-    if resolved_view(server_args).moe_runner_backend == "cutlass" and resolved_view(
-        server_args
-    ).quantization in [
-        "fp8",
-        "mxfp8",
-    ]:
+    if (
+        resolved_view(server_args).moe_runner_backend == "cutlass"
+        and resolved_view(server_args).quantization == "fp8"
+    ):
         assert resolved_view(server_args).ep_size == 1, (
-            "FP8/MXFP8 Cutlass MoE is only supported with ep_size == 1"
+            "FP8 Cutlass MoE is only supported with ep_size == 1"
         )
 
 
