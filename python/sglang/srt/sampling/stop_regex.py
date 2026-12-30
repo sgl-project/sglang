@@ -1,5 +1,7 @@
 """Admission checks for stop patterns matched by CPython on the decode path."""
 
+import re
+
 try:
     import re._parser as sre_parse
 except ImportError:
@@ -45,6 +47,10 @@ def validate_stop_regex(pattern: str) -> sre_parse.SubPattern:
     except OverflowError as error:
         raise ValueError(
             f"stop_regex {pattern!r} has a repeat count too large"
+        ) from error
+    except re.error as error:
+        raise ValueError(
+            f"stop_regex {pattern!r} is not a valid regular expression: {error}"
         ) from error
     try:
         _check_cost(parsed, repeat_product=1, depth=0, repeated=False)

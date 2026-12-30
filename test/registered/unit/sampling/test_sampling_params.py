@@ -605,6 +605,20 @@ class TestSamplingParamsNormalize(CustomTestCase):
             f"{MAX_STOP_REGEX_LEN}-byte limit",
         )
 
+    def test_invalid_stop_regex_raises_value_error(self):
+        """A malformed pattern must raise ValueError (mapped to HTTP 400), not re.error."""
+        tokenizer = self._mock_tokenizer()
+        for pattern in ["(", "[a-", "*abc", "(?P<x>a)(?P=y)"]:
+            with self.subTest(pattern=pattern):
+                with self.assertRaises(ValueError) as cm:
+                    SamplingParams(stop_regex=pattern).normalize(tokenizer)
+                self.assertIsInstance(cm.exception.__cause__, re.error)
+                self.assertEqual(
+                    str(cm.exception),
+                    f"stop_regex {pattern!r} is not a valid regular expression: "
+                    f"{cm.exception.__cause__}",
+                )
+
     def test_stop_regex_rejects_compounding_backtracking(self):
         """A short stop pattern must not monopolize the scheduler on a no-match tail."""
         patterns = [
