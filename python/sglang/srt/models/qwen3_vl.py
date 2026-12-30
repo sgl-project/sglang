@@ -28,6 +28,9 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.activations import ACT2FN
 
+from sglang.media_input.vision_grid import (
+    merge_block_positions,
+)
 from sglang.srt.configs.qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.vision import (
@@ -78,9 +81,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
-from sglang.srt.models.utils import (
-    merge_block_positions,
-)
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
     run_dp_sharded_vision_model_on_items,

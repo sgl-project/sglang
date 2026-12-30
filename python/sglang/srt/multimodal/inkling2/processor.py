@@ -5,8 +5,11 @@ from collections.abc import Mapping
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+    set_mm_item_pad_values,
+)
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData, download_remote_media
@@ -108,7 +111,6 @@ class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
                 MultimodalDataItem(
                     modality=Modality.IMAGE,
                     feature=patches,
-                    hash=resolve_multimodal_item_hash(feature=[patches, grid]),
                     offsets=[(start, len(output) - 1)],
                     model_specific_data={
                         "vision_grid_thw": grid,
@@ -119,6 +121,7 @@ class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
                 )
             )
             patch_offset += num_tokens
+        set_mm_item_pad_values(items)
         return MultimodalProcessorOutput(
             input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID
         )

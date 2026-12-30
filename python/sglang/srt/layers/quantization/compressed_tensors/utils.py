@@ -2,14 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import re
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, List, Mapping, Optional
 
 from compressed_tensors import CompressionFormat
 from torch.nn import Module
 
-from sglang.srt.layers.quantization.utils import _FALLBACK_FUSED_SHARDS
+from sglang.srt.layers.quantization.utils import (
+    _FALLBACK_FUSED_SHARDS,
+)
+from sglang.srt.layers.quantization.utils import (
+    is_equal_or_regex_match as _is_equal_or_regex_match,
+)
 
 
 def is_activation_quantization_format(format: str) -> bool:
@@ -188,27 +192,6 @@ def _find_first_match(
         if _is_equal_or_regex_match(value, target, check_contains=check_contains):
             return target
     return None
-
-
-def _is_equal_or_regex_match(
-    value: str, target: str, check_contains: bool = False
-) -> bool:
-    """
-    Checks whether a value is exactly equal or a regex match for target
-    if target starts with 're:'. If check_contains is set to True,
-    additionally checks if the target string is contained within the value.
-    """
-
-    if target.startswith("re:"):
-        pattern = target[3:]
-        if re.match(pattern, value):
-            return True
-    elif check_contains:
-        if target.lower() in value.lower():
-            return True
-    elif target == value:
-        return True
-    return False
 
 
 def _match_fused_layer(

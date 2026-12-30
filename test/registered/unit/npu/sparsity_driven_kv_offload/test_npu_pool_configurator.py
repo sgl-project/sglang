@@ -487,6 +487,12 @@ class TestNPUSparseKVPoolConfigurator(CustomTestCase):
         mr.config_from_budget.side_effect = lambda budget: (
             KVCacheConfigurator.config_from_budget(mr, budget)
         )
+        mr._apply_local_token_cap.side_effect = lambda tokens: (
+            KVCacheConfigurator._apply_local_token_cap(mr, tokens)
+        )
+        mr._sync_pp_token_capacity.side_effect = lambda tokens: (
+            KVCacheConfigurator._sync_pp_token_capacity(mr, tokens)
+        )
         mr._apply_token_constraints.side_effect = lambda tokens: (
             KVCacheConfigurator._apply_token_constraints(mr, tokens)
         )
