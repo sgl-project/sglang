@@ -154,8 +154,8 @@ class _MegaMoEState:
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
     valid_topk_ids: bool = False
-    padding_expert_start: int = 0
     ep_size: int = 0
+    padding_expert_start: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
