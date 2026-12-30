@@ -1860,7 +1860,12 @@ class LowRatioCompressAscendBackendMixin:
         ):
             return None
         parallel = get_parallel()
-        if parallel.attn_tp_size <= 1 or parallel.attn_cp_size != 1:
+        # Each rank needs the full index K to score its share of query rows.
+        if (
+            parallel.attn_tp_size <= 1
+            or parallel.attn_cp_size != 1
+            or parallel.attn_dcp_size != 1
+        ):
             return None
         total = self._dsv41_query_row_count(forward_batch)
         if total is None or total < _INDEXER_TP_SHARD_MIN_ROWS:
@@ -1918,16 +1923,14 @@ class LowRatioCompressAscendBackendMixin:
         else:
             rows = shard.rows
             if rows.start == rows.stop:
-                # Empty ranks still participate in every gather, in order.
+                # Empty ranks still participate in the TopK gather.
                 indices = x.new_empty((0, self._dsv4_index_topk), dtype=torch.int32)
                 indices = shard.gather(indices)
                 if publish_candidates:
                     blocks = indices.new_empty((0, indexer.candidate_topk_blocks))
-                    return indices, (shard.gather(blocks), indices.new_empty(0))
+                    return indices, (blocks, indices.new_empty(0))
                 return indices, None
             x, q_lora, pos = x[rows], q_lora[rows], pos[rows]
-            if candidate_indices is not None:
-                candidate_indices = candidate_indices[rows]
             kwargs = shard.kwargs_by_ratio[ratio]
 
         q, _, w = self._dsv41_index_q(layer, x, q_lora, pos)
@@ -1958,10 +1961,9 @@ class LowRatioCompressAscendBackendMixin:
             )
         indices = indices.view(q.shape[0], -1)
         if shard is not None:
+            # Candidate consumers use the same local rows. Only attention
+            # needs the TopK selections for every query.
             indices = shard.gather(indices)
-            if publish_candidates:
-                # V3 reserves lengths (empty tensor). Consumers use -1 padded IDs.
-                blocks = shard.gather(blocks)
             print_info_once("DSV4.1 indexer gathered prefill TopK across attention TP")
         return indices, (blocks, lengths) if publish_candidates else None
 
@@ -2003,10 +2005,12 @@ class LowRatioCompressAscendBackendMixin:
                 "its consumers."
             )
         candidate_indices, candidate_lengths = blocks
-        if candidate_indices.shape[0] != t:
+        shard = getattr(fm, "dsv41_index_shard", None)
+        expected_rows = t if shard is None else shard.rows.stop - shard.rows.start
+        if candidate_indices.shape[0] != expected_rows:
             raise RuntimeError(
                 "DeepSeek-V4.1 QSLI candidate blocks are stale: "
-                f"{candidate_indices.shape[0]} rows published, {t} needed."
+                f"{candidate_indices.shape[0]} rows published, {expected_rows} needed."
             )
         if not is_npu_arch35():
             indices, _ = self._dsv41_a3_index_topk(

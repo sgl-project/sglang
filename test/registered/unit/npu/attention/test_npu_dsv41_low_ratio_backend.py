@@ -130,6 +130,7 @@ def setUpModule():
 def tearDownModule():
     # pytest runs the module hooks without unittest's cleanup phase.
     unittest.doModuleCleanups()
+    dsv4_backend._loc_pad_value.cache_clear()
 
 
 def _low_ratio_backend(*, ratios=(1, 2), window=128):
@@ -1825,34 +1826,32 @@ class TestIndexerTPShard(CustomTestCase):
             full = forward()
             indexer.is_candidate_source = True
             source = forward()
-            self.assertEqual(fm.dsv41_candidate_blocks[0].shape[0], rows)
+            blocks = fm.dsv41_candidate_blocks[0]
             indexer.is_candidate_source = False
             indexer.uses_candidates = True
-            return full, source, fm.dsv41_candidate_blocks[0], forward()
+            return (full, source, forward()), blocks
 
         def compare(world, requests, ratio, mode=ForwardMode.EXTEND):
             self.parallel.attn_tp_size = world
             rows = sum(n for _, n in requests)
+            per = (rows + world - 1) // world
             with self.flag.override(False):
-                expected = run(requests, ratio, mode)
+                expected, all_blocks = run(requests, ratio, mode)
             # Record every rank's contribution, then replay in rank order.
             parts = [[] for _ in range(world)]
 
             def record(tensor, dim):
                 self.assertEqual(dim, 0)
-                self.assertEqual(tensor.shape[0], (rows + world - 1) // world)
+                self.assertEqual(tensor.shape, (per, 4))  # Only TopK is gathered.
                 rank = self.parallel.attn_tp_rank
                 parts[rank].append(tensor)
-                # The sparse consumer only reads this rank's candidate rows.
-                output = tensor.new_full((world, *tensor.shape), -1)
-                output[rank].copy_(tensor)
-                return output.flatten(0, 1)
+                return tensor.new_full((world * per, tensor.shape[1]), -1)
 
             self.parallel.attn_tp_group.all_gather = record
             for rank in range(world):
                 self.parallel.attn_tp_rank = rank
                 run(requests, ratio, mode)
-                self.assertEqual(len(parts[rank]), 4)
+                self.assertEqual(len(parts[rank]), 3)
 
             def replay(tensor, dim):
                 contributions = next(gathers)
@@ -1865,7 +1864,11 @@ class TestIndexerTPShard(CustomTestCase):
             for rank in range(world):
                 self.parallel.attn_tp_rank = rank
                 gathers = iter(zip(*parts))
-                torch.testing.assert_close(run(requests, ratio, mode), expected)
+                actual, blocks = run(requests, ratio, mode)
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(
+                    blocks, all_blocks[rank * per : (rank + 1) * per]
+                )
 
         compare(2, [(0, 1152)], 1)
         compare(2, [(127, 512)], 2)
@@ -1873,6 +1876,19 @@ class TestIndexerTPShard(CustomTestCase):
         compare(4, [(1, 129), (128, 200), (7, 184)], 2)
         compare(8, [(0, 512), (128, 1)], 1, ForwardMode.MIXED)
         compare(32, [(128, 513)], 2)  # Final rank is empty.
+
+    def test_sparse_rejects_padded_candidate_rows(self):
+        # TP2 gathers 257 rows per rank, but rank 1 has only 256 real queries.
+        self.parallel.attn_tp_rank = 1
+        backend, batch = self._prefill([(0, 513)])
+        backend.forward_metadata.dsv41_candidate_blocks = (
+            torch.zeros((257, 1), dtype=torch.int32),
+            torch.empty(0),
+        )
+        layer = SimpleNamespace(layer_id=1, compress_ratio=1, indexer=SimpleNamespace())
+        q = batch.positions
+        with self.assertRaisesRegex(RuntimeError, "257 rows published, 256 needed"):
+            backend._dsv41_index_qsli_topk(layer, q, q, q, batch)
 
     def test_fallbacks_and_metadata_reset(self):
         backend, _ = self._prefill([(1, 511)])
@@ -1883,6 +1899,7 @@ class TestIndexerTPShard(CustomTestCase):
         for obj, attr, value in (
             (self.parallel, "attn_tp_size", 1),
             (self.parallel, "attn_cp_size", 2),
+            (self.parallel, "attn_dcp_size", 2),
             (dsv4_backend, "is_npu_arch35", lambda: True),
             (batch, "forward_mode", ForwardMode.DECODE),
             (batch, "forward_mode", ForwardMode.TARGET_VERIFY),
