@@ -94,9 +94,9 @@ PM starts this at S3.5. Keep a short whole-model summary above the evidence entr
 
 ```markdown
 # Whole-model status
-- P: <serve + bench trials and hashes, topology, features, tested C/N, best eligible input rate and TTFT p95 or miss, stopping evidence>
-- D: <serve + bench trials and hashes, topology, features, tested C/N, best eligible output rate and TPOT p95 or miss, stopping evidence>
-- Per deployment: <correctness and stability evidence, memory headroom, next decision and why>
+- P: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible input rate with its TTFT p95, or closest measured point and gap>
+- D: <retained launch and benchmark trial IDs and hashes, tested C/N, best eligible output rate with its TPOT p95, or closest measured point and gap>
+- Per deployment: <topology and features, correctness and stability evidence, memory headroom, reasons to continue, change direction or stop>
 - Residual costs: <phase, call, shape, exposed cost, evidence, conditions for reassessment and disposition on the selected deployment>
 ```
 

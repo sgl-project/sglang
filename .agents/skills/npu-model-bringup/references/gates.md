@@ -87,11 +87,11 @@ PM checks each affected phase against its **original** prediction and primary ar
 
 | Verdict | Required evidence and action |
 | --- | --- |
-| **Open** | Default until verified. Missing or invalid timing, lost coverage, hangs, unexplained deltas, a falsified hypothesis or a pending repair require another test on this item. Keep the known-good control available. A rollback leaves the diagnosis open. |
+| **Open** | Keep the item open for missing evidence, invalid timing, lost coverage, hangs, unexplained differences or pending repairs. If the hypothesis fails, use paired traces to revise the explanation or choose a different test. Rollback alone leaves the diagnosis open. |
 | **Met** | The intended path ran. Valid service measurements meet the predicted improvement or guardrail, and execution evidence explains the effect. Verify unexpected gains. A predicted regression or a passing guardrail alone cannot qualify a failed optimization. |
 | **Limited** | The feature works. Valid service results, matched A/B traces and a one-factor test explain the shortfall at this load. Repair and retest defects in the feature first. A measured cost outside its implementation may remain. Report its effect and scope. Log timings or an isolated kernel result alone are insufficient. |
 | **Blocked** | A specific external dependency or authorization boundary prevents the next test. Record owner, evidence and resumption condition. Continue independent work on the known-good control. No performance verdict. |
 
-Only remove the item from `open_diagnoses` when **all affected phases** are `met` or `limited`. Until then, return missing checks to the owner and withhold advancement and stacking. After closure, keep verified independent costs in the `BOTTLENECKS.md` summary, separate from unresolved defects.
+**Separate scheduling from closure.** Only remove an item from `open_diagnoses` when **all affected phases** are `met` or `limited`. Keep the owner, missing evidence and next test for unresolved items. Do not build on an unverified change. Once the candidate is isolated, PM may pursue independent work on a verified control. Resolve shared correctness, stability or measurement issues before relying on any affected path.
 
 Document inapplicability with evidence. Missing code, a rejected flag or a failed test does not establish inapplicability. An unmet SLO remains a miss even when a feature works.
