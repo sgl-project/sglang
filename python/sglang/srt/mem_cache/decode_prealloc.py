@@ -112,6 +112,9 @@ class DecodeLoad(msgspec.Struct, kw_only=True):
     max_running: Optional[int] = None
     # Failed transfers that keep their rows until a deferred release.
     unreleased: int = 0
+    # The requests `active` and `prebuilt` count, as far as they are listed: each
+    # one's own length caps the window rows admission holds back for it.
+    held: Sequence[Req] = ()
     running: Sequence[Req]
     retracted: Iterable[Req]
     credit: Optional[RunningCredit]
@@ -222,6 +225,16 @@ class DecodePreallocator:
             if retained.get(name)
         }
 
+    def _window_reach(self, req: Req) -> int:
+        """The most rows of a window ``req`` can ever hold: its whole sequence,
+        with the allocation a decode step runs ahead, in whole pages."""
+        return ceil_align(
+            len(req.origin_input_ids)
+            + req.sampling_params.max_new_tokens
+            + get_decode_ahead(),
+            self.allocator.page_size,
+        )
+
     def demand(
         self,
         req: Req,
@@ -252,12 +265,7 @@ class DecodePreallocator:
         if ceilings:
             # The most `_pending_reservations` can hold back for the request, less
             # what its own length, or the pool, can never reach.
-            reach = ceil_align(
-                pre_alloc_fill_len(req)
-                + req.sampling_params.max_new_tokens
-                + get_decode_ahead(),
-                page_size,
-            )
+            reach = self._window_reach(req)
             for name, ceiling in ceilings.items():
                 pool, _ = allocator.window_capacity_and_available(name)
                 windows[name] = max(windows[name], min(ceiling, reach, pool))
@@ -400,16 +408,27 @@ class DecodePreallocator:
         return reserved, prebuilt_reserved
 
     def _window_ceiling_reservation(
-        self, ceiling: int, window_size: int, used: int, load: DecodeLoad
+        self, name: str, ceiling: int, window_size: int, used: int, load: DecodeLoad
     ) -> int:
-        # The requests that can decode at once grow to the ceiling; the others, and
-        # failed transfers until their release, keep the tail they were given.
-        held = load.active + load.prebuilt
-        decoding = held if load.max_running is None else min(held, load.max_running)
+        # Each held request grows to the ceiling, or less where its own length, or
+        # the pool, cannot reach it; one counted before it is listed (a take of
+        # this pass) grows to the ceiling. Only `max_running` of them decode at
+        # once: the others, and failed transfers until their release, keep the
+        # tail they were given.
+        pool, _ = self.allocator.window_capacity_and_available(name)
+        cap = min(ceiling, pool)
+        unlisted = load.active + load.prebuilt - len(load.held)
+        assert unlisted >= 0, (load.active, load.prebuilt, len(load.held))
+        shares = [cap] * unlisted + sorted(
+            (min(cap, self._window_reach(req)) for req in load.held), reverse=True
+        )
+        decoding = len(shares)
+        if load.max_running is not None:
+            decoding = min(decoding, load.max_running)
         page_size = self.allocator.page_size
         tail = ceil_align(window_size + page_size - 1, page_size)
-        tails = held - decoding + load.unreleased
-        return max(0, decoding * ceiling + tails * tail - used)
+        kept = sum(min(tail, share) for share in shares[decoding:])
+        return max(0, sum(shares[:decoding]) + kept + load.unreleased * tail - used)
 
     def _window_retractable_lens(self, req: Req) -> Dict[str, int]:
         """What retracting ``req`` frees in each window sub-pool, by name."""
@@ -497,7 +516,7 @@ class DecodePreallocator:
                 if name in ceilings:
                     prebuilt = 0
                     reserved = self._window_ceiling_reservation(
-                        ceilings[name], retained[name], used, load
+                        name, ceilings[name], retained[name], used, load
                     )
                 else:
                     reserved, prebuilt = self._window_decode_reservations(

@@ -18,6 +18,9 @@ WINDOW = 2047
 # In pages of 128 rows: what an arriving long request holds of the window, and
 # the most it holds once it decodes.
 TAIL, CEILING = 17 * 128, 18 * 128
+# What a short request, prompt 100 and 16 new tokens, can reach with the
+# speculative step's allocation ahead: it holds one page and never needs a third.
+SHORT = 2 * 128
 
 
 @contextmanager
@@ -51,11 +54,14 @@ class _Decode:
         pool,
         max_running,
         failed_transfers=0,
+        taking=0,
         page_size=128,
         shares_prefixes=False,
     ):
-        self.held, self.requests = failed_transfers * TAIL, 0
+        self.held, self.requests = failed_transfers * TAIL, []
         self.max_running, self.failed_transfers = max_running, failed_transfers
+        # Takes of this pass, counted before they are listed.
+        self.taking = taking
         self.memory = DecodePreallocator(
             None,
             SimpleNamespace(
@@ -83,18 +89,22 @@ class _Decode:
             },
         )
 
-    def admits(self, prompt_tokens=10_000, max_new_tokens=4096):
-        req = SimpleNamespace(
+    def _request(self, prompt_tokens, max_new_tokens):
+        return SimpleNamespace(
             origin_input_ids=range(prompt_tokens),
             output_ids=[],
             sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
             kv=SimpleNamespace(req_pool_idx=None),
         )
+
+    def admits(self, prompt_tokens=10_000, max_new_tokens=4096):
+        req = self._request(prompt_tokens, max_new_tokens)
         load = DecodeLoad(
-            active=self.requests,
+            active=len(self.requests) + self.taking,
             prebuilt=0,
             max_running=self.max_running,
             unreleased=self.failed_transfers,
+            held=self.requests,
             running=(),
             retracted=(),
             credit=None,
@@ -104,12 +114,15 @@ class _Decode:
         budget = self.memory.budget(load, clip=4096)
         return demand.window_tokens["swa"] <= budget.window_tokens["swa"]
 
-    def admit_long_requests(self):
-        """Admit until one waits; return how many hold rows."""
-        while self.admits():
-            self.held += TAIL
-            self.requests += 1
-        return self.requests
+    def admit_requests(self, prompt_tokens=10_000, max_new_tokens=4096, limit=None):
+        """Admit until one waits, or ``limit`` of them; return how many."""
+        admitted = 0
+        while admitted != limit and self.admits(prompt_tokens, max_new_tokens):
+            tail = self.memory.window_tails(prompt_tokens)["swa"]
+            self.held += ceil_align(tail, self.memory.allocator.page_size)
+            self.requests.append(self._request(prompt_tokens, max_new_tokens))
+            admitted += 1
+        return admitted
 
 
 class TestDecodeWindowAdmissionWithoutBackup(unittest.TestCase):
@@ -128,7 +141,7 @@ class TestDecodeWindowAdmissionWithoutBackup(unittest.TestCase):
             case = dict(backup=backup, running=max_running, failed=failed_transfers)
             with self.subTest(**case), _decode_server(backup):
                 decode = _Decode(pool, max_running, failed_transfers)
-                self.assertEqual(decode.admit_long_requests(), admitted)
+                self.assertEqual(decode.admit_requests(), admitted)
                 if backup == "none":
                     # A short request is priced by its own length, not the ceiling.
                     self.assertTrue(decode.admits(100, 16))
@@ -139,7 +152,22 @@ class TestDecodeWindowAdmissionWithoutBackup(unittest.TestCase):
             self.assertTrue(_Decode(TAIL, 64).admits())
             # A cache that shares prefixes locks more than the ceiling: unchanged.
             decode = _Decode(40 * TAIL, 64, shares_prefixes=True)
-            self.assertEqual(decode.admit_long_requests(), 40)
+            self.assertEqual(decode.admit_requests(), 40)
+
+    def test_admission_charges_each_held_request_what_it_can_reach(self):
+        pool = 40 * TAIL
+        with _decode_server("none"):
+            # Short requests are charged what they can reach, decoding or not.
+            decode = _Decode(pool, 64)
+            self.assertEqual(decode.admit_requests(100, 16, limit=64), 64)
+            # The long requests behind them still grow to the ceiling.
+            self.assertEqual(decode.admit_requests(), (pool - 64 * SHORT) // CEILING)
+            # Beyond max_running a short request keeps its page, not a long tail.
+            decode = _Decode(4 * TAIL, 2)
+            self.assertEqual(decode.admit_requests(100, 16), 4 * TAIL // SHORT)
+            # A take of this pass, counted before it is listed, grows to the ceiling.
+            decode = _Decode(pool, 64, taking=1)
+            self.assertEqual(decode.admit_requests(100, 16), (pool - CEILING) // SHORT)
 
     def test_the_ceiling_covers_what_the_capacity_check_counts(self):
         # The check precedes the step's retirement, so it counts more rows than a
