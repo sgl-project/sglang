@@ -49,7 +49,7 @@ SHAPES = [
 ]
 SHAPE_IDS = [s.name for s in SHAPES]
 BLOCK_NS = [16, 32]
-TOKENS = [1, 7, 48, 96, 256]
+TOKENS = [1, 7, 48, 96, 256, 320, 512]
 
 
 def _supported() -> bool:
@@ -89,9 +89,11 @@ def _prebuild():
                 s.inter,
                 bn,
                 *_activation(s),
+                max_m,
             )
             for s in SHAPES
             for bn in BLOCK_NS
+            for max_m in (256, 512)
         ]
     )
 
@@ -407,7 +409,9 @@ def test_mxfp4_decode_moe_graph_replays(shape: Shape) -> None:
     """Many replays of a graph that chains several calls of different sizes: a
     lost handoff between the kernels' roles shows up as a hang or a wrong row."""
     offset, invalid = _cases(shape)[-1]
-    cases = [_inputs(shape, t, seed=100 + t, invalid=invalid) for t in (6, 37, 240)]
+    cases = [
+        _inputs(shape, t, seed=100 + t, invalid=invalid) for t in (6, 37, 240, 320, 512)
+    ]
     for bn in BLOCK_NS:
         run = functools.partial(_run, shape, packed=False, offset=offset, block_n=bn)
         for case in cases:  # warm the allocator outside the capture

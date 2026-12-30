@@ -1,7 +1,8 @@
-// Kimi K3.1 single-GPU (TP=1, EP=1) prefill routed MoE kernel for SM100 / SM103 (B200 / B300 / GB300).
-// MXFP4 weights (W13, W2) x MXFP8 activations with fused SiTU activation and MXFP8 requantization.
-// Note: currently specialized for Kimi K3.1's shape/activation; planned to be generalized across
-// shapes and activations (following decode.cuh, which also started specialized for Kimi K3.1).
+// SM100 / SM103 (B200 / B300 / GB300) prefill routed MoE kernel (TP/EP/full-expert shapes).
+// MXFP4 weights (W13, W2) x MXFP8 activations with fused SiTU or clamped SwiGLU activation
+// and MXFP8 requantization.
+//
+// Shape (template): E local experts (with EP expert_offset), top-k, hidden H, intermediate shard I.
 //
 // Architecture (7-kernel PDL chain, bitwise-deterministic output):
 //   1. route_init_kernel:    multi-CTA STG.128 init of expert_counts[E] = 0 and permuted_to_token = -1
@@ -10,9 +11,9 @@
 //                            single paired uint64_t scan, expert-contiguous LPT queue, expert_cursor[E]
 //   4. route_scatter_kernel: multi-CTA block-aggregated L2-atomic scatter (1 L2 atomicAdd/non-zero expert/CTA
 //                            + scalar SMEM scatter, Phase 1 overlaps route_plan via late PDLWaitPrimary)
-//   5. fc1_mxfp4_mxfp8_situ: 2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
-//                            8-warp gather4 B, double-buffered SF (or M-chunk C=6 + SMEM s_xsf for T > 8192),
-//                            2-WG 16x128b.x8 epilogue, FP32 SiTU + SM100 cvt, STG.128 act + STG.U16 act_sf
+//   5. fc1_mxfp4_mxfp8_act:  2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
+//                            8-warp gather4 B, double-buffered SF (or M-chunk + SMEM s_xsf for large T),
+//                            2-WG 16x128b.x8 epilogue, FP32 activation + SM100 cvt, STG.128 act + STG.U16 act_sf
 //   6. fc2_mxfp4_mxfp8:      2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
 //                            2D 2-CTA TMA loads + double-buffered {128, 8} TMA 2D Bulk Store for gemm2_out
 //   7. moe_finalize_fuse_shared (called from Python wrapper on gemm2_out + expanded_idx_to_permuted_idx)
@@ -41,12 +42,6 @@ namespace sglang {
 
 namespace device::mxfp4_prefill_moe {
 
-// Fixed Kimi K3.1 model dimensions and architecture constants.
-inline constexpr uint32_t kNumExperts = 896;
-inline constexpr uint32_t kTopK = 16;
-inline constexpr uint32_t kHidden = 3584;
-inline constexpr uint32_t kInter = 3072;
-inline constexpr uint32_t kTwoInter = 2 * kInter;  // 6144
 inline constexpr uint32_t kMaxTokens = 65536;
 
 inline constexpr uint32_t kTileM = 256;  // 2-CTA M=256 (128 rows per CTA)
@@ -56,18 +51,7 @@ inline constexpr uint32_t kMaxHalfN = kMaxTileN / 2;  // 96 rows of B per CTA
 inline constexpr uint32_t kTileK = 128;
 inline constexpr uint32_t kAtomBytes = 512;              // one 128x4 UE8M0 scale atom
 inline constexpr uint32_t kWeightBoxTx = 128 * 128 / 2;  // packed global bytes for 128x128 FP4 box
-
-inline constexpr uint32_t kFc1MTiles = kTwoInter / kTileM;  // 24
-inline constexpr uint32_t kFc2MTiles = kHidden / kTileM;    // 14
-inline constexpr uint32_t kFc1KStages = kHidden / kTileK;   // 28
-inline constexpr uint32_t kFc2KStages = kInter / kTileK;    // 24
 static_assert(kTileK == 128 && kCtaM == 128 && kMaxTileN == 192);
-static_assert(kFc1KStages % 4 == 0, "WARP_SF loads 4 K-stages per 16B uint4");
-// Bounds guaranteeing route_plan_kernel's bit-packed uint64_t prefix scan never overflows up to kMaxTokens.
-static_assert(uint64_t(kMaxTokens) * kTopK + kNumExperts * 64ull < (1ull << 32));
-static_assert((uint64_t(kMaxTokens) * kTopK) / 96ull + kNumExperts < (1ull << 32));
-static_assert((uint64_t(kMaxTokens) * kTopK) / 64ull + kNumExperts < (1ull << 16));
-static_assert(kNumExperts < (1u << 16));
 
 inline constexpr uint32_t kNumThreads = 256;
 inline constexpr uint32_t kFc1EpiWgs = 2;
@@ -75,8 +59,6 @@ inline constexpr uint32_t kFc1LoadBWarps = 8;
 inline constexpr uint32_t kFc1NumThreads = (4u + 4u * kFc1EpiWgs + kFc1LoadBWarps) * 32u;  // 640 (20 warps)
 inline constexpr uint32_t kRouteThreads = 256;
 inline constexpr uint32_t kRoutePlanThreads = 1024;
-static_assert(kTopK == 16u, "route_scatter_kernel assumes kTopK == 16 for idx >> 4");
-static_assert(kNumExperts == 896u && kRouteThreads == 256u, "Phase 2 4-way unroll assumes 896 <= 4 * 256");
 inline constexpr uint32_t kInfoDepth = 4;
 inline constexpr uint32_t kStages = 7;
 inline constexpr uint32_t kSmemBudget = 227 * 1024;
@@ -84,6 +66,33 @@ inline constexpr uint32_t kTmemCols = 512;
 inline constexpr uint32_t kTmemSfBase = 384;  // 2 x 192 accumulator cols, then 7 x 16 = 112 SF cols (<= 512)
 static_assert(2u * kMaxTileN <= kTmemSfBase && kTmemSfBase + kStages * 16u <= kTmemCols);
 static_assert(kFc1LoadBWarps >= 1u && kFc1NumThreads == (4u + 4u * kFc1EpiWgs + kFc1LoadBWarps) * 32u);
+
+template <uint32_t kNumExperts_, uint32_t kTopK_, uint32_t kHidden_, uint32_t kInter_>
+struct PrefillShape {
+  static constexpr uint32_t kNumExperts = kNumExperts_;
+  static constexpr uint32_t kTopK = kTopK_;
+  static constexpr uint32_t kHidden = kHidden_;
+  static constexpr uint32_t kInter = kInter_;
+  static constexpr uint32_t kTwoInter = 2u * kInter;
+
+  static constexpr uint32_t kFc1MTiles = kTwoInter / kTileM;
+  static constexpr uint32_t kFc2MTiles = kHidden / kTileM;
+  static constexpr uint32_t kFc1KStages = kHidden / kTileK;
+  static constexpr uint32_t kFc2KStages = kInter / kTileK;
+  static constexpr uint32_t kSfChunks = kFc1KStages / 4u;
+  static constexpr uint32_t kScatterIters = (kNumExperts + kRouteThreads - 1u) / kRouteThreads;
+
+  static_assert(kNumExperts >= 1u && kNumExperts <= kRoutePlanThreads, "route_plan_kernel: 1 thread per expert");
+  static_assert(kNumExperts % 4u == 0u, "route_init_kernel zeroes expert_counts in 16B vectors");
+  static_assert(kTopK >= 1u && kTopK <= 32u, "top-k bounds");
+  static_assert(kHidden % 512u == 0u, "WARP_SF loads 4 K-stages per 16B uint4 and FC2 uses 2-CTA M=256");
+  static_assert(kInter % 128u == 0u, "FC1 uses 2-CTA M=256 (2*I) and FC2 uses K=128 stages");
+  // Bounds guaranteeing route_plan_kernel's bit-packed uint64_t prefix scan never overflows up to kMaxTokens.
+  static_assert(uint64_t(kMaxTokens) * kTopK + kNumExperts * 64ull < (1ull << 32));
+  static_assert((uint64_t(kMaxTokens) * kTopK) / 96ull + kNumExperts < (1ull << 32));
+  static_assert((uint64_t(kMaxTokens) * kTopK) / 64ull + kNumExperts < (1ull << 16));
+  static_assert(kNumExperts < (1u << 16));
+};
 
 // Routing metadata emitted by route_plan_kernel (32 B; padded to 256 B in WorkspaceLayout).
 struct alignas(16) RouteMeta {
@@ -139,42 +148,46 @@ struct WorkspaceLayout {
     return (x + 255u) & ~size_t{255u};
   }
 
+  template <class Sh>
   static SGL_DEVICE_HOST WorkspaceLayout compute(uint32_t max_tok) {
     WorkspaceLayout l{};
     l.max_tokens = max_tok;
-    l.max_routes = max_tok * kTopK;
-    l.max_padded_rows = max_tok * kTopK + kNumExperts * 64u;
-    l.max_tasks = (max_tok * kTopK) / 64u + kNumExperts;
-    l.max_sf_atoms = (max_tok * kTopK) / 96u + kNumExperts;
+    l.max_routes = max_tok * Sh::kTopK;
+    l.max_padded_rows = max_tok * Sh::kTopK + Sh::kNumExperts * 64u;
+    l.max_tasks = (max_tok * Sh::kTopK) / 64u + Sh::kNumExperts;
+    l.max_sf_atoms = (max_tok * Sh::kTopK) / 96u + Sh::kNumExperts;
 
     size_t cur = 0;
     l.off_meta = cur;
     cur = align256(cur + sizeof(RouteMeta));
     l.off_expert_counts = cur;
-    cur = align256(cur + size_t(kNumExperts) * sizeof(uint32_t));
+    cur = align256(cur + size_t(Sh::kNumExperts) * sizeof(uint32_t));
     l.off_expert_cursor = cur;
-    cur = align256(cur + size_t(kNumExperts) * sizeof(uint32_t));
+    cur = align256(cur + size_t(Sh::kNumExperts) * sizeof(uint32_t));
     l.off_tasks = cur;
     cur = align256(cur + size_t(l.max_tasks) * sizeof(TaskDesc));
     l.off_permuted_to_token = cur;
     cur = align256(cur + size_t(l.max_padded_rows) * sizeof(int32_t));
     l.off_act = cur;
-    cur = align256(cur + size_t(l.max_padded_rows) * kInter * sizeof(uint8_t));
+    cur = align256(cur + size_t(l.max_padded_rows) * Sh::kInter * sizeof(uint8_t));
     l.off_act_sf = cur;
-    cur = align256(cur + size_t(kFc2KStages) * l.max_sf_atoms * kAtomBytes);
+    cur = align256(cur + size_t(Sh::kFc2KStages) * l.max_sf_atoms * kAtomBytes);
     l.total_bytes = cur;
     return l;
   }
 };
 
 // Contiguous token-aligned range [start, end) of flat top-k routes for histogram/scatter block b.
+// tok_per_block is rounded up to a multiple of 4 so start = tok_start * kTopK is always 16B-aligned
+// even for non-multiple-of-4 top-k (e.g., top_k = 6).
+template <class Sh>
 SGL_DEVICE_HOST void
 hist_block_range(uint32_t b, uint32_t num_blocks, uint32_t num_tokens, uint32_t& start, uint32_t& end) {
-  const uint32_t tok_per_block = (num_tokens + num_blocks - 1u) / num_blocks;
+  const uint32_t tok_per_block = (((num_tokens + num_blocks - 1u) / num_blocks) + 3u) & ~3u;
   const uint32_t tok_start = b * tok_per_block < num_tokens ? b * tok_per_block : num_tokens;
   const uint32_t tok_end = tok_start + tok_per_block < num_tokens ? tok_start + tok_per_block : num_tokens;
-  start = tok_start * kTopK;
-  end = tok_end * kTopK;
+  start = tok_start * Sh::kTopK;
+  end = tok_end * Sh::kTopK;
 }
 
 // Local 2-CTA and cluster PTX wrappers (self-contained across SGLang header revisions).
@@ -238,6 +251,12 @@ SGL_DEVICE void st_async_16b_cluster(uint32_t dst_cluster, const V& value, uint3
                : "memory");
 }
 
+SGL_DEVICE uint64_t make_evict_first_policy() {
+  uint64_t policy;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  return policy;
+}
+
 SGL_DEVICE void tma_load_2d_2cta(uint32_t dst, const CUtensorMap* tmap, int32_t x, int32_t y, uint32_t bar_cluster) {
   asm volatile(
       "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
@@ -246,6 +265,19 @@ SGL_DEVICE void tma_load_2d_2cta(uint32_t dst, const CUtensorMap* tmap, int32_t 
       "r"(x),
       "r"(y),
       "r"(bar_cluster)
+      : "memory");
+}
+
+SGL_DEVICE void tma_load_2d_2cta_hint(
+    uint32_t dst, const CUtensorMap* tmap, int32_t x, int32_t y, uint32_t bar_cluster, uint64_t policy) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+      "[%0], [%1, {%2, %3}], [%4], %5;" ::"r"(dst),
+      "l"(tmap),
+      "r"(x),
+      "r"(y),
+      "r"(bar_cluster),
+      "l"(policy)
       : "memory");
 }
 
@@ -335,13 +367,6 @@ SGL_DEVICE void tma_store_wait_all() {
 
 }  // namespace ptx
 
-// Kimi K3.1 SiTU: (4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(u / 25)), sigmoid(g) = 0.5 * (1 + tanh(g / 2)).
-SGL_DEVICE float situ_k31(float gate, float up) {
-  const float g = 2.0f * ptx::tanh_approx(gate * 0.25f) * (1.0f + ptx::tanh_approx(gate * 0.5f));
-  const float u = 25.0f * ptx::tanh_approx(up * 0.04f);
-  return g * u;
-}
-
 template <uint32_t N>
 struct Ring {
   uint32_t stage = 0;
@@ -357,7 +382,7 @@ struct Ring {
 // ---- Step 1-4: L2-atomic 4-kernel routing chain ----------------------------------------------------------------
 
 // Kernel 1: multi-CTA STG.128 init of expert_counts[E] = 0 and permuted_to_token[0..max_padded_rows) = -1.
-template <bool kUsePDL>
+template <class Sh, bool kUsePDL>
 __global__ __launch_bounds__(kRouteThreads) void route_init_kernel(
     uint32_t* __restrict__ expert_counts, int32_t* __restrict__ permuted_to_token, uint32_t max_padded_rows) {
   const uint32_t tid = threadIdx.x;
@@ -369,9 +394,9 @@ __global__ __launch_bounds__(kRouteThreads) void route_init_kernel(
   auto* p2t = assume_global(permuted_to_token);
 
   if (blockIdx.x == 0u) {
-    constexpr uint32_t kVecCnt4 = kNumExperts >> 2;  // 224
-    if (tid < kVecCnt4) {
-      reinterpret_cast<uint4*>(ec)[tid] = uint4{0u, 0u, 0u, 0u};
+    constexpr uint32_t kVecCnt4 = Sh::kNumExperts >> 2;
+    for (uint32_t i = tid; i < kVecCnt4; i += kRouteThreads) {
+      reinterpret_cast<uint4*>(ec)[i] = uint4{0u, 0u, 0u, 0u};
     }
   }
   const uint32_t n_vec4 = max_padded_rows >> 2;
@@ -389,18 +414,19 @@ __global__ __launch_bounds__(kRouteThreads) void route_init_kernel(
 
 // Kernel 2: multi-CTA LDG.128 block-privatized SMEM histogram -> L2 atomicAdd into expert_counts[E].
 // When kPacked is true, topk_ids holds (expert_id << 16) | bf16(weight) and weights are unpacked to topk_weights.
-template <bool kUsePDL, bool kPacked>
+template <class Sh, bool kUsePDL, bool kPacked>
 __global__ __launch_bounds__(kRouteThreads) void route_hist_kernel(
     const int32_t* __restrict__ topk_ids,
     uint16_t* __restrict__ topk_weights,
     uint32_t* __restrict__ expert_counts,
     uint32_t num_tokens,
-    uint32_t num_blocks) {
-  __shared__ uint32_t s_cnt[kNumExperts];
+    uint32_t num_blocks,
+    uint32_t expert_offset) {
+  __shared__ uint32_t s_cnt[Sh::kNumExperts];
   const uint32_t tid = threadIdx.x;
   const uint32_t b = blockIdx.x;
 
-  for (uint32_t i = tid; i < kNumExperts; i += kRouteThreads) {
+  for (uint32_t i = tid; i < Sh::kNumExperts; i += kRouteThreads) {
     s_cnt[i] = 0u;
   }
   PDLWaitPrimary<kUsePDL>();
@@ -410,8 +436,9 @@ __global__ __launch_bounds__(kRouteThreads) void route_hist_kernel(
   auto* w_g = kPacked ? assume_global(topk_weights) : nullptr;
   uint32_t start = 0;
   uint32_t end = 0;
-  hist_block_range(b, num_blocks, num_tokens, start, end);
-  // start and end are multiples of kTopK (16), hence multiples of 4 (16B vectorized loads, 8B weight stores).
+  hist_block_range<Sh>(b, num_blocks, num_tokens, start, end);
+  // start is always a multiple of 4 (16B vectorized loads, 8B weight stores); tail handles (end % 4) when kTopK % 4 !=
+  // 0.
   const uint32_t vec_start = start >> 2;
   const uint32_t vec_end = end >> 2;
   for (uint32_t vi = vec_start + tid; vi < vec_end; vi += kRouteThreads) {
@@ -424,8 +451,8 @@ __global__ __launch_bounds__(kRouteThreads) void route_hist_kernel(
       if constexpr (kPacked) {
         weights[j] = static_cast<uint16_t>(raw & 0xFFFFu);
       }
-      const uint32_t e = kPacked ? (raw >> 16) : raw;
-      if (e < kNumExperts) {
+      const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
+      if (e < Sh::kNumExperts) {
         atomicAdd(&s_cnt[e], 1u);
       }
     }
@@ -433,10 +460,23 @@ __global__ __launch_bounds__(kRouteThreads) void route_hist_kernel(
       weights.store(w_g, vi);
     }
   }
+  if constexpr (Sh::kTopK % 4u != 0u) {
+    const uint32_t tail_idx = (vec_end << 2) + tid;
+    if (tail_idx < end) {
+      const uint32_t raw = static_cast<uint32_t>(ids_g[tail_idx]);
+      if constexpr (kPacked) {
+        w_g[tail_idx] = static_cast<uint16_t>(raw & 0xFFFFu);
+      }
+      const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
+      if (e < Sh::kNumExperts) {
+        atomicAdd(&s_cnt[e], 1u);
+      }
+    }
+  }
   __syncthreads();
 
   auto* ec = assume_global(expert_counts);
-  for (uint32_t i = tid; i < kNumExperts; i += kRouteThreads) {
+  for (uint32_t i = tid; i < Sh::kNumExperts; i += kRouteThreads) {
     const uint32_t c = s_cnt[i];
     if (c > 0u) {
       atomicAdd(&ec[i], c);
@@ -476,7 +516,7 @@ SGL_DEVICE void block_excl_scan_1024_pair(
 }
 
 // Kernel 3: 1 CTA (1024 threads, 1/expert) dynamic {64, 128, 192} tile planning + LPT TaskDesc queue.
-template <bool kUsePDL>
+template <class Sh, bool kUsePDL>
 __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
     const uint32_t* __restrict__ expert_counts,
     uint32_t* __restrict__ expert_cursor,
@@ -490,7 +530,7 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
 
   PDLWaitPrimary<kUsePDL>();
 
-  const uint32_t m = (tid < kNumExperts) ? expert_counts[tid] : 0u;
+  const uint32_t m = (tid < Sh::kNumExperts) ? expert_counts[tid] : 0u;
 
   // Dynamic {64, 128, 192} tile planner.
   uint32_t n192 = 0u;
@@ -543,7 +583,7 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
   const uint32_t tot128 = static_cast<uint32_t>((tot1 >> 32) & 0xFFFFu);
   const uint32_t tot64 = static_cast<uint32_t>((tot1 >> 48) & 0xFFFFu);
 
-  if (tid < kNumExperts) {
+  if (tid < Sh::kNumExperts) {
     expert_cursor[tid] = row_base;
 
     // Emit TaskDesc queue in expert-contiguous LPT order:
@@ -592,20 +632,21 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
 
 // Kernel 4: multi-CTA block-aggregated L2-atomic scatter (1 L2 atomicAdd/non-zero expert/CTA + scalar SMEM scatter).
 // Phase 1 reads external topk_ids only, overlapping route_plan_kernel's tail before PDLWaitPrimary.
-template <bool kUsePDL, bool kPacked>
+template <class Sh, bool kUsePDL, bool kPacked>
 __global__ __launch_bounds__(kRouteThreads) void route_scatter_kernel(
     const int32_t* __restrict__ topk_ids,
     uint32_t* __restrict__ expert_cursor,
     int32_t* __restrict__ permuted_to_token,
     int32_t* __restrict__ expanded_to_permuted,
     uint32_t num_tokens,
-    uint32_t num_blocks) {
-  __shared__ uint32_t s_cnt[kNumExperts];
+    uint32_t num_blocks,
+    uint32_t expert_offset) {
+  __shared__ uint32_t s_cnt[Sh::kNumExperts];
   const uint32_t tid = threadIdx.x;
   const uint32_t b = blockIdx.x;
 
   // Phase 1: zero SMEM s_cnt[E] and tally this CTA's [start, end) with LDG.128.
-  for (uint32_t i = tid; i < kNumExperts; i += kRouteThreads) {
+  for (uint32_t i = tid; i < Sh::kNumExperts; i += kRouteThreads) {
     s_cnt[i] = 0u;
   }
   __syncthreads();
@@ -613,7 +654,7 @@ __global__ __launch_bounds__(kRouteThreads) void route_scatter_kernel(
   const auto* ids_g = assume_global(topk_ids);
   uint32_t start = 0;
   uint32_t end = 0;
-  hist_block_range(b, num_blocks, num_tokens, start, end);
+  hist_block_range<Sh>(b, num_blocks, num_tokens, start, end);
 
   const uint32_t vec_start = start >> 2;
   const uint32_t vec_end = end >> 2;
@@ -623,8 +664,18 @@ __global__ __launch_bounds__(kRouteThreads) void route_scatter_kernel(
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t raw = static_cast<uint32_t>(ids[j]);
-      const uint32_t e = kPacked ? (raw >> 16) : raw;
-      if (e < kNumExperts) {
+      const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
+      if (e < Sh::kNumExperts) {
+        atomicAdd(&s_cnt[e], 1u);
+      }
+    }
+  }
+  if constexpr (Sh::kTopK % 4u != 0u) {
+    const uint32_t tail_idx = (vec_end << 2) + tid;
+    if (tail_idx < end) {
+      const uint32_t raw = static_cast<uint32_t>(ids_g[tail_idx]);
+      const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
+      if (e < Sh::kNumExperts) {
         atomicAdd(&s_cnt[e], 1u);
       }
     }
@@ -634,25 +685,26 @@ __global__ __launch_bounds__(kRouteThreads) void route_scatter_kernel(
   PDLWaitPrimary<kUsePDL>();
   __syncthreads();
 
-  // Phase 2: 1 returning L2 ATOMG per non-zero expert per CTA (4-way unrolled for latency hiding).
+  // Phase 2: 1 returning L2 ATOMG per non-zero expert per CTA (unrolled across ceil(E / kRouteThreads)).
+  constexpr uint32_t kIters = Sh::kScatterIters;
   auto* ec = assume_global(expert_cursor);
-  uint32_t cnt_val[4];
-  uint32_t base_res[4];
+  uint32_t cnt_val[kIters];
+  uint32_t base_res[kIters];
 #pragma unroll
-  for (uint32_t iter = 0u; iter < 4u; ++iter) {
+  for (uint32_t iter = 0u; iter < kIters; ++iter) {
     const uint32_t e = tid + iter * kRouteThreads;
-    cnt_val[iter] = (e < kNumExperts) ? s_cnt[e] : 0u;
+    cnt_val[iter] = (e < Sh::kNumExperts) ? s_cnt[e] : 0u;
     base_res[iter] = 0u;
   }
 #pragma unroll
-  for (uint32_t iter = 0u; iter < 4u; ++iter) {
+  for (uint32_t iter = 0u; iter < kIters; ++iter) {
     if (cnt_val[iter] > 0u) {
       const uint32_t e = tid + iter * kRouteThreads;
       base_res[iter] = atomicAdd(&ec[e], cnt_val[iter]);
     }
   }
 #pragma unroll
-  for (uint32_t iter = 0u; iter < 4u; ++iter) {
+  for (uint32_t iter = 0u; iter < kIters; ++iter) {
     if (cnt_val[iter] > 0u) {
       const uint32_t e = tid + iter * kRouteThreads;
       s_cnt[e] = base_res[iter];
@@ -667,11 +719,11 @@ __global__ __launch_bounds__(kRouteThreads) void route_scatter_kernel(
     const uint32_t idx = chunk + tid;
     if (idx < end) {
       const uint32_t raw = static_cast<uint32_t>(ids_g[idx]);
-      const uint32_t e = kPacked ? (raw >> 16) : raw;
-      if (e < kNumExperts) {
+      const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
+      if (e < Sh::kNumExperts) {
         const uint32_t perm_pos = atomicAdd(&s_cnt[e], 1u);
         e2p[idx] = static_cast<int32_t>(perm_pos);
-        p2t[perm_pos] = static_cast<int32_t>(idx >> 4);
+        p2t[perm_pos] = static_cast<int32_t>(idx / Sh::kTopK);
       } else {
         e2p[idx] = -1;
       }
@@ -718,7 +770,7 @@ struct Fc1Params {
   uint32_t max_sf_atoms;
 };
 
-template <bool kCacheXsf, uint32_t kFc1Stages>
+template <bool kCacheXsf, uint32_t kFc1Stages, uint32_t kFc1KStages>
 struct Fc1SlotStorage {
   static constexpr uint32_t kABoxBytes = kCtaM * kTileK;      // 16384 B
   static constexpr uint32_t kBBoxBytes = kMaxHalfN * kTileK;  // 12288 B
@@ -742,8 +794,8 @@ struct Fc1SlotStorage {
   }
 };
 
-template <uint32_t kFc1Stages>
-struct Fc1SlotStorage<true, kFc1Stages> {
+template <uint32_t kFc1Stages, uint32_t kFc1KStages>
+struct Fc1SlotStorage<true, kFc1Stages, kFc1KStages> {
   static constexpr uint32_t kABoxBytes = kCtaM * kTileK;           // 16384 B
   static constexpr uint32_t kBBoxBytes = kMaxHalfN * kTileK;       // 12288 B
   static constexpr uint32_t kSlotBytes = kABoxBytes + kBBoxBytes;  // 28672 B (1024B mult)
@@ -751,7 +803,7 @@ struct Fc1SlotStorage<true, kFc1Stages> {
 
   uint8_t slots[kFc1Stages][kSlotBytes];
   alignas(128) uint8_t sfa_cached[kFc1Stages][kAtomBytes];
-  alignas(128) uint8_t s_xsf[kFc1KStages][2u * kAtomBytes];  // persistent 28 K-stage SFB cache (28 KiB)
+  alignas(128) uint8_t s_xsf[kFc1KStages][2u * kAtomBytes];  // persistent K-stage SFB cache
 
   SGL_DEVICE uint8_t* a(uint32_t s) {
     return slots[s];
@@ -767,8 +819,8 @@ struct Fc1SlotStorage<true, kFc1Stages> {
   }
 };
 
-template <bool kCacheXsf, uint32_t kFc1Stages>
-struct Fc1Smem : Fc1SlotStorage<kCacheXsf, kFc1Stages> {
+template <bool kCacheXsf, uint32_t kFc1Stages, uint32_t kFc1KStages>
+struct Fc1Smem : Fc1SlotStorage<kCacheXsf, kFc1Stages, kFc1KStages> {
   struct Info {
     TaskDesc td;
     uint32_t m_tile;
@@ -791,20 +843,38 @@ struct Fc1Smem : Fc1SlotStorage<kCacheXsf, kFc1Stages> {
   uint64_t sched_empty[kInfoDepth];
   uint32_t tmem_base;
 };
-static_assert(sizeof(Fc1Smem<false, kStages>) + 1024 <= kSmemBudget, "Fc1Smem<false, 7> exceeds 227 KiB budget");
-static_assert(sizeof(Fc1Smem<true, 6u>) + 1024 <= kSmemBudget, "Fc1Smem<true, 6> exceeds 227 KiB budget");
 
-template <bool kUsePDL, uint32_t kMChunk, bool kCacheXsf, uint32_t kFc1Stages>
-__global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
+template <uint32_t kFc1KStages>
+constexpr uint32_t fc1_cache_xsf_stages() {
+  for (uint32_t s = kStages; s >= 2u; --s) {
+    if (s <= kFc1KStages && (s == 7u   ? (sizeof(Fc1Smem<true, 7u, kFc1KStages>) + 1024u <= kSmemBudget)
+                             : s == 6u ? (sizeof(Fc1Smem<true, 6u, kFc1KStages>) + 1024u <= kSmemBudget)
+                             : s == 5u ? (sizeof(Fc1Smem<true, 5u, kFc1KStages>) + 1024u <= kSmemBudget)
+                             : s == 4u ? (sizeof(Fc1Smem<true, 4u, kFc1KStages>) + 1024u <= kSmemBudget)
+                             : s == 3u ? (sizeof(Fc1Smem<true, 3u, kFc1KStages>) + 1024u <= kSmemBudget)
+                                       : (sizeof(Fc1Smem<true, 2u, kFc1KStages>) + 1024u <= kSmemBudget))) {
+      return s;
+    }
+  }
+  return 0u;
+}
+
+template <class Sh, bool kUsePDL, uint32_t kMChunk, bool kCacheXsf, uint32_t kFc1Stages, auto kAct>
+__global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_act(
     const __grid_constant__ CUtensorMap tmap_w13,
     const __grid_constant__ CUtensorMap tmap_w13_sf,
     const __grid_constant__ CUtensorMap tmap_x,
     const Fc1Params p) {
+  constexpr uint32_t kHidden = Sh::kHidden;
+  constexpr uint32_t kInter = Sh::kInter;
+  constexpr uint32_t kTwoInter = Sh::kTwoInter;
+  constexpr uint32_t kFc1MTiles = Sh::kFc1MTiles;
+  constexpr uint32_t kFc1KStages = Sh::kFc1KStages;
   static_assert(kFc1MTiles % kMChunk == 0u);
   static_assert(!kCacheXsf || (kMChunk > 1u && kFc1Stages <= kFc1KStages));
   static_assert(2u * kMaxTileN <= kTmemSfBase && kTmemSfBase + kFc1Stages * 16u <= kTmemCols);
   using Desc = device::ptx::TCGen05Common;
-  using Smem = Fc1Smem<kCacheXsf, kFc1Stages>;
+  using Smem = Fc1Smem<kCacheXsf, kFc1Stages, kFc1KStages>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   Smem& smem = *reinterpret_cast<Smem*>(smem_raw + ((1024u - (device::ptx::to_shared(smem_raw) & 1023u)) & 1023u));
 
@@ -850,6 +920,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
   const uint32_t total_work = num_tasks * kChunksPerTask;
 
   if (warp_id == FC1_WARP_TMA) {
+    const uint64_t evict_first = ptx::make_evict_first_policy();
     Ring<kFc1Stages> ring;
     Ring<kInfoDepth> iring;
     while (true) {
@@ -881,8 +952,9 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
             const int32_t x_coord = static_cast<int32_t>(st * kTileK);
 
             ptx::mbar_arrive_expect_tx_cluster(bar0, tx_bytes);
-            ptx::tma_load_2d_2cta(a_dst, &tmap_w13, x_coord, y_w, bar0);
-            ptx::tma_load_2d_2cta(sfa_dst, &tmap_w13_sf, 0, y_sf_base + static_cast<int32_t>(st), bar0);
+            ptx::tma_load_2d_2cta_hint(a_dst, &tmap_w13, x_coord, y_w, bar0, evict_first);
+            ptx::tma_load_2d_2cta_hint(
+                sfa_dst, &tmap_w13_sf, 0, y_sf_base + static_cast<int32_t>(st), bar0, evict_first);
           }
           __syncwarp();
           ring.advance();
@@ -1015,15 +1087,16 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
             ring.advance();
           }
         };
+        constexpr uint32_t kSfChunks = Sh::kSfChunks;
         load_chunk(sf0, 0u);
 #pragma unroll 1
-        for (uint32_t ch = 0; ch < 6u; ch += 2u) {
-          load_chunk(sf1, ch + 1u);
-          store_chunk(sf0);
-          load_chunk(sf0, ch + 2u);
-          store_chunk(sf1);
+        for (uint32_t ch = 0u; ch < kSfChunks; ++ch) {
+          const bool is_even = (ch & 1u) == 0u;
+          if (ch + 1u < kSfChunks) {
+            load_chunk(is_even ? sf1 : sf0, ch + 1u);
+          }
+          store_chunk(is_even ? sf0 : sf1);
         }
-        store_chunk(sf0);
 
         // m_sub = 1..kMChunk-1: reuse cached smem.s_xsf with zero LDG/STS while staying locked to ring empty->full.
         constexpr uint32_t kSkipStages = (kMChunk - 1u) * kFc1KStages;
@@ -1228,8 +1301,8 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
 #pragma unroll
               for (uint32_t bi = 0; bi < 4u; ++bi) {
                 const uint32_t k = kg + bi;
-                const float v0 = situ_k31(s0[2u * k + 1u], s0[2u * k]);
-                const float v1 = situ_k31(s1[2u * k + 1u], s1[2u * k]);
+                const float v0 = kAct(s0[2u * k + 1u], s0[2u * k]);
+                const float v1 = kAct(s1[2u * k + 1u], s1[2u * k]);
                 y0[k] = v0;
                 y1[k] = v1;
                 const float m = warp::reduce_max<4, 32>(fmaxf(fabsf(v0), fabsf(v1)));
@@ -1265,9 +1338,8 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
               const uint16_t sf_pair = ptx::cvt_ue8m0x2_rp_satfinite(a1, a0);
               const uint32_t c0 = min(static_cast<uint32_t>(sf_pair & 0xFFu), 254u);
               const uint32_t c1 = min(static_cast<uint32_t>(sf_pair >> 8), 254u);
-              // Bounded by |situ_k31(g, u)| <= 4 * 25 = 100 => a0 <= 100/448 => c0 <= 125, so (254 - c0) >= 129.
-              const float inv0 = __uint_as_float((254u - c0) << 23);
-              const float inv1 = __uint_as_float((254u - c1) << 23);
+              const float inv0 = (c0 < 254u) ? __uint_as_float((254u - c0) << 23) : __uint_as_float(0x00400000u);
+              const float inv1 = (c1 < 254u) ? __uint_as_float((254u - c1) << 23) : __uint_as_float(0x00400000u);
 
               const uint32_t tok0 = (k0 << 2) + tg;
               const uint32_t tok1 = (k1 << 2) + tg;
@@ -1393,18 +1465,20 @@ struct Fc2Params {
   uint32_t max_sf_atoms;
 };
 
+template <uint32_t kFc2Stages, uint32_t kFc2EpiSlice>
 struct Fc2Smem {
   static constexpr uint32_t kABoxBytes = kCtaM * kTileK;      // 16384 B
   static constexpr uint32_t kBBoxBytes = kMaxHalfN * kTileK;  // 12288 B
   static constexpr uint32_t kSlotBytes = 30720u;              // 30 KiB (1024B mult)
   static_assert(kSlotBytes % 1024 == 0);
+  static_assert(64u % kFc2EpiSlice == 0u);
 
-  uint8_t slots[kStages][kSlotBytes];
-  alignas(128) bf16_t epi_bf16[2][8][kCtaM];  // 2 x 8 tokens x 128 BF16 = 4 KiB double-buffered TMA store
+  uint8_t slots[kFc2Stages][kSlotBytes];
+  alignas(128) bf16_t epi_bf16[2][kFc2EpiSlice][kCtaM];  // double-buffered {128, kFc2EpiSlice} TMA store
   SchedPkt info[kInfoDepth];
   SchedPkt sched_pkt[kInfoDepth];
-  uint64_t full[kStages];
-  uint64_t empty[kStages];
+  uint64_t full[kFc2Stages];
+  uint64_t empty[kFc2Stages];
   uint64_t tmem_full[2];
   uint64_t tmem_empty[2];
   uint64_t info_full[kInfoDepth];
@@ -1426,9 +1500,10 @@ struct Fc2Smem {
     return slots[s] + kABoxBytes + kBBoxBytes + kAtomBytes;
   }
 };
-static_assert(sizeof(Fc2Smem) + 1024 <= kSmemBudget, "Fc2Smem exceeds 227 KiB budget");
+static_assert(sizeof(Fc2Smem<6u, 32u>) + 1024 <= kSmemBudget, "Fc2Smem<6, 32> exceeds 227 KiB budget");
+static_assert(sizeof(Fc2Smem<7u, 16u>) + 1024 <= kSmemBudget, "Fc2Smem<7, 16> exceeds 227 KiB budget");
 
-template <bool kUsePDL>
+template <class Sh, bool kUsePDL, uint32_t kFc2Stages, uint32_t kFc2EpiSlice>
 __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
     const __grid_constant__ CUtensorMap tmap_w2,
     const __grid_constant__ CUtensorMap tmap_w2_sf,
@@ -1436,10 +1511,13 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
     const __grid_constant__ CUtensorMap tmap_act_sf,
     const __grid_constant__ CUtensorMap tmap_gemm2_out,
     const Fc2Params p) {
+  constexpr uint32_t kHidden = Sh::kHidden;
+  constexpr uint32_t kFc2MTiles = Sh::kFc2MTiles;
+  constexpr uint32_t kFc2KStages = Sh::kFc2KStages;
   using Desc = device::ptx::TCGen05Common;
+  using Smem = Fc2Smem<kFc2Stages, kFc2EpiSlice>;
   extern __shared__ __align__(1024) uint8_t smem_raw[];
-  Fc2Smem& smem =
-      *reinterpret_cast<Fc2Smem*>(smem_raw + ((1024u - (device::ptx::to_shared(smem_raw) & 1023u)) & 1023u));
+  Smem& smem = *reinterpret_cast<Smem*>(smem_raw + ((1024u - (device::ptx::to_shared(smem_raw) & 1023u)) & 1023u));
 
   const uint32_t warp_id = __shfl_sync(warp::kFullMask, threadIdx.x >> 5, 0);
   const uint32_t lane_id = get_lane_id();
@@ -1452,7 +1530,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
     tcgen05::relinquish_alloc_permit();
     tcgen05::fence_before_thread_sync();
   } else if (warp_id == 1u && lane_id == 0u) {
-    for (uint32_t s = 0; s < kStages; ++s) {
+    for (uint32_t s = 0; s < kFc2Stages; ++s) {
       device::ptx::mbar_init(&smem.full[s], 2u);   // CTA0 TMA + CTA1 TMA
       device::ptx::mbar_init(&smem.empty[s], 1u);  // CTA0 MMA commit_multicast(0x3)
     }
@@ -1483,7 +1561,8 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
   const uint32_t total_work = num_tasks * kFc2MTiles;
 
   if (warp_id == FC2_WARP_TMA) {
-    Ring<kStages> ring;
+    const uint64_t evict_first = ptx::make_evict_first_policy();
+    Ring<kFc2Stages> ring;
     Ring<kInfoDepth> iring;
     while (true) {
       device::ptx::mbar_wait_parity(&smem.info_full[iring.stage], iring.phase);
@@ -1521,8 +1600,8 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
           const int32_t y_sfb = static_cast<int32_t>(st * p.max_sf_atoms + inf.td.sf_atom_start);
 
           ptx::mbar_arrive_expect_tx_cluster(bar0, tx_bytes);
-          ptx::tma_load_2d_2cta(a_dst, &tmap_w2, x_coord, y_w, bar0);
-          ptx::tma_load_2d_2cta(sfa_dst, &tmap_w2_sf, 0, y_sfa_base + static_cast<int32_t>(st), bar0);
+          ptx::tma_load_2d_2cta_hint(a_dst, &tmap_w2, x_coord, y_w, bar0, evict_first);
+          ptx::tma_load_2d_2cta_hint(sfa_dst, &tmap_w2_sf, 0, y_sfa_base + static_cast<int32_t>(st), bar0, evict_first);
           for (uint32_t bb = 0; bb < num_b_boxes; ++bb) {
             ptx::tma_load_2d_2cta(
                 b_dst + bb * (32u * kTileK), &tmap_act, x_coord, y_act_base + int32_t(bb * 32u), bar0);
@@ -1594,7 +1673,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
     }
   } else if (warp_id == FC2_WARP_MMA) {
     if (cta_rank == 0u) {
-      Ring<kStages> ring;
+      Ring<kFc2Stages> ring;
       Ring<kInfoDepth> iring;
       Ring<2> acc;
       Desc::MxInstrDesc idesc_base{};
@@ -1687,21 +1766,21 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
           }
         }
 
-        // Flush 64 tokens in eight 8-token slices via double-buffered {128, 8} TMA 2D Bulk Store.
-        // Safe for non-multiple-of-8 valid_n: row_start and tile_n are multiples of 64, so tail rows stay
+        // Flush 64 tokens via double-buffered {128, kFc2EpiSlice} TMA 2D Bulk Store.
+        // Safe for non-multiple-of-kFc2EpiSlice valid_n: row_start and tile_n are multiples of 64, so tail rows stay
         // strictly inside this task's disjoint padded range [row_start, row_start + tile_n) <= max_padded_rows.
-        static_assert(64u % 8u == 0u);
+        constexpr uint32_t kNumSlices = 64u / kFc2EpiSlice;
 #pragma unroll
-        for (uint32_t sl = 0; sl < 8u; ++sl) {
-          const uint32_t sl_base = chunk_base + (sl << 3);
+        for (uint32_t sl = 0; sl < kNumSlices; ++sl) {
+          const uint32_t sl_base = chunk_base + sl * kFc2EpiSlice;
           if (sl_base >= inf.td.valid_n) break;
           if (q == 0u && warp::elect_one_lane()) {
             ptx::tma_store_wait_read<1>();
           }
           device::ptx::bar_sync(BAR_EPI_ALL, 128u);
 #pragma unroll
-          for (uint32_t n = 0; n < 8u; ++n) {
-            smem.epi_bf16[sbuf][n][local_o] = __float2bfloat16_rn(d[(sl << 3) + n]);
+          for (uint32_t n = 0; n < kFc2EpiSlice; ++n) {
+            smem.epi_bf16[sbuf][n][local_o] = __float2bfloat16_rn(d[sl * kFc2EpiSlice + n]);
           }
           device::ptx::fence_proxy_async_shared();
           device::ptx::bar_sync(BAR_EPI_ALL, 128u);
@@ -1734,10 +1813,32 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
 
 }  // namespace device::mxfp4_prefill_moe
 
+// Kimi-K3.1 SiTU: beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up / lb)
+template <float kBeta, float kLinearBeta>
+SGL_DEVICE float situ(float gate, float up) {
+  namespace ptx = device::mxfp4_prefill_moe::ptx;
+  static_assert(kBeta > 0.0f && kLinearBeta > 0.0f);
+  constexpr float kHalfBeta = 0.5f * kBeta, kInvBeta = 1.0f / kBeta, kInvLinearBeta = 1.0f / kLinearBeta;
+  const float g = kHalfBeta * ptx::tanh_approx(gate * kInvBeta) * (1.0f + ptx::tanh_approx(gate * 0.5f));
+  const float u = kLinearBeta * ptx::tanh_approx(up * kInvLinearBeta);
+  return g * u;
+}
+
+// Clamped SwiGLU: silu(min(gate, L)) * clamp(up, -L, L) on the fp32 accumulator
+template <float kLimit>
+SGL_DEVICE float swiglu(float gate, float up) {
+  static_assert(kLimit > 0.0f);
+  const float g = fminf(gate, kLimit);
+  const float u = fminf(fmaxf(up, -kLimit), kLimit);
+  return __fdividef(g, 1.0f + __expf(-g)) * u;
+}
+
 // ---- TVM-FFI Host Wrapper --------------------------------------------------------------------------------------
 
-template <bool kUsePDL>
+template <uint32_t kNumExperts, uint32_t kTopK, uint32_t kHidden, uint32_t kInter, bool kUsePDL, auto kAct>
 struct MXFP4PrefillMoE {
+  using Sh = device::mxfp4_prefill_moe::PrefillShape<kNumExperts, kTopK, kHidden, kInter>;
+
  public:
   static void
   run(tvm::ffi::TensorView x,
@@ -1756,42 +1857,42 @@ struct MXFP4PrefillMoE {
     auto T = SymbolicSize{"num_tokens"};
     auto device = SymbolicDevice{};
     device.set_options<kDLCUDA>();
-    TensorMatcher({T, kHidden})  // x (FP8 E4M3 bytes)
+    TensorMatcher({T, Sh::kHidden})  // x (FP8 E4M3 bytes)
         .with_dtype<uint8_t>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(x);
-    TensorMatcher({T, kHidden / 32})  // x_sf
+    TensorMatcher({T, Sh::kHidden / 32})  // x_sf
         .with_dtype<uint8_t>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(x_sf);
-    TensorMatcher({T, kTopK})  // topk_ids
+    TensorMatcher({T, Sh::kTopK})  // topk_ids
         .with_dtype<int32_t>()
         .with_device(device)
-        .ensure_alignment(16)
         .verify(topk_ids);
-    TensorMatcher({kNumExperts, kTwoInter, kHidden / 2})  // w13
+    CHECK_HOST(reinterpret_cast<uintptr_t>(topk_ids.data_ptr()) % 16 == 0) << "topk_ids is not 16-byte aligned";
+    TensorMatcher({Sh::kNumExperts, Sh::kTwoInter, Sh::kHidden / 2})  // w13
         .with_dtype<uint8_t>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(w13);
-    TensorMatcher({kNumExperts, kTwoInter, kHidden / 32})  // w13_sf
+    TensorMatcher({Sh::kNumExperts, Sh::kTwoInter, Sh::kHidden / 32})  // w13_sf
         .with_dtype<uint8_t>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(w13_sf);
-    TensorMatcher({kNumExperts, kHidden, kInter / 2})  // w2
+    TensorMatcher({Sh::kNumExperts, Sh::kHidden, Sh::kInter / 2})  // w2
         .with_dtype<uint8_t>()
         .with_device(device)
         .ensure_alignment(16)
         .verify(w2);
-    TensorMatcher({kNumExperts, kHidden, kInter / 32})  // w2_sf
+    TensorMatcher({Sh::kNumExperts, Sh::kHidden, Sh::kInter / 32})  // w2_sf
         .with_dtype<uint8_t>()
         .with_device(device)
-        .ensure_alignment(16)
         .verify(w2_sf);
-    TensorMatcher({-1, kHidden})  // gemm2_out
+    CHECK_HOST(reinterpret_cast<uintptr_t>(w2_sf.data_ptr()) % 16 == 0) << "w2_sf is not 16-byte aligned";
+    TensorMatcher({-1, Sh::kHidden})  // gemm2_out
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(16)
@@ -1802,24 +1903,31 @@ struct MXFP4PrefillMoE {
         .verify(expanded_idx);
 
     CHECK_HOST(T.unwrap() >= 1 && T.unwrap() <= kMaxTokens) << "num_tokens = " << T.unwrap();
-    CHECK_HOST(expert_offset == 0) << "expert_offset = " << expert_offset;
+    CHECK_HOST(expert_offset >= 0 && expert_offset < (int64_t{1} << 30)) << "expert_offset = " << expert_offset;
     const auto num_tokens = static_cast<uint32_t>(T.unwrap());
-    const auto layout = WorkspaceLayout::compute(num_tokens);
+    const auto layout = WorkspaceLayout::compute<Sh>(num_tokens);
     CHECK_HOST(gemm2_out.size(0) >= static_cast<int64_t>(layout.max_padded_rows))
         << "gemm2_out holds " << gemm2_out.size(0) << " rows";
-    CHECK_HOST(expanded_idx.size(0) == int64_t{num_tokens} * kTopK) << "expanded_idx holds " << expanded_idx.size(0);
+    CHECK_HOST(expanded_idx.size(0) == int64_t{num_tokens} * Sh::kTopK)
+        << "expanded_idx holds " << expanded_idx.size(0);
     const bool packed = topk_weights.has_value();
     if (packed) {
-      TensorMatcher({T, kTopK})  // topk_weights: written flat in 8-byte vectors
+      TensorMatcher({T, Sh::kTopK})  // topk_weights: written flat in 8-byte vectors
           .with_dtype<bf16_t>()
           .with_device(device)
-          .ensure_alignment(8)
           .verify(topk_weights.value());
+      CHECK_HOST(reinterpret_cast<uintptr_t>(topk_weights.value().data_ptr()) % 8 == 0);
     }
 
     const auto dev = device.unwrap();
     const auto num_sm = runtime::get_sm_count(dev.device_id);
-    const auto num_clusters = num_sm / 2u;
+    // Reserve 8 SMs from the persistent 2-CTA FC1/FC2 grids (matching FlashInfer TRT-LLM's
+    // overlap headroom) so concurrent multi-GPU side-stream collectives (e.g., K3's 4-CTA
+    // all_reduce_low_sm / sp_reduce_scatter on alt_stream) always retain free SMs across
+    // all ranks without cross-stream SM starvation deadlocks.
+    constexpr uint32_t kReservedSms = 8u;
+    const auto active_sm = (num_sm > kReservedSms) ? (num_sm - kReservedSms) : num_sm;
+    const auto num_clusters = active_sm / 2u;
     CHECK_HOST(num_clusters >= 1u) << "2-CTA cluster requires at least 2 SMs";
     const auto grid = num_clusters * 2u;
 
@@ -1831,6 +1939,7 @@ struct MXFP4PrefillMoE {
         .num_sm = num_sm,
         .grid = grid,
         .num_tokens = num_tokens,
+        .expert_offset = static_cast<uint32_t>(expert_offset),
         .layout = layout,
         .ws = ws,
     };
@@ -1851,6 +1960,7 @@ struct MXFP4PrefillMoE {
     uint32_t num_sm;
     uint32_t grid;
     uint32_t num_tokens;
+    uint32_t expert_offset;
     device::mxfp4_prefill_moe::WorkspaceLayout layout;
     uint8_t* ws;
   };
@@ -1867,22 +1977,31 @@ struct MXFP4PrefillMoE {
     const auto permuted_to_token = reinterpret_cast<int32_t*>(ctx.ws + ctx.layout.off_permuted_to_token);
 
     const auto grid_init = std::min(ctx.num_sm, std::max(1u, div_ceil(ctx.layout.max_padded_rows >> 2, kRouteThreads)));
-    const auto num_blocks = std::min(ctx.num_sm, std::max(1u, div_ceil(ctx.num_tokens * kTopK, 1024u)));
+    const auto num_blocks = std::min(ctx.num_sm, std::max(1u, div_ceil(ctx.num_tokens * Sh::kTopK, 1024u)));
 
     LaunchKernel(grid_init, kRouteThreads, ctx.dev)
         .enable_pdl(kUsePDL)
-        .launch(route_init_kernel<kUsePDL>, expert_counts, permuted_to_token, ctx.layout.max_padded_rows);
-    const auto hist_kernel = packed ? route_hist_kernel<kUsePDL, true> : route_hist_kernel<kUsePDL, false>;
+        .launch(route_init_kernel<Sh, kUsePDL>, expert_counts, permuted_to_token, ctx.layout.max_padded_rows);
+    const auto hist_kernel = packed ? route_hist_kernel<Sh, kUsePDL, true> : route_hist_kernel<Sh, kUsePDL, false>;
     LaunchKernel(num_blocks, kRouteThreads, ctx.dev)
         .enable_pdl(kUsePDL)
-        .launch(hist_kernel, topk_ids, topk_weights, expert_counts, ctx.num_tokens, num_blocks);
+        .launch(hist_kernel, topk_ids, topk_weights, expert_counts, ctx.num_tokens, num_blocks, ctx.expert_offset);
     LaunchKernel(1, kRoutePlanThreads, ctx.dev)
         .enable_pdl(kUsePDL)
-        .launch(route_plan_kernel<kUsePDL>, expert_counts, expert_cursor, tasks, meta);
-    const auto scatter_kernel = packed ? route_scatter_kernel<kUsePDL, true> : route_scatter_kernel<kUsePDL, false>;
+        .launch(route_plan_kernel<Sh, kUsePDL>, expert_counts, expert_cursor, tasks, meta);
+    const auto scatter_kernel =
+        packed ? route_scatter_kernel<Sh, kUsePDL, true> : route_scatter_kernel<Sh, kUsePDL, false>;
     LaunchKernel(num_blocks, kRouteThreads, ctx.dev)
         .enable_pdl(kUsePDL)
-        .launch(scatter_kernel, topk_ids, expert_cursor, permuted_to_token, expanded_idx, ctx.num_tokens, num_blocks);
+        .launch(
+            scatter_kernel,
+            topk_ids,
+            expert_cursor,
+            permuted_to_token,
+            expanded_idx,
+            ctx.num_tokens,
+            num_blocks,
+            ctx.expert_offset);
   }
 
   template <uint32_t kMChunk, bool kCacheXsf, uint32_t kFc1Stages>
@@ -1895,9 +2014,9 @@ struct MXFP4PrefillMoE {
     using namespace host;
     using namespace device::mxfp4_prefill_moe;
 
-    constexpr uint32_t kSmem = sizeof(Fc1Smem<kCacheXsf, kFc1Stages>) + 1024u;
+    constexpr uint32_t kSmem = sizeof(Fc1Smem<kCacheXsf, kFc1Stages, Sh::kFc1KStages>) + 1024u;
     static_assert(kSmem <= kSmemBudget);
-    constexpr auto kernel = fc1_mxfp4_mxfp8_situ<kUsePDL, kMChunk, kCacheXsf, kFc1Stages>;
+    constexpr auto kernel = fc1_mxfp4_mxfp8_act<Sh, kUsePDL, kMChunk, kCacheXsf, kFc1Stages, kAct>;
     runtime::set_max_dynamic_smem_per_device<kernel>(ctx.dev, kSmem);
     LaunchKernel(ctx.grid, kFc1NumThreads, ctx.dev, kSmem)
         .config({.use_pdl = kUsePDL, .cluster_dim = dim3(2, 1, 1)})
@@ -1908,12 +2027,12 @@ struct MXFP4PrefillMoE {
     using namespace host;
     using namespace device::mxfp4_prefill_moe;
 
-    constexpr uint64_t kW13SfAtoms = uint64_t(kNumExperts) * (kTwoInter / kCtaM) * kFc1KStages;
+    constexpr uint64_t kW13SfAtoms = uint64_t(Sh::kNumExperts) * (Sh::kTwoInter / kCtaM) * Sh::kFc1KStages;
     const auto map_w13 = tma::make_map(
         w13,
         CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
-        {kHidden, uint64_t(kNumExperts) * kTwoInter},
-        {kHidden / 2},
+        {Sh::kHidden, uint64_t(Sh::kNumExperts) * Sh::kTwoInter},
+        {Sh::kHidden / 2},
         {kTileK, kCtaM},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
     const auto map_w13_sf = tma::make_map(
@@ -1926,8 +2045,8 @@ struct MXFP4PrefillMoE {
     const auto map_x = tma::make_map(
         x,
         CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        {kHidden, ctx.num_tokens},
-        {kHidden},
+        {Sh::kHidden, ctx.num_tokens},
+        {Sh::kHidden},
         {kTileK, 1},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
 
@@ -1941,31 +2060,45 @@ struct MXFP4PrefillMoE {
         .max_sf_atoms = ctx.layout.max_sf_atoms,
     };
 
-    // Large T (>8K) is compute/X-L2-bound: M-chunk C=6 + persistent SMEM s_xsf cache (6 stages).
+    // Large T (>8K) is compute/X-L2-bound: M-chunk + persistent SMEM s_xsf cache when enough M-tiles
+    // remain to keep >= 2 chunks/task for load balance across clusters (e.g., C=6 for I=3072, C=3 for I=768).
     // Small/mid T (<=8K) is HBM-weight-bound: keep full 7-stage pipeline and fine-grained C=1 scheduling.
-    if (ctx.num_tokens > 8192u) {
-      launch_fc1<6u, true, 6u>(ctx, map_w13, map_w13_sf, map_x, params);
-    } else {
-      launch_fc1<1u, false, kStages>(ctx, map_w13, map_w13_sf, map_x, params);
+    constexpr uint32_t kLargeMChunk = (Sh::kFc1MTiles >= 12u && Sh::kFc1MTiles % 6u == 0u)  ? 6u
+                                      : (Sh::kFc1MTiles >= 8u && Sh::kFc1MTiles % 4u == 0u) ? 4u
+                                      : (Sh::kFc1MTiles >= 6u && Sh::kFc1MTiles % 3u == 0u) ? 3u
+                                      : (Sh::kFc1MTiles >= 4u && Sh::kFc1MTiles % 2u == 0u) ? 2u
+                                                                                            : 1u;
+    constexpr uint32_t kCacheStages = fc1_cache_xsf_stages<Sh::kFc1KStages>();
+    if constexpr (kLargeMChunk > 1u && kCacheStages >= 4u) {
+      if (ctx.num_tokens > 8192u) {
+        launch_fc1<kLargeMChunk, true, kCacheStages>(ctx, map_w13, map_w13_sf, map_x, params);
+        return;
+      }
     }
+    launch_fc1<1u, false, kStages>(ctx, map_w13, map_w13_sf, map_x, params);
   }
 
   static void fc2(const Context& ctx, const void* w2, const void* w2_sf, void* gemm2_out) {
     using namespace host;
     using namespace device::mxfp4_prefill_moe;
 
-    constexpr uint32_t kSmem = sizeof(Fc2Smem) + 1024u;
+    // Small-K sharded shapes (kFc2KStages <= 8, e.g. I=384/512/768) are epilogue-bound: use 6 pipeline
+    // stages (still >= K-stages for I<=768) and 32-token TMA 2D bulk stores (4x fewer epilogue syncs).
+    // Large-K shapes keep 7 stages and upgrade from 8-token to 16-token TMA stores (2x fewer syncs).
+    constexpr uint32_t kFc2Stages = (Sh::kFc2KStages <= 8u) ? 6u : kStages;
+    constexpr uint32_t kFc2EpiSlice = (Sh::kFc2KStages <= 8u) ? 32u : 16u;
+    constexpr uint32_t kSmem = sizeof(Fc2Smem<kFc2Stages, kFc2EpiSlice>) + 1024u;
     static_assert(kSmem <= kSmemBudget);
-    constexpr auto kernel = fc2_mxfp4_mxfp8<kUsePDL>;
+    constexpr auto kernel = fc2_mxfp4_mxfp8<Sh, kUsePDL, kFc2Stages, kFc2EpiSlice>;
     runtime::set_max_dynamic_smem_per_device<kernel>(ctx.dev, kSmem);
 
-    constexpr uint64_t kW2SfAtoms = uint64_t(kNumExperts) * (kHidden / kCtaM) * kFc2KStages;
-    const auto act_sf_atoms = uint64_t(kFc2KStages) * ctx.layout.max_sf_atoms;
+    constexpr uint64_t kW2SfAtoms = uint64_t(Sh::kNumExperts) * (Sh::kHidden / kCtaM) * Sh::kFc2KStages;
+    const auto act_sf_atoms = uint64_t(Sh::kFc2KStages) * ctx.layout.max_sf_atoms;
     const auto map_w2 = tma::make_map(
         w2,
         CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
-        {kInter, uint64_t(kNumExperts) * kHidden},
-        {kInter / 2},
+        {Sh::kInter, uint64_t(Sh::kNumExperts) * Sh::kHidden},
+        {Sh::kInter / 2},
         {kTileK, kCtaM},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
     const auto map_w2_sf = tma::make_map(
@@ -1978,8 +2111,8 @@ struct MXFP4PrefillMoE {
     const auto map_act = tma::make_map(
         ctx.ws + ctx.layout.off_act,
         CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        {kInter, ctx.layout.max_padded_rows},
-        {kInter},
+        {Sh::kInter, ctx.layout.max_padded_rows},
+        {Sh::kInter},
         {kTileK, 32},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
     const auto map_act_sf = tma::make_map(
@@ -1992,9 +2125,9 @@ struct MXFP4PrefillMoE {
     const auto map_gemm2_out = tma::make_map(
         gemm2_out,
         CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        {kHidden, ctx.layout.max_padded_rows},
-        {kHidden * sizeof(bf16_t)},
-        {kCtaM, 8},
+        {Sh::kHidden, ctx.layout.max_padded_rows},
+        {Sh::kHidden * sizeof(bf16_t)},
+        {kCtaM, kFc2EpiSlice},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_NONE});
 
     const Fc2Params params{

@@ -97,19 +97,25 @@ def _cuda_mxfp4_prefill_moe_mismatch(
     precision: str,
 ) -> Optional[str]:
     """The first requirement of the CUDA MXFP4 prefill MoE kernels that the layer
-    misses, or None. Covers both TP=1/EP=1 and DWDP (whose full experts are bound
-    after process_weights_after_loading)."""
+    misses, or None. Covers TP/EP sharded experts, TP=1/EP=1, and DWDP."""
     cfg = layer.moe_runner_config
-    if (
-        activation != "situ"
-        or cfg.activation != "situ"
-        or cfg.gemm1_alpha != 4.0
-        or cfg.gemm1_clamp_limit != 25.0
+    if activation == "situ":
+        if (
+            cfg.activation != "situ"
+            or cfg.gemm1_alpha is None
+            or cfg.gemm1_clamp_limit is None
+        ):
+            return (
+                f"activation {cfg.activation}, SiTU constants "
+                f"({cfg.gemm1_alpha}, {cfg.gemm1_clamp_limit})"
+            )
+    elif (
+        cfg.activation != "silu"
+        or cfg.swiglu_limit is None
+        or cfg.gemm1_alpha is not None
+        or cfg.gemm1_beta is not None
     ):
-        return (
-            f"activation {cfg.activation}, SiTU constants "
-            f"({cfg.gemm1_alpha}, {cfg.gemm1_clamp_limit})"
-        )
+        return f"activation {cfg.activation}, swiglu_limit {cfg.swiglu_limit}"
     if with_bias:
         return "expert bias"
     if precision != "default":
@@ -141,8 +147,9 @@ def cuda_mxfp4_prefill_moe_supported(
     precision: str,
 ) -> bool:
     """Whether this layer runs the self-contained CUDA MXFP4 MoE path
-    (SGLANG_USE_CUDA_MXFP4_PREFILL_MOE): mxfp4_decode_moe for <= 256 tokens and
-    mxfp4_prefill_moe for 257..65536 tokens, with no FlashInfer dependency."""
+    (SGLANG_USE_CUDA_MXFP4_PREFILL_MOE): mxfp4_decode_moe for <= 512 tokens
+    (when local experts >= 32) and mxfp4_prefill_moe for all other supported
+    shapes up to 65536 tokens, with no FlashInfer dependency."""
     if not envs.SGLANG_USE_CUDA_MXFP4_PREFILL_MOE.get():
         return False
     mismatch = _cuda_mxfp4_prefill_moe_mismatch(
@@ -169,8 +176,10 @@ def run_cuda_mxfp4_moe(
     out: Optional[torch.Tensor],
 ) -> Optional[FlashInferTrtllmDeferredFinalizeOutput]:
     """The flashinfer trtllm MXFP4 MoE contract on the CUDA JIT kernels (zero
-    FlashInfer dependency). Dispatches by ``num_tokens``: ``0`` directly,
-    ``<= 256`` to ``mxfp4_decode_moe``, and ``> 256`` to ``mxfp4_prefill_moe``.
+    FlashInfer dependency). Dispatches ``0`` tokens directly, ``1..512`` tokens
+    to ``mxfp4_decode_moe`` when ``mxfp4_decode_moe.is_supported_shape`` holds
+    (``>= 32`` local experts), and all other supported shapes (``1..65536``
+    tokens) to ``mxfp4_prefill_moe``.
     With ``topk_weights`` None, ``topk_ids`` is ``(id << 16) | bf16(weight)``.
     With ``out``, finalizes into it and returns None; else returns the deferred output."""
     num_tokens = x_quant.shape[0]
@@ -190,9 +199,15 @@ def run_cuda_mxfp4_moe(
             top_k=top_k,
         )
     packed = topk_weights is None
+    use_decode = (
+        num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+        and mxfp4_decode_moe.is_supported_shape(
+            w13.shape[0], top_k, x_quant.shape[1], w13.shape[1] // 2
+        )
+    )
     op = (
         mxfp4_decode_moe.mxfp4_decode_moe
-        if num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+        if use_decode
         else mxfp4_prefill_moe.mxfp4_prefill_moe
     )
     gemm2_out, expanded_idx, packed_weights = op(
