@@ -1096,7 +1096,11 @@ class PrefillBootstrapQueue:
         now = time.perf_counter()
         timeout_flags = []
         for req in queue:
-            entry_time = req.time_stats.prefill_bootstrap_queue_entry_time
+            entry_time = getattr(
+                getattr(req, "time_stats", None),
+                "prefill_bootstrap_queue_entry_time",
+                0,
+            )
             timeout_flags.append(
                 int(
                     isinstance(entry_time, (int, float))
@@ -2161,7 +2165,11 @@ class SchedulerDisaggregationPrefillMixin:
         now = time.perf_counter()
         timeout_flags = []
         for req, poll in zip(transfer_queue, polls):
-            entry_time = req.time_stats.prefill_transfer_queue_entry_time
+            entry_time = getattr(
+                getattr(req, "time_stats", None),
+                "prefill_transfer_queue_entry_time",
+                0,
+            )
             timeout_flags.append(
                 int(
                     poll in (KVPoll.WaitingForInput, KVPoll.Transferring)

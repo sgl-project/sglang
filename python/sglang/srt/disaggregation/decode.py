@@ -1349,7 +1349,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         queue = list(self.queue.items())
         timeout_flags = []
         for decode_req in queue:
-            entry_time = decode_req.req.time_stats.decode_prealloc_queue_entry_time
+            entry_time = getattr(
+                getattr(decode_req.req, "time_stats", None),
+                "decode_prealloc_queue_entry_time",
+                0,
+            )
             timeout_flags.append(
                 int(
                     isinstance(entry_time, (int, float))
@@ -3099,8 +3103,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 KVPoll.WaitingForInput,
                 KVPoll.Transferring,
             ]:
-                entry_time = decode_req.req.time_stats.decode_transfer_queue_entry_time
-                if entry_time > 0 and now - entry_time > transfer_timeout:
+                entry_time = getattr(
+                    getattr(decode_req.req, "time_stats", None),
+                    "decode_transfer_queue_entry_time",
+                    0,
+                )
+                if (
+                    isinstance(entry_time, (int, float))
+                    and entry_time > 0
+                    and now - entry_time > transfer_timeout
+                ):
                     logger.error(
                         "Decode transfer timeout for request rank=%s rid=%s room=%s "
                         "after %ss",
