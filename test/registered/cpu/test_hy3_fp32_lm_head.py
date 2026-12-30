@@ -300,6 +300,7 @@ class TestHy3FP32LMHead(unittest.TestCase):
                         )
                         with torch.no_grad():
                             head.weight.copy_(checkpoint_weight)
+                        head.is_tied_lm_head = False
                         head.quant_method = UnquantizedEmbeddingMethod()
                         if cpu and head.weight.dtype == torch.bfloat16:
                             head.quant_method = PackWeightMethod(
