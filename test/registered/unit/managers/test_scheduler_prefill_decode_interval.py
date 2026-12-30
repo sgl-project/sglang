@@ -31,13 +31,18 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _make_scheduler(
-    *, interval: int, min_bs: int, require_mlp_sync: bool = False
+    *,
+    interval: int,
+    min_bs: int,
+    require_mlp_sync: bool = False,
+    is_generation: bool = True,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.require_mlp_sync = require_mlp_sync
+    scheduler.is_generation = is_generation
     return scheduler
 
 
@@ -78,6 +83,16 @@ class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
 
 class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
     # These use the default min_bs=0, where the interval applies at any batch size.
+
+    def test_non_generation_scheduler_never_defers(self):
+        # An embedding/reward scheduler has no decode to protect. Dropping the
+        # is_generation term from nothing_decodes would defer its prefills and
+        # idle the GPU between chunks (sgl-project/sglang#61178).
+        scheduler = _make_scheduler(interval=2, min_bs=0, is_generation=False)
+        _arm(scheduler)
+
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 0)
 
     def test_dp_defers_without_local_decode(self):
         # Under DP attention, peer ranks may still be decoding.

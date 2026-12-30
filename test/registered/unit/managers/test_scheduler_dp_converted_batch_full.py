@@ -53,10 +53,11 @@ class _RunningBatch:
 
 
 class TestDpConvertedBatchFull(unittest.TestCase):
-    def _scheduler(self, seen):
+    def _scheduler(self, seen, *, is_generation=True):
         enter_scope(self, published_topology())
         s = Scheduler.__new__(Scheduler)
         s.scheduler_stage_metrics = None
+        s.is_generation = is_generation
         s.process_pending_chunked_abort = Mock()
         s._process_hicache_events = Mock()
         s.enable_fpm = False
@@ -82,6 +83,20 @@ class TestDpConvertedBatchFull(unittest.TestCase):
 
         s.get_new_batch_prefill = get_new_batch_prefill
         return s
+
+    def test_non_generation_scheduler_never_runs_decode(self):
+        # Removing the is_generation guard from the decode gate would let an
+        # embedding/reward scheduler schedule a decode batch once
+        # is_prefill_only is False (a generate request bypassing
+        # TokenizerManager, or spec disabling prefill-only), crashing the
+        # hybrid GDN fused decode path (sgl-project/sglang#61178).
+        s = self._scheduler([], is_generation=False)
+        running = _RunningBatch(num_reqs=3)
+
+        plan = s.get_next_batch_to_run(running_batch=running, last_batch=None)
+
+        self.assertIsNone(plan.batch_to_run)
+        self.assertIs(plan.running_batch, running)
 
     def test_converted_batch_stays_running_and_reopens_admission(self):
         seen = []
