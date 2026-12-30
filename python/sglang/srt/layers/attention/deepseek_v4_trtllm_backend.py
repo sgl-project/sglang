@@ -226,10 +226,7 @@ class DeepseekV4TrtllmAttnBackend(DeepseekV4AttnBackend):
         )
 
     def _get_trtllm_bmm_scales(self, layer: RadixAttention) -> Tuple[float, float]:
-        """Return host scales; KV uses the store path's fixed unit scale.
-
-        Tensor scales corrupt split-KV reduction on FlashInfer < 0.6.13.
-        """
+        """Return host scales; KV uses the store path's fixed unit scale."""
 
         assert layer.k_scale_float is None or layer.k_scale_float == 1.0, (
             "--dsv4-attn-backend trtllm stores KV with a "
