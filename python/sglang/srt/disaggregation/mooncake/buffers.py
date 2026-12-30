@@ -27,6 +27,7 @@ class BufferKind(enum.IntEnum):
     STATE = 2
     # Staging rings and DCP pack buffers registered through register_fn.
     STAGING = 3
+    HOST_KV = 4
 
 
 class MooncakeBufferKey(BufferKey):
@@ -59,6 +60,8 @@ class BufferKeys(msgspec.Struct, frozen=True):
     aux: Tuple[MooncakeBufferKey, ...]
     # One tuple per state type, parallel to kv_args.state_types.
     state: Tuple[Tuple[MooncakeBufferKey, ...], ...]
+    # Decode-side HiCache host KV buffers for host-destination PD receive.
+    host_kv: Tuple[MooncakeBufferKey, ...] = ()
 
     @classmethod
     def for_buffers(
@@ -66,6 +69,7 @@ class BufferKeys(msgspec.Struct, frozen=True):
         kv_data_ptrs: Sequence[int],
         aux_data_ptrs: Sequence[int],
         state_data_ptrs: Sequence[Sequence[int]],
+        host_kv_data_ptrs: Sequence[int] = (),
     ) -> BufferKeys:
         return cls(
             kv=tuple(
@@ -79,6 +83,10 @@ class BufferKeys(msgspec.Struct, frozen=True):
                     MooncakeBufferKey(BufferKind.STATE, i, j) for j in range(len(ptrs))
                 )
                 for i, ptrs in enumerate(state_data_ptrs)
+            ),
+            host_kv=tuple(
+                MooncakeBufferKey(BufferKind.HOST_KV, i)
+                for i in range(len(host_kv_data_ptrs))
             ),
         )
 
@@ -112,12 +120,15 @@ class BufferKeys(msgspec.Struct, frozen=True):
         kv_data_ptrs: Sequence[int],
         aux_data_ptrs: Sequence[int],
         state_data_ptrs: Sequence[Sequence[int]],
+        host_kv_data_ptrs: Sequence[int] = (),
     ) -> List[Tuple[MooncakeBufferKey, int]]:
         """(key, value) for every buffer, given values in the same layout."""
         pairs = list(zip(self.kv, kv_data_ptrs))
         pairs += zip(self.aux, aux_data_ptrs)
         for keys, values in zip(self.state, state_data_ptrs):
             pairs += zip(keys, values)
+        if self.host_kv and host_kv_data_ptrs:
+            pairs += zip(self.host_kv, host_kv_data_ptrs)
         return pairs
 
 

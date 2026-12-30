@@ -42,6 +42,8 @@ class PeerLayout(msgspec.Struct, frozen=True):
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     needs_full_draft_kv: bool = True
+    # Decode-side host KV buffer item lengths (tv2 host-destination receive).
+    host_kv_item_lens: List[int] = []
 
 
 class Peer(msgspec.Struct, frozen=True, eq=False, weakref=True):

@@ -16,7 +16,12 @@ import numpy.typing as npt
 import torch
 from prometheus_client import Counter
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KVArgs,
+    KVPoll,
+    KVTransferDestination,
+    StateType,
+)
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -103,6 +108,7 @@ from sglang.srt.disaggregation.mooncake.utils import (
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
     AuxData,
     DecodeInbound,
@@ -278,13 +284,20 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
-    wire_bodies = mooncake_v1.BODIES
+    supported_versions = {0: (0, 0), 1: (1, 2)}
+    wire_bodies = {**mooncake_v1.BODIES, **mooncake_v2.BODIES}
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+
+    @staticmethod
+    def _cap_versions_without_deferred_release(versions):
+        return {
+            hv: (lo, min(hi, 1)) if hv >= 1 else (lo, hi)
+            for hv, (lo, hi) in versions.items()
+        }
 
     def __init__(
         self,
@@ -299,6 +312,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         _validate_efa_allocator_compatibility(
             enable_custom_mem_pool, custom_mem_pool_type
         )
+        # Host KV destinations have no release deadline and rely on generation-
+        # checked drain ACKs; narrow tv2 -> tv1 on existing version entries when
+        # deferred release is disabled without widening legacy-only subclasses
+        # (e.g. AscendKVManager).
+        if not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get():
+            self.supported_versions = self._cap_versions_without_deferred_release(
+                self.supported_versions
+            )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self.transport = MooncakeTransport(engine=self.engine)
@@ -312,6 +333,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.kv_args.kv_data_ptrs or [],
             self.kv_args.aux_data_ptrs or [],
             self.kv_args.state_data_ptrs or [],
+            host_kv_data_ptrs=getattr(self.kv_args, "host_kv_data_ptrs", None) or [],
         )
         # Prefill only: decode peers by mooncake session id.
         self._peers: Dict[str, MooncakePeer] = {}
@@ -459,19 +481,37 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def init_engine(self):
         self.engine = get_mooncake_transfer_engine()
 
+    @property
+    def supports_host_destination(self) -> bool:
+        return (
+            bool(getattr(self.kv_args, "host_kv_data_ptrs", None))
+            and getattr(self, "enable_deferred_decode_kv_release", False)
+            and not getattr(self.kv_args, "host_state_data_ptrs", None)
+            and not getattr(self.kv_args, "state_data_ptrs", None)
+            and not getattr(self.kv_args, "main_kv_page_row", False)
+            and not getattr(self, "enable_staging", False)
+            and getattr(self, "dcp_size", 1) == 1
+            and not self.is_mla_backend
+            and not self.is_hybrid_mla_backend
+        )
+
     def _kv_args_registrations(self) -> List[Registration]:
-        """KV, aux and state buffers; the transport dedups regions the unified
-        pool reports as both KV and mamba state."""
+        """KV, aux, state, and optional decode host KV buffers; the transport
+        dedups regions the unified pool reports as both KV and mamba state."""
+        host_ptrs = getattr(self.kv_args, "host_kv_data_ptrs", None) or []
+        host_lens = getattr(self.kv_args, "host_kv_data_lens", None) or []
         keyed_ptrs = self._local_keys.pair(
             self.kv_args.kv_data_ptrs or [],
             self.kv_args.aux_data_ptrs or [],
             self.kv_args.state_data_ptrs or [],
+            host_kv_data_ptrs=host_ptrs,
         )
         lens = dict(
             self._local_keys.pair(
                 self.kv_args.kv_data_lens or [],
                 self.kv_args.aux_data_lens or [],
                 self.kv_args.state_data_lens or [],
+                host_kv_data_ptrs=host_lens,
             )
         )
         return [
@@ -479,7 +519,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 key=key,
                 ptr=ptr,
                 length=lens[key],
-                device=-1 if key.kind == BufferKind.AUX else self.kv_args.gpu_id,
+                device=(
+                    -1
+                    if key.kind in (BufferKind.AUX, BufferKind.HOST_KV)
+                    else self.kv_args.gpu_id
+                ),
             )
             for key, ptr in keyed_ptrs
         ]
@@ -1841,9 +1885,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_indices: npt.NDArray[np.int32],
         executor: concurrent.futures.ThreadPoolExecutor,
         dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        destination: KVTransferDestination = KVTransferDestination.DEVICE,
     ):
         layout = peer.layout
-        num_dst_kv_entries = len(peer.keys.kv)
+        if destination == KVTransferDestination.HOST:
+            dst_keys = peer.keys.host_kv
+            if not dst_keys:
+                raise ValueError(
+                    f"Peer {peer.session_id} has no registered host KV buffers "
+                    "for HOST transfer destination"
+                )
+            dst_item_lens = (
+                layout.host_kv_item_lens if layout.host_kv_item_lens else None
+            )
+        else:
+            dst_keys = peer.keys.kv
+            if not dst_keys:
+                raise ValueError(
+                    f"Peer {peer.session_id} has no registered device KV buffers "
+                    "for DEVICE transfer destination"
+                )
+            dst_item_lens = layout.kv_item_lens if peer.has_elided_kv else None
+        num_dst_kv_entries = len(dst_keys)
         self._validate_envelope_kv_layout(
             num_dst_kv_entries, layout.kv_item_len, layout.attn_tp_size
         )
@@ -1878,6 +1941,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         num_target = len(self.kv_args.kv_data_ptrs)
         draft_copies = []
         if self._slices_draft_heads(layout):
+            if destination != KVTransferDestination.DEVICE:
+                raise ValueError(
+                    "Mooncake HOST KV destination does not support head-sliced "
+                    "draft KV transfers"
+                )
             try:
                 draft_copies = self._draft_head_slice_copies(
                     peer,
@@ -1901,11 +1969,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 force_flat=get_memory().enable_unified_memory,
                 src_layer_ids=self.kv_args.kv_layer_ids[:num_target],
                 dst_layer_ids=layout.kv_layer_ids,
-                dst_item_lens=layout.kv_item_lens if peer.has_elided_kv else None,
+                dst_item_lens=dst_item_lens,
                 dst_device_data_indices=dst_device_kv_indices,
                 dst_device_entries=dst_device_entries,
                 src_keys=self._local_keys.kv[:num_target],
-                dst_keys=peer.keys.kv,
+                dst_keys=dst_keys,
             )
         if ret != 0 or not draft_copies:
             return ret
@@ -3783,6 +3851,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             layout
                         )
+                        destination = getattr(
+                            req, "destination", KVTransferDestination.DEVICE
+                        )
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3790,6 +3861,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         ):
                             ret = 0
                         elif is_dcp_transfer:
+                            if destination != KVTransferDestination.DEVICE:
+                                # Rejected before any RDMA submission: do not poison
+                                # drain ACKs so decode can safely release host pages.
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason=(
+                                        "Mooncake HOST KV destination is not "
+                                        "supported on the DCP relayout path"
+                                    ),
+                                )
+                                break
                             pack_buffer = (
                                 self._dcp_pack_buffers[worker_index]
                                 if self._dcp_pack_buffers
@@ -3826,13 +3908,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.is_hybrid_mla_backend
                             or self.attn_tp_size == layout.attn_tp_size
                         ):
+                            # Omit destination on default DEVICE transfers so
+                            # subclasses overriding send_kvcache without the
+                            # keyword (e.g. AscendKVManager) keep working.
+                            send_kwargs = (
+                                {"destination": destination}
+                                if destination != KVTransferDestination.DEVICE
+                                else {}
+                            )
                             ret = self.send_kvcache(
                                 peer,
                                 kv_chunk.prefill_kv_indices,
                                 chunked_dst_kv_indice,
                                 executor,
                                 dst_device_kv_indices=chunked_dst_device_kv_indice,
+                                **send_kwargs,
                             )
+                        elif destination != KVTransferDestination.DEVICE:
+                            # Rejected before any RDMA submission: allow drain ACKs.
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=(
+                                    "Mooncake HOST KV destination is not "
+                                    "supported for heterogeneous TP sliced "
+                                    f"transfer (prefill attn_tp_size={self.attn_tp_size}, "
+                                    f"decode attn_tp_size={layout.attn_tp_size})"
+                                ),
+                            )
+                            break
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
                                 peer=peer,
@@ -3905,6 +4008,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 and not skip_state
                                 and is_request_peer
                             ):
+                                if destination != KVTransferDestination.DEVICE:
+                                    # Rejected before state RDMA submission: allow drain ACKs.
+                                    self.conclude_failure(
+                                        bootstrap_room=kv_chunk.room,
+                                        failure_reason=(
+                                            "Mooncake HOST KV destination does "
+                                            "not support state transfers"
+                                        ),
+                                    )
+                                    break
                                 state_rc = self.maybe_send_extra(
                                     req, kv_chunk.state_indices, executor, peer
                                 )
@@ -4148,14 +4261,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         it; a decode rank's address stands in for its legacy session key."""
         body = inbound.body
         if isinstance(body, WireRegister):
-            return mooncake_v1.parse_register(inbound)
+            return (
+                mooncake_v2.parse_register(inbound)
+                if isinstance(body, mooncake_v2.WireRegisterV2)
+                else mooncake_v1.parse_register(inbound)
+            )
         if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
             session_id = self._peer_sessions.get((body.host, body.port))
             if session_id is None:
                 self.drop_from_unregistered(body)
                 return None
             if isinstance(body, WireTransfer):
-                return mooncake_v1.parse_transfer(inbound, session_id=session_id)
+                return (
+                    mooncake_v2.parse_transfer(inbound, session_id=session_id)
+                    if isinstance(body, mooncake_v2.WireTransferV2)
+                    else mooncake_v1.parse_transfer(inbound, session_id=session_id)
+                )
             return common_v1.staging_to_prefill(body, peer_key=session_id)
         return body
 
@@ -4485,7 +4606,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             self._run_one_probe_pass()
 
-    def _registration(self) -> KVArgsRegisterInfo:
+    def _registration(self, *, include_host_kv: bool = False) -> KVArgsRegisterInfo:
         """This decode rank as a prefill rank will see it."""
         if self.enable_staging and self._staging_ctx.allocator is not None:
             staging_base_ptr = self._staging_ctx.allocator.get_base_ptr()
@@ -4496,10 +4617,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         keys = self._local_keys.flat()
         if staging_total_size > 0:
             keys.append(self._staging_keys[staging_base_ptr])
+        if include_host_kv and self._local_keys.host_kv:
+            keys.extend(self._local_keys.host_kv)
+            reg_keys = self._local_keys
+            host_kv_item_lens = list(
+                getattr(self.kv_args, "host_kv_item_lens", None) or []
+            )
+        else:
+            reg_keys = (
+                msgspec.structs.replace(self._local_keys, host_kv=())
+                if self._local_keys.host_kv
+                else self._local_keys
+            )
+            host_kv_item_lens = []
         return KVArgsRegisterInfo(
             endpoint=self.local_ip,
             dst_port=self.rank_port,
-            keys=self._local_keys,
+            keys=reg_keys,
             desc=self.transport.export_buffers(keys),
             layout=PeerLayout(
                 aux_item_lens=(
@@ -4528,6 +4662,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 needs_full_draft_kv=self.decode_enable_radix_cache,
                 staging_total_size=staging_total_size,
                 staging_slot_layer_ids=list(staging_slots.get("slot_layer_ids") or []),
+                host_kv_item_lens=host_kv_item_lens,
             ),
         )
 
@@ -4537,19 +4672,32 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        use_v2 = version.transport_ver >= mooncake_v2.TRANSPORT_VER
+        encoder = mooncake_v2.encode_register if use_v2 else mooncake_v1.encode_register
+        body, blobs = encoder(self._registration(include_host_kv=use_v2))
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(
         self, *, version: WireVersion, bootstrap_room: int, **fields
     ) -> List[bytes]:
         if version.header_ver == 0:
+            fields.pop("destination", None)
             return self.build_receiver_metadata_message(
                 bootstrap_room=bootstrap_room, **fields
             )
-        body, blobs = common_v1.encode_transfer(
-            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
-        )
+        if version.transport_ver >= mooncake_v2.TRANSPORT_VER:
+            body, blobs = mooncake_v2.encode_transfer(
+                room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+            )
+        else:
+            dest = fields.pop("destination", KVTransferDestination.DEVICE)
+            if dest != KVTransferDestination.DEVICE:
+                raise ValueError(
+                    "HOST KV destination requires Mooncake wire transport_ver >= 2"
+                )
+            body, blobs = common_v1.encode_transfer(
+                room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+            )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_metadata_message(
@@ -4601,7 +4749,41 @@ class MooncakeKVSender(CommonKVSender):
 
 
 class MooncakeKVReceiver(CommonKVReceiver):
-    pass
+    @property
+    def supports_host_destination(self) -> bool:
+        if not self.kv_mgr.supports_host_destination:
+            return False
+        # Require peer tv2 negotiation and matching attn_tp_size once
+        # prefill_info is known: older tv1 peers lack host registration, and
+        # heterogeneous TP falls through to the sliced senders which only
+        # target device KV buffers.
+        prefill_info = getattr(self, "prefill_info", None)
+        if prefill_info is None:
+            return False
+        if (
+            self.wire_version.header_ver < 1
+            or self.wire_version.transport_ver < mooncake_v2.TRANSPORT_VER
+        ):
+            logger.warning_once(
+                "Mooncake host KV destination disabled for prefill peer %s: "
+                "negotiated wire version %s does not support tv2; falling "
+                "back to DEVICE destination.",
+                self.bootstrap_addr,
+                self.wire_version,
+            )
+            return False
+        prefill_attn_tp = getattr(prefill_info, "attn_tp_size", 0)
+        if prefill_attn_tp <= 0 or prefill_attn_tp != self.kv_mgr.attn_tp_size:
+            logger.warning_once(
+                "Mooncake host KV destination disabled for prefill peer %s: "
+                "prefill attn_tp_size (%d) != decode attn_tp_size (%d); "
+                "falling back to DEVICE destination.",
+                self.bootstrap_addr,
+                prefill_attn_tp,
+                self.kv_mgr.attn_tp_size,
+            )
+            return False
+        return True
 
 
 class MooncakeKVBootstrapServer(CommonKVBootstrapServer):

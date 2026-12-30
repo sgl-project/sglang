@@ -1862,10 +1862,17 @@ class CommonKVManager(BaseKVManager):
             return
         self.note_abort_ack(ack.room, ack.prefill_rank, ack.generation)
 
-    def is_abort_release_safe(self, bootstrap_room: int, required_acks: int) -> bool:
+    def is_abort_release_safe(
+        self,
+        bootstrap_room: int,
+        required_acks: int,
+        required_ranks: Optional[Set[int]] = None,
+    ) -> bool:
         """True once every prefill rank that could still write these pages has acked."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
         acks = state.prefill_ranks if state is not None else ()
+        if required_ranks is not None:
+            return required_ranks.issubset(acks)
         return len(acks) >= required_acks
 
     def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
@@ -3655,6 +3662,10 @@ class CommonKVSender(BaseKVSender):
 class CommonKVReceiver(BaseKVReceiver):
     # Set by init() from the /route answer.
     prefill_info: Optional[PrefillServerInfo] = None
+    _destination: KVTransferDestination = KVTransferDestination.DEVICE
+    _metadata_publish_attempted: bool = False
+    _metadata_published_peers: int = 0
+    _metadata_published_ranks: Optional[Set[int]] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     # generation of the bound rows (written only by _setup_bootstrap_infos);
@@ -3690,6 +3701,10 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._send_cancelled: bool = False
         self._abort_generation: Optional[int] = None
+        self._destination: KVTransferDestination = KVTransferDestination.DEVICE
+        self._metadata_publish_attempted: bool = False
+        self._metadata_published_peers: int = 0
+        self._metadata_published_ranks: Optional[Set[int]] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
@@ -3891,6 +3906,13 @@ class CommonKVReceiver(BaseKVReceiver):
                             else:
                                 # For non-MLA: all target_tp_ranks are selected real ranks
                                 bootstrap_info["is_dummy"] = False
+                            if _pinfo is not None:
+                                bootstrap_info["prefill_rank"] = (
+                                    int(target_tp_rank)
+                                    * (_pinfo.pp_size * _pinfo.attn_cp_size)
+                                    + int(target_pp_rank) * _pinfo.attn_cp_size
+                                    + int(target_cp_rank)
+                                )
                             logger.debug(
                                 f"Fetched bootstrap info: {bootstrap_info} for DP {self.prefill_dp_rank} CP {target_cp_rank} TP {target_tp_rank} PP {target_pp_rank}"
                             )
@@ -4151,8 +4173,10 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             return
         if destination != KVTransferDestination.DEVICE:
-            raise NotImplementedError("Host KV destinations are not supported")
+            if not self.supports_host_destination:
+                raise NotImplementedError("Host KV destinations are not supported")
 
+        self._destination = destination
         self._sent_metadata = dict(
             kv_indices=kv_indices,
             aux_index=aux_index,
@@ -4170,9 +4194,17 @@ class CommonKVReceiver(BaseKVReceiver):
                 self.bootstrap_room, self.bootstrap_infos, self
             )
 
+        self._metadata_published_peers = 0
+        self._metadata_published_ranks = set()
+        extra_fields = (
+            {"destination": destination}
+            if destination != KVTransferDestination.DEVICE
+            else {}
+        )
         for bootstrap_info in self.bootstrap_infos:
             if self._is_send_cancelled():
                 return
+            self._metadata_publish_attempted = True
             message = self.kv_mgr.build_transfer_frames(
                 version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
@@ -4183,6 +4215,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 decode_prefix_len=decode_prefix_len,
                 is_dummy=bootstrap_info["is_dummy"],
                 device_kv_indices=device_kv_indices,
+                **extra_fields,
             )
             if not self._send_bootstrap_message(
                 bootstrap_info=bootstrap_info,
@@ -4190,6 +4223,12 @@ class CommonKVReceiver(BaseKVReceiver):
                 operation="send_metadata",
             ):
                 return
+            self._metadata_published_peers += 1
+            rank = bootstrap_info.get("prefill_rank")
+            if rank is not None and self._metadata_published_ranks is not None:
+                self._metadata_published_ranks.add(int(rank))
+            else:
+                self._metadata_published_ranks = None
 
         if not timeout_started:
             self.init_time = time.time()
@@ -4264,6 +4303,31 @@ class CommonKVReceiver(BaseKVReceiver):
             is_from_another_rank=failure_reason is None,
         )
 
+    def is_abort_release_safe(self) -> bool:
+        if self._destination != KVTransferDestination.HOST:
+            return super().is_abort_release_safe()
+        if not self._metadata_publish_attempted or self._metadata_published_peers == 0:
+            return True
+        if (
+            self.conclude_state == KVPoll.Success
+            or self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Success
+        ):
+            return True
+        if self._metadata_published_ranks is not None:
+            return self.kv_mgr.is_abort_release_safe(
+                self.bootstrap_room,
+                len(self._metadata_published_ranks),
+                required_ranks=self._metadata_published_ranks,
+            )
+        # Without per-peer rank identity, wait for every known peer so an
+        # unpublished peer's ACK cannot satisfy a published peer's drain.
+        required = (
+            len(self.bootstrap_infos)
+            if self.bootstrap_infos is not None
+            else self._metadata_published_peers
+        )
+        return self.kv_mgr.is_abort_release_safe(self.bootstrap_room, required)
+
     def abort(self):
         if not self._owns_bootstrap_room:
             self.conclude_state = KVPoll.Failed
@@ -4272,7 +4336,15 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.record_failure(self.bootstrap_room, "Aborted by AbortReq.")
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             self.conclude_state = KVPoll.Failed
-        self.ensure_abort_notified()
+        # Host destinations have no release deadline: even a partial publish
+        # (init_time still None) must arm a generation before sending ABORT so
+        # prefill replies with AbortAck and host rows do not leak permanently.
+        force_arm = (
+            self._destination == KVTransferDestination.HOST
+            and self._metadata_publish_attempted
+            and self._metadata_published_peers > 0
+        )
+        self.ensure_abort_notified(force_arm=force_arm)
 
     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
         """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
