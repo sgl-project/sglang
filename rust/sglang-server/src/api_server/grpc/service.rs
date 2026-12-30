@@ -1943,6 +1943,8 @@ mod tests {
         assert!(second.admission.try_accept());
         assert_eq!(first.request.text.as_deref(), Some("a"));
         assert_eq!(second.request.text.as_deref(), Some("b"));
+        first.sink.try_send(ResponseItem::PrefillStarted).unwrap();
+        second.sink.try_send(ResponseItem::PrefillStarted).unwrap();
         first
             .sink
             .try_send(ResponseItem::Error(crate::utils::error::Error::Validation(

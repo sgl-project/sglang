@@ -1535,8 +1535,7 @@ pub struct GenerateStreamError {
 }
 /// Emitted once when prefill first schedules a single-request stream under
 /// deferred decode allocation (`prefill_start`), signaling external routers to
-/// dispatch decode. Applies to single-request Generate streams only (carries no
-/// batch index).
+/// dispatch decode. Batch Generate streams omit this notification.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PrefillStarted {}
 /// One item of the gRPC Generate stream: a frame, one request's failure
