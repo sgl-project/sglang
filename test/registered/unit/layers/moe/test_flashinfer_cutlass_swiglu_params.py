@@ -11,6 +11,7 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
     FlashInferCutlassMxfp4MoeQuantInfo,
     _fused_experts_flashinfer_mxfp4_cutlass,
     _run_flashinfer_cutlass,
+    _run_flashinfer_w4afp8,
     materialize_swiglu_params_for_cutlass,
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
@@ -118,6 +119,23 @@ def _run_mxfp4_w4a16_cutlass(num_tokens):
     )
 
 
+def _run_w4afp8_cutlass(num_tokens):
+    _run_flashinfer_w4afp8(
+        dispatch_output=_dispatch_output(num_tokens),
+        quant_info=FlashInferCutlassMoeQuantInfo(
+            quant_type="w4afp8",
+            w13_weight=torch.empty(
+                NUM_LOCAL_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 2, dtype=torch.uint8
+            ),
+            w2_weight=torch.empty(
+                NUM_LOCAL_EXPERTS, HIDDEN, INTERMEDIATE // 2, dtype=torch.uint8
+            ),
+            quant_scales=[torch.empty(0)] * 8,
+        ),
+        runner_config=MoeRunnerConfig(layer=_SingleRankMoeLayer()),
+    )
+
+
 def _captured_tune_max_num_tokens(run_site, num_tokens):
     from flashinfer.fused_moe.core import ActivationType
 
@@ -156,7 +174,11 @@ class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
                 get_context().override_server_args(**fields),
                 get_parallel().override(tp_group=None),
             ):
-                for run_site in (_run_bf16_cutlass, _run_mxfp4_w4a16_cutlass):
+                for run_site in (
+                    _run_bf16_cutlass,
+                    _run_mxfp4_w4a16_cutlass,
+                    _run_w4afp8_cutlass,
+                ):
                     tuned = get_hybrid_num_tokens_buckets(
                         _captured_tune_max_num_tokens(
                             run_site=run_site, num_tokens=STARTUP_AUTOTUNE_TOKENS
@@ -187,7 +209,11 @@ class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
             ),
             get_parallel().override(tp_group=None),
         ):
-            for run_site in (_run_bf16_cutlass, _run_mxfp4_w4a16_cutlass):
+            for run_site in (
+                _run_bf16_cutlass,
+                _run_mxfp4_w4a16_cutlass,
+                _run_w4afp8_cutlass,
+            ):
                 for num_tokens, per_call in (
                     (1, 1),
                     (STARTUP_AUTOTUNE_TOKENS, 256),
