@@ -54,6 +54,8 @@ def _controller(cls=HiCacheController):
         setattr(cc, name, Queue())
     cc.ack_write_queue = []
     cc.ack_load_queue = []
+    # The release path stops the load-enqueue loader before the host buffers go.
+    cc.load_enqueue_thread = None
     cc.extra_host_mem_release_queues = {}
     cc.prefetch_hits_sync_groups = []
     cc.prefetch_completion_sync_groups = []

@@ -104,6 +104,9 @@ class HiCacheGraphEvents:
                 slot = counter.events[counter.consumer_index]
                 # The graph waits on the raw events: they must be recorded first.
                 slot.wait_enqueue_done()
+                # The replay reads this burst's rows without another Python
+                # wait, so a burst that never copied them must stop it here.
+                slot.raise_if_failed()
                 load_events = slot.load_events
                 events = {
                     layer: load_events[layer - self.pool.start_layer]

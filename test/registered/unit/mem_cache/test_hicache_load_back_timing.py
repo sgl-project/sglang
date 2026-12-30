@@ -61,7 +61,13 @@ class TestLoadBackDurationMetric(CustomTestCase):
 
         stub = object.__new__(UnifiedRadixCache)
         stub.components = {}
-        stub.cache_controller = SimpleNamespace(ack_load_queue=[ack])
+        # loading_check reaps through pop_load_ack; with no loader thread it
+        # pops what start_loading published on this thread.
+        ack_load_queue = [ack]
+        stub.cache_controller = SimpleNamespace(
+            ack_load_queue=ack_load_queue,
+            pop_load_ack=lambda: ack_load_queue.pop(0),
+        )
         stub.ongoing_load_back = {
             node_id: (object(), None, None) for node_id in ack.node_ids
         }

@@ -111,6 +111,14 @@ class L2TransferEngine:
         # host_to_device_stream, and a host layout keeps the last released
         # finish event per stream: that must be the newest one recorded.
         self._own_h2d_submit_lock = threading.Lock()
+        # Until a second submitter exists, the scheduler thread is alone on
+        # host_to_device_stream and the lock above is pure overhead.
+        self._own_h2d_concurrent_submitters = False
+
+    def expect_concurrent_host_to_device_submitters(self) -> None:
+        """Another thread, the HiCache load-enqueue loader, submits on the
+        engine's host-to-device stream from now on: serialize submissions."""
+        self._own_h2d_concurrent_submitters = True
 
     @contextmanager
     def on_current_stream(self):
@@ -252,8 +260,10 @@ class L2TransferEngine:
     ) -> TransferCompletion:
         if self._h2d_placement.on_current_stream:
             stream, submit_lock = device_module.current_stream(), nullcontext()
-        else:
+        elif self._own_h2d_concurrent_submitters:
             stream, submit_lock = self.host_to_device_stream, self._own_h2d_submit_lock
+        else:
+            stream, submit_lock = self.host_to_device_stream, nullcontext()
         with (
             submit_lock,
             self._submission(transfers, stream, "host_to_device", start_event) as (

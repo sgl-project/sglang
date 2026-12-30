@@ -215,6 +215,8 @@ class _LoadPathController:
     _poison_load_burst = HiCacheController._poison_load_burst
     _drain_load_enqueue = HiCacheController._drain_load_enqueue
     stop_load_enqueue_thread = HiCacheController.stop_load_enqueue_thread
+    # Borrowed as a plain function, so it needs its staticmethod back.
+    _no_load_ack_error = staticmethod(HiCacheController._no_load_ack_error)
     pop_load_ack = HiCacheController.pop_load_ack
     num_unreaped_load_bursts = HiCacheController.num_unreaped_load_bursts
     start_loading = HiCacheController.start_loading
@@ -341,6 +343,21 @@ class AsyncLoadEnqueueTestBase(CustomTestCase):
 
     def entries(self, kind):
         return [entry for entry in self.log if entry[0] == kind]
+
+    def consumer_outcome(self, controller, producer_id):
+        """Wait for the burst's last layer the way a forward does, on another
+        thread. Returns the event set when the wait returns or raises, and the
+        list the exception is recorded in."""
+        controller.layer_done_counter.set_consumer(producer_id)
+        errors = []
+
+        def consume():
+            try:
+                controller.layer_done_counter.wait_until(self.layer_num - 1)
+            except Exception as e:
+                errors.append(e)
+
+        return self.run_in_thread(consume), errors
 
     def run_in_thread(self, fn):
         """Start fn on a thread; the returned event is set once it returns."""
@@ -622,13 +639,13 @@ class TestLoaderFailure(AsyncLoadEnqueueTestBase):
 
         self.assertIn("81", "\n".join(logs.output))
         self.assertIs(controller.load_enqueue_error, controller.mem_pool_host.failure)
-        controller.layer_done_counter.set_consumer(producer_id)
-        waited = self.run_in_thread(
-            lambda: controller.layer_done_counter.wait_until(self.layer_num - 1)
-        )
+        # The consumer neither blocks nor reads: it raises on its own thread,
+        # before the KV this burst never copied can reach a forward.
+        waited, errors = self.consumer_outcome(controller, producer_id)
         self.assertTrue(
             waited.wait(TIMEOUT), "a failed burst left its consumer blocked"
         )
+        self.assertIs(errors[0].__cause__, controller.mem_pool_host.failure)
         self.assertEqual([ack.node_ids for ack in controller.ack_load_queue], [[81]])
         self.assertEqual(controller.ack_load_queue[0].num_tokens, 0)
         self.assertIs(
@@ -676,21 +693,47 @@ class TestLoaderFailure(AsyncLoadEnqueueTestBase):
 
         self.assertIn("84", "\n".join(logs.output))
         self.assertIs(controller.load_enqueue_error, broken)
-        controller.layer_done_counter.set_consumer(producer_id)
-        waited = self.run_in_thread(
-            lambda: controller.layer_done_counter.wait_until(self.layer_num - 1)
-        )
+        waited, errors = self.consumer_outcome(controller, producer_id)
         self.assertTrue(
             waited.wait(TIMEOUT), "a poisoned burst left its consumer blocked"
         )
+        self.assertIs(errors[0].__cause__, broken)
         slot = controller.layer_done_counter.events[producer_id]
         self.assertTrue(slot.is_enqueue_done())
+        # A captured graph binds the slot's raw events instead of waiting per
+        # layer; the bind has to raise too.
+        with self.assertRaises(RuntimeError) as bound:
+            slot.raise_if_failed()
+        self.assertIs(bound.exception.__cause__, broken)
         ack = controller.ack_load_queue[0]
         self.assertIs(ack.error, broken)
         self.assertTrue(ack.finish_event.query())
         with self.assertRaises(RuntimeError) as caught:
             controller.pop_load_ack()
         self.assertIs(caught.exception.__cause__, broken)
+
+    def test_the_slot_rotation_clears_the_failure(self):
+        # A failed burst poisons its slot, not the slot's next tenant: the
+        # rotation comes back to it and that burst waits and reads normally.
+        controller = self.make_controller(async_enabled=True)
+        controller.mem_pool_host.fail_at_layer = 0
+        self.queue_burst(controller, node_id=85)
+        with self.assertLogs(cache_controller.logger, level="ERROR"):
+            failed_id = controller.start_loading()
+            controller._drain_load_enqueue()
+
+        controller.mem_pool_host.fail_at_layer = None
+        counter = controller.layer_done_counter
+        for node_id in (86, 87, 88):
+            self.queue_burst(controller, node_id=node_id)
+            producer_id = controller.start_loading()
+            controller._drain_load_enqueue()
+        self.assertEqual(producer_id, failed_id, "the rotation did not come back")
+
+        waited, errors = self.consumer_outcome(controller, producer_id)
+        self.assertTrue(waited.wait(TIMEOUT))
+        self.assertEqual(errors, [])
+        counter.events[producer_id].raise_if_failed()
 
 
 class TestPopLoadAck(AsyncLoadEnqueueTestBase):
@@ -837,10 +880,37 @@ class TestEngineSharedByTwoThreads(AsyncLoadEnqueueTestBase):
         entered = {entry[1] for entry in self.entries("stream_enter")}
         self.assertEqual(entered, {engine.index_stream, engine.host_to_device_stream})
 
+    def test_an_unarmed_engine_does_not_serialize_submissions(self):
+        # With the gate off the scheduler thread is the only submitter on the
+        # engine's own stream, so the submit lock is never armed and a
+        # restore pays nothing for it.
+        engine = L2TransferEngine("direct")
+        first = self._transfer()
+        first.host_pool.gate = threading.Event()
+        self.addCleanup(first.host_pool.gate.set)
+        self.run_in_thread(
+            lambda: engine.submit_host_to_device(
+                [first], transfer_layer_id_max=self.layer_num
+            )
+        )
+        second = self.run_in_thread(
+            lambda: engine.submit_host_to_device(
+                [self._transfer()], transfer_layer_id_max=self.layer_num
+            )
+        )
+        self.assertTrue(second.wait(TIMEOUT), "an unarmed submit lock serialized")
+
+    def test_the_loader_thread_arms_the_submit_lock(self):
+        inline = self.make_controller(async_enabled=False)
+        self.assertFalse(inline.l2_transfer_engine._own_h2d_concurrent_submitters)
+        loader = self.make_controller(async_enabled=True)
+        self.assertTrue(loader.l2_transfer_engine._own_h2d_concurrent_submitters)
+
     def test_own_stream_submissions_do_not_overlap(self):
         # A host layout keeps the last released finish event per stream, so two
         # threads must release in the order they recorded on it.
         engine = L2TransferEngine("direct")
+        engine.expect_concurrent_host_to_device_submitters()
         first = self._transfer()
         first.host_pool.gate = threading.Event()
         self.run_in_thread(

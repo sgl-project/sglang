@@ -111,6 +111,22 @@ class LayerLoadingEvent:
         self._enqueue_done = threading.Event() if async_enqueue else None
         if self._enqueue_done is not None:
             self._enqueue_done.set()
+        # Set when this burst's enqueue failed. Its layers are released so no
+        # consumer hangs, but the KV they stand for was never copied, so every
+        # consumer raises on it instead of reading those rows.
+        self._failure: Optional[BaseException] = None
+
+    def fail(self, exc: BaseException):
+        """Mark this burst's KV invalid. Call before releasing its waiters."""
+        self._failure = exc
+
+    def raise_if_failed(self):
+        """Stop a consumer that is about to read this burst's rows."""
+        if self._failure is not None:
+            raise RuntimeError(
+                "HiCache load-back burst failed to enqueue; the KV it should "
+                "have restored was never copied and must not be read."
+            ) from self._failure
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
@@ -128,6 +144,10 @@ class LayerLoadingEvent:
                     layer_index,
                     _QUEUED_LAYER_WARN_SECONDS,
                 )
+        # The forward asks for this layer's KV next: a failed burst must stop
+        # it here, on its own thread, before the read. Raising kills the worker
+        # the way the inline path does when the submission raises.
+        self.raise_if_failed()
         device_module.current_stream().wait_event(self.load_events[layer_index])
 
     def release_waiters(self):
@@ -138,6 +158,7 @@ class LayerLoadingEvent:
                 recorded.set()
 
     def rearm(self):
+        self._failure = None
         if self._recorded is None:
             return
         for recorded in self._recorded:
@@ -148,6 +169,9 @@ class LayerLoadingEvent:
         return self._enqueue_done is None or self._enqueue_done.is_set()
 
     def wait_enqueue_done(self):
+        """Wait until the slot's burst is submitted. A failed burst counts as
+        submitted: a producer reusing the slot rearms it, while a consumer
+        binding its events calls raise_if_failed() before reading them."""
         if self._enqueue_done is not None:
             self._enqueue_done.wait()
 
@@ -1254,6 +1278,9 @@ class HiCacheController:
         )
         if not self.async_load_enqueue:
             return
+        # The loader submits on the engine's host-to-device stream beside the
+        # scheduler thread: its submissions have to be serialized from here on.
+        self.l2_transfer_engine.expect_concurrent_host_to_device_submitters()
         # A new thread starts on device 0, not on this rank's device.
         self.load_enqueue_device_index = device_module.current_device()
         self.load_enqueue_queue = Queue()
@@ -1324,10 +1351,13 @@ class HiCacheController:
     def _abort_load_burst(
         self, *, op: CacheOperation, producer_event: LayerLoadingEvent, exc: Exception
     ) -> HiCacheAck:
-        # A forward may already wait on this burst's layers and nothing can
-        # interrupt it, and acks are popped in order: complete every layer and
-        # still publish an ack, so neither can hang. The ack carries the error
-        # and pop_load_ack raises it on reap, before the nodes read as loaded.
+        # Mark the burst failed before anything is released: a consumer that
+        # wakes on a layer of it raises instead of reading rows this burst
+        # never copied. Completing the layers and publishing an ack anyway
+        # keeps a consumer that does not wait through LayerLoadingEvent, and
+        # the in-order ack reaping, from hanging; the ack carries the error so
+        # pop_load_ack raises before the nodes read as loaded.
+        producer_event.fail(exc)
         self.load_enqueue_error = exc
         logger.error(
             "HiCache async load enqueue failed for node_ids=%s; the KV of these "
@@ -1357,11 +1387,11 @@ class HiCacheController:
     ) -> HiCacheAck:
         """_abort_load_burst needs the device to accept one more round of
         event records; when even that fails, release the burst from the CPU
-        alone. Waiters wake on their CPU flags, and their wait_event on the
-        unrecorded layer events is a no-op; the stub ack reads as complete, so
-        it is reaped promptly and pop_load_ack raises on it before
-        loading_check can mark the nodes loaded. No device call here, so this
-        cannot fail again."""
+        alone. Waiters wake on their CPU flags and raise on the burst's
+        failure; the stub ack reads as complete, so it is reaped promptly and
+        pop_load_ack raises on it before loading_check can mark the nodes
+        loaded. No device call here, so this cannot fail again."""
+        producer_event.fail(exc)
         self.load_enqueue_error = exc
         logger.error(
             "HiCache async load abort failed for node_ids=%s; releasing the "
@@ -1396,27 +1426,38 @@ class HiCacheController:
         self.load_enqueue_thread = None
         self.load_enqueue_queue = None
 
+    @staticmethod
+    def _no_load_ack_error() -> RuntimeError:
+        return RuntimeError(
+            "HiCache pop_load_ack: no load ack is published or queued on this "
+            "rank; the agreed finish count is ahead of this rank's bursts."
+        )
+
     def pop_load_ack(self) -> HiCacheAck:
         """Pop the next load ack to reap. The reaped count is agreed across
         ranks before any rank pops, but this rank's loader thread may not have
         appended the matching ack yet: wait for it. Raises when that burst
         failed, before loading_check can mark its nodes loaded: their KV is
         invalid and must not serve a later hit."""
-        with self._load_ack_appended:
-            while not self.ack_load_queue:
-                if self._queued_load_bursts == 0:
-                    raise RuntimeError(
-                        "HiCache pop_load_ack: no load ack is published or "
-                        "queued on this rank; the agreed finish count is "
-                        "ahead of this rank's bursts."
-                    )
-                if not self._load_ack_appended.wait(_QUEUED_LAYER_WARN_SECONDS):
-                    logger.error(
-                        "HiCache load ack is still not appended after %.0fs; "
-                        "the loader thread may be stuck.",
-                        _QUEUED_LAYER_WARN_SECONDS,
-                    )
+        if self.load_enqueue_thread is None:
+            # No loader thread: start_loading appended the ack on this thread,
+            # so an agreed count is already published here. Nothing else
+            # touches the queue, so take neither the lock nor the wait.
+            if not self.ack_load_queue:
+                raise self._no_load_ack_error()
             ack = self.ack_load_queue.pop(0)
+        else:
+            with self._load_ack_appended:
+                while not self.ack_load_queue:
+                    if self._queued_load_bursts == 0:
+                        raise self._no_load_ack_error()
+                    if not self._load_ack_appended.wait(_QUEUED_LAYER_WARN_SECONDS):
+                        logger.error(
+                            "HiCache load ack is still not appended after %.0fs; "
+                            "the loader thread may be stuck.",
+                            _QUEUED_LAYER_WARN_SECONDS,
+                        )
+                ack = self.ack_load_queue.pop(0)
         if ack.error is not None:
             raise RuntimeError(
                 f"HiCache load-back burst for node_ids={ack.node_ids} failed "
