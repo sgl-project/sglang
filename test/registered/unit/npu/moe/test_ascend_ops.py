@@ -532,13 +532,13 @@ class _OpRecorder(TorchDispatchMode):
 
 class TestMegaMoEFastPrepare(CustomTestCase):
     def setUp(self):
-        from sglang.srt.hardware_backend.npu.moe import mega_moe, routing_utils
+        from sglang.srt.hardware_backend.npu.moe import mega_moe, routing_metadata
 
         self.mega_mod = mega_moe
-        self.routing = routing_utils
+        self.routing = routing_metadata
         mega_moe._STATIC_ACTIVE_MASKS.clear()
-        routing_utils._row_indices.cache_clear()
-        routing_utils.get_padding_expert_ids.cache_clear()
+        routing_metadata._row_indices.cache_clear()
+        routing_metadata.get_padding_expert_ids.cache_clear()
 
     def _run_layers(
         self,

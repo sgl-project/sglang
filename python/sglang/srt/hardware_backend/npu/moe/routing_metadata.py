@@ -1,4 +1,4 @@
-"""Shared AscendOps routing masks and padding expert IDs."""
+"""Routing metadata shared by MegaGate and MegaMoE on NPU."""
 
 from __future__ import annotations
 

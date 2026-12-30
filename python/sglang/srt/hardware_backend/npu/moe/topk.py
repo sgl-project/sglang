@@ -9,7 +9,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
-from sglang.srt.hardware_backend.npu.moe.routing_utils import (
+from sglang.srt.hardware_backend.npu.moe.routing_metadata import (
     get_active_mask,
     get_image_mask,
     get_padding_expert_ids,

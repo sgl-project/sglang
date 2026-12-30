@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.hardware_backend.npu.moe.routing_utils import (
+from sglang.srt.hardware_backend.npu.moe.routing_metadata import (
     get_active_mask,
     get_num_token_non_padded,
     get_padding_expert_ids,
