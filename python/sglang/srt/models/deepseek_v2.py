@@ -1263,12 +1263,12 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
+        use_vision_topk = (
+            self.gate.e_score_correction_bias_vl is not None and not self.is_hash
+        )
+        if use_vision_topk and _is_hip:
+            use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
-            use_vision_topk = (
-                self.gate.e_score_correction_bias_vl is not None and not self.is_hash
-            )
-            if use_vision_topk and _is_hip:
-                use_vision_topk = _hip_moe.batch_has_images(forward_batch)
             if not skip_shared_experts and self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
