@@ -494,11 +494,10 @@ async def async_request_openai_completions(
             "best_of": 1,
             "max_tokens": request_func_input.output_len,
             "stream": not args.disable_stream,
+            "temperature": args.temperature,
         }
-
-        # Add temperature default only if not specified in extra_request_body
-        if "temperature" not in request_func_input.extra_request_body:
-            payload["temperature"] = 0.0
+        if args.top_p < 1.0:
+            payload["top_p"] = args.top_p
 
         # Add ignore_eos default only if not specified in extra_request_body
         if "ignore_eos" not in request_func_input.extra_request_body:
@@ -675,11 +674,10 @@ async def async_request_openai_chat_completions(
             "messages": messages,
             "max_completion_tokens": request_func_input.output_len,
             "stream": not args.disable_stream,
+            "temperature": args.temperature,
         }
-
-        # Add temperature default only if not specified in extra_request_body
-        if "temperature" not in request_func_input.extra_request_body:
-            payload["temperature"] = 0.0
+        if args.top_p < 1.0:
+            payload["top_p"] = args.top_p
 
         # Add ignore_eos default only if not specified in extra_request_body
         # Default to False for more realistic behavior (respect EOS tokens)
