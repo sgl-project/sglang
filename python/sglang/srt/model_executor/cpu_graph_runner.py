@@ -844,24 +844,13 @@ def register_fake_ops(tp_size: int):
         v_input = k_input.narrow(-1, 0, kv_lora_rank)
         return q_input, k_input, v_input
 
-    def get_n_size(mat2, is_vnni):
-        tile_n = 16
-        if mat2.dtype == torch.float32:
-            return mat2.shape[1]
-        if not is_vnni and mat2.dim() == 2 and mat2.shape[0] < tile_n:
-            return mat2.shape[1]
-        return mat2.shape[0]
-
     @register_cpu_compile_fake("weight_packed_linear")
-    def _(mat1, mat2, bias, is_vnni):
-        N = get_n_size(mat2, is_vnni)
-        # The non-FMA kernel flattens leading dimensions for GEMM and restores
-        # them before returning. The FP32/FMA path only accepts a 2D mat1.
-        output_shape = (
-            list(mat1.shape) if mat2.dtype != torch.float32 else [mat1.shape[0], N]
+    def _(mat1, mat2, bias, is_vnni, out_dtype=None):
+        output_shape = list(mat1.shape)
+        output_shape[-1] = mat2.shape[0]
+        return mat1.new_empty(
+            output_shape, dtype=out_dtype if out_dtype is not None else mat1.dtype
         )
-        output_shape[-1] = N
-        return mat1.new_empty(output_shape)
 
     @register_cpu_compile_fake("per_token_quant_int8_cpu")
     def _(input):

@@ -685,6 +685,7 @@ class MoEGate(nn.Module):
                 self.weight,
                 None,  # bias
                 True,  # is_vnni
+                torch.float32,
             )
 
         if get_exec().deterministic.enable_deterministic_inference:

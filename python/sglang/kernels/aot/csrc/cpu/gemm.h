@@ -404,6 +404,13 @@ inline void brgemm_with_post_op(
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
+at::Tensor weight_packed_linear(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    const std::optional<at::Tensor>& bias,
+    bool is_vnni,
+    std::optional<at::ScalarType> out_dtype = std::nullopt);
+
 // pack mxfp4 e8m0 scales for w4a16
 at::Tensor convert_scale_packed(at::Tensor& scale);
 

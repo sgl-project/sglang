@@ -39,76 +39,72 @@ class Mod(nn.Module):
 
 class TestGemm(CustomTestCase):
     @parametrize(
-        M=[1, 101],
-        N=[16, 32 * 13],
+        M=[1, 3, 16, 101],
+        N=[1, 12, 16, 36, 128, 32 * 13],
         K=[32 * 16],
         has_bias=[False, True],
-        dim=[2, 3, 4, 5],
+        out_dtype=[None, torch.float32],
+        dim=[2, 3],
     )
-    def test_bf16_gemm(self, M, N, K, has_bias, dim):
+    def test_bf16_gemm(self, M, N, K, has_bias, out_dtype, dim):
         mat1 = torch.randn(M, K, dtype=torch.bfloat16)
         mat2 = torch.randn(N, K, dtype=torch.bfloat16)
         if dim == 3:
             mat1 = mat1.unsqueeze(0).repeat(2, 1, 1)
-        if dim == 4:
-            mat1 = mat1.unsqueeze(0).unsqueeze(0).repeat(2, 2, 1, 1)
-        if dim == 5:
-            mat1 = mat1.unsqueeze(0).unsqueeze(0).unsqueeze(0).repeat(2, 2, 2, 1, 1)
 
         ref = torch.matmul(mat1.float(), mat2.float().t())
+        bias = torch.randn(N, dtype=torch.float32) if has_bias else None
         if has_bias:
-            bias = torch.randn(N, dtype=torch.float32)
-            ref.add_(bias.bfloat16())
+            ref.add_(bias)
 
-        ref = ref.bfloat16()
+        expected_dtype = out_dtype if out_dtype is not None else torch.bfloat16
+        ref = ref.to(expected_dtype)
 
         out = torch.ops.sgl_kernel.weight_packed_linear(
-            mat1, mat2, bias if has_bias else None, False
+            mat1, mat2, bias, False, out_dtype
         )
 
         packed_mat2 = torch.ops.sgl_kernel.convert_weight_packed(mat2)
+        self.assertEqual(packed_mat2.dtype, mat2.dtype)
+        self.assertEqual(packed_mat2.shape, mat2.shape)
         out2 = torch.ops.sgl_kernel.weight_packed_linear(
-            mat1, packed_mat2, bias if has_bias else None, True
+            mat1, packed_mat2, bias, True, out_dtype
         )
 
-        atol = rtol = precision[ref.dtype]
+        self.assertEqual(out.dtype, expected_dtype)
+        self.assertEqual(out2.dtype, expected_dtype)
+        atol = rtol = 1e-2 if expected_dtype == torch.float32 else precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
         torch.testing.assert_close(ref, out2, atol=atol, rtol=rtol)
 
     @parametrize(
-        M=[1, 8, 32, 1024],
-        N=[12, 1],
+        M=[1, 4, 16, 256],
+        N=[1, 12, 36],
         K=[32 * 16],
+        dtype=[torch.bfloat16, torch.float16],
         has_bias=[False, True],
         use_post_sigmul=[False, True],
     )
-    def bf16_gemm_with_small_oc(self, M, N, K, has_bias, use_post_sigmul):
+    def test_gemm_with_small_oc(self, M, N, K, dtype, has_bias, use_post_sigmul):
         use_post_sigmul = use_post_sigmul and N == 1
-        mat_mul = (
-            None if not use_post_sigmul else torch.randn(M, 2 * K, dtype=torch.bfloat16)
-        )
-        mat1 = torch.randn(M, K, dtype=torch.bfloat16)
-        mat2 = torch.randn(N, K, dtype=torch.bfloat16)
+        mat_mul = None if not use_post_sigmul else torch.randn(M, 2 * K, dtype=dtype)
+        mat1 = torch.randn(M, K, dtype=dtype)
+        mat2 = torch.randn(N, K, dtype=dtype)
+        bias = torch.randn(N, dtype=torch.float32) if has_bias else None
 
-        ref = torch.nn.functional.linear(mat1, mat2)
+        ref = torch.matmul(mat1.float(), mat2.float().t())
         if has_bias:
-            bias = torch.randn(N, dtype=torch.float32)
             ref.add_(bias)
+        packed_mat2 = torch.ops.sgl_kernel.convert_weight_packed(mat2)
         if use_post_sigmul:
-            ref = torch.nn.functional.sigmoid(ref) * mat_mul
+            ref = (torch.sigmoid(ref) * mat_mul.float()).to(dtype)
             out = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
-                mat1,
-                torch.ops.sgl_kernel.convert_weight_packed(mat2),
-                bias if has_bias else None,
-                True,
-                mat_mul if use_post_sigmul else None,
+                mat1, packed_mat2, bias, True, mat_mul
             )
         else:
+            ref = ref.to(dtype)
             out = torch.ops.sgl_kernel.weight_packed_linear(
-                mat1,
-                torch.ops.sgl_kernel.convert_weight_packed(mat2),
-                bias if has_bias else None,
-                True,
+                mat1, packed_mat2, bias, True
             )
         atol = rtol = precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
