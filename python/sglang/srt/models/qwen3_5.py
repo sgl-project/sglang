@@ -2157,7 +2157,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                 residual = hidden_states
                 hidden_states = input_norm(hidden_states)
             else:
-                hidden_states, residual = input_norm(hidden_states, residual)
+                hidden_states, residual = input_norm(hidden_states, residual, None)
             if is_linear:
                 hidden_states = layer.linear_attn(hidden_states, forward_batch)
             else:

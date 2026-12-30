@@ -105,22 +105,34 @@ def test_qwen3_5_plain_eager_eligibility_and_dynamic_fallbacks():
     assert model._uses_plain_eager_layers(fb_extend, None) is True
 
     # Forward hooks on individual norms keep the plain-eager loop active and
-    # preserve the 3-arg (x, residual, None) hook tuple via plain_cuda_norm().
-    for norm_mod, plan_norm in (
-        (model.layers[0].input_layernorm, model._plain_eager_plan[0][0][2]),
-        (model.layers[0].post_attention_layernorm, model._plain_eager_plan[0][0][3]),
-        (model.norm, model._plain_eager_plan[1]),
+    # preserve each call site's exact argument count via plain_cuda_norm():
+    # (x, residual, None) on later input_layernorms, (x, residual) on
+    # post_attention_layernorm and model.norm.
+    x_probe = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
+    r_probe = torch.randn_like(x_probe)
+    for norm_mod, plan_norm, call_args, expected_len in (
+        (
+            model.layers[1].input_layernorm,
+            model._plain_eager_plan[0][1][2],
+            (x_probe, r_probe, None),
+            3,
+        ),
+        (
+            model.layers[0].post_attention_layernorm,
+            model._plain_eager_plan[0][0][3],
+            (x_probe, r_probe),
+            2,
+        ),
+        (model.norm, model._plain_eager_plan[1], (x_probe, r_probe), 2),
     ):
         seen = []
         handle = norm_mod.register_forward_hook(lambda _m, inp, _out: seen.append(inp))
         try:
             assert model._uses_plain_eager_layers(fb_extend, None) is True
-            x_probe = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
-            r_probe = torch.randn_like(x_probe)
-            plan_norm(x_probe, r_probe)
+            plan_norm(*call_args)
         finally:
             handle.remove()
-        assert len(seen) == 1 and len(seen[0]) == 3 and seen[0][2] is None
+        assert len(seen) == 1 and len(seen[0]) == expected_len
 
     # Instance-patched layer.forward must disable plain-eager dynamically.
     orig_fwd = model.layers[0].forward

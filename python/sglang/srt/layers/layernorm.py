@@ -221,11 +221,7 @@ if _is_cuda:
         return launch
 
     def _gemma_fused_add_rmsnorm(x, residual, weight, eps):
-        if (
-            _flashinfer_norm is not None
-            and not _flashinfer_norm._USE_CUDA_NORM
-            and x.is_cuda
-        ):
+        if x.is_cuda:
             index = x.device.index
             launch = _fast_gemma_fused_add_rmsnorm_by_device.get(index, _UNSET)
             if launch is _UNSET:
@@ -250,11 +246,7 @@ if _is_cuda:
         return gemma_fused_add_rmsnorm(x, residual, weight, eps)
 
     def _gemma_rmsnorm(x, weight, eps):
-        if (
-            _flashinfer_norm is not None
-            and not _flashinfer_norm._USE_CUDA_NORM
-            and x.is_cuda
-        ):
+        if x.is_cuda:
             index = x.device.index
             launch = _fast_gemma_rmsnorm_by_device.get(index, _UNSET)
             if launch is _UNSET:
@@ -279,12 +271,6 @@ else:
 
     def _jit_rmsnorm_family_available(hidden_size: int) -> bool:
         return False
-
-    def _gemma_fused_add_rmsnorm(x, residual, weight, eps):
-        return gemma_fused_add_rmsnorm(x, residual, weight, eps)
-
-    def _gemma_rmsnorm(x, weight, eps):
-        return gemma_rmsnorm(x, weight, eps)
 
 
 logger = logging.getLogger(__name__)
@@ -1452,10 +1438,13 @@ class GemmaRMSNorm(BaseFusedOp):
         def run(
             x: torch.Tensor,
             residual: Optional[torch.Tensor] = None,
-            post_residual_addition: Optional[torch.Tensor] = None,
+            post_residual_addition: Optional[torch.Tensor] = _UNSET,
         ):
             if (
-                post_residual_addition is not None
+                (
+                    post_residual_addition is not _UNSET
+                    and post_residual_addition is not None
+                )
                 or self._forward_pre_hooks
                 or self._forward_hooks
                 or nn_module._global_forward_pre_hooks
@@ -1468,9 +1457,11 @@ class GemmaRMSNorm(BaseFusedOp):
                 or x.dim() != 2
                 or x.numel() == 0
             ):
-                if residual is None:
-                    return self(x)
-                return self(x, residual, post_residual_addition)
+                if post_residual_addition is not _UNSET:
+                    return self(x, residual, post_residual_addition)
+                if residual is not None:
+                    return self(x, residual)
+                return self(x)
             if residual is None:
                 if _flashinfer_norm is None or _flashinfer_norm._USE_CUDA_NORM:
                     return gemma_rmsnorm(x, self.weight.data, self.variance_epsilon)
