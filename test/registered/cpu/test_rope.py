@@ -6,6 +6,7 @@ import torch
 from sglang.srt.layers.rotary_embedding import (
     MRotaryEmbedding,
     RotaryEmbedding,
+    get_rope_wrapper,
 )
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
@@ -166,6 +167,26 @@ class TestROPE(CustomTestCase):
                 atol = rtol = precision[q_pe.dtype]
                 torch.testing.assert_close(q_pe, q_pe_clone, atol=atol, rtol=rtol)
                 torch.testing.assert_close(k_pe, k_pe_clone, atol=atol, rtol=rtol)
+
+    def test_mla_rope_without_scaling(self):
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+        rope = get_rope_wrapper(
+            64,
+            rotary_dim=64,
+            max_position=1024,
+            base=10000,
+            is_neox_style=False,
+            rope_scaling=None,
+            dtype=torch.bfloat16,
+            device="cpu",
+        )
+        positions = torch.randint(0, 1024, (128,))
+        q = torch.randn(128, 16, 64, dtype=torch.bfloat16)
+        k = torch.randn(128, 1, 64, dtype=torch.bfloat16)
+        expected = rope.forward_native(positions, q, k)
+        actual = rope(positions, q, k)
+        atol = rtol = precision[torch.bfloat16]
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
 
     def test_origin_rope(self):
         def single_test(

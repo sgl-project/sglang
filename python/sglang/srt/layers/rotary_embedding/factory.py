@@ -414,7 +414,7 @@ def get_rope_wrapper(
     partial_rotary_factor: float = 1.0,
     device: Optional[str] = None,
 ):
-    if device != "cpu":
+    if device != "cpu" or rope_scaling is None:
         use_aiter_rope = _use_aiter and not _keeps_sglang_rope_modules()
         wrapper = aiter_get_rope if use_aiter_rope else get_rope
         return wrapper(
