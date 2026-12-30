@@ -1,4 +1,5 @@
-"""Low-M BF16 GEMVs for NVIDIA SM120/SM121 (RTX PRO 6000, RTX 5090, DGX Spark GB10).
+"""Low-M BF16 GEMVs for NVIDIA SM120/SM121 (RTX PRO 6000, RTX 5090, DGX Spark GB10);
+sm12x_bf16_gemv also serves SM86 (RTX 3080, A10).
 
 b12x_bf16_gemv runs FlashInfer's b12x SIMT GEMV with one row per tile and no bias.
 sm12x_bf16_gemv streams the weights through a Triton kernel, one CTA per 32 output
@@ -115,6 +116,27 @@ def use_sm12x_bf16_gemv(
                 and bias.stride(0) == 1
             )
         )
+    )
+
+
+def use_sm86_bf16_gemv(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
+) -> bool:
+    """The operands of use_sm12x_bf16_gemv that sm12x_bf16_gemv also takes on SM86.
+    On RTX 3080 and A10 it needs 0.60-0.99x cuBLAS's time on them."""
+    if not use_sm12x_bf16_gemv(x, weight, bias):
+        return False
+    n, k = weight.shape
+    rows = x.numel() // k
+    # Just above 2 and 4 CTAs per SM the last wave is uneven; cuBLAS is up to 1.1x faster.
+    ctas_per_sm = n / (_BN * current_arch().num_sms)
+    return (
+        rows <= 16
+        and n <= 32768
+        # At one row cuBLAS is up to 1.2x faster on some other sizes.
+        and n % 64 == k % 64 == 0
+        and (2304 <= k <= 8192 if rows == 1 else 2048 <= k <= 17408)
+        and (ctas_per_sm <= 2 or 2.7 <= ctas_per_sm <= 4 or ctas_per_sm >= 5.25)
     )
 
 

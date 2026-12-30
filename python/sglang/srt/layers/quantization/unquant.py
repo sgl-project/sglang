@@ -626,18 +626,22 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
     _sm12x_bf16_gemv = _use_sm12x_bf16_gemv = _b12x_bf16_gemv = None
     if (
         backend.is_auto()
-        and get_platform().is_sm120
+        and (get_platform().is_sm120 or get_platform().device_sm == 86)
         and not get_exec().deterministic.enable_deterministic_inference
     ):
         from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
             b12x_bf16_gemv,
             sm12x_bf16_gemv,
             use_sm12x_bf16_gemv,
+            use_sm86_bf16_gemv,
         )
 
         _sm12x_bf16_gemv = sm12x_bf16_gemv
-        _use_sm12x_bf16_gemv = use_sm12x_bf16_gemv
-        _b12x_bf16_gemv = b12x_bf16_gemv
+        if get_platform().is_sm120:
+            _use_sm12x_bf16_gemv = use_sm12x_bf16_gemv
+            _b12x_bf16_gemv = b12x_bf16_gemv
+        else:
+            _use_sm12x_bf16_gemv = use_sm86_bf16_gemv
 
     # Qwen models on SM120: one request's rows are one decode token, or its
     # speculative verify tokens.
@@ -957,8 +961,10 @@ def _sm12x_bf16_gemv_writes(
 def sm12x_fp32_lm_head_applies(
     x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor]
 ) -> bool:
-    return _sm12x_bf16_gemv_eligible(x, weight) and (
-        out is None or _sm12x_bf16_gemv_writes(out, x, weight, torch.float32)
+    return (
+        _b12x_bf16_gemv is not None
+        and _sm12x_bf16_gemv_eligible(x, weight)
+        and (out is None or _sm12x_bf16_gemv_writes(out, x, weight, torch.float32))
     )
 
 
