@@ -87,6 +87,7 @@ def _supports_dspark_commit(attn, first):
         return False
 
     scale = getattr(w, "weight_scale_inv", None)
+    gamma = attn.kv_norm.weight
     width = first.hidden_size
     return (
         attn.freqs_cis is first.freqs_cis
@@ -95,12 +96,15 @@ def _supports_dspark_commit(attn, first):
         and scale is not None
         and scale.shape == (width // 64, 512, 2)
         and scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
-        and attn.kv_norm.weight.dtype == torch.bfloat16
+        and gamma.shape == (512,)
+        and gamma.dtype == torch.bfloat16
+        and w.weight.device == scale.device == gamma.device == first.wkv.weight.device
     )
 
 
 @torch.inference_mode()
 def prepare_dspark_commit_kv(draft):
+    """Pack compatible MXFP8 stages only after loader postprocessing succeeds."""
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import uses_draft_swa_ring
 
     packed = getattr(draft, "_dspark_commit", None)
@@ -128,15 +132,34 @@ def prepare_dspark_commit_kv(draft):
         weight = scale = gamma = None
     else:
         op, weight, scale, gamma = packed
+        if len(attns) != 3 or not all(
+            _supports_dspark_commit(a, attns[0]) for a in attns
+        ):
+            raise ValueError("Incompatible DSpark KV weights after reload")
 
-    # Reuse the storage captured by the graph on weight updates.
     weights = [a.wkv.weight.t().view(torch.uint8) for a in attns]
     scales = [a.wkv.weight_scale_inv.transpose(0, 1).view(torch.uint8) for a in attns]
+    gammas = [a.kv_norm.weight for a in attns]
+    if packed is not None:
+        # Resizing an out= tensor can invalidate its captured graph address.
+        for name, dst, part in (
+            ("WKV", weight, weights[0]),
+            ("scale", scale, scales[0]),
+            ("gamma", gamma, gammas[0].unsqueeze(0)),
+        ):
+            if (
+                dst.shape != (3 * part.shape[0], *part.shape[1:])
+                or dst.dtype != part.dtype
+                or dst.device != part.device
+            ):
+                raise ValueError(
+                    f"DSpark KV reload would change the captured {name} layout"
+                )
     draft._dspark_commit = (
         op,
         torch.cat(weights, out=weight),
         torch.cat(scales, out=scale),
-        torch.stack([a.kv_norm.weight for a in attns], out=gamma),
+        torch.stack(gammas, out=gamma),
     )
 
 
