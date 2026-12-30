@@ -50,6 +50,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
 from sglang.srt.multimodal.media_budget import MAX_DECODED_BYTES, check_decoded_bytes
+from sglang.srt.utils.media_collectives import gather_values
 
 MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE = 32
@@ -142,8 +143,9 @@ def minimax_h3_resolve_reference_image_shape(
     All modes preserve the reference display ratio and round both dimensions
     independently to the nearest 32px grid. ``match`` follows the target canvas
     pixel area without upscaling a smaller reference, ``max`` only downsizes a
-    reference whose short edge exceeds 2048px (the default), and ``diffusers``
-    always targets a 2048px short edge, including by upscaling.
+    reference whose short edge exceeds 2048px (the default), ``diffusers``
+    always targets a 2048px short edge, including by upscaling, and ``canvas``
+    targets the canvas short edge, including by upscaling.
     """
 
     try:
@@ -193,6 +195,8 @@ def minimax_h3_resolve_reference_image_shape(
         )
     elif mode == "max":
         scale = min(1.0, MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE / short_edge)
+    elif mode == "canvas":
+        scale = min(canvas_width, canvas_height) / short_edge
     else:  # diffusers
         scale = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE / short_edge
 
@@ -206,6 +210,7 @@ def minimax_h3_resolve_reference_image_shape(
         "match": "target_area",
         "max": "short_edge_cap",
         "diffusers": "short_edge",
+        "canvas": "canvas_short_edge",
     }[mode]
     return {
         "geometry": "reference_image_resolved",
@@ -222,7 +227,7 @@ def minimax_h3_resolve_reference_image_shape(
         "size_mode": size_mode,
         "multiple": MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE,
         "rounding": "nearest",
-        "allow_upscale": mode == "diffusers",
+        "allow_upscale": mode in ("diffusers", "canvas"),
         "width": resolved_width,
         "height": resolved_height,
     }
@@ -604,7 +609,7 @@ def _write_reference_video_to_fd(command: list[str], output_fd: int) -> int:
 
 def _all_gather_group_objects(group: Any, value: Any) -> list[Any]:
     values = [None] * group.world_size
-    torch.distributed.all_gather_object(
+    gather_values(
         values,
         value,
         group=group.cpu_group,
