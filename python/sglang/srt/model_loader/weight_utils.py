@@ -2116,7 +2116,6 @@ def runai_safetensors_weights_iterator(
     *,
     exclude_tensor_names: Optional[Collection[str]] = None,
     after_stream_start: Optional[Callable[[], None]] = None,
-    before_close: Optional[Callable[[], None]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     from runai_model_streamer import SafetensorsStreamer
@@ -2146,32 +2145,28 @@ def runai_safetensors_weights_iterator(
         stream_kwargs["exclude_tensor_names"] = exclude_tensor_names
 
     with SafetensorsStreamer() as streamer:
-        try:
-            streamer.stream_files(hf_weights_files, **stream_kwargs)
-            if after_stream_start is not None:
-                after_stream_start()
-            total_tensors = sum(
-                len(tensors_meta)
-                for tensors_meta in streamer.files_to_tensors_metadata.values()
-            )
+        streamer.stream_files(hf_weights_files, **stream_kwargs)
+        if after_stream_start is not None:
+            after_stream_start()
+        total_tensors = sum(
+            len(tensors_meta)
+            for tensors_meta in streamer.files_to_tensors_metadata.values()
+        )
 
-            tensor_iter = tqdm(
-                streamer.get_tensors(),
-                total=total_tensors,
-                desc="Loading safetensors using Runai Model Streamer",
-                bar_format=BAR_FORMAT,
-                disable=not enable_tqdm,
-                mininterval=2,
-            )
+        tensor_iter = tqdm(
+            streamer.get_tensors(),
+            total=total_tensors,
+            desc="Loading safetensors using Runai Model Streamer",
+            bar_format=BAR_FORMAT,
+            disable=not enable_tqdm,
+            mininterval=2,
+        )
 
-            for name, tensor in tensor_iter:
-                setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
-                # Views and detach() share storage but do not inherit tensor attributes.
-                setattr(tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
-                yield name, tensor
-        finally:
-            if before_close is not None:
-                before_close()
+        for name, tensor in tensor_iter:
+            setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
+            # Views and detach() share storage but do not inherit tensor attributes.
+            setattr(tensor.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
+            yield name, tensor
 
 
 def set_runai_streamer_env(load_config: LoadConfig):
