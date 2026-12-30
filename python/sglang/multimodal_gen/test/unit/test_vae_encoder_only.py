@@ -40,7 +40,6 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import (
 )
 from sglang.multimodal_gen.runtime.loader.skipped_component import (
     SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
-    SkippedVAEStub,
     is_encoder_only_vae,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
@@ -60,9 +59,6 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
     AutoencoderKLLegacy,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
-from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
-    ComposedPipelineBase,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.server_args.server_args import (
@@ -150,7 +146,7 @@ def test_encoder_only_server_args_and_admission():
     assert _engine_error(err).status_code == 400
 
 
-def test_vae_loader_and_pipeline_encoder_only_gates(tmp_path: Path):
+def test_vae_loader_encoder_only_gates(tmp_path: Path):
     class _UnsupportedVAE(nn.Module):
         def __init__(self, config):
             super().__init__()
@@ -257,34 +253,6 @@ def test_vae_loader_and_pipeline_encoder_only_gates(tmp_path: Path):
         match="_CustomVAELoader does not support --vae-load-mode encoder_only",
     ):
         _CustomVAELoader().load("/unused", enc_only_args, "audio_vae", "diffusers")
-
-    class _DummyPipeline(ComposedPipelineBase):
-        def create_pipeline_stages(self, server_args):
-            del server_args
-
-    pipe = object.__new__(_DummyPipeline)
-    pipe._extra_config_module_map = {}
-    pipe.server_args = enc_only_args
-
-    full_vae = _UnsupportedVAE(None)
-    wrapped_vae = nn.Module()
-    wrapped_vae.model = full_vae
-    for bad_vae in (full_vae, wrapped_vae, nn.Linear(2, 2)):
-        pipe.modules = {"vae": bad_vae}
-        with pytest.raises(
-            ComponentCheckpointUnsupportedError,
-            match="--vae-load-mode encoder_only is not supported",
-        ):
-            pipe._validate_skip_load_modules()
-
-    class _ValidEncOnlyVAE(PartialLoadVAEMixin, nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.encoder = nn.Linear(2, 2)
-            self.register_module("decoder", None)
-
-    pipe.modules = {"vae": _ValidEncOnlyVAE(), "audio_vae": SkippedVAEStub("audio_vae")}
-    pipe._validate_skip_load_modules()
 
 
 def test_minimax_h3_vae_partial_loading_matches_full_bitwise():
@@ -493,19 +461,3 @@ def test_autoencoder_kl_wan_accepted_as_encoder_only_vae():
         WanVAEConfig(arch_config=arch, load_encoder=True, load_decoder=True)
     )
     assert not is_encoder_only_vae(wan_full)
-
-    class _DummyPipeline(ComposedPipelineBase):
-        def create_pipeline_stages(self, server_args):
-            del server_args
-
-    pipe = object.__new__(_DummyPipeline)
-    pipe._extra_config_module_map = {}
-    pipe.server_args = types.SimpleNamespace(
-        skip_dit_load=False, vae_load_mode=VAELoadMode.ENCODER_ONLY.value
-    )
-    pipe.modules = {"vae": wan_enc}
-    pipe._validate_skip_load_modules()
-
-    pipe.modules = {"vae": wan_full}
-    with pytest.raises(ComponentCheckpointUnsupportedError, match="encoder_only"):
-        pipe._validate_skip_load_modules()

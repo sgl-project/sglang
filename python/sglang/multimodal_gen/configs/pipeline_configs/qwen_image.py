@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, ClassVar
+from typing import Callable
 
 import torch
 import torch.nn.functional as F
@@ -29,9 +29,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 )
 from sglang.multimodal_gen.configs.post_training.denoising_env import (
     register_denoising_env_args,
-)
-from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
-    QwenImageRolloutPipelineMixin,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
@@ -154,17 +151,15 @@ _QWEN_IMAGE_ENV_ARGS = [
     "encoder_hidden_states",
     "encoder_hidden_states_mask",
     "txt_seq_lens",
-    "freqs_cis",
     "img_shapes",
 ]
 
 
 @register_denoising_env_args(_QWEN_IMAGE_ENV_ARGS)
 @dataclass
-class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig):
+class QwenImagePipelineConfig(ImagePipelineConfig):
     """Configuration for the QwenImage pipeline."""
 
-    cond_kwargs_require_dit_module: ClassVar[bool] = True
     should_use_guidance: bool = False
     task_type: ModelTaskType = ModelTaskType.T2I
 

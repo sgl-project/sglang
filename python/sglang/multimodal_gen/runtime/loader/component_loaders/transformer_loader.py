@@ -292,7 +292,7 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             SkippedDiTStub(
                 component_name=component_name,
                 model_cls=model_cls,
-                config=dit_config,
+                config=dit_config.arch_config,
             ),
             0.0,
         )

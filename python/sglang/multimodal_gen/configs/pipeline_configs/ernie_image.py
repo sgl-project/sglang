@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from dataclasses import dataclass, field
-from typing import Callable, ClassVar
+from typing import Callable
 
 import torch
 
@@ -47,7 +47,6 @@ def _unpatchify_latents(latents: torch.Tensor) -> torch.Tensor:
 class ErnieImagePipelineConfig(ImagePipelineConfig):
     """Configuration for the ErnieImage text-to-image pipeline."""
 
-    cond_kwargs_require_dit_module: ClassVar[bool] = True
     should_use_guidance: bool = False
     task_type: ModelTaskType = ModelTaskType.T2I
 

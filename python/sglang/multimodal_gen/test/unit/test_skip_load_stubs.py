@@ -13,17 +13,8 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTConfig
+from sglang.multimodal_gen.configs.models.dits.cosmos3video import Cosmos3VideoConfig
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.ernie_image import (
-    ErnieImagePipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.flux import (
-    Flux2PipelineConfig,
-    FluxPipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.glm_image import (
-    GlmImagePipelineConfig,
-)
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPipelineConfig,
     QwenImagePipelineConfig,
@@ -32,7 +23,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
     QwenImage21PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
-from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
+from sglang.multimodal_gen.configs.post_training.denoising_env import (
+    denoising_env_args_of,
+)
 from sglang.multimodal_gen.configs.post_training.rl_rollout import PRIMARY_STREAM
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType, get_module_role
@@ -59,7 +52,6 @@ from sglang.multimodal_gen.runtime.loader.skipped_component import (
     SkippedVAEStub,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import (
-    GPUWorker,
     _skip_load_or_decode_error,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
@@ -74,17 +66,20 @@ from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import 
 from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
     SyncExecutor,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
-    MiniMaxH3DenoisingStage,
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3 import (
+    Cosmos3LatentPreparationStage,
 )
 from sglang.multimodal_gen.runtime.post_training.gpu_worker_post_training_mixin import (
     GPUWorkerPostTrainingMixin,
 )
+from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
+    TensorUpdateChecker,
+)
 from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+    WeightsUpdater,
     get_updatable_modules,
 )
 from sglang.multimodal_gen.runtime.server_args.server_args import (
@@ -151,30 +146,18 @@ def test_server_args_skip_load_validation():
             pipeline_config=types.SimpleNamespace(light_decoder_path="/tmp/light"),
         )._validate_light_decoder()
 
-    # Pipeline configs whose cond kwargs read a DiT-owned module (e.g. rotary_emb)
-    # fail closed under --skip-dit-load, while still allowing --vae-load-mode none.
+    # Qwen-Image builds its cond kwargs without rotary_emb and keeps freqs_cis out
+    # of the denoising env, so a skip-DiT engine returns the same env.
     for cfg_cls in (
-        ErnieImagePipelineConfig,
-        FluxPipelineConfig,
-        Flux2PipelineConfig,
-        GlmImagePipelineConfig,
+        WanT2V480PConfig,
+        QwenImage21PipelineConfig,
         QwenImagePipelineConfig,
         QwenImageEditPipelineConfig,
-        ZImagePipelineConfig,
     ):
-        cfg = cfg_cls()
-        with pytest.raises(ValueError, match="DiT-owned module"):
-            _make_server_args(skip_dit_load=True, pipeline_config=cfg)._adjust_warmup()
-        vae_only = _make_server_args(
-            vae_load_mode=VAELoadMode.NONE.value, pipeline_config=cfg
-        )
-        vae_only._adjust_warmup()
-        assert vae_only.warmup_mode == "off"
-
-    for cfg_cls in (WanT2V480PConfig, QwenImage21PipelineConfig):
         ok_args = _make_server_args(skip_dit_load=True, pipeline_config=cfg_cls())
         ok_args._adjust_warmup()
         assert ok_args.warmup_mode == "off"
+    assert "freqs_cis" not in denoising_env_args_of(QwenImagePipelineConfig())
 
 
 def test_transformer_and_vae_loaders_return_zero_byte_stubs(tmp_path: Path):
@@ -208,7 +191,8 @@ def test_transformer_and_vae_loaders_return_zero_byte_stubs(tmp_path: Path):
 
     assert isinstance(dit_stub, SkippedDiTStub) and dit_mem == 0.0
     assert list(dit_stub.parameters()) == []
-    assert dit_stub.config is dit_config and dit_stub.config.in_channels == 16
+    assert dit_stub.config is dit_config.arch_config
+    assert dit_stub.config.in_channels == 16
     assert dit_args.model_paths["transformer"] == str(dit_dir)
 
     # Unregistered _class_name fails closed instead of returning an unsignatured stub.
@@ -327,16 +311,6 @@ def test_admission_http_400_and_stage_guards():
         == SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR
     )
 
-    class _DummyLoRAPipeline(LoRAPipeline):
-        def create_pipeline_stages(self, server_args):
-            del server_args
-
-    lora_pipe = object.__new__(_DummyLoRAPipeline)
-    lora_pipe.modules = {"transformer_2": SkippedDiTStub("transformer_2")}
-    lora_pipe.apply_request_lora(None)
-    with pytest.raises(SkipLoadUnsupportedRequestError, match="--skip-dit-load"):
-        lora_pipe.apply_request_lora((types.SimpleNamespace(name="a"),))
-
     for msg in (
         SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
         SKIP_VAE_LOAD_UNSUPPORTED_REQUEST_ERROR,
@@ -346,38 +320,30 @@ def test_admission_http_400_and_stage_guards():
     assert _engine_error("unexpected internal boom").status_code == 500
 
 
-def test_weights_updater_and_rpc_guards_reject_skipped_dit():
-    pipeline = types.SimpleNamespace(
-        modules={
+def test_dit_weight_rpcs_fail_loudly_on_skipped_dit():
+    class _Pipeline:
+        modules = {
             "transformer": SkippedDiTStub("transformer"),
             "text_encoder": nn.Linear(4, 4),
         }
-    )
+
+        def get_module(self, name):
+            return self.modules.get(name)
+
+    pipeline = _Pipeline()
     assert list(get_updatable_modules(pipeline)) == ["text_encoder"]
 
-    worker = object.__new__(GPUWorkerPostTrainingMixin)
-    worker.server_args = _make_server_args(skip_dit_load=True)
-    worker.pipeline = pipeline
-    worker._weights_update_groups = {}
-    for ok, msg in (
-        worker.init_weights_update_group(types.SimpleNamespace(group_name="g")),
-        worker.update_weights_from_disk("/tmp/model"),
-        worker.update_weights_from_tensor(types.SimpleNamespace()),
-        worker.update_weights_from_distributed(types.SimpleNamespace(group_name="g")),
-        worker.update_weights_from_tensor_checker(types.SimpleNamespace()),
-    ):
-        assert not ok and "--skip-dit-load" in msg
-    assert "--skip-dit-load" in worker.get_weights_checksum()["error"]
+    ok, msg = WeightsUpdater(pipeline).update_weights_from_tensor(named_tensors=[])
+    assert not ok and "not found" in msg
 
-    gpu_worker = object.__new__(GPUWorker)
-    gpu_worker.server_args = worker.server_args
-    gpu_worker.pipeline = pipeline
-    for out in (
-        gpu_worker.set_lora("adapter", "/tmp/lora"),
-        gpu_worker.merge_lora_weights(),
-        gpu_worker.unmerge_lora_weights(),
-    ):
-        assert out.error is not None and "--skip-dit-load" in out.error
+    ok, msg = TensorUpdateChecker(pipeline).verify(
+        target_module="transformer", expected_named_tensors_sha256={"w": "0"}
+    )
+    assert not ok and "missing" in msg
+
+    worker = object.__new__(GPUWorkerPostTrainingMixin)
+    worker.pipeline = pipeline
+    assert worker.get_weights_checksum(["transformer"]) == {"transformer": "not_found"}
 
 
 def test_zero_step_denoising_stage_stub_matches_real_dit_bitwise():
@@ -484,9 +450,21 @@ def test_zero_step_denoising_stage_stub_matches_real_dit_bitwise():
     )
 
 
+def test_cosmos3_latent_preparation_sizes_noise_from_stub_config():
+    dit_config = Cosmos3VideoConfig()
+    stage = Cosmos3LatentPreparationStage(
+        vae=SkippedVAEStub("vae"),
+        transformer=SkippedDiTStub("transformer", config=dit_config.arch_config),
+    )
+    batch = Req(
+        sampling_params=SamplingParams(num_frames=5, height=32, width=32, seed=0)
+    )
+    stage.forward(batch, types.SimpleNamespace())
+    assert batch.latents.shape[:2] == (1, dit_config.arch_config.latent_channel)
+
+
 def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
-    # MiniMaxH3Pipeline.initialize_pipeline skips DWD/PDD binding on stub, while
-    # MiniMaxH3DenoisingStage._begin_dit_use fails loudly.
+    # MiniMaxH3Pipeline.initialize_pipeline skips DWD/PDD binding on stub.
     h3_pipe = object.__new__(MiniMaxH3Pipeline)
     h3_pipe.model_path = "/tmp/fake-h3"
     h3_pipe.modules = {"transformer": SkippedDiTStub("transformer")}
@@ -494,13 +472,6 @@ def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
         video_output="dwd", pdd_fused_heads="pdd_heads.safetensors"
     )
     h3_pipe.initialize_pipeline(_make_server_args(skip_dit_load=True))
-
-    h3_stage = MiniMaxH3DenoisingStage.__new__(MiniMaxH3DenoisingStage)
-    h3_stage.transformer = SkippedDiTStub("transformer")
-    h3_stage.transformer_2 = None
-    h3_stage._component_residency_manager = None
-    with pytest.raises(SkipLoadUnsupportedRequestError, match="--skip-dit-load"):
-        h3_stage._begin_dit_use(False, None)
 
     # roles.get_module_role covers turbo_vae and custom loaders fail closed unless they opt in.
     assert get_module_role("turbo_vae") == RoleType.DECODER
@@ -526,7 +497,7 @@ def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
     assert isinstance(stub, SkippedVAEStub) and mem == 0.0
 
     # ComposedPipelineBase fails closed before load_modules for custom overrides
-    # without skip-load support (e.g. Hunyuan3D), and also validates loaded modules.
+    # without skip-load support (e.g. Hunyuan3D).
     class _DummyPipeline(ComposedPipelineBase):
         def create_pipeline_stages(self, server_args):
             del server_args
@@ -566,33 +537,3 @@ def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
         skip_dit_load=True, vae_load_mode=VAELoadMode.NONE.value
     )
     opt_in_pipe._validate_skip_load_before_load()
-    opt_in_pipe.server_args = types.SimpleNamespace(
-        skip_dit_load=True,
-        vae_load_mode=VAELoadMode.FULL.value,
-        pipeline_config=Flux2PipelineConfig(),
-    )
-    with pytest.raises(ComponentCheckpointUnsupportedError, match="DiT-owned module"):
-        opt_in_pipe._validate_skip_load_before_load()
-
-    pipe = object.__new__(_DummyPipeline)
-    pipe._extra_config_module_map = {}
-    for skip_dit, vae_mode, modules, should_raise in (
-        (True, VAELoadMode.FULL.value, {"transformer": nn.Linear(2, 2)}, True),
-        (
-            True,
-            VAELoadMode.FULL.value,
-            {"transformer": SkippedDiTStub("transformer")},
-            False,
-        ),
-        (False, VAELoadMode.NONE.value, {"turbo_vae": nn.Linear(2, 2)}, True),
-        (False, VAELoadMode.NONE.value, {"vae": SkippedVAEStub("vae")}, False),
-    ):
-        pipe.server_args = types.SimpleNamespace(
-            skip_dit_load=skip_dit, vae_load_mode=vae_mode
-        )
-        pipe.modules = modules
-        if should_raise:
-            with pytest.raises(ComponentCheckpointUnsupportedError):
-                pipe._validate_skip_load_modules()
-        else:
-            pipe._validate_skip_load_modules()

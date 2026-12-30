@@ -32,11 +32,6 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     replace_submodule,
     wrap_with_lora_layer,
 )
-from sglang.multimodal_gen.runtime.loader.skipped_component import (
-    SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
-    SkipLoadUnsupportedRequestError,
-    has_skipped_dit,
-)
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     is_layerwise_offloaded_module,
@@ -1864,12 +1859,6 @@ class LoRAPipeline(ComposedPipelineBase):
         server's own layer state (``--lora-path``, ``/v1/set_lora``) as it was;
         base weights never change in either direction.
         """
-        if has_skipped_dit(self.modules):
-            if adapters is not None:
-                raise SkipLoadUnsupportedRequestError(
-                    SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR
-                )
-            return
         if self.modules.get("transformer") is None:
             # a disaggregated role without the DiT has no layers to adapt
             return
