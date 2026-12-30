@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 class UnoWorkerV2(BaseSpecWorker):
     """Single-model UNO worker with linear and native-EAGLE tree decode."""
 
+    supports_logit_edits: bool = False
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
 
     def __init__(

@@ -2678,6 +2678,7 @@ class Scheduler(
             or last_batch.custom_logit_processor_needs_sync(
                 mixed_chunk=self.is_mixed_chunk
             )
+            or last_batch.think_guard_needs_sync(mixed_chunk=self.is_mixed_chunk)
         )
 
     def _sampling_barrier(self) -> Dict[Req, List[int]]:
@@ -2698,7 +2699,11 @@ class Scheduler(
             processor_rows = [
                 i
                 for i, req in enumerate(prev_batch.reqs)
-                if req.custom_logit_processor is not None and self.still_in_batch(req)
+                if (
+                    req.custom_logit_processor is not None
+                    or bool(getattr(req, "_think_guard_active", False))
+                )
+                and self.still_in_batch(req)
             ]
             # Nothing this sample reads: do not wait on the batch's copy.
             if not processor_rows and not prev_batch.has_grammar:

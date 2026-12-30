@@ -66,6 +66,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
+from sglang.srt.managers.think_guard import batch_has_active_think_guard
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
@@ -745,6 +746,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         ):
             return True
         return has_first_row_only_processor(info)
+
+    def think_guard_needs_sync(self, *, mixed_chunk: bool) -> bool:
+        """Whether an armed ThinkGuard request needs in-flight tokens retired
+        before scheduling when the step cannot query the sampling barrier."""
+        if self.spec_algorithm.is_none():
+            return False
+        if not (mixed_chunk or not self.spec_algorithm.supports_sampling_barrier()):
+            return False
+        return batch_has_active_think_guard(self.reqs)
 
     def prepare_encoder_info_extend(
         self, input_ids: List[array[int]], seq_lens: List[int]

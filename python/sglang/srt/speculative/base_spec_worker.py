@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 class BaseSpecWorker(ABC):
     _hicache_draft_plan = HiCacheDraftPlan()
+    supports_logit_edits: bool = True
     draft_parallel_layout: DraftParallelLayout | None = None
     draft_weight_update_error: Optional[str] = None
     draft_kv_ring: Optional[Any] = None

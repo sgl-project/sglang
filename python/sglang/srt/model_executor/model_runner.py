@@ -2505,6 +2505,8 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         *,
         uncommitted_output_ids: Optional[List[List[int]]] = None,
+        reqs: Optional[List[Req]] = None,
+        pending_output_ids: Optional[Dict[Req, List[int]]] = None,
     ) -> torch.Tensor:
         """Sample and compute logprobs and update logits_output.
 
@@ -2525,6 +2527,8 @@ class ModelRunner:
             forward_batch,
             uncommitted_output_ids=uncommitted_output_ids,
             observer=self.sampling_observer,
+            reqs=reqs,
+            pending_output_ids=pending_output_ids,
         )
         if (c := self.canary_manager) is not None:
             c.on_sampled(

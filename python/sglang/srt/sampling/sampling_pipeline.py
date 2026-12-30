@@ -33,11 +33,26 @@ from __future__ import annotations
 
 import dataclasses
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
 
 import msgspec
 import torch
 
+from sglang.srt.managers.think_guard import (
+    apply_think_guard_to_decode_logits,
+    apply_think_guard_to_verify_logits,
+)
 from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_batch_indices,
@@ -84,6 +99,8 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         *,
         observer: Optional[SamplingObserver],
         uncommitted_output_ids: Optional[List[List[int]]] = None,
+        reqs: Optional[Sequence[Req]] = None,
+        pending_output_ids: Optional[Mapping[Req, List[int]]] = None,
     ) -> torch.Tensor:
         """Sample the step's next tokens and commit them; logprobs and the
         observer's output land in `logits_output`.
@@ -92,6 +109,8 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         append, read by the custom logit processors.
         """
         sampling_info = forward_batch.sampling_info
+        if sampling_info.facts.think_guard:
+            logits_output.gather_vocab_shard()
         maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
@@ -108,9 +127,13 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         logprob_logits = None
         next_token_ids = None
         if watermark is not None:
-            next_token_ids = watermark.sample_if_fused(
-                logits_output.next_token_logits,
-                keep_logits=forward_batch.return_logprob,
+            next_token_ids = (
+                None
+                if sampling_info.facts.think_guard
+                else watermark.sample_if_fused(
+                    logits_output.next_token_logits,
+                    keep_logits=forward_batch.return_logprob,
+                )
             )
             if next_token_ids is None:
                 logprob_logits = watermark.apply(
@@ -126,6 +149,8 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                 sampler_info,
                 logprob_logits=logprob_logits,
                 uncommitted_output_ids=uncommitted_output_ids,
+                reqs=reqs,
+                pending_output_ids=pending_output_ids,
             )
             next_token_ids = self.sampler(
                 logits_output,
@@ -215,7 +240,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         facts = batch.sampling_info.facts
-        grammar_mask = uncommitted_output_ids = None
+        grammar_mask = uncommitted_output_ids = pending_output_ids = None
         if host_tree is not None:
             pending_output_ids = barrier() if barrier is not None else {}
             if facts.grammar:
@@ -229,12 +254,15 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 uncommitted_output_ids = host_tree.uncommitted_output_ids(
                     [pending_output_ids.get(req, []) for req in batch.reqs]
                 )
+        elif facts.think_guard and barrier is not None:
+            pending_output_ids = barrier()
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
             logits, sampling_info = self._run_stages(
                 logits_output.gather_vocab_shard(),
                 grammar_mask=grammar_mask,
                 uncommitted_output_ids=uncommitted_output_ids,
+                pending_output_ids=pending_output_ids,
             )
         return logits, sampling_info
 
@@ -267,6 +295,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         *,
         grammar_mask: Optional[GrammarMask],
         uncommitted_output_ids: Optional[List[List[int]]],
+        pending_output_ids: Optional[Mapping[Req, List[int]]] = None,
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The stages over a verify's logits, in sampling's order. The watermark
         may return a watermarked copy and keep the unwatermarked logits for the
@@ -300,6 +329,9 @@ class VerifyStep(msgspec.Struct, frozen=True):
             logprob_logits=None if verify_logits is logits else logits,
             rows_per_request=self.rows.width,
             uncommitted_output_ids=uncommitted_output_ids,
+            reqs=batch.reqs,
+            verify_rows=self.rows,
+            pending_output_ids=pending_output_ids,
         )
         return verify_logits, sampling_info
 
@@ -345,10 +377,12 @@ def _adjust_after_watermark(
     logprob_logits: Optional[torch.Tensor] = None,
     rows_per_request: int = 1,
     uncommitted_output_ids: Optional[List[List[int]]] = None,
+    reqs: Optional[Sequence[Req]] = None,
+    verify_rows: Optional[VerifyRows] = None,
+    pending_output_ids: Optional[Mapping[Req, List[int]]] = None,
 ) -> torch.Tensor:
-    """Custom logit processor, then sanitize, in place. A verify passes its
-    width as ``rows_per_request``; a verify or an overlap decode passes each
-    row's uncommitted output ids."""
+    """Custom logit processor, ThinkGuard force-close, then sanitize, in place.
+    A verify passes its width as ``rows_per_request`` and its ``verify_rows``."""
     _custom_logit_processor_stage(
         logits,
         sampling_info,
@@ -356,6 +390,25 @@ def _adjust_after_watermark(
         rows_per_request=rows_per_request,
         uncommitted_output_ids=uncommitted_output_ids,
     )
+    if sampling_info.facts.think_guard and reqs is not None:
+        if verify_rows is None:
+            apply_think_guard_to_decode_logits(
+                reqs,
+                logits,
+                pending_output_ids=pending_output_ids,
+                logprob_logits=logprob_logits,
+            )
+        else:
+            apply_think_guard_to_verify_logits(
+                reqs,
+                verify_rows.draft_tokens,
+                logits,
+                stride=verify_rows.width,
+                pending_output_ids=pending_output_ids,
+                next_child=verify_rows.next_child,
+                next_sibling=verify_rows.next_sibling,
+                logprob_logits=logprob_logits,
+            )
     _sanitize_stage(logits, logprob_logits=logprob_logits)
     return logits
 

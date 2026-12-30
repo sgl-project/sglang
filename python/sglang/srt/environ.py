@@ -70,6 +70,11 @@ def _drop_frozen_reads() -> None:
         _frozen_reads.clear()
 
 
+def is_env_read_frozen(name: str) -> bool:
+    """Return True when ``freeze_env_reads`` is active and ``name`` is memoized."""
+    return _frozen_reads is not None and name in _frozen_reads
+
+
 class EnvField:
     _allow_set_name = True
     # An empty value reads as unset for a type where "" cannot parse; a string
@@ -2279,6 +2284,24 @@ class Envs:
     SGLANG_EMBEDDINGS_SPARSE_HEAD = EnvStr(None)
     # Think tokens budget: negative means unlimited, >= 0 caps thinking tokens
     SGLANG_MAX_THINK_TOKENS = EnvInt(-1)
+    # Thinking loop & dynamic answer-reserve budget guard (opt-in)
+    SGLANG_THINK_GUARD_ENABLE = EnvBool(False)
+    SGLANG_THINK_BUDGET_ENABLE = EnvBool(True)
+    SGLANG_THINK_ANSWER_RESERVE_RATIO = EnvFloat(0.25)
+    SGLANG_THINK_MIN_ANSWER_TOKENS = EnvInt(512)
+    # Optional hard cap (> 0) when SGLANG_MAX_THINK_TOKENS < 0; 0 disables fixed ceiling
+    SGLANG_THINK_MAX_TOKENS = EnvInt(0)
+    SGLANG_THINK_NEWLINE_SNAP_MARGIN = EnvInt(32)
+    SGLANG_THINK_LOOP_ENABLE = EnvBool(True)
+    SGLANG_THINK_LOOP_SINGLE_MIN_COUNT = EnvInt(32)
+    SGLANG_THINK_LOOP_SHORT_MIN_COUNT = EnvInt(6)
+    SGLANG_THINK_LOOP_MED_MIN_COUNT = EnvInt(4)
+    SGLANG_THINK_LOOP_LONG_MIN_COUNT = EnvInt(3)
+    SGLANG_THINK_LOOP_MAX_PAT = EnvInt(64)
+    SGLANG_THINK_TAIL_WINDOW = EnvInt(256)
+    SGLANG_THINK_LOOP_4GRAM_WINDOW = EnvInt(128)
+    SGLANG_THINK_LOOP_4GRAM_MAX_UNIQUE_RATIO = EnvFloat(0.25)
+    SGLANG_THINK_GUARD_MAX_LOGS = EnvInt(32)
     SGLANG_PATCH_TOKENIZER = EnvBool(True)
     # Group replies by tokenizer worker; disable for per-request delivery.
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)

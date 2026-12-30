@@ -576,9 +576,11 @@ class TpModelWorker(BaseTpWorker):
         if self.enable_spec:
             # A speculative mixed step's processors sync instead of reading
             # uncommitted output ids.
-            return batch.forward_mode.is_mixed() and facts.grammar
+            return batch.forward_mode.is_mixed() and (
+                facts.grammar or facts.think_guard
+            )
         return batch.num_prefill_rows() < len(batch.reqs) and (
-            facts.grammar or facts.custom_logit_processor
+            facts.grammar or facts.custom_logit_processor or facts.think_guard
         )
 
     def forward_batch_generation(
@@ -711,7 +713,7 @@ class TpModelWorker(BaseTpWorker):
                 return batch_result
 
             if not forward_batch.is_prefill_only:
-                uncommitted_output_ids = None
+                uncommitted_output_ids = pending_output_ids = None
                 if self._samples_behind_barrier(batch, forward_batch):
                     pending_output_ids = self.sampling_barrier()
                     if forward_batch.sampling_info.facts.custom_logit_processor:
@@ -723,6 +725,8 @@ class TpModelWorker(BaseTpWorker):
                     logits_output,
                     forward_batch,
                     uncommitted_output_ids=uncommitted_output_ids,
+                    reqs=batch.reqs if batch is not None else None,
+                    pending_output_ids=pending_output_ids,
                 )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU

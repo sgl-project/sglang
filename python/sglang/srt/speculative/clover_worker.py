@@ -51,6 +51,8 @@ class CloverWorker(BaseSpecWorker):
     either probability thresholds or exact matches to the verify argmax.
     """
 
+    supports_logit_edits: bool = False
+
     def __init__(self, server_args, gpu_id, nccl_port, target_worker):
         super().__init__()
         self._target_worker = target_worker

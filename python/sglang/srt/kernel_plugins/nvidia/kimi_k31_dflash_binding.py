@@ -214,10 +214,15 @@ class RoundAccept(NamedTuple):
 class RoundVerify:
     """SGLang's sampling stages over one round's verify logits."""
 
-    __slots__ = ("_step",)
+    __slots__ = ("_step", "_barrier")
 
-    def __init__(self, step: VerifyStep) -> None:
+    def __init__(
+        self,
+        step: VerifyStep,
+        barrier: Optional[Callable[[], Mapping[Any, List[int]]]] = None,
+    ) -> None:
         self._step = step
+        self._barrier = barrier
 
     def adjust(
         self, logits_output: LogitsProcessorOutput
@@ -225,8 +230,13 @@ class RoundVerify:
         """The logits and sampling info for the accept: the stages' output when a
         stage edits the logits, else the model's logits and the batch's info. A round
         a runtime serves has no grammar or custom logit processor (``RoundSampling``),
-        so it needs no host tree or grammar barrier."""
-        return self._step.adjust(logits_output, host_tree=None, barrier=None)
+        so it needs no host tree or grammar barrier; ``self._barrier`` synchronizes
+        any armed ThinkGuard row against in-flight overlap tokens."""
+        return self._step.adjust(
+            logits_output,
+            host_tree=None,
+            barrier=self._barrier,
+        )
 
 
 class DFlashBinding:
@@ -313,7 +323,8 @@ class DFlashBinding:
         return RoundVerify(
             pipeline.bind_verify(
                 batch, VerifyRows.block(draft_tokens, positions=positions)
-            )
+            ),
+            barrier=self._worker.target_worker.sampling_barrier,
         )
 
     def greedy_accept(

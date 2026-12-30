@@ -41,6 +41,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
     run_release_ops,
     stream_then_release,
 )
+from sglang.srt.managers.think_guard import maybe_arm_think_guard
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.decode_tracking import (
@@ -2018,3 +2019,24 @@ class SchedulerBatchResultProcessor:
         next_token_id: Union[int, List[int]],
     ):
         update_req_reasoning_tokens(req, next_token_id, self.model_config)
+        if not req._is_reasoning_over and envs.SGLANG_THINK_GUARD_ENABLE.get():
+            spec_supports_edits = (
+                self.spec_worker is None
+                or getattr(self.spec_worker, "supports_logit_edits", True)
+            )
+            matcher = req._think_end_matcher
+            think_end_ids = (
+                matcher.pattern
+                if matcher is not None
+                else self.model_config.think_end_ids
+            )
+            self_opened = (
+                req.initial_reasoning_state != InitialReasoningState.OPEN
+                and not req.require_reasoning
+            )
+            maybe_arm_think_guard(
+                req,
+                think_end_ids,
+                self_opened=self_opened,
+                spec_supports_logit_edits=spec_supports_edits,
+            )
