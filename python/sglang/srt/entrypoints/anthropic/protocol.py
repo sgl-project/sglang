@@ -36,6 +36,17 @@ class AnthropicErrorResponse(BaseModel):
     error: AnthropicError
 
 
+class AnthropicOutputTokensDetails(BaseModel):
+    """Breakdown of output tokens by category.
+
+    ``output_tokens`` remains the inclusive, authoritative total used for
+    billing; ``thinking_tokens`` is the Anthropic-side counterpart of
+    OpenAI's ``completion_tokens_details.reasoning_tokens``.
+    """
+
+    thinking_tokens: NonNegativeInt
+
+
 class AnthropicUsage(BaseModel):
     """Token usage information.
 
@@ -48,6 +59,7 @@ class AnthropicUsage(BaseModel):
     output_tokens: Optional[NonNegativeInt] = None
     cache_creation_input_tokens: Optional[NonNegativeInt] = None
     cache_read_input_tokens: Optional[NonNegativeInt] = None
+    output_tokens_details: Optional[AnthropicOutputTokensDetails] = None
 
 
 # ---------- Content blocks (discriminated by ``type``) ----------

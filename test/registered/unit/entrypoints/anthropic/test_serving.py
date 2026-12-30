@@ -452,6 +452,8 @@ class TestAnthropicServing(unittest.TestCase):
             "completion_tokens": 2,
             "total_tokens": 12,
             "prompt_tokens_details": {"cached_tokens": 4},
+            "reasoning_tokens": 2,
+            "completion_tokens_details": {"reasoning_tokens": 2},
         }
         events = self._stream_events(
             _chunk({"role": "assistant", "content": ""}),
@@ -472,6 +474,11 @@ class TestAnthropicServing(unittest.TestCase):
         )
         self.assertNotIn("input_tokens", message_delta["usage"])
         self.assertEqual(message_delta["usage"]["output_tokens"], 2)
+        self.assertNotIn("output_tokens_details", message_start["message"]["usage"])
+        self.assertEqual(
+            message_delta["usage"]["output_tokens_details"],
+            {"thinking_tokens": 2},
+        )
 
     def test_non_streaming_usage_subtracts_cache_read_tokens(self):
         response = _chat_response(
@@ -481,6 +488,8 @@ class TestAnthropicServing(unittest.TestCase):
                 "completion_tokens": 2,
                 "total_tokens": 12,
                 "prompt_tokens_details": {"cached_tokens": 4},
+                "reasoning_tokens": 2,
+                "completion_tokens_details": {"reasoning_tokens": 2},
             },
         )
 
@@ -489,6 +498,27 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(anthropic_response.usage.input_tokens, 6)
         self.assertEqual(anthropic_response.usage.output_tokens, 2)
         self.assertEqual(anthropic_response.usage.cache_read_input_tokens, 4)
+        self.assertEqual(
+            anthropic_response.usage.output_tokens_details.thinking_tokens, 2
+        )
+
+    def test_non_streaming_usage_without_reasoning_details_keeps_them_absent(self):
+        response = _chat_response(
+            {"role": "assistant", "content": "ok"},
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 12,
+            },
+        )
+
+        anthropic_response = self._serving()._convert_response(response, rid="rid-test")
+
+        self.assertIsNone(anthropic_response.usage.output_tokens_details)
+        self.assertNotIn(
+            "output_tokens_details",
+            anthropic_response.usage.model_dump(exclude_none=True),
+        )
 
     def test_tool_result_search_result_content_is_flattened(self):
         request = AnthropicMessagesRequest.model_validate(
