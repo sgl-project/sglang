@@ -100,6 +100,7 @@ def _assert_verify_epilogue_commit_gate(
 
 class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
     def test_execute_routes_by_flag_and_device(self):
+        from sglang.kernels.ops.speculative.dspark import dspark_verify_window
         from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
             BuildRingCommitInjectLayout,
             CommitInjectLayoutResult,
@@ -144,6 +145,21 @@ class TestRingCommitInjectLayoutDispatch(unittest.TestCase):
                 )
                 self.assertEqual(mock_triton.call_count, int(expect_triton))
                 self.assertEqual(mock_torch.call_count, int(not expect_triton))
+
+        # Standard fused wrapper also flattens [B, 1] commit_lens like eager.
+        commit_2d = torch.tensor([[1], [2]], dtype=torch.int32)
+        kwargs_2d = {**kwargs, "req_pool_indices": cpu_tensor, "commit_lens": commit_2d}
+        ref = dspark_verify_window.build_ring_commit_inject_layout(**kwargs_2d)
+        fake_op = MagicMock(return_value=(ref.swa_loc, ref.positions))
+        with patch.object(
+            dspark_verify_window,
+            "_import_npu_build_ring_commit_inject_layout",
+            return_value=fake_op,
+        ):
+            dspark_verify_window.build_ring_commit_inject_layout_triton(**kwargs_2d)
+        got_commit = fake_op.call_args.kwargs["commit_lens"]
+        self.assertEqual(got_commit.ndim, 1)
+        torch.testing.assert_close(got_commit, commit_2d.reshape(-1))
 
     def test_ring_inject_loc_dispatch_guards(self):
         from sglang.srt.speculative.dspark_components import dspark_kv_inject
@@ -302,6 +318,13 @@ class TestRingCommitInjectLayout(unittest.TestCase):
         torch.npu.synchronize()
         torch.testing.assert_close(got.positions, ref.positions)
         torch.testing.assert_close(got.swa_loc, ref.swa_loc)
+
+        # Standard fused wrapper also accepts [B, 1] commit_lens like eager.
+        inputs_2d = {**inputs, "commit_lens": commit.view(-1, 1)}
+        with envs.SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT.override(True):
+            got_2d = BuildRingCommitInjectLayout.execute(**inputs_2d)
+        torch.testing.assert_close(got_2d.positions, ref.positions)
+        torch.testing.assert_close(got_2d.swa_loc, ref.swa_loc)
 
     def test_static_verify_replays_with_staged_positions(self):
         from sglang.srt.speculative.dspark_components import dspark_kv_inject

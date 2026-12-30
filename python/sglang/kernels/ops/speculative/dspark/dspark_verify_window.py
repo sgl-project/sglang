@@ -570,7 +570,7 @@ def build_ring_commit_inject_layout_triton(
         req_pool_indices=req_pool_indices,
         prefix_lens=prefix_lens,
         block_pos_offsets=block_pos_offsets,
-        commit_lens=commit_lens,
+        commit_lens=commit_lens.reshape(-1),
         stride=stride,
         ring_stride=ring_stride,
     )
@@ -591,7 +591,7 @@ def committed_ring_swa_locations(
     swa_loc, _ = npu_build_ring_commit_inject_layout(
         state_slots=state_slots,
         positions=positions,
-        commit_lens=commit_lens,
+        commit_lens=commit_lens.reshape(-1),
         stride=stride,
         ring_stride=ring_stride,
     )
