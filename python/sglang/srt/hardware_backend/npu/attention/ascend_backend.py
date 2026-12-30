@@ -419,6 +419,7 @@ class AscendAttnBackend(AttentionBackend):
     # without it (unit tests, non-SWA models) on the plain attention path.
     prefill_aware_swa = False
     ring_swa = False
+    use_hif8 = False
 
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
@@ -3010,6 +3011,11 @@ class AscendAttnBackend(AttentionBackend):
                 )
         q_nope, q_pe = q, q_rope
         k_nope, k_pe = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+
+        if self.use_hif8:
+            return self._forward_hif8_sparse(
+                q_nope, k_nope, topk_indices, layer, forward_batch, is_prefill
+            )
 
         # The BF16 MLA interface needs explicit zero RoPE tensors.
         if (
