@@ -79,6 +79,7 @@ from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     HostToDeviceLayerLoader,
+    _compact_release_slots,
     host_memory_preflight,
     synchronized,
 )
@@ -185,6 +186,7 @@ class LogicalHostPool:
 
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
+        _compact_release_slots(self.release_slots)
         return len(indices)
 
     def backup_from_device_all_layer(
@@ -523,6 +525,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
 
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
+        _compact_release_slots(self.release_slots)
         return len(indices)
 
     if _is_xpu:

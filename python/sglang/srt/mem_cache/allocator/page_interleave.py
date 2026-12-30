@@ -53,6 +53,27 @@ import torch
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 
+_MAX_STAGED_CHUNKS = 256
+
+
+def _compact_staged_pages(
+    staged_pages: List[torch.Tensor], *, reverse: bool = False
+) -> None:
+    """Bound staged tensor count with O(1) amortized copies (size-decreasing tail merge)."""
+    if len(staged_pages) < _MAX_STAGED_CHUNKS:
+        return
+    tail_sum = 0
+    split = len(staged_pages)
+    while split > 0 and (
+        split > len(staged_pages) - 2 or staged_pages[split - 1].numel() <= tail_sum
+    ):
+        split -= 1
+        tail_sum += staged_pages[split].numel()
+    chunks = staged_pages[split:]
+    if reverse:
+        chunks = list(reversed(chunks))
+    staged_pages[split:] = [torch.cat(chunks)]
+
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
 
@@ -127,8 +148,9 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             + r
             for r in range(self.shard_size)
         ]
-        # need_sort only: freed pages per class, staged unsorted until an
-        # alloc runs short (merge_and_sort_free), with host-side counts.
+        # Freed pages per class, staged lazily with host-side counts. Under
+        # need_sort they merge+sort when an alloc runs short; under
+        # need_sort=False alloc pops them LIFO before untouched class_free_pages.
         self.class_staged_pages: List[List[torch.Tensor]] = [
             [] for _ in range(self.shard_size)
         ]
@@ -185,12 +207,47 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
     def merge_and_sort_free(self):
         for r in range(self.shard_size):
             if self.class_staged_pages[r]:
-                merged = torch.cat(
-                    (self.class_free_pages[r], *self.class_staged_pages[r])
-                )
-                self.class_free_pages[r], _ = torch.sort(merged)
+                if self.need_sort:
+                    merged = torch.cat(
+                        (self.class_free_pages[r], *self.class_staged_pages[r])
+                    )
+                    self.class_free_pages[r], _ = torch.sort(merged)
+                else:
+                    merged = torch.cat(
+                        (
+                            *reversed(self.class_staged_pages[r]),
+                            self.class_free_pages[r],
+                        )
+                    )
+                    self.class_free_pages[r] = merged
                 self.class_staged_pages[r] = []
                 self.class_num_staged_pages[r] = 0
+
+    def _pop_class_pages(self, c: int, count: int) -> torch.Tensor:
+        if self.need_sort or not self.class_staged_pages[c]:
+            out = self.class_free_pages[c][:count]
+            self.class_free_pages[c] = self.class_free_pages[c][count:]
+            return out
+
+        parts = []
+        remaining = count
+        staged = self.class_staged_pages[c]
+        while remaining > 0 and staged:
+            top = staged[-1]
+            n = len(top)
+            if n <= remaining:
+                parts.append(staged.pop())
+                self.class_num_staged_pages[c] -= n
+                remaining -= n
+            else:
+                parts.append(top[:remaining])
+                staged[-1] = top[remaining:]
+                self.class_num_staged_pages[c] -= remaining
+                remaining = 0
+        if remaining > 0:
+            parts.append(self.class_free_pages[c][:remaining])
+            self.class_free_pages[c] = self.class_free_pages[c][remaining:]
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
 
     # ---- alloc / free -----------------------------------------------------------
 
@@ -321,8 +378,7 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         popped = []
         for c in range(shard_size):
             if totals[c]:
-                popped.append(self.class_free_pages[c][: totals[c]])
-                self.class_free_pages[c] = self.class_free_pages[c][totals[c] :]
+                popped.append(self._pop_class_pages(c, totals[c]))
 
         plan = self._plan_buffer(extend_num_tokens)
         slot, offset = plan.numpy()
@@ -507,12 +563,13 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         for r, freed in enumerate(grouped):
             if counts[r] == 0:
                 continue
-            if self.need_sort:
-                # Stage the split view; merge_and_sort_free concatenates.
-                self.class_staged_pages[r].append(freed)
-                self.class_num_staged_pages[r] += counts[r]
-            else:
-                self.class_free_pages[r] = torch.cat((freed, self.class_free_pages[r]))
+            # Stage lazily in both modes to avoid O(F+K) full-list torch.cat
+            # per free() and bound staged chunk count during cold-start fill.
+            self.class_staged_pages[r].append(freed)
+            self.class_num_staged_pages[r] += counts[r]
+            _compact_staged_pages(
+                self.class_staged_pages[r], reverse=not self.need_sort
+            )
 
         if self.debug_mode:
             self.debug_check_classes()
