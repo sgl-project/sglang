@@ -340,6 +340,66 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 chat._apply_request_defaults(request)
                 self.assertEqual(request.chat_template_kwargs, kwargs)
 
+    def test_chat_recipe_honors_unknown_tool_forwarding(self):
+        """An unlisted call must obey the serving flag even with token-level parsing."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        def tool(name):
+            return {
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}},
+            }
+
+        engine = _Engine(self.tokenizer)
+        chat = _serving(self, self.tokenizer, engine=engine)
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"),
+            _invoke("get_weather", city="Paris"),
+            _invoke("get_time", city="Tokyo"),
+        )
+
+        async def calls(stream):
+            engine.outputs.append(output)
+            engine.chunk_tokens = 1 if stream else None
+            request = ChatCompletionRequest(
+                model="dummy",
+                messages=[
+                    {"role": "system", "content": "", "tools": [tool("get_time")]},
+                    {"role": "user", "content": "hi"},
+                ],
+                tools=[tool("get_weather")],
+                stream=stream,
+            )
+            adapted, request = chat._convert_to_internal_request(request, None)
+            if not stream:
+                response = await chat._handle_non_streaming_request(
+                    adapted, request, None
+                )
+                return [
+                    (call.index, call.function.name)
+                    for call in response.choices[0].message.tool_calls
+                ]
+            response = await chat._handle_streaming_request(adapted, request, None)
+            return [
+                (call["index"], call["function"]["name"])
+                for event in await _sse_payloads(response.body_iterator)
+                for choice in event["choices"]
+                for call in choice["delta"].get("tool_calls") or []
+                if call.get("id")
+            ]
+
+        for stream in (False, True):
+            for forward in (False, True):
+                with self.subTest(stream=stream, forward=forward):
+                    expected = ["get_weather", "get_time"]
+                    if forward:
+                        expected.insert(0, "unlisted")
+                    with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
+                        self.assertEqual(
+                            asyncio.run(calls(stream)), list(enumerate(expected))
+                        )
+
     def test_disabled_tools_do_not_leak_dsml(self):
         """A generated call under tool_choice=none never becomes assistant text."""
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
@@ -713,7 +773,7 @@ async def _sse_payloads(stream):
         json.loads(line.removeprefix("data: "))
         async for chunk in stream
         for line in chunk.splitlines()
-        if line.startswith("data: ")
+        if line.startswith("data: ") and line != "data: [DONE]"
     ]
 
 
@@ -1152,6 +1212,33 @@ class TestNativeToolLoading(CustomTestCase):
         self.assertEqual(
             [d["stop_reason"] for d in deltas if "stop_reason" in d], ["end_turn"]
         )
+
+    def test_responses_honors_unknown_tool_forwarding(self):
+        """Plain function tools have no native tool state; their names still bound
+        which calls the client gets."""
+        from sglang.srt.environ import envs
+
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"), _invoke("get_weather", city="Paris")
+        )
+        for stream in (False, True):
+            for forward in (False, True):
+                with (
+                    self.subTest(stream=stream, forward=forward),
+                    envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward),
+                ):
+                    respond, engine, _ = self._responses()
+                    engine.chunk_tokens = 1 if stream else None
+                    response = respond(
+                        output, input="hi", tools=[WEATHER_TOOL], stream=stream
+                    )
+                    final = (
+                        response[-1]["response"] if stream else response.model_dump()
+                    )
+                    self.assertEqual(
+                        [item["name"] for item in final["output"]],
+                        ["unlisted", "get_weather"] if forward else ["get_weather"],
+                    )
 
     def test_native_responses_applies_template_effort_before_rendering(self):
         respond, engine, _ = self._responses()
