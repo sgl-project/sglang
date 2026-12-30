@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.messages import (
     StagingRsp,
     Watermark,
 )
+from sglang.srt.disaggregation.transport.base import BufferKey
 from sglang.srt.runtime_context import (
     get_schedule,
 )
@@ -1020,6 +1021,14 @@ class StagingManagerMixin:
             page_size=page_size,
             slot_layer_ids=slot_layer_ids,
         )
+
+    def _dcp_pack_sources(
+        self, pack_buffer, packed_ptrs: Sequence[int]
+    ) -> List[Tuple[BufferKey, int]]:
+        """(key, offset) of each packed entry inside the registered pack buffer."""
+        pack_base = pack_buffer.get_ptr()
+        pack_key = self._staging_keys[pack_base]
+        return [(pack_key, ptr - pack_base) for ptr in packed_ptrs]
 
     def _is_watermark_ready(
         self, session_id: str, alloc_round: int, alloc_end: int

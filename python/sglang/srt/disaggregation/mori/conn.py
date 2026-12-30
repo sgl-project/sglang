@@ -15,7 +15,6 @@ import numpy.typing as npt
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
-from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
@@ -197,6 +196,7 @@ class MoriKVManager(CommonKVManager):
     kv_status_msg_carries_reason = True
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = mori_v1.BODIES
+    _peer_info_types = (KVArgsRegisterInfo, TransferInfo)
 
     def __init__(
         self,
@@ -719,20 +719,6 @@ class MoriKVManager(CommonKVManager):
         inbound = self.wire_codec.decode(msg)
         self._note_sender_wire_version(inbound.body, inbound.version)
         return self._from_versioned_to_prefill(inbound)
-
-    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
-        if isinstance(body, (WireRegister, WireTransfer)):
-            self.note_peer_wire_version(host=body.host, port=body.port, version=version)
-        elif isinstance(body, (KVArgsRegisterInfo, TransferInfo)):
-            self.note_peer_wire_version(
-                host=body.endpoint, port=body.dst_port, version=version
-            )
-        elif isinstance(body, AbortNotification):
-            # An ABORT can precede the decode rank's REGISTER.
-            if body.decode_ip is not None and body.decode_port is not None:
-                self.note_peer_wire_version(
-                    host=body.decode_ip, port=body.decode_port, version=version
-                )
 
     def _from_versioned_to_prefill(self, inbound: Inbound) -> Optional[PrefillInbound]:
         """An hv1 message to this prefill rank as its legacy parse would give
@@ -1945,24 +1931,6 @@ class MoriKVManager(CommonKVManager):
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
         body, blobs = mori_v1.encode_register(self._registration())
-        return self.wire_codec.encode(body, version=version, blobs=blobs)
-
-    def build_transfer_frames(
-        self,
-        *,
-        version: WireVersion,
-        bootstrap_room: int,
-        device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
-        **fields,
-    ) -> List[bytes]:
-        # Mori prefill never reads device KV indices, so neither format sends them.
-        if version.header_ver == 0:
-            return self.build_receiver_metadata_message(
-                bootstrap_room=bootstrap_room, **fields
-            )
-        body, blobs = common_v1.encode_transfer(
-            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
-        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_metadata_message(
