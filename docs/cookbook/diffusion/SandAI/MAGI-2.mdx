@@ -308,6 +308,48 @@ On NVIDIA and AMD, use `"scm_preset": "magi2_s5"` for Balanced and Fast. The cac
 
 For dialogue or multiple references, generate a Reference clip with the same prompt, seed and inputs. Compare spoken words, timing, motion and subject identity before choosing a faster profile.
 
+### Try SSA2 on CUDA
+
+[SSA2](https://github.com/sgl-project/sglang/pull/61263) speeds up BF16
+text-to-video generation by computing attention on selected video blocks
+and estimating the contribution of the rest. It extends
+[Subblock Sparse Attention](https://github.com/sgl-project/sglang/pull/34148).
+
+**Start with 80% sparsity for speed.** In the
+[ten-prompt MAGI-2 benchmark](https://github.com/sgl-project/sglang/pull/62700#end-to-end-video-generation-against-dense),
+SSA2 delivered **1.45× to 2.24× end-to-end speedup** over dense
+FlashAttention across four eight-GPU nodes (SM90, SM100, SM103 and SM120).
+On each node, SSA2 at 80% was faster than Sol at `tau=1.0` and produced
+video closer to Dense by mean PSNR, SSIM and LPIPS.
+
+**Use 75% sparsity for closer agreement with Dense.** On SM120, lowering
+sparsity from 80% to 75% raised PSNR from 26.28 to 27.42 dB and SSIM from
+0.904 to 0.919, and reduced LPIPS from 0.124 to 0.102. Speedup changed
+from 2.24× to 2.16×. These results measure similarity to the dense output.
+The linked benchmark uses an earlier implementation with different BF16
+rounding for attention sinks.
+
+Add these flags to the BF16 recipe with `--quality high`.
+
+```bash
+--attention-backend fa \
+--attention-backend-config '{"ssa2":true}'
+```
+
+SSA2 keeps the first two steps dense by default. To change the tradeoff,
+set `--attention-backend-config '{"ssa2":true,"sparsity":0.75,"dense_steps":2}'`.
+The benchmark used 10-second, 1280 × 720 clips at 25 fps, 16 steps, seed 42
+and Cache-DiT off. Both sparse methods used the same two dense steps.
+
+SSA2 runs eagerly on the four CUDA architectures above. For the benchmark
+shape, all 63 latent frames participate. The last 48 video tokens form an
+incomplete block and stay dense with audio and text. F sampling uses the original
+token offset, so frame boundaries can fall inside a group of 16. Each
+query block must select at least 12 complete 64-token blocks and omit at
+least one.
+Ineligible shapes fall back to dense attention. Reference inputs, first-frame
+conditioning, rollout, `exact` and `lossless` also use dense attention.
+
 <a id="try-sol-on-four-nvidia-gpus" />
 
 ### Try Sol on NVIDIA GPUs
