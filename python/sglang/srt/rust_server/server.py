@@ -33,6 +33,7 @@ from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
 from sglang.srt.managers.load_snapshot import IntakeCounter
+from sglang.srt.managers.mm_utils import build_metadata_only_mm_inputs
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,
@@ -1173,6 +1174,9 @@ class RustServer:
         handoff = buffers.get("epd.handoff")
         if handoff is not None:
             self._attach_encoder_handoff(obj, handoff)
+        mm_metadata = buffers.get("mm.metadata")
+        if mm_metadata is not None:
+            self._attach_mm_metadata(obj, mm_metadata)
 
     def _processed_mm_inputs(self, buffers: dict):
         """One request's ``mm.*`` buffers as the scheduler's ``mm_inputs``:
@@ -1229,6 +1233,23 @@ class RustServer:
         obj.need_wait_for_mm_inputs = True
         obj.num_items_assigned = assigned
         obj.encoder_urls = [url]
+
+    def _attach_mm_metadata(self, obj, raw_metadata) -> None:
+        try:
+            descriptors = msgspec.json.decode(memoryview(raw_metadata))
+            obj.mm_inputs = build_metadata_only_mm_inputs(
+                input_ids=obj.input_ids,
+                mm_metadata=descriptors,
+                trust_caller_mm_hashes=get_mm().trust_caller_mm_hashes,
+            )
+        except (ValueError, msgspec.DecodeError) as e:
+            raise AdmissionAbortError(
+                {
+                    "type": "abort",
+                    "message": f"invalid mm_metadata: {e}",
+                    "status_code": 400,
+                }
+            ) from e
 
     def push_control_output(self, recv_req, output) -> None:
         """Push a control-request response through the egress ring to the waiting

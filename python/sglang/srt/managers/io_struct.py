@@ -314,6 +314,11 @@ class GenerateReqInput:
     mm_content_hashes: Optional[
         Union[List[Optional[str]], List[List[Optional[str]]]]
     ] = None
+    # Optional metadata-only multimodal descriptors for pre-tokenized prompts
+    # (requires --trust-caller-mm-hashes and input_ids without raw media).
+    mm_metadata: Optional[
+        Union[List[Dict[str, Any]], List[Optional[List[Dict[str, Any]]]]]
+    ] = None
     # Whether to extract and process audio from video inputs.
     use_audio_in_video: bool = False
     # Optional request-scoped video processor configuration.
@@ -703,6 +708,8 @@ class GenerateReqInput:
                 self.input_embeds = [self.input_embeds]
             if self.mm_routing_labels is not None:
                 self.mm_routing_labels = [self.mm_routing_labels]
+            if self.mm_metadata is not None:
+                self.mm_metadata = [self.mm_metadata]
             # keep each request's media and hashes together, including empty lists
             self.image_data = batch_single_media_input(self.image_data)
             self.video_data = batch_single_media_input(self.video_data)
@@ -744,6 +751,10 @@ class GenerateReqInput:
                 "mm_routing_labels",
                 _mm_input_count(self.image_data, self.video_data, self.audio_data),
             )
+        if self.mm_metadata is not None and not isinstance(self.mm_metadata, list):
+            raise ValueError(
+                "mm_metadata must be a list of multimodal metadata descriptors."
+            )
         if isinstance(self.kv_hints, list):
             raise ValueError("kv_hints should be a single envelope for one request.")
         self.kv_hints = (
@@ -772,6 +783,7 @@ class GenerateReqInput:
         self._normalize_video_data(num)
         self._normalize_audio_data(num)
         self._normalize_mm_routing_labels(num)
+        self._normalize_mm_metadata(num)
         self._normalize_sampling_params(num)
         self._normalize_watermark(num)
         self._normalize_logprob_params(num)
@@ -919,6 +931,24 @@ class GenerateReqInput:
                 )
             normalized.append(request_labels)
         self.mm_routing_labels = normalized * self.parallel_sample_num
+
+    def _normalize_mm_metadata(self, num):
+        """Split batched metadata-only multimodal descriptors per request."""
+        metadata = self.mm_metadata
+        if metadata is None:
+            self.mm_metadata = [None] * num
+            return
+        if not isinstance(metadata, list) or len(metadata) != self.batch_size:
+            raise ValueError(
+                "mm_metadata must be a list with one entry per request in a batch."
+            )
+        for request_index, request_meta in enumerate(metadata):
+            if request_meta is not None and not isinstance(request_meta, list):
+                raise ValueError(
+                    f"mm_metadata[{request_index}] must be a list of multimodal "
+                    "metadata descriptors or None."
+                )
+        self.mm_metadata = metadata * self.parallel_sample_num
 
     def _normalize_video_data(self, num):
         """Normalize video data for batch processing."""
@@ -1209,6 +1239,7 @@ class GenerateReqInput:
                 if self.mm_content_hashes is not None
                 else None
             ),
+            mm_metadata=(self.mm_metadata[i] if self.mm_metadata is not None else None),
             sampling_params=self.sampling_params[i],
             watermark=self.watermark[i],
             return_logprob=self.return_logprob[i],

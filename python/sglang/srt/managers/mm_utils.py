@@ -13,7 +13,18 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import numpy as np
@@ -195,6 +206,152 @@ def apply_canonical_caller_mm_hashes(
             mm_inputs.input_ids, mm_inputs.mm_items
         )
     return changed
+
+
+_MM_METADATA_DIM_FIELDS = (
+    ("grid_h", "n_llm_h"),
+    ("grid_w", "n_llm_w"),
+    ("vit_h", "n_vit_h"),
+    ("vit_w", "n_vit_w"),
+)
+
+
+def parse_mm_metadata_items(
+    mm_metadata: Sequence[Mapping[str, Any]],
+    *,
+    num_tokens: int,
+    mm_hashes: Optional[Union[str, Sequence[str]]] = None,
+) -> List[MultimodalDataItem]:
+    """Validate metadata-only multimodal descriptors and build MultimodalDataItems."""
+    if isinstance(mm_metadata, (str, bytes, bytearray)) or not isinstance(
+        mm_metadata, Sequence
+    ):
+        raise ValueError(
+            "mm_metadata must be a list of multimodal metadata descriptors."
+        )
+
+    request_hashes: Optional[List[str]] = None
+    if mm_hashes is not None:
+        if isinstance(mm_hashes, str):
+            request_hashes = [mm_hashes]
+        elif isinstance(mm_hashes, (bytes, bytearray)) or not isinstance(
+            mm_hashes, Sequence
+        ):
+            raise ValueError(
+                "mm_hashes must be a sequence of 64-char hex SHA-256 strings"
+            )
+        else:
+            request_hashes = list(mm_hashes)
+        if len(request_hashes) != len(mm_metadata):
+            raise ValueError(
+                f"mm_hashes has {len(request_hashes)} entries for "
+                f"{len(mm_metadata)} multimodal items"
+            )
+
+    items: List[MultimodalDataItem] = []
+    for index, entry in enumerate(mm_metadata):
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"mm_metadata[{index}] must be a mapping, got {type(entry).__name__}"
+            )
+        raw_modality = entry.get("modality")
+        if not isinstance(raw_modality, str) or not raw_modality:
+            raise ValueError(
+                f"mm_metadata[{index}].modality must be a non-empty string"
+            )
+        modality = Modality.from_str(raw_modality)
+
+        offset_start = entry.get("offset_start")
+        offset_end = entry.get("offset_end")
+        if type(offset_start) is not int or type(offset_end) is not int:
+            raise ValueError(
+                f"mm_metadata[{index}] offset_start and offset_end must be integers"
+            )
+        if offset_start < 0 or offset_end < offset_start or offset_end >= num_tokens:
+            raise ValueError(
+                f"Invalid multimodal token offsets at mm_metadata[{index}]: "
+                f"offset=({offset_start}, {offset_end}), num_tokens={num_tokens}"
+            )
+
+        raw_hash = entry.get("content_hash")
+        if raw_hash is None:
+            raise ValueError(f"mm_metadata[{index}].content_hash is required")
+        normalized_hash = validate_caller_mm_hash(raw_hash)
+        if request_hashes is not None:
+            req_hash = validate_caller_mm_hash(request_hashes[index])
+            if req_hash != normalized_hash:
+                raise ValueError(
+                    f"mm_hashes[{index}] disagrees with mm_metadata[{index}].content_hash"
+                )
+
+        model_specific_data: Dict[str, Any] = {"metadata_only": True}
+        for wire_key, internal_key in _MM_METADATA_DIM_FIELDS:
+            dim = entry.get(wire_key)
+            if dim is not None:
+                if type(dim) is not int or dim <= 0:
+                    raise ValueError(
+                        f"mm_metadata[{index}].{wire_key} must be a positive integer"
+                    )
+                model_specific_data[internal_key] = dim
+
+        item = MultimodalDataItem(
+            modality=modality,
+            feature=None,
+            precomputed_embeddings=None,
+            offsets=[(offset_start, offset_end)],
+            model_specific_data=model_specific_data,
+        )
+        item.set_canonical_caller_identity(normalized_hash)
+        items.append(item)
+
+    items.sort(key=lambda item: item.offsets[0][0])
+    prev_end = -1
+    for item in items:
+        start, end = item.offsets[0]
+        if start <= prev_end:
+            raise ValueError(
+                f"Overlapping multimodal token offsets at ({start}, {end})"
+            )
+        prev_end = end
+
+    return items
+
+
+def build_metadata_only_mm_inputs(
+    *,
+    input_ids: Sequence[int],
+    mm_metadata: Sequence[Mapping[str, Any]],
+    trust_caller_mm_hashes: bool,
+    mm_hashes: Optional[Union[str, Sequence[str]]] = None,
+    im_token_id: Optional[int] = None,
+    video_token_id: Optional[int] = None,
+    audio_token_id: Optional[int] = None,
+) -> Optional[MultimodalProcessorOutput]:
+    """Construct MultimodalProcessorOutput directly from caller metadata descriptors."""
+    if isinstance(mm_metadata, (str, bytes, bytearray)) or not isinstance(
+        mm_metadata, Sequence
+    ):
+        raise ValueError(
+            "mm_metadata must be a list of multimodal metadata descriptors."
+        )
+    if len(mm_metadata) == 0:
+        return None
+    if not trust_caller_mm_hashes:
+        raise ValueError("mm_metadata requires --trust-caller-mm-hashes to be enabled.")
+
+    mm_items = parse_mm_metadata_items(
+        mm_metadata, num_tokens=len(input_ids), mm_hashes=mm_hashes
+    )
+    return MultimodalProcessorOutput(
+        mm_items=mm_items,
+        input_ids=list(input_ids),
+        padded_input_ids=MultimodalProcessorOutput.build_padded_input_ids(
+            input_ids, mm_items
+        ),
+        im_token_id=im_token_id,
+        video_token_id=video_token_id,
+        audio_token_id=audio_token_id,
+    )
 
 
 def join_padded_mm_turn(

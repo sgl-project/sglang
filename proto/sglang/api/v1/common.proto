@@ -147,3 +147,21 @@ message ErrorBody {
   optional string type = 3;
   optional bool retryable = 4;
 }
+
+// Metadata-only multimodal descriptor for pre-tokenized prompts (T -> P/D
+// ingress without raw pixel bytes; requires --trust-caller-mm-hashes).
+message MmMetadataItem {
+  string modality = 1;
+  int64 offset_start = 2;
+  int64 offset_end = 3;
+  string content_hash = 4;
+  optional int64 grid_h = 5;
+  optional int64 grid_w = 6;
+  optional int64 vit_h = 7;
+  optional int64 vit_w = 8;
+}
+
+message MmMetadataList {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_BARE_LIST;
+  repeated MmMetadataItem items = 1;
+}

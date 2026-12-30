@@ -192,6 +192,32 @@ pub struct ErrorBody {
     #[prost(bool, optional, tag = "4")]
     pub retryable: ::core::option::Option<bool>,
 }
+/// Metadata-only multimodal descriptor for pre-tokenized prompts (T -> P/D
+/// ingress without raw pixel bytes; requires --trust-caller-mm-hashes).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MmMetadataItem {
+    #[prost(string, tag = "1")]
+    pub modality: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub offset_start: i64,
+    #[prost(int64, tag = "3")]
+    pub offset_end: i64,
+    #[prost(string, tag = "4")]
+    pub content_hash: ::prost::alloc::string::String,
+    #[prost(int64, optional, tag = "5")]
+    pub grid_h: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "6")]
+    pub grid_w: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "7")]
+    pub vit_h: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "8")]
+    pub vit_w: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MmMetadataList {
+    #[prost(message, repeated, tag = "1")]
+    pub items: ::prost::alloc::vec::Vec<MmMetadataItem>,
+}
 /// `error.type` is one of Anthropic's documented values (invalid_request_error,
 /// authentication_error, permission_error, not_found_error, request_too_large,
 /// rate_limit_error, api_error, overloaded_error); strict SDK clients parse it.
@@ -1305,6 +1331,10 @@ pub struct GenerateRequest {
     /// kept separate from `require_reasoning` (grammar gate).
     #[prost(string, optional, tag = "42")]
     pub initial_reasoning_state: ::core::option::Option<::prost::alloc::string::String>,
+    /// Metadata-only multimodal descriptors paired with pre-tokenized input_ids
+    /// (requires --trust-caller-mm-hashes).
+    #[prost(message, optional, tag = "43")]
+    pub mm_metadata: ::core::option::Option<MmMetadataList>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.
@@ -2874,6 +2904,13 @@ pub struct OpenAiChatCompletionRequest {
     pub routed_dp_rank: ::core::option::Option<i64>,
     #[prost(int64, optional, tag = "76")]
     pub disagg_prefill_dp_rank: ::core::option::Option<i64>,
+    /// Metadata-only multimodal descriptors paired with pre-tokenized input_ids
+    /// (requires --trust-caller-mm-hashes).
+    #[prost(message, optional, tag = "77")]
+    pub mm_metadata: ::core::option::Option<MmMetadataList>,
+    /// External encoder handoff descriptor forwarded to GenerateReqInput.
+    #[prost(string, optional, tag = "78")]
+    pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// `ChatMessage`, the unary reply's message.
 #[derive(Clone, PartialEq, ::prost::Message)]

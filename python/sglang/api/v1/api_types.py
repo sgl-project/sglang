@@ -129,6 +129,28 @@ class ErrorBody(msgspec.Struct, kw_only=True, frozen=True):
         return encode_ErrorBody(self)
 
 
+class MmMetadataItem(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.MmMetadataItem: JSON object (unknown keys ignored)."""
+
+    modality: str = ""
+    offset_start: int = 0
+    offset_end: int = 0
+    content_hash: str = ""
+    grid_h: Optional[int] = None
+    grid_w: Optional[int] = None
+    vit_h: Optional[int] = None
+    vit_w: Optional[int] = None
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "MmMetadataItem":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_MmMetadataItem(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_MmMetadataItem(self)
+
+
 class AnthropicError(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.AnthropicError: JSON object (unknown keys ignored)."""
 
@@ -1548,6 +1570,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
     initial_reasoning_state: Optional[str] = None
+    mm_metadata: Optional[MmMetadataList] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -2881,6 +2904,8 @@ class OpenAiChatCompletionRequest(msgspec.Struct, kw_only=True, frozen=True):
     bootstrap_room: Optional[Int64OrList] = None
     routed_dp_rank: Optional[int] = None
     disagg_prefill_dp_rank: Optional[int] = None
+    mm_metadata: Optional[MmMetadataList] = None
+    encoder_handoff: Optional[Any] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "OpenAiChatCompletionRequest":
@@ -4400,6 +4425,9 @@ OptionalInt64 = Optional[int]
 # sglang.api.v1.OptionalInt64List: JSON bare array.
 OptionalInt64List = List[OptionalInt64]
 
+# sglang.api.v1.MmMetadataList: JSON bare array.
+MmMetadataList = List[MmMetadataItem]
+
 # sglang.api.v1.AnthropicContentBlock: JSON object tagged by its type key.
 AnthropicContentBlock = Union[AnthropicTextBlock, AnthropicImageBlock, AnthropicToolUseBlock, AnthropicToolResultBlock, AnthropicToolReferenceBlock, AnthropicSearchResultBlock, AnthropicThinkingBlock, AnthropicRedactedThinkingBlock]
 
@@ -4779,6 +4807,54 @@ def encode_ErrorBody(v: ErrorBody) -> Dict[str, Any]:
     if v.retryable is not None:
         d["retryable"] = v.retryable
     return d
+
+
+def decode_MmMetadataItem(value: Any) -> MmMetadataItem:
+    m = _expect_map(value, expected="struct MmMetadataItem")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "modality":
+            kw["modality"] = _expect_str(x, expected="a string")
+        elif key == "offset_start":
+            kw["offset_start"] = _expect_int(x, expected="i64")
+        elif key == "offset_end":
+            kw["offset_end"] = _expect_int(x, expected="i64")
+        elif key == "content_hash":
+            kw["content_hash"] = _expect_str(x, expected="a string")
+        elif key == "grid_h":
+            kw["grid_h"] = None if x is None else _expect_int(x, expected="i64")
+        elif key == "grid_w":
+            kw["grid_w"] = None if x is None else _expect_int(x, expected="i64")
+        elif key == "vit_h":
+            kw["vit_h"] = None if x is None else _expect_int(x, expected="i64")
+        elif key == "vit_w":
+            kw["vit_w"] = None if x is None else _expect_int(x, expected="i64")
+    return MmMetadataItem(**kw)
+
+
+def encode_MmMetadataItem(v: MmMetadataItem) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["modality"] = v.modality
+    d["offset_start"] = v.offset_start
+    d["offset_end"] = v.offset_end
+    d["content_hash"] = v.content_hash
+    if v.grid_h is not None:
+        d["grid_h"] = v.grid_h
+    if v.grid_w is not None:
+        d["grid_w"] = v.grid_w
+    if v.vit_h is not None:
+        d["vit_h"] = v.vit_h
+    if v.vit_w is not None:
+        d["vit_w"] = v.vit_w
+    return d
+
+
+def decode_MmMetadataList(value: Any) -> MmMetadataList:
+    return [decode_MmMetadataItem(e) for e in _expect_seq(value, expected="a sequence")]
+
+
+def encode_MmMetadataList(v: MmMetadataList) -> List[Any]:
+    return [encode_MmMetadataItem(e) for e in v]
 
 
 def decode_AnthropicError(value: Any) -> AnthropicError:
@@ -7115,6 +7191,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["encoder_handoff"] = x
         elif key == "initial_reasoning_state":
             kw["initial_reasoning_state"] = None if x is None else _expect_str(x, expected="a string")
+        elif key == "mm_metadata":
+            kw["mm_metadata"] = None if x is None else decode_MmMetadataList(x)
     return GenerateRequest(**kw)
 
 
@@ -7200,6 +7278,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["encoder_handoff"] = v.encoder_handoff
     if v.initial_reasoning_state is not None:
         d["initial_reasoning_state"] = v.initial_reasoning_state
+    if v.mm_metadata is not None:
+        d["mm_metadata"] = encode_MmMetadataList(v.mm_metadata)
     return d
 
 
@@ -9756,6 +9836,10 @@ def decode_OpenAiChatCompletionRequest(value: Any) -> OpenAiChatCompletionReques
             kw["routed_dp_rank"] = None if x is None else _expect_int(x, expected="i64")
         elif key == "disagg_prefill_dp_rank":
             kw["disagg_prefill_dp_rank"] = None if x is None else _expect_int(x, expected="i64")
+        elif key == "mm_metadata":
+            kw["mm_metadata"] = None if x is None else decode_MmMetadataList(x)
+        elif key == "encoder_handoff":
+            kw["encoder_handoff"] = x
     return OpenAiChatCompletionRequest(**kw)
 
 
@@ -9891,6 +9975,10 @@ def encode_OpenAiChatCompletionRequest(v: OpenAiChatCompletionRequest) -> Dict[s
         d["routed_dp_rank"] = v.routed_dp_rank
     if v.disagg_prefill_dp_rank is not None:
         d["disagg_prefill_dp_rank"] = v.disagg_prefill_dp_rank
+    if v.mm_metadata is not None:
+        d["mm_metadata"] = encode_MmMetadataList(v.mm_metadata)
+    if v.encoder_handoff is not None:
+        d["encoder_handoff"] = v.encoder_handoff
     return d
 
 

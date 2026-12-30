@@ -22,7 +22,7 @@ from typing import (
     Sequence,
 )
 
-from sglang.srt.runtime_context import get_disagg, get_model, get_serving
+from sglang.srt.runtime_context import get_disagg, get_mm, get_model, get_serving
 
 
 class ThinkingMode(str, Enum):
@@ -153,6 +153,7 @@ from sglang.srt.hf_transformers.mistral_utils import (
     uses_mistral_common_image_placeholders,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.mm_utils import parse_mm_metadata_items
 from sglang.srt.managers.req_types import (
     InitialReasoningState,
     InitialReasoningStateType,
@@ -2344,8 +2345,27 @@ class OpenAIServingChat(OpenAIServingBase):
         validate_max_output_tokens: bool = True,
     ) -> str | None:
         """Validate that the input is valid."""
-        if not request.messages:
+        if request.input_ids is not None:
+            if len(request.input_ids) == 0:
+                return "input_ids cannot be empty."
+        elif not request.messages:
             return "Messages cannot be empty."
+
+        if request.mm_metadata:
+            if request.input_ids is None:
+                return "mm_metadata requires input_ids."
+            if not get_mm().trust_caller_mm_hashes:
+                return "mm_metadata requires --trust-caller-mm-hashes to be enabled."
+            try:
+                parse_mm_metadata_items(
+                    [
+                        item.model_dump(exclude_none=True)
+                        for item in request.mm_metadata
+                    ],
+                    num_tokens=len(request.input_ids),
+                )
+            except ValueError as e:
+                return str(e)
 
         template_error = request_chat_template_error(
             request.chat_template_kwargs, self.default_chat_template_kwargs
@@ -2710,6 +2730,12 @@ class OpenAIServingChat(OpenAIServingBase):
             image_data=processed_messages.image_data,
             video_data=processed_messages.video_data,
             audio_data=processed_messages.audio_data,
+            mm_metadata=(
+                [item.model_dump(exclude_none=True) for item in request.mm_metadata]
+                if request.mm_metadata is not None
+                else None
+            ),
+            encoder_handoff=request.encoder_handoff,
             sampling_params=sampling_params,
             return_logprob=request.logprobs,
             logprob_start_len=-1,

@@ -622,6 +622,137 @@ impl<'de> ::serde::Deserialize<'de> for ErrorBody {
     }
 }
 
+impl ::serde::Serialize for MmMetadataItem {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "modality", &self.modality)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "offset_start", &self.offset_start)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "offset_end", &self.offset_end)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "content_hash", &self.content_hash)?;
+        if let Some(v) = &self.grid_h {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "grid_h", v)?;
+        }
+        if let Some(v) = &self.grid_w {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "grid_w", v)?;
+        }
+        if let Some(v) = &self.vit_h {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "vit_h", v)?;
+        }
+        if let Some(v) = &self.vit_w {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "vit_w", v)?;
+        }
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for MmMetadataItem {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = MmMetadataItem;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct MmMetadataItem")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_modality = None;
+                let mut f_offset_start = None;
+                let mut f_offset_end = None;
+                let mut f_content_hash = None;
+                let mut f_grid_h = None;
+                let mut f_grid_w = None;
+                let mut f_vit_h = None;
+                let mut f_vit_w = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "modality" => {
+                            if f_modality.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("modality"));
+                            }
+                            f_modality = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "offset_start" => {
+                            if f_offset_start.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("offset_start"));
+                            }
+                            f_offset_start = Some(map.next_value::<i64>()?);
+                        }
+                        "offset_end" => {
+                            if f_offset_end.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("offset_end"));
+                            }
+                            f_offset_end = Some(map.next_value::<i64>()?);
+                        }
+                        "content_hash" => {
+                            if f_content_hash.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("content_hash"));
+                            }
+                            f_content_hash =
+                                Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "grid_h" => {
+                            if f_grid_h.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("grid_h"));
+                            }
+                            f_grid_h = Some(map.next_value::<Option<i64>>()?);
+                        }
+                        "grid_w" => {
+                            if f_grid_w.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("grid_w"));
+                            }
+                            f_grid_w = Some(map.next_value::<Option<i64>>()?);
+                        }
+                        "vit_h" => {
+                            if f_vit_h.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("vit_h"));
+                            }
+                            f_vit_h = Some(map.next_value::<Option<i64>>()?);
+                        }
+                        "vit_w" => {
+                            if f_vit_w.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("vit_w"));
+                            }
+                            f_vit_w = Some(map.next_value::<Option<i64>>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MmMetadataItem {
+                    modality: f_modality.unwrap_or_default(),
+                    offset_start: f_offset_start.unwrap_or_default(),
+                    offset_end: f_offset_end.unwrap_or_default(),
+                    content_hash: f_content_hash.unwrap_or_default(),
+                    grid_h: f_grid_h.flatten(),
+                    grid_w: f_grid_w.flatten(),
+                    vit_h: f_vit_h.flatten(),
+                    vit_w: f_vit_w.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for MmMetadataList {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.items.iter())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for MmMetadataList {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(MmMetadataList {
+            items: <::prost::alloc::vec::Vec<MmMetadataItem> as ::serde::Deserialize>::deserialize(
+                deserializer,
+            )?,
+        })
+    }
+}
+
 impl ::serde::Serialize for AnthropicError {
     fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -7607,6 +7738,9 @@ impl ::serde::Serialize for GenerateRequest {
         if let Some(v) = &self.initial_reasoning_state {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "initial_reasoning_state", v)?;
         }
+        if let Some(v) = &self.mm_metadata {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "mm_metadata", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7664,6 +7798,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
                 let mut f_initial_reasoning_state = None;
+                let mut f_mm_metadata = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7966,6 +8101,12 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                             f_initial_reasoning_state =
                                 Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
                         }
+                        "mm_metadata" => {
+                            if f_mm_metadata.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("mm_metadata"));
+                            }
+                            f_mm_metadata = Some(map.next_value::<Option<MmMetadataList>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -8013,6 +8154,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
                     initial_reasoning_state: f_initial_reasoning_state.flatten(),
+                    mm_metadata: f_mm_metadata.flatten(),
                 })
             }
         }
@@ -15996,6 +16138,17 @@ impl ::serde::Serialize for OpenAiChatCompletionRequest {
         if let Some(v) = &self.disagg_prefill_dp_rank {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "disagg_prefill_dp_rank", v)?;
         }
+        if let Some(v) = &self.mm_metadata {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "mm_metadata", v)?;
+        }
+        if let Some(v) = &self.encoder_handoff {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "encoder_handoff",
+                &::serde_json::from_str::<::serde_json::Value>(v)
+                    .unwrap_or(::serde_json::Value::Null),
+            )?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -16087,6 +16240,8 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiChatCompletionRequest {
                 let mut f_bootstrap_room = None;
                 let mut f_routed_dp_rank = None;
                 let mut f_disagg_prefill_dp_rank = None;
+                let mut f_mm_metadata = None;
+                let mut f_encoder_handoff = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "messages" => {
@@ -16662,6 +16817,21 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiChatCompletionRequest {
                             }
                             f_disagg_prefill_dp_rank = Some(map.next_value::<Option<i64>>()?);
                         }
+                        "mm_metadata" => {
+                            if f_mm_metadata.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("mm_metadata"));
+                            }
+                            f_mm_metadata = Some(map.next_value::<Option<MmMetadataList>>()?);
+                        }
+                        "encoder_handoff" => {
+                            if f_encoder_handoff.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("encoder_handoff"));
+                            }
+                            f_encoder_handoff = Some(
+                                map.next_value::<Option<::serde_json::Value>>()?
+                                    .map(|v| v.to_string()),
+                            );
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -16746,6 +16916,8 @@ impl<'de> ::serde::Deserialize<'de> for OpenAiChatCompletionRequest {
                     bootstrap_room: f_bootstrap_room.flatten(),
                     routed_dp_rank: f_routed_dp_rank.flatten(),
                     disagg_prefill_dp_rank: f_disagg_prefill_dp_rank.flatten(),
+                    mm_metadata: f_mm_metadata.flatten(),
+                    encoder_handoff: f_encoder_handoff.flatten(),
                 })
             }
         }

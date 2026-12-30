@@ -68,6 +68,7 @@ from pydantic import (
     PrivateAttr,
     SerializationInfo,
     StrictBool,
+    StrictInt,
     field_serializer,
     field_validator,
     model_serializer,
@@ -1013,6 +1014,19 @@ class WebSearchOptions(BaseModel):
     blocked_domains: Optional[List[str]] = None
 
 
+class MultimodalMetadataItem(BaseModel):
+    """Metadata-only multimodal descriptor for pre-tokenized ingress."""
+
+    modality: Literal["image", "video", "audio"]
+    offset_start: StrictInt
+    offset_end: StrictInt
+    content_hash: str
+    grid_h: Optional[StrictInt] = None
+    grid_w: Optional[StrictInt] = None
+    vit_h: Optional[StrictInt] = None
+    vit_w: Optional[StrictInt] = None
+
+
 class ChatCompletionRequest(PDRoutingFields):
     _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
@@ -1034,7 +1048,8 @@ class ChatCompletionRequest(PDRoutingFields):
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
-    messages: List[ChatCompletionMessageParam]
+    # May be omitted, null, or empty when pre-tokenized `input_ids` is supplied.
+    messages: List[ChatCompletionMessageParam] = Field(default_factory=list)
     model: str = Field(
         default=DEFAULT_MODEL_NAME,
         description="Model name. Supports LoRA adapters via 'base-model:adapter-name' syntax.",
@@ -1189,9 +1204,13 @@ class ChatCompletionRequest(PDRoutingFields):
     )
 
     # Pre-computed prompt token IDs: when provided, bypasses chat template
-    # tokenization entirely.  Messages are still used to derive stop tokens
-    # and tool_call_constraint.
+    # rendering and tokenization entirely; `messages` may be omitted/empty.
     input_ids: Optional[List[int]] = None
+    # Metadata-only multimodal descriptors paired with `input_ids`
+    # (requires `--trust-caller-mm-hashes`).
+    mm_metadata: Optional[List[MultimodalMetadataItem]] = None
+    # External encoder handoff descriptor forwarded to GenerateReqInput.
+    encoder_handoff: Optional[Dict[str, Any]] = None
 
     # For request id
     rid: Optional[Union[List[str], str]] = None
@@ -1237,6 +1256,13 @@ class ChatCompletionRequest(PDRoutingFields):
         request._tool_choice_explicit = explicit
         request._message_tools_indices = message_tools_indices
         return request
+
+    @field_validator("messages", mode="before")
+    @classmethod
+    def coerce_null_messages(cls, value):
+        if value is None:
+            return []
+        return value
 
     @field_validator("reasoning_effort", mode="before")
     @classmethod

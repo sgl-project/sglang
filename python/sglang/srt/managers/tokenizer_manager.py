@@ -169,6 +169,7 @@ from sglang.srt.managers.load_snapshot import (
 )
 from sglang.srt.managers.mm_utils import (
     apply_canonical_caller_mm_hashes,
+    build_metadata_only_mm_inputs,
     wrap_shm_features,
 )
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
@@ -1767,6 +1768,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         token_type_ids = None
         special_tokens_mask = None
         contains_mm_input = obj.contains_mm_input()
+        has_mm_metadata = (
+            isinstance(obj, GenerateReqInput)
+            and obj.mm_metadata is not None
+            and len(obj.mm_metadata) > 0
+        )
+        if has_mm_metadata:
+            if contains_mm_input:
+                raise ValueError(
+                    "mm_metadata cannot be combined with image_data, video_data, or audio_data."
+                )
+            if obj.input_ids is None:
+                raise ValueError("mm_metadata requires pre-tokenized input_ids.")
         is_cross_encoder_request = (
             isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request
         )
@@ -1879,8 +1892,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "MossVLForConditionalGeneration"
             in self.model_config.hf_config.architectures
         )
-        should_run_mm_processor = self.mm_processor is not None and (
-            contains_mm_input or is_mossvl
+        should_run_mm_processor = (
+            not has_mm_metadata
+            and self.mm_processor is not None
+            and (contains_mm_input or is_mossvl)
         )
 
         mm_inputs = None
@@ -2007,6 +2022,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         mm_inputs = await self._prepare_mm_features_for_dispatch(
                             obj, mm_inputs
                         )
+            elif has_mm_metadata:
+                mm_tokens = (
+                    self.mm_processor.mm_tokens
+                    if self.mm_processor is not None
+                    else None
+                )
+                mm_inputs = build_metadata_only_mm_inputs(
+                    input_ids=input_ids,
+                    mm_metadata=obj.mm_metadata,
+                    trust_caller_mm_hashes=get_mm().trust_caller_mm_hashes,
+                    mm_hashes=obj.mm_hashes,
+                    im_token_id=mm_tokens.image_token_id if mm_tokens else None,
+                    video_token_id=mm_tokens.video_token_id if mm_tokens else None,
+                    audio_token_id=mm_tokens.audio_token_id if mm_tokens else None,
+                )
 
             input_ids, token_type_ids, mm_inputs = self._truncate_embedding_input(
                 obj, input_ids, token_type_ids, mm_inputs, special_tokens_mask
@@ -3063,6 +3093,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 raise ValueError(
                     "For multimodal input processing do not set `enable_tokenizer_batch_encode`."
                 )
+            if isinstance(obj[i], GenerateReqInput) and obj[i].mm_metadata:
+                raise ValueError("mm_metadata requires pre-tokenized input_ids.")
             if obj[i].input_ids is not None:
                 raise ValueError(
                     "Batch tokenization is not needed for pre-tokenized input_ids. Do not set `enable_tokenizer_batch_encode`."

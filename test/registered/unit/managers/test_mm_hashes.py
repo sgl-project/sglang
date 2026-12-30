@@ -9,10 +9,16 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
+from pydantic import ValidationError
 
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
+    MultimodalMetadataItem,
+)
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.mm_utils import (
     apply_canonical_caller_mm_hashes,
+    build_metadata_only_mm_inputs,
     canonical_mm_pad_value,
     canonical_mm_pad_values,
     compute_canonical_mm_identity,
@@ -22,7 +28,9 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
     MultimodalDataItem,
+    MultimodalInputs,
     MultimodalProcessorOutput,
+    media_kv_namespace_identities,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
@@ -348,6 +356,306 @@ class TestCanonicalCallerMmHashes(CustomTestCase):
             role="tokenizer",
         )
         KimiGridMMDataMixin.reject_caller_image_identity([], req)
+
+
+class TestMetadataOnlyMmIngress(CustomTestCase):
+    """Metadata-only mm_metadata ingress builds canonical MultimodalInputs
+    without pixel payloads, enforces offset and trust boundaries, and supports
+    token-in /v1/chat/completions requests without messages."""
+
+    HASH_A = "a1b2c3d4" * 8
+    HASH_B = "0f1e2d3c" * 8
+
+    def test_build_metadata_only_mm_inputs_matches_canonical_pixel_path(self):
+        input_ids = [10, 99, 99, 99, 99, 20, 99, 99, 99, 99, 99, 30]
+        # Intentionally pass descriptors out of offset order to verify sorting.
+        descriptors = [
+            {
+                "modality": "image",
+                "offset_start": 6,
+                "offset_end": 10,
+                "content_hash": self.HASH_B,
+                "grid_h": 2,
+                "grid_w": 2,
+                "vit_h": 4,
+                "vit_w": 4,
+            },
+            {
+                "modality": "image",
+                "offset_start": 1,
+                "offset_end": 4,
+                "content_hash": self.HASH_A,
+                "grid_h": 1,
+                "grid_w": 2,
+                "vit_h": 2,
+                "vit_w": 4,
+            },
+        ]
+
+        out = build_metadata_only_mm_inputs(
+            input_ids=input_ids,
+            mm_metadata=descriptors,
+            trust_caller_mm_hashes=True,
+            im_token_id=99,
+        )
+        self.assertIsNotNone(out)
+        self.assertEqual(out.input_ids, input_ids)
+        self.assertEqual(out.im_token_id, 99)
+        self.assertEqual(len(out.mm_items), 2)
+
+        first, second = out.mm_items
+        self.assertIsNone(first.feature)
+        self.assertIsNone(first.precomputed_embeddings)
+        self.assertEqual(first.offsets, [(1, 4)])
+        self.assertEqual(
+            first.model_specific_data,
+            {
+                "metadata_only": True,
+                "n_llm_h": 1,
+                "n_llm_w": 2,
+                "n_vit_h": 2,
+                "n_vit_w": 4,
+            },
+        )
+        self.assertEqual(first.n_vit_h, 2)
+        self.assertEqual(first.n_vit_w, 4)
+        self.assertTrue(first.metadata_only)
+        self.assertTrue(first.uses_canonical_caller_identity)
+        self.assertIsNone(first.processor_fingerprint)
+        self.assertEqual(
+            first.identity, compute_canonical_mm_identity("image", self.HASH_A)
+        )
+        self.assertEqual(second.offsets, [(6, 10)])
+        self.assertEqual(
+            second.identity, compute_canonical_mm_identity("image", self.HASH_B)
+        )
+
+        pads_a = canonical_mm_pad_values("image", self.HASH_A)
+        pads_b = canonical_mm_pad_values("image", self.HASH_B)
+        expected_padded = [10, *pads_a, 20, *pads_b, pads_b[0], 30]
+        self.assertEqual(out.padded_input_ids, expected_padded)
+
+        # Round-trip through scheduler-side MultimodalInputs.from_processor_output.
+        mm_inputs = MultimodalInputs.from_processor_output(
+            out, requires_mm_token_modalities=True
+        )
+        self.assertEqual(mm_inputs.padded_input_ids, expected_padded)
+        self.assertIsNone(
+            media_kv_namespace_identities(
+                input_ids=mm_inputs.padded_input_ids, mm_items=mm_inputs.mm_items
+            )
+        )
+
+        # Parity check against a pixel-backed item with trusted caller hashes.
+        pixel_out = MultimodalProcessorOutput(
+            input_ids=list(input_ids),
+            padded_input_ids=list(input_ids),
+            mm_items=[
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.zeros(4),
+                    offsets=[(1, 4)],
+                ),
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.ones(4),
+                    offsets=[(6, 10)],
+                ),
+            ],
+        )
+        apply_canonical_caller_mm_hashes(
+            pixel_out,
+            mm_hashes=[self.HASH_A, self.HASH_B],
+            trust_caller_mm_hashes=True,
+        )
+        self.assertEqual(mm_inputs.padded_input_ids, pixel_out.padded_input_ids)
+
+    def test_metadata_only_mm_inputs_enforces_trust_and_offset_boundaries(self):
+        valid = [
+            {
+                "modality": "image",
+                "offset_start": 1,
+                "offset_end": 4,
+                "content_hash": self.HASH_A,
+            }
+        ]
+        # Empty list is a clean no-op even when trust flag is False.
+        self.assertIsNone(
+            build_metadata_only_mm_inputs(
+                input_ids=[1, 2, 3],
+                mm_metadata=[],
+                trust_caller_mm_hashes=False,
+            )
+        )
+        # Untrusted server must reject metadata-only mm_metadata.
+        with self.assertRaisesRegex(ValueError, "--trust-caller-mm-hashes"):
+            build_metadata_only_mm_inputs(
+                input_ids=[1, 2, 3, 4, 5],
+                mm_metadata=valid,
+                trust_caller_mm_hashes=False,
+            )
+
+        bad_cases = [
+            # Out of bounds
+            [
+                {
+                    "modality": "image",
+                    "offset_start": -1,
+                    "offset_end": 2,
+                    "content_hash": self.HASH_A,
+                }
+            ],
+            [
+                {
+                    "modality": "image",
+                    "offset_start": 1,
+                    "offset_end": 5,
+                    "content_hash": self.HASH_A,
+                }
+            ],
+            # Reversed range
+            [
+                {
+                    "modality": "image",
+                    "offset_start": 3,
+                    "offset_end": 2,
+                    "content_hash": self.HASH_A,
+                }
+            ],
+            # Bool offset
+            [
+                {
+                    "modality": "image",
+                    "offset_start": False,
+                    "offset_end": True,
+                    "content_hash": self.HASH_A,
+                }
+            ],
+            # Overlapping spans (inclusive endpoints touch at 2)
+            [
+                {
+                    "modality": "image",
+                    "offset_start": 0,
+                    "offset_end": 2,
+                    "content_hash": self.HASH_A,
+                },
+                {
+                    "modality": "image",
+                    "offset_start": 2,
+                    "offset_end": 4,
+                    "content_hash": self.HASH_B,
+                },
+            ],
+            # Invalid hash
+            [
+                {
+                    "modality": "image",
+                    "offset_start": 0,
+                    "offset_end": 1,
+                    "content_hash": "not-a-sha256",
+                }
+            ],
+            # Non-positive grid_h
+            [
+                {
+                    "modality": "image",
+                    "offset_start": 0,
+                    "offset_end": 1,
+                    "content_hash": self.HASH_A,
+                    "grid_h": 0,
+                }
+            ],
+            # Invalid modality
+            [
+                {
+                    "modality": "pointcloud",
+                    "offset_start": 0,
+                    "offset_end": 1,
+                    "content_hash": self.HASH_A,
+                }
+            ],
+        ]
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    build_metadata_only_mm_inputs(
+                        input_ids=[10, 20, 30, 40, 50],
+                        mm_metadata=bad,
+                        trust_caller_mm_hashes=True,
+                    )
+
+    def test_generate_req_input_mm_metadata_normalization(self):
+        meta = [
+            {
+                "modality": "image",
+                "offset_start": 1,
+                "offset_end": 2,
+                "content_hash": self.HASH_A,
+            }
+        ]
+        # Single request with parallel sampling n=2.
+        req = GenerateReqInput(
+            input_ids=[1, 9, 9, 2],
+            mm_metadata=meta,
+            sampling_params={"n": 2, "max_new_tokens": 4},
+        )
+        req.normalize_batch_and_arguments()
+        self.assertEqual(req[0].mm_metadata, meta)
+        self.assertEqual(req[1].mm_metadata, meta)
+
+        # Batch request mixing metadata and text-only entries.
+        batch = GenerateReqInput(
+            input_ids=[[1, 9, 9, 2], [3, 4]],
+            mm_metadata=[meta, None],
+        )
+        batch.normalize_batch_and_arguments()
+        self.assertEqual(batch[0].mm_metadata, meta)
+        self.assertIsNone(batch[1].mm_metadata)
+
+        # Mismatched batch length rejected.
+        bad_batch = GenerateReqInput(
+            input_ids=[[1, 2], [3, 4]],
+            mm_metadata=[meta],
+        )
+        with self.assertRaisesRegex(ValueError, "mm_metadata"):
+            bad_batch.normalize_batch_and_arguments()
+
+    def test_chat_completion_request_accepts_input_ids_without_messages(self):
+        meta = {
+            "modality": "image",
+            "offset_start": 1,
+            "offset_end": 4,
+            "content_hash": self.HASH_A,
+            "grid_h": 1,
+            "grid_w": 2,
+            "vit_h": 2,
+            "vit_w": 4,
+        }
+        handoff = {
+            "encoder_url": "http://enc:30000",
+            "parts": [{"modality": "image", "items": 1}],
+        }
+        for raw in (
+            {"model": "m", "input_ids": [1, 9, 9, 9, 9, 2]},
+            {"model": "m", "messages": None, "input_ids": [1, 9, 9, 9, 9, 2]},
+            {"model": "m", "messages": [], "input_ids": [1, 9, 9, 9, 9, 2]},
+        ):
+            req = ChatCompletionRequest.model_validate(
+                {**raw, "mm_metadata": [meta], "encoder_handoff": handoff}
+            )
+            self.assertEqual(req.messages, [])
+            self.assertEqual(req.input_ids, [1, 9, 9, 9, 9, 2])
+            self.assertEqual(req.mm_metadata, [MultimodalMetadataItem(**meta)])
+            self.assertEqual(req.encoder_handoff, handoff)
+
+        with self.assertRaises(ValidationError):
+            ChatCompletionRequest.model_validate(
+                {
+                    "model": "m",
+                    "input_ids": [1, 2],
+                    "mm_metadata": [{**meta, "offset_start": True}],
+                }
+            )
 
 
 if __name__ == "__main__":

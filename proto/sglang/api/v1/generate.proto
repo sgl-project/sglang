@@ -94,6 +94,9 @@ message GenerateRequest {
   // Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
   // kept separate from `require_reasoning` (grammar gate).
   optional string initial_reasoning_state = 42;
+  // Metadata-only multimodal descriptors paired with pre-tokenized input_ids
+  // (requires --trust-caller-mm-hashes).
+  optional MmMetadataList mm_metadata = 43;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and
