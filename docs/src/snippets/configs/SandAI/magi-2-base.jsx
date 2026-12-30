@@ -17,14 +17,17 @@ export const config = (() => {
   const supportsGptq = (s) =>
     s.hw === "h200" || RTX.has(s.hw);
 
+  const singlePro = (s) => s.hw === "rtxpro6000" && Number(s.gpus_per_node) === 1;
   const dualPro = (s) => s.hw === "rtxpro6000" && Number(s.gpus_per_node) === 2;
   const quad5090 = (s) => s.hw === "rtx5090" && Number(s.gpus_per_node) === 4;
-  const singleRtxPrefetch = (s) =>
-    RTX.has(s.hw) && Number(s.gpus_per_node) === 1 &&
-    (s.checkpoint === "gptq_int4" || (s.hw === "rtx5090" && s.checkpoint === "nvfp4_prequant"));
+  const rtxFaPrefetch = (s) =>
+    (quad5090(s) && s.checkpoint === "gptq_int4") ||
+    (RTX.has(s.hw) && Number(s.gpus_per_node) === 1 &&
+      (s.checkpoint === "gptq_int4" || (s.hw === "rtx5090" && s.checkpoint === "nvfp4_prequant")));
   const rtxSol = (s) =>
-    ((dualPro(s) || quad5090(s)) && s.checkpoint === "gptq_int4") ||
+    ((singlePro(s) || dualPro(s) || quad5090(s)) && s.checkpoint === "gptq_int4") ||
     (dualPro(s) && s.checkpoint === "nvfp4_prequant");
+  const jointS6 = (s) => s.profile === "rtx_sol" && s.checkpoint === "gptq_int4" && (singlePro(s) || quad5090(s));
   const supportsNvfp4 = (s) => {
     const n = Number(s.gpus_per_node);
     return (BLACKWELL.has(s.hw) && n === 4) || (RTX.has(s.hw) && n === 1) || dualPro(s);
@@ -90,11 +93,11 @@ export const config = (() => {
     const singleW4A4 = RTX.has(s.hw) && n === 1 && s.checkpoint === "nvfp4_prequant" && s.profile === "nvfp4_w4a4";
     if (
       singleW4A4 ||
-      (s.profile === "rtx_prefetch" && singleRtxPrefetch(s)) ||
+      (s.profile === "rtx_prefetch" && rtxFaPrefetch(s)) ||
       (s.profile === "rtx_sol" && rtxSol(s))
     ) {
       result.serve = "offline";
-      const cache = quad5090(s) ? "s6_joint" : "off";
+      const cache = jointS6(s) ? "s6_joint" : "off";
       if (s.mode === "text" && s.clip === "five" && quality === "high" && s.cache === cache) {
         result.request = "offline";
       }
@@ -308,17 +311,17 @@ export const config = (() => {
           },
           {
             id: "rtx_prefetch",
-            showWhen: singleRtxPrefetch,
+            showWhen: rtxFaPrefetch,
             label: "FA + expert prefetch",
-            description: "Stream GPTQ INT4 or NVFP4 W4A4 experts on one GPU. Use local NVMe when weights do not fit in host RAM.",
-            learnMore: "#single-gpu-options",
+            description: "Prefetch experts on one RTX GPU or four RTX 5090s with GPTQ INT4. Use local NVMe when weights exceed host RAM.",
+            learnMore: "#rtx-blackwell",
           },
           {
             id: "rtx_sol",
             showWhen: rtxSol,
             label: "Sol + expert prefetch",
             description: "Experimental. Use the 5s text clip. Protect four dense steps for INT4 or two for mixed NVFP4. Set up Sol with LSE support first.",
-            learnMore: "#multi-gpu-rtx-recipes",
+            learnMore: "#rtx-blackwell",
           },
         ],
       },
@@ -405,7 +408,7 @@ export const config = (() => {
           {
             id: "s6_joint",
             label: "S6 joint (audio + video)",
-            showWhen: (s) => s.profile === "rtx_sol" && quad5090(s),
+            showWhen: jointS6,
             description: "First-order TaylorSeer skips six steps for both audio and video. Check speech timing and available VRAM.",
           },
         ],
@@ -490,8 +493,8 @@ export const config = (() => {
         const q = effectiveQuality(s);
         const rtx = s.profile === "rtx_sol";
         const sol = s.profile === "fp8_sol" || rtx;
-        const singlePrefetch = s.profile === "rtx_prefetch";
-        const prefetch = rtx || singlePrefetch;
+        const prefetch = rtx || s.profile === "rtx_prefetch";
+        const singlePrefetch = prefetch && n === 1;
         const nvfp4Tier = singlePrefetch ? "nvfp4_w4a4" : "nvfp4_cost";
         const profile = prefetch ? (s.checkpoint === "gptq_int4" ? "gptq_int4" : nvfp4Tier) : s.profile;
 
@@ -501,8 +504,8 @@ export const config = (() => {
         if (s.checkpoint === "gptq_int4" && !supportsGptq(s)) {
           errors.push("GPTQ INT4 (RadixArk/MAGI-2-INT4) requires NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).");
         }
-        if (s.cache === "s6_joint" && !(rtx && quad5090(s))) {
-          errors.push("S6 joint is available for Sol + expert prefetch on four RTX 5090s.");
+        if (s.cache === "s6_joint" && !jointS6(s)) {
+          errors.push("S6 joint requires INT4 and Sol + expert prefetch on one RTX PRO 6000 or four RTX 5090s.");
         }
         if (s.profile === "fp8_sol" && !supportsSol(s)) {
           errors.push("The Sol recipe requires 4 × B300, 4 × H200 or 8 × H200.");
@@ -557,8 +560,9 @@ export const config = (() => {
           flags.push("--attention-backend-config '" + JSON.stringify(params) + "'");
         }
 
-        const autoGptq = (s.hw === "h200" || (rtx && quad5090(s))) && profile === "gptq_int4";
-        const layers = residentLayersOf(s.hw, n, profile);
+        const autoGptq = (s.hw === "h200" || (prefetch && quad5090(s))) && profile === "gptq_int4";
+        const proSol = rtx && singlePro(s);
+        const layers = proSol ? 14 : residentLayersOf(s.hw, n, profile);
         const offload = !autoGptq && layers < 40;
 
         if (ascend) {
@@ -581,7 +585,7 @@ export const config = (() => {
           flags.push("--dit-layerwise-resident-layers " + layers);
           if (layers > 0) {
             flags.push(
-              "--dit-layerwise-residency-policy strided",
+              "--dit-layerwise-residency-policy " + (proSol ? "leading" : "strided"),
               "--dit-layerwise-residency-lifetime permanent",
             );
           }
@@ -597,10 +601,8 @@ export const config = (() => {
             flags.push("--pin-cpu-memory false", "--disable-conditioning-cache");
             if (tier === "nvfp4_w4a4") env.push('TMPDIR="${TMPDIR:?Set TMPDIR to a local NVMe directory}"');
           }
-          if (rtx) {
-            if (profile === "nvfp4_cost") flags.push('--component-paths.dense "$INT4_DIR/v1/MAGI-2-int4/base"');
-            if (quad5090(s)) flags.push("--disable-conditioning-cache");
-          }
+          if (prefetch && quad5090(s)) flags.push("--disable-conditioning-cache");
+          if (rtx && profile === "nvfp4_cost") flags.push('--component-paths.dense "$INT4_DIR/v1/MAGI-2-int4/base"');
           if (BLACKWELL.has(s.hw) && isFp8) env.push("SGLANG_MAGI2_SM103_EP_OVERLAP=1");
           if (s.hw === "h200" && n === 8 && isFp8) {
             env.push("SGLANG_MAGI2_SM90_EP_DIRECT=1", "SGLANG_MAGI2_SM90_EP_OVERLAP=0");
@@ -638,7 +640,9 @@ export const config = (() => {
         }
         if (sol) {
           warnings.push("Check for MAGI-2 Sol attention active in the worker log. Short inputs and video references can fall back to FlashAttention.");
-          if (rtx) {
+          if (proSol) {
+            warnings.push("Use S6 joint for the 5s text recipe. It peaked at 90.69 GiB VRAM. Check speech timing.");
+          } else if (rtx) {
             warnings.push("See Multi-GPU RTX recipes for 5s timings and memory. On a stall, disable expert prefetch.");
             if (profile === "nvfp4_cost") warnings.push("Set INT4_DIR to the INT4 V1 download directory to restore BF16 projections. Remove --component-paths.dense and its value to use the community checkpoint alone.");
           } else {
@@ -649,7 +653,7 @@ export const config = (() => {
         if (Number(t.tp_size) > 1) {
           warnings.push("Tensor parallelism can change the output even with the same seed.");
         }
-        if (offload && s.cache !== "off") {
+        if (offload && s.cache !== "off" && !(proSol && s.cache === "s6_joint")) {
           warnings.push("Start with Cache-DiT off. Verify layer streaming and audio on a short cached request before increasing duration.");
         }
         if (amd && (s.mode === "refs" || s.profile === "a8w4")) {
@@ -664,7 +668,7 @@ export const config = (() => {
             ? "Auto GPTQ placement (resident experts)"
             : "Auto GPTQ placement (streamed experts)"
           : offload
-            ? "Layerwise offload (" + layers + "/40" + (layers > 0 ? " strided" : " streaming") + ")"
+            ? "Layerwise offload (" + layers + "/40" + (proSol ? " leading" : layers > 0 ? " strided" : " streaming") + ")"
             : RTX.has(s.hw)
               ? "Resident dense DiT + streamed 4-bit experts"
               : "Resident DiT (40/40)";
@@ -681,7 +685,7 @@ export const config = (() => {
               "TP " + t.tp_size + " × Ulysses " + t.ulysses_degree + " · EP " + n + " · " + residencySummary,
             resolvedSettings: {
               checkpoint: checkpointSummaryOf(s.checkpoint),
-              profile: profileSummaryOf(s.hw, profile) + (rtx ? " + Sol + prefetch" : singlePrefetch ? " + FA + prefetch" : ""),
+              profile: profileSummaryOf(s.hw, profile) + (rtx ? " + Sol + prefetch" : prefetch ? " + FA + prefetch" : ""),
               quality: s.quality === "auto" ? "Auto (" + q + ")" : q,
             },
             errors,

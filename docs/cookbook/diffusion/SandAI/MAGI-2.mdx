@@ -511,21 +511,24 @@ Use the [Ascend request](#ascend-request) to reproduce the [250-frame measuremen
 
 ### RTX Blackwell
 
+Sol D4 and D2 keep the first four or two steps dense. S6 joint skips the middle 36 blocks on six steps for both audio and video.
+
 #### Single-GPU options
 
-Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](https://huggingface.co/mesmertech/MAGI-2-NVFP4). For the prefetch runs, select **FA + expert prefetch**, **Text**, **5s** and **Cache-DiT Off** in the [command builder](#1-quick-start).
+Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](https://huggingface.co/mesmertech/MAGI-2-NVFP4). In the [command builder](#1-quick-start), choose **Text** and **5s**. Start with **FA + expert prefetch** and **Cache-DiT Off**. For faster generation on one PRO 6000, [install Sol](#try-sol-on-nvidia-gpus) and select **Sol + expert prefetch** with **S6 joint**.
 
 <table>
-  <thead><tr><th>GPU</th><th>Weights</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
+  <thead><tr><th>GPU</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
   <tbody>
-    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>33m 31s</td><td>28.45</td><td>90.63 PSS</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>21m 30s</td><td>69.51</td><td>50.35 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>33m 31s</td><td>28.45</td><td>90.63 PSS</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 30s</td><td>69.51</td><td>50.35 PSS</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D4</td><td>S6 joint</td><td>13m 36s</td><td>90.69</td><td>90.82 PSS</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>FA</td><td>Off</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
   </tbody>
 </table>
 
-VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 run used a 59.2 GiB host with local NVMe. INT4 used an earlier prefetch build with cached weights. Allow extra RAM for the file cache or expect slower reads.
+VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 run used a 59.2 GiB host with local NVMe. INT4 runs used cached weights. The INT4 FA timings come from an earlier prefetch build. Allow extra RAM for the file cache or expect slower reads.
 
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
 
@@ -550,7 +553,7 @@ sglang generate --model-path "$MODEL_PATH" \
 ```
 </Tab>
 <Tab title="RTX PRO 6000">
-Use [GPTQ INT4](#gptq-int4-experts). Keep dense layers on the GPU and prefetch one layer of experts at a time.
+With [GPTQ INT4](#gptq-int4-experts), the FA example keeps all dense layers on the GPU. The Sol D4 + S6 joint preset keeps the first 14 layers resident and prefetches experts one head at a time. Check speech timing when skipping audio and video together.
 
 ```bash RTX PRO 6000 Blackwell, 720p, 5 seconds
 CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
@@ -569,20 +572,21 @@ sglang generate --model-path "$MODEL_PATH" \
 
 #### Multi-GPU RTX recipes
 
-Install [Sol with LSE support](#try-sol-on-nvidia-gpus). In the [command builder](#1-quick-start), select **Sol + expert prefetch**, **Text**, **5s** and the Cache-DiT setting below. For NVFP4 mixed, also set `INT4_DIR` for the [INT4 V1](#gptq-int4-experts) BF16 dense projections.
+In the [command builder](#1-quick-start), select **Text**, **5s** and either **FA + expert prefetch** or **Sol + expert prefetch**. For Sol, [install LSE support](#try-sol-on-nvidia-gpus). For NVFP4 mixed, set `INT4_DIR` for the [INT4 V1](#gptq-int4-experts) BF16 dense projections.
 
 <table>
-  <thead><tr><th>GPUs</th><th>Weights</th><th>Cache-DiT</th><th>Time (s)</th><th>Peak VRAM/GPU (GiB)</th><th>Host RAM (GiB)</th></tr></thead>
+  <thead><tr><th>GPUs</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time (s)</th><th>Peak VRAM/GPU (GiB)</th><th>Host RAM (GiB)</th></tr></thead>
   <tbody>
-    <tr><td>2× PRO 6000</td><td>INT4</td><td>Off</td><td>483.48</td><td>59.47</td><td>289.04</td></tr>
-    <tr><td>2× PRO 6000</td><td>NVFP4 mixed</td><td>Off</td><td>404.45</td><td>61.90</td><td>290.43</td></tr>
-    <tr><td>4× 5090</td><td>INT4</td><td>S6 joint</td><td>260.09</td><td>31.74</td><td>353.63</td></tr>
+    <tr><td>4× 5090</td><td>INT4</td><td>FA</td><td>Off</td><td>528.57</td><td>24.61</td><td>356.40</td></tr>
+    <tr><td>4× 5090</td><td>INT4</td><td>Sol D4</td><td>S6 joint</td><td>260.09</td><td>31.74</td><td>353.63</td></tr>
+    <tr><td>2× PRO 6000</td><td>INT4</td><td>Sol D4</td><td>Off</td><td>483.48</td><td>59.47</td><td>289.04</td></tr>
+    <tr><td>2× PRO 6000</td><td>NVFP4 mixed</td><td>Sol D2</td><td>Off</td><td>404.45</td><td>61.90</td><td>290.43</td></tr>
   </tbody>
 </table>
 
 [Offline timings](https://github.com/sgl-project/sglang/pull/62942) cover one 720p clip through decoding, excluding loading and MP4 encoding. Host RAM is combined process PSS, measured at request end on PRO 6000 (warmed) and at peak on 5090 (first request).
 
-S6 joint skips six steps for both audio and video. Turn it off for more VRAM headroom on the 5090.
+On four 5090s, use FA with Cache-DiT off for more VRAM headroom.
 
 **Lower host RAM.** On local NVMe, add `--pin-cpu-memory false` with `--layerwise-prefetch-size experts=1`. A one-step INT4 check (50 frames, 720p, Cache-DiT off) peaked at **53.9 GiB** on 2× PRO 6000 and **117.4 GiB** on 4× 5090. Budget extra RAM for longer clips and filesystem cache. Cache misses can slow generation.
 

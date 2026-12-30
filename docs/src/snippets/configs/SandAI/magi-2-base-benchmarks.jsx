@@ -43,7 +43,7 @@ export const benchmarks = (() => {
   };
 
   const RTX_W4A4 = { ...RTX_TEXT, gpus_per_node: 1, checkpoint: "nvfp4_prequant", profile: "nvfp4_w4a4", cache: "off" };
-  const RTX_PREFETCH = { ...RTX_TEXT, gpus_per_node: 1, profile: "rtx_prefetch", cache: "off" };
+  const RTX_PREFETCH = { ...RTX_TEXT, profile: "rtx_prefetch", cache: "off" };
   const RTX_SOL = { ...RTX_TEXT, profile: "rtx_sol" };
 
   return {
@@ -105,7 +105,7 @@ export const benchmarks = (() => {
     ],
     entries: [
       {
-        match: { ...RTX_PREFETCH, hw: "rtx5090", checkpoint: "nvfp4_prequant" },
+        match: { ...RTX_PREFETCH, gpus_per_node: 1, hw: "rtx5090", checkpoint: "nvfp4_prequant" },
         label: "1× 5090 · NVFP4 W4A4 + prefetch · 5s 720p",
         sglang_version: "f33db0a66a",
         weights_revision: "MAGI-2-NVFP4 @ 95c0f349",
@@ -114,7 +114,7 @@ export const benchmarks = (() => {
         notes: "Host RAM 17.90 GiB (peak PSS). First request with per-head prefetch on a 59.2 GiB host with local NVMe.",
       },
       {
-        match: { ...RTX_PREFETCH, hw: "rtx5090", checkpoint: "gptq_int4" },
+        match: { ...RTX_PREFETCH, gpus_per_node: 1, hw: "rtx5090", checkpoint: "gptq_int4" },
         label: "1× 5090 · INT4 + prefetch · 5s 720p",
         sglang_version: "351749c7 + EP1 prototype",
         weights_revision: "RadixArk/MAGI-2-INT4 V1",
@@ -124,7 +124,16 @@ export const benchmarks = (() => {
         notes: "Host RAM 90.63 GiB (peak PSS). First request with cached weights and per-head prefetch. Quality vs B300 BF16.",
       },
       {
-        match: { ...RTX_PREFETCH, hw: "rtxpro6000", checkpoint: "gptq_int4" },
+        match: { ...RTX_SOL, hw: "rtxpro6000", gpus_per_node: 1, checkpoint: "gptq_int4", cache: "s6_joint" },
+        label: "1× PRO 6000 · INT4 + Sol D4 + S6 joint · 5s 720p",
+        sglang_version: "f33db0a66a",
+        weights_revision: "RadixArk/MAGI-2-INT4 V1",
+        latency_s: 816.36,
+        peak_vram_gib: 90.69,
+        notes: "Host RAM 90.82 GiB (peak combined PSS). Cached weights, 14 resident layers and per-head prefetch.",
+      },
+      {
+        match: { ...RTX_PREFETCH, gpus_per_node: 1, hw: "rtxpro6000", checkpoint: "gptq_int4" },
         label: "1× PRO 6000 · INT4 + prefetch · 5s 720p",
         sglang_version: "351749c7 + EP1 prototype",
         weights_revision: "RadixArk/MAGI-2-INT4 V1",
@@ -172,6 +181,15 @@ export const benchmarks = (() => {
         peak_vram_gib: 61.90,
         quality: { psnr_db: 19.34, lpips: 0.3292, pcm_cos: 0.8921 },
         notes: "Host RAM 290.43 GiB (combined PSS at request end). Warmed offline run. Quality vs B300 BF16.",
+      },
+      {
+        match: { ...RTX_PREFETCH, gpus_per_node: 4, hw: "rtx5090", checkpoint: "gptq_int4" },
+        label: "INT4 + FA + prefetch · 5s 720p",
+        sglang_version: "d3bb399d (#62942)",
+        weights_revision: "RadixArk/MAGI-2-INT4 V1",
+        latency_s: 528.57,
+        peak_vram_gib: 24.61,
+        notes: "Host RAM 356.40 GiB (peak combined PSS). First offline request with Cache-DiT off.",
       },
       {
         match: { ...RTX_SOL, hw: "rtx5090", gpus_per_node: 4, checkpoint: "gptq_int4", cache: "s6_joint" },
