@@ -15,7 +15,6 @@ from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    is_in_ci,
     popen_launch_server,
 )
 
@@ -120,7 +119,6 @@ class TestNixlMoeMooncakeElasticEP(_EPTestBase):
 
     pkill_process_1 = "sglang::scheduler_DP1_TP1_EP1"
 
-    @unittest.skipIf(is_in_ci(), "Skip since the NIXL/Mooncake fault test is flaky.")
     def test_gsm8k_fault_1(self):
         subprocess.run(
             ["pkill", "-f", self.pkill_process_1],

@@ -971,9 +971,9 @@ stabilize_flashinfer_jit_paths() {
 }
 
 install_extra_deps() {
-    MOONCAKE_VERSION="0.3.14"
+    MOONCAKE_ABI=$(python3 -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')
     NIXL_VERSION="1.5.2"
-    MOONCAKE_PKG="mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
+    MOONCAKE_PKG="https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.15-rc1/mooncake_transfer_engine_cuda13-0.3.15rc1-${MOONCAKE_ABI}-${MOONCAKE_ABI}-manylinux_2_28_x86_64.whl"
     MOONCAKE_STALE_PKG="mooncake-transfer-engine"
     NIXL_BIN_NAME="nixl-cu13"
     EXTRA_NVIDIA_SPECS="nvidia-cuda-nvrtc"
