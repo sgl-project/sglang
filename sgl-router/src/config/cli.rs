@@ -198,7 +198,8 @@ pub struct ServerArgs {
     /// PD: at most N requests per prefill DP rank go to decode before their
     /// first token; the rest wait and get their decode DP rank when sent.
     /// Needs prefill engines with --optimistic-prefill-attempts above 0 or
-    /// --disaggregation-decode-allocation-policy set to prefill_complete or prefill_start.
+    /// --disaggregation-decode-allocation-policy set to prefill_complete, prefill_start
+    /// or just_in_time.
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
 
@@ -1511,7 +1512,6 @@ mod tests {
             vec!["--policy", "session_aware", "--stable-pair"],
             vec!["--policy", "session_aware", "--affinity-mode", "soft"],
             vec!["--policy", "session_aware", "--pressure-rel-threshold", "2"],
-            vec!["--policy", "cache_aware", "--min-load-choices", "4"],
             vec!["--policy", "cache_aware", "--worker-queue-limit", "3"],
             vec![
                 "--filter",
@@ -3770,6 +3770,16 @@ mod tests {
 
     #[test]
     fn min_load_choices_is_plumbed_and_validated() {
+        let reorg = cfg_of("--policy cache_aware --min-load-choices 8").unwrap();
+        assert_eq!(
+            reorg
+                .model
+                .affinity
+                .expect("reorg cache-aware needs affinity config")
+                .min_load_choices,
+            8
+        );
+
         let config = legacy_cfg_of("--policy cache_aware --min-load-choices 5").unwrap();
         assert_eq!(
             config

@@ -32,7 +32,11 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightStep,
     InflightSteps,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -323,11 +327,40 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.token_to_kv_pool_allocator.pools_share_memory = False
         scheduler.token_to_kv_pool_allocator.check_decode_capacity.return_value = False
         scheduler.tree_cache.req_to_token_pool.mamba_allocator = None
-        scheduler.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+        scheduler.decode_token_estimator = DecodeTokenEstimator.fixed(1.0)
         scheduler.ipc_channels = MagicMock()
         scheduler.rust_server = None
         scheduler.output_streamer = MagicMock()
         scheduler.update_running_batch(batch)
+
+    def test_overlap_tick_after_live_admission_drains_results(self):
+        scheduler = self._new_scheduler()
+        self._publish_overlap(True)
+        batch, result = MagicMock(), object()
+        scheduler.last_batch = batch
+        scheduler.inflight_steps.push(InflightStep(batch, result))
+        scheduler.process_batch_result = MagicMock()
+        scheduler._drain_overlap_results()
+        self.assertFalse(scheduler.inflight_steps)
+        self.assertIs(scheduler.last_batch, batch)
+        scheduler.gracefully_exit = False
+        scheduler.increment_scheduler_iterations = MagicMock()
+        scheduler.tick_elastic_scale = MagicMock()
+        scheduler.ingest_requests = MagicMock()
+        scheduler.invariant_checker = MagicMock()
+        scheduler.get_next_batch_to_run = MagicMock(
+            return_value=SimpleNamespace(
+                running_batch=scheduler.running_batch, batch_to_run=None
+            )
+        )
+        scheduler.invariant_checker.run.side_effect = lambda *_: setattr(
+            scheduler, "gracefully_exit", True
+        )
+        scheduler.event_loop_overlap()
+        scheduler.get_next_batch_to_run.assert_called_once_with(
+            running_batch=scheduler.running_batch, last_batch=batch
+        )
+        scheduler.process_batch_result.assert_called_once_with(batch, result)
 
     def test_retract_takes_hisparse_staging_requests(self):
         scheduler = self._new_scheduler()
@@ -643,6 +676,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
     def _pd_decode_scheduler(self, backend="cpu_tensor"):
         scheduler = self._new_scheduler()
+        scheduler._canary_managers = ()
         self.enterContext(
             get_context().override_server_args(
                 disable_overlap_schedule=False,
@@ -654,7 +688,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.forward_ct = 2
         scheduler.token_to_kv_pool_allocator.state = None
         scheduler.tree_cache.token_to_kv_pool_allocator.state_slots = None
-        scheduler.new_token_ratio_tracker = MagicMock(current=0.5)
+        scheduler.decode_token_estimator = DecodeTokenEstimator.fixed(0.5)
         scheduler.get_new_prebuilt_batch = MagicMock(return_value=None)
         scheduler.dp_attn_adapter = MagicMock()
         scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = lambda b: b

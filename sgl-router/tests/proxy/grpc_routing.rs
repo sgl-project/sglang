@@ -265,6 +265,7 @@ fn router_ctx_with(
             prefill_answers_alone: false,
             decode_local_prefill: false,
             media_url_policy: None,
+            modality_support: Default::default(),
             server_info_missing: false,
         };
         registry
