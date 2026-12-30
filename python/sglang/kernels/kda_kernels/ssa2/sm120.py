@@ -1561,6 +1561,8 @@ class Runner:
             buf = sg.clone()
             values = torch.empty((h, 8), dtype=torch.float32, device=sg.device)
             solved = self._cusolver_eigh(buf, values, h, stream, sg.device)
+        if not solved and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("SSA2 graph capture requires batched cuSOLVER")
         if solved:
             rot = buf.transpose(1, 2).flip(-1)
         else:
@@ -1635,7 +1637,10 @@ class Runner:
         """Issue the reference cuSOLVER family in-place on ``stream``."""
         vp = ctypes.c_void_p
         work_key = (h, int(stream))
-        work = self._CS_WORK.get(work_key)
+        # A replay may run concurrently with eager launches on this stream.
+        # Allocate its workspace in the graph pool and keep it out of the cache.
+        capturing = torch.cuda.is_current_stream_capturing()
+        work = None if capturing else self._CS_WORK.get(work_key)
         if work is None:
             lwork = ctypes.c_int(0)
             if h > 1:
@@ -1669,7 +1674,8 @@ class Runner:
                 torch.empty(h, device=dev, dtype=torch.int32),
                 int(lwork.value),
             )
-            self._CS_WORK[work_key] = work
+            if not capturing:
+                self._CS_WORK[work_key] = work
         if self._CS_SETSTREAM(self._CS_HANDLE, vp(stream)) != 0:
             return False
         if h > 1:

@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .eigh import BatchedEigh
 from .sampling import sample_group
 
 SCALE = tl.constexpr(0.12751743082459868)
@@ -2237,6 +2238,7 @@ class Runner:
     """Keep compiled launches, cuSOLVER handles and scratch state local to one device."""
 
     def __init__(self):
+        self._solver = BatchedEigh()
         self._CS = {}
         self._AS = {}
         self._LC = {}
@@ -3312,7 +3314,7 @@ class Runner:
             else False
         )
         if not solved:
-            torch.linalg.eigh(reg, out=(eigvals, rot))
+            self._solver.eigenvectors(reg, out=(eigvals, rot))
         persist_proj = fused_proj and not direct_codes and n >= 8000 and h == 4
         if persist_proj:
             pp = 18

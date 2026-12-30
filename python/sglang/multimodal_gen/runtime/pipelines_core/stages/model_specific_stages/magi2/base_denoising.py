@@ -1010,8 +1010,7 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 dense_steps = ssa2[1] if partition is not None else len(times)
                 bcg_runner = (
                     self._maybe_get_bcg_runner(transformer)
-                    if dense_steps > 0
-                    and self._can_use_bcg(
+                    if self._can_use_bcg(
                         transformer,
                         step_plan=step_plan,
                         enable_breakable_cuda_graph=server_args.enable_breakable_cuda_graph,
@@ -1025,18 +1024,16 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 bcg_plan_kwargs = (
                     step_plan.bcg_kwargs() if bcg_runner is not None else None
                 )
-                eager_kwargs = {}
+                attention_kwargs = {}
                 for i in range(len(times)):
                     self.check_cancelled(batch)
                     if i == dense_steps:
-                        if bcg_runner is not None:
-                            logger.info_once(
-                                "MAGI-2 switching from the CUDA graph runner to eager "
-                                "SSA2 after %d dense steps.",
-                                dense_steps,
-                            )
-                            bcg_runner = None
-                        eager_kwargs["ssa2_partition"] = partition
+                        # The runner keys graphs by the partition tuple. Block IDs
+                        # remain data-dependent and are recomputed on every replay.
+                        attention_kwargs["ssa2_partition"] = partition
+                        logger.info_once(
+                            "MAGI-2 enabling SSA2 after %d dense steps.", dense_steps
+                        )
                     x[:v, :channels] = video.flatten(1).T
                     x[audio_start:audio_end] = audio
                     time = features[i].index_select(0, time_ids)
@@ -1060,17 +1057,24 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                                 time_features=time,
                                 plan_step_phase=step_phase,
                                 **bcg_plan_kwargs,
+                                **attention_kwargs,
                             )
                         elif step_plan is not None:
                             velocity = transformer(
                                 x,
                                 time_features=time,
                                 step_plan=step_plan,
-                                **eager_kwargs,
+                                **attention_kwargs,
                             )
                         else:
                             velocity = transformer(
-                                x, text, coords, modality, time, valid, **eager_kwargs
+                                x,
+                                text,
+                                coords,
+                                modality,
+                                time,
+                                valid,
+                                **attention_kwargs,
                             )
                     deltas = (
                         {"dt_v": dt_v_all[i], "dt_a": dt_a_all[i]}

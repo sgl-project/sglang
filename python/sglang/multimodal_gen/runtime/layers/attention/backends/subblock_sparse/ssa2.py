@@ -30,6 +30,14 @@ def _sm120_ops():
     )
 
 
+def _block_sizes(q: torch.Tensor) -> torch.Tensor:
+    # The eager cache waits on an external event and can evict the tensor
+    # before replay. SSA2 passes only complete blocks to selected attention.
+    if torch.cuda.is_current_stream_capturing():
+        return torch.full((q.shape[1] // 64,), 64, device=q.device, dtype=torch.int32)
+    return _cached_block_sizes(q.shape[1], q.device)
+
+
 def _selected(plan):
     q, k, v = plan.q, plan.k, plan.v
     ids = plan.indices.unsqueeze(0)
@@ -51,7 +59,7 @@ def _selected(plan):
             vs,
             ids,
             keep,
-            block_sizes=_cached_block_sizes(q.shape[1], q.device),
+            block_sizes=_block_sizes(q),
             softmax_scale=_SCALE,
             return_lse=True,
             backend="cute_dsl",
@@ -74,7 +82,7 @@ def _selected(plan):
             v.contiguous(),
             ids,
             keep,
-            block_sizes=_cached_block_sizes(q.shape[1], q.device),
+            block_sizes=_block_sizes(q),
             softmax_scale=_SCALE,
             return_lse=True,
         )

@@ -496,10 +496,14 @@ class TestMagi2BaseSSA2(CustomTestCase):
         )
         version = 3 if torch.cuda.get_device_capability() == (9, 0) else 4
         attn.sinks.copy_(sinks)
-        with mock.patch.object(flash_attn, "fa_ver", version):
-            actual = attn._attend(
+
+        def attend():
+            return attn._attend(
                 q[None], k[None], v[None], valid, ssa2_partition=partition
             )
+
+        with mock.patch.object(flash_attn, "fa_ver", version):
+            actual = attend()
 
         self.assertEqual(actual.shape, (1, total, num_heads, head_dim))
         self.assertEqual(actual.dtype, torch.bfloat16)
@@ -512,6 +516,27 @@ class TestMagi2BaseSSA2(CustomTestCase):
         self.assertTrue(
             torch.equal(actual[0, valid:], torch.zeros_like(actual[0, valid:]))
         )
+
+        # Replay must refit the Ritz axes and reroute both KV groups. A frozen
+        # routing plan can still pass the first comparison after capture.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with (
+            torch.cuda.stream(stream),
+            mock.patch.object(flash_attn, "fa_ver", version),
+        ):
+            attend()
+            with torch.cuda.graph(graph, stream=stream):
+                replayed = attend()
+            graph.replay()
+            self.assertTrue(torch.equal(replayed, actual))
+            for tensor in (q, k, v):
+                tensor[:valid].normal_(std=0.6, generator=gen)
+            expected = attend()
+            graph.replay()
+            self.assertFalse(torch.equal(actual, expected))
+            self.assertTrue(torch.equal(replayed, expected))
 
 
 if __name__ == "__main__":

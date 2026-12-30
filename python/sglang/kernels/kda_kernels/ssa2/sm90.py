@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM90 SSA2 preprocessing for packed video QKV. See the parent package for the layout."""
 
-import ctypes
-from ctypes import byref as ctypes_byref
-
 import torch
 import triton
 import triton.language as tl
 
+from .eigh import BatchedEigh
 from .sampling import sample_group
 
 SCALE = tl.constexpr(0.12751743082459868)
@@ -1317,105 +1315,8 @@ class Runner:
     """Keep compiled launches, cuSOLVER handles and scratch state local to one device."""
 
     def __init__(self):
-        self._CS = None
-        self._CS_SIZE = {}
+        self._solver = BatchedEigh()
         self._PLANS = {}
-
-    def _cs_init(self):
-        if self._CS is not None:
-            return self._CS
-        lib = None
-        for _name in ("libcusolver.so.12", "libcusolver.so.11", "libcusolver.so"):
-            try:
-                lib = ctypes.CDLL(_name)
-                break
-            except OSError:
-                lib = None
-        if lib is None:
-            import glob as _g
-            import os as _o
-
-            for _pat in (
-                _o.path.join(_o.path.dirname(torch.__file__), "lib", "libcusolver.so*"),
-                "/venv/lib/python3*/site-packages/nvidia/*/lib/libcusolver.so*",
-                "/usr/local/cuda*/targets/*/lib/libcusolver.so*",
-            ):
-                for _fpath in sorted(_g.glob(_pat)):
-                    try:
-                        lib = ctypes.CDLL(_fpath)
-                        break
-                    except OSError:
-                        lib = None
-                if lib is not None:
-                    break
-        if lib is None:
-            self._CS = False
-            return self._CS
-        try:
-            cp, ci, c64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
-            csz = ctypes.c_size_t
-            pcsz = ctypes.POINTER(csz)
-            head = [cp, cp, ci, ci, c64, ci, cp, c64, ci, cp, ci]
-            for _nm, _tail in (
-                ("cusolverDnXsyevBatched_bufferSize", [pcsz, pcsz, c64]),
-                ("cusolverDnXsyevBatched", [cp, csz, cp, csz, cp, c64]),
-            ):
-                _fn = getattr(lib, _nm)
-                _fn.restype = ci
-                _fn.argtypes = head + _tail
-            lib.cusolverDnSetStream.restype = ci
-            lib.cusolverDnSetStream.argtypes = [cp, cp]
-            hd = cp()
-            if lib.cusolverDnCreate(ctypes.byref(hd)) != 0:
-                raise OSError("cusolverDnCreate")
-            pr = cp()
-            if lib.cusolverDnCreateParams(ctypes.byref(pr)) != 0:
-                raise OSError("cusolverDnCreateParams")
-            self._CS = (lib, hd, pr, cp, csz)
-        except Exception:
-            self._CS = False
-        return self._CS
-
-    def _cs_bytes(self, h, ptr):
-        """Device workspace bytes for the batched 8x8 eigensolve."""
-        got = self._CS_SIZE.get(h)
-        if got is not None:
-            return got
-        lib, hd, pr, cp, csz = self._CS
-        dw, hw = csz(), csz()
-        a = cp(ptr)
-        st = lib.cusolverDnXsyevBatched_bufferSize(
-            hd, pr, 1, 0, 8, 0, a, 8, 0, a, 0, ctypes_byref(dw), ctypes_byref(hw), h
-        )
-        got = int(dw.value) if st == 0 and not hw.value else None
-        self._CS_SIZE[h] = got
-        return got
-
-    def _cs_stream(self, stream):
-        lib, hd, pr, cp, csz = self._CS
-        lib.cusolverDnSetStream(hd, cp(stream))
-
-    def _cs_eigh(self, h, aptr, wptr, iptr, wsptr, wsbytes):
-        lib, hd, pr, cp, csz = self._CS
-        return lib.cusolverDnXsyevBatched(
-            hd,
-            pr,
-            1,
-            0,
-            8,
-            0,
-            cp(aptr),
-            8,
-            0,
-            cp(wptr),
-            0,
-            cp(wsptr),
-            wsbytes,
-            None,
-            0,
-            cp(iptr),
-            h,
-        )
 
     def _lau(self, P, key, fn, grid, args, consts=(), **kw):
         ent = P.get(key)
@@ -1866,9 +1767,9 @@ class Runner:
             P = self._mkplan(qkv.shape, keep, frame_tokens)
             self._PLANS[key] = P
             _h0 = qkv.shape[1]
-            if _h0 > 1 and self._cs_init():
+            if _h0 > 1 and self._solver.available():
                 _ws = _h0 * 6400 + ((_h0 + 63) // 64) * 64
-                _sz = self._cs_bytes(_h0, sq.data_ptr())
+                _sz = self._solver.workspace_bytes(_h0, sq.data_ptr())
                 if _sz is not None and _ws + (_sz + 3) // 4 <= _h0 * sq.shape[1] * 64:
                     P[-1]["cs"] = (_ws, _sz, _h0 * 6400)
         (
@@ -1998,7 +1899,7 @@ class Runner:
                 _csw = _svp + 4 * cs[0]
                 _csi = _svp + 4 * cs[2]
                 _csb = cs[1]
-                self._cs_stream(L[-1])
+                self._solver.set_stream(L[-1])
             reg = svf.as_strided(
                 (h, 8, 8), (64, 1, 8), svf.storage_offset() + (h * 3080)
             )
@@ -2065,11 +1966,13 @@ class Runner:
                             num_warps=8,
                         )
             if cs is not None:
-                self._cs_eigh(
+                self._solver.solve(
                     h, _svp + 4 * h * 3080, _svp + 4 * h * 3144, _csi, _csw, _csb
                 )
                 rot = reg
             else:
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("SSA2 graph capture requires batched cuSOLVER")
                 _EIGH_RAW(reg, "L", True, eigenvalues=evals, eigenvectors=rot_out)
                 rot = rot_out
             apt, aoff = sq, abase

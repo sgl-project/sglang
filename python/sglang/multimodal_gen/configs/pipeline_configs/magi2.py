@@ -334,9 +334,7 @@ class Magi2BasePipelineConfig(PipelineConfig):
             raise ValueError("MAGI-2 ssa2 must be a boolean")
         if cfg.get("ssa2"):
             if server_args.enable_torch_compile:
-                raise ValueError(
-                    "MAGI-2 SSA2 requires eager attention. Disable --enable-torch-compile."
-                )
+                raise ValueError("MAGI-2 SSA2 does not support --enable-torch-compile.")
             if (
                 not current_platform.is_cuda()
                 or server_args.attention_backend not in (None, "fa")

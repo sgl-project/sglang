@@ -29,6 +29,8 @@ class SSA2Plan(NamedTuple):
 
 class _DeviceState:
     def __init__(self, device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Warm up SSA2 on this device before CUDA graph capture")
         sm = torch.cuda.get_device_capability(device)
         if sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
             raise ValueError(f"SSA2 does not support compute capability {sm}")
@@ -51,6 +53,15 @@ class _DeviceState:
         # Order only stream changes. Never synchronize the CPU on a CUDA event.
         stream = torch.cuda.current_stream(qkv.device)
         with self.lock:
+            if torch.cuda.is_current_stream_capturing():
+                # Replays bypass this lock. Only read immutable inputs and use
+                # graph-owned scratch, without recording into eager events.
+                if qkv.shape[1] != 8:
+                    raise RuntimeError(
+                        "SSA2 graph capture requires one 8-head GQA group"
+                    )
+                self.runner.run(qkv, self.basis, keep, *outputs, frame_tokens)
+                return
             if stream != self.stream:
                 stream.wait_event(self.ready)
             self.runner.run(qkv, self.basis, keep, *outputs, frame_tokens)
@@ -75,7 +86,8 @@ def ssa2_prepare(
     optional frame_tokens=Y*X. For each 256-token span, F sampling uses
     the frame containing its first token. Without frame metadata, rotate
     over the entire sequence. Blocks are selected by descending
-    score with ties resolved by ascending block ID.
+    score with ties resolved by ascending block ID. For CUDA graph capture,
+    warm up the 8-head MAGI-2 group on the capture stream with matching shapes.
     """
     if (
         not qkv.is_cuda
@@ -113,8 +125,6 @@ def ssa2_prepare(
         return torch.empty((heads, tokens), device=device, dtype=torch.int32)
 
     with torch.cuda.device(device):
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("SSA2 needs eager execution for the Ritz solver")
         outputs = SSA2Plan(
             rows(),
             rows(),

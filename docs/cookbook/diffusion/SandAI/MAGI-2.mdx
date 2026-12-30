@@ -274,6 +274,12 @@ and Cache-DiT off. Both sparse methods used the same two dense steps.
 Reference inputs, first-frame conditioning, rollout, `exact` and `lossless`
 use dense attention.
 
+For a graph-compatible resident DiT, use `--enable-breakable-cuda-graph`
+with Cache-DiT off. Warm up the target resolution, frame count and prompt
+token length at `high` quality. Dense and sparse steps use separate graphs.
+Each sparse replay selects blocks from the current inputs. Unmatched
+shapes run eagerly. Leave `--enable-torch-compile` off when using SSA2.
+
 <a id="try-sol-on-four-nvidia-gpus" />
 
 ### Try Sol on NVIDIA GPUs

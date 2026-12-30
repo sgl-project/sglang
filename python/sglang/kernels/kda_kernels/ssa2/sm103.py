@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .eigh import BatchedEigh
 from .sampling import sample_group
 
 SCALE = tl.constexpr(0.12751743082459868)
@@ -2698,6 +2699,7 @@ class Runner:
     """Keep compiled launches and scratch state local to one device."""
 
     def __init__(self):
+        self._solver = BatchedEigh()
         self._LAUNCH = {}
         self._PLAN = {}
         self._SMCOUNT = {}
@@ -3041,9 +3043,9 @@ class Runner:
                 ).transpose(1, 2)
             vfit = mq @ u
             gram = vfit.transpose(1, 2) @ (mk @ vfit)
-            rot = torch.linalg.eigh(
-                0.5 * (gram + gram.transpose(1, 2))
-            ).eigenvectors.flip(-1)
+            rot = self._solver.eigenvectors(0.5 * (gram + gram.transpose(1, 2))).flip(
+                -1
+            )
             u, vfit = u @ rot, vfit @ rot
             pivot = u.gather(1, u.abs().argmax(dim=1, keepdim=True))
             sign = torch.where(pivot < 0, -1.0, 1.0)
@@ -3125,7 +3127,7 @@ class Runner:
             # Use the reference solver for the small symmetric Ritz matrices.
             # Different batched Jacobi rounding can cross a Morton bin boundary.
             gram = torch.as_strided(scratch, (h, 8, 8), (64, 8, 1), reg_off)
-            rot = torch.linalg.eigh(gram).eigenvectors
+            rot = self._solver.eigenvectors(gram)
             self._lk(
                 _axes_project_persistent,
                 (launch_key, 3, "persistent", pcta, project_full, project_gdc),
