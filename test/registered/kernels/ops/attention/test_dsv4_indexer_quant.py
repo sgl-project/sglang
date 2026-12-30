@@ -16,6 +16,9 @@ branches introduced by the scheduling optimization.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 import sgl_kernel  # noqa: F401  the ROCm path dispatches to torch.ops.sgl_kernel
 import torch
@@ -194,7 +197,91 @@ def test_v4_strided_weight_matches_contiguous():
     assert torch.equal(a_w, b_w)
 
 
-if __name__ == "__main__":
-    import sys
+def test_rope_first_quant_empty_cache_rejected():
+    _skip_if_unavailable()
+    dev = "cuda"
+    q = torch.randn(2, 1, HEAD_DIM, dtype=torch.bfloat16, device=dev)
+    w = torch.randn(2, 1, dtype=torch.bfloat16, device=dev)
+    empty_cos = torch.empty(0, ROPE_DIM, dtype=torch.float32, device=dev)
+    pos = torch.tensor([0, 0], dtype=torch.int32, device=dev)
+    with pytest.raises(Exception, match="rope_cache must be non-empty"):
+        fused_q_indexer_rope_first_quant(q, w, 1.0, empty_cos, pos)
 
+
+def test_rope_first_quant_cuda_graph_boundary_position():
+    _skip_if_unavailable()
+    dev = "cuda"
+    max_pos = 16
+    torch.manual_seed(0)
+    q = torch.randn(2, 4, HEAD_DIM, dtype=torch.bfloat16, device=dev)
+    w = torch.randn(2, 4, dtype=torch.bfloat16, device=dev)
+    full = torch.randn(max_pos + 1, ROPE_DIM, dtype=torch.float32, device=dev)
+    full[max_pos] = 999.0
+    cos = full[:max_pos]
+    pos = torch.tensor([0, max_pos - 1], dtype=torch.int32, device=dev)
+
+    ref_q, ref_w = fused_q_indexer_rope_first_quant(q, w, 0.25, cos, pos)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_q, g_w = fused_q_indexer_rope_first_quant(q, w, 0.25, cos, pos)
+    full[max_pos] = -999.0
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(g_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(g_w, ref_w)
+
+
+_OOB_POS_CHILD = """
+import sys
+import torch
+from sglang.kernels.ops.attention.dsa.indexer_q import fused_q_indexer_rope_first_quant
+
+bad_pos = int(sys.argv[1])
+pos_dtype = torch.int64 if sys.argv[2] == "int64" else torch.int32
+max_pos = 16
+torch.manual_seed(0)
+q = torch.randn(2, 1, 128, device="cuda", dtype=torch.bfloat16)
+w = torch.randn(2, 1, device="cuda", dtype=torch.bfloat16)
+full = torch.randn(max_pos + 1, 64, device="cuda", dtype=torch.float32)
+cos = full[:max_pos]
+
+valid_pos = torch.tensor([0, max_pos - 1], device="cuda", dtype=pos_dtype)
+fused_q_indexer_rope_first_quant(q, w, 1.0, cos, valid_pos)
+torch.cuda.synchronize()
+print("READY", flush=True)
+
+oob_pos = torch.tensor([0, bad_pos], device="cuda", dtype=pos_dtype)
+fused_q_indexer_rope_first_quant(q, w, 1.0, cos, oob_pos)
+torch.cuda.synchronize()
+print("NO-ERROR", flush=True)
+"""
+
+
+@pytest.mark.parametrize(
+    ("bad_pos", "pos_dtype"),
+    [
+        (-1, "int32"),
+        (16, "int32"),
+        (-1, "int64"),
+        (16, "int64"),
+        ((1 << 32) + 1, "int64"),
+    ],
+)
+def test_rope_first_quant_out_of_range_position_traps(bad_pos, pos_dtype):
+    _skip_if_unavailable()
+    proc = subprocess.run(
+        [sys.executable, "-c", _OOB_POS_CHILD, str(bad_pos), pos_dtype],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=300,
+    )
+    combined = proc.stdout + proc.stderr
+    assert "READY" in proc.stdout, combined
+    assert proc.returncode != 0, combined
+    assert "NO-ERROR" not in proc.stdout, combined
+    assert "out of range [0, 16)" in combined, combined
+
+
+if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
