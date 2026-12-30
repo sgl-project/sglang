@@ -219,37 +219,72 @@ class TestDeepSeekCheckpointSelection(CustomTestCase):
         )
 
     def test_deepseek_v4_prefilter_prevents_unpaired_unused_wo_a_in_mixed_shard(self):
-        from sglang.srt.models.deepseek_v4 import _dequant_fp8_wo_a_streaming
+        """A mixed shard containing half of an unused target wo_a pair alongside
+        kept draft weights must still load through NextN and DSpark load_weights."""
         from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
         from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+
+        fp8_ones = torch.ones((2, 64), dtype=torch.float8_e4m3fn)
+        expected = torch.full((2, 64), 2.0, dtype=torch.bfloat16)
 
         nextn = _without_weights(
             DeepseekV4ForCausalLMNextN,
             num_hidden_layers=43,
             num_nextn_predict_layers=1,
+            n_routed_experts=0,
+            quantization_config={"quant_method": "auto-round", "data_type": "mx_fp"},
         )
-        mixed_shard_weights = [
-            (
-                "layers.42.attn.wo_a.weight_scale",
-                torch.full((2, 2), 127, dtype=torch.uint8),
-            ),
-            ("mtp.0.attn.wo_a.weight", torch.ones((2, 64), dtype=torch.float8_e4m3fn)),
-            (
-                "mtp.0.attn.wo_a.weight_scale",
-                torch.full((2, 2), 127, dtype=torch.uint8),
-            ),
+        nextn_param = torch.nn.Parameter(
+            torch.zeros((2, 64), dtype=torch.bfloat16), requires_grad=False
+        )
+        nextn.model = SimpleNamespace()
+        nextn.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        nextn.quant_config = None
+        nextn.wo_a_fp8 = False
+        nextn.use_npu_arch35_mxfp8_wo_a = False
+        nextn.num_fused_shared_experts = 0
+        nextn.post_load_weights = lambda **_: None
+        nextn.named_parameters = lambda: [
+            ("model.decoder.self_attn.wo_a.weight", nextn_param)
         ]
-        # Without pre-filtering, the unpaired target scale raises ValueError.
-        with self.assertRaisesRegex(ValueError, "Missing DeepSeek V4 wo_a"):
-            list(_dequant_fp8_wo_a_streaming(mixed_shard_weights, mxfp_checkpoint=True))
+        # Unpaired target MXFP weight_scale alongside a paired draft wo_a.
+        nextn.load_weights(
+            [
+                (
+                    "layers.42.attn.wo_a.weight_scale",
+                    torch.full((2, 2), 127, dtype=torch.uint8),
+                ),
+                ("mtp.0.attn.wo_a.weight", fp8_ones),
+                (
+                    "mtp.0.attn.wo_a.weight_scale",
+                    torch.full((2, 2), 128, dtype=torch.uint8),
+                ),
+            ]
+        )
+        torch.testing.assert_close(nextn_param, expected)
 
-        for predicate in (
-            nextn.is_unused_checkpoint_weight,
-            DeepseekV4ForCausalLMDSpark.is_unused_checkpoint_weight,
-        ):
-            filtered = ((n, t) for n, t in mixed_shard_weights if not predicate(n))
-            emitted = dict(_dequant_fp8_wo_a_streaming(filtered, mxfp_checkpoint=True))
-            self.assertEqual(set(emitted), {"mtp.0.attn.wo_a.weight"})
+        dspark = _without_weights(
+            DeepseekV4ForCausalLMDSpark,
+            n_routed_experts=0,
+        )
+        dspark_param = torch.nn.Parameter(
+            torch.zeros((2, 64), dtype=torch.bfloat16), requires_grad=False
+        )
+        dspark.num_fused_shared_experts = 0
+        dspark.confidence_head = None
+        dspark.stages = []
+        dspark.named_parameters = lambda: [
+            ("stages.0.self_attn.wo_a.weight", dspark_param)
+        ]
+        # Unpaired target FP8 wo_a weight alongside a non-MXFP .scale draft pair.
+        dspark.load_weights(
+            [
+                ("layers.42.attn.wo_a.weight", fp8_ones),
+                ("mtp.0.attn.wo_a.weight", fp8_ones),
+                ("mtp.0.attn.wo_a.scale", torch.full((1, 1), 2.0, dtype=torch.float32)),
+            ]
+        )
+        torch.testing.assert_close(dspark_param, expected)
 
 
 if __name__ == "__main__":
