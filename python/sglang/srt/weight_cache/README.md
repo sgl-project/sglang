@@ -22,7 +22,7 @@ WeightSnapshotLoader
 ├── SnapshotPublisher
 ├── WeightTransport
 │   ├── VmmTransport
-│   ├── MooncakeTransport    (future)
+│   ├── MooncakeTransport
 │   └── NixlTransport        (future)
 └── Checkpoint loader fallback
 ```
