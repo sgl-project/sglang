@@ -230,6 +230,7 @@ def _attn_npu_fast_forward(
         or cross_attention_kwargs
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
+        or torch.is_autocast_enabled("npu")
         or hidden_states.ndim != 4
         or hidden_states.device.type != "npu"
         or _has_hooks(self.to_q)
@@ -289,6 +290,9 @@ def _install_kl_branch_npu(
                 and m.downsample is None
                 and isinstance(m.nonlinearity, nn.SiLU)
                 and not m.nonlinearity.inplace
+                and not _has_hooks(m.norm1)
+                and not _has_hooks(m.norm2)
+                and not _has_hooks(m.nonlinearity)
                 and _is_fusable_group_norm(m.norm1)
                 and _is_fusable_group_norm(m.norm2)
             ):
@@ -300,9 +304,11 @@ def _install_kl_branch_npu(
                     m.forward = MethodType(_resnet_npu_fast_forward, m)
                 n_norm += 2
         if (
-            _is_fusable_group_norm(getattr(branch, "conv_norm_out", None))
-            and isinstance(getattr(branch, "conv_act", None), nn.SiLU)
+            _is_fusable_group_norm(branch.conv_norm_out)
+            and isinstance(branch.conv_act, nn.SiLU)
             and not branch.conv_act.inplace
+            and not _has_hooks(branch.conv_norm_out)
+            and not _has_hooks(branch.conv_act)
         ):
             branch.conv_norm_out = NpuFusedGroupNormSiLU(branch.conv_norm_out, gate)
             branch.conv_act = nn.Identity()
@@ -310,11 +316,10 @@ def _install_kl_branch_npu(
 
     n_up = 0
     if wrap_upsample:
-        for blk in getattr(branch, "up_blocks", ()) or ():
-            upsamplers = getattr(blk, "upsamplers", None)
-            if not upsamplers:
+        for blk in branch.up_blocks:
+            if not blk.upsamplers:
                 continue
-            for i, up in enumerate(upsamplers):
+            for i, up in enumerate(blk.upsamplers):
                 if (
                     type(up) is upsample_cls
                     and up.use_conv
@@ -322,9 +327,9 @@ def _install_kl_branch_npu(
                     and up.interpolate
                     and up.norm is None
                     and up.name == "conv"
-                    and type(getattr(up, "conv", None)) is nn.Conv2d
+                    and type(up.conv) is nn.Conv2d
                 ):
-                    upsamplers[i] = NpuExpandUpsample2D(up, gate)
+                    blk.upsamplers[i] = NpuExpandUpsample2D(up, gate)
                     n_up += 1
 
     n_attn = 0
@@ -352,7 +357,7 @@ def _install_kl_vae_npu(vae: nn.Module, label: str) -> nn.Module:
             label,
         )
         return vae
-    if getattr(vae, "_sgl_npu_opt_installed", False):
+    if "_sgl_npu_opt_installed" in vae.__dict__:
         return vae
     if not _HAS_TRITON:
         logger.warning(
@@ -360,19 +365,21 @@ def _install_kl_vae_npu(vae: nn.Module, label: str) -> nn.Module:
         )
         return vae
 
-    decoder = getattr(vae, "decoder", None)
-    encoder = getattr(vae, "encoder", None)
+    decoder = vae.decoder
+    encoder = vae.encoder
     opt_dec = type(decoder) is Decoder
     opt_enc = type(encoder) is Encoder
     if not opt_dec and not opt_enc:
         return vae
 
-    gate = VaeFastPathGate()
+    dec_gate = VaeFastPathGate()
+    enc_gate = VaeFastPathGate()
     n_norm = n_up = n_attn = 0
+    enc_ops = 0
     if opt_dec:
         dn, du, da = _install_kl_branch_npu(
             decoder,
-            gate,
+            dec_gate,
             ResnetBlock2D,
             Upsample2D,
             Attention,
@@ -385,7 +392,7 @@ def _install_kl_vae_npu(vae: nn.Module, label: str) -> nn.Module:
     if opt_enc:
         en, _, ea = _install_kl_branch_npu(
             encoder,
-            gate,
+            enc_gate,
             ResnetBlock2D,
             Upsample2D,
             Attention,
@@ -394,12 +401,16 @@ def _install_kl_vae_npu(vae: nn.Module, label: str) -> nn.Module:
         )
         n_norm += en
         n_attn += ea
+        enc_ops = en + ea
 
     if n_norm == 0 and n_up == 0 and n_attn == 0:
         return vae
 
     vae._sgl_npu_opt_installed = True
-    register_vae_fast_path_gate(vae, gate)
+    register_vae_fast_path_gate(vae, dec_gate)
+    if enc_ops > 0:
+        register_vae_fast_path_gate(encoder, enc_gate)
+        vae.supports_fast_encode = True
     logger.info(
         "%s (Ascend NPU): installed quality-gated fast paths "
         "(%d fused GroupNorm+SiLU sites, %d 950-gated upsamplers, "

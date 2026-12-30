@@ -140,10 +140,12 @@ def test_autoencoder_kl_npu_exact_and_lossless_parity(dtype: torch.dtype) -> Non
     # Idempotent install preserves state_dict keys.
     maybe_optimize_autoencoder_kl_npu(vae)
     assert list(vae.state_dict().keys()) == keys_before
+    assert vae.supports_fast_encode is True
     assert vae_fast_path_state(vae) == (False, False)
+    assert vae_fast_path_state(vae.encoder) == (False, False)
 
     with torch.no_grad():
-        with use_vae_fast_path(vae, False):
+        with use_vae_fast_path(vae, False), use_vae_fast_path(vae.encoder, False):
             exact_dec = vae.decode(z).sample
             exact_enc = vae.encode(img).latent_dist.mean
         assert torch.equal(exact_dec, ref_dec)
@@ -152,8 +154,11 @@ def test_autoencoder_kl_npu_exact_and_lossless_parity(dtype: torch.dtype) -> Non
         with use_vae_fast_path(vae, True):
             assert vae_fast_path_state(vae) == (True, False)
             fast_dec = vae.decode(z).sample
+        with use_vae_fast_path(vae.encoder, True):
+            assert vae_fast_path_state(vae.encoder) == (True, False)
             fast_enc = vae.encode(img).latent_dist.mean
         assert vae_fast_path_state(vae) == (False, False)
+        assert vae_fast_path_state(vae.encoder) == (False, False)
 
     for fast, ref in ((fast_dec, ref_dec), (fast_enc, ref_enc)):
         cos = F.cosine_similarity(
@@ -216,3 +221,38 @@ def test_autoencoder_kl_npu_large_hw_exercises_fused_path_and_fallbacks(
     finally:
         handle.remove()
     assert hook_calls == 1
+
+
+def test_preexisting_norm_hooks_and_npu_autocast_preserved() -> None:
+    from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_npu_opt import (
+        NpuFusedGroupNormSiLU,
+        maybe_optimize_autoencoder_kl_npu,
+    )
+
+    device = torch.device("npu")
+    torch.manual_seed(7)
+    vae = _build_tiny_kl_vae(device, torch.float32)
+    z = torch.randn((1, 4, 16, 16), device=device, dtype=torch.float32)
+
+    pre_hook_calls = 0
+
+    def _pre_hook(_mod, _inp, out):
+        nonlocal pre_hook_calls
+        pre_hook_calls += 1
+        return out
+
+    # Register hook BEFORE optimization; the hooked norm must not be replaced.
+    handle = vae.decoder.conv_norm_out.register_forward_hook(_pre_hook)
+    try:
+        maybe_optimize_autoencoder_kl_npu(vae)
+        assert not isinstance(vae.decoder.conv_norm_out, NpuFusedGroupNormSiLU)
+
+        with torch.no_grad(), use_vae_fast_path(vae, True):
+            # Autocast must skip folded_vproj cache population on FP32 VAE.
+            with torch.autocast("npu", dtype=torch.bfloat16):
+                _ = vae.decode(z).sample
+            attn = vae.decoder.mid_block.attentions[0]
+            assert not getattr(attn, "_sgl_vproj_cache", None)
+    finally:
+        handle.remove()
+    assert pre_hook_calls == 1
