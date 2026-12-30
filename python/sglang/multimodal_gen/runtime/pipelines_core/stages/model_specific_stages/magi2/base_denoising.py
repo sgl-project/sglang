@@ -1007,9 +1007,10 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     if hasattr(transformer, "prepare_step_plan")
                     else None
                 )
+                dense_steps = ssa2[1] if partition is not None else len(times)
                 bcg_runner = (
                     self._maybe_get_bcg_runner(transformer)
-                    if partition is None
+                    if dense_steps > 0
                     and self._can_use_bcg(
                         transformer,
                         step_plan=step_plan,
@@ -1024,10 +1025,18 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 bcg_plan_kwargs = (
                     step_plan.bcg_kwargs() if bcg_runner is not None else None
                 )
+                eager_kwargs = {}
                 for i in range(len(times)):
                     self.check_cancelled(batch)
-                    if partition is not None and i == ssa2[1]:
-                        batch.extra["_magi2_ssa2"] = partition
+                    if i == dense_steps:
+                        if bcg_runner is not None:
+                            logger.info_once(
+                                "MAGI-2 switching from the CUDA graph runner to eager "
+                                "SSA2 after %d dense steps.",
+                                dense_steps,
+                            )
+                            bcg_runner = None
+                        eager_kwargs["ssa2_partition"] = partition
                     x[:v, :channels] = video.flatten(1).T
                     x[audio_start:audio_end] = audio
                     time = features[i].index_select(0, time_ids)
@@ -1054,11 +1063,14 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                             )
                         elif step_plan is not None:
                             velocity = transformer(
-                                x, time_features=time, step_plan=step_plan
+                                x,
+                                time_features=time,
+                                step_plan=step_plan,
+                                **eager_kwargs,
                             )
                         else:
                             velocity = transformer(
-                                x, text, coords, modality, time, valid
+                                x, text, coords, modality, time, valid, **eager_kwargs
                             )
                     deltas = (
                         {"dt_v": dt_v_all[i], "dt_a": dt_a_all[i]}
@@ -1081,7 +1093,6 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                     bar.update()
         finally:
             batch.extra.pop("_magi2_sol_anchor_ranges", None)
-            batch.extra.pop("_magi2_ssa2", None)
             _release_denoising_workspaces(self.transformer)
         batch.latents, batch.audio_latents = video, audio
         if rollout:

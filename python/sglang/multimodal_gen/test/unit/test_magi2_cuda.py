@@ -359,6 +359,30 @@ class TestMagi2BaseSSA2(CustomTestCase):
         self.addCleanup(setattr, torch.backends.cuda.matmul, "allow_tf32", previous)
         torch.backends.cuda.matmul.allow_tf32 = False
 
+    def test_ssa2_rejects_torch_compile(self):
+        """Compiled attention must not silently replace requested SSA2 with dense."""
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+        )
+
+        config = Magi2BasePipelineConfig()
+        args = SimpleNamespace(
+            explicit_residency_mode=lambda _: "resident",
+            attention_backend="fa",
+            component_attention_backends=None,
+            attention_backend_config={"ssa2": True},
+            enable_torch_compile=True,
+            enable_cfg_parallel=False,
+            dp_size=1,
+            ring_degree=1,
+            tp_size=1,
+            num_gpus=1,
+        )
+        with self.assertRaisesRegex(ValueError, "--enable-torch-compile"):
+            config.validate_server_args(args)
+        args.attention_backend_config = {}
+        config.validate_server_args(args)
+
     @torch.inference_mode()
     def test_grouped_nonuniform_partial_block_sink_and_padding(self):
         """GQA SSA2 matches an independent grouped reference counting sinks once."""
@@ -366,9 +390,6 @@ class TestMagi2BaseSSA2(CustomTestCase):
         from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
         from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
             _selected,
-        )
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            set_forward_context,
         )
         from sglang.multimodal_gen.runtime.models.dits.magi2_base import _Attention
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
@@ -474,12 +495,11 @@ class TestMagi2BaseSSA2(CustomTestCase):
             softmax_scale=scale,
         )
         version = 3 if torch.cuda.get_device_capability() == (9, 0) else 4
-        batch = SimpleNamespace(extra={"_magi2_ssa2": partition})
-        with (
-            mock.patch.object(flash_attn, "fa_ver", version),
-            set_forward_context(0, None, forward_batch=batch, quality="high"),
-        ):
-            actual = attn._attend_group(q[None], k[None], v[None], valid, sinks)
+        attn.sinks.copy_(sinks)
+        with mock.patch.object(flash_attn, "fa_ver", version):
+            actual = attn._attend(
+                q[None], k[None], v[None], valid, ssa2_partition=partition
+            )
 
         self.assertEqual(actual.shape, (1, total, num_heads, head_dim))
         self.assertEqual(actual.dtype, torch.bfloat16)

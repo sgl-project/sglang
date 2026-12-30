@@ -1681,6 +1681,7 @@ class _Attention(nn.Module):
         sol_force_mask_cache=None,
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
+        ssa2_partition: tuple[int, int, int] | None = None,
     ):
         q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
         if q.device.type == "npu" and self.impl is None:
@@ -1875,33 +1876,26 @@ class _Attention(nn.Module):
 
         self._ensure_impl(q.dtype, q.size(2), k.size(2))
         if (
-            q.is_cuda
+            ssa2_partition is not None
             and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
         ):
-            fc = get_forward_context_or_none()
-            batch = fc.forward_batch if fc is not None else None
-            partition = batch.extra.get("_magi2_ssa2") if batch is not None else None
-            if (
-                partition is not None
-                and q.dtype == k.dtype == v.dtype == torch.bfloat16
-            ):
-                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2_gqa import (
-                    gqa_video_attention,
-                )
+            from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2_gqa import (
+                gqa_video_attention,
+            )
 
-                sparse = gqa_video_attention(
-                    q_valid[0],
-                    k_valid[0],
-                    v_valid[0],
-                    partition=partition,
-                    dense=self.impl,
-                    sinks=sink,
-                )
-                out = sparse.unsqueeze(0)
-                if valid != q.size(1):
-                    out = F.pad(out, (0, 0, 0, 0, 0, q.size(1) - valid))
-                return out
+            sparse = gqa_video_attention(
+                q_valid[0],
+                k_valid[0],
+                v_valid[0],
+                partition=ssa2_partition,
+                dense=self.impl,
+                sinks=sink,
+            )
+            out = sparse.unsqueeze(0)
+            if valid != q.size(1):
+                out = F.pad(out, (0, 0, 0, 0, 0, q.size(1) - valid))
+            return out
 
         # Exclude the entire padded tail. FA and AITer fixed-length LSE is [1, H, S].
         out, lse = self.impl.forward(q_valid, k_valid, v_valid, return_softmax_lse=True)
@@ -1933,6 +1927,7 @@ class _Attention(nn.Module):
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
         nonvideo_span: tuple[int, int] | None = None,
+        ssa2_partition: tuple[int, int, int] | None = None,
     ):
         if self._asym_kv_capture is not None:
             gqa_ratio = self.num_heads // self.num_kv_heads
@@ -1967,6 +1962,8 @@ class _Attention(nn.Module):
                 kwargs["sol_force_mask_cache"] = sol_force_mask_cache
             if force_dense_video_ranges:
                 kwargs["force_dense_video_ranges"] = force_dense_video_ranges
+        if ssa2_partition is not None:
+            kwargs["ssa2_partition"] = ssa2_partition
         return self._attend_group(q, k, v, valid, sink, **kwargs)
 
     def _attend_nv_with_cached_video_kv(
@@ -2111,6 +2108,7 @@ class _Attention(nn.Module):
         sol_force_mask_cache=None,
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
+        ssa2_partition: tuple[int, int, int] | None = None,
     ):
         sink = self.sinks.chunk(self.size)[self.rank]
         return self._call_attend_group(
@@ -2125,6 +2123,7 @@ class _Attention(nn.Module):
             force_dense_video_ranges=force_dense_video_ranges,
             has_nonvideo=has_nonvideo,
             nonvideo_span=nonvideo_span,
+            ssa2_partition=ssa2_partition,
         )
 
     def _can_sdma_pipeline(self, x: torch.Tensor, tokens: int) -> bool:
@@ -2898,6 +2897,7 @@ class _Attention(nn.Module):
         force_dense_video_ranges: tuple[tuple[int, int], ...] = (),
         has_nonvideo: bool = False,
         nonvideo_span: tuple[int, int] | None = None,
+        ssa2_partition: tuple[int, int, int] | None = None,
     ):
         if (
             sol_modality_valid is not None or force_dense_video_ranges
@@ -2965,6 +2965,8 @@ class _Attention(nn.Module):
                     return self._project_output(gated, ids)
         else:
             attn_kwargs = {"has_nonvideo": has_nonvideo}
+        if ssa2_partition is not None:
+            attn_kwargs["ssa2_partition"] = ssa2_partition
 
         # The SDMA pipeline overlaps gate evaluation with the first transfer.
         # All other paths must evaluate it before the QKV projection.
@@ -3383,6 +3385,7 @@ class _Block(nn.Module):
         attn_nonvideo_span=None,
         moe_nonvideo_spans=None,
         cached_video_kv=None,
+        ssa2_partition: tuple[int, int, int] | None = None,
     ):
         projection = self.projection_pipeline
         with projection.bind(self.projection_index) if projection else nullcontext():
@@ -3406,6 +3409,7 @@ class _Block(nn.Module):
                 force_dense_video_ranges,
                 has_nonvideo,
                 attn_nonvideo_span,
+                ssa2_partition,
                 reuse_streams=reuse,
             )
             if isinstance(self.mlp, _MoE):
@@ -4400,6 +4404,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         plan_text_idx: torch.Tensor | None = None,
         plan_sol_modality_valid: torch.Tensor | None = None,
         plan_step_phase: tuple[bool, ...] = (),
+        ssa2_partition: tuple[int, int, int] | None = None,
     ) -> torch.Tensor:
         """Full padded rows on each rank, native ordering; text includes pad rows.
 
@@ -4528,6 +4533,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     has_nonvideo=layout.has_nonvideo,
                     attn_nonvideo_span=layout.attn_nonvideo_span,
                     moe_nonvideo_spans=layout.moe_nonvideo_spans,
+                    ssa2_partition=ssa2_partition,
                 )
         finally:
             if asym_ctrl is not None:

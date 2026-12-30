@@ -28,13 +28,7 @@ def gqa_video_attention(
     """Run one KV group at a time, sharing the dense context across groups."""
     n, keep, frame_tokens = partition
     group = 8
-    if k.shape[1] < 1 or q.shape[1] != group * k.shape[1] or not 0 < n < q.shape[0]:
-        raise ValueError(
-            "MAGI-2 SSA2 requires 8:1 GQA heads and a non-empty dense suffix"
-        )
     with torch.cuda.device(q.device):
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("SSA2 requires eager attention")
         current = torch.cuda.current_stream(q.device)
         aux = get_stream(f"ssa2_context_{q.device.index}")
         aux.wait_stream(current)
