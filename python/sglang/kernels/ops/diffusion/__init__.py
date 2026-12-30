@@ -149,6 +149,9 @@ _EXPORTS: dict[str, str] = {
     "wan_norm_silu_post": "norm.wan_norm_silu_post",
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
+    "can_use_wan_rmsnorm_silu_npu": "norm.wan_rmsnorm_silu_npu_triton",
+    "wan_npu_prefer_expand_upsample": "norm.wan_rmsnorm_silu_npu_triton",
+    "wan_rmsnorm_silu_npu": "norm.wan_rmsnorm_silu_npu_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
     "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
@@ -729,6 +732,11 @@ for _symbol in (
 _register(
     "npu_grouped_experts",
     KernelBackend.TORCH_NPU,
+    frozenset({CapabilityRequirement.NPU}),
+)
+_register(
+    "wan_rmsnorm_silu_npu",
+    KernelBackend.TRITON,
     frozenset({CapabilityRequirement.NPU}),
 )
 _register("magi2_unpack_bf16", KernelBackend.TRITON, spec.CUDA_OR_HIP)

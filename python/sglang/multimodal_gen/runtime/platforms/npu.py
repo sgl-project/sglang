@@ -177,9 +177,15 @@ class NPUPlatformBase(Platform):
             from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_opt import (
                 maybe_optimize_minimax_h3_vae_npu,
             )
+            from sglang.multimodal_gen.runtime.models.vaes.wan_vae_npu_opt import (
+                maybe_optimize_qwen_image_vae_npu,
+                maybe_optimize_wan_vae_npu,
+            )
 
             vae = maybe_optimize_minimax_h3_vae_npu(vae)
             vae = maybe_optimize_ltx2_vae(vae)
+            vae = maybe_optimize_wan_vae_npu(vae)
+            vae = maybe_optimize_qwen_image_vae_npu(vae)
         except Exception:
             logger.warning(
                 "Failed to apply NPU VAE optimizations; using the unmodified VAE.",
