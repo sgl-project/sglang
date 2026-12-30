@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.kernels.ops.kv_canary.label_rows import as_label_rows
@@ -23,13 +23,9 @@ if TYPE_CHECKING:
 class WritePlan:
     """Write plan consumed by launch_canary_write_kernel: per-token slot indices + per-req metadata.
 
-    Fully per-req — no per-token tile. launch_canary_write_kernel uses write_offsets to map each thread's
-    (req, j) into a flat index i, then reads token-level data from input_ids / positions /
-    out_cache_loc[i] directly.
-    SWA translation of per-token slots is done **host-side by the caller** (typically the endpoint) before
-    invoking launch_canary_write_kernel — the kernel is SWA-agnostic and only understands "slot ≥ 0 ⇒ write;
-    slot < 0 ⇒ skip this entry". Only the chain-seed slot (a per-req gather from req_to_token at plan time)
-    is SWA-translated by the plan kernel and lives in write_seed_slot_indices.
+    The plan stores offsets and a chain seed per request. The caller translates SWA write
+    slots before launch. A nonnegative slot selects a row, -1 skips an entry, and an unbound
+    row is reported by the head. The plan kernel translates the seed slot.
 
     Req r's write entries occupy flat indices [write_offsets[r], write_offsets[r+1]). seed_slot_idx == -1 means
     K_req_old == 0 (anchor on CANARY_CHAIN_ANCHOR).
@@ -94,16 +90,25 @@ def launch_canary_write_kernel(
     enable_write_input_assert: bool,
     expected_input_tokens: torch.Tensor | None,
     expected_input_positions: torch.Tensor | None,
+    seal: bool = False,
 ) -> None:
     """Write canary fingerprints into one canary buffer per a WritePlan.
 
-    Grid: one CUDA block per active write req, single thread per block (chain is intrinsically serial).
+    ``seal`` selects the pass (see :class:`~sglang.kernels.ops.kv_canary.verify.CanaryPass`). The head
+    writes each row as below, with no sources, so ``real_kv_hash = 0``; the tail seals it instead: it
+    records a violation for a row whose stored (token, position, prev_hash) is not the one the chain
+    step below computes, then stores only ``real_kv_hash``. A seal skips the write-time input
+    asserts, which the head ran on the same inputs.
+
+    One 128-thread CUDA block processes each active request in tiles. Threads load metadata into
+    shared memory. Thread 0 advances the chain in order. Threads fold the KV bytes in parallel.
     Block r walks entries ``[plan.write_offsets[r], plan.write_offsets[r+1])``. Per chain step ``i``:
 
     - ``slot`` = ``out_cache_loc[i]`` (caller-pre-translated for SWA groups; entries set to -1 are skipped).
     - ``token / position`` = ``input_ids[i] / positions[i]``.
     - ``real_kv_hash`` = ``real_kv_fold_sources(real_kv_sources, slot)`` if ``real_kv_hash_mode != NONE`` else 0.
-    - Store ``(token, position, running_prev_hash, real_kv_hash)`` in the slot's label row.
+    - HEAD stores ``(token, position, running_prev_hash, 0)``. TAIL checks the first three fields
+      and stores only ``real_kv_hash``.
     - Advance ``running_prev_hash = splitmix64_mix3(prev, token, position)``, where
       splitmix64_mix3 folds each input via ``acc = splitmix64(acc ^ next)`` starting from ``splitmix64(prev)``.
       ``real_kv_hash`` is intentionally not folded into the chain — see ``compute_slot_hash`` in
@@ -124,7 +129,8 @@ def launch_canary_write_kernel(
     ones) so a downstream verify won't cascade. Whoever produced the expected tensors is responsible for
     filling them; the kernel runs no oracle internally.
 
-    Write only writes canary_buf (reads only at seed slots). Block uses no shared memory.
+    Both passes read the chain seed. A seal also reads each stamped identity. With no sources
+    the stamp clears the fingerprint serially, so several entries can share a scratch row.
 
     The ForwardBatch-derived arguments are passed through unchanged from the source ForwardBatch — canary does not transform
     them.
@@ -152,36 +158,7 @@ def launch_canary_write_kernel(
         expected_input_positions: Expected position per write entry, shape [num_tokens_padded], int64, or None.
             Same shape/layout/lifetime rules as expected_input_tokens.
 
-    Implementation:
-        - CUDA __global__ `canary_write_kernel`: 1-D grid `(write_req_capacity, 1, 1)` blocks × `(1, 1, 1)` thread
-          per block. block_id r = blockIdx.x = one write req; chains are intrinsically serial so a single thread
-          per block is optimal (warp-level parallelism would idle 31 lanes).
-        - Per block, early-exit on r >= plan.write_num_valid_reqs[0]. Else load entry_start = plan.write_offsets[r],
-          entry_count = plan.write_offsets[r+1] - entry_start, seed_slot_idx = plan.write_seed_slot_indices[r] into
-          registers.
-        - Initialize running_prev_hash: if seed_slot_idx >= 0, load (token, position, prev_hash) from
-          the seed label and set running_prev_hash = splitmix64_mix3(prev_hash, token, position);
-          else running_prev_hash = splitmix64(kCanaryChainAnchor).
-        - Serial chain loop `for j in range(entry_count)`:
-              i = entry_start + j;
-              slot = out_cache_loc[i];  // caller-pre-translated; the kernel never consults a LUT
-              if (slot < 0) continue;       // -1 sentinel = skip (SWA out-of-window or padding)
-              token = input_ids[i]; position = positions[i];
-              real_kv_hash = (real_kv_hash_mode == NONE) ? 0 : real_kv_fold_sources(real_kv_sources, slot);
-                  // applies RealKvSource access invariant
-              if enable_write_input_assert:
-                  if token != expected_input_tokens[i] or position != expected_input_positions[i]:
-                      record_violation();  // chain still advances on the ACTUAL (token, position) below
-              store (token, position, running_prev_hash, real_kv_hash) in the slot's label row;
-              running_prev_hash = splitmix64_mix3(running_prev_hash, token, position);
-        - All chain state lives in the block's single thread's registers. No shared memory, no cross-block
-          coordination.
-        - record_violation() identical to verify (atomicAdd + atomic-write).
-        - Counters: thread of block 0 does atomicAdd(kernel_run_counter, 1); each block accumulates its
-          entry_count and atomicAdds to slot_run_counter once at exit.
-
     Calling contract:
-        - Pure side-effect; never raises.
         - Input-verification mismatch records violations but does NOT abort the chain.
         - kernel_run_counter is bumped every call.
         - Safe in cuda-graph capture; caller refills input_ids / positions / out_cache_loc / plan
@@ -218,6 +195,7 @@ def launch_canary_write_kernel(
             enable_write_input_assert=enable_write_input_assert,
             expected_input_tokens=expected_input_tokens,
             expected_input_positions=expected_input_positions,
+            seal=seal,
         )
         return
 
@@ -252,7 +230,7 @@ def launch_canary_write_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_write_module()
+    module = _jit_canary_write_module(seal)
     module.canary_write_step_cuda(
         label_rows,
         plan.write_offsets,
@@ -281,11 +259,13 @@ def launch_canary_write_kernel(
 
 
 @cache_once
-def _jit_canary_write_module() -> Module:
+def _jit_canary_write_module(seal: bool) -> Module:
+    args = make_cpp_args(seal)
     return load_jit(
         "kv_canary_write",
+        *args,
         cuda_files=["kv_canary/canary_write.cuh"],
         cuda_wrappers=[
-            ("canary_write_step_cuda", "canary::canary_write_step_cuda"),
+            ("canary_write_step_cuda", f"canary::canary_write_step_cuda<{args}>"),
         ],
     )

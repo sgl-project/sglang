@@ -13,15 +13,44 @@ from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
 from sglang.srt.kv_canary.runner import kernel_launcher as kernel_launcher_module
 from sglang.srt.kv_canary.state import ViolationLog
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kv_canary.fixtures import make_buffer_group, make_forward_batch
+from sglang.test.kv_canary.fixtures import make_band, make_forward_batch
 from sglang.test.kv_canary.runner_test_base import (
     CanaryManagerTestCase,
     RecordingEndpoint,
+    make_config,
     make_manager,
 )
+from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=45, suite="extra-a-test-1-gpu-small-amd")
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required for real canary kernels")
+class TestForwardSnapshot(CustomTestCase):
+    def test_gemma4_in_place_position_update_stays_clean(self):
+        device = torch.device("cuda")
+        batch = make_forward_batch(
+            device,
+            bs=1,
+            seq_lens_list=(1,),
+            out_cache_loc=torch.tensor([1], device=device),
+        )
+        manager = make_manager(
+            device=device, config=make_config(enable_verify_token_assert=False)
+        )
+        with (
+            manager.with_ops_outside_graph(
+                single_forward_indices=[0], maybe_inaccurate_forward_batch=batch
+            ),
+            manager.with_active_single_forward_manager(0),
+        ):
+            pre = manager.pre_ops_maybe_inside_graph(batch)
+            batch.positions.add_(1)  # Gemma4's default model.forward behavior.
+            manager.post_ops_maybe_inside_graph(batch, pre)
+        self.assertEqual(
+            manager._device_state.violation_log.violation_write_index.item(), 0
+        )
 
 
 class TestManagerPerForward(CanaryManagerTestCase):
@@ -79,8 +108,8 @@ class TestManagerPerForward(CanaryManagerTestCase):
 class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
     def test_launch_endpoints_per_forward_keeps_padded_token_tensors(self) -> None:
         """Verify endpoint launch preserves contiguous int64 tensor shapes/values through the canonicalizer."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101, 0, 0], dtype=torch.int64, device=self.device
@@ -99,7 +128,9 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
             tag_filter=lambda tag: True,
             verify_plan=VerifyPlan.allocate(verify_capacity=1, device=self.device),
             write_plan=WritePlan.allocate(write_req_capacity=1, device=self.device),
-            forward_batch=forward_batch,
+            input_ids=forward_batch.input_ids,
+            positions=forward_batch.positions,
+            out_cache_loc=forward_batch.out_cache_loc,
             expected_inputs=ExpectedInputs.allocate(capacity=3, device=self.device),
             violation_log=ViolationLog.allocate(ring_capacity=2, device=self.device),
             real_kv_hash_mode=RealKvHashMode.NONE,
@@ -132,8 +163,8 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
         self,
     ) -> None:
         """Verify int32 boundary tensors are promoted to int64 at the launch boundary."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101], dtype=torch.int32, device=self.device
@@ -152,7 +183,9 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
             tag_filter=lambda tag: True,
             verify_plan=VerifyPlan.allocate(verify_capacity=1, device=self.device),
             write_plan=WritePlan.allocate(write_req_capacity=1, device=self.device),
-            forward_batch=forward_batch,
+            input_ids=forward_batch.input_ids,
+            positions=forward_batch.positions,
+            out_cache_loc=forward_batch.out_cache_loc,
             expected_inputs=ExpectedInputs.allocate(capacity=1, device=self.device),
             violation_log=ViolationLog.allocate(ring_capacity=2, device=self.device),
             real_kv_hash_mode=RealKvHashMode.NONE,
@@ -170,8 +203,8 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
         self,
     ) -> None:
         """Verify enable_verify_token_assert=True is plumbed through to the endpoint kwargs."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101, 0, 0], dtype=torch.int64, device=self.device
@@ -190,7 +223,9 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
             tag_filter=lambda tag: True,
             verify_plan=VerifyPlan.allocate(verify_capacity=1, device=self.device),
             write_plan=WritePlan.allocate(write_req_capacity=1, device=self.device),
-            forward_batch=forward_batch,
+            input_ids=forward_batch.input_ids,
+            positions=forward_batch.positions,
+            out_cache_loc=forward_batch.out_cache_loc,
             expected_inputs=ExpectedInputs.allocate(capacity=3, device=self.device),
             violation_log=ViolationLog.allocate(ring_capacity=2, device=self.device),
             real_kv_hash_mode=RealKvHashMode.NONE,
@@ -206,8 +241,8 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
         self,
     ) -> None:
         """Verify non-contiguous boundary views are materialized contiguous at launch."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [[101, 102]], dtype=torch.int64, device=self.device
@@ -226,7 +261,9 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
             tag_filter=lambda tag: True,
             verify_plan=VerifyPlan.allocate(verify_capacity=1, device=self.device),
             write_plan=WritePlan.allocate(write_req_capacity=1, device=self.device),
-            forward_batch=forward_batch,
+            input_ids=forward_batch.input_ids,
+            positions=forward_batch.positions,
+            out_cache_loc=forward_batch.out_cache_loc,
             expected_inputs=ExpectedInputs.allocate(capacity=1, device=self.device),
             violation_log=ViolationLog.allocate(ring_capacity=2, device=self.device),
             real_kv_hash_mode=RealKvHashMode.NONE,

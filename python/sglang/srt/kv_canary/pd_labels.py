@@ -12,7 +12,7 @@ of the target's rows alone.
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import TYPE_CHECKING, Tuple
 
 import msgspec
 
@@ -22,6 +22,13 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.kv.decl import Region
 from sglang.srt.mem_cache.static_kv_storage import LabelPageScope, LabelStateEntry
+
+if TYPE_CHECKING:
+    from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+    from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+
 
 # Names the label rows a band registers: one row per slot, which the head
 # stamps and the tail seals. Change it whenever what a peer writes changes.
@@ -139,6 +146,34 @@ def _concat_regions(first: Region, second: Region) -> Region:
         lens=first.lens + second.lens,
         item_lens=first.item_lens + second.item_lens,
     )
+
+
+def stamp_fake_transfer_handoff(
+    *,
+    req: Req,
+    committed_prefix: int,
+    first_output_id: int,
+    storage: StaticKVStorage,
+    target_canary: CanaryManager,
+    draft_worker: BaseSpecWorker | None,
+) -> None:
+    """Stamp the same retained rows for the target and any EAGLE draft runners."""
+    slots, retained_from = storage.prompt_rows(req)
+
+    def stamp(manager: CanaryManager) -> None:
+        manager.stamp_prompt_rows(
+            input_ids=req.origin_input_ids,
+            first_output_id=first_output_id,
+            slots=slots,
+            committed_prefix=committed_prefix,
+            retained_from=retained_from,
+        )
+
+    stamp(target_canary)
+    if draft_worker is not None:
+        for runner in draft_worker.draft_model_runners():
+            if runner.canary_manager is not None:
+                stamp(runner.canary_manager)
 
 
 def _label_region(group: CanaryBand, *, page_size: int) -> Region:
