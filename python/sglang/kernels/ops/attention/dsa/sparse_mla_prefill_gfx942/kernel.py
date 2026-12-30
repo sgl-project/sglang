@@ -15,6 +15,9 @@ holds columns ``8 g ..`` of it, the low four for one MFMA and the high four for 
 The order of issue is written out by hand, because it is what makes the kernel fast. A
 tile's keys load while the tile before it multiplies, its lane permutes go between the
 MFMAs, and the softmax goes between the transposes, which do not wait for it.
+
+A row can attend a second bank of keys: its tiles follow those of the first in the same
+softmax.
 """
 
 import flydsl.compiler as flyc
@@ -106,15 +109,24 @@ def _fence():
 # The slots of tile k. Past the last tile this reads the last one again; those keys are
 # never loaded.
 def _slots(a, k):
-    at = a["idx_row"] + Int64(fx.min(k, a["tiles"] - 1)) * (4 * TILE)
+    k = fx.min(k, a["tiles"] - 1)
+    row = a["idx_row"]
+    if a["two_banks"]:
+        in_b = k >= a["tiles_a"]
+        row = in_b.select(a["idx_b_row"], row)
+        k = in_b.select(k - a["tiles_a"], k)
+    at = row + Int64(k) * (4 * TILE)
     return Int32(llvm.load(T.i32, _global(at), alignment=4))
 
 
-# The address of this lane's 16 bytes of its key's first chunk, and the mask of the lanes
-# that have a key (-1 is none: it reads slot 0 and is masked out of the scores).
-def _keys_at(a, slot):
+# The address of this lane's 16 bytes of the first chunk of its key in tile k, and the mask
+# of the lanes that have a key (-1 is none: it reads slot 0 and is masked out of the scores).
+def _keys_at(a, k, slot):
     row = (slot >= 0).select(slot, Int32(0))
-    at = a["kv"] + Int64(row) * a["kv_stride"] + Int64(16 * a["key_part"])
+    kv = a["kv"]
+    if a["two_banks"]:
+        kv = (k >= a["tiles_a"]).select(a["kv_b"], kv)
+    at = kv + Int64(row) * a["kv_stride"] + Int64(16 * a["key_part"])
     return at, _mask(slot >= 0)
 
 
@@ -141,7 +153,9 @@ def _begin(a, row, lane):
     # A key's 64 bytes of a chunk load in four neighbouring lanes, which the memory
     # pipeline merges; permute_from brings them into the MFMA's order.
     a["key_part"], a["permute_from"] = lane % 4, 4 * r + g
-    a["idx_row"] = a["idx"] + Int64(row) * a["idx_stride"] + Int64(4 * (lane // 4))
+    for bank in ("idx", "idx_b")[: 1 + a["two_banks"]]:
+        at = a[bank] + Int64(row) * a[bank + "_stride"]
+        a[bank + "_row"] = at + Int64(4 * (lane // 4))
     a["q"] = []
     for name, chunks in (("q_nope", LATENT_CHUNKS), ("q_rope", CHUNKS - LATENT_CHUNKS)):
         at = a[name] + Int64(row) * a[name + "_row"] + Int64(head) * a[name + "_head"]
@@ -153,7 +167,7 @@ def _begin(a, row, lane):
     a["none"] = fx.Float32(float("-inf"))
     a["log2_scale"] = fx.Float32(a["scale"]) * LOG2E
     slot0, slot1 = _slots(a, Int32(0)), _slots(a, Int32(1))
-    at, keys_ok = _keys_at(a, slot0)
+    at, keys_ok = _keys_at(a, Int32(0), slot0)
     keys = [_load16(at + 64 * c) for c in range(CHUNKS)]
     nil = fx.Vector.filled(2, 0, Int32)
     acc = [_zero4() for _ in range(ACCS)]
@@ -233,7 +247,7 @@ def _tile(a, k, state, more):
     m, l, p, keys_ok, slot, keys, acc, vt = _unflat(state)
     next_keys, next_ok, next_slot = list(keys), keys_ok, slot
     if more:
-        next_at, next_ok = _keys_at(a, slot)
+        next_at, next_ok = _keys_at(a, k + 1, slot)
         next_slot = _slots(a, k + 2)
     _fence()
     done = {"loads": 0, "slots": 0, "permutes": 0, "mfmas": 0}
@@ -292,13 +306,17 @@ def _tile(a, k, state, more):
     return _flat(z["m"], z["l"], z["p"], next_ok, next_slot, next_keys, z["acc"], vt)
 
 
-def _end(a, state):
+def _end(a, row, state):
     _, l, p, _, _, _, acc, vt = _unflat(state)
     acc = [_mfma(vt[i], p, acc[i]) for i in range(ACCS)]
     for off in (16, 32):
         l = l + l.shuffle_xor(off, 64)
     # A row without any key gives zeros, as in the Triton kernel.
     by = (l > 0.0).select(fx.Float32(1.0) / l, fx.Float32(0.0))
+    if a["two_banks"]:  # a padding row gives zeros too
+        at = _global(a["valid"] + Int64(row))
+        valid = Int32(llvm.zext(T.i32, llvm.load(T.i8, at, alignment=1)))
+        by = (valid != 0).select(by, fx.Float32(0.0))
     out = []
     for c in range(LATENT_CHUNKS):
         lo, hi = (
@@ -320,22 +338,29 @@ def _row(a, row, lane):
     last = a["tiles"] - 1
     for k, state in range(Int32(0), last, Int32(1), init=init):
         res = yield _tile(a, Int32(k), state, True)
-    out = _end(a, _tile(a, last, list(res), False))
+    out = _end(a, row, _tile(a, last, list(res), False))
     if a["out_head"] < a["heads"]:
         head = Int64(row) * Int64(a["heads"]) + Int64(a["out_head"])
         _store(a["out"] + head * (2 * LATENT) + Int64(16 * a["g"]), out)
 
 
-def build():
-    """launch(q_nope, q_rope, kv, idx, out, byte strides ..., rows, heads, tiles, scale,
-    stream): the tensors are addresses, out is packed BF16 [rows, heads, 512]."""
+def build(two_banks: bool):
+    """launch(q_nope, q_rope, kv, idx, kv_b, idx_b, valid, out, byte strides ..., rows,
+    heads, tiles_a, tiles, scale, groups, stream): the tensors are addresses, valid is a
+    byte a row, out is packed BF16 [rows, heads, 512]. Tiles from tiles_a on are those of
+    bank b. Without two_banks the kernel reads none of kv_b, idx_b and valid."""
 
-    @flyc.kernel(name="sparse_mla_prefill_gfx942", known_block_size=[64 * WAVES, 1, 1])
+    name = "sparse_mla_prefill_gfx942" + ("_two_banks" if two_banks else "")
+
+    @flyc.kernel(name=name, known_block_size=[64 * WAVES, 1, 1])
     def kernel(
         q_nope: Int64,
         q_rope: Int64,
         kv: Int64,
         idx: Int64,
+        kv_b: Int64,
+        idx_b: Int64,
+        valid: Int64,
         out: Int64,
         q_nope_row: Int64,
         q_nope_head: Int64,
@@ -343,16 +368,22 @@ def build():
         q_rope_head: Int64,
         kv_stride: Int64,
         idx_stride: Int64,
+        idx_b_stride: Int64,
         rows: Int32,
         heads: Int32,
+        tiles_a: Int32,
         tiles: Int32,
         scale: fx.Float32,
     ):
         a = {
+            "two_banks": two_banks,
             "q_nope": q_nope,
             "q_rope": q_rope,
             "kv": kv,
             "idx": idx,
+            "kv_b": kv_b,
+            "idx_b": idx_b,
+            "valid": valid,
             "out": out,
             "q_nope_row": q_nope_row,
             "q_nope_head": q_nope_head,
@@ -360,7 +391,9 @@ def build():
             "q_rope_head": q_rope_head,
             "kv_stride": kv_stride,
             "idx_stride": idx_stride,
+            "idx_b_stride": idx_b_stride,
             "heads": heads,
+            "tiles_a": tiles_a,
             "tiles": tiles,
             "scale": scale,
         }
@@ -381,6 +414,9 @@ def build():
         q_rope: Int64,
         kv: Int64,
         idx: Int64,
+        kv_b: Int64,
+        idx_b: Int64,
+        valid: Int64,
         out: Int64,
         q_nope_row: Int64,
         q_nope_head: Int64,
@@ -388,16 +424,38 @@ def build():
         q_rope_head: Int64,
         kv_stride: Int64,
         idx_stride: Int64,
+        idx_b_stride: Int64,
         rows: Int32,
         heads: Int32,
+        tiles_a: Int32,
         tiles: Int32,
         scale: fx.Float32,
         groups: Int32,
         stream: fx.Stream = _STREAM,
     ):
         kernel(
-            *(q_nope, q_rope, kv, idx, out, q_nope_row, q_nope_head, q_rope_row),
-            *(q_rope_head, kv_stride, idx_stride, rows, heads, tiles, scale),
+            *(
+                q_nope,
+                q_rope,
+                kv,
+                idx,
+                kv_b,
+                idx_b,
+                valid,
+                out,
+                q_nope_row,
+                q_nope_head,
+            ),
+            *(
+                q_rope_row,
+                q_rope_head,
+                kv_stride,
+                idx_stride,
+                idx_b_stride,
+                rows,
+                heads,
+            ),
+            *(tiles_a, tiles, scale),
         ).launch(grid=(Int64(groups), 1, 1), block=(64 * WAVES, 1, 1), stream=stream)
 
     launch.compile_hints = {

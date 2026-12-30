@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.glm_loop_fp8_sparse_decode import (
     sparse_mla_decode_fp8,
 )
 from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+from sglang.srt.utils import is_gfx942_supported
 
 _LOG2E = 1.4426950408889634
 _G = tl.constexpr(128)
@@ -739,6 +740,10 @@ def sparse_mla_decode(
     out = torch.empty((rows, num_heads, d_v), dtype=torch.bfloat16, device=q.device)
     if rows == 0:
         return out
+    kv_stages = 3
+    if kv_a.dtype == torch.bfloat16 and is_gfx942_supported():
+        # Three stages of gathered KV rows do not fit the 64 KiB of LDS.
+        kv_stages = 1
     lse_ws, acc_ws = workspace.take(entries=entries, d_v=d_v, device=q.device)
     kv_b_arg = kv_a if kv_b is None else kv_b
     idx_b_arg = idx_a if idx_b is None else idx_b
@@ -769,7 +774,7 @@ def sparse_mla_decode(
         TILES_B=topk_b // _BLOCK_K // splits_b if splits_b else 0,
         BLOCK_H=block_h,
         BLOCK_K=_BLOCK_K,
-        KV_STAGES=3,
+        KV_STAGES=kv_stages,
         num_warps=num_warps,
         num_stages=2,
     )

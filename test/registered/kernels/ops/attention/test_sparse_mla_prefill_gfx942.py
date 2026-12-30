@@ -91,6 +91,32 @@ def test_row_without_keys_is_zero_and_rows_do_not_depend_on_the_batch():
     assert torch.equal(out[:, :301], part)
 
 
+@pytest.mark.parametrize("rows, ctx, heads", [(1024, 1024, 16), (1217, 8192, 12)])
+def test_two_banks_share_one_softmax(rows, ctx, heads):
+    q, r, kv, idx = _inputs(rows, ctx, heads)
+    kv_b = _inputs(1, ctx, heads)[2].flip(0)
+    last = torch.arange(ctx - rows, ctx, device="cuda", dtype=torch.int32)[:, None]
+    idx_b = last - torch.arange(128, device="cuda", dtype=torch.int32)
+    idx_b = torch.where(idx_b < 0, -1, idx_b)
+    valid = torch.ones(rows, dtype=torch.bool, device="cuda")
+    valid[5] = False
+
+    def run(n):
+        return fly.sparse_mla_prefill_gfx942(
+            *(q[:n], r[:n], kv, idx[:n], SCALE),
+            kv_b=kv_b,
+            indices_b=idx_b[:n],
+            valid_rows=valid[:n],
+        )
+
+    out = run(rows)
+    # the same keys as one bank of twice the pool
+    both = torch.where(idx_b < 0, -1, idx_b + ctx)[:, None]
+    _check(out, (q, r, torch.cat([kv, kv_b]), torch.cat([idx, both], -1)))
+    assert (out[0, 5] == 0).all()
+    assert torch.equal(out[:, :300], run(300))
+
+
 def test_query_views_and_a_pool_over_4_gib():
     base = 3_800_000  # rows of 1152 bytes
     q, r, kv, idx = _inputs(256, 4096, pool=base + 4096, base=base)

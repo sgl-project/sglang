@@ -9,6 +9,7 @@ import torch
 from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.utils import is_gfx942_supported
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -186,6 +187,11 @@ def forward_dual_bank_triton(
     sm_scale: float,
 ) -> torch.Tensor:
     """Attend over both banks with a shared softmax, merging per-bank LSEs for larger batches."""
+    from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx942 import (
+        MIN_ROWS_TWO_BANKS,
+        sparse_mla_prefill_gfx942,
+        supports_sparse_mla_prefill_gfx942,
+    )
     from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
         triton_sparse_mla_decode_splitk,
     )
@@ -231,10 +237,31 @@ def forward_dual_bank_triton(
             valid_rows=valid_rows,
         )
 
+    if prefix_kv.stride(0) == current_kv.stride(0) and all(
+        supports_sparse_mla_prefill_gfx942(
+            q_nope, q_rope, kv, slots, layer.v_head_dim, MIN_ROWS_TWO_BANKS
+        )
+        for kv, slots in ((prefix_kv, prefix_slots), (current_kv, current_slots))
+    ):
+        # one softmax over the keys of both banks, in one launch
+        return sparse_mla_prefill_gfx942(
+            q_nope,
+            q_rope,
+            prefix_kv,
+            prefix_slots,
+            sm_scale,
+            kv_b=current_kv,
+            indices_b=current_slots,
+            valid_rows=valid_rows,
+        ).squeeze(0)
+
     stream = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
     workspace = backend._triton_sparse_mla_workspaces.setdefault(stream, [])
     if (
-        num_heads >= 64
+        (
+            num_heads >= 64
+            or (prefix_kv.dtype == torch.bfloat16 and is_gfx942_supported())
+        )
         and prefix_kv.dtype == current_kv.dtype
         and prefix_kv.shape[-1] == current_kv.shape[-1]
         and current_kv.stride(0) == current_kv.shape[-1]

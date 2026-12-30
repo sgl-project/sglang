@@ -36,7 +36,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _sparse_mla_split_k_kernel,
     _triton_sparse_mla_fwd_splitk,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 # 64-head plan: 16-wide d slices at 4 warps in the PARTIAL_DQ reduce (8 programs a row
 # at the 64-wide default)
@@ -264,6 +264,12 @@ def triton_sparse_mla_decode_splitk(
         BLOCK_K, max_kv_splits = _gfx950_sparse_mla_decode_tile_config(
             base_ctas, topk, BLOCK_K, max_kv_splits
         )
+    split_per_cu = (
+        kv_splits is None
+        and two_banks
+        and kv.dtype == torch.bfloat16
+        and is_gfx942_supported()
+    )
     if kv_splits is None:
         # Very sparse BF16 launches benefit from enough split-K work to queue
         # two workgroups per CU. Once token/head parallelism is less sparse, keep the
@@ -293,7 +299,10 @@ def triton_sparse_mla_decode_splitk(
             )
     else:
         kv_splits = min(kv_splits, max_kv_splits)
-    if two_banks and kv_splits > 2:
+    if split_per_cu:
+        # one split per CU for bank A; bank B's short split comes on top
+        kv_splits = min(max(1, num_cu // base_ctas), max_kv_splits)
+    elif two_banks and kv_splits > 2:
         kv_splits -= 1  # bank B's split takes one of the slots
 
     qk_scale = float(sm_scale) * _LOG2E

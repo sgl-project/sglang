@@ -23,13 +23,14 @@ TILE = 16  # keys a step: the top-k is a multiple of it
 # Below this many rows most of the GPU would idle, and the split-K Triton kernel is as
 # fast. Measured on MI300X at top-2048: 0.8x at 64 rows, 1.2x at 128, 2.0x at 256.
 MIN_ROWS = 256
+MIN_ROWS_TWO_BANKS = 128
 
 _launchers: dict = {}
 
 
 # The launcher of this device, compiled once a process; None when it cannot be had.
-def _launcher(device: torch.device) -> Optional[Any]:
-    if device not in _launchers:
+def _launcher(device: torch.device, two_banks: bool = False) -> Optional[Any]:
+    if (device, two_banks) not in _launchers:
         launcher = None
         try:
             import flydsl.compiler as flyc
@@ -38,7 +39,7 @@ def _launcher(device: torch.device) -> Optional[Any]:
 
             # flyc.compile also runs the launch: of zero rows, it reads no address.
             stream = torch.cuda.current_stream(device)
-            launcher = flyc.compile(build(), *[0] * 13, 1, 0.0, 1, stream)
+            launcher = flyc.compile(build(two_banks), *[0] * 17, 1, 1, 0.0, 1, stream)
         except ImportError as e:
             logger.info("sparse_mla_prefill_gfx942 is not used: no FlyDSL (%s)", e)
         except Exception:  # whatever the compiler raises: Triton keeps serving
@@ -47,8 +48,8 @@ def _launcher(device: torch.device) -> Optional[Any]:
                 "Triton",
                 exc_info=True,
             )
-        _launchers[device] = launcher
-    return _launchers[device]
+        _launchers[device, two_banks] = launcher
+    return _launchers[device, two_banks]
 
 
 def supports_sparse_mla_prefill_gfx942(
@@ -57,6 +58,7 @@ def supports_sparse_mla_prefill_gfx942(
     kv: torch.Tensor,
     indices: torch.Tensor,
     d_v: int,
+    min_rows: int = MIN_ROWS,
 ) -> bool:
     from sglang.kernels.arch import current_arch
 
@@ -64,7 +66,7 @@ def supports_sparse_mla_prefill_gfx942(
     return (
         hip is not None
         and hip.gcn_arch == "gfx942"
-        and q_nope.shape[0] >= MIN_ROWS
+        and q_nope.shape[0] >= min_rows
         and q_nope.shape[1] <= HEADS
         and d_v == q_nope.shape[-1] == LATENT
         and q_rope.shape[-1] == ROPE
@@ -88,12 +90,19 @@ def sparse_mla_prefill_gfx942(
     indices: torch.Tensor,
     sm_scale: float,
     max_topk_length: Optional[int] = None,
+    *,
+    kv_b: Optional[torch.Tensor] = None,
+    indices_b: Optional[torch.Tensor] = None,
+    valid_rows: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """q_nope [T, H, 512] / q_rope [T, H, 64] BF16, kv [N, 1, 576] BF16, indices
     [T, 1, topk] or [T, topk] int32 (-1 = no key). No row has a key at or past
     max_topk_length, a host value. Returns [1, T, H, 512] BF16.
 
-    The caller has checked supports_sparse_mla_prefill_gfx942."""
+    kv_b and indices_b add a second bank of keys, with the row stride of the first, to the
+    same softmax; with them, rows where valid_rows (bool [T]) is False come back zero.
+
+    The caller has checked supports_sparse_mla_prefill_gfx942 for each bank."""
     rows, heads = q_nope.shape[:2]
     idx = indices.squeeze(1) if indices.dim() == 3 else indices
     idx = idx.to(torch.int32).contiguous()
@@ -103,15 +112,32 @@ def sparse_mla_prefill_gfx942(
     out = torch.empty(
         (1, rows, heads, LATENT), dtype=torch.bfloat16, device=q_nope.device
     )
+    tiles_a = tiles = -(-keys // TILE)
+    kv_b_ptr = idx_b_ptr = idx_b_stride = valid_ptr = 0
+    two_banks = kv_b is not None
+    if two_banks:
+        assert kv_b.stride(0) == kv.stride(0)
+        idx_b = indices_b.squeeze(1) if indices_b.dim() == 3 else indices_b
+        idx_b = idx_b.to(torch.int32).contiguous()
+        kv_b_ptr, idx_b_ptr = kv_b.data_ptr(), idx_b.data_ptr()
+        idx_b_stride = 4 * idx_b.stride(0)
+        tiles += idx_b.shape[1] // TILE
+        if valid_rows is None:
+            valid_rows = torch.ones(rows, dtype=torch.bool, device=q_nope.device)
+        valid = valid_rows.reshape(-1).to(torch.bool).contiguous()
+        valid_ptr = valid.data_ptr()
     from .kernel import WAVES
 
-    _launcher(q_nope.device)(
-        *(t.data_ptr() for t in (q_nope, q_rope, kv, idx, out)),
+    _launcher(q_nope.device, two_banks)(
+        *(t.data_ptr() for t in (q_nope, q_rope, kv, idx)),
+        *(kv_b_ptr, idx_b_ptr, valid_ptr, out.data_ptr()),
         *(2 * s for s in (*q_nope.stride()[:2], *q_rope.stride()[:2], kv.stride(0))),
         4 * idx.stride(0),
+        idx_b_stride,
         rows,
         heads,
-        -(-keys // TILE),
+        tiles_a,
+        tiles,
         float(sm_scale),
         -(-rows // WAVES),
         torch.cuda.current_stream(q_nope.device),
