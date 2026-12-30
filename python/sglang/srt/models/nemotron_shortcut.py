@@ -39,7 +39,12 @@ from sglang.kernels.ops.gemm.tiny_gemm import (
     tiny_gemm_bf16,
     tiny_router_gemm_max_tokens,
 )
-from sglang.kernels.ops.moe.shortcut import fused_clamped_relu2, fused_sigmoid_bias_topk
+from sglang.kernels.ops.moe.shortcut import (
+    can_use_clamped_relu2_mxfp8,
+    fused_clamped_relu2,
+    fused_clamped_relu2_mxfp8,
+    fused_sigmoid_bias_topk,
+)
 from sglang.srt.configs.mistral_large_5 import (
     is_mistral_large_5_text_config,
 )
@@ -76,7 +81,11 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
-from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    accepts_mxfp8_swizzled_input,
+    batch_invariant_or_deterministic,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import add_prefix
@@ -220,18 +229,29 @@ class NemotronShortcutMLP(nn.Module):
             prefix=add_prefix("down_proj", prefix),
         )
 
+    @functools.cached_property
+    def _use_mxfp8_swizzled_activation(self) -> bool:
+        return (
+            self.fuse_activation
+            and self.down_proj.input_is_parallel
+            and accepts_mxfp8_swizzled_input(self.down_proj)
+            and not hasattr(self.down_proj, "mxfp8_dequant_weight")
+        )
+
     def forward(
         self, x: torch.Tensor, *, skip_all_reduce: bool = False
     ) -> torch.Tensor:
         x, _ = self.up_proj(x)
-        activation = (
-            fused_clamped_relu2
-            if self.fuse_activation and x.is_cuda and x.is_contiguous()
-            else clamped_relu2
-        )
-        x, _ = self.down_proj(
-            activation(x, self.clamp_value), skip_all_reduce=skip_all_reduce
-        )
+        if self._use_mxfp8_swizzled_activation and can_use_clamped_relu2_mxfp8(x):
+            act = Mxfp8SwizzledInput(*fused_clamped_relu2_mxfp8(x, self.clamp_value))
+        else:
+            activation = (
+                fused_clamped_relu2
+                if self.fuse_activation and x.is_cuda and x.is_contiguous()
+                else clamped_relu2
+            )
+            act = activation(x, self.clamp_value)
+        x, _ = self.down_proj(act, skip_all_reduce=skip_all_reduce)
         return x
 
 

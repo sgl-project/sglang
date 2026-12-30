@@ -5,6 +5,12 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+    _mx_e8m0_from_amax,
+    _mx_scale_offsets,
+    _scale_numel,
+    can_use_mxfp8_swizzled,
+)
 
 _INT64_MIN = tl.constexpr(-(1 << 63))
 
@@ -131,3 +137,99 @@ def fused_clamped_relu2(x, limit):
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
     return out
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _clamped_relu2_mxfp8_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    num_tokens,
+    clamp_limit,
+    inv_clamp_limit,
+    n_col_blocks,
+    HIDDEN_SIZE: tl.constexpr,
+    N_GROUPS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+) -> None:
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0)
+    valid = row < num_tokens
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = (cols < HIDDEN_SIZE) & valid
+    x = tl.load(x_ptr + row.to(tl.int64) * HIDDEN_SIZE + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    clamped = clamp_limit * tl.extra.cuda.libdevice.tanh(x * inv_clamp_limit)
+    relu = tl.maximum(
+        0.0, clamped.to(x_ptr.dtype.element_ty).to(tl.float32), tl.PropagateNan.ALL
+    )
+    # Round through the input dtype so quantization matches the unfused bf16 store byte-for-byte.
+    out = (relu * relu).to(x_ptr.dtype.element_ty)
+    out = tl.where(mask, out, 0.0)
+
+    groups = tl.arange(0, BLOCK_SIZE // 32)
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    y = tl.reshape(out.to(tl.float32), (BLOCK_SIZE // 32, 32))
+    amax = tl.max(tl.abs(y), axis=1)
+    sbyte, inv = _mx_e8m0_from_amax(amax)
+    q = y * inv[:, None]
+    tl.store(
+        q_ptr + row.to(tl.int64) * HIDDEN_SIZE + offs,
+        q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
+        mask=(offs < HIDDEN_SIZE) & valid,
+    )
+    padded_groups = n_col_blocks * 4
+    sbyte = tl.where(valid & (groups < N_GROUPS), sbyte, 0)
+    tl.store(
+        s_ptr + _mx_scale_offsets(row, groups, n_col_blocks),
+        sbyte.to(tl.uint8),
+        mask=groups < padded_groups,
+    )
+
+
+def can_use_clamped_relu2_mxfp8(x: torch.Tensor) -> bool:
+    return can_use_mxfp8_swizzled(x) and x.is_contiguous() and x.shape[1] <= 16384
+
+
+def fused_clamped_relu2_mxfp8(
+    x: torch.Tensor, limit: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused clamped_relu2 + MXFP8 E4M3 quantization with 128x4 swizzled UE8M0 scales."""
+    if not can_use_clamped_relu2_mxfp8(x):
+        raise ValueError(
+            f"expected contiguous bf16 CUDA 2D tensor with K % 32 == 0 and K <= 16384, "
+            f"got shape={tuple(x.shape)} dtype={x.dtype}"
+        )
+    num_tokens, hidden = x.shape
+    q = torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty(
+        _scale_numel(num_tokens, hidden), dtype=torch.uint8, device=x.device
+    )
+    if num_tokens == 0:
+        return q, s
+    n_groups = hidden // 32
+    n_col_blocks = triton.cdiv(n_groups, 4)
+    # Grid covers padded scale rows (multiple of 128) so no separate scale zeroing is needed.
+    padded_rows = triton.cdiv(num_tokens, 128) * 128
+    block_size = triton.next_power_of_2(max(hidden, n_col_blocks * 128))
+    num_warps = min(max(block_size // 256, 4), 16)
+    with torch.get_device_module().device(x.device):
+        _clamped_relu2_mxfp8_kernel[(padded_rows,)](
+            x,
+            q,
+            s,
+            num_tokens,
+            float(limit),
+            1.0 / limit,
+            n_col_blocks,
+            HIDDEN_SIZE=hidden,
+            N_GROUPS=n_groups,
+            BLOCK_SIZE=block_size,
+            num_warps=num_warps,
+            **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
+        )
+    return q, s
