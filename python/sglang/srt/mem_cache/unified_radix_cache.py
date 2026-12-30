@@ -282,6 +282,10 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    # Backends sizing SWA storage per window can retire expired rows on
+    # finished prefills too, at the cost of mid-prompt prefix hits.
+    evict_swa_on_finish: bool = False
+
     @property
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after
@@ -2209,7 +2213,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         An unfinished checkpoint frees the SWA rows behind its end's window, so
         without these points a whole chunk leaves only the window at its end.
-        A finished request's final insert keeps all its live SWA rows; there
+        By default a finished insert keeps all its live SWA rows; there
         the points only split the span into grid-sized nodes, so SWA eviction
         tombstones one segment at a time and the other points stay usable.
 
@@ -2295,7 +2299,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # instead of forking it, and the tree frees what the request still held.
         # An interior resume point is an unfinished insert even for a finished
         # request: its final insert follows it.
-        is_finished = req.finished() and not interior
+        finished = req.finished()
+        is_finished = finished and not interior
         if req.bidir_prefix_len >= 0:
             up_to = min(up_to, req.bidir_prefix_len)
         token_ids = req.full_untruncated_fill_ids[:up_to]
@@ -2349,12 +2354,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         if (
-            not is_finished
-            # A finished request's final insert keeps every live SWA row; its
-            # interior points only split the span so eviction can drop it piecewise.
-            and not (interior and req.finished())
-            and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
-        ):
+            not finished or self.evict_swa_on_finish
+        ) and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             # The frontier lands a page below page_floor(pre_len + 1), which has to
             # be where the insert stops, or the leaf it creates keeps less than a
             # sliding window of live SWA and the match after the insert rejects it.

@@ -2052,7 +2052,9 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             tail_len=max(1, self.cfg.page_size // 2), chunked=True
         )
 
-    def _check_interior_resume_points(self, *, interval_windows, mode):
+    def _check_interior_resume_points(
+        self, *, interval_windows, mode, evict_on_finish=False
+    ):
         """A prompt span checkpointed as one chunk keeps an SWA window at each
         interval point, so a later prompt that forks between two of them resumes
         from the lower one instead of the previous chunk boundary.
@@ -2064,6 +2066,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         checkpoints the second.
         """
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        cache.evict_swa_on_finish = evict_on_finish
         ps = self.cfg.page_size
         window_pages = -(-self.cfg.sliding_window_size // ps)
         full_total = allocator.full_available_size()
@@ -2110,8 +2113,10 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         else:
             points.assert_not_called()
         hit = match_prefix(cache, forked).device_prefix_len
-        if mode == "prefill":
-            # The final insert keeps every live SWA row either way.
+        if evict_on_finish and not interval_windows:
+            self.assertGreater(allocator.swa_available_size(), swa_total - len(prompt))
+        if mode == "prefill" and not evict_on_finish:
+            # By default the final insert keeps every live SWA row.
             self.assertEqual(hit, fork)
         elif interval_windows:
             # At least the point below the fork; a paged retention may keep a
@@ -2204,6 +2209,15 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
     @requires_swa_only
     def test_swa_interior_resume_points_survive_optimistic_prefill(self):
         self._check_interior_resume_points(interval_windows=2, mode="optimistic")
+
+    @requires_swa_only
+    def test_swa_finished_prefill_can_release_expired_rows(self):
+        """A window-sized cache still hits the full prompt after releasing old SWA rows."""
+        for interval in (0, 2):
+            with self.subTest(interval=interval):
+                self._check_interior_resume_points(
+                    interval_windows=interval, mode="prefill", evict_on_finish=True
+                )
 
     @requires_swa_only
     def test_swa_interior_resume_points_keep_finished_prefill_rows(self):
