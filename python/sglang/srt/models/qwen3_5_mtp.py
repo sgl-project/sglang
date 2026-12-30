@@ -16,6 +16,7 @@
 
 import copy
 import logging
+from collections import Counter, defaultdict
 from contextlib import ExitStack
 from typing import Iterable, Optional, Tuple
 
@@ -486,6 +487,10 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        num_parts = Counter(
+            m[0] for m in (*stacked_params_mapping, *expert_params_mapping)
+        )
+        parts = defaultdict(set)
 
         for name, loaded_weight in weights:
             # The last-stage MTP draft cannot share the target embedding on PP0.
@@ -561,6 +566,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight, shard_id)
                 loaded_params.add(name_mapped)
+                parts[name_mapped, param_name].add(shard_id)
                 break
             else:
                 # 2) Process MoE expert weights (including fused experts)
@@ -617,6 +623,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                             shard_id=shard_id,
                             expert_id=expert_id,
                         )
+                        parts[name_mapped, param_name].add((expert_id, shard_id))
                     loaded_params.add(name_mapped)
                     break
                 else:
@@ -640,6 +647,11 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                             f"Parameter {name} not found in params_dict, skip loading"
                         )
 
+        loaded_params -= {
+            name
+            for (name, param_name), got in parts.items()
+            if len(got) < num_parts[param_name]
+        }
         self._last_loaded_params = loaded_params
         return loaded_params
 

@@ -1,6 +1,7 @@
 import enum
 import functools
 import logging
+from collections import Counter, defaultdict
 from typing import Any, Iterable, Optional, Set, Tuple
 
 import torch
@@ -1338,6 +1339,10 @@ class Qwen3NextForCausalLM(nn.Module):
 
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
+        num_parts = Counter(
+            m[0] for m in (*stacked_params_mapping, *expert_params_mapping)
+        )
+        parts = defaultdict(set)
         for name, loaded_weight in weights:
             if self._is_unused_checkpoint_weight(name, is_mtp):
                 continue
@@ -1390,6 +1395,8 @@ class Qwen3NextForCausalLM(nn.Module):
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader")
                 weight_loader(param, loaded_weight, shard_id)
+                loaded_params.add(name)
+                parts[name, param_name].add(shard_id)
                 break
             else:
                 for mapping in expert_params_mapping:
@@ -1417,6 +1424,8 @@ class Qwen3NextForCausalLM(nn.Module):
                         shard_id=shard_id,
                         expert_id=expert_id,
                     )
+                    loaded_params.add(name)
+                    parts[name, param_name].add((expert_id, shard_id))
                     break
                 else:
                     validate_quant_param_compatibility(name, params_dict)
@@ -1436,7 +1445,12 @@ class Qwen3NextForCausalLM(nn.Module):
                         param, "weight_loader", default_weight_loader
                     )
                     weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+                    loaded_params.add(name)
+        loaded_params -= {
+            name
+            for (name, param_name), got in parts.items()
+            if len(got) < num_parts[param_name]
+        }
         return loaded_params
 
     @classmethod

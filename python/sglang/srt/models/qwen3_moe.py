@@ -19,6 +19,7 @@
 
 import logging
 import math
+from collections import Counter, defaultdict
 from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Tuple, TypeVar
 
@@ -1126,6 +1127,10 @@ class Qwen3MoeForCausalLM(nn.Module):
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        num_parts = Counter(
+            m[0] for m in (*stacked_params_mapping, *expert_params_mapping)
+        )
+        parts = defaultdict(set)
 
         for name, loaded_weight in weights:
             if self._is_unused_checkpoint_weight(name, is_mtp):
@@ -1178,6 +1183,7 @@ class Qwen3MoeForCausalLM(nn.Module):
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
                 loaded_params.add(name)
+                parts[name, param_name].add(shard_id)
                 break
             else:
                 # Track if this is an expert weight to enable early skipping
@@ -1206,6 +1212,7 @@ class Qwen3MoeForCausalLM(nn.Module):
                         expert_id=expert_id,
                     )
                     loaded_params.add(name)
+                    parts[name, param_name].add((expert_id, shard_id))
                     break
                 else:
                     if is_expert_weight:
@@ -1238,6 +1245,11 @@ class Qwen3MoeForCausalLM(nn.Module):
                     )
                 }
             )
+        loaded_params -= {
+            name
+            for (name, param_name), got in parts.items()
+            if len(got) < num_parts[param_name]
+        }
         return loaded_params
 
     @classmethod

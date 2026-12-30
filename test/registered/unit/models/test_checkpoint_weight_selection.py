@@ -220,6 +220,29 @@ class TestQwenMtpWeightLoadValidation(CustomTestCase):
                 weights = dict(self._checkpoint(model))
                 _load_validated_weights(model, weights.items())
 
+                q_proj_key = next(
+                    k for k in weights if k.endswith(".q_proj.weight")
+                )
+                with self.assertRaises(ValueError) as cm:
+                    _load_validated_weights(
+                        model,
+                        [(k, v) for k, v in weights.items() if k != q_proj_key],
+                    )
+                self.assertIn("qkv_proj.weight", str(cm.exception))
+
+                expert1_keys = {k for k in weights if ".experts.1." in k}
+                if expert1_keys:
+                    with self.assertRaises(ValueError) as cm:
+                        _load_validated_weights(
+                            model,
+                            [
+                                (k, v)
+                                for k, v in weights.items()
+                                if k not in expert1_keys
+                            ],
+                        )
+                    self.assertIn("w13_weight", str(cm.exception))
+
                 key = "mtp." + omitted.removeprefix("model.")
                 update = torch.zeros_like(weights.pop(key))
                 with self.assertRaises(ValueError) as cm:
