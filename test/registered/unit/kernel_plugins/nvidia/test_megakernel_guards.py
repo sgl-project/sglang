@@ -334,6 +334,15 @@ class TestMegakernelHooks(CustomTestCase):
         sources = {src.plugin_name for _, _, src in HookRegistry._hooks[TARGET]}
         self.assertEqual(sources, {binding.ENTRY_POINT})
 
+    def test_an_amd_monokernel_spec_hooks_in_the_same_order(self):
+        spec = SimpleNamespace(name="mono", register_hooks=_register_hooks)
+        with (
+            patch.object(binding, "megakernel_enabled", return_value=False),
+            patch.object(binding, "served_monokernel", return_value=spec),
+        ):
+            binding.install_megakernel_hooks(server_args=None, gpu_id=0)
+        self.assertEqual(self.module.Layer().forward(1), [1, "inner", "outer"])
+
     def test_a_target_patched_at_plugin_load_is_refused(self):
         HookRegistry.register(TARGET, lambda result, *a, **k: result, HookType.AFTER)
         HookRegistry.apply_hooks()

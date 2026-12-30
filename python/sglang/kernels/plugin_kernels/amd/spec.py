@@ -182,6 +182,9 @@ class MonoSpec(msgspec.Struct, frozen=True):
     tokens_per_request: Optional[Callable[[torch.nn.Module], int]] = None
     # per-step metadata the forward never reads; backends skip it on routed steps
     unread_metadata: frozenset[StepMetadata] = frozenset()
+    # the target's spec only, in each model process before its workers and model are
+    # built: registers the spec's hooks on SGLang's own code with HookRegistry
+    register_hooks: Optional[Callable[[], None]] = None
 
     def widths(self, isa: str) -> tuple[int, ...]:
         return self.devices[isa].widths

@@ -39,6 +39,9 @@ With its server flag set, `srt/kernel_plugins/<hardware>/binding.py`:
 - checks the spec against the resolved configuration at argument resolution,
   before the weights load, and stops the server listing every reason it cannot
   serve;
+- calls the target spec's `register_hooks`, if it has one, in each model process
+  before its workers and model are built. It registers the spec's hooks on SGLang's
+  own code with `HookRegistry`; a hook that does not apply stops the server;
 - builds the spec once the model is prepared;
 - replaces that model's forward for the steps the spec covers; every other step
   runs the model's own forward.

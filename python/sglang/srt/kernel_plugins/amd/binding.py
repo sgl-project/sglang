@@ -333,6 +333,26 @@ def _flag() -> str:
     return FLAG if selection is None else selection[1]
 
 
+def amd_monokernel_enabled() -> bool:
+    """Whether this server runs with --enable-amd-monokernel."""
+    selection = _selection()
+    return selection is not None and selection[1] == FLAG
+
+
+def served_monokernel(server_args: ServerArgs) -> Optional[MonoSpec]:
+    """The spec of the served target under --enable-amd-monokernel, or None."""
+    if not amd_monokernel_enabled():
+        return None
+    hf_config = model_config_of(server_args).hf_config
+    spec, _ = find_spec(
+        backend=_backend(),
+        architectures=hf_config.architectures,
+        isa=device_isa(BACKEND),
+        model_type=getattr(hf_config, "model_type", None),
+    )
+    return spec
+
+
 def _gather_tp(obj: Any) -> list[Any]:
     """Gather a value from every TP rank through the CPU group."""
     group = get_parallel().tp_group
