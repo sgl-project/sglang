@@ -215,7 +215,12 @@ def _gdn_verify_backend(
         )
         return LinearAttnKernelBackend.TRITON
     # An explicit choice holds even with FlashInfer decode.
-    if verify.is_triton() or verify.is_intel_xpu() or verify.is_aiter():
+    if (
+        verify.is_triton()
+        or verify.is_intel_xpu()
+        or verify.is_intel_amx()
+        or verify.is_aiter()
+    ):
         return verify
     if (decode.is_flashinfer() or prefill.is_flashinfer()) and (
         flashinfer_gdn_verify_supported(_cuda_capability(platform))
@@ -230,13 +235,13 @@ def _gdn_verify_backend(
 
 def _verify_backend(launch: LinearAttnLaunch) -> LinearAttnKernelBackend:
     """Unset follows decode for backends with their own verify kernel
-    (flashinfer, Intel XPU), else triton."""
+    (flashinfer, Intel XPU, Intel AMX), else triton."""
     verify = launch.verify_backend
     if verify is None:
         decode = LinearAttnKernelBackend(launch.decode_backend or launch.backend)
         verify = (
             decode.value
-            if decode.is_flashinfer() or decode.is_intel_xpu()
+            if decode.is_flashinfer() or decode.is_intel_xpu() or decode.is_intel_amx()
             else "triton"
         )
     return LinearAttnKernelBackend(verify)

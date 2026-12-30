@@ -130,6 +130,8 @@ class MediaArtifactInput:
     retain: bool = False
     # optional fast CPU BLAKE3 digest for in-batch ViT dedup when all caches are off
     uncached_identity: Optional[bytes] = None
+    # true only when artifact_key commits to a server-verified content_digest
+    artifact_key_binds_content: bool = False
 
 
 class _MediaProbe(msgspec.Struct, frozen=True):
@@ -344,7 +346,11 @@ class MediaArtifactCacheMixin:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
-        return snapshot_media(source, modality=modality)
+        return snapshot_media(
+            source,
+            modality=modality,
+            apply_exif_orientation=self.apply_exif_orientation,
+        )
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
@@ -1144,6 +1150,7 @@ class MediaArtifactCacheMixin:
             if snapshot_needed:
                 snapshot, media = await worker_result(future, load_futures)
                 content_digest = snapshot.content_digest
+                artifact_key_binds_content = not can_skip_snapshot
                 artifact_key = (
                     self._uncached_image_artifact_key(source, modality)
                     if can_skip_snapshot
@@ -1162,6 +1169,7 @@ class MediaArtifactCacheMixin:
                 media, uncached_identity = await worker_result(future, load_futures)
                 content_digest = ""
                 artifact_key = uncached_key
+                artifact_key_binds_content = False
             entries.append(
                 MediaArtifactInput(
                     content_digest=content_digest,
@@ -1169,6 +1177,7 @@ class MediaArtifactCacheMixin:
                     modality=modality,
                     media=media,
                     uncached_identity=uncached_identity,
+                    artifact_key_binds_content=artifact_key_binds_content,
                 )
             )
 
@@ -1226,6 +1235,7 @@ class MediaArtifactCacheMixin:
                         else decoded_media[claim.miss.key]
                     ),
                     retain=claim.retain,
+                    artifact_key_binds_content=True,
                 )
                 for claim in claimed
             ]

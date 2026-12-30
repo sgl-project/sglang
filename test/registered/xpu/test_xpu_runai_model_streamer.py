@@ -13,6 +13,8 @@ import json
 import unittest
 
 import sglang as sgl
+from sglang.srt.managers.io_struct import ShutdownReq
+from sglang.srt.managers.tokenizer_manager import wait_for_schedulers_to_exit
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import DEFAULT_SMALL_MODEL_NAME_FOR_TEST, CustomTestCase
 
@@ -38,6 +40,17 @@ def _generate(
     try:
         outputs = engine.generate(PROMPTS, SAMPLING_PARAMS)
     finally:
+        # Work around Intel xe BCS engine reset/hang when Engine.shutdown()
+        # SIGKILLs an active scheduler between back-to-back Engine instances.
+        tm = getattr(engine, "tokenizer_manager", None)
+        if tm is not None:
+            if tm._subprocess_watchdog is not None:
+                tm._subprocess_watchdog.stop()
+            try:
+                tm._dispatch_to_scheduler(ShutdownReq())
+                wait_for_schedulers_to_exit()
+            except Exception:
+                pass
         engine.shutdown()
     return [output["text"] for output in outputs]
 
