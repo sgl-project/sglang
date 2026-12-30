@@ -61,6 +61,25 @@ def _module_path_match(ignored: str, prefix: str) -> bool:
     return ("." + ignored + ".") in ("." + prefix + ".")
 
 
+def is_equal_or_regex_match(
+    value: str, target: str, check_contains: bool = False
+) -> bool:
+    """Checks whether a value is exactly equal or a regex match for target
+    if target starts with 're:'. If check_contains is set to True,
+    additionally checks if the target string is contained within the value.
+    """
+    if target.startswith("re:"):
+        pattern = target[3:]
+        if re.match(pattern, value):
+            return True
+    elif check_contains:
+        if target.lower() in value.lower():
+            return True
+    elif target == value:
+        return True
+    return False
+
+
 # Known fused-linear -> shard names. Used as a fallback when the quant
 # config doesn't ship packed_modules_mapping (typical for HF FP8 configs).
 _FALLBACK_FUSED_SHARDS: Mapping[str, List[str]] = {

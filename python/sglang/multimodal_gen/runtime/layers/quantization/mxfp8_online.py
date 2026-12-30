@@ -17,6 +17,7 @@ import torch
 from torch.nn import Module
 
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,8 @@ class MXFP8OnlineLinearMethod(Fp8LinearMethod):
         layer.mxfp8 = (
             not self.use_marlin
             and can_use_mxfp8_swizzled(layer.weight)
-            and torch.cuda.get_device_capability(layer.weight.device)[0] >= 10
+            and current_platform.is_cuda()
+            and torch.cuda.get_device_capability(layer.weight.device)[0] in (10, 12)
             and layer.weight.shape[0] % 16 == 0
         )
         if not layer.mxfp8:

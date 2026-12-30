@@ -320,13 +320,16 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         fill = PrefillCudaGraphRunner._fill_input_embeds_slot
         fill(r, (torch.tensor([2, -5, 10**12, 999, -999]),), {}, 5, 3)
         torch.testing.assert_close(buf, torch.tensor([[2.0] * 2, [10.0] * 2, [10.0] * 2, [0.0] * 2, [0.0] * 2]))  # fmt: skip
-        mm = torch.tensor([[5.0, 6.0], [7.0, 8.0], [0.0, 0.0]])
-        fb = SimpleNamespace(
-            mm_input_embeds=mm, forward_mode=ForwardMode.EXTEND, contains_mm_inputs=lambda: True,
-            extend_start_loc=torch.tensor([0]), extend_seq_lens=torch.tensor([3]),
-        )  # fmt: skip
-        fill(r, (torch.tensor([10**12, 10**12 + 1, 2, 999, 999]),), {}, 5, 3, fb)
-        torch.testing.assert_close(buf, torch.tensor([[5.0, 6.0], [7.0, 8.0], [2.0, 2.0], [0.0] * 2, [0.0] * 2]))  # fmt: skip
+        mm, ids = torch.tensor([[5.0, 6.0], [7.0, 8.0], [0.0, 0.0]]), torch.tensor([10**12, 10**12 + 1, 2, 999, 999])  # fmt: skip
+        lm = SimpleNamespace(forward=None)
+        mr.pp_group, mr.model.forward = SimpleNamespace(is_first_rank=True), lambda i, p, b, **_k: lm.forward(i, p, b)  # fmt: skip
+        r.__dict__.update(is_dsv41_model=False, _qwen_bcg_hc_sidechannel=False, _use_draft_input_embeds=False, _attention_breaks=(), layer_model=lm, backend=SimpleNamespace(replay=lambda *_a, **_k: buf.clone()), _prefill_forward_context=lambda *_a, **_k: nullcontext(), _fill_input_embeds_slot=partial(fill, r), _restore_qwen_bcg_hc_output=lambda o: o)  # fmt: skip
+        r.buffer_registry.has_slot = lambda n: n == "input_embeds"
+        for r._is_full_backend in (False, True):
+            buf.fill_(99.0)
+            lv, st = (SimpleNamespace(input_ids=ids, positions=torch.arange(5), attn_tp_sequence_sharded=False, mm_input_embeds=m, forward_mode=ForwardMode.EXTEND, contains_mm_inputs=lambda: True, extend_start_loc=torch.tensor([0]), extend_seq_lens=torch.tensor([3])) for m in (mm, None))  # fmt: skip
+            PrefillCudaGraphRunner._execute_body_capture(r, PrefillCudaGraphRunner._eager_tail_batch(r, lv, st), st, 5, 3, None)  # fmt: skip
+            torch.testing.assert_close(buf, torch.tensor([[5.0, 6.0], [7.0, 8.0], [2.0, 2.0], [0.0] * 2, [0.0] * 2]))  # fmt: skip
 
     def test_cuda_graph_backend_precedence_and_warnings(self):
         import logging

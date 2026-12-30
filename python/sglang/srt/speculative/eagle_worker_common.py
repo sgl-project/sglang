@@ -170,6 +170,7 @@ def init_eagle_verify_runtime(
 
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -278,6 +279,27 @@ def duplicate_prefix_tail_to_draft_branches(
     )[vmask]
     if src_slots.numel() > 0:
         token_to_kv_pool.move_kv_cache(tgt_slots, src_slots)
+
+
+def init_draft_extend_metadata(
+    forward_batch: ForwardBatch, backend: AttentionBackend
+) -> None:
+    """Plan eager draft extend before DP padding, including any wrapper sidecars."""
+    backend.init_forward_metadata(forward_batch)
+    if is_npu():
+        # NPU rebuilds the block table in the post-padding forward.
+        return
+
+    # A wrapper can own per-token metadata independently of SWA write locations.
+    # Keep DSA's pre-pad indexer schedule intact (#27091).
+    replan = getattr(backend, "replan_draft_extend_after_padding", False)
+    if hasattr(backend, "resolve"):
+        backend = backend.resolve(forward_batch.forward_mode)
+    forward_batch.mark_forward_metadata_ready(
+        replan_equivalent=bool(
+            replan or getattr(backend, "use_sliding_window_kv_pool", False)
+        )
+    )
 
 
 def prepare_for_draft_extend(
@@ -403,17 +425,7 @@ def prepare_for_draft_extend(
         forward_batch
     )
     if not batch.forward_mode.is_idle() and not can_run_decode_cuda_graph:
-        draft_model_runner.attn_backend.init_forward_metadata(forward_batch)
-        # Planned pre-pad; do NOT opt into post-pad re-plan. DSA's indexer
-        # cannot rebuild its deep_gemm schedule_meta on a DP-padded batch
-        # (the `_batch_size == batch_size` assertion, see #27091); the
-        # marked pre-pad metadata is used as-is, matching the proven
-        # skip_attn_backend_init=True behavior.
-        # On NPU with --disable-decode-cuda-graph --disable-prefill-cuda-graph, block_table shape won't match
-        # after prepare_mlp_sync_batch padding; defer re-init to
-        # forward_extend (post-pad) instead.
-        if not _is_npu:
-            forward_batch.mark_forward_metadata_ready()
+        init_draft_extend_metadata(forward_batch, draft_model_runner.attn_backend)
     return forward_batch
 
 
