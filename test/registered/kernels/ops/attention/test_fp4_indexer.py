@@ -1005,7 +1005,7 @@ def test_hopper_indexer_backends_replay(ratio):
     assert (
         len(captured_scores) == 3
     )  # all three runtime entrypoints took the paged path
-    mask = published.decode_mask
+    mask = published.decode_candidates
     assert captured_masks[:2] == [None, None]
     assert captured_masks[2] is mask
     for step, visible in enumerate([193, 0, 1, 7, 8, 9, 65, 193]):
