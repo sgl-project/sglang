@@ -73,8 +73,11 @@ _EXPORTS: dict[str, str] = {
     "ltx2_res_rmsnorm_dual_modulate": "norm.ltx2_resnorm_fusions_jit",
     "can_use_fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "can_use_fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
+    "can_use_norm_scale_shift_npu": "norm.norm_scale_shift_npu_triton",
     "flydsl_norm_supports": "norm.fused_residual_norm_flydsl",
     "flydsl_fused_residual_norm_scale_shift": "norm.fused_residual_norm_flydsl",
+    "fused_norm_scale_shift_npu": "norm.norm_scale_shift_npu_triton",
+    "fused_scale_residual_norm_scale_shift_npu": "norm.norm_scale_shift_npu_triton",
     "fused_scale_residual_norm_scale_shift_sycl": "norm.scale_residual_norm_scale_shift_sycl",
     "fused_scale_residual_norm_scale_shift_triton": "norm.scale_residual_norm_scale_shift_triton",
     "flydsl_norm_scale_shift": "norm.fused_residual_norm_flydsl",
@@ -722,6 +725,11 @@ _register(
     KernelBackend.TORCH_NPU,
     frozenset({CapabilityRequirement.NPU}),
 )
+for _symbol in (
+    "fused_norm_scale_shift_npu",
+    "fused_scale_residual_norm_scale_shift_npu",
+):
+    _register(_symbol, KernelBackend.TRITON, frozenset({CapabilityRequirement.NPU}))
 _register("magi2_unpack_bf16", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("usp_merge_heads", KernelBackend.JIT)
 _register(

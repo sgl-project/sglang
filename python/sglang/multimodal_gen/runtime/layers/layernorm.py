@@ -892,6 +892,35 @@ class _ScaleResidualNormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        weight = getattr(self.norm, "weight", None)
+        bias = getattr(self.norm, "bias", None)
+        from sglang.kernels.ops.diffusion import (
+            can_use_norm_scale_shift_npu,
+            fused_scale_residual_norm_scale_shift_npu,
+        )
+
+        if can_use_norm_scale_shift_npu(
+            x,
+            shift,
+            scale,
+            weight,
+            bias,
+            norm_type=self.norm_type,
+            residual=residual,
+            gate=gate,
+        ):
+            return fused_scale_residual_norm_scale_shift_npu(
+                residual=residual,
+                x=x,
+                gate=gate,
+                shift=shift,
+                scale=scale,
+                weight=weight,
+                bias=bias,
+                norm_type=self.norm_type,
+                eps=self.eps,
+            )
+
         # x.shape: [batch_size, seq_len, inner_dim]
         if isinstance(gate, int):
             # used by cross-attention, should be 1
@@ -1097,6 +1126,31 @@ class _NormScaleShift(CustomOp):
     def forward_npu(
         self, x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor
     ) -> torch.Tensor:
+        weight = getattr(self.norm, "weight", None)
+        bias = getattr(self.norm, "bias", None)
+        from sglang.kernels.ops.diffusion import (
+            can_use_norm_scale_shift_npu,
+            fused_norm_scale_shift_npu,
+        )
+
+        if can_use_norm_scale_shift_npu(
+            x,
+            shift,
+            scale,
+            weight,
+            bias,
+            norm_type=self.norm_type,
+        ):
+            return fused_norm_scale_shift_npu(
+                x=x,
+                shift=shift,
+                scale=scale,
+                weight=weight,
+                bias=bias,
+                norm_type=self.norm_type,
+                eps=self.eps,
+            )
+
         normalized = self.norm(x)
         modulated = _try_npu_fused_scale_shift(normalized, shift, scale)
         if modulated is not None:
