@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 
 import torch
+from torch import nn
+
 from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
@@ -23,7 +25,6 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
-from torch import nn
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 

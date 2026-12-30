@@ -98,6 +98,7 @@ from sglang.srt.layers.quantization.unquant import (
     register_gfx950_unquantized_gemm_shapes,
 )
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.engram.embedding import HiCacheVocabParallelEmbedding
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
@@ -123,7 +124,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
 from sglang.srt.models.qwen3_5 import (
     Qwen3_5AttentionDecoderLayer,
@@ -1307,14 +1307,20 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             )
             set_weight_attrs(
                 weight_scale_2,
-                {"weight_loader": lambda p, w: p.data.copy_(w.reshape(p.shape).float())},
+                {
+                    "weight_loader": lambda p, w: p.data.copy_(
+                        w.reshape(p.shape).float()
+                    )
+                },
             )
             self.register_parameter("weight_scale_2", weight_scale_2)
             del embedding.weight_scale
         else:
             # The scale is tiny; keep it with the model instead of offloading it
             # with the table.
-            self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
+            self.register_buffer(
+                "weight_scale", embedding.weight_scale, persistent=True
+            )
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
 
@@ -3245,7 +3251,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         f"Shape mismatch for packed NVFP4 PLE weight {name}: "
                         f"expected width {emb.weight.shape[1]}, got {tuple(loaded_weight.shape)}"
                     )
-                copy_ple_rows_to_tp_embedding(emb, loaded_weight, shard_start, shard_end)
+                copy_ple_rows_to_tp_embedding(
+                    emb, loaded_weight, shard_start, shard_end
+                )
                 loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
                 return True
 
