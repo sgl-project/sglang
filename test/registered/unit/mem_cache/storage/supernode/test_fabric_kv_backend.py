@@ -8,7 +8,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     MHATokenToKVPool,
@@ -462,7 +462,9 @@ class ConfiguratorTests(CustomTestCase):
                 patch.object(
                     kcc, "requires_fabric_backend", wraps=requires_fabric_backend
                 ) as resolve,
-                patch.object(kcc, "calculate_mla_kv_cache_dim", return_value=576),
+                patch.object(
+                    kcc.sizing_helpers, "calculate_mla_kv_cache_dim", return_value=576
+                ),
                 patch.object(MHATokenToKVPool, "__init__", return_value=None) as mha,
                 patch.object(DSATokenToKVPool, "__init__", return_value=None) as dsa,
             ):
@@ -482,7 +484,6 @@ class ConfiguratorTests(CustomTestCase):
                     spec_algorithm=kcc.SpeculativeAlgorithm.NONE,
                     is_draft_worker=False,
                     post_capture_kv_active=False,
-                    spec_aux_config=None,
                     is_hybrid_swa=False,
                     is_hybrid_swa_compress=False,
                     use_mla_backend=True,

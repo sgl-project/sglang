@@ -14,18 +14,22 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
 from sglang.srt.managers.tp_worker import TpModelWorker
+from sglang.srt.managers.utils import compute_num_reserved_tokens
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, get_spec
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -62,7 +66,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
     """Property tests for Scheduler.init_req_max_new_tokens.
 
     Rules enforced when clipping a request's max_new_tokens:
-      1. context: input_len + max_new_tokens <= max_req_len
+      1. context: input_len + max_new_tokens + num_reserved_tokens <= max_req_len
       2. admission budget (PrefillAdder):
          ceil_page(input_len) + max_new_tokens + page_size * shard_widening
          < max_total_num_tokens * shard_widening
@@ -107,6 +111,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.transfer_backend = TransferBackend.NIXL
         scheduler.max_req_len = max_req_len
+        scheduler.num_reserved_tokens = compute_num_reserved_tokens()
         scheduler.max_total_num_tokens = max_total_num_tokens
         scheduler.page_size = page_size
         scheduler.kv_shard_widening = kv_shard_widening
@@ -162,7 +167,10 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         limit_active = limit is not None and limit > 0
 
         def satisfies_rules(candidate: int) -> bool:
-            context_ok = input_len + candidate <= scheduler.max_req_len
+            context_ok = (
+                input_len + candidate + scheduler.num_reserved_tokens
+                <= scheduler.max_req_len
+            )
             budget_ok = (
                 paged_input_len + candidate + page_size * shard_widening
                 < scheduler.max_total_num_tokens * shard_widening
@@ -203,6 +211,37 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             req.sampling_params.max_new_tokens,
             context_len - input_len,
         )
+
+    def test_speculative_context_boundary(self):
+        """Default and explicit budgets leave the same space for the draft."""
+        with get_spec().override(
+            speculative_algorithm="EAGLE",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        ):
+            scheduler = self._new_scheduler(max_req_len=100)
+            # 80 prompt + 16 completion + 4 draft slots exactly fills the context.
+            for requested, expected in ((None, 16), (20, 16), (16, 16), (8, 8), (0, 0)):
+                with self.subTest(requested=requested):
+                    req = self._new_req(
+                        max_new_tokens=requested,
+                        input_len=80,
+                        min_new_tokens=requested or 0,
+                    )
+                    self.assertEqual(self._init_and_check(scheduler, req), expected)
+
+    def test_speculative_context_uses_largest_draft(self):
+        with get_spec().override(
+            speculative_algorithm="EAGLE3",
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+            max_speculative_num_draft_tokens=8,
+        ):
+            scheduler = self._new_scheduler(max_req_len=100)
+            req = self._new_req(max_new_tokens=None, input_len=80)
+            self.assertEqual(self._init_and_check(scheduler, req), 12)
 
     def test_budget_rule_binds_tighter_than_limit(self):
         max_total_num_tokens, page_size, input_len = 24, 4, 8
@@ -320,7 +359,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 tree_cache=cache,
                 token_to_kv_pool_allocator=allocator,
                 running_batch=ScheduleBatch(reqs=[]),
-                new_token_ratio=0.7,
+                estimator=DecodeTokenEstimator.fixed(0.7),
                 rem_input_tokens=2048,
                 rem_chunk_tokens=None,
                 block_tokens=block_quota(scheduler.dllm_config, input_tokens=2048),

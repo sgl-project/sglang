@@ -757,6 +757,44 @@ class TestXpuMoeWna16(CustomTestCase):
                         output, reference, rtol=0.1, atol=0.1
                     )
 
+    def test_fused_moe_wrapper_gelu_tanh_native(self):
+        from sgl_kernel import fused_experts
+
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_moe
+
+        config = MoeRunnerConfig(activation="gelu_tanh")
+        dispatch = self._create_dispatch_output()
+        w13 = 0.05 * torch.randn(
+            self.num_experts,
+            2 * self.intermediate,
+            self.hidden,
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        w2 = 0.05 * torch.randn(
+            self.num_experts,
+            self.hidden,
+            self.intermediate,
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        reference = self._reference_moe(
+            dispatch, w13, w2, None, None, runner_config=config
+        )
+        with patch("sgl_kernel.fused_experts", wraps=fused_experts) as native:
+            output = fused_moe(
+                dispatch.hidden_states,
+                w13,
+                w2,
+                dispatch.topk_output,
+                moe_runner_config=config,
+            )
+            native.assert_called_once()
+            self.assertEqual(native.call_args.kwargs["activation"], "gelu")
+        torch.testing.assert_close(
+            output.float().cpu(), reference, rtol=0.03, atol=0.03
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
