@@ -44,7 +44,6 @@ def _make_scheduler(
     scheduler.require_mlp_sync = require_mlp_sync
     scheduler.attn_dp_enabled = attn_dp_enabled
     scheduler._dp_any_rank_at_min_bs = None
-    scheduler.running_reqs = []
     scheduler._dp_local_at_min_bs = False
     return scheduler
 
@@ -105,33 +104,24 @@ class TestPrefillDecodeIntervalDpMinBs(unittest.TestCase):
     def test_both_spec_gathers_send_the_same_word(self):
         # Spec gathers twice a step, with different batches.
         scheduler = self._make_dp_scheduler()
-        scheduler.running_reqs = [
-            SimpleNamespace(is_prefill_only=False) for _ in range(5)
-        ] + [SimpleNamespace(is_prefill_only=True)]
         scheduler._should_defer_prefill(_make_running_batch(5))
         self.assertEqual(scheduler._dp_min_bs_word(None), 0)
         self.assertEqual(scheduler._dp_min_bs_word(_make_running_batch(9)), 0)
 
-        scheduler.running_reqs.append(SimpleNamespace(is_prefill_only=False))
         scheduler._should_defer_prefill(_make_running_batch(6))
         self.assertEqual(scheduler._dp_min_bs_word(None), 1)
 
     def test_rank_below_min_bs_defers_with_peer_at_min_bs(self):
         ranks = [self._make_dp_scheduler() for _ in range(2)]
-        for rank, decoding in zip(ranks, (5, 6)):
-            rank.running_reqs = [
-                SimpleNamespace(is_prefill_only=False) for _ in range(decoding)
-            ]
-            rank._should_defer_prefill(_make_running_batch(decoding))
+        batches = [_make_running_batch(5), _make_running_batch(6)]
+        for rank, batch in zip(ranks, batches):
+            rank._should_defer_prefill(batch)
             _arm(rank)
         words = torch.tensor([[rank._dp_min_bs_word(None)] for rank in ranks])
         for rank in ranks:
             rank._on_dp_min_bs_words(SimpleNamespace(words=words))
         self.assertEqual(
-            [
-                rank._should_defer_prefill(_make_running_batch(len(rank.running_reqs)))
-                for rank in ranks
-            ],
+            [r._should_defer_prefill(b) for r, b in zip(ranks, batches)],
             [True, True],
         )
 

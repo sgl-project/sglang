@@ -1776,8 +1776,8 @@ class Scheduler(
             # Snapshot here: the spec path gathers twice a step, and the
             # callback must not recount from the batch it is handed.
             self._dp_local_at_min_bs = (
-                sum(1 for req in self.running_reqs if not req.is_prefill_only)
-                >= self.prefill_decode_interval_min_bs
+                not running_batch.is_prefill_only
+                and running_batch.batch_size() >= self.prefill_decode_interval_min_bs
             )
         if self._prefill_decode_interval_remaining == 0:
             return False
