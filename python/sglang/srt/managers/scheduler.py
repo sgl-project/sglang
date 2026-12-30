@@ -6518,6 +6518,15 @@ class Scheduler(
         if req.lora_id in running_loras:
             return True
 
+        # Native runners may have no LoRA manager. A base-model-only batch
+        # does not require adapter capacity or an overlap loader.
+        if (
+            req.lora_id is None
+            and not any(lora_id is not None for lora_id in running_loras)
+            and self.tp_worker.model_runner.lora_manager is None
+        ):
+            return True
+
         if self.enable_lora_overlap_loading:
             # For overlapping loading of LoRA weights with computation, we will load each
             # adapter one at a time, as opposed to loading them in one batch
