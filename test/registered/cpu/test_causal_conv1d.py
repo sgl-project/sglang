@@ -4,7 +4,10 @@ from typing import Optional
 import sgl_kernel  # noqa: F401
 import torch
 import torch.nn.functional as F
+from sgl_kernel.mamba import causal_conv1d_fn_cpu, causal_conv1d_update_cpu
 
+from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import parametrize, precision
 from sglang.test.test_utils import CustomTestCase
@@ -619,6 +622,53 @@ class TestCausalConv1d(CustomTestCase):
         torch.testing.assert_close(
             conv_state_ref, conv_state[conv_state_indices, :], atol=atol, rtol=rtol
         )
+
+    def test_kda_decode_after_prefill(self):
+        """With the KDA state pool, decode steps after a prefill match one long prefill."""
+        num_tokens, num_prefill, dim = 9, 6, 192
+        x = torch.randn(num_tokens, dim + 16).bfloat16()[:, :dim]
+        weight = causal_conv1d_weight_pack(torch.randn(dim, 4))
+        pool = MambaPool(
+            size=4,
+            spec_state_size=0,
+            cache_params=KimiLinearCacheParams(
+                shape=KimiLinearStateShape.create(
+                    tp_world_size=1, num_heads=2, head_dim=32
+                ),
+                layers=[0],
+            ),
+            mamba_layer_ids=[0],
+            device="cpu",
+        )
+
+        def conv_states():
+            return pool.mamba_cache.conv[0][0].transpose(-1, -2)
+
+        def prefill(length, slot):
+            return causal_conv1d_fn_cpu(
+                x[:length].transpose(0, 1),
+                weight,
+                None,
+                "silu",
+                conv_states(),
+                torch.tensor([False]),
+                torch.tensor([slot], dtype=torch.int32),
+                torch.tensor([0, length], dtype=torch.int32),
+                None,
+            ).transpose(0, 1)
+
+        expected = prefill(num_tokens, slot=1)
+        prefill(num_prefill, slot=2)
+        for step in range(num_prefill, num_tokens):
+            out = causal_conv1d_update_cpu(
+                x[step : step + 1],
+                conv_states(),
+                weight,
+                None,
+                "silu",
+                torch.tensor([2], dtype=torch.int32),
+            )
+            torch.testing.assert_close(out[0], expected[step], atol=0.01, rtol=0.01)
 
 
 if __name__ == "__main__":
