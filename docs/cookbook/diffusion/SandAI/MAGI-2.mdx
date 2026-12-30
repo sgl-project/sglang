@@ -71,23 +71,7 @@ Select **Ascend 950** in the picker or use the [Ascend launch examples](#launch-
 </Tab>
 </Tabs>
 
-**Single-GPU options.** For RTX 5090 and RTX PRO 6000 Blackwell, use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](https://huggingface.co/mesmertech/MAGI-2-NVFP4). To reproduce the prefetch results, use the [single-GPU commands](#single-gpu-options) or select **FA + expert prefetch**, **Text**, **5s** and **Cache-DiT Off**.
-
-<table>
-  <thead><tr><th>GPU</th><th>Weights</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
-  <tbody>
-    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>33m 31s</td><td>28.45</td><td>90.63 PSS</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>21m 30s</td><td>69.51</td><td>50.35 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
-    <tr><td>H200</td><td>INT4</td><td>23m 24s</td><td>65.37</td><td>285.88 RSS</td></tr>
-    <tr><td>H200</td><td>BF16</td><td>—</td><td>54.47</td><td>739.73 RSS</td></tr>
-  </tbody>
-</table>
-
-VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 run used a 59.2 GiB host with local NVMe. RTX INT4 used an earlier prefetch build with cached weights. Allow extra RAM for the file cache or expect slower reads. H200 BF16 used a 2-second clip.
-
-For two RTX PRO 6000s or four RTX 5090s, see [multi-GPU RTX recipes](#multi-gpu-rtx-recipes).
+For a single RTX 5090 or RTX PRO 6000 Blackwell, see [single-GPU options for GPTQ INT4 and NVFP4](#single-gpu-options).
 
 **Verified** means the server or request passed an HTTP test. **Offline tested** means inference ran outside the server. **Not Verified** means no matching test.
 
@@ -186,71 +170,6 @@ Start with one Ulysses rank per device on a single node. The picker uses this la
 Select **BF16 dense**, **Lossless** and **Cache-DiT off**. Under **Resources → Topology**, keep Ring at 1 and set TP × Ulysses to the GPU count. For example, use `--tp-size 2 --ulysses-degree 2` on four GPUs. Keep TP 1 for quantization, Sol, caching or exact comparisons.
 
 On four H200s, the default SP4 took 511 s for a 10-second 720p clip, versus 527 s for TP2 × SP2 and 559 s for TP4 (12, 19 and 17 resident layers respectively).
-
-### Single-GPU options
-
-Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint) on local storage. The RTX examples enable expert prefetch for a 5-second clip with audio. Use local NVMe if the weights exceed host RAM.
-
-<Tabs>
-<Tab title="RTX 5090">
-Use [NVFP4 W4A4](#nvfp4-experts-on-blackwell) with layerwise offload. SGLang prefetches one expert head at a time. Set `TMPDIR` to a private directory on local NVMe with at least 34 GiB free for the dense weights. For [GPTQ INT4](#gptq-int4-experts), switch checkpoints and set `SGLANG_MAGI2_BASE_TIER=gptq_int4`. INT4 maps the existing files directly.
-
-```bash RTX 5090, 720p, 5 seconds
-export TMPDIR=/data/magi2-tmp
-mkdir -p -m 700 "$TMPDIR"
-CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
-SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
-  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
-  --layerwise-prefetch-size experts=1 --pin-cpu-memory false --disable-conditioning-cache \
-  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
-  --num-inference-steps 16 --width 1280 --height 720 --num-frames 126 --fps 25 \
-  --save-output --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.'
-```
-</Tab>
-<Tab title="RTX PRO 6000">
-Use [GPTQ INT4](#gptq-int4-experts). Keep dense layers on the GPU and prefetch one layer of experts at a time.
-
-```bash RTX PRO 6000 Blackwell, 720p, 5 seconds
-CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
-SGLANG_MAGI2_BASE_TIER=gptq_int4 \
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
-  --layerwise-prefetch-size experts=1 --pin-cpu-memory false --disable-conditioning-cache \
-  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
-  --num-inference-steps 16 --width 1280 --height 720 --num-frames 126 --fps 25 \
-  --save-output --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.'
-```
-</Tab>
-<Tab title="H200">
-For [GPTQ INT4](#gptq-int4-experts), set `N=1`. For BF16, use the official checkpoint and allow about 1 TiB of host RAM. Loading peaked at 764.58 GiB RSS.
-
-```bash One H200, 720p, 2 seconds
-export CUDA_VISIBLE_DEVICES=0
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export SGLANG_MAGI2_LOAD_THREADS=8
-export SGLANG_CACHE_DIT_ENABLED=0
-unset SGLANG_MAGI2_BASE_TIER
-
-sglang generate --model-path "$MODEL_PATH" \
-  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
-  --use-fsdp-inference false --warmup-mode off \
-  --component-residency all=component-offload \
-      text_encoder=layerwise-offload dit=layerwise-offload \
-  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
-  --quality lossless --enable-cache-dit false \
-  --seed 42 --guidance-scale 1 --num-inference-steps 16 \
-  --width 1280 --height 720 --num-frames 50 --fps 25 \
-  --save-output \
-  --prompt "An architect draws a precise line on paper."
-```
-</Tab>
-</Tabs>
 
 ### NVFP4 experts on Blackwell
 
@@ -364,25 +283,6 @@ In the picker, select **FP8 + Sol**, **10s · 720p** and **W8-S5**. Alternativel
 
 Set `"quality":"high"` and `"enable_cache_dit":true` on the request. Check for `MAGI-2 Sol attention active` in the worker log on a fresh server. Short inputs (under 65,536 valid tokens), video references and missing mask or LSE support can trigger dense fallback. A 10-second text-to-video clip at 540p and 12.5 fps is below that limit, so use Balanced for it. A two-second smoke test alone cannot confirm sparse execution.
 
-### Multi-GPU RTX recipes
-
-Install [Sol with LSE support](#try-sol-on-nvidia-gpus). In the [command builder](#1-quick-start), select **Sol + expert prefetch**, **Text**, **5s** and the Cache-DiT setting below. For NVFP4 mixed, also set `INT4_DIR` for the [INT4 V1](#gptq-int4-experts) BF16 dense projections.
-
-<table>
-  <thead><tr><th>GPUs</th><th>Weights</th><th>Cache-DiT</th><th>Time (s)</th><th>Peak VRAM/GPU (GiB)</th><th>Host RAM (GiB)</th></tr></thead>
-  <tbody>
-    <tr><td>2× PRO 6000</td><td>INT4</td><td>Off</td><td>483.48</td><td>59.47</td><td>289.04</td></tr>
-    <tr><td>2× PRO 6000</td><td>NVFP4 mixed</td><td>Off</td><td>404.45</td><td>61.90</td><td>290.43</td></tr>
-    <tr><td>4× 5090</td><td>INT4</td><td>S6 joint</td><td>260.09</td><td>31.74</td><td>353.63</td></tr>
-  </tbody>
-</table>
-
-[Offline timings](https://github.com/sgl-project/sglang/pull/62942) cover one 720p clip through decoding, excluding loading and MP4 encoding. Host RAM is combined process PSS, measured at request end on PRO 6000 (warmed) and at peak on 5090 (first request).
-
-S6 joint skips six steps for both audio and video. Turn it off for more VRAM headroom on the 5090.
-
-**Lower host RAM.** On local NVMe, add `--pin-cpu-memory false` with `--layerwise-prefetch-size experts=1`. A one-step INT4 check (50 frames, 720p, Cache-DiT off) peaked at **53.9 GiB** on 2× PRO 6000 and **117.4 GiB** on 4× 5090. Budget extra RAM for longer clips and filesystem cache. Cache misses can slow generation.
-
 <a id="sol-mi355x" />
 
 ### Try Sol on 8× MI355X
@@ -464,6 +364,30 @@ sglang serve --model-path "$MODEL_PATH" \
   --dit-layerwise-resident-layers 16 --dit-layerwise-residency-policy strided \
   --dit-layerwise-residency-lifetime permanent --dit-offload-prefetch-size 1 \
   --host 127.0.0.1 --port 30000
+```
+
+**Single H200.** For [GPTQ INT4](#gptq-int4-experts), set `N=1`. A 5-second 720p clip took 23m 24s and peaked at 65.37 GiB VRAM (NVML) and 285.88 GiB host RAM (RSS).
+
+For BF16, use the official checkpoint and allow about 1 TiB of host RAM. Loading peaked at 764.58 GiB RSS. The 2-second request peaked at 54.47 GiB VRAM (NVML) and 739.73 GiB host RAM (RSS).
+
+```bash One H200, 720p, 2 seconds
+export CUDA_VISIBLE_DEVICES=0
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export SGLANG_MAGI2_LOAD_THREADS=8
+export SGLANG_CACHE_DIT_ENABLED=0
+unset SGLANG_MAGI2_BASE_TIER
+
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload \
+      text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
+  --quality lossless --enable-cache-dit false \
+  --seed 42 --guidance-scale 1 --num-inference-steps 16 \
+  --width 1280 --height 720 --num-frames 50 --fps 25 \
+  --save-output \
+  --prompt "An architect draws a precise line on paper."
 ```
 </Accordion>
 
@@ -584,6 +508,83 @@ The mixed profile sets `SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:16` at startup. O
 
 Use the [Ascend request](#ascend-request) to reproduce the [250-frame measurements](#text-to-video-with-audio).
 </Accordion>
+
+### RTX Blackwell
+
+#### Single-GPU options
+
+Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](https://huggingface.co/mesmertech/MAGI-2-NVFP4). For the prefetch runs, select **FA + expert prefetch**, **Text**, **5s** and **Cache-DiT Off** in the [command builder](#1-quick-start).
+
+<table>
+  <thead><tr><th>GPU</th><th>Weights</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
+  <tbody>
+    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>33m 31s</td><td>28.45</td><td>90.63 PSS</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>21m 30s</td><td>69.51</td><td>50.35 PSS</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
+  </tbody>
+</table>
+
+VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 run used a 59.2 GiB host with local NVMe. INT4 used an earlier prefetch build with cached weights. Allow extra RAM for the file cache or expect slower reads.
+
+Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
+
+<Tabs>
+<Tab title="RTX 5090">
+Use [NVFP4 W4A4](#nvfp4-experts-on-blackwell) with layerwise offload. SGLang prefetches one expert head at a time. Set `TMPDIR` to a private directory on local NVMe with at least 34 GiB free for the dense weights. For [GPTQ INT4](#gptq-int4-experts), switch checkpoints and set `SGLANG_MAGI2_BASE_TIER=gptq_int4`. INT4 maps the existing files directly.
+
+```bash RTX 5090, 720p, 5 seconds
+export TMPDIR=/data/magi2-tmp
+mkdir -p -m 700 "$TMPDIR"
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=nvfp4_w4a4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=layerwise-offload \
+  --dit-layerwise-resident-layers 0 --dit-offload-prefetch-size 1 \
+  --layerwise-prefetch-size experts=1 --pin-cpu-memory false --disable-conditioning-cache \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --save-output --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.'
+```
+</Tab>
+<Tab title="RTX PRO 6000">
+Use [GPTQ INT4](#gptq-int4-experts). Keep dense layers on the GPU and prefetch one layer of experts at a time.
+
+```bash RTX PRO 6000 Blackwell, 720p, 5 seconds
+CUDA_VISIBLE_DEVICES=0 PYTORCH_ALLOC_CONF=expandable_segments:True \
+SGLANG_MAGI2_BASE_TIER=gptq_int4 \
+sglang generate --model-path "$MODEL_PATH" \
+  --num-gpus 1 --ulysses-degree 1 --attention-backend fa \
+  --use-fsdp-inference false --warmup-mode off \
+  --component-residency all=component-offload text_encoder=layerwise-offload dit=resident \
+  --layerwise-prefetch-size experts=1 --pin-cpu-memory false --disable-conditioning-cache \
+  --quality high --enable-cache-dit false --seed 17 --guidance-scale 1 \
+  --num-inference-steps 16 --width 1280 --height 720 --num-frames 126 --fps 25 \
+  --save-output --prompt 'A close medium shot of an adult clockmaker with curly dark hair, round silver glasses and a burgundy vest. She holds up a brass watch and says "It runs again." A steady tick is audible.'
+```
+</Tab>
+</Tabs>
+
+#### Multi-GPU RTX recipes
+
+Install [Sol with LSE support](#try-sol-on-nvidia-gpus). In the [command builder](#1-quick-start), select **Sol + expert prefetch**, **Text**, **5s** and the Cache-DiT setting below. For NVFP4 mixed, also set `INT4_DIR` for the [INT4 V1](#gptq-int4-experts) BF16 dense projections.
+
+<table>
+  <thead><tr><th>GPUs</th><th>Weights</th><th>Cache-DiT</th><th>Time (s)</th><th>Peak VRAM/GPU (GiB)</th><th>Host RAM (GiB)</th></tr></thead>
+  <tbody>
+    <tr><td>2× PRO 6000</td><td>INT4</td><td>Off</td><td>483.48</td><td>59.47</td><td>289.04</td></tr>
+    <tr><td>2× PRO 6000</td><td>NVFP4 mixed</td><td>Off</td><td>404.45</td><td>61.90</td><td>290.43</td></tr>
+    <tr><td>4× 5090</td><td>INT4</td><td>S6 joint</td><td>260.09</td><td>31.74</td><td>353.63</td></tr>
+  </tbody>
+</table>
+
+[Offline timings](https://github.com/sgl-project/sglang/pull/62942) cover one 720p clip through decoding, excluding loading and MP4 encoding. Host RAM is combined process PSS, measured at request end on PRO 6000 (warmed) and at peak on 5090 (first request).
+
+S6 joint skips six steps for both audio and video. Turn it off for more VRAM headroom on the 5090.
+
+**Lower host RAM.** On local NVMe, add `--pin-cpu-memory false` with `--layerwise-prefetch-size experts=1`. A one-step INT4 check (50 frames, 720p, Cache-DiT off) peaked at **53.9 GiB** on 2× PRO 6000 and **117.4 GiB** on 4× 5090. Budget extra RAM for longer clips and filesystem cache. Cache misses can slow generation.
 
 ### Fit longer clips
 
