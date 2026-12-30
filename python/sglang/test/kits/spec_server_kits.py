@@ -715,18 +715,19 @@ class SpecGrammarKit:
 class SpecSamplingMaskKit:
     def _check_filtered_logprobs(self, meta_info, logprobs):
         """At temperature 1, a top_k=10, top_p=0.95 draw is the unfiltered
-        distribution renormalized over its nucleus."""
+        distribution renormalized over its nucleus, ties at the cutoff included."""
         for (raw, *_), top, logprob in zip(
             meta_info["output_token_logprobs"],
             meta_info["output_top_logprobs"],
             logprobs,
             strict=True,
         ):
-            mass = 0.0
+            mass, last = 0.0, None
             for value, *_ in top:
-                mass += math.exp(value)
-                if mass >= 0.95:
+                if mass >= 0.95 and value != last:
                     break
+                mass += math.exp(value)
+                last = value
             self.assertAlmostEqual(logprob, raw - math.log(mass), places=4)
 
     def test_sampling_mask(self):
