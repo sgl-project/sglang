@@ -5884,7 +5884,9 @@ class DeepseekV4ForCausalLM(
 
         # The only deployments whose fused-collective gates can fire; registration
         # must happen eagerly here, before graph capture.
-        if get_platform().is_blackwell and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
+        if (
+            get_platform().is_blackwell or get_platform().is_sm90
+        ) and mhc.fused_mhc_tp_ok(get_parallel().tp_size):
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
             )
