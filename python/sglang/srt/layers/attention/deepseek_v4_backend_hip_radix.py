@@ -146,7 +146,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _IS_HIP_BUILD = torch.version.hip is not None
-_CACHE_PREFILL_INDICES = is_gfx1250_supported()
+_CACHE_PREFILL_INDICES = is_gfx95_supported() or is_gfx1250_supported()
 
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
@@ -1314,7 +1314,12 @@ class DeepseekV4HipRadixBackend(
         if cp_active:
             core_attn_metadata.apply_cp_reindex(num_tokens=num_tokens)
             if _CACHE_PREFILL_INDICES and core_attn_metadata.unified is not None:
-                core_attn_metadata.unified.apply_cp_reindex()
+                from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+                    is_unified_kv_triton,
+                )
+
+                if is_unified_kv_triton():
+                    core_attn_metadata.unified.apply_cp_reindex()
             if need_compress:
                 core_attn_metadata.init_flashmla_related()
         if attach_decode_streams:
@@ -3222,17 +3227,19 @@ class DeepseekV4HipRadixBackend(
         if _cp_active:
             positions_full = forward_batch.positions.to(torch.int64)
         if _CACHE_PREFILL_INDICES:
-            kpre_i, kpre_p, kext_i, kext_p = self._cached_prefill_indices(
-                core_attn_metadata,
-                positions=positions,
-                cp_active=_cp_active,
-                compress_ratio=compress_ratio,
-                T=T,
-                win=win,
-                ring_stride=ring_stride,
-                swa_pages=swa_pages,
-                c128_pi=c128_pi,
-                c4_pi=c4_pi,
+            kpre_i, kpre_p, kext_i, kext_p = (
+                DeepseekV4HipRadixBackend._cached_prefill_indices(
+                    core_attn_metadata,
+                    positions=positions,
+                    cp_active=_cp_active,
+                    compress_ratio=compress_ratio,
+                    T=T,
+                    win=win,
+                    ring_stride=ring_stride,
+                    swa_pages=swa_pages,
+                    c128_pi=c128_pi,
+                    c4_pi=c4_pi,
+                )
             )
         else:
             if _cp_active:

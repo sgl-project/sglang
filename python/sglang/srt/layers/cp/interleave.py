@@ -52,11 +52,11 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 # Stage CP gather inputs without a zero fill and cache the gather index.
-# TODO: try gfx950/gfx942.
-_FAST_CP_GATHER = is_gfx1250_supported()
+# TODO(perf): try gfx942.
+_FAST_CP_GATHER = is_gfx95_supported() or is_gfx1250_supported()
 
 
 def _rows_for_gather(x: torch.Tensor, n: int, n_valid: int) -> torch.Tensor:

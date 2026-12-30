@@ -432,8 +432,8 @@ _use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
-# Store the verify kv from the strided qkv_a slice. TODO: try gfx950/gfx942.
-_VERIFY_KV_STRIDED = _is_gfx1250_supported
+# Store the verify kv from the strided qkv_a slice. TODO(perf): try gfx942.
+_VERIFY_KV_STRIDED = _is_gfx95_supported or _is_gfx1250_supported
 
 
 if _use_aiter:
