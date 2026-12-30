@@ -1846,11 +1846,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         special_tokens_mask,
                     ) = await self._tokenize_texts(input_text, is_cross_encoder_request)
 
-        if contains_mm_input and get_disagg().language_model_only:
-            raise ValueError(
-                "Multimodal inputs are not supported when --language-model-only "
-                "is set; the encoder is not loaded. Restart without the flag."
-            )
+        if contains_mm_input:
+            if get_disagg().language_model_only:
+                raise ValueError(
+                    "Multimodal inputs are not supported when --language-model-only "
+                    "is set; the encoder is not loaded. Restart without the flag."
+                )
+            if not self.model_config.is_multimodal and has_valid_data(obj.image_data):
+                raise ValueError(
+                    "Image input requires multimodal support. For vision models, "
+                    "set enable_multimodal=True or pass --enable-multimodal."
+                )
 
         # Reject audio early when audio_config is explicitly None (audio
         # tower disabled, e.g. gemma-4-31B-it); otherwise the audio items
