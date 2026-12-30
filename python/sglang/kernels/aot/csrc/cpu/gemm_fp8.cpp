@@ -647,7 +647,7 @@ at::Tensor fp8_scaled_mm_dispatch(
     plan = plan_fp8_gemm(M, N, K, num_threads);
   }
 
-  if (plan.prefill_depth) {
+  if (plan.prefill_depth && N <= K / 2 && *plan.prefill_depth <= K / 3) {
     constexpr auto post_scale =
         scale_mode == FP8ScaleMode::PerChannel ? PostOpScale::PerChannel : PostOpScale::PerTensor;
     fp8_prefill<post_scale>(
@@ -657,6 +657,8 @@ at::Tensor fp8_scaled_mm_dispatch(
 #endif
 
   constexpr int64_t BLOCK_N = block_size_n();
+  constexpr int64_t FULL_K_MIN_COL_TILES_PER_THREAD = 8;
+  const bool use_full_k_groups = div_up(N, BLOCK_N) >= FULL_K_MIN_COL_TILES_PER_THREAD * num_threads;
   const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
   const int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
 
@@ -677,7 +679,7 @@ at::Tensor fp8_scaled_mm_dispatch(
       block_size_K,
       size_per_thread,
       scale_offset_per_block,
-      plan.groups);
+      use_full_k_groups ? plan.groups : Fp8ThreadGroups{});
 
   return out;
 }
