@@ -227,3 +227,25 @@ docker run -it --rm \
 - LLM / SRT: `--attention-backend triton` (or rely on the gfx115 auto-default), `--num-gpus 1`
 - Diffusion / DiT (e.g. Wan2.2): `--attention-backend torch_sdpa`, `--num-gpus 1`
 - Keep `SGLANG_USE_AITER=0` (already set in the official image)
+
+### Install from pip (experimental)
+
+The `srt_hip_gfx1151` and `srt_hip_gfx1150` extras install SGLang's runtime dependencies with AMD's [TheRock nightly PyTorch wheels](https://nightly.repo.amd.com/rocm/whl-next/). Each `amd-torch-device-gfx11xx` wheel pins the matching `torch` and `rocm-sdk-device-gfx11xx` builds from the same index, so `pip` resolves a consistent ROCm/PyTorch nightly stack.
+
+**Requirements**: Linux x86_64 and a CPython version published on the TheRock index (CPython 3.11–3.15 as of 2026-12-30; SGLang's ROCm images and install examples use Python 3.12). These are nightly wheels: treat them as experimental and make sure the version matches the ROCm/driver stack on your host.
+
+```bash
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+
+# Switch to the non-CUDA dependency file
+rm -f python/pyproject.toml && mv python/pyproject_other.toml python/pyproject.toml
+
+# gfx1151 (Strix Halo); use srt_hip_gfx1150 for gfx1150 (Strix Point)
+pip install --extra-index-url https://nightly.repo.amd.com/rocm/whl-next/ \
+  -e "python[srt_hip_gfx1151]"
+```
+
+**Remaining gap: `sgl-kernel`**: the pip extras do not install `sgl-kernel`, which has no gfx11xx AOT wheels yet, and `python/sglang/kernels/aot/setup_rocm.py` currently rejects gfx11xx targets (its allowlist is `gfx942`, `gfx950`, `gfx1250`). SGLang imports `sgl_kernel` on ROCm, so until RDNA support and wheels land ([#43679](https://github.com/sgl-project/sglang/pull/43679), [#61316](https://github.com/sgl-project/sglang/pull/61316), [#49512](https://github.com/sgl-project/sglang/pull/49512)), build `sgl-kernel` from an RDNA-enabled source tree after installing the extra, or use the gfx1151 Docker image above (which builds and patches it for you).
+
+The extras also omit the CDNA-oriented packages from `srt_hip` (AITER, `monokernels_hip`, `petit_kernel`, `wave-lang`). Keep `export SGLANG_USE_AITER=0` and use the serving defaults listed above (`--attention-backend triton` for LLM / SRT, `--attention-backend torch_sdpa` for diffusion, `--num-gpus 1`).
