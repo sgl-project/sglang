@@ -177,16 +177,15 @@ class DenseBlocksBackend:
         if d is None:
             return None
         if isinstance(d, PagedDecodeScores):
+            topk_blocks = min(self.topk_blocks, -(-d.lmax // self.block_size))
             nblocks, _ = candidate_row_lens(
-                seq_lens=d.lens,
-                topk_blocks=self.topk_blocks,
-                block_size=self.block_size,
+                seq_lens=d.lens, topk_blocks=topk_blocks, block_size=self.block_size
             )
             blocks = self.selector.amax_blocks(
                 logits=d.scores,
                 seq_lens=d.lens,
                 nblocks=nblocks,
-                topk_blocks=self.topk_blocks,
+                topk_blocks=topk_blocks,
             )
             # Paged consumers read the blocks only through decode_mask, so order is free.
             published = BlockIds(
