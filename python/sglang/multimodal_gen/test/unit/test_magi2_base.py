@@ -1154,3 +1154,52 @@ def test_public_repo_ids_resolve_to_their_pipelines():
 
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2") == "Magi2BasePipeline"
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+
+def test_base_config_json_overrides_pruned_architecture(tmp_path):
+    """An optional base/config.json overrides Magi2BaseArchConfig fields and rejects unknown or mismatched values."""
+    base = Magi2BaseConfig()
+    assert loader._apply_base_config_overrides(base, str(tmp_path)) is base
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "num_layers": 6,
+                "mm_layers": [0, 1, 4, 5],
+                "moe_layers": [2, 3],
+                "num_channels_latents": 48,
+                "audio_in_channels": 64,
+                "text_in_channels": 5120,
+            }
+        ),
+        encoding="utf-8",
+    )
+    overridden = loader._apply_base_config_overrides(base, str(tmp_path))
+    assert overridden.arch_config.num_layers == 6
+    assert overridden.arch_config.mm_layers == (0, 1, 4, 5)
+    assert overridden.arch_config.moe_layers == (2, 3)
+
+    for bad in (
+        {"not_a_field": 1},
+        {"modality_layers": [0, 1, 4, 5]},
+        {"param_names_mapping": {}},
+    ):
+        (tmp_path / "config.json").write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError, match="Unsupported MAGI-2 Base config keys"):
+            loader._apply_base_config_overrides(base, str(tmp_path))
+
+    for bad_channel in (
+        {"num_channels_latents": 16},
+        {"text_in_channels": 256},
+        {"num_channels_latents": True},
+    ):
+        (tmp_path / "config.json").write_text(json.dumps(bad_channel), encoding="utf-8")
+        with pytest.raises(ValueError, match="must match pipeline config"):
+            loader._apply_base_config_overrides(base, str(tmp_path))
+
+    for bad_layers in ("23", [True]):
+        (tmp_path / "config.json").write_text(
+            json.dumps({"moe_layers": bad_layers}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="list of integer layer indices"):
+            loader._apply_base_config_overrides(base, str(tmp_path))

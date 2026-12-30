@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import json
 import math
@@ -2225,6 +2226,88 @@ def _load_npu_blocks(
     return model.eval().requires_grad_(False)
 
 
+# DiT-only Magi2BaseArchConfig fields base/config.json may override.
+_BASE_OVERRIDABLE_FIELDS = frozenset(
+    {
+        "num_layers",
+        "hidden_size",
+        "num_attention_heads",
+        "num_query_groups",
+        "head_dim",
+        "num_stream",
+        "mm_layers",
+        "moe_layers",
+        "dense_intermediate_size",
+        "split_merge_intermediate_size",
+        "moe_num_heads",
+        "moe_num_experts",
+        "moe_top_k",
+        "moe_route_scale",
+        "moe_expert_intermediate_size",
+        "moe_shared_expert_intermediate_size",
+        "moe_modality_expert_intermediate_size",
+    }
+)
+# Shared with pipeline/VAEs/text encoder: allowed in config.json only if unchanged.
+_BASE_FIXED_CHANNEL_FIELDS = frozenset(
+    {
+        "num_channels_latents",
+        "audio_in_channels",
+        "text_in_channels",
+        "time_channel_dim",
+    }
+)
+_BASE_TUPLE_FIELDS = frozenset({"mm_layers", "moe_layers"})
+
+
+def _apply_base_config_overrides(
+    config: Magi2BaseConfig, checkpoint_dir: str
+) -> Magi2BaseConfig:
+    """Apply optional base/config.json architecture overrides for pruned checkpoints."""
+    config_file = os.path.join(checkpoint_dir, "config.json")
+    if not os.path.isfile(config_file):
+        return config
+    with open(config_file, encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"{config_file} must hold a JSON object, got {type(raw).__name__}"
+        )
+    overrides: dict[str, object] = {}
+    unknown: list[str] = []
+    for key, value in raw.items():
+        if key in _BASE_FIXED_CHANNEL_FIELDS:
+            expected = getattr(config.arch_config, key)
+            if isinstance(value, bool) or value != expected:
+                raise ValueError(
+                    f"{config_file} field {key!r} must match pipeline config ({expected!r}), got {value!r}"
+                )
+            continue
+        if key not in _BASE_OVERRIDABLE_FIELDS:
+            unknown.append(key)
+            continue
+        if key in _BASE_TUPLE_FIELDS:
+            if not isinstance(value, list) or not all(
+                isinstance(layer, int) and not isinstance(layer, bool)
+                for layer in value
+            ):
+                raise ValueError(
+                    f"{config_file} field {key!r} must be a list of integer layer indices"
+                )
+            overrides[key] = tuple(value)
+        else:
+            overrides[key] = value
+    if unknown:
+        raise ValueError(
+            f"Unsupported MAGI-2 Base config keys in {config_file}: {sorted(unknown)}"
+        )
+    if not overrides:
+        return config
+    return dataclasses.replace(
+        config, arch_config=dataclasses.replace(config.arch_config, **overrides)
+    )
+
+
 def load_magi2_base_dit(
     *,
     component_path: str,
@@ -2288,6 +2371,7 @@ def load_magi2_base_dit(
             raise ValueError(
                 "ModelSlim uses the checkpoint recipe. Remove the online quantization override."
             )
+    config = _apply_base_config_overrides(config, path)
     arch = config.arch_config
     shard = Magi2ExpertShard.from_group(
         ep_group=ep_group,
