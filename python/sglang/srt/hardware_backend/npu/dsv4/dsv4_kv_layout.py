@@ -15,11 +15,35 @@ import enum
 import torch
 
 
+def pa_nd_num_pages(size: int, page_size: int) -> int:
+    """Physical pages including the reserved page in a PA_ND pool."""
+    return (size + page_size + 1) // page_size
+
+
+def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
+    from sglang.srt.layers.dp_attention import get_eager_max_batch_size
+
+    # CompressorV2 needs a bank even for TP-padded rows. Slot 0 is reserved.
+    return max(num_req_slots, get_eager_max_batch_size(num_req_slots - 1))
+
+
 class NPUDSV4KVLayout(str, enum.Enum):
+    # V4_BF16 uses int8 index K on A3. V4_FULL_BF16 also keeps index K in BF16.
     V4_BF16 = "v4_bf16"
+    V4_FULL_BF16 = "v4_full_bf16"
     V4_FP8 = "v4_fp8"
+    # A3 uses the same unquantized row for SWA and C1/C2, with BF16 index K.
+    V41_BF16 = "v41_bf16"
     V41_SWA_FP8 = "v41_fp8"
     V41_CMP_FP4 = "v41_fp4"
+
+    @classmethod
+    def for_v4(cls, arch35: bool, hf_config) -> "NPUDSV4KVLayout":
+        if not uses_full_bf16(hf_config):
+            return cls.V4_FP8 if arch35 else cls.V4_BF16
+        if not arch35:
+            raise ValueError("DeepSeek-V4 NPU BF16 requires Ascend 950")
+        return cls.V4_FULL_BF16
 
     @property
     def is_compressed(self) -> bool:
@@ -32,6 +56,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
         """Values sharing one quant scale; None = not used by this row."""
         return {
             NPUDSV4KVLayout.V4_BF16: None,
+            NPUDSV4KVLayout.V4_FULL_BF16: None,
+            NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 32,
             NPUDSV4KVLayout.V41_CMP_FP4: 16,
@@ -46,6 +72,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
         """
         return {
             NPUDSV4KVLayout.V4_BF16: None,
+            NPUDSV4KVLayout.V4_FULL_BF16: None,
+            NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_bf16",
             NPUDSV4KVLayout.V41_CMP_FP4: "mxfp4_bf16",
@@ -61,6 +89,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
         """Row-width alignment; None = not used by this row."""
         return {
             NPUDSV4KVLayout.V4_BF16: None,
+            NPUDSV4KVLayout.V4_FULL_BF16: None,
+            NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 32,
             NPUDSV4KVLayout.V41_CMP_FP4: 32,
@@ -76,7 +106,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
         (mxfp8) or head_dim // 2 (packed mxfp4, two e2m1 per byte), scales are
         G * bf16.
         """
-        if self is NPUDSV4KVLayout.V4_BF16:
+        if self in (
+            NPUDSV4KVLayout.V4_BF16,
+            NPUDSV4KVLayout.V4_FULL_BF16,
+            NPUDSV4KVLayout.V41_BF16,
+        ):
             return nope_dim + rope_dim, torch.bfloat16
         if self is NPUDSV4KVLayout.V4_FP8:
             from sgl_kernel_npu.operators.mem_cache import get_npu_kv_quant_path
@@ -95,6 +129,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
         )
         return -(-raw // align) * align, dtype
 
+    def page_bytes(self, page_size: int, nope_dim: int, rope_dim: int) -> int:
+        """Bytes in one PA_ND page, including any per-row alignment."""
+        dim, dtype = self.kv_info(nope_dim, rope_dim)
+        return page_size * dim * dtype.itemsize
+
     def indexer_kv_info(self, head_dim: int) -> tuple:
         """(k_dim, scale_dim, k_dtype, scale_dtype) of the indexer K / K-scale
         PA_ND buffers: last-dim sizes in store-dtype elements plus dtypes.
@@ -103,6 +142,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
         and 2 share the same packed-fp4 row shape. The V4.1 scale is one uint8
         e8m0 per 32 values.
         """
+        if self in (NPUDSV4KVLayout.V4_FULL_BF16, NPUDSV4KVLayout.V41_BF16):
+            return head_dim, 0, torch.bfloat16, torch.float32
         if self in (NPUDSV4KVLayout.V41_SWA_FP8, NPUDSV4KVLayout.V41_CMP_FP4):
             assert head_dim % 32 == 0, head_dim
             return head_dim // 2, head_dim // 32, torch.uint8, torch.uint8
@@ -115,3 +156,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
 # outside the class body — a tuple there would be unpacked into str.__new__
 # during member creation.
 NPUDSV4KVLayout.COMPRESSED_RATIOS = (1, 2)
+
+
+def uses_full_bf16(hf_config) -> bool:
+    return getattr(hf_config, "_npu_v4_layout", None) is NPUDSV4KVLayout.V4_FULL_BF16

@@ -1,17 +1,17 @@
-"""Early-stop-aware accounting for one-batch streaming benchmarks.
+"""Token accounting for streaming benchmarks.
 
-Steady-state window = last request's first token -> first request's finish.
-Token counts come from the cumulative meta_info["completion_tokens"] (the
-server may coalesce chunks); boundary counts are interpolated per request so
-same-step chunk delivery order cannot skew the window.
+A TokenCurve holds one request's cumulative completion tokens at each chunk
+(the server may coalesce chunks); counts between chunks are interpolated, so
+chunk delivery order within a step cannot skew a window.
+
+A batch's steady-state window runs from the last first token to the first finish.
 """
 
-from typing import List, Optional, Tuple
+from array import array
+from bisect import bisect_right
+from typing import List, Optional, Sequence
 
 import msgspec
-
-# (arrival time, cumulative completion tokens) of one delivered chunk.
-_Obs = Tuple[float, int]
 
 
 class SteadyStateWindow(msgspec.Struct, frozen=True):
@@ -47,51 +47,54 @@ def validate_finish_reason(finish_reason: dict, *, ignore_eos: bool) -> None:
     raise RuntimeError(f"Unexpected finish reason: {finish_reason}.")
 
 
-class _Boundary:
-    """Per-request observations bracketing one boundary instant."""
+class TokenCurve:
+    """Cumulative completion tokens of one request, as its chunks arrived."""
 
-    def __init__(self, time: float, before: List[Optional[_Obs]]):
-        self.time = time
-        self.before = before
-        self.after: List[Optional[_Obs]] = [None] * len(before)
+    def __init__(self) -> None:
+        self.times = array("d")
+        self.tokens = array("q")
+        self.first_token_time: Optional[float] = None
+        self.finish_time: Optional[float] = None
+        self.finish_type: Optional[str] = None
 
-    def observe(self, index: int, obs: _Obs) -> None:
-        if self.after[index] is None:
-            self.after[index] = obs
+    def record(
+        self, *, now: float, completion_tokens: int, finish_type: Optional[str] = None
+    ) -> None:
+        self.times.append(now)
+        self.tokens.append(completion_tokens)
+        if self.first_token_time is None and completion_tokens > 0:
+            self.first_token_time = now
+        if finish_type is not None and self.finish_type is None:
+            self.finish_type = finish_type
+            self.finish_time = now
 
-    def tokens_at_boundary(self, index: int) -> float:
-        """Tokens of `index` at `time`, interpolated between its chunks."""
-        before = self.before[index]
-        if before is None:
+    @property
+    def completion_tokens(self) -> int:
+        return self.tokens[-1] if self.tokens else 0
+
+    def tokens_at(self, time: float) -> float:
+        """Tokens at `time`, interpolated between the chunks around it."""
+        after = bisect_right(self.times, time)
+        if after == 0:
             return 0.0
-        t_before, c_before = before
-        after = self.after[index]
-        if after is None or self.time <= t_before:
+        t_before, c_before = self.times[after - 1], self.tokens[after - 1]
+        if after == len(self.times):
             return float(c_before)
-        t_after, c_after = after
-        if self.time >= t_after or t_after <= t_before:
-            return float(c_after)
-        return c_before + (c_after - c_before) * (self.time - t_before) / (
+        t_after, c_after = self.times[after], self.tokens[after]
+        return c_before + (c_after - c_before) * (time - t_before) / (
             t_after - t_before
         )
 
-    def total_tokens(self) -> float:
-        return sum(self.tokens_at_boundary(i) for i in range(len(self.before)))
+
+def total_tokens_at(curves: Sequence[TokenCurve], time: float) -> float:
+    return sum(curve.tokens_at(time) for curve in curves)
 
 
 class BatchStreamRecorder:
     """Tracks per-request progress of one batched streaming /generate call."""
 
     def __init__(self, batch_size: int):
-        self.batch_size = batch_size
-        self.all_started_time: Optional[float] = None
-        self._last_obs: List[Optional[_Obs]] = [None] * batch_size
-        self._first_token_time: List[Optional[float]] = [None] * batch_size
-        self._completion_tokens: List[int] = [0] * batch_size
-        self._finish_types: List[Optional[str]] = [None] * batch_size
-        self._num_started = 0
-        self._t0: Optional[_Boundary] = None
-        self._t1: Optional[_Boundary] = None
+        self.curves = [TokenCurve() for _ in range(batch_size)]
 
     def record_chunk(
         self,
@@ -101,52 +104,49 @@ class BatchStreamRecorder:
         finish_type: Optional[str],
         now: float,
     ) -> None:
-        obs = (now, completion_tokens)
-        for boundary in (self._t0, self._t1):
-            if boundary is not None:
-                boundary.observe(index, obs)
-        self._last_obs[index] = obs
-        self._completion_tokens[index] = completion_tokens
-        if self._first_token_time[index] is None and completion_tokens > 0:
-            self._first_token_time[index] = now
-            self._num_started += 1
-            if self._num_started == self.batch_size:
-                self.all_started_time = now
-                self._t0 = _Boundary(time=now, before=list(self._last_obs))
-        if finish_type is not None and self._finish_types[index] is None:
-            self._finish_types[index] = finish_type
-            if self._t1 is None:
-                self._t1 = _Boundary(time=now, before=list(self._last_obs))
+        self.curves[index].record(
+            now=now, completion_tokens=completion_tokens, finish_type=finish_type
+        )
 
     def missing_indices(self) -> List[int]:
-        return [i for i, t in enumerate(self._first_token_time) if t is None]
+        return [
+            i for i, curve in enumerate(self.curves) if curve.first_token_time is None
+        ]
+
+    @property
+    def all_started_time(self) -> Optional[float]:
+        """When the last request produced its first token; None before then."""
+        starts = [curve.first_token_time for curve in self.curves]
+        if any(start is None for start in starts):
+            return None
+        return max(starts)
 
     @property
     def total_output_tokens(self) -> int:
-        return sum(self._completion_tokens)
+        return sum(curve.completion_tokens for curve in self.curves)
 
     @property
     def num_early_stopped(self) -> int:
-        return sum(1 for t in self._finish_types if t == "stop")
+        return sum(1 for curve in self.curves if curve.finish_type == "stop")
 
     @property
     def tokens_before_all_started(self) -> Optional[float]:
         """Batch tokens at the last request's first token; None before then."""
-        if self._t0 is None:
+        all_started_time = self.all_started_time
+        if all_started_time is None:
             return None
-        return self._t0.total_tokens()
+        return total_tokens_at(self.curves, all_started_time)
 
     def steady_state_window(self) -> Optional[SteadyStateWindow]:
         """None when the batch never decoded at full size for a nonzero span."""
-        if self._t0 is None or self._t1 is None:
+        start = self.all_started_time
+        ends = [c.finish_time for c in self.curves if c.finish_time is not None]
+        if start is None or not ends or min(ends) <= start:
             return None
-        if self._t1.time <= self._t0.time:
-            return None
-        output_tokens = self._t1.total_tokens() - self._t0.total_tokens()
+        end = min(ends)
+        output_tokens = total_tokens_at(self.curves, end) - total_tokens_at(
+            self.curves, start
+        )
         if output_tokens <= 0:
             return None
-        return SteadyStateWindow(
-            start=self._t0.time,
-            end=self._t1.time,
-            output_tokens=output_tokens,
-        )
+        return SteadyStateWindow(start=start, end=end, output_tokens=output_tokens)

@@ -89,7 +89,6 @@ class TestHunyuanImage3RoPEPairing(CustomTestCase):
     def test_missing_shapes_fall_back_to_gen_dims(self):
         # A cond span whose shape is absent from the section stream falls
         # back to the gen-image dims instead of consuming the wrong shape.
-        vae, vit = (24, 32), (14, 14)
         s_vae, s_vit = slice(10, 20), slice(21, 30)
         tok = _tokenizer_output(vae_slices=[s_vae], vit_slices=[s_vit], gen_slices=[])
         sections = []  # no image sections -> empty shape stream

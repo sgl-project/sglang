@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
-from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     UnquantizedKVCacheMethod,
 )
@@ -35,7 +34,7 @@ _SCALE_GROUP_SIZE = 16
 _PAGE_ROW_ALIGN = 128
 
 
-def _main_page_components(head_num: int, head_dim: int, page_size: int):
+def main_page_components(head_num: int, head_dim: int, page_size: int):
     payload = (head_num, page_size, head_dim // 2)
     scale = (head_num, page_size, head_dim // _SCALE_GROUP_SIZE)
     return (
@@ -53,7 +52,7 @@ def _index_page_components(head_dim: int, page_size: int):
     )
 
 
-def _page_row_layout(components) -> tuple[list[int], int]:
+def page_row_layout(components) -> tuple[list[int], int]:
     """Byte offset of each ``(name, per-page byte shape)`` component inside one
     page row, and the row width."""
     offsets = []
@@ -69,8 +68,8 @@ def msa_v1_page_row_bytes(
 ) -> tuple[int, int]:
     """Main and index row widths of one sparse layer's page."""
     return (
-        _page_row_layout(_main_page_components(kv_heads, head_dim, page_size))[1],
-        _page_row_layout(_index_page_components(index_head_dim, page_size))[1],
+        page_row_layout(main_page_components(kv_heads, head_dim, page_size))[1],
+        page_row_layout(_index_page_components(index_head_dim, page_size))[1],
     )
 
 
@@ -80,7 +79,7 @@ def _allocate_page_rows(pool: KVCache, components, num_pages: int, device: str):
     A view keeps the exact per-page shape the kernels consume and differs from a
     dedicated tensor only in its page stride, which is the row width.
     """
-    offsets, row_bytes = _page_row_layout(components)
+    offsets, row_bytes = page_row_layout(components)
     with pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
         with (
             torch.cuda.use_mem_pool(pool.custom_mem_pool)
@@ -410,7 +409,7 @@ class MiniMaxM3Nvfp4MainKVPool(KVCache):
         # not implemented for every float8 dtype in PyTorch.
         self.slab, self.rows, self.row_bytes, views = _allocate_page_rows(
             self,
-            _main_page_components(head_num, head_dim, page_size),
+            main_page_components(head_num, head_dim, page_size),
             self.num_pages,
             device,
         )
@@ -611,6 +610,9 @@ class MiniMaxM3Nvfp4MainKVPool(KVCache):
 class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
     """MSA-v1 main K/V and single-head index K, all packed as NVFP4."""
 
+    # The base kernel copies raw bytes. This pool must quantize before storing.
+    use_minimax_fused_kv_index_store = False
+
     def __init__(self, **kwargs):
         if kwargs["dense_layer_ids"]:
             raise ValueError("M3.1 NVFP4 requires sparse attention in every layer")
@@ -623,16 +625,12 @@ class MiniMaxM3Nvfp4KVPool(MiniMaxSparseKVPool):
             main_pool_cls=MiniMaxM3Nvfp4MainKVPool,
             index_k_pool_cls=MiniMaxM3Nvfp4IndexKPool,
         )
-        # The base fast path is a raw byte copy, which cannot serve a quantizing
-        # cache; this pool dispatches to its own fused quantize+store instead.
-        self.use_minimax_fused_kv_index_store = False
         # The fused kernel reproduces `flashinfer.nvfp4_kv_quantize`, which is
         # the branch `NVFP4KVQuantizeUtil.quantize` takes on SM100/SM103 only.
         # SM120 shares the API but has no bit-exact acceptance yet, and SM90
         # takes a different quantizer entirely.
         self.use_nvfp4_fused_quantize_store = (
-            envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
-            and get_platform().is_sm100
+            get_platform().is_sm100
             and self.main_pool.head_dim == MiniMaxM3Nvfp4IndexKPool.INDEX_HEAD_DIM
             and self.main_pool.page_size == self.index_k_pool.page_size
             # One kernel argument carries the outer scale for all three

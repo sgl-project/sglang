@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import torch
 
@@ -47,9 +47,6 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.async_probe import maybe_detect_oob
-
-if TYPE_CHECKING:
-    from sglang.srt.managers.cache_controller import LayerDoneCounter
 
 logger = logging.getLogger(__name__)
 
@@ -79,15 +76,6 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
     def clear(self) -> None:
         super().clear()
         del self.remote_buffer
-
-    def move(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor) -> None:
-        if tgt_loc.numel() == 0:
-            return
-        tgt_loc_flat = tgt_loc.view(-1).long()
-        src_loc_flat = src_loc.view(-1).long()
-        for index_k in self.buffer:
-            if index_k.shape[0] != 0:
-                index_k[tgt_loc_flat] = index_k[src_loc_flat]
 
     def get_buffer(self, layer_id: int) -> torch.Tensor:
         if self.pool.layer_transfer_counter is not None:
@@ -154,41 +142,6 @@ class LayerSplitIndexKeyCache(IndexKeyCache):
         data_lens = [self.buffer[i].nbytes for i in owned_layer_ids]
         item_lens = [self._item_len(i) for i in owned_layer_ids]
         return data_ptrs, data_lens, item_lens
-
-    def cpu_copy(self, indices):
-        page_indices = indices[:: self.pool.page_size] // self.pool.page_size
-        torch.cuda.synchronize()
-        index_k_cpu = []
-        chunk_size = self.pool.cpu_offloading_chunk_size
-        page_chunk_size = max(1, chunk_size // self.pool.page_size)
-        for layer_id in range(self.pool.layer_num):
-            index_k_cpu.append([])
-            if self.buffer[layer_id].shape[0] == 0:
-                continue
-            for i in range(0, len(page_indices), page_chunk_size):
-                chunk_page_indices = page_indices[i : i + page_chunk_size]
-                idx_cpu = self.buffer[layer_id][chunk_page_indices].to(
-                    "cpu", non_blocking=True
-                )
-                index_k_cpu[-1].append(idx_cpu)
-        torch.cuda.synchronize()
-        return index_k_cpu
-
-    def load_cpu_copy(self, index_k_cpu, indices) -> None:
-        page_indices = indices[:: self.pool.page_size] // self.pool.page_size
-        torch.cuda.synchronize()
-        chunk_size = self.pool.cpu_offloading_chunk_size
-        page_chunk_size = max(1, chunk_size // self.pool.page_size)
-        for layer_id in range(self.pool.layer_num):
-            if self.buffer[layer_id].shape[0] == 0:
-                continue
-            for i in range(0, len(page_indices), page_chunk_size):
-                chunk_page_indices = page_indices[i : i + page_chunk_size]
-                idx_cpu = index_k_cpu[layer_id][i // page_chunk_size]
-                assert idx_cpu.shape[0] == len(chunk_page_indices)
-                idx_chunk = idx_cpu.to(self.buffer[layer_id].device, non_blocking=True)
-                self.buffer[layer_id][chunk_page_indices] = idx_chunk
-        torch.cuda.synchronize()
 
 
 class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
@@ -454,17 +407,14 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
             self.remote_kv_layer_id = self.pending_remote_kv_layer_id
         self.pending_remote_kv_layer_id = None
 
-    def prefetch_kv_buffer(
-        self,
-        layer_id: int,
-        layer_transfer_counter: Optional[LayerDoneCounter] = None,
-        layer_transfer_idx: Optional[int] = None,
-    ) -> None:
+    def prefetch_kv_buffer(self, layer_id: int) -> None:
         """Kick off an async owner-broadcast of ``layer_id``'s latent KV.
 
         Called ahead of the layer's attention so the remote scratch buffer is
         ready by the time a non-owner rank reads it (see the prefetch wiring in
-        ``DeepseekV2DecoderLayer``).
+        ``DeepseekV2DecoderLayer``). The broadcast first waits for HiCache to
+        finish loading this layer, since the caller has only waited for the
+        layers it has already read.
         """
         if self.remote_kv_layer_id == layer_id:
             return
@@ -477,7 +427,10 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
         src_tensor = (
             self.kv_buffer[local_idx] if self._is_layer_owned(layer_id) else None
         )
+        counter = self.layer_transfer_counter
         if self.layer_broadcast_comm is None:
+            if counter is not None:
+                counter.wait_until(local_idx)
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
                 layer_id,
@@ -489,8 +442,8 @@ class LayerSplitDSATokenToKVPool(DSATokenToKVPool):
 
         self.kv_broadcast_stream.wait_stream(self.device_module.current_stream())
         with self.device_module.stream(self.kv_broadcast_stream):
-            if layer_transfer_counter is not None and layer_transfer_idx is not None:
-                layer_transfer_counter.wait_until(layer_transfer_idx)
+            if counter is not None:
+                counter.wait_until(local_idx)
             self._broadcast_tensor_from_owner(
                 self.remote_kv_buffer,
                 layer_id,

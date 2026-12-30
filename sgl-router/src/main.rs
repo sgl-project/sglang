@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use anyhow::{ensure, Context, Result};
-use clap::Parser;
 use sgl_kv_indexer::{GrpcPrefixIndex, PrefixIndex, PrefixIndexConfig};
 use sgl_router::{
     config::{
@@ -16,6 +15,7 @@ use sgl_router::{
     server::{
         app::build_router,
         app_context::{AppContext, ChatRouting},
+        mm_prefetch::MmPrefetcher,
         shutdown::drain_for_termination,
     },
     state::{
@@ -58,7 +58,8 @@ const DRAIN_WARN_AFTER: Duration = Duration::from_secs(30);
 #[tokio::main]
 async fn main() -> Result<()> {
     // Resolve CLI configuration and set up startup logging.
-    let cli = Cli::parse();
+    let cli = Cli::try_parse_rejecting_gateway_flags(std::env::args_os())
+        .unwrap_or_else(|error| error.exit());
     let routing = cli.routing.chat_routing;
     init_tracing(&cli.server.log_level, cli.server.log_format)?;
     #[cfg(feature = "fips")]
@@ -83,18 +84,24 @@ async fn main() -> Result<()> {
 
     // Build the policies that choose which workers receive each request.
     let (routing_policies, chat_routing, reorg_cleanup) = match routing {
-        ChatRoutingKind::Legacy => (
-            Arc::new(
-                build_policy_registry(
-                    &config,
-                    engine_state.tree(),
-                    engine_state.block_size_oracle(),
-                )
-                .context("build policy registry")?,
-            ),
-            ChatRouting::Legacy,
-            None,
-        ),
+        ChatRoutingKind::Legacy => {
+            tracing::warn!(
+                "--chat-routing legacy keeps the pre-bucket routing path, which a later \
+                 release removes; omit the flag to use the default routing"
+            );
+            (
+                Arc::new(
+                    build_policy_registry(
+                        &config,
+                        engine_state.tree(),
+                        engine_state.block_size_oracle(),
+                    )
+                    .context("build policy registry")?,
+                ),
+                ChatRouting::Legacy,
+                None,
+            )
+        }
         ChatRoutingKind::Reorg => {
             let (resolver, cleanup) = build_reorg_resolver(
                 &config.model,
@@ -397,6 +404,19 @@ fn build_app_context(
         && external_kv_indexer_client.is_none())
     .then(|| RadixTreePrefixProvider::new(engine_state.tree(), Arc::clone(&block_size_oracle)));
     app_context.prefix_index = external_kv_indexer_client;
+    app_context.mm_prefetch = config
+        .proxy
+        .mm_prefetch
+        .enabled
+        .then(|| {
+            MmPrefetcher::new(
+                config.proxy.mm_prefetch.clone(),
+                Arc::clone(&app_context.metrics),
+            )
+        })
+        .transpose()
+        .context("build the image prefetch client")?
+        .map(Arc::new);
     app_context.radix_tree_prefix_provider = (config.model.policy == PolicyKind::CacheAware
         && config
             .model
@@ -428,7 +448,11 @@ fn build_app_context(
             let tree = engine_state.tree();
             tree.media().enable(ttl);
             tree.media_ranks().enable(ttl);
-            let ids = app_context.tokenizers.media_token_ids().to_vec();
+            let ids = app_context
+                .preprocessor
+                .tokenizers()
+                .media_token_ids()
+                .to_vec();
             if ids.is_empty() {
                 tracing::warn!(
                     "--cache-media-affinity-ttl-ms is set but the tokenizer declares no image \
@@ -640,6 +664,7 @@ fn handle_further_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn prefix_index_config_preserves_router_limits() {

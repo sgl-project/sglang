@@ -15,6 +15,7 @@ Exit codes:
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -47,7 +48,9 @@ def load_execution_reports(reports_dir: Path) -> list[dict]:
     return [report for _, report in reports.values()]
 
 
-def get_expected_cases(repo_root: Path) -> dict[str, set[str]]:
+def get_expected_cases(
+    repo_root: Path, pr_families: tuple[str, ...] = ()
+) -> dict[str, set[str]]:
     """
     Get all expected cases from case config and run_suite.py.
 
@@ -59,7 +62,9 @@ def get_expected_cases(repo_root: Path) -> dict[str, set[str]]:
     run_suite_path = repo_root / RUN_SUITE_REL_PATH
     case_config_path = resolve_case_config_path(repo_root, run_suite_path)
 
-    suites = collect_diffusion_suites(case_config_path, baseline_path)
+    suites = collect_diffusion_suites(
+        case_config_path, baseline_path, pr_families=pr_families
+    )
 
     expected = {}
     for suite_name, suite_info in suites.items():
@@ -74,8 +79,8 @@ def get_expected_cases(repo_root: Path) -> dict[str, set[str]]:
     empty_dynamic_suites = [
         suite_name
         for suite_name in DYNAMIC_SUITES
-        if suite_name in expected
-        and not any(
+        if suite_name not in expected
+        or not any(
             not case_id.startswith("standalone:") for case_id in expected[suite_name]
         )
     ]
@@ -108,8 +113,22 @@ def collect_executed_cases(reports: list[dict]) -> dict[str, set[str]]:
         elif report["is_standalone"]:
             standalone_file = report["standalone_file"]
             executed[suite].add(f"standalone:{standalone_file}")
+        # A skip counts only for cases the runner reported as disabled.
+        disabled_cases = report.get("disabled_cases", {})
+        executed[suite].update(
+            case_id
+            for case_id, status in report.get("case_results", {}).items()
+            if status == "skip" and case_id in disabled_cases
+        )
 
     return executed
+
+
+def collect_disabled_cases(reports: list[dict]) -> dict[str, str]:
+    disabled_cases: dict[str, str] = {}
+    for report in reports:
+        disabled_cases.update(report.get("disabled_cases", {}))
+    return disabled_cases
 
 
 def collect_case_results(reports: list[dict]) -> dict[str, dict[str, str]]:
@@ -201,6 +220,7 @@ def verify_coverage(
 
 def print_results_summary(
     case_results: dict[str, dict[str, str]],
+    disabled_cases: dict[str, str] | None = None,
 ) -> tuple[int, int, int]:
     """
     Print test results summary and return counts.
@@ -219,10 +239,18 @@ def print_results_summary(
     failed_count = 0
     error_count = 0
     failed_cases: dict[str, list[str]] = {}
+    disabled_cases = disabled_cases or {}
+    disabled_skips: dict[str, list[str]] = {}
+    unexpected_skips: dict[str, list[str]] = {}
 
     for suite, results in case_results.items():
         for case_id, status in results.items():
-            if status == "pass":
+            if status == "skip":
+                skips = (
+                    disabled_skips if case_id in disabled_cases else unexpected_skips
+                )
+                skips.setdefault(suite, []).append(case_id)
+            elif status == "pass":
                 passed_count += 1
             elif status == "fail":
                 failed_count += 1
@@ -245,6 +273,20 @@ def print_results_summary(
     print(f"  ❌ Failed: {failed_count}")
     if error_count > 0:
         print(f"  ⚠️  Errors: {error_count}")
+    if disabled_skips:
+        count = sum(len(cases) for cases in disabled_skips.values())
+        print(f"  ⏭️  Disabled (skipped on purpose): {count}")
+        for suite, cases in sorted(disabled_skips.items()):
+            print(f"  {suite}:")
+            for case_id in sorted(cases):
+                print(f"    - {case_id}: {disabled_cases[case_id]}")
+    if unexpected_skips:
+        count = sum(len(cases) for cases in unexpected_skips.values())
+        print(f"  ❌ Skipped unexpectedly (counted as missing): {count}")
+        for suite, cases in sorted(unexpected_skips.items()):
+            print(f"  {suite}:")
+            for case_id in sorted(cases):
+                print(f"    - {case_id}")
 
     # Print failed cases if any
     if failed_cases:
@@ -290,7 +332,10 @@ def main():
 
     # Get expected cases
     try:
-        expected = get_expected_cases(repo_root)
+        families = tuple(
+            json.loads(os.environ.get("DIFFUSION_H100_PR_FAMILIES") or "[]")
+        )
+        expected = get_expected_cases(repo_root, families)
     except (RuntimeError, FileNotFoundError) as exc:
         print(f"\nERROR: {exc}")
         sys.exit(1)
@@ -326,7 +371,9 @@ def main():
                 print(f"  - {case_id}")
 
     # Print test results summary
-    passed_count, failed_count, error_count = print_results_summary(case_results)
+    passed_count, failed_count, error_count = print_results_summary(
+        case_results, collect_disabled_cases(reports)
+    )
     print_missing_standalone_estimates_summary(
         missing_standalone_estimates, standalone_measurements
     )

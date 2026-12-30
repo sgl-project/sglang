@@ -1,10 +1,14 @@
 import math
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
+import msgspec
 import torch
 from diffusers.utils.torch_utils import randn_tensor
+from torch.distributed.tensor import DTensor
 
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
     is_ltx23_native_variant,
@@ -21,7 +25,15 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_rank,
     get_classifier_free_guidance_world_size,
 )
+from sglang.multimodal_gen.runtime.layers.linear import LinearBase
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
+    WeightOnlyFP8Linear,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    is_layerwise_offloaded_module,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     clone_scheduler_runtime,
 )
@@ -47,9 +59,121 @@ from sglang.multimodal_gen.runtime.server_args import (
     ServerArgs,
     is_ltx2_two_stage_pipeline_name,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 LTX23_RES2S_STEP_NOISE_SEED = -1
 LTX23_RES2S_SUBSTEP_NOISE_SEED = 9999
+
+
+class _PhaseLoRABCGState(msgspec.Struct, frozen=True):
+    """LoRA forward-branch and backing weight storage snapshot for BCG replay checks."""
+
+    base_only: bool
+    reason: str | None
+    storage: tuple[tuple, ...]
+    dynamic_state: tuple[tuple, ...]
+
+
+_LORA_WRAPPABLE_LINEAR_TYPES = (LinearBase, torch.nn.Linear, WeightOnlyFP8Linear)
+
+
+def _tensor_storage_id(tensor: torch.Tensor | None) -> int | None:
+    if tensor is None:
+        return None
+    data = tensor.data
+    return id(data) if isinstance(data, DTensor) else data.data_ptr()
+
+
+def _linear_weight_storage_entry(module: torch.nn.Module) -> tuple | None:
+    weight = module._parameters.get("weight")
+    if weight is None:
+        weight = module._buffers.get("weight")
+    if not isinstance(weight, torch.Tensor):
+        return None
+    weight_data = weight.data
+    if isinstance(weight, DTensor):
+        return (id(module), id(weight_data))
+    return (
+        id(module),
+        weight_data.data_ptr(),
+        tuple(weight_data.shape),
+        tuple(weight_data.stride()),
+        weight_data.dtype,
+        weight_data.device,
+    )
+
+
+def _lora_layer_bcg_incompatibility_reason(module: BaseLayerWithLoRA) -> str | None:
+    weight = module.weight
+    if isinstance(weight, DTensor):
+        return "FSDP DTensor weights do not merge in place"
+    if not module.disable_lora and module.has_lora_output_offset:
+        return "LoRA output offsets are active"
+    if not module.disable_lora and not module.merged:
+        return "dynamic (unmerged) LoRA is active"
+    if not module.can_merge_base_weight:
+        return "base weights cannot be merged in place"
+    if weight.data.is_inference():
+        return "inference-mode weight storage cannot be updated in place"
+    if vars(module.base_layer).get("_packed_weight_cpu") is not None:
+        return "offloaded CPU weight view is active"
+    return None
+
+
+def _lora_layer_dynamic_state(module: BaseLayerWithLoRA) -> tuple:
+    active_entries = (
+        tuple(
+            (
+                _tensor_storage_id(lora_a),
+                _tensor_storage_id(lora_b),
+                strength,
+                rank,
+                alpha,
+                _tensor_storage_id(offset),
+            )
+            for lora_a, lora_b, _path, strength, rank, alpha, offset in module._active_lora_list()
+        )
+        if not module.disable_lora
+        else ()
+    )
+    return (
+        module.disable_lora,
+        module.merged,
+        module.has_lora_output_offset,
+        active_entries,
+    )
+
+
+def _inspect_phase_lora_bcg_state(model: torch.nn.Module) -> _PhaseLoRABCGState:
+    if is_layerwise_offloaded_module(model):
+        return _PhaseLoRABCGState(
+            base_only=False,
+            reason="layerwise offload rebinds weight storage",
+            storage=(),
+            dynamic_state=(),
+        )
+
+    reason: str | None = None
+    storage: list[tuple] = []
+    dynamic_state: list[tuple] = []
+    for module in model.modules():
+        if isinstance(module, _LORA_WRAPPABLE_LINEAR_TYPES):
+            entry = _linear_weight_storage_entry(module)
+            if entry is not None:
+                storage.append(entry)
+        elif isinstance(module, BaseLayerWithLoRA):
+            if reason is None:
+                reason = _lora_layer_bcg_incompatibility_reason(module)
+            dynamic_state.append(_lora_layer_dynamic_state(module))
+
+    return _PhaseLoRABCGState(
+        base_only=reason is None,
+        reason=reason,
+        storage=tuple(storage),
+        dynamic_state=tuple(dynamic_state),
+    )
 
 
 @dataclass(slots=True)
@@ -176,6 +300,12 @@ class LTX2DenoisingStage(DenoisingStage):
         "audio_encoder_attention_mask",
     )
 
+    _phase_lora_bcg_bypass_reason: str | None = None
+    _bcg_captured_phase_lora_states: (
+        dict[tuple[int, str], _PhaseLoRABCGState] | None
+    ) = None
+    _phase_lora_bcg_bypass_logged: set[tuple[str, str]] | None = None
+
     def __init__(
         self,
         transformer,
@@ -191,6 +321,9 @@ class LTX2DenoisingStage(DenoisingStage):
         self.sampler_name = sampler_name
         # set per request by _prepare_denoising_loop before the cache-dit hook
         self._disable_cache_dit_for_request = False
+        self._phase_lora_bcg_bypass_reason = None
+        self._bcg_captured_phase_lora_states = {}
+        self._phase_lora_bcg_bypass_logged = set()
         self._ltx2_coords_cache: OrderedDict[
             tuple, tuple[torch.Tensor | None, torch.Tensor | None]
         ] = OrderedDict()
@@ -325,7 +458,7 @@ class LTX2DenoisingStage(DenoisingStage):
         return super()._cache_dit_requested_for_batch(batch)
 
     def _get_ltx2_stage1_guider_params(
-        self, batch: Req, server_args: ServerArgs, stage: str
+        self, batch: Req, stage: str
     ) -> dict[str, object] | None:
         if stage != "stage1":
             return None
@@ -338,12 +471,32 @@ class LTX2DenoisingStage(DenoisingStage):
         return step_index % (skip_step + 1) != 0
 
     @staticmethod
+    def _ltx2_sp_whole_latent_gathers(batch: Req, server_args: ServerArgs):
+        video_gather = audio_gather = None
+        if getattr(batch, "did_sp_shard_latents", False):
+            video_gather = lambda t: (
+                server_args.pipeline_config.gather_noise_pred_for_sp(batch, t)
+            )
+        if getattr(batch, "did_sp_shard_audio_latents", False):
+            audio_gather = lambda t: (
+                server_args.pipeline_config.gather_audio_latents_for_sp(t, batch)
+            )
+        return video_gather, audio_gather
+
+    @staticmethod
     def _ltx2_apply_rescale(
-        cond: torch.Tensor, pred: torch.Tensor, rescale_scale: float
+        cond: torch.Tensor,
+        pred: torch.Tensor,
+        rescale_scale: float,
+        gather: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if rescale_scale == 0.0:
             return pred
-        factor = cond.std() / pred.std()
+        # The std is over the whole latent; under SP each rank holds only a slice.
+        if gather is None:
+            factor = cond.std() / pred.std()
+        else:
+            factor = gather(cond).std() / gather(pred).std()
         factor = rescale_scale * factor + (1.0 - rescale_scale)
         return pred * factor
 
@@ -365,6 +518,8 @@ class LTX2DenoisingStage(DenoisingStage):
         audio_stg_scale: float,
         audio_rescale_scale: float,
         audio_modality_scale: float,
+        video_gather: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        audio_gather: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reconstruct CFG branches once for both modalities before guider math."""
         first_video_velocity = next(iter(local_video_velocities.values()))
@@ -406,6 +561,7 @@ class LTX2DenoisingStage(DenoisingStage):
             stg_scale=video_stg_scale,
             rescale_scale=video_rescale_scale,
             modality_scale=video_modality_scale,
+            gather=video_gather,
         )
         guided_audio = cls._ltx2_calculate_guided_x0(
             cond=branches["cond"][1],
@@ -416,6 +572,7 @@ class LTX2DenoisingStage(DenoisingStage):
             stg_scale=audio_stg_scale,
             rescale_scale=audio_rescale_scale,
             modality_scale=audio_modality_scale,
+            gather=audio_gather,
         )
         return guided_video, guided_audio
 
@@ -1049,6 +1206,7 @@ class LTX2DenoisingStage(DenoisingStage):
         stg_scale: float,
         rescale_scale: float,
         modality_scale: float,
+        gather: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         pred = (
             cond
@@ -1056,7 +1214,7 @@ class LTX2DenoisingStage(DenoisingStage):
             + stg_scale * (cond - uncond_perturbed)
             + (modality_scale - 1.0) * (cond - uncond_modality)
         )
-        return cls._ltx2_apply_rescale(cond, pred, rescale_scale)
+        return cls._ltx2_apply_rescale(cond, pred, rescale_scale, gather)
 
     @staticmethod
     def _should_pass_ltx2_text_attention_mask(
@@ -1404,6 +1562,71 @@ class LTX2DenoisingStage(DenoisingStage):
             for _ in range(batch_size)
         )
 
+    def _ltx2_stg_shared_prefix_block(
+        self,
+        step: DenoisingStepState,
+        pass_specs: list[LTX2GuidancePassSpec],
+        cfg_parallel: bool,
+    ) -> int | None:
+        """First block where the STG pass leaves the cond pass, or None.
+
+        The perturbed pass feeds the cond pass's text, mask, latents and
+        timesteps and only skips self-attention in its STG blocks, so blocks
+        before the first STG block compute the same rows for both passes.
+        """
+        names = [spec.name for spec in pass_specs]
+        if cfg_parallel or "cond" not in names or "perturbed" not in names:
+            return None
+        cond = pass_specs[names.index("cond")]
+        ptb = pass_specs[names.index("perturbed")]
+        if (
+            ptb.encoder_hidden_states is not cond.encoder_hidden_states
+            or ptb.audio_encoder_hidden_states is not cond.audio_encoder_hidden_states
+            or ptb.encoder_attention_mask is not cond.encoder_attention_mask
+            or ptb.disable_a2v_cross_attn != cond.disable_a2v_cross_attn
+            or ptb.disable_v2a_cross_attn != cond.disable_v2a_cross_attn
+            or cond.skip_video_self_attn_blocks
+            or cond.skip_audio_self_attn_blocks
+        ):
+            return None
+        stg_blocks = set(ptb.skip_video_self_attn_blocks or ()) | set(
+            ptb.skip_audio_self_attn_blocks or ()
+        )
+        model = step.current_model
+        if (
+            not stg_blocks
+            or self._cache_dit_enabled
+            or getattr(model, "layerwise_offload_managers", None)
+        ):
+            return None
+        positions = [
+            pos
+            for pos, block in enumerate(model.transformer_blocks)
+            if getattr(block, "idx", pos) in stg_blocks
+        ]
+        first = min(positions) if positions else 0
+        return first if first > 0 else None
+
+    @staticmethod
+    def _ltx2_dit_has_quantized_linears(model) -> bool:
+        """Whether any linear of the DiT runs a quantized method."""
+        cached = getattr(model, "_ltx2_has_quantized_linears", None)
+        if cached is None:
+            from sglang.multimodal_gen.runtime.layers.linear import (
+                UnquantizedLinearMethod,
+            )
+
+            cached = any(
+                (method := getattr(module, "quant_method", None)) is not None
+                and not isinstance(method, UnquantizedLinearMethod)
+                for module in model.modules()
+            )
+            try:
+                model._ltx2_has_quantized_linears = cached
+            except AttributeError:
+                pass
+        return cached
+
     @staticmethod
     def _apply_ltx2_guidance_pass_kwargs(
         model_kwargs: dict[str, object],
@@ -1532,6 +1755,72 @@ class LTX2DenoisingStage(DenoisingStage):
             "cached_prompt_kv": ctx.prompt_kv_key,
         }
 
+    def _record_bcg_phase_lora_state(self, phase: str, model: object) -> None:
+        if not isinstance(model, torch.nn.Module) or phase not in ("stage1", "stage2"):
+            return
+        if self._bcg_captured_phase_lora_states is None:
+            self._bcg_captured_phase_lora_states = {}
+        key = (id(model), phase)
+        if key not in self._bcg_captured_phase_lora_states:
+            self._bcg_captured_phase_lora_states[key] = _inspect_phase_lora_bcg_state(
+                model
+            )
+
+    def _resolve_phase_lora_bcg_bypass_reason(
+        self,
+        pipeline: Any,
+        phase: str,
+        batch: Req,
+    ) -> str | None:
+        model = pipeline.phase_lora_model(phase)
+        if not isinstance(model, torch.nn.Module):
+            return None
+        is_nondefault = pipeline.uses_nondefault_phase_lora(phase, batch)
+        captured = (
+            self._bcg_captured_phase_lora_states.get((id(model), phase))
+            if self._bcg_captured_phase_lora_states is not None
+            else None
+        )
+        if not is_nondefault and captured is None:
+            return None
+
+        current = _inspect_phase_lora_bcg_state(model)
+        if captured is None:
+            if not current.base_only:
+                return current.reason
+            if not pipeline.phase_default_uses_base_only_lora(phase):
+                return "default phase LoRA uses dynamic execution"
+            return None
+
+        if current.storage != captured.storage:
+            return "LoRA weight storage changed after graph capture"
+        if captured.base_only:
+            return None if current.base_only else current.reason
+        if (
+            is_nondefault
+            or current.base_only != captured.base_only
+            or current.dynamic_state != captured.dynamic_state
+        ):
+            return (
+                current.reason
+                or f"captured graph recorded non-base-only LoRA execution ({captured.reason})"
+            )
+        return None
+
+    def _log_phase_lora_bcg_bypass_once(self, phase: str, reason: str) -> None:
+        if self._phase_lora_bcg_bypass_logged is None:
+            self._phase_lora_bcg_bypass_logged = set()
+        key = (phase, reason)
+        if key in self._phase_lora_bcg_bypass_logged:
+            return
+        self._phase_lora_bcg_bypass_logged.add(key)
+        logger.info(
+            "[Diffusion BCG] Bypassing breakable CUDA graph replay for LTX-2 %s "
+            "phase LoRA override (%s); running eager.",
+            phase,
+            reason,
+        )
+
     def _ltx2_call_current_model(
         self,
         ctx: "LTX2DenoisingContext",
@@ -1557,8 +1846,14 @@ class LTX2DenoisingStage(DenoisingStage):
         runner = self._maybe_get_bcg_runner(step.current_model)
         if runner is None:
             return step.current_model(**model_kwargs)
+        if self._phase_lora_bcg_bypass_reason is not None:
+            self._log_phase_lora_bcg_bypass_once(
+                ctx.stage, self._phase_lora_bcg_bypass_reason
+            )
+            return step.current_model(**model_kwargs)
         if ctx.is_warmup:
-            runner.capture(**model_kwargs)
+            if runner.capture(**model_kwargs):
+                self._record_bcg_phase_lora_state(ctx.stage, step.current_model)
         return runner(**model_kwargs)
 
     def _prepare_denoising_loop(
@@ -1699,12 +1994,18 @@ class LTX2DenoisingStage(DenoisingStage):
         self, ctx: LTX2DenoisingContext, batch: Req, server_args: ServerArgs
     ) -> None:
         """Reset the mirrored audio scheduler before the shared loop begins."""
+        self._phase_lora_bcg_bypass_reason = None
         if is_ltx2_two_stage_pipeline_name(
             server_args.pipeline_class_name
         ) and ctx.stage in ("stage1", "stage2"):
             pipeline = self.pipeline() if self.pipeline else None
             if pipeline is not None:
                 pipeline.switch_lora_phase(ctx.stage, batch=batch)
+                self._phase_lora_bcg_bypass_reason = (
+                    self._resolve_phase_lora_bcg_bypass_reason(
+                        pipeline, ctx.stage, batch
+                    )
+                )
         super()._before_denoising_loop(ctx, batch, server_args)
         if ctx.audio_scheduler is None:
             raise ValueError("LTX-2 audio scheduler was not prepared.")
@@ -1774,9 +2075,7 @@ class LTX2DenoisingStage(DenoisingStage):
         sigma_val = float(ctx.sigmas_host[step.step_index])
         sigma_next_val = float(ctx.sigmas_host[step.step_index + 1])
 
-        stage1_guider_params = self._get_ltx2_stage1_guider_params(
-            batch, server_args, ctx.stage
-        )
+        stage1_guider_params = self._get_ltx2_stage1_guider_params(batch, ctx.stage)
         model_inputs = self._prepare_ltx2_model_inputs(
             ctx, step, batch, server_args, sigma
         )
@@ -2059,6 +2358,9 @@ class LTX2DenoisingStage(DenoisingStage):
         stage1_cfg_world_size = (
             get_classifier_free_guidance_world_size() if stage1_cfg_parallel else 1
         )
+        video_gather, audio_gather = self._ltx2_sp_whole_latent_gathers(
+            batch, server_args
+        )
         # Legacy LTX-2.3 one-stage batches its guidance passes into one forward
         # (perturbation masks are exact per item; only GEMM/attention rounding
         # can move with the batch size). quality="exact" keeps the reference
@@ -2176,34 +2478,33 @@ class LTX2DenoisingStage(DenoisingStage):
                         "LTX2 stage-1 CFG parallel degree exceeds guidance pass count."
                     )
                 expanded_batch_size = batch_size_local * num_execution_passes
-                batched_model_kwargs = self._repeat_ltx2_model_kwargs_batch(
-                    base_model_kwargs_local, expanded_batch_size
-                )
-                batched_model_kwargs = self._build_ltx2_model_kwargs(
-                    ctx,
-                    batched_model_kwargs,
-                    encoder_hidden_states=torch.cat(
-                        [
-                            pass_spec.encoder_hidden_states
-                            for pass_spec in execution_pass_specs
-                        ],
-                        dim=0,
-                    ),
-                    audio_encoder_hidden_states=torch.cat(
-                        [
-                            pass_spec.audio_encoder_hidden_states
-                            for pass_spec in execution_pass_specs
-                        ],
-                        dim=0,
-                    ),
-                    encoder_attention_mask=self._cat_or_none(
-                        [
-                            pass_spec.encoder_attention_mask
-                            for pass_spec in execution_pass_specs
-                        ]
-                    ),
+
+                def build_pass_kwargs(
+                    specs: list[LTX2GuidancePassSpec],
+                ) -> dict[str, object]:
+                    kwargs = self._repeat_ltx2_model_kwargs_batch(
+                        base_model_kwargs_local, batch_size_local * len(specs)
+                    )
+                    return self._build_ltx2_model_kwargs(
+                        ctx,
+                        kwargs,
+                        encoder_hidden_states=torch.cat(
+                            [spec.encoder_hidden_states for spec in specs], dim=0
+                        ),
+                        audio_encoder_hidden_states=torch.cat(
+                            [spec.audio_encoder_hidden_states for spec in specs],
+                            dim=0,
+                        ),
+                        encoder_attention_mask=self._cat_or_none(
+                            [spec.encoder_attention_mask for spec in specs]
+                        ),
+                    )
+
+                stg_prefix_block = self._ltx2_stg_shared_prefix_block(
+                    step, execution_pass_specs, stage1_cfg_parallel
                 )
                 if use_split_stage1_guided_passes:
+                    batched_model_kwargs = build_pass_kwargs(execution_pass_specs)
                     split_sizes = [1] * expanded_batch_size
                     split_pass_specs = tuple(
                         pass_spec
@@ -2217,6 +2518,9 @@ class LTX2DenoisingStage(DenoisingStage):
                             execution_pass_specs, batch_size_local
                         )
                     )
+                    # cond rows run before the perturbed rows (pass order), so
+                    # each perturbed row resumes from its cond row's block input.
+                    stg_captures: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
                     batched_video_chunks = []
                     batched_audio_chunks = []
                     with self._ltx2_model_forward_context(ctx, step):
@@ -2237,15 +2541,107 @@ class LTX2DenoisingStage(DenoisingStage):
                                 model_kwargs_chunk["perturbation_configs"] = (
                                     split_perturbation_configs[index],
                                 )
-                            video_chunk, audio_chunk = self._ltx2_call_current_model(
+                            row = index % batch_size_local
+                            capture = (
+                                stg_prefix_block is not None
+                                and pass_spec.name == "cond"
+                            )
+                            if capture:
+                                model_kwargs_chunk["ltx2_stg_capture_block"] = (
+                                    stg_prefix_block
+                                )
+                            elif (
+                                stg_prefix_block is not None
+                                and pass_spec.name == "perturbed"
+                            ):
+                                resume_video, resume_audio = stg_captures.pop(row)
+                                model_kwargs_chunk.update(
+                                    ltx2_stg_resume_block=stg_prefix_block,
+                                    ltx2_stg_resume_hidden_states=resume_video,
+                                    ltx2_stg_resume_audio_hidden_states=resume_audio,
+                                )
+                            outputs = self._ltx2_call_current_model(
                                 ctx, step, model_kwargs_chunk
                             )
+                            video_chunk, audio_chunk = outputs[0], outputs[1]
+                            if capture:
+                                stg_captures[row] = outputs[2]
                             batched_video_chunks.append(video_chunk)
                             batched_audio_chunks.append(audio_chunk)
 
                     batched_video = torch.cat(batched_video_chunks, dim=0)
                     batched_audio = torch.cat(batched_audio_chunks, dim=0)
+                elif (
+                    stg_prefix_block is not None
+                    and quality_allows(batch.quality, "lossless")
+                    and not self._ltx2_dit_has_quantized_linears(step.current_model)
+                ):
+                    # Splitting the batched call changes its batch size, which
+                    # can move GEMM/attention rounding, so "exact" keeps the
+                    # single batched forward. A quantized DiT keeps it too: an
+                    # activation scale shared across the batch's rows (online
+                    # FP8 on MI300X) would give the split-off STG rows other
+                    # FP8 codes.
+                    # One batched call for every pass but the perturbed one, which
+                    # records the cond rows at the first STG block; then the
+                    # perturbed pass runs only the blocks from there on.
+                    main_specs = [
+                        spec
+                        for spec in execution_pass_specs
+                        if spec.name != "perturbed"
+                    ]
+                    perturbed_spec = next(
+                        spec
+                        for spec in execution_pass_specs
+                        if spec.name == "perturbed"
+                    )
+                    cond_pos = [spec.name for spec in main_specs].index("cond")
+                    cond_rows = slice(
+                        cond_pos * batch_size_local, (cond_pos + 1) * batch_size_local
+                    )
+                    main_kwargs = build_pass_kwargs(main_specs)
+                    main_kwargs["perturbation_configs"] = (
+                        self._build_ltx2_guidance_perturbation_configs(
+                            main_specs, batch_size_local
+                        )
+                    )
+                    main_kwargs["ltx2_stg_capture_block"] = stg_prefix_block
+                    perturbed_kwargs = build_pass_kwargs([perturbed_spec])
+                    perturbed_kwargs["perturbation_configs"] = (
+                        self._build_ltx2_guidance_perturbation_configs(
+                            [perturbed_spec], batch_size_local
+                        )
+                    )
+                    with self._ltx2_model_forward_context(ctx, step):
+                        main_video, main_audio, (block_video, block_audio) = (
+                            self._ltx2_call_current_model(ctx, step, main_kwargs)
+                        )
+                        perturbed_kwargs.update(
+                            ltx2_stg_resume_block=stg_prefix_block,
+                            ltx2_stg_resume_hidden_states=block_video[cond_rows],
+                            ltx2_stg_resume_audio_hidden_states=block_audio[cond_rows],
+                        )
+                        perturbed_video, perturbed_audio = (
+                            self._ltx2_call_current_model(ctx, step, perturbed_kwargs)
+                        )
+                    by_name = {
+                        spec.name: (video_chunk, audio_chunk)
+                        for spec, video_chunk, audio_chunk in zip(
+                            main_specs,
+                            main_video.chunk(len(main_specs), dim=0),
+                            main_audio.chunk(len(main_specs), dim=0),
+                            strict=True,
+                        )
+                    }
+                    by_name["perturbed"] = (perturbed_video, perturbed_audio)
+                    batched_video = torch.cat(
+                        [by_name[spec.name][0] for spec in execution_pass_specs], dim=0
+                    )
+                    batched_audio = torch.cat(
+                        [by_name[spec.name][1] for spec in execution_pass_specs], dim=0
+                    )
                 else:
+                    batched_model_kwargs = build_pass_kwargs(execution_pass_specs)
                     perturbation_configs = (
                         self._build_ltx2_guidance_perturbation_configs(
                             execution_pass_specs, batch_size_local
@@ -2325,6 +2721,8 @@ class LTX2DenoisingStage(DenoisingStage):
                             audio_modality_scale=float(
                                 stage1_guider_params["audio_modality_scale"]
                             ),
+                            video_gather=video_gather,
+                            audio_gather=audio_gather,
                         )
                     )
                     if video_skip and ctx.last_denoised_video is not None:
@@ -2403,6 +2801,7 @@ class LTX2DenoisingStage(DenoisingStage):
                         modality_scale=float(
                             stage1_guider_params["video_modality_scale"]
                         ),
+                        gather=video_gather,
                     )
                     if video_skip and ctx.last_denoised_video is not None:
                         denoised_video_local = ctx.last_denoised_video
@@ -2432,6 +2831,7 @@ class LTX2DenoisingStage(DenoisingStage):
                         modality_scale=float(
                             stage1_guider_params["audio_modality_scale"]
                         ),
+                        gather=audio_gather,
                     )
                     if audio_skip and ctx.last_denoised_audio is not None:
                         denoised_audio_local = ctx.last_denoised_audio

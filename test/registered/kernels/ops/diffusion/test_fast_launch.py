@@ -18,28 +18,79 @@ from triton.runtime.jit import JITFunction
 from sglang.kernels.kda_kernels.layernorm_modulate_triton import (
     fused_layernorm_modulate_raw,
 )
+from sglang.kernels.ops.diffusion.activation.sana_conv_post_triton import (
+    fused_bias_glu,
+    fused_bias_silu,
+)
 from sglang.kernels.ops.diffusion.activation.silu_mul_bitexact import (
     fused_packed_silu_mul_bitexact,
     fused_silu_mul_bitexact,
 )
+from sglang.kernels.ops.diffusion.attention.umt5_relative_bias import (
+    masked_relative_bias,
+)
 from sglang.kernels.ops.diffusion.common import fast_launch
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.kernels.ops.diffusion.layout.ulysses_qkv_triton import (
+    pack_qkv_destination_major,
+)
 from sglang.kernels.ops.diffusion.modulate.head_gate_triton import head_gate_mul
+from sglang.kernels.ops.diffusion.modulate.residual_gate_fp32 import _residual_gate_fp32
+from sglang.kernels.ops.diffusion.modulate.wan_temb_table_slices_triton import (
+    fused_temb_table_slices,
+)
 from sglang.kernels.ops.diffusion.norm.native_bf16_rmsnorm_triton import (
     rmsnorm_scale,
     rmsnorm_tanh_residual,
 )
+from sglang.kernels.ops.diffusion.norm.qkv_head_rmsnorm_bitexact import (
+    qkv_head_rmsnorm_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rms_norm_scale_bitexact import (
+    rms_norm_scale_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
+    apply_rms_weight_bf16,
+    rmsnorm_cast_before_weight_modulate_bitexact,
+    rmsnorm_cast_before_weight_rope_bitexact,
+    rmsnorm_cast_before_weight_scale_bitexact,
+    rmsnorm_mean_square_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rmsnorm_indexed_scale_bitexact import (
+    rmsnorm_indexed_scale_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rmsnorm_onepass_triton import (
+    _is_packed_head_view,
+    triton_one_pass_rms_norm,
+)
 from sglang.kernels.ops.diffusion.norm.rmsnorm_scale_shift_bitexact import (
     fused_rmsnorm_scale_shift_bitexact,
+    fused_scale_residual_rmsnorm_scale_shift_bitexact,
+)
+from sglang.kernels.ops.diffusion.norm.rmsnorm_scale_shift_triton import (
+    rmsnorm_indexed_scale_shift,
+    rmsnorm_scale_shift_per_token,
 )
 from sglang.kernels.ops.diffusion.norm.zimage_qk_rmsnorm_triton import (
     zimage_qk_rmsnorm_native,
 )
+from sglang.kernels.ops.diffusion.rope import flux3_video_qknorm_rope_triton
 from sglang.kernels.ops.diffusion.rope.flux2_qknorm_rope_triton import (
     flux2_strided_qknorm_rope,
 )
+from sglang.kernels.ops.diffusion.rope.ltx2_rotary_triton import (
+    apply_ltx2_split_rotary_emb,
+)
+from sglang.kernels.ops.diffusion.rope.matrix_rope import apply_matrix_rope
 from sglang.kernels.ops.diffusion.rope.rope_rotate_half_bitexact import (
     fused_rope_rotate_half_bitexact,
+)
+from sglang.kernels.ops.diffusion.rope.rope_rotate_half_fp32 import (
+    fused_rope_rotate_half_fp32,
+    prepare_rmsnorm_rope_rotate_half_fp32,
+)
+from sglang.kernels.ops.diffusion.routing.group_limited_topk_triton import (
+    _group_limited_topk_cuda,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -60,15 +111,33 @@ def _bf16(*shape):
     return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
 
 
-def _qkv_slices(tokens, heads):
+def _fp16(*shape):
+    return torch.randn(*shape, device="cuda", dtype=torch.float16)
+
+
+def _fp32(*shape):
+    return torch.randn(*shape, device="cuda", dtype=torch.float32)
+
+
+def _qkv_slices(tokens, heads, dtype=torch.bfloat16):
     """q and k of a fused qkv projection: strided tokens, packed heads."""
-    qkv = _bf16(1, tokens, 3 * heads * 128)
+    qkv = torch.randn(1, tokens, 3 * heads * 128, device="cuda", dtype=dtype)
     q = qkv[..., : heads * 128].unflatten(-1, (heads, 128))
     k = qkv[..., heads * 128 : 2 * heads * 128].unflatten(-1, (heads, 128))
     return q, k
 
 
+def _rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, eps):
+    launch = prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, eps)
+    assert launch is not None
+    return launch()
+
+
 WRAPPERS = {
+    "ltx2_split_rope": lambda: (
+        apply_ltx2_split_rotary_emb,
+        (_bf16(1, 1530, 4096), _bf16(1, 32, 1530, 64), _bf16(1, 32, 1530, 64)),
+    ),
     "head_gate_audio": lambda: (
         head_gate_mul,
         (_bf16(1, 126, 32, 64), _bf16(1, 126, 32)),
@@ -124,7 +193,207 @@ WRAPPERS = {
         fused_rope_rotate_half_bitexact,
         (_bf16(2, 64, 8, 128), _bf16(128, 64), _bf16(128, 64)),
     ),
+    "residual_gate_fp32": lambda: (
+        _residual_gate_fp32,
+        (_bf16(2, 64, 3072), _bf16(2, 64, 3072), _bf16(1, 1, 3072)),
+    ),
+    "wan_temb_table_slices": lambda: (
+        fused_temb_table_slices,
+        (_fp32(1, 6, 3072), _bf16(2, 64, 6, 3072)),
+    ),
+    "matrix_rope": lambda: (
+        apply_matrix_rope,
+        (_bf16(2, 64, 8, 64), _fp32(2, 64, 1, 32, 2, 2), None),
+    ),
+    "group_limited_topk": lambda: (
+        _group_limited_topk_cuda,
+        (_fp32(128, 64), 8, 4, 8),
+    ),
+    "bias_silu": lambda: (fused_bias_silu, (_bf16(2, 64, 8, 8), _bf16(64))),
+    "bias_glu": lambda: (fused_bias_glu, (_bf16(2, 64, 8, 8), None)),
+    "masked_relative_bias": lambda: (
+        masked_relative_bias,
+        (
+            _bf16(32, 64),
+            torch.randint(32, (255,), device="cuda"),
+            torch.randint(2, (2, 128), device="cuda"),
+        ),
+    ),
+    "pack_qkv_destination_major": lambda: (
+        pack_qkv_destination_major,
+        (_bf16(256, 16, 128), _bf16(256, 16, 128), _bf16(256, 16, 128), 2),
+    ),
+    "qkv_head_rmsnorm_bitexact": lambda: (
+        qkv_head_rmsnorm_bitexact,
+        (_bf16(1, 1024, 3, 128), _bf16(128), _bf16(128)),
+    ),
+    "rms_norm_scale_bitexact": lambda: (
+        rms_norm_scale_bitexact,
+        (_bf16(1, 256, 4096), _bf16(4096), _bf16(1, 256, 4096)),
+    ),
+    "rmsnorm_mean_square_bitexact": lambda: (
+        rmsnorm_mean_square_bitexact,
+        (_qkv_slices(256, 24)[0],),
+    ),
+    "apply_rms_weight_bf16": lambda: (
+        apply_rms_weight_bf16,
+        (_fp32(1, 128, 3072), _fp32(1, 128, 1), _bf16(3072)),
+    ),
+    "rmsnorm_cast_before_weight_modulate_bitexact": lambda: (
+        rmsnorm_cast_before_weight_modulate_bitexact,
+        (_bf16(1, 256, 3072), _bf16(3072), _bf16(1, 3072), _bf16(1, 3072)),
+    ),
+    "rmsnorm_cast_before_weight_rope_bitexact": lambda: (
+        rmsnorm_cast_before_weight_rope_bitexact,
+        (_qkv_slices(256, 24)[0], _bf16(128), _bf16(256, 128), _bf16(256, 128)),
+    ),
+    "rmsnorm_cast_before_weight_scale_bitexact": lambda: (
+        rmsnorm_cast_before_weight_scale_bitexact,
+        (_bf16(1, 256, 3840), _bf16(3840), _bf16(1, 1, 3840)),
+    ),
+    "rmsnorm_indexed_scale_bitexact": lambda: (
+        rmsnorm_indexed_scale_bitexact,
+        (
+            _bf16(1, 256, 4096),
+            _fp32(2, 4096),
+            torch.randint(2, (256,), device="cuda", dtype=torch.bool),
+        ),
+    ),
+    "fused_scale_residual_rmsnorm_scale_shift_bitexact": lambda: (
+        fused_scale_residual_rmsnorm_scale_shift_bitexact,
+        (
+            _bf16(1, 126, 2048),
+            _bf16(1, 126, 2048),
+            _bf16(1, 1, 2048),
+            _bf16(2048),
+            _bf16(1, 1, 2048),
+            _bf16(1, 1, 2048),
+            EPS,
+        ),
+    ),
+    "rmsnorm_scale_shift_per_token": lambda: (
+        rmsnorm_scale_shift_per_token,
+        (
+            _bf16(1, 256, 3072),
+            _bf16(3072),
+            _bf16(1, 256, 3072),
+            _bf16(1, 256, 3072),
+            EPS,
+        ),
+    ),
+    "rmsnorm_indexed_scale_shift": lambda: (
+        rmsnorm_indexed_scale_shift,
+        (
+            _bf16(256, 3072),
+            _bf16(3072),
+            _fp32(2, 3072),
+            _fp32(2, 3072),
+            torch.randint(2, (256,), device="cuda"),
+            EPS,
+        ),
+    ),
+    "fused_rope_rotate_half_fp32": lambda: (
+        fused_rope_rotate_half_fp32,
+        (
+            _bf16(1, 128, 16, 128),
+            _bf16(1, 128, 16, 128),
+            _fp32(128, 128),
+            _fp32(128, 128),
+        ),
+    ),
+    "rmsnorm_rope_rotate_half_fp32": lambda: (
+        _rmsnorm_rope_rotate_half_fp32,
+        (
+            _bf16(1, 128, 16, 128),
+            _bf16(1, 128, 16, 128),
+            _bf16(128),
+            _bf16(128),
+            _fp32(128, 128),
+            _fp32(128, 128),
+            EPS,
+        ),
+    ),
+    "triton_one_pass_rms_norm_dense": lambda: (
+        triton_one_pass_rms_norm,
+        (_bf16(1, 64, 16, 128), _bf16(128), EPS),
+    ),
+    "triton_one_pass_rms_norm_packed_bf16": lambda: (
+        triton_one_pass_rms_norm,
+        (_qkv_slices(64, 32)[0], _bf16(128), EPS),
+    ),
+    "triton_one_pass_rms_norm_packed_fp16": lambda: (
+        triton_one_pass_rms_norm,
+        (_qkv_slices(64, 32, dtype=torch.float16)[0], _fp16(128), EPS),
+    ),
+    "flux3_video_qknorm_rope": lambda: (
+        flux3_video_qknorm_rope_triton.flux3_video_qknorm_rope,
+        (
+            _bf16(1, 2, 8, 8, 3, 16, 64),
+            _bf16(1, 2, 8, 8, 1, 64),
+            _bf16(1, 2, 8, 8, 1, 64),
+        ),
+    ),
 }
+
+
+def test_inference_plan_does_not_skip_grad_check():
+    fn, args = WRAPPERS["fused_rope_rotate_half_fp32"]()
+    with torch.no_grad():
+        fn(*args)
+    args[0].requires_grad_()
+    with torch.enable_grad(), pytest.raises(ValueError):
+        fn(*args)
+
+    _, fused_args = WRAPPERS["rmsnorm_rope_rotate_half_fp32"]()
+    with torch.no_grad():
+        assert prepare_rmsnorm_rope_rotate_half_fp32(*fused_args)() is not None
+    with torch.enable_grad():
+        assert prepare_rmsnorm_rope_rotate_half_fp32(*fused_args) is None
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "case",
+    ["packed_fp16_q", "packed_fp16_k", "batch_padded_bf16"],
+)
+def test_one_pass_rmsnorm_noncontiguous_replays_after_contiguous(monkeypatch, case):
+    def make_inputs():
+        if case == "packed_fp16_q":
+            qkv = torch.randn(1, 64, 48 * 128, device="cuda", dtype=torch.float16)
+            x = qkv[..., : 32 * 128].reshape(1, 64, 32, 128)
+        elif case == "packed_fp16_k":
+            qkv = torch.randn(1, 64, 48 * 128, device="cuda", dtype=torch.float16)
+            x = qkv[..., 32 * 128 : 40 * 128].reshape(1, 64, 8, 128)
+        else:
+            qkv = torch.randn(2, 35, 48, 128, device="cuda", dtype=torch.bfloat16)
+            x = qkv[:, 1:34, 32:40]
+        assert not x.is_contiguous() and not _is_packed_head_view(x)
+        w = torch.randn(128, device="cuda", dtype=x.dtype)
+        return qkv, x, w
+
+    _, x0, w0 = make_inputs()
+    triton_one_pass_rms_norm(x0, w0, EPS)  # records contiguous launch plan
+
+    qkv, x, w = make_inputs()
+    expected = _normal_path(monkeypatch, triton_one_pass_rms_norm, (x, w, EPS))
+    contiguous_ref = triton_one_pass_rms_norm(x.contiguous(), w, EPS)
+    assert torch.equal(expected, contiguous_ref)
+
+    # Subsequent strided calls must replay without entering Triton JIT dispatch.
+    monkeypatch.setattr(JITFunction, "run", _no_jit)
+    actual = triton_one_pass_rms_norm(x, w, EPS)
+    assert actual.is_contiguous()
+    assert torch.equal(actual, expected)
+
+    # CUDA graph capture and replay must see updated values in the strided buffer.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = triton_one_pass_rms_norm(x, w, EPS)
+    qkv.copy_(torch.randn_like(qkv))
+    w.copy_(torch.randn_like(w))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, triton_one_pass_rms_norm(x.contiguous(), w, EPS))
 
 
 def _no_jit(self, *args, **kwargs):

@@ -13,14 +13,15 @@
 # ==============================================================================
 """Packing a unified-memory end band's live pages on the device.
 
-The pairs and the remap have fixed shapes sized from host counts, so packing
-never reads a page id back on the host. A page is live exactly when its
-physical-to-virtual entry is bound (>= 0).
+The pairs, the remap and the rebuilt free list have fixed shapes sized from
+host counts, so packing never reads a page id back on the host. A page is
+live exactly when its physical-to-virtual entry is bound (>= 0); a pending
+page the caller keeps in place is occupied, but is never a source.
 """
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -28,12 +29,18 @@ import triton.language as tl
 
 
 def _ranked_positions(
-    selected: torch.Tensor, base: int, count: int, *, descending: bool, sink: int
+    selected: torch.Tensor,
+    base: int,
+    count: int,
+    *,
+    descending: bool,
+    sink: int,
+    seen: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``base + i`` for every ``i`` where ``selected`` holds, ascending (or
     descending), in the first entries of a ``count``-long tensor; the rest
     are ``sink``. A selection beyond ``count`` is dropped."""
-    rank = torch.cumsum(selected, 0)
+    rank = torch.cumsum(selected, 0) if seen is None else seen
     # Inclusive counts: an entry's 0-based rank from the front is its count
     # minus one, from the back the selected entries after it.
     rank = rank[-1:] - rank if descending else rank - 1
@@ -56,6 +63,7 @@ def _ranked_positions(
 def pack_pairs_kernel(
     p2v_ptr,  # in: int64 -- physical_to_virtual table
     live_ptr,  # in: [span] int64 -- inclusive count of bound pages from `first`
+    occupied_ptr,  # in: [span] int64 -- the same, pending pages included
     src_ptr,  # out: [count] int64, filled with the sink beforehand
     dst_ptr,  # out: [count] int64, filled with the sink beforehand
     first,  # runtime: first page of the span
@@ -66,30 +74,45 @@ def pack_pairs_kernel(
     BLOCK: tl.constexpr,
 ):
     """`pack_pairs`: each page of the span finds its rank among the sources
-    or the free pages from the running count of bound pages, and writes its
-    id there; every rank is distinct, so no two lanes write one entry."""
+    or the free pages from the running counts, and writes its id there;
+    every rank is distinct, so no two lanes write one entry. Only as many
+    destinations as there are sources are written: the packed span may keep
+    more holes than that, and the rest stay free."""
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < span
     page = first + offs
     bound = tl.load(p2v_ptr + page, mask=mask, other=-1) >= 0
     seen = tl.load(live_ptr + offs, mask=mask, other=0)
+    seen_occupied = tl.load(occupied_ptr + offs, mask=mask, other=0)
+    occupied = seen_occupied > tl.load(
+        occupied_ptr + offs - 1, mask=mask & (offs > 0), other=0
+    )
     total = tl.load(live_ptr + span - 1)
+    bound_below = tl.load(live_ptr + split - 1, mask=split > 0, other=0)
     below = offs < split
     if GROW_UP:
         # Free pages below the packed end, lowest first; bound pages at or
         # above it, topmost first.
-        is_dst = mask & below & ~bound
+        is_dst = mask & below & ~occupied
         is_src = mask & ~below & bound
-        dst_rank = offs - seen
+        dst_rank = offs - seen_occupied
         src_rank = total - seen
+        sources = total - bound_below
     else:
         # Bound pages below the packed end, bottommost first; free pages at
         # or above it, topmost first.
         is_src = mask & below & bound
-        is_dst = mask & ~below & ~bound
+        is_dst = mask & ~below & ~occupied
         src_rank = seen - 1
-        dst_rank = (span - 1 - offs) - (total - seen)
-    tl.store(dst_ptr + dst_rank, page, mask=is_dst & (dst_rank < count))
+        dst_rank = (span - 1 - offs) - (
+            tl.load(occupied_ptr + span - 1) - seen_occupied
+        )
+        sources = bound_below
+    tl.store(
+        dst_ptr + dst_rank,
+        page,
+        mask=is_dst & (dst_rank < count) & (dst_rank < sources),
+    )
     tl.store(src_ptr + src_rank, page, mask=is_src & (src_rank < count))
 
 
@@ -103,24 +126,31 @@ def pack_pairs(
     end: int,
     packed_end: int,
     grow_up: bool,
+    live: int,
+    pending: Optional[torch.Tensor] = None,
     sink: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """The page moves ``(src, dst)`` that pack the live pages of the span
-    ``[first, end)`` against the band's base, given that they number
-    ``packed_end - first`` (grow-up) or ``end - packed_end`` (grow-down);
-    asserted on the device.
+    """The page moves ``(src, dst)`` that pack the ``live`` pages of the span
+    ``[first, end)`` against the band's base, no farther than ``packed_end``
+    allows; the count is asserted on the device. ``pending`` pages of the
+    span stay where they are: a move neither reads nor writes one, so the
+    packed span may keep holes the sources do not fill.
 
     A grow-up end moves its live pages at or above ``packed_end``, topmost
     first, into its free pages below it, lowest first; a grow-down end moves
     those below ``packed_end``, bottommost first, into the free pages at or
-    above it, topmost first: the pairs a host compaction walk makes. Both
-    tensors are ``min(live, free)`` long, the unused tail ``sink -> sink``.
-    O(span) device work, no host sync."""
+    above it, topmost first: the pairs a host compaction walk makes. Only as
+    many destinations as there are sources are written, and the unused tail
+    of both fixed-shape tensors is ``sink -> sink``. O(span) device work, no
+    host sync."""
     span = end - first
     split = packed_end - first
     count = min(split, end - packed_end)
-    live = split if grow_up else end - packed_end
     bound = p2v[first:end] >= 0
+    occupied = bound
+    if pending is not None and pending.numel():
+        occupied = bound.clone()
+        occupied.index_fill_(0, pending - first, True)
     seen = torch.cumsum(bound, 0)
     if span:
         torch._assert_async(
@@ -129,15 +159,18 @@ def pack_pairs(
     if not p2v.is_cuda:
         # Pure-torch CPU reference for the CUDA kernel.
         if grow_up:
-            free, sources = ~bound[:split], bound[split:]
+            free, sources = ~occupied[:split], bound[split:]
             dst = _ranked_positions(free, first, count, descending=False, sink=sink)
             src = _ranked_positions(
                 sources, packed_end, count, descending=True, sink=sink
             )
         else:
-            sources, free = bound[:split], ~bound[split:]
+            sources, free = bound[:split], ~occupied[split:]
             src = _ranked_positions(sources, first, count, descending=False, sink=sink)
             dst = _ranked_positions(free, packed_end, count, descending=True, sink=sink)
+        below = seen[split - 1] if split else 0
+        moved = (seen[-1] - below if span else 0) if grow_up else below
+        dst = torch.where(torch.arange(count, device=p2v.device) < moved, dst, sink)
         return src, dst
     pairs = torch.full((2, count), sink, dtype=torch.int64, device=p2v.device)
     src, dst = pairs[0], pairs[1]
@@ -145,6 +178,7 @@ def pack_pairs(
         pack_pairs_kernel[(triton.cdiv(span, PACK_PAIRS_BLOCK),)](
             p2v,
             seen,
+            seen if occupied is bound else torch.cumsum(occupied, 0),
             src,
             dst,
             first,
@@ -155,6 +189,29 @@ def pack_pairs(
             BLOCK=PACK_PAIRS_BLOCK,
         )
     return src, dst
+
+
+def packed_free_pages(
+    p2v: torch.Tensor,
+    *,
+    first: int,
+    end: int,
+    count: int,
+    pending: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The ``count`` free pages of ``[first, end)``, ascending: unbound, and
+    no ``pending`` page among them. The count is the host's, asserted on the
+    device, so the rebuilt free list reads nothing back."""
+    if not count:
+        return torch.empty(0, dtype=torch.int64, device=p2v.device)
+    free = p2v[first:end] < 0
+    if pending is not None and pending.numel():
+        free.index_fill_(0, pending - first, False)
+    seen = torch.cumsum(free, 0)
+    torch._assert_async(
+        seen[-1] == count, "the free pages of a packed span differ from its count"
+    )
+    return _ranked_positions(free, first, count, descending=False, sink=0, seen=seen)
 
 
 @triton.jit(
