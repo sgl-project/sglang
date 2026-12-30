@@ -680,6 +680,14 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             with self.assertRaises(msgspec.ValidationError):
                 decoder.decode(msgspec.msgpack.encode(["unknown", None, {}]))
 
+    def test_array_ext_decoder_normalizes_non_byte_memoryview(self):
+        arr = array("q", [1, 42, -7])
+        ext = enc_hook(arr)
+        wide_view = memoryview(bytearray(ext.data)).cast("H")
+
+        self.assertNotEqual(len(wide_view), wide_view.nbytes)
+        self.assertEqual(ext_hook(ext.code, wide_view), arr)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_empty_cpu_tensor_restore_ignores_default_device(self):
         previous_device = torch.get_default_device()
