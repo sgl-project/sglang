@@ -47,6 +47,10 @@ BOOTSTRAP_INIT_PORT = 8995
 
 # Timeouts and delays
 ROUTER_CONFIGMAP_TIMEOUT = 300
+# The router waits for every worker port before it starts serving. Building the
+# HiCache L3 sync groups over a world HCCL domain can take far longer than the
+# server-launch budget when a node lacks 1GB hugepages and falls back to 2MB.
+ROUTER_READY_TIMEOUT = 4800
 PD_WORKER_READY_TIMEOUT = 600
 MOONCAKE_MASTER_READY_TIMEOUT = 300
 SERVER_INITIALIZATION_DELAY = 30
@@ -1341,7 +1345,7 @@ def launch_router(model_config, router_binary, process_holder=None):
 
     # Check all node port ready
     if not wait_for_all_ports_ready(
-        ips=node_ip_list, port=PREFILL_DECODE_PORT, timeout=LOCAL_TIMEOUT
+        ips=node_ip_list, port=PREFILL_DECODE_PORT, timeout=ROUTER_READY_TIMEOUT
     ):
         raise RuntimeError("Failed to wait for all nodes to be ready")
 
@@ -1407,6 +1411,7 @@ def start_router_thread(model_config, base_url):
     logger.info(f"Waiting for router to be ready at {health_check_url}")
     wait_server_ready(
         health_check_url,
+        timeout=ROUTER_READY_TIMEOUT,
         process_holder=process_holder,
         launch_thread=router_thread,
     )

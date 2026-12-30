@@ -17,7 +17,6 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
-    prepare_host_hugepages,
     resolve_local_ip,
     write_memfabric_tent_conf,
 )
@@ -331,12 +330,6 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_GPQA(TestNpuAccuracyMultiNodePdSepTestCaseBase
 
     @classmethod
     def setUpClass(cls):
-        if "prefill" in os.getenv("HOSTNAME", ""):
-            # Prefill nodes allocate 1GB hugepages for the L3 MemFabric store
-            # (16 ranks x 4 GiB = 64 GiB per node). Print diagnostics and
-            # best-effort cleanup/reserve before launching the server; the
-            # helper only warns on insufficiency and never fails fast.
-            prepare_host_hugepages(target_gb=64)
         # The Mooncake disaggregation transfer backend runs on both the prefill
         # and the decode node, so both get the TENT config and the
         # memfabric/mooncake library path of this pod. Only the prefill node

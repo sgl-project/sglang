@@ -1004,55 +1004,6 @@ def write_memfabric_tent_conf(path="/tmp/memfabric_tent.json"):
     return path
 
 
-def prepare_host_hugepages(target_gb=64, timeout=600):
-    """Best-effort diagnostics, cleanup, and reservation of 1GB hugepages.
-
-    The L3 MemFabric store on NPU nodes calls ``HalMemCreate`` for 1GB pages.
-    When the 1GB hugepage pool is unavailable it falls back to 2MB pages,
-    which can add minutes per rank and trigger HCCL connect timeouts.
-
-    This helper runs ``prepare_host_hugepages.sh`` on the current node, logs
-    every diagnostic line, and never raises: it only prints warnings when the
-    target cannot be reached, so the test can continue without fail-fast.
-    """
-    script_path = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "e2e",
-        "prepare_host_hugepages.sh",
-    )
-    if not os.path.isfile(script_path):
-        logger.warning(
-            f"hugepage prepare script not found: {script_path}; skipping diagnostics"
-        )
-        return False
-    try:
-        result = subprocess.run(
-            ["bash", script_path, "--target-gb", str(target_gb)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout,
-        )
-        for line in result.stdout.splitlines():
-            logger.info(line)
-        if "WARNING:" in result.stdout:
-            logger.warning(
-                "hugepage prepare reported warnings; continuing without fail-fast"
-            )
-        if result.returncode != 0:
-            logger.warning(
-                f"hugepage prepare script exited with code {result.returncode}; "
-                "continuing without fail-fast"
-            )
-            return False
-        return True
-    except Exception as e:
-        logger.warning(
-            f"hugepage prepare script failed ({e!r}); continuing without fail-fast"
-        )
-        return False
-
-
 # Default ports for the Ascend MemCache meta service components.
 MEMCACHE_META_SERVICE_PORT = 5007
 MEMCACHE_CONFIG_STORE_PORT = 6007

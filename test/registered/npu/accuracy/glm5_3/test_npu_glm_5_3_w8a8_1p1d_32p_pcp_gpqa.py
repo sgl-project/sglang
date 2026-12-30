@@ -46,8 +46,8 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ENVS = {
     # The 32 prefill ranks finish Mooncake store setup minutes apart; the
     # HiCache sync groups are built over a world HCCL domain right after, so
     # the default 120s connect timeout would expire on the early ranks.
-    "HCCL_CONNECT_TIMEOUT": "1800",
-    "HCCL_EXEC_TIMEOUT": "1800",
+    "HCCL_CONNECT_TIMEOUT": "3600",
+    "HCCL_EXEC_TIMEOUT": "3600",
     # L3 store client: MemFabric TENT transport over the NPU device path.
     # The store endpoint travels in the extra-config JSON and MC_TENT_CONF,
     # both built in setUpClass.
