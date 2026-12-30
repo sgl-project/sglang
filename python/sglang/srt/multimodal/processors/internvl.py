@@ -139,6 +139,11 @@ class InternVLProcessor(BaseMultimodalProcessor):
             or self.CONTEXT_FALLBACK
         )
 
+    def supports_video_input(self) -> bool:
+        # Only LLM archs in `video_token_map` decode video; the InternLM2
+        # branch and unmapped archs drop it.
+        return self.video_token_id is not None
+
     @staticmethod
     def dynamic_preprocess(
         tensor, image_size=448, max_num=IMAGE_MAX_NUM, use_thumbnail=False

@@ -78,7 +78,8 @@ pub struct ServerInfo {
     pub grpc_port: Option<u16>,
     /// Whether a prefill engine computes a request before its decode peer
     /// bootstraps: `--optimistic-prefill-attempts` above 0 or
-    /// `--disaggregation-decode-allocation-policy` set to `prefill_complete` or `prefill_start`.
+    /// `--disaggregation-decode-allocation-policy` set to `prefill_complete`,
+    /// `prefill_start` or `just_in_time`.
     /// `--decode-dispatch-limit` holds decode back until earlier KV has
     /// arrived, so a prefill without either never starts. `None` when
     /// `/server_info` predates the field or did not answer.
@@ -90,6 +91,9 @@ pub struct ServerInfo {
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
+    /// `/model_info`'s `has_*_understanding` verdicts; all `None` when the
+    /// endpoint did not answer or the engine predates the fields.
+    pub modality_support: crate::workers::worker::ModalitySupport,
     pub server_info_missing: bool,
 }
 
@@ -179,6 +183,14 @@ impl WorkerIntrospector {
         // `/model_info` is the effective identity; `/server_info` is the launch
         // record, kept as the fallback for workers that predate the field
         // there. An empty string is the same as absent on either.
+        let modality_support = model_info
+            .as_ref()
+            .map(|body| crate::workers::worker::ModalitySupport {
+                image: body.has_image_understanding,
+                audio: body.has_audio_understanding,
+                video: body.has_video_understanding,
+            })
+            .unwrap_or_default();
         let non_empty = |name: String| Some(name).filter(|name| !name.is_empty());
         let served_model_name = model_info
             .and_then(|body| body.served_model_name)
@@ -222,7 +234,7 @@ impl WorkerIntrospector {
                 attempts > 0
                     || matches!(
                         parsed.disaggregation_decode_allocation_policy.as_deref(),
-                        Some("prefill_complete" | "prefill_start")
+                        Some("prefill_complete" | "prefill_start" | "just_in_time")
                     )
             }),
             supports_inline_system: parsed.supports_inline_system,
@@ -237,6 +249,7 @@ impl WorkerIntrospector {
                         .map(|mb| mb.saturating_mul(1 << 20)),
                 }
             }),
+            modality_support,
             server_info_missing,
         }
     }
@@ -574,6 +587,14 @@ fn validate_concrete_tcp_endpoint(raw: &str, allow_loopback: bool) -> Option<Str
 struct ModelInfoBody {
     #[serde(default)]
     served_model_name: Option<String>,
+    /// Modality verdicts; absent is "no claim" (sglang#62720), kept as `None`
+    /// so the router never gates on a field the engine did not send.
+    #[serde(default)]
+    has_image_understanding: Option<bool>,
+    #[serde(default)]
+    has_audio_understanding: Option<bool>,
+    #[serde(default)]
+    has_video_understanding: Option<bool>,
 }
 
 /// Projection of `/server_info` used by the introspector. Every field is
@@ -1050,6 +1071,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_reads_modality_support_and_keeps_absent_fields_as_no_claim() {
+        let (url, _shutdown) = spawn_fake_worker_with_model_info(
+            json!({}),
+            Some(json!({
+                "served_model_name": "vlm",
+                "has_image_understanding": true,
+                "has_video_understanding": false,
+            })),
+        )
+        .await;
+        let got = fast_introspector().fetch(&url).await;
+        assert_eq!(got.modality_support.image, Some(true));
+        assert_eq!(got.modality_support.video, Some(false));
+        assert_eq!(got.modality_support.audio, None);
+    }
+
+    #[tokio::test]
     async fn fetch_falls_back_to_server_info_when_model_info_lacks_the_name() {
         let (url, _shutdown) = spawn_fake_worker_with_model_info(
             json!({"served_model_name": "at-launch"}),
@@ -1333,6 +1371,13 @@ mod tests {
                 json!({
                     "optimistic_prefill_attempts": 0,
                     "disaggregation_decode_allocation_policy": "prefill_start",
+                }),
+                Some(true),
+            ),
+            (
+                json!({
+                    "optimistic_prefill_attempts": 0,
+                    "disaggregation_decode_allocation_policy": "just_in_time",
                 }),
                 Some(true),
             ),
