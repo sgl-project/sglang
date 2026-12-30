@@ -7,10 +7,10 @@ metatags:
 Reasoning models can spend an unbounded number of tokens inside the thinking phase. SGLang gives you three ways to control that, from soft hints to hard per-request caps:
 
 1. **Chat-template hints** (`enable_thinking`, `thinking_budget`, `reasoning_effort`): the model's own chat template decides what to do with them. No token guarantee.
-2. **Strict thinking** (`--enable-strict-thinking`): a grammar-level token filter that enforces an exact per-request budget. Recommended when you need a guarantee.
+2. **Strict thinking** (`--enable-strict-thinking`): a token filter that enforces an exact budget when the reasoning grammar controls the thinking phase.
 3. **Custom logit processor** (`--enable-custom-logit-processor`): a logit processor that forces the thinking phase to end at the budget. Use when the grammar backend cannot be used.
 
-The examples below use [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f), but every mechanism except the built-in logit processors is model-agnostic: strict thinking derives its token ids from the configured reasoning parser, so it works for any model whose parser is set.
+The examples below use [Qwen3](https://huggingface.co/collections/Qwen/qwen3-67dd247413f0e2e4f653967f). For other models, strict thinking uses the token ids from the configured reasoning parser.
 
 ## Chat-template hints
 
@@ -55,7 +55,9 @@ Enable `--reasoning-parser` so responses separate `reasoning_content` from the f
 
 - When the budget is spent during thinking, the vocab mask allows only the `</think>` token sequence, so the cap is exact. The model then produces the final answer.
 - With strict thinking enabled and no budget set, behavior is unchanged except that model-specific excluded tokens (for Qwen3, `<tool_call>`, `</tool_call>`, `<|im_end|>`, `<|endoftext|>`) are blocked during the thinking phase.
-- To apply a server-wide cap to every request, set the environment variable `SGLANG_MAX_THINK_TOKENS` (default `-1`, no cap).
+- To set a server-wide default, use `SGLANG_MAX_THINK_TOKENS` (default `-1`, no cap).
+
+Some tool calls bypass the strict thinking filter. For example, the `glm47` tool parser can use a single grammar for the entire assistant response, including reasoning. Neither `SGLANG_MAX_THINK_TOKENS` nor `custom_params.thinking_budget` limits reasoning in that case. On chat completions, `max_completion_tokens` still limits the whole response, so the model can run out of tokens before it emits a tool call.
 
 ### Native `/generate` API
 
@@ -159,7 +161,7 @@ class MyModelThinkingBudgetLogitProcessor(ThinkingBudgetLogitProcessor):
 Budget knobs can be silently ignored, so confirm the cap with a deterministic comparison:
 
 1. Run a prompt with `temperature=0` and no budget. Record the thinking length.
-2. Run the same prompt with the budget set, again at `temperature=0`.
+2. Run the same prompt with the budget set, again at `temperature=0`. If you serve tools, keep the same `tools` and `tool_choice` in both requests.
 
 A working cap ends the thinking exactly at the budget, usually mid-sentence. An ignored knob reproduces the baseline output token for token. Common silent-failure modes:
 
