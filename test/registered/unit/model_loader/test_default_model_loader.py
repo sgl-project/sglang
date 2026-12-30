@@ -268,14 +268,18 @@ class TestDefaultModelLoader(CustomTestCase):
                     model, weights, target_device
                 )
 
-        for loader_class, load_format, enabled, by_layout in (
-            (DefaultModelLoader, LoadFormat.AUTO, False, False),
-            (DefaultModelLoader, LoadFormat.AUTO, True, True),
+        for loader_class, load_format, enabled, ascend, by_layout in (
+            (DefaultModelLoader, LoadFormat.AUTO, False, False, False),
+            (DefaultModelLoader, LoadFormat.AUTO, True, False, True),
+            # An Ascend build has parameters that no layout describes yet.
+            (DefaultModelLoader, LoadFormat.AUTO, True, True, False),
             # It frees the tensors of one file when it goes on to the next.
-            (DefaultModelLoader, LoadFormat.FASTSAFETENSORS, True, False),
-            (CustomModelLoader, LoadFormat.AUTO, True, False),
+            (DefaultModelLoader, LoadFormat.FASTSAFETENSORS, True, False, False),
+            (CustomModelLoader, LoadFormat.AUTO, True, False, False),
         ):
-            with self.subTest(loader_class.__name__, format=load_format, on=enabled):
+            with self.subTest(
+                loader_class.__name__, format=load_format, on=enabled, ascend=ascend
+            ):
                 events = []
 
                 class Plan:
@@ -308,6 +312,7 @@ class TestDefaultModelLoader(CustomTestCase):
                     loader_mod.envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.override(
                         enabled
                     ),
+                    patch.object(loader_mod, "_is_npu", ascend),
                     patch.object(
                         loader_mod,
                         "get_weight_layout",
@@ -393,13 +398,6 @@ class TestDefaultModelLoader(CustomTestCase):
                 ),
                 device_config=SimpleNamespace(device="cpu"),
             )
-
-    def test_an_ascend_build_loads_as_before(self):
-        loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
-        with loader_mod.envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.override(True):
-            self.assertTrue(loader._may_use_layouts())
-            with patch.object(loader_mod, "_is_npu", True):
-                self.assertFalse(loader._may_use_layouts())
 
     def test_a_layout_sees_the_names_that_load_weights_sees(self):
         """MXFP8 files spell a scale differently. A tensor in two files is refused."""
