@@ -1901,7 +1901,8 @@ class DecisionRequest(BaseModel):
 
     input: RequiredDecisionText
     images: List[DecisionImage] = Field(default_factory=list)
-    questions: List[DecisionQuestion] = Field(min_length=1)
+    # Each question renders the whole input again. 512 is the largest checkpoint limit we serve.
+    questions: List[DecisionQuestion] = Field(min_length=1, max_length=512)
     # Scales option probabilities only, not label_mass.
     temperature: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     # Applied over the server defaults, with the template reasoning toggle off.

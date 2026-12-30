@@ -230,6 +230,26 @@ PROMPT_FIXTURES = {
 
 
 class TestDecisions(unittest.IsolatedAsyncioTestCase):
+    def test_question_count_is_bounded(self):
+        """One request must not fan out into unlimited renders of its input."""
+        def request(count):
+            return DecisionRequest(
+                input="x",
+                questions=[
+                    {
+                        "id": str(i),
+                        "type": "choice",
+                        "question": "ok?",
+                        "options": [{"name": "yes"}, {"name": "no"}],
+                    }
+                    for i in range(count)
+                ],
+            )
+
+        self.assertEqual(len(request(512).questions), 512)
+        with self.assertRaisesRegex(ValueError, "at most 512"):
+            request(513)
+
     @classmethod
     def setUpClass(cls):
         cls.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
