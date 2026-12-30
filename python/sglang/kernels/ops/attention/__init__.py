@@ -280,6 +280,13 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="qsa_prefill.tile_union_sm90",
 )
+# Gate: srt v41_indexer/sm90_prefill; the DeepGEMM path serves every other shape.
+register_op(
+    "attention.dsv41_indexer_prefill_sm90",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    target="sglang.kernels.ops.attention.dsv4.indexer_prefill_sm90:run",
+)
 for _mod, _fn in (
     ("minicpm_sala.get_block_table", "get_block_table"),
     ("dsa.kpool_topk_transform", "fast_kpool_topk_transform_fused"),

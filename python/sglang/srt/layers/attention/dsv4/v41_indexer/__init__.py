@@ -18,6 +18,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
 )
 from sglang.srt.environ import envs
 
+from . import sm90_prefill
 from .full_topk import FullTopKIndexer
 from .selector import TopKSelector
 from .types import (
@@ -96,6 +97,8 @@ def make_full_topk_indexer(
     req_to_token: torch.Tensor,
     index_heads: int,
     index_topk: int,
+    candidate_topk_blocks: int,
+    candidate_block_size: int,
     selector: TopKSelector,
 ) -> FullTopKIndexer:
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
@@ -117,6 +120,12 @@ def make_full_topk_indexer(
         use_deep_gemm_decode=is_sm100_or_newer(),
         selector=selector,
         use_prefill_lite_topk=use_prefill_lite_topk,
+        use_sm90_fused_prefill=sm90_prefill.enabled(
+            token_to_kv_pool=token_to_kv_pool,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+            selector=selector,
+        ),
     )
 
 
@@ -146,6 +155,12 @@ def make_candidate_indexer(
             use_sm90_prefill_scores
             and candidate_block_size == CANDIDATE_BLOCK_SIZE
             and envs.SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL.get()
+        ),
+        use_sm90_fused_prefill=sm90_prefill.enabled(
+            token_to_kv_pool=token_to_kv_pool,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+            selector=selector,
         ),
         selector=selector,
     )

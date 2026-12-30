@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
 )
 
+from . import sm90_prefill
 from .scoring import (
     decode_scores,
     dense_prefill_topk,
@@ -55,8 +56,10 @@ class FullTopKIndexer:
         use_deep_gemm_decode: bool,
         selector: TopKSelector,
         use_prefill_lite_topk: bool = False,
+        use_sm90_fused_prefill: bool = False,
     ):
         self.token_to_kv_pool = token_to_kv_pool
+        self.use_sm90_fused_prefill = use_sm90_fused_prefill
         self.req_to_token = req_to_token
         self.use_deep_gemm_prefill = use_deep_gemm_prefill
         self.use_prefill_lite_topk = use_prefill_lite_topk
@@ -70,6 +73,10 @@ class FullTopKIndexer:
         )
 
     def topk_prefill(self, inputs: PrefillInputs) -> None:
+        if self.use_sm90_fused_prefill and sm90_prefill.full(
+            inputs, self.token_to_kv_pool
+        ):
+            return
         if self.use_deep_gemm_prefill:
             self._deep_gemm_prefill(inputs)
         else:

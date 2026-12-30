@@ -105,6 +105,7 @@ from sglang.srt.layers.attention.dsv4.v41_indexer import (
     TopKSelector,
     make_candidate_indexer,
     make_full_topk_indexer,
+    sm90_prefill,
 )
 from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import prefill_k_slots
 from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
@@ -1380,12 +1381,14 @@ class DeepseekV4AttnBackend(
         self.low_ratio_topk_backend = (
             low_ratio_topk_selector.backend if _is_cuda else self.dsa_topk_backend
         )
+        candidate_topk_blocks = getattr(cfg, "candidate_topk_blocks", 0)
+        candidate_block_size = getattr(cfg, "candidate_block_size", 0)
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             page_size=self.page_size,
-            candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
-            candidate_block_size=getattr(cfg, "candidate_block_size", 0),
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
             selector=low_ratio_topk_selector,
         )
         self.index_topk = getattr(cfg, "index_topk", DEFAULT_INDEX_TOPK)
@@ -1394,6 +1397,8 @@ class DeepseekV4AttnBackend(
             req_to_token=self.req_to_token,
             index_heads=int(cfg.index_n_heads),
             index_topk=self.index_topk,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
             selector=low_ratio_topk_selector,
         )
         self.max_kv_len = self.req_to_token_pool.row_width
@@ -2785,6 +2790,8 @@ class DeepseekV4AttnBackend(
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ) -> None:
+        # A decode or verify step keeps no prefill index scratch.
+        sm90_prefill.release()
         bucket = _GraphBucket.of(forward_batch.forward_mode)
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
@@ -2994,6 +3001,7 @@ class DeepseekV4AttnBackend(
             )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        sm90_prefill.release()
         logical_forward_mode = _get_logical_forward_mode(forward_batch)
         if self.mtp_enabled and logical_forward_mode.is_idle():
             self.online_c128_mtp.clear()

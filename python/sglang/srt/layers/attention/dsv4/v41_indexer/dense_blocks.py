@@ -24,6 +24,7 @@ from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALI
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_platform
 
+from . import sm90_prefill
 from .scoring import (
     DeepGEMMPrefillData,
     PagedDecodeScores,
@@ -121,6 +122,7 @@ class DenseBlocksBackend:
         use_deep_gemm_consume: bool,
         selector: TopKSelector,
         use_sm90_deep_gemm_consume: bool = False,
+        use_sm90_fused_prefill: bool = False,
     ) -> None:
         self.token_to_kv_pool = token_to_kv_pool
         self.req_to_token = req_to_token
@@ -129,9 +131,14 @@ class DenseBlocksBackend:
         self.use_deep_gemm_publish = use_deep_gemm_publish
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
+        self.use_sm90_fused_prefill = use_sm90_fused_prefill
         self.selector = selector
 
     def publish_prefill(self, inputs: PrefillInputs):
+        if self.use_sm90_fused_prefill:
+            published = sm90_prefill.source(inputs, self.token_to_kv_pool)
+            if published is not None:
+                return published
         if self.use_deep_gemm_publish:
             return self._deep_gemm_publish_prefill(inputs)
         return self._torch_publish_prefill(inputs)
@@ -139,8 +146,11 @@ class DenseBlocksBackend:
     def consume_prefill(
         self,
         inputs: PrefillInputs,
-        published: Optional[BlockIds],
+        published: Optional[BlockIds | sm90_prefill.FusedCandidates],
     ) -> None:
+        if isinstance(published, sm90_prefill.FusedCandidates):
+            sm90_prefill.consume(inputs, published, self.token_to_kv_pool)
+            return
         if self.use_deep_gemm_consume:
             self._deep_gemm_consume_prefill(inputs, published)
             return
