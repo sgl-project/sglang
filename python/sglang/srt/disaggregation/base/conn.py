@@ -48,6 +48,14 @@ class StateType(str, enum.Enum):
     # KV it describes (whole sequence for full attention, window for SWA).
     BLOCK_SCALE = "block_scale"
     BLOCK_SCALE_SWA = "block_scale_swa"
+    # The KV canary's label rows (`--kv-canary`), one component per band, each
+    # carrying the index payload of the KV it labels as the block scales do.
+    # Rows have no K/V halves: entries pair flat, by position.
+    KV_CANARY = "kv_canary"
+    KV_CANARY_SWA = "kv_canary_swa"
+
+
+KV_CANARY_STATE_TYPES = frozenset((StateType.KV_CANARY, StateType.KV_CANARY_SWA))
 
 
 @dataclasses.dataclass
@@ -92,6 +100,10 @@ class KVArgs:
     # The key PD peers tell entries of one state type apart by, parallel to
     # state_types (a sub-pool's declared wire key; None for static pools).
     state_wire_keys: List[Optional[str]]
+    # Local page-selection rule and optional window sub-pool for state entries
+    # that declare them (label entries), parallel to state_types; never on wire.
+    state_page_scopes: List[Optional[str]]
+    state_page_sub_pools: List[Optional[str]]
     # The tail a window entry carries (its window widened by readers reaching
     # further back), parallel to state_types; None for other entries.
     state_window_tails: List[Optional[int]]
@@ -104,6 +116,8 @@ class KVArgs:
     # Number of rows before the slice axis in each per-slot state tensor.
     state_slice_outer_counts: List[List[int]]
     is_hybrid_mla_backend: bool
+    # Local to admission. A replicated target can have a head-sharded draft.
+    canary_rows_replicated: bool = False
     # Per-tensor conv sub-block dims (GDN: [key_dim, key_dim, value_dim]) so the
     # scatter transfer can slice each independently head-sharded sub-block; None
     # per tensor when the single contiguous slice already matches the layout.

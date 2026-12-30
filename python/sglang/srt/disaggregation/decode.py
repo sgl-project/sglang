@@ -71,6 +71,7 @@ from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
+    PeerIncompatibilityError,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     _is_fake_transfer,
@@ -1465,7 +1466,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             self._ensure_last_attempt_time[bootstrap_addr] = now
 
-            if self.kv_manager.try_ensure_parallel_info(bootstrap_addr):
+            try:
+                info_ready = self.kv_manager.try_ensure_parallel_info(bootstrap_addr)
+            except PeerIncompatibilityError as e:
+                logger.error("Incompatible prefill peer %s: %s", bootstrap_addr, e)
+                for decode_req in reqs:
+                    decode_req.awaiting_prefill_dp_rank = False
+                    if decode_req.kv_receiver is not None:
+                        decode_req.kv_receiver.abort()
+                self._ensure_last_attempt_time.pop(bootstrap_addr, None)
+                continue
+
+            if info_ready:
                 if bootstrap_addr in self._ensure_last_attempt_time:
                     del self._ensure_last_attempt_time[bootstrap_addr]
                 ready[bootstrap_addr] = reqs
@@ -1938,10 +1950,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 kv_indices_full, device_page_size, on_device=on_device
             )
 
-        def _block_scale_suffix_payload():
-            # Mirror of prefill's _block_scale_suffix_payload: the cached prefix
-            # keeps the block scales of its own pages; only the pages past
-            # decode_prefix_len receive scales.
+        def _kv_suffix_pages_payload():
+            # Block scales and full-band labels follow the KV pages past
+            # the page-aligned prefix already cached on decode.
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
@@ -2027,7 +2038,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
-            StateType.BLOCK_SCALE: _block_scale_suffix_payload,
+            StateType.BLOCK_SCALE: _kv_suffix_pages_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
@@ -2049,6 +2060,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.kv_manager.kv_args.state_types,
             payloads,
             _swa_payload,
+            suffix_payload=_kv_suffix_pages_payload,
         )
 
     def _publish_destination(
@@ -2683,6 +2695,28 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         return False
 
+    def _stamp_canary_labels(
+        self, req: Req, *, first_output_id: int, committed_prefix: int
+    ) -> None:
+        """Recreate the labels a real prefill transfer would have supplied."""
+        canary = self.scheduler.tp_worker.model_runner.canary_manager
+        if canary is None:
+            return
+
+        from sglang.srt.kv_canary.pd_labels import stamp_fake_transfer_handoff
+
+        stamp_fake_transfer_handoff(
+            req=req,
+            committed_prefix=committed_prefix,
+            first_output_id=first_output_id,
+            storage=kv_storage_of(
+                self.tree_cache.req_to_token_pool,
+                self.tree_cache.token_to_kv_pool_allocator,
+            ),
+            target_canary=canary,
+            draft_worker=self.scheduler.spec_worker,
+        )
+
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
@@ -2799,6 +2833,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if is_fake:
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
+                )
+                self._stamp_canary_labels(
+                    decode_req.req,
+                    first_output_id=committed_output_id,
+                    # The prefix the bootstrap committed: rows the decode held.
+                    committed_prefix=(
+                        0
+                        if decode_req.prefix_match is None
+                        else decode_req.prefix_match.decode_prefix_len
+                    ),
                 )
             else:
                 committed_output_id = output_id[0].item()
@@ -3508,13 +3552,15 @@ class SchedulerDisaggregationDecodeMixin:
             if batch:
                 with _decode_span(name="forward", step=self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
-                # Allocation may read page indices back to the host. Submit it
-                # before the scheduler's WAR wait, after launching this forward,
-                # unless batch selection retracted a request onto retracted_queue.
-                if prealloc_now:
+                # A sweep can still be reading the window mapping that
+                # allocation evicts. Keep the ordinary overlap otherwise.
+                late_read = self._consume_canary_late_shared_read()
+                if prealloc_now and not late_read:
                     self._preallocate_new_requests()
                 with _decode_span(name="queue_result", step=batch.forward_iter):
-                    self._apply_war_barrier()
+                    self._apply_war_barrier(canary_late_read=late_read)
+                    if prealloc_now and late_read:
+                        self._preallocate_new_requests()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 if prealloc_now:
@@ -3638,8 +3684,7 @@ class SchedulerDisaggregationDecodeMixin:
             if get_exec().features.enable_watermark:
                 seed_pd_watermark(
                     self.tp_worker.model_runner.watermark,
-                    batch.reqs,
-                    self.sampling_params_pool.watermark_candidates_host,
+                    self.sampling_params_pool.watermark_candidates(batch.reqs),
                 )
             batch.process_prebuilt(self.future_map)
         if nonblocking:

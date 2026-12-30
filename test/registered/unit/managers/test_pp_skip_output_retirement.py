@@ -118,13 +118,14 @@ def _launch(
     return forward_stream, mb_metadata[0]
 
 
-def _forward_result(unified_forward_done=None):
+def _forward_result(unified_forward_done=None, prefix_observation=None):
     return SimpleNamespace(
         can_run_cuda_graph=False,
         spec_verify_out_cache_loc=None,
         fpm_timing=None,
         forward_launch=None,
         unified_forward_done=unified_forward_done,
+        prefix_observation=prefix_observation,
         routed_experts_output=None,
         pp_failed_load_rids=(),
     )
@@ -184,6 +185,14 @@ class TestSkippedOutputRetirement(CustomTestCase):
         (forward_done,) = completion.stream.waited
         self.assertIs(forward_done.stream, forward_stream)
         self.assertEqual(stage.device_module.current.waited, [])
+
+    def test_skipped_output_preserves_prefix_observation_identity(self):
+        stage = _Stage()
+        sentinel = object()
+        _, meta = _launch(stage, _forward_result(prefix_observation=sentinel))
+        self.assertIs(meta.prefix_observation, sentinel)
+        _, result, _ = stage._pp_make_skip_output_result(_batch(), meta)
+        self.assertIs(result.prefix_observation, sentinel)
 
 
 class TestReceivedOutputRetirement(CustomTestCase):

@@ -10,11 +10,13 @@ from sglang.kernels.ops.kv_canary.canary_info_ref import (
     launch_canary_info_kernel_torch_reference,
 )
 from sglang.kernels.ops.kv_canary.consts import (
+    UNBOUND_ROW,
     canary_chain_extend_hash,
     canary_chain_initial_hash,
     sampling_digest_from_values,
     splitmix64_mix3,
 )
+from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
 from sglang.srt.kv_canary.canary_info.checker import CanaryInfoChecker
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -132,6 +134,24 @@ def test_three_slot_chain_matches_host_golden() -> None:
     assert out_ref.tolist() == expected
 
 
+def test_layer_major_label_rows_give_the_same_info() -> None:
+    """The prefix hash reads each slot's label through the page arithmetic of
+    (page, layer)-major rows: four 32-byte rows from byte 192 of 320-byte pages."""
+    flat = _stamped_buf()
+    arena = torch.zeros(4, 320, dtype=torch.uint8, device=_DEVICE)
+    paged = arena[:, 192:320].view(4, 4, 32)
+    paged.copy_(flat.view(4, 4, 32))
+    out_kernel, out_ref = _run_per_row(
+        canary_buf=paged,
+        last_slot_indices=[_SLOTS[-1]],
+        next_token_ids=[_TOKEN],
+        sampler=_sampler_tensors(1),
+    )
+    expected = [[to_signed_int64(_golden())]]
+    assert out_kernel.tolist() == expected
+    assert out_ref.tolist() == expected
+
+
 def test_kernel_output_is_accepted_by_checker() -> None:
     params = SamplingParams(
         temperature=0.7, top_p=0.9, top_k=50, min_p=0.05, sampling_seed=1234
@@ -167,6 +187,26 @@ def test_negative_last_slot_outputs_zero() -> None:
         next_token_ids=[123, _TOKEN, 456],
     )
     expected = [[0], [to_signed_int64(_golden())], [0]]
+    assert out_kernel.tolist() == expected
+    assert out_ref.tolist() == expected
+
+
+def test_rows_outside_the_labels_output_zero() -> None:
+    """A row is a resolved label row: the padding row 0, one past the last row
+    and UNBOUND_ROW have no label and give 0, as a negative row does; the
+    last row gives its own info."""
+    buf = _stamped_buf()
+    last = num_label_rows(buf) - 1
+    stamp_clean_chain(
+        cuda_buf=buf, ref_buf=buf, slot_indices=[last], tokens=[201], positions=[0]
+    )
+    out_kernel, out_ref = _run_per_row(
+        canary_buf=buf,
+        last_slot_indices=[0, last, last + 1, UNBOUND_ROW],
+        next_token_ids=[11, 12, 13, 14],
+    )
+    checker = CanaryInfoChecker(rid="r", sampling_params=_PARAMS, prompt_ids=[201])
+    expected = [[0], [to_signed_int64(checker.expected(12))], [0], [0]]
     assert out_kernel.tolist() == expected
     assert out_ref.tolist() == expected
 

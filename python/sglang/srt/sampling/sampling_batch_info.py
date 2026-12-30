@@ -148,7 +148,10 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
             top_ps=torch.ones(bs, dtype=torch.float32, device=device),
             top_ks=torch.ones(bs, dtype=torch.int32, device=device),
             min_ps=torch.zeros(bs, dtype=torch.float32, device=device),
-            facts=SamplingFacts.from_top_ks(1, 1, need_top_p=False, need_min_p=False),
+            facts=msgspec.structs.replace(
+                SamplingFacts.from_top_ks(1, 1, need_top_p=False, need_min_p=False),
+                sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
+            ),
         )
 
     @classmethod
@@ -203,24 +206,30 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
 
         `num_prefill_rows`: how many leading rows prefill; 0 unless the batch extends.
         """
-        grammars_list = [r.grammar for r in reqs]
-        grammars = grammars_list if any(grammars_list) else None
-
-        # Group the step's requests by custom logit processor.
         enable_custom_processor = get_exec().features.enable_custom_logit_processor
-        has_custom_logit_processor = any(
-            r.custom_logit_processor
-            and (
-                enable_custom_processor
-                or r.custom_logit_processor == UOCR_PAGE_GUARD_PROCESSOR
-            )
-            for r in reqs
-        )
+        grammars: Optional[List[Optional[BaseGrammarObject]]] = None
+        rows_by_processor: Dict[str, List[int]] = {}
+        has_custom_logit_processor = False
+        mask_rows: List[int] = []
+        capture_rows: List[int] = []
+        for i, r in enumerate(reqs):
+            if r.grammar is not None:
+                if grammars is None:
+                    grammars = [None] * len(reqs)
+                grammars[i] = r.grammar
+            proc = r.custom_logit_processor
+            if proc is not None:
+                rows_by_processor.setdefault(proc, []).append(i)
+                if proc and (
+                    enable_custom_processor or proc == UOCR_PAGE_GUARD_PROCESSOR
+                ):
+                    has_custom_logit_processor = True
+            if r.return_sampling_logprobs:
+                if r.return_sampling_mask:
+                    capture_rows.append(len(mask_rows))
+                mask_rows.append(i)
+
         if has_custom_logit_processor:
-            rows_by_processor: Dict[str, List[int]] = {}
-            for i, r in enumerate(reqs):
-                if r.custom_logit_processor is not None:
-                    rows_by_processor.setdefault(r.custom_logit_processor, []).append(i)
             custom_params = [r.sampling_params.custom_params for r in reqs]
             custom_logit_processors = [
                 ProcessorRows(
@@ -240,13 +249,9 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
             else None
         )
 
-        mask_rows = [i for i, r in enumerate(reqs) if r.return_sampling_logprobs]
         if mask_rows and not any(seed_and_commit_masks(reqs, num_prefill_rows)[1]):
             # Unfinished prompt chunks commit no token to describe.
             mask_rows = []
-        capture_rows = [
-            j for j, i in enumerate(mask_rows) if reqs[i].return_sampling_mask
-        ]
         if mask_rows:
             # One copy for both int64 lists.
             device_rows = async_h2d(
@@ -256,14 +261,13 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
             sampling_support_logprobs_capture_indices = (
                 device_rows[len(mask_rows) :] if capture_rows else None
             )
+            sampling_mask_top_ks = [
+                r.sampling_params.top_k if r.return_sampling_mask else 0 for r in reqs
+            ]
         else:
             sampling_mask_batch_indices = None
             sampling_support_logprobs_capture_indices = None
-        sampling_mask_top_ks = (
-            [r.sampling_params.top_k if r.return_sampling_mask else 0 for r in reqs]
-            if mask_rows
-            else None
-        )
+            sampling_mask_top_ks = None
 
         facts = msgspec.structs.replace(
             facts,

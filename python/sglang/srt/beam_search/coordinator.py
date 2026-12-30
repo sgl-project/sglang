@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
+    get_observability,
     get_parallel,
     get_schedule,
 )
@@ -187,6 +188,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             return "Beam search is not supported with encoder-decoder models."
         if self.tree_cache.supports_swa() or self.tree_cache.supports_mamba():
             return "Beam search is not supported with SWA/mamba hybrid caches."
+        if beam_width > 1 and get_observability().kv_canary != "none":
+            return (
+                "Beam search is not supported with --kv-canary "
+                "(member-row prefix ancestry is not tracked)."
+            )
 
         if req.session_id is not None or recv_req.session_params is not None:
             return "Beam search is not supported for session requests."
