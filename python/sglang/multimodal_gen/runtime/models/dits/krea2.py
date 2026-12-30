@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.attention.layer import build_varlen_mask_meta
+from sglang.multimodal_gen.runtime.layers.layernorm import USE_SAIL_TRITON_NORM
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -112,7 +113,12 @@ def norm_scale_shift(
     pass ``scale + 1``), kept off the checkpoint so the identity load is unaffected.
     """
     if x.is_cuda and x.shape[-1] % 256 == 0 and x.shape[-1] <= 8192:
-        from sglang.kernels.ops.diffusion import fused_norm_scale_shift
+        if USE_SAIL_TRITON_NORM:
+            from sglang.kernels.ops.diffusion import (
+                fused_norm_scale_shift_triton as fused_norm_scale_shift,
+            )
+        else:
+            from sglang.kernels.ops.diffusion import fused_norm_scale_shift
 
         return fused_norm_scale_shift(
             x.contiguous(),

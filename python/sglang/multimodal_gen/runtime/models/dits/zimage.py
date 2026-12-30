@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import
     get_request_skip_softmax_params,
 )
 from sglang.multimodal_gen.runtime.layers.layernorm import (
+    USE_SAIL_TRITON_NORM,
     apply_qk_norm,
     apply_qk_norm_with_optional_rope,
 )
@@ -672,6 +673,14 @@ class ZImageTransformerBlock(nn.Module):
             quant_config is None and norm_cls is ZImageRMSNorm
         )
 
+        self.use_triton_norm = (
+            USE_SAIL_TRITON_NORM
+            and self.enable_zimage_native_norm_fusion
+            and type(self) is ZImageTransformerBlock
+            and dim % 256 == 0
+            and dim <= 8192
+        )
+
         self.attention = ZImageAttention(
             dim=dim,
             num_heads=n_heads,
@@ -737,6 +746,18 @@ class ZImageTransformerBlock(nn.Module):
         )
 
     def _norm_tanh_mul_add(self, x, gate, residual, norm):
+        if self.use_triton_norm and x.is_cuda and x.numel():
+            from sglang.kernels.ops.diffusion import fused_norm_tanh_mul_add_triton
+
+            return fused_norm_tanh_mul_add_triton(
+                x.contiguous(),
+                norm.weight,
+                None,
+                gate.contiguous(),
+                residual.contiguous(),
+                "rms",
+                norm.variance_epsilon,
+            )
         return zimage_rmsnorm_tanh_mul_add(
             x, gate, residual, norm, self.enable_zimage_native_norm_fusion
         )
@@ -769,7 +790,9 @@ class ZImageTransformerBlock(nn.Module):
             scale_msa = 1.0 + scale_msa
 
             # Attention block (optionally fuse prior block's FFN residual into attn_norm1)
-            peer_partials = self.enable_zimage_native_norm_fusion
+            peer_partials = (
+                self.enable_zimage_native_norm_fusion and not self.use_triton_norm
+            )
             if pending_ffn is not None:
                 prev_ffn_out, prev_gate_mlp, prev_ffn_norm2 = pending_ffn
                 x, attn_in = zimage_rmsnorm_tanh_mul_add(
@@ -807,15 +830,39 @@ class ZImageTransformerBlock(nn.Module):
                 if peer_partials
                 else attn_hidden
             )
-            x, ffn_in = zimage_rmsnorm_tanh_mul_add(
-                attn_out,
-                gate_msa,
-                x,
-                self.attention_norm2,
-                peer_partials,
-                1.0 + scale_mlp,
-                self.ffn_norm1,
-            )
+            if (
+                self.use_triton_norm
+                and attn_out.is_cuda
+                and attn_out.numel()
+                and self.attention_norm2.variance_epsilon
+                == self.ffn_norm1.variance_epsilon
+            ):
+                from sglang.kernels.ops.diffusion import (
+                    fused_norm_tanh_mul_add_norm_scale_triton,
+                )
+
+                x, ffn_in = fused_norm_tanh_mul_add_norm_scale_triton(
+                    attn_out.contiguous(),
+                    self.attention_norm2.weight,
+                    None,
+                    gate_msa.contiguous(),
+                    x.contiguous(),
+                    self.ffn_norm1.weight,
+                    None,
+                    scale_mlp.contiguous(),
+                    "rms",
+                    self.attention_norm2.variance_epsilon,
+                )
+            else:
+                x, ffn_in = zimage_rmsnorm_tanh_mul_add(
+                    attn_out,
+                    gate_msa,
+                    x,
+                    self.attention_norm2,
+                    peer_partials,
+                    1.0 + scale_mlp,
+                    self.ffn_norm1,
+                )
 
             # FFN block
             if peer_partials:
@@ -1661,6 +1708,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             and all(
                 getattr(block, "modulation", False)
                 and getattr(block, "enable_zimage_native_norm_fusion", False)
+                and not block.use_triton_norm
                 and not block._forward_pre_hooks
                 and not block._forward_hooks
                 for block in blocks

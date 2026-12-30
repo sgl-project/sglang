@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str
+    SGLANG_DIFFUSION_NORM_BACKEND: str
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None
     SGLANG_DIFFUSION_CFG_GATE_STEP: float
@@ -408,6 +409,7 @@ _register_str("SGLANG_DIFFUSION_WAN_TEXT_PADDING", "max")
 # and run (CC 9.0, 10.0, 12.0, 12.1 with nvcc) and falls back to
 # comfy_kitchen; "jit" or "comfy_kitchen" forces one backend.
 _register_str("SGLANG_DIFFUSION_CONVROT_INT8_BACKEND", "auto")
+_register_str("SGLANG_DIFFUSION_NORM_BACKEND", "auto")
 # Path to a Parallel Decoding Distillation head stack (one fused output head
 # per denoise step, produced by fuse_minimax_h3_pdd_heads.py). Set only when serving a
 # PDD-distilled checkpoint; an ordinary run leaves the projection alone.

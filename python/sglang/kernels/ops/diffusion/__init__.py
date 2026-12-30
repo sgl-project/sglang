@@ -120,6 +120,10 @@ _EXPORTS: dict[str, str] = {
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
     "fused_scale_residual_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
     "fused_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
+    "fused_norm_scale_shift_triton": "norm.scale_residual_norm_triton",
+    "fused_gated_residual_norm_scale_shift_triton": "norm.scale_residual_norm_triton",
+    "fused_norm_tanh_mul_add_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
+    "fused_norm_tanh_mul_add_norm_scale_triton": "norm.norm_tanh_mul_add_norm_scale_triton",
     "fused_scale_residual_norm_scale_shift": "norm.scale_residual_norm_cutedsl",
     "fused_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "fused_scale_residual_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
@@ -523,6 +527,18 @@ register_op(
     target="sglang.kernels.kda_kernels.norm_scale_shift_jit:kda_norm_scale_shift",
 )
 _register("fused_norm_scale_shift", KernelBackend.CUTE_DSL, op="norm_scale_shift")
+for _op in (
+    "norm_scale_shift",
+    "gated_residual_norm_scale_shift",
+    "norm_tanh_mul_add",
+    "norm_tanh_mul_add_norm_scale",
+):
+    _register(
+        f"fused_{_op}_triton",
+        KernelBackend.TRITON,
+        frozenset({CapabilityRequirement.cuda(max_sm=(8, 9))}),
+        op=_op,
+    )
 _register(
     "flydsl_norm_scale_shift",
     KernelBackend.FLYDSL,
