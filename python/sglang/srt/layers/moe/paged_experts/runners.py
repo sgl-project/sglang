@@ -71,6 +71,9 @@ class RunnerContract:
     #: ``[tokens, hidden]`` sum over the wave's entries, and the executor adds the waves.
     combines: bool = False
 
+    def device_executor_cls(self) -> type | None:
+        return None
+
     def runner_config(self, moe_runner_config, num_slots: int):
         """The config to build the base runner with for ``num_slots`` slots, when it is not
         the shared one (``runner_config``: per-expert outputs); None keeps the shared one."""

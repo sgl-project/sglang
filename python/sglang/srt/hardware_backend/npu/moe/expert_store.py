@@ -259,10 +259,13 @@ class MemFabricPageIn:
         return self.descriptors is not None
 
     def decide_and_gather(self, args):
+        self.decide(args)
+        self._submit(*self.descriptors, self.device)
+
+    def decide(self, args):
         npu.paged_experts_decide(
             *args, gather=self.gather_args, descriptors=self.descriptors
         )
-        self._submit(*self.descriptors, self.device)
 
     def gather(self, src, dst, count):
         if self.descriptors is None:

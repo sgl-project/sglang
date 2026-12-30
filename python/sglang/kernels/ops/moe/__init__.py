@@ -27,6 +27,15 @@ for _op, _mod, _caps in (
     register_op(_op, KernelBackend.TRITON, _caps, module=_mod)
 del _op, _mod, _caps
 
+for _op in ("paged_experts_copy_table", "paged_experts_split", "paged_experts_restore"):
+    register_op(
+        f"moe.{_op}",
+        KernelBackend.TRITON,
+        frozenset({CapabilityRequirement.NPU}),
+        module="paged_experts_npu_gather",
+    )
+del _op
+
 register_op(
     "moe.clover_block_coreset",
     KernelBackend.TRITON,

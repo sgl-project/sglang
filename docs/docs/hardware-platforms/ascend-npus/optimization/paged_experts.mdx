@@ -64,6 +64,25 @@ is bounded by `K // top_k` because each routed entry needs a slot in the
 worst case. With K = 16 and `top_k = 4`, up to four requests fit, even if
 some requests select the same experts. Larger batches run eagerly.
 
+## Overlap resident expert computation with page-in
+
+Set `SGLANG_ENABLE_NPU_PAGED_EXPERTS_OVERLAP=1` to overlap same-layer transfers
+with computation on the device-planned path. The default is off.
+
+This option requires MemFabric, BF16 inputs and two unquantized ND weight
+tables (gate/up and down). Each expert row must be a nonempty multiple of
+16 KiB and smaller than 2 GiB. The number of routed entries, including
+padding, must be less than K to leave a safe padding slot. Other layouts,
+ACL fallback, pre-copy and multi-wave execution keep the standard path.
+
+The runner computes resident routes while copying the missing weights.
+Missing routes can start gate/up as soon as that table arrives. Only the
+down projection waits for the second table. The runner combines both groups
+once in the original top-k order.
+
+Both groups run even when all experts are resident. Compare with the default
+on your workload before enabling this option, especially at high hit rates.
+
 ## Supported configurations and limitations
 
 | Setting | Ascend behavior |

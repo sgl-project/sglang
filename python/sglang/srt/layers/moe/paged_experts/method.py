@@ -381,7 +381,8 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             residency = None
         self.store.bind(layer, device_planned=residency is not None)
         if residency is not None:
-            self.device_executor = DeviceExecutor(
+            executor_cls = self.contract.device_executor_cls() or DeviceExecutor
+            self.device_executor = executor_cls(
                 base_method=self.format.runner_method(self.base_method),
                 store=self.store,
                 residency=residency,

@@ -136,6 +136,7 @@ class AscendRunnerInput(RunnerInput):
     expert_tokens: Optional[torch.Tensor]
     group_list_type: int  # 0 or 1 (passed to NPU ops)
     mega_moe: Optional[_MegaMoEState] = None
+    w2_transfer: Optional[torch.Stream] = None
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -428,6 +429,8 @@ class AscendRunnerCore(MoeRunnerCore):
                 )
 
         # --- w2 (down) projection ---
+        if runner_input.w2_transfer is not None:
+            torch.npu.current_stream().wait_stream(runner_input.w2_transfer)
         hidden_states = self.config.layer.w2_kernel.apply(
             quant_info,
             hidden_states,
