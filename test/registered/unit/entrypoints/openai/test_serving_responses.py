@@ -90,7 +90,6 @@ def test_glm45_skipped_think_response_and_stream(constrained):
     output = serving._make_response_output_items(
         request,
         "answer",
-        serving.tokenizer_manager.tokenizer,
         require_reasoning=True,
         finish_reason=terminal["meta_info"]["finish_reason"],
     )
