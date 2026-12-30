@@ -394,6 +394,7 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         self.input_quant_spec = input_quant_spec
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.dequantization_config = dequantization_config
+        self.dequantize_to_bf16 = _dequant_linear_to_bf16
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -414,7 +415,7 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
             assert layer.weight.dtype == torch.uint8
             assert layer.weight_scale.dtype == torch.uint8
 
-        if _dequant_linear_to_bf16:
+        if self.dequantize_to_bf16:
             w_bf16 = _dequant_mxfp4_to_bf16(layer.weight.data, layer.weight_scale.data)
             layer.weight = torch.nn.Parameter(w_bf16, requires_grad=False)
             # FP4 block scales are folded into the bf16 weight; drop them.
@@ -864,11 +865,6 @@ class QuarkW4A4MXFP4(QuarkLinearScheme):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # bf16 fallback: FP4 weights were dequantized to bf16 at load time
-        # because this HW cannot run the fp4 GEMM. Run a plain bf16 linear.
-        # (The fused tuple-input paths below are only used by MLA attention
-        # projections, which are excluded from quantization for this checkpoint,
-        # so a plain-tensor activation is what reaches here.)
         if getattr(layer, "dequantized_bf16", False):
             if isinstance(x, tuple):
                 x = x[0]
