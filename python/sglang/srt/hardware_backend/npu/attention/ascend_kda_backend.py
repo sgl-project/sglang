@@ -1,3 +1,4 @@
+import inspect
 from copy import copy
 from dataclasses import dataclass
 from itertools import accumulate
@@ -19,6 +20,43 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+def _check_fused_kda_gate_supports_lower_bound() -> bool:
+    try:
+        return "lower_bound" in inspect.signature(fused_kda_gate).parameters
+    except (TypeError, ValueError):
+        return True
+
+
+_FUSED_KDA_GATE_SUPPORTS_LOWER_BOUND = _check_fused_kda_gate_supports_lower_bound()
+
+
+def _trim_kda_token_padding(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    logical_num_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if logical_num_tokens < mixed_qkv.shape[0]:
+        return (
+            mixed_qkv[:logical_num_tokens],
+            a[:logical_num_tokens],
+            b[:logical_num_tokens],
+        )
+    return mixed_qkv, a, b
+
+
+def _restore_kda_token_padding(
+    core_attn_out: torch.Tensor,
+    logical_num_tokens: int,
+    physical_num_tokens: int,
+) -> torch.Tensor:
+    if logical_num_tokens >= physical_num_tokens:
+        return core_attn_out
+    pad_shape = (physical_num_tokens - logical_num_tokens, *core_attn_out.shape[1:])
+    pad = core_attn_out.new_zeros(pad_shape)
+    return torch.cat([core_attn_out, pad], dim=0)
 
 
 @dataclass
@@ -197,6 +235,11 @@ class _AscendKDAExtendKernel:
             # The baseline expects preactivated gates and normalized Q/K.
             if g.ndim == 3:
                 g = g.unflatten(-1, (-1, k.shape[-1]))
+            if lower_bound is not None and not _FUSED_KDA_GATE_SUPPORTS_LOWER_BOUND:
+                raise NotImplementedError(
+                    "sgl_kernel_npu fused_kda_gate does not support lower_bound "
+                    f"(got {lower_bound}) required by safe_gate models such as Ling-3.1-flash."
+                )
             g = fused_kda_gate(
                 g.flatten(-2).contiguous(),
                 A_log,
@@ -314,11 +357,13 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         while inputs/conv_states are BF16, so the cached FP32 transpose is
         cast to the caller's dtype here.
         """
-        w = getattr(layer, "_conv_weights_t", None)
-        if w is None:
+        src_ver = getattr(layer.conv_weights, "_version", 0)
+        src_key = (layer.conv_weights.data_ptr(), src_ver, dtype)
+        if getattr(layer, "_conv_weights_t_key", None) != src_key:
             w = layer.conv_weights.transpose(0, 1).contiguous().to(dtype)
             layer._conv_weights_t = w
-        return w
+            layer._conv_weights_t_key = src_key
+        return layer._conv_weights_t
 
     def forward_decode(
         self,
@@ -431,6 +476,12 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
         has_initial_state = forward_batch.extend_prefix_lens > 0
 
+        physical_num_tokens = mixed_qkv.shape[0]
+        logical_num_tokens = getattr(self.forward_metadata, "logical_num_tokens", None)
+        if logical_num_tokens is None:
+            logical_num_tokens = int(query_start_loc[-1])
+        mixed_qkv, a, b = _trim_kda_token_padding(mixed_qkv, a, b, logical_num_tokens)
+
         if self.forward_metadata.has_mamba_track_mask:
             mixed_qkv_to_track = mixed_qkv[self.forward_metadata.track_conv_indices]
             conv_states[self.forward_metadata.conv_states_mask_indices] = (
@@ -507,7 +558,9 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         if track_ssm:
             core_attn_out, h = core_attn_out
             self._track_mamba_state_extend(forward_batch, h, ssm_states, tracking)
-        return core_attn_out
+        return _restore_kda_token_padding(
+            core_attn_out, logical_num_tokens, physical_num_tokens
+        )
 
     def _forward_target_verify(
         self,

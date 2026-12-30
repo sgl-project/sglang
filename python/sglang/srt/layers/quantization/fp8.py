@@ -32,7 +32,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -522,6 +522,20 @@ class Fp8Config(QuantizationConfig):
 
                 return NPUMXFP8LinearMethod(self)
             if (
+                is_npu_arch22()
+                and not is_npu_arch35()
+                and self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and not getattr(self, "is_fp4_experts", False)
+                and self.weight_block_size == [128, 128]
+                and envs.SGLANG_NPU_BLOCK_FP8_DEQUANT_BF16.get()
+            ):
+                from sglang.srt.hardware_backend.npu.quantization.arch22_block_fp8 import (
+                    NPUArch22BlockFp8LinearMethod,
+                )
+
+                return NPUArch22BlockFp8LinearMethod(self)
+            if (
                 _is_xpu
                 and not self.is_checkpoint_fp8_serialized
                 and not self.use_mxfp8
@@ -561,6 +575,20 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUBlockFp8MoEMethod(self)
+
+            if (
+                is_npu_arch22()
+                and not is_npu_arch35()
+                and self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and not getattr(self, "is_fp4_experts", False)
+                and self.weight_block_size is not None
+            ):
+                from sglang.srt.hardware_backend.npu.quantization.arch22_block_fp8 import (
+                    NPUArch22BlockFp8MoEMethod,
+                )
+
+                return NPUArch22BlockFp8MoEMethod(self)
 
             if (
                 _is_xpu

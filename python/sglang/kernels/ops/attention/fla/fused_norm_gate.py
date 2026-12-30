@@ -4,12 +4,14 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.srt.environ import envs
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cpu,
@@ -19,6 +21,45 @@ from sglang.srt.utils import (
 
 _is_npu = is_npu()
 _use_cpu = is_cpu() and cpu_has_amx_support()
+_disable_npu_triton_norm_gate = (
+    _is_npu and envs.SGLANG_DISABLE_TRITON_NORM_GATE.get()
+)
+
+
+def _rms_norm_gated_torch(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    activation: str,
+    eps: float,
+    residual: torch.Tensor | None = None,
+    prenorm: bool = False,
+    residual_in_fp32: bool = False,
+):
+    x_fp32 = x.float()
+    if residual is not None:
+        x_fp32 = x_fp32 + residual.float()
+    residual_out = x_fp32.to(
+        residual.dtype
+        if residual is not None
+        else (torch.float32 if residual_in_fp32 else x.dtype)
+    )
+    var = x_fp32.pow(2).mean(dim=-1, keepdim=True)
+    y = x_fp32 * torch.rsqrt(var + eps)
+    if weight is not None:
+        y = y * weight.float()
+    if bias is not None:
+        y = y + bias.float()
+    g_fp32 = g.float()
+    if activation in ("swish", "silu"):
+        y = y * F.silu(g_fp32)
+    elif activation == "sigmoid":
+        y = y * torch.sigmoid(g_fp32)
+    else:
+        raise ValueError(f"Unsupported activation: {activation}")
+    y = y.to(x.dtype)
+    return (y, residual_out) if prenorm else y
 
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
@@ -465,6 +506,18 @@ class FusedRMSNormGated(nn.Module):
                 x_2d, self.weight, g_2d, self.eps, self.activation
             )
             return out.reshape(x_shape_og)
+        elif _disable_npu_triton_norm_gate:
+            return _rms_norm_gated_torch(
+                x,
+                g,
+                self.weight,
+                self.bias,
+                self.activation,
+                self.eps,
+                residual=residual,
+                prenorm=prenorm,
+                residual_in_fp32=residual_in_fp32,
+            )
         else:
             return rms_norm_gated(
                 x,
