@@ -718,6 +718,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         self._need_mamba_verify_commit = False
+        self._commit_attention_state = None
+        self._commit_after_verify = self._commit_target_mamba_states_after_verify
 
         self._observers = DsparkStepObservers(
             planner=self._verify_planner,
@@ -926,6 +928,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "DSpark prefill target-hidden projection runs before "
                 "sequence-parallel gather."
             )
+        verify_backend = self.model_runner.attn_backend.resolve(
+            ForwardMode.TARGET_VERIFY
+        )
+        self._commit_attention_state = verify_backend.commit_verify_state
+        self._commit_after_verify = (
+            self._commit_target_states_after_verify
+            if self._commit_attention_state is not None
+            else self._commit_target_mamba_states_after_verify
+        )
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -1714,7 +1725,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else:
                 on_publish(accept.new_seq_lens)
 
-        self._commit_target_mamba_states_after_verify(
+        self._commit_after_verify(
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
@@ -1910,6 +1921,27 @@ class DSparkWorkerV2(BaseSpecWorker):
                 aligns,
             )
         return ShardVerify(processor=processor, row_align=aligns[parallel.tp_rank])
+
+    def _commit_target_states_after_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        seq_lens_pre_verify: torch.Tensor,
+        seq_lens_post_verify: torch.Tensor,
+        accept_lens: torch.Tensor,
+    ) -> None:
+        self._commit_target_mamba_states_after_verify(
+            batch=batch,
+            seq_lens_pre_verify=seq_lens_pre_verify,
+            seq_lens_post_verify=seq_lens_post_verify,
+            accept_lens=accept_lens,
+        )
+        # Keep both commits on the scheduler stream, including attention-only models.
+        self._commit_attention_state(
+            req_pool_indices=batch.req_pool_indices,
+            prefix_lens=seq_lens_pre_verify,
+            commit_lens=accept_lens,
+        )
 
     def _commit_target_mamba_states_after_verify(
         self,
