@@ -57,6 +57,7 @@ from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
     all_reduce_attn_tp_cp,
+    all_reduce_flags,
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
@@ -1092,15 +1093,41 @@ class PrefillBootstrapQueue:
 
         bootstrap_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
         now = time.perf_counter()
+        timeout_flags = [
+            int(
+                0
+                < req.time_stats.prefill_bootstrap_queue_entry_time
+                and now - req.time_stats.prefill_bootstrap_queue_entry_time
+                > bootstrap_timeout
+            )
+            for req in queue
+        ]
+        if self.pp_size > 1:
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.scheduler.pp_group.cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+        else:
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.scheduler.attn_tp_cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.scheduler.attn_cp_cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
 
-        for req, poll in zip(queue, polls):
+        for i, (req, poll) in enumerate(zip(queue, polls)):
             if poll == KVPoll.Failed:
                 self.scheduler.handle_bootstrap_failure(req)
             elif poll == KVPoll.Bootstrapping:
-                entry_time = req.time_stats.prefill_bootstrap_queue_entry_time
-                if entry_time > 0 and now - entry_time > bootstrap_timeout:
+                if timeout_flags[i]:
+                    elapsed = now - req.time_stats.prefill_bootstrap_queue_entry_time
                     error_message = (
-                        f"Prefill bootstrap timed out after {now - entry_time:.1f}s "
+                        f"Prefill bootstrap timed out after {elapsed:.1f}s "
                         f"for request rank={self.tp_rank} "
                         f"{req.rid=} {req.bootstrap_room=}"
                     )
@@ -2126,6 +2153,32 @@ class SchedulerDisaggregationPrefillMixin:
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         transfer_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
         now = time.perf_counter()
+        timeout_flags = [
+            int(
+                poll in (KVPoll.WaitingForInput, KVPoll.Transferring)
+                and 0 < req.time_stats.prefill_transfer_queue_entry_time
+                and now - req.time_stats.prefill_transfer_queue_entry_time
+                > transfer_timeout
+            )
+            for req, poll in zip(transfer_queue, polls)
+        ]
+        if parallel.pp_size > 1:
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.pp_group.cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+        else:
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.attn_tp_cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.attn_cp_cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
             if (
                 req.pending_bootstrap
@@ -2182,8 +2235,8 @@ class SchedulerDisaggregationPrefillMixin:
                 continue
 
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
-                entry_time = req.time_stats.prefill_transfer_queue_entry_time
-                if entry_time > 0 and now - entry_time > transfer_timeout:
+                if timeout_flags[i]:
+                    entry_time = req.time_stats.prefill_transfer_queue_entry_time
                     error_message = (
                         f"Prefill transfer timed out after {now - entry_time:.1f}s "
                         f"(state={poll}) for request rank={get_parallel().tp_rank} "

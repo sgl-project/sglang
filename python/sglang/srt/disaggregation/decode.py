@@ -1340,18 +1340,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         bootstrap_timeout = envs.SGLANG_DISAGGREGATION_TRANSFER_TIMEOUT.get()
         now = time.perf_counter()
+        queue = list(self.queue.items())
+        timeout_flags = [
+            int(
+                0 < decode_req.req.time_stats.decode_prealloc_queue_entry_time
+                and now - decode_req.req.time_stats.decode_prealloc_queue_entry_time
+                > bootstrap_timeout
+            )
+            for decode_req in queue
+        ]
+        if self.pp_size > 1:
+            timeout_flags = all_reduce_flags(
+                timeout_flags,
+                self.scheduler.pp_group.cpu_group,
+                op=dist.ReduceOp.MAX,
+            )
+        else:
+            timeout_flags = all_reduce_flags(
+                timeout_flags, self.gloo_group, op=dist.ReduceOp.MAX
+            )
 
-        for decode_req, poll in zip(self.queue.items(), polls):
+        for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if poll is None:
                 continue
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
             if poll == KVPoll.Bootstrapping:
-                entry_time = (
-                    decode_req.req.time_stats.decode_prealloc_queue_entry_time
-                )
-                if entry_time > 0 and now - entry_time > bootstrap_timeout:
+                if timeout_flags[i]:
                     error_message = (
                         f"Decode prealloc timeout for request rank={self.tp_rank} "
                         f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
