@@ -31,9 +31,15 @@ def gqa_video_attention(
     with torch.cuda.device(q.device):
         current = torch.cuda.current_stream(q.device)
         aux = get_stream(f"ssa2_context_{q.device.index}")
+        # During capture, record_stream would pin each layer's QKV and
+        # context until the graph ends. The dedicated context stream waits
+        # for the previous merge before reusing its buffers. The main stream
+        # joins it below before releasing this layer's inputs.
+        capturing = torch.cuda.is_current_stream_capturing()
         aux.wait_stream(current)
-        for tensor in (q, k, v, sinks):
-            tensor.record_stream(aux)
+        if not capturing:
+            for tensor in (q, k, v, sinks):
+                tensor.record_stream(aux)
         with torch.cuda.stream(aux):
             tail, tail_lse = dense.forward(
                 q[None, n:], k[None], v[None], return_softmax_lse=True
@@ -61,8 +67,9 @@ def gqa_video_attention(
             selected, selected_lse, centering = _selected(plan)
             if i == 0:
                 current.wait_stream(aux)
-                for tensor in (tail, ctx, ctx_lse):
-                    tensor.record_stream(current)
+                if not capturing:
+                    for tensor in (tail, ctx, ctx_lse):
+                        tensor.record_stream(current)
             ssa2_merge(
                 selected,
                 selected_lse,

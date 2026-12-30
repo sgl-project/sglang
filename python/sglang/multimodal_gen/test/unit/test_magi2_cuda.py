@@ -497,13 +497,13 @@ class TestMagi2BaseSSA2(CustomTestCase):
         version = 3 if torch.cuda.get_device_capability() == (9, 0) else 4
         attn.sinks.copy_(sinks)
 
-        def attend():
+        def attend(query):
             return attn._attend(
-                q[None], k[None], v[None], valid, ssa2_partition=partition
+                query[None], k[None], v[None], valid, ssa2_partition=partition
             )
 
         with mock.patch.object(flash_attn, "fa_ver", version):
-            actual = attend()
+            actual = attend(q)
 
         self.assertEqual(actual.shape, (1, total, num_heads, head_dim))
         self.assertEqual(actual.dtype, torch.bfloat16)
@@ -526,17 +526,22 @@ class TestMagi2BaseSSA2(CustomTestCase):
             torch.cuda.stream(stream),
             mock.patch.object(flash_attn, "fa_ver", version),
         ):
-            attend()
+            # Stack two layers to exercise reuse of the auxiliary stream's
+            # context storage after the previous layer has merged its output.
+            def two_layers():
+                return attend(attend(q)[0])
+
+            expected = two_layers()
             with torch.cuda.graph(graph, stream=stream):
-                replayed = attend()
+                replayed = two_layers()
             graph.replay()
-            self.assertTrue(torch.equal(replayed, actual))
+            self.assertTrue(torch.equal(replayed, expected))
             for tensor in (q, k, v):
                 tensor[:valid].normal_(std=0.6, generator=gen)
-            expected = attend()
+            updated = two_layers()
             graph.replay()
-            self.assertFalse(torch.equal(actual, expected))
-            self.assertTrue(torch.equal(replayed, expected))
+            self.assertFalse(torch.equal(expected, updated))
+            self.assertTrue(torch.equal(replayed, updated))
 
 
 if __name__ == "__main__":
