@@ -48,8 +48,8 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
-    allocate_distinct_stream,
     copy_pp_prefill_result_to_host,
+    create_pp_comm_stream,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
     pp_output_rows_to_host,
@@ -615,15 +615,17 @@ class SchedulerPPMixin:
     ) -> Tuple[None, GenerationBatchResult, torch.Event]:
         """This stage's own result for a micro-batch off the output ring."""
         if not self.pp_group.is_last_rank:
-            # The last stage owns the draft state decode needs.
-            batch.spec_info = None
             return self._pp_make_skip_output_result(batch, mb_metadata)
         ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
         with self.copy_stream_ctx:
             self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
-            batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
+            copy_pp_prefill_result_to_host(
+                batch_result,
+                copy_draft=self._pp_prefill_draft_async_d2h
+                and any(req is not batch.chunked_req for req in batch.reqs),
+            )
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
@@ -738,6 +740,7 @@ class SchedulerPPMixin:
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
                     self.signal_prefill_start_decode_readiness(batch)
+                    self.pace_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
@@ -1192,20 +1195,18 @@ class SchedulerPPMixin:
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
-        if (
-            self.pp_comm_stream is None
-            and envs.SGLANG_PP_COMM_OVERLAP.get()
-            and torch.cuda.is_available()
-            and str(self.device).startswith("cuda")
-        ):
-            self.pp_comm_stream = allocate_distinct_stream(
-                self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
+        if self.pp_comm_stream is None and envs.SGLANG_PP_COMM_OVERLAP.get():
+            self.pp_comm_stream = create_pp_comm_stream(
+                device=self.device,
+                device_module=self.device_module,
+                avoid_streams=(
+                    self.schedule_stream,
+                    self.forward_stream,
+                    self.copy_stream,
+                ),
             )
-            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
-            logger.info(
-                "PP tensor communication overlap enabled on a dedicated CUDA stream"
-            )
+            if self.pp_comm_stream is not None:
+                self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
@@ -1792,6 +1793,9 @@ class SchedulerPPMixin:
         batch: ScheduleBatch,
         mb_metadata: Optional[PPBatchMetadata],
     ):
+        # A skipped result carries no draft. Drop the last stage's local
+        # proposal too so PD prefill sees the same draft on batch and result.
+        batch.spec_info = None
         # On the host: read back from the device, it would wait for the schedule
         # stream, which follows the newest forward.
         placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64)
