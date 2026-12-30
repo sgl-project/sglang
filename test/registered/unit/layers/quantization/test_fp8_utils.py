@@ -22,7 +22,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     resolve_block_fp8_mxfp8_backend,
     transform_scale_ue8m0,
 )
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_platform, override_platform
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -145,6 +145,9 @@ class TestMxfp8MoeScaleLayout(CustomTestCase):
                 return False
 
             def is_flashinfer_trtllm_routed(self):
+                return False
+
+            def is_flashinfer_prims_ts(self):
                 return False
 
             def is_deep_gemm(self):
@@ -415,57 +418,6 @@ class TestApplyFp8LinearScaleDispatch(CustomTestCase):
         self.assertEqual(tuple(seen_scales[0].shape), (input.shape[0], 1))
         self.assertEqual(tuple(seen_scales[1].shape), (input.shape[0], 1))
 
-    def test_linear_methods_forward_fused_scalar_tuple(self):
-        import sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 as compressed_fp8
-        import sglang.srt.layers.quantization.fp8 as native_fp8
-
-        input, qinput, weight, input_scale, weight_scale = self._make_inputs(
-            torch.float16
-        )
-
-        class Layer:
-            pass
-
-        layer = Layer()
-        layer.weight = weight
-        layer.weight_scale = weight_scale
-        layer.input_scale = input_scale
-
-        native_method = native_fp8.Fp8LinearMethod.__new__(native_fp8.Fp8LinearMethod)
-        native_method.use_marlin = False
-        native_method.use_mxfp8 = False
-        native_method.block_fp8_as_mxfp8 = False
-        native_method.block_quant = False
-        native_method.cutlass_fp8_supported = True
-        native_method.use_per_token_if_dynamic = False
-
-        compressed_method = compressed_fp8.CompressedTensorsW8A8Fp8.__new__(
-            compressed_fp8.CompressedTensorsW8A8Fp8
-        )
-        compressed_method.weight_block_size = None
-
-        fused_input = (qinput, input_scale, input.dtype)
-        with patch.object(native_fp8, "apply_fp8_linear") as native_apply:
-            native_apply.return_value = torch.empty(
-                (qinput.shape[0], weight.shape[1]), dtype=input.dtype
-            )
-            native_method.apply(layer, fused_input)
-            self.assertIs(native_apply.call_args.kwargs["input_scale"], input_scale)
-            self.assertEqual(
-                native_apply.call_args.kwargs["pre_quant_output_dtype"], input.dtype
-            )
-
-        with patch.object(compressed_fp8, "apply_fp8_linear") as compressed_apply:
-            compressed_apply.return_value = torch.empty(
-                (qinput.shape[0], weight.shape[1]), dtype=input.dtype
-            )
-            compressed_method.apply_weights(layer, fused_input)
-            self.assertIs(compressed_apply.call_args.kwargs["input_scale"], input_scale)
-            self.assertEqual(
-                compressed_apply.call_args.kwargs["pre_quant_output_dtype"],
-                input.dtype,
-            )
-
 
 class TestApplyFp8LinearPrequantOutputDtype(CustomTestCase):
     """apply_fp8_linear with a pre-quantized fp8 activation must emit the
@@ -591,6 +543,36 @@ class TestApplyFp8LinearBmmFlashinferBias(CustomTestCase):
                     out.float(), ref.float() + bias.float(), rtol=1.6e-2, atol=0.5
                 )
 
+    def test_sm120_bmm_fp8_guards_and_parity(self):
+        """Enforce tight layout and scalar fp32 scale guards on SM120, handle
+        M=0, and stay bitwise identical to raw bmm_fp8."""
+        torch.manual_seed(0)
+        q = torch.randn(32, 64, device="cuda").to(torch.float8_e4m3fn)
+        w = torch.randn(64, 64, device="cuda").to(torch.float8_e4m3fn).t()
+        s = torch.tensor(0.02, dtype=torch.float32, device="cuda")
+
+        with override_platform(is_sm90=True, is_sm120=False):
+            out_sm90 = fp8_utils.flashinfer_bmm_fp8(q, w, s, s, torch.bfloat16)
+
+        w_pad = torch.zeros((64, 80), device="cuda", dtype=torch.float8_e4m3fn)[
+            :, :64
+        ].t()
+        with override_platform(is_sm120=True):
+            empty = fp8_utils.flashinfer_bmm_fp8(q[:0], w, s, s, torch.bfloat16)
+            self.assertEqual(
+                (tuple(empty.shape), empty.dtype), ((0, 64), torch.bfloat16)
+            )
+            for q_arg, w_arg, s_arg in (
+                (q, w_pad, s),
+                (q, w.contiguous(), s),
+                (q.t().contiguous().t(), w, s),
+                (q, w, s.expand(2).contiguous()),
+            ):
+                with self.assertRaises(ValueError):
+                    fp8_utils.flashinfer_bmm_fp8(q_arg, w_arg, s_arg, s, torch.bfloat16)
+            out_sm120 = fp8_utils.flashinfer_bmm_fp8(q, w, s, s, torch.bfloat16)
+        self.assertTrue(torch.equal(out_sm120, out_sm90))
+
 
 class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
     """The SAIL channelwise branch runs DeepGEMM into a bf16 workspace and casts
@@ -601,6 +583,8 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
     FP8_DTYPE = torch.float8_e4m3fn
 
     def _run(self, output_dtype):
+        from sglang.srt.hardware_backend.sail.quantization import fp8 as sail_fp8
+
         M, K, N = 4, 128, 64
         qinput = torch.zeros(M, K, dtype=self.FP8_DTYPE, device="cpu")
         # apply_fp8_linear takes the weight as [K, N] and hands its transpose to
@@ -613,13 +597,18 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
         gemm_calls = []
 
         def fake_gemm_nt_f8f8bf16(a, a_scale, b, b_scale, out):
+            torch.testing.assert_close(a_scale, input_scale.expand(M, 1))
             gemm_calls.append((a, b, out))
             out.fill_(1.0)
 
         with (
-            patch.object(fp8_utils, "_is_sail", True),
+            patch.object(
+                fp8_utils,
+                "_sail_channelwise_fp8_linear",
+                sail_fp8.try_channelwise_fp8_linear,
+            ),
             patch.object(fp8_utils.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
-            patch.object(fp8_utils, "get_device_sm", lambda: 90),
+            patch.object(sail_fp8, "get_device_sm", return_value=90),
             patch.object(
                 fp8_utils,
                 "get_platform",

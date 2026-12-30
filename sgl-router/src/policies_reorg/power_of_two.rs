@@ -5,22 +5,25 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::future::BoxFuture;
+use rand::seq::index::sample;
 use rand::Rng;
 
-use crate::state::load_monitor::engine_ranking::{compare_decode_engines, compare_prefill_engines};
+use crate::config::DEFAULT_MIN_LOAD_CHOICES;
+use crate::state::load_monitor::engine_ranking::CandidateLoads;
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
 use crate::workers::Worker;
 
 use super::admission::{partition_admitted, AdmissionLimits, EngineAdmission};
 use super::{Pick, PickError, PickRequest, Policy, Stage};
 
-/// Samples two distinct admitted engines and selects the better-ranked one for
-/// its stage. Engines that fail admission are never sampled, so the pick fails
-/// only when no engine is admitted.
+/// Samples `choices` (default 2) distinct admitted engines and selects the
+/// better-ranked one for its stage. Engines that fail admission are never
+/// sampled, so the pick fails only when no engine is admitted.
 #[derive(Debug)]
 pub struct PowerOfTwoPolicy {
     /// Shared application state; snapshots are local to each pick.
     engine_load: Arc<EngineReportedLoadTable>,
+    choices: usize,
     pub admission: Arc<dyn EngineAdmission>,
 }
 
@@ -28,8 +31,16 @@ impl PowerOfTwoPolicy {
     pub fn new(engine_load: Arc<EngineReportedLoadTable>) -> Self {
         Self {
             engine_load,
+            choices: DEFAULT_MIN_LOAD_CHOICES,
             admission: Arc::new(AdmissionLimits::default()),
         }
+    }
+
+    /// Sets the sample size (clamped to at least 1); values `>= admitted.len()`
+    /// scan every admitted engine from a random offset for the exact minimum.
+    pub fn with_choices(mut self, choices: usize) -> Self {
+        self.choices = choices.max(1);
+        self
     }
 }
 
@@ -52,19 +63,33 @@ impl Policy for PowerOfTwoPolicy {
                 [engine] => Arc::clone(engine),
                 _ => {
                     let mut rng = rand::thread_rng();
-                    let i = rng.gen_range(0..admitted.len());
-                    let mut j = rng.gen_range(0..admitted.len() - 1);
-                    if j >= i {
-                        j += 1;
-                    }
-                    let (left, right) = (&admitted[i], &admitted[j]);
-                    let ordering = match request.stage {
-                        Stage::Plain | Stage::Prefill => {
-                            compare_prefill_engines(left, right, Some(&load))
-                        }
-                        Stage::Decode => compare_decode_engines(left, right, Some(&load)),
+                    let len = admitted.len();
+                    let choices = self.choices.max(1);
+                    let drawn: Vec<usize> = if choices >= len {
+                        let start = rng.gen_range(0..len);
+                        (0..len).map(|offset| (start + offset) % len).collect()
+                    } else if choices == 1 {
+                        vec![rng.gen_range(0..len)]
+                    } else {
+                        sample(&mut rng, len, choices).into_vec()
                     };
-                    Arc::clone(if ordering.is_gt() { right } else { left })
+                    // One CandidateLoads view keeps comparisons transitive when a sampled engine is stale.
+                    let sample_loads =
+                        CandidateLoads::new(Some(&load), drawn.iter().map(|&idx| &admitted[idx]));
+                    let mut best = &admitted[drawn[0]];
+                    for &idx in &drawn[1..] {
+                        let candidate = &admitted[idx];
+                        let ordering = match request.stage {
+                            Stage::Plain | Stage::Prefill => {
+                                sample_loads.compare_prefill_engines(best, candidate)
+                            }
+                            Stage::Decode => sample_loads.compare_decode_engines(best, candidate),
+                        };
+                        if ordering.is_gt() {
+                            best = candidate;
+                        }
+                    }
+                    Arc::clone(best)
                 }
             };
             Ok(Pick {

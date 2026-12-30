@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_model
+from sglang.srt.runtime_context import get_exec, get_model, get_spec
 
 if TYPE_CHECKING:
     import torch
@@ -16,6 +16,30 @@ if TYPE_CHECKING:
 
 def pp_spec_stable_rows_enabled() -> bool:
     return envs.SGLANG_ENABLE_PP_SPEC.get()
+
+
+def kda_replayssm_verify_commits_in_place(draft_token_num: int) -> bool:
+    """Whether the verify updates `temporal` in place instead of writing the ring.
+
+    A one-token chain verify always accepts its token, so it runs as a decode
+    step and the commit can skip the fold. DSPARK and DFLASH commit through
+    ``update_mamba_state_after_mtp_verify``, which always folds, so the in-place
+    path is limited to EAGLE-family workers. NGRAM, UNO and STANDALONE also
+    commit through ``commit_mamba_states_after_verify``, but this predicate
+    keeps them on the fold path. Elastic EP also keeps the ring: a rank-fault
+    rebalance re-runs the forward, and the replay would read the `temporal` the
+    first pass already advanced, applying the root token twice. The KDA backend
+    and the commit must both call this.
+    """
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    return (
+        draft_token_num == 1
+        and get_exec().moe.elastic_ep_backend is None
+        and SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_eagle()
+    )
 
 
 class LinearAttnKernelBackend(Enum):
@@ -29,6 +53,7 @@ class LinearAttnKernelBackend(Enum):
     PTX_KDA = "ptx_kda"
     HELION = "helion"
     INTEL_XPU = "intel_xpu"
+    INTEL_AMX = "intel_amx"
     AITER = "aiter"
     CUSTOM = "custom"
 
@@ -65,6 +90,9 @@ class LinearAttnKernelBackend(Enum):
 
     def is_intel_xpu(self):
         return self == LinearAttnKernelBackend.INTEL_XPU
+
+    def is_intel_amx(self):
+        return self == LinearAttnKernelBackend.INTEL_AMX
 
     def is_aiter(self):
         return self == LinearAttnKernelBackend.AITER

@@ -41,11 +41,11 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
 
     def __init__(
         self,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         device: torch.device,
         server_args: ServerArgs,
     ):
-        super().__init__(max_loras_per_batch, device)
+        super().__init__(max_device_loras, device)
         self.max_chunk_size = get_lora().max_lora_chunk_size
 
     def run_lora_a_embedding(
@@ -235,8 +235,8 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
                 seg_indptr=torch.zeros(max_num_segments + 1, dtype=torch.int32),
                 weight_indices=torch.zeros(max_num_segments, dtype=torch.int32),
                 permutation=torch.zeros(max_num_tokens, dtype=torch.int32),
-                lora_ranks=torch.zeros(self.max_loras_per_batch, dtype=torch.int32),
-                scalings=torch.zeros(self.max_loras_per_batch, dtype=torch.float),
+                lora_ranks=torch.zeros(self.max_device_loras, dtype=torch.int32),
+                scalings=torch.zeros(self.max_device_loras, dtype=torch.float),
                 num_segments=None,  # Set per batch
                 max_len=None,  # Not used in CSGMV backend
                 req_seg_indptr=torch.zeros(max_bs_in_cuda_graph + 1, dtype=torch.int32),
@@ -251,7 +251,7 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
         chunk_top = self._determine_chunk_size_for_tokens(max_num_tokens)
         max_num_segments = (
             max((max_num_tokens + chunk_top - 1) // chunk_top, 16)
-            + self.max_loras_per_batch
+            + self.max_device_loras
         )
         max_bs = max_num_tokens if max_num_requests is None else max_num_requests
         with torch.device(self.device):
@@ -262,8 +262,8 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
                 seg_indptr=torch.zeros(max_num_segments + 1, dtype=torch.int32),
                 weight_indices=torch.zeros(max_num_segments, dtype=torch.int32),
                 permutation=torch.zeros(max_num_tokens, dtype=torch.int32),
-                lora_ranks=torch.zeros(self.max_loras_per_batch, dtype=torch.int32),
-                scalings=torch.zeros(self.max_loras_per_batch, dtype=torch.float),
+                lora_ranks=torch.zeros(self.max_device_loras, dtype=torch.int32),
+                scalings=torch.zeros(self.max_device_loras, dtype=torch.float),
                 num_segments=None,  # Set per batch
                 max_len=None,  # Set per batch (chunk size)
                 req_seg_indptr=torch.zeros(max_bs + 1, dtype=torch.int32),
@@ -331,10 +331,10 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
                     (num_segments,), dtype=torch.int32, device=self.device
                 ),
                 lora_ranks=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.int32, device=self.device
+                    (self.max_device_loras,), dtype=torch.int32, device=self.device
                 ),
                 scalings=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.float, device=self.device
+                    (self.max_device_loras,), dtype=torch.float, device=self.device
                 ),
                 permutation=torch.empty(
                     (len(permutation),), dtype=torch.int32, device=self.device
@@ -355,11 +355,10 @@ class ChunkedSgmvLoRABackend(BaseLoRABackend):
             max_num_segments = batch_info.weight_indices.shape[0]
             has_unused_cuda_graph_segments = num_segments < max_num_segments
 
-        # Copy to device asynchronously
-        batch_info.lora_ranks[: self.max_loras_per_batch].copy_(
+        batch_info.lora_ranks[: self.max_device_loras].copy_(
             lora_ranks_tensor, non_blocking=True
         )
-        batch_info.scalings[: self.max_loras_per_batch].copy_(
+        batch_info.scalings[: self.max_device_loras].copy_(
             scalings_tensor, non_blocking=True
         )
         batch_info.weight_indices[:num_segments].copy_(
