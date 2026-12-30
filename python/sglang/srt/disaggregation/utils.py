@@ -513,6 +513,10 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
     return int.from_bytes(raw, "big") >> 1 | 1
 
 
+def _state_window_tails(kv_args, state_types):
+    return getattr(kv_args, "state_window_tails", None) or [None] * len(state_types)
+
+
 def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     """A PD peer's state entries in order, as [state type, wire key(, window
     tail)]; peers pair them by position. None before registration."""
@@ -520,7 +524,7 @@ def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     if state_types is None:
         return None
     keys = getattr(kv_args, "state_wire_keys", None) or [None] * len(state_types)
-    tails = getattr(kv_args, "state_window_tails", None) or [None] * len(state_types)
+    tails = _state_window_tails(kv_args, state_types)
     return [
         [_wire_state_type(state_type).value, key] + ([] if tail is None else [tail])
         for state_type, key, tail in zip(state_types, keys, tails)
@@ -611,22 +615,29 @@ def check_stage_state_wires(
 
 
 def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
+    """Cut each retained window entry to its decode's newest pages: both end at
     the last token, so a longer prefill tail has its extra pages in front."""
     from sglang.srt.disaggregation.base.conn import StateType
 
     sub_pools = getattr(kv_args, "state_sub_pools", None) or []
     state_types = getattr(kv_args, "state_types", None) or []
+    tails = _state_window_tails(kv_args, state_types)
     aligned = list(prefill_state_indices)
     for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+        if state_type != StateType.SWA or (sub_pool is None and tails[i] is None):
             continue
         if i >= len(aligned) or i >= len(dst_state_indices):
             continue
         src, dst = aligned[i], dst_state_indices[i]
-        if src is None or dst is None or len(src) <= len(dst):
+        if src is None or dst is None:
             continue
-        aligned[i] = src[len(src) - len(dst) :]
+        if sub_pool is None and len(src) < len(dst):
+            raise RuntimeError(
+                f"Static SWA entry {i} has a shorter prefill tail than decode needs "
+                f"({len(src)} vs {len(dst)} pages)"
+            )
+        if len(src) > len(dst):
+            aligned[i] = src[len(src) - len(dst) :]
     return aligned
 
 
@@ -2204,6 +2215,20 @@ def setup_state_kv_args(
         (window_tails or {}).get(sub_pool) if sub_pool is not None else None
         for sub_pool in kv_args.state_sub_pools
     ]
+    if (
+        isinstance(storage, StaticKVStorage)
+        and not isinstance(owner_view, DeepSeekV4TokenToKVPool)
+        and window_tails
+        and kv_args.state_types.count(StateType.SWA) > 1
+    ):
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        # Static target and draft entries share one window but have no wire key.
+        for i, state_type in enumerate(kv_args.state_types):
+            if state_type == StateType.SWA:
+                kv_args.state_window_tails[i] = window_tails[
+                    BaseSWAKVPool.WINDOW_SUB_POOL
+                ]
     # MLA token KV beside recurrent state.
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types

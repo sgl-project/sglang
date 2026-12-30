@@ -148,6 +148,11 @@ class GroupedIndexPlan:
             counts=(ends - starts).tolist(),
         )
 
+    def materialize_by_width(
+        self, item_lens: Sequence[int]
+    ) -> Dict[int, npt.NDArray[np.uint64]]:
+        return {width: self.materialize(width) for width in set(item_lens)}
+
     def materialize(self, item_len: int) -> npt.NDArray[np.uint64]:
         return copy_ranges(
             (src * item_len, dst * item_len, count * item_len)
@@ -1184,7 +1189,6 @@ class MoriKVManager(CommonKVManager):
             )
         )
         statuses: List[MoriHandle] = []
-        kv_item_len = self.kv_args.kv_item_lens[0]
         peer = self._peers[peer_info.engine_key]
 
         if self.is_mla_backend or self.is_hybrid_mla_backend:
@@ -1237,14 +1241,16 @@ class MoriKVManager(CommonKVManager):
                 )
             return statuses
 
-        layer_plan = self._build_contiguous_transfer_plan(grouped_plan, kv_item_len)
+        # The draft follows the full page ids but can use a different KV dtype.
+        item_lens = self.kv_args.kv_item_lens
+        plans = grouped_plan.materialize_by_width(item_lens)
         for layer_id in range(layers_current_pp_stage):
             statuses.extend(
                 self._submit_batch_transfer_plan(
                     remote=peer.remote,
                     src=src_k_keys[layer_id],
                     dst=dst_k_keys[layer_id],
-                    plan=layer_plan,
+                    plan=plans[item_lens[layer_id]],
                 )
             )
             statuses.extend(
@@ -1252,7 +1258,7 @@ class MoriKVManager(CommonKVManager):
                     remote=peer.remote,
                     src=src_v_keys[layer_id],
                     dst=dst_v_keys[layer_id],
-                    plan=layer_plan,
+                    plan=plans[item_lens[layers_current_pp_stage + layer_id]],
                 )
             )
         return statuses

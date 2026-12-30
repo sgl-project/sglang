@@ -6,11 +6,13 @@ from unittest.mock import Mock, call, patch
 
 import numpy as np
 
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.utils import pack_int_lists
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
 from sglang.srt.disaggregation.mori.buffers import BufferKeys
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+from sglang.srt.disaggregation.utils import check_state_wire, state_wire
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,6 +25,83 @@ class _EngineDesc:
     @classmethod
     def unpack(cls, value):
         return cls()
+
+
+class _BufferSender(mori_conn.MoriKVManager):
+    """Run the transfer planner with host arrays in place of RDMA keys."""
+
+    def __init__(self, *, kv=(), state=()):
+        self.pp_size = self.attn_tp_size = 1
+        self.is_mla_backend = self.is_hybrid_mla_backend = False
+        self.kv_args = KVArgs()
+        self.kv_args.kv_item_lens = [a.strides[0] for a in kv]
+        self.kv_args.state_types = [StateType.SWA] * len(state)
+        self.kv_args.state_sub_pools = [None] * len(state)
+        self.kv_args.state_item_lens = [[a.strides[0]] for a in state]
+        self.kv_args.state_dim_per_tensor = self.kv_args.state_layer_ids = []
+        self._local_keys = SimpleNamespace(kv=kv, state=[[a] for a in state])
+        self.dst = SimpleNamespace(
+            kv=[np.zeros_like(a) for a in kv],
+            state=[[np.zeros_like(a)] for a in state],
+        )
+        self._peers = {"peer": SimpleNamespace(remote=None, keys=self.dst)}
+        self.peer = SimpleNamespace(
+            engine_key="peer",
+            decode_tp_size=1,
+            dst_kv_layer_ids=[],
+            dst_state_mem_descs=self.dst.state,
+            dst_state_item_lens=self.kv_args.state_item_lens,
+            dst_state_dim_per_tensor=[],
+            dst_state_layer_ids=[],
+        )
+
+    def _submit_batch_transfer_plan(self, *, remote, src, dst, plan):
+        for src_offset, dst_offset, size in plan.tolist():
+            dst.ravel()[dst_offset : dst_offset + size] = src.ravel()[
+                src_offset : src_offset + size
+            ]
+        return []
+
+
+class TestMoriDraftPages(CustomTestCase):
+    def test_equal_tp_mha_obeys_each_buffers_page_stride(self):
+        """Target and draft buffers can have different byte widths at equal TP."""
+        kv = [
+            np.arange(10 * width, dtype=np.uint8).reshape(10, width) + i
+            for i, width in enumerate((8, 8, 16, 16))
+        ]
+        sender = _BufferSender(kv=kv)
+        src = np.array([2, 3, 8], np.int32)
+        dst = np.array([4, 5, 1], np.int32)
+        sender.send_kvcache(sender.peer, src, dst)
+        for before, after in zip(kv, sender.dst.kv):
+            expected = np.zeros_like(before)
+            expected[dst] = before[src]
+            np.testing.assert_array_equal(after, expected)
+
+    def test_both_static_windows_end_at_the_last_prompt_page(self):
+        """A longer prefill keeps extra pages at the front of both SWA buffers."""
+        state = [
+            np.arange(32 * width, dtype=np.uint8).reshape(32, width) + i
+            for i, width in enumerate((4, 8))
+        ]
+        sender = _BufferSender(state=state)
+        sender.kv_args.state_window_tails = [2048, 2048]
+        reverse = _BufferSender(state=state)
+        reverse.kv_args.state_window_tails = [2047, 2047]
+        check_state_wire(state_wire(sender.kv_args), state_wire(reverse.kv_args))
+        # 4095 tokens, 128 tokens/page: first retained page 15 vs 16.
+        src = np.arange(15, 32, dtype=np.int32)
+        dst = np.arange(4, 20, dtype=np.int32)
+        sender.send_state(sender.peer, [src, src], [dst, dst])
+        for before, (after,) in zip(state, sender.dst.state):
+            np.testing.assert_array_equal(after[dst], before[16:32])
+        with self.assertRaisesRegex(RuntimeError, "shorter window tail"):
+            check_state_wire(state_wire(reverse.kv_args), state_wire(sender.kv_args))
+        with self.assertRaisesRegex(RuntimeError, "shorter prefill tail"):
+            reverse.send_state(reverse.peer, [dst, dst], [src, src])
+        for (after,) in reverse.dst.state:
+            np.testing.assert_array_equal(after, 0)
 
 
 class TestMoriDCP(unittest.TestCase):
