@@ -62,16 +62,15 @@ class TestValidateMigrationTopology(CustomTestCase):
         ):
             eplb._validate_migration_topology(4)
 
-    def test_pipeline_parallel_is_rejected(self):
+    def test_pipeline_parallel_topology_passes(self):
         with (
-            patch.object(eplb.dist, "get_world_size", return_value=4),
+            patch.object(eplb.dist, "get_world_size", return_value=8),
             patch(
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=self._parallel(pp_size=2),
             ),
         ):
-            with self.assertRaisesRegex(ValueError, "PP=1"):
-                eplb._validate_migration_topology(4)
+            eplb._validate_migration_topology(4)
 
     def test_size_mismatch_is_rejected(self):
         with (
@@ -80,7 +79,9 @@ class TestValidateMigrationTopology(CustomTestCase):
                 "sglang.srt.runtime_context.get_parallel", return_value=self._parallel()
             ),
         ):
-            with self.assertRaisesRegex(ValueError, "WORLD size"):
+            with self.assertRaisesRegex(
+                ValueError, r"TP size = EP size = EPLB group size"
+            ):
                 eplb._validate_migration_topology(4)
 
 
