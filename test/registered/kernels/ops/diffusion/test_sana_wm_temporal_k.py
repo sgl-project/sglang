@@ -17,8 +17,8 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="4-gpu-b
 class TestSanaWMTemporalK(CustomTestCase):
     def setUp(self):
         super().setUp()
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
-            self.skipTest("Requires a Blackwell SM10x GPU")
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+            self.skipTest("Requires a Blackwell SM10x+ GPU")
         self.model = wm.BidirectionalGDNUCPESinglePathLiteLA.__new__(
             wm.BidirectionalGDNUCPESinglePathLiteLA
         )

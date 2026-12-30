@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
@@ -369,7 +370,7 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
             or nn.modules.module._global_forward_hooks
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
-            or torch.cuda.get_device_capability(x.device)[0] != 10
+            or not current_arch().is_sm_at_least(10)
         ):
             return reference()
         return _SANA_WM_TEMPORAL_K.run(
