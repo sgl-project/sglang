@@ -189,10 +189,7 @@ class LiveScaleCoordinator:
         started = time.monotonic()
         NixlEPBuffer.prepare_local_capture(target, mr._elastic_global_rank())
         refresh_deep_gemm_layout_memory_budget(mr)
-        capture = capture_elastic_cuda_graphs(model_runner=mr)
-        mr.prefill_cuda_graph_runner = capture.prefill_runner
-        mr.decode_cuda_graph_runner = capture.decode_runner
-        mr.decode_cuda_graph_capture_bs = list(capture.decode_runner.capture_bs)
+        capture_elastic_cuda_graphs(model_runner=mr)
         self.reuse_snapshot = self.graph_storage_snapshot()
         self.event(
             "joiner_capture_end", target=target, duration=time.monotonic() - started

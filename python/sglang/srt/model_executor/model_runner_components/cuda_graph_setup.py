@@ -256,10 +256,6 @@ def resolve_elastic_cuda_graph_config(
     prefill = get_exec().graph.cuda_graph_config.prefill
     prefill_signature = (prefill.backend,)
     if prefill.backend != Backend.DISABLED:
-        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
-            get_prefill_num_tokens_to_capture,
-        )
-
         slots, tokens = resolve_prefill_capture_shape(model_runner)
         prefix_geometry = None
         if prefill.backend == Backend.FULL:
@@ -275,9 +271,7 @@ def resolve_elastic_cuda_graph_config(
                 else None,
             )
         prefill_signature += (
-            # DP selects a raw bucket before the runner aligns it for capture.
             tuple(tokens),
-            tuple(get_prefill_num_tokens_to_capture(tokens)),
             # BCG replays live request metadata outside its token-shaped body.
             # Its automatically sized request pool may differ across cohorts.
             slots if prefill.backend == Backend.FULL else None,
@@ -425,14 +419,14 @@ def refresh_deep_gemm_layout_memory_budget(
     )
 
 
-def recapture_elastic_cuda_graph(*, model_runner: ModelRunner) -> CudaGraphsCapture:
+def recapture_elastic_cuda_graph(*, model_runner: ModelRunner) -> None:
     refresh_deep_gemm_layout_memory_budget(model_runner, joined=True)
     # Warmup may communicate, so every rank repeats it after the rendezvous.
     model_runner._kernel_warmed_up = False
-    return capture_elastic_cuda_graphs(model_runner=model_runner)
+    capture_elastic_cuda_graphs(model_runner=model_runner)
 
 
-def capture_elastic_cuda_graphs(*, model_runner: ModelRunner) -> CudaGraphsCapture:
+def capture_elastic_cuda_graphs(*, model_runner: ModelRunner) -> None:
     """Capture prefill before decode, sharing the eager runner's buffers."""
     if not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
         model_runner.eager_runner.warmup()
@@ -451,11 +445,9 @@ def capture_elastic_cuda_graphs(*, model_runner: ModelRunner) -> CudaGraphsCaptu
             "Elastic EP CUDA graph recapture did not create a decode graph runner."
         )
     current_platform.synchronize()
-    return CudaGraphsCapture(
-        eager_runner=model_runner.eager_runner,
-        prefill_runner=prefill_runner,
-        decode_runner=decode_runner,
-    )
+    model_runner.prefill_cuda_graph_runner = prefill_runner
+    model_runner.decode_cuda_graph_runner = decode_runner
+    model_runner.decode_cuda_graph_capture_bs = list(decode_runner.capture_bs)
 
 
 def validate_elastic_prefill_runner(
@@ -629,9 +621,15 @@ def resolve_prefill_capture_shape(model_runner: ModelRunner) -> tuple[int, list[
         max_capture_tokens = min(
             max_capture_tokens, token_limit - token_limit % alignment
         )
-    capture_num_tokens = sorted(
-        num_tokens for num_tokens in config.bs if num_tokens <= max_capture_tokens
-    )
+    tokens = config.bs
+    if get_exec().moe.elastic_ep_reuse_cuda_graph:
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            get_prefill_num_tokens_to_capture,
+        )
+
+        # DP padding and graph capture must select from the same aligned buckets.
+        tokens = get_prefill_num_tokens_to_capture(tokens)
+    capture_num_tokens = sorted(n for n in tokens if n <= max_capture_tokens)
     return max_capture_requests, capture_num_tokens
 
 

@@ -417,6 +417,7 @@ class ModelRunner:
     execution_config: Optional[ModelExecutionConfig] = None
     canary_manager: Optional[CanaryManager] = None
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    eager_runner: Optional[EagerRunner] = None
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
     decode_cuda_graph_runner: Optional[BaseRunner] = None
     elastic_graph_recapture_hook: Optional[Callable[[], None]] = None
@@ -2727,14 +2728,14 @@ class ModelRunner:
         dp_size = update_dp_attention_for_elastic_ep(
             physical_ep_size=physical_ep_size, physical_ep_rank=physical_ep_rank
         )
-        if get_exec().moe.elastic_ep_reuse_cuda_graph and hasattr(self, "eager_runner"):
-            self.eager_runner.num_dp_ranks = get_parallel().num_dp_ranks
+        if get_exec().moe.elastic_ep_reuse_cuda_graph:
             for runner in (
+                self.eager_runner,
                 self.decode_cuda_graph_runner,
                 self.prefill_cuda_graph_runner,
             ):
                 if runner is not None:
-                    runner.num_dp_ranks = get_parallel().num_dp_ranks
+                    runner.num_dp_ranks = dp_size
         return dp_size
 
     def _report_elastic_scale_failure(self, error: str, effective_size: int) -> None:
@@ -2907,10 +2908,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = None
         self.prefill_cuda_graph_runner = self.eager_runner
         try:
-            capture = recapture_elastic_cuda_graph(model_runner=self)
-            self.decode_cuda_graph_runner = capture.decode_runner
-            self.decode_cuda_graph_capture_bs = list(capture.decode_runner.capture_bs)
-            self.prefill_cuda_graph_runner = capture.prefill_runner
+            recapture_elastic_cuda_graph(model_runner=self)
         finally:
             if self.elastic_graph_recapture_hook is not None:
                 self.elastic_graph_recapture_hook()
