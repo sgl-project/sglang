@@ -49,7 +49,9 @@ def test_prompt_admission_and_sr_fields(tmp_path, multipart, prompt_required):
     )
     assert Kandinsky6SRSamplingParams.video_request_extra_fields() == fields.keys()
     assert SamplingParams.video_request_extra_fields() == frozenset()
-    payload = dict(video_path="unused.mp4", **fields)
+    # The dispatch stub never decodes the clip. Keep the HTTP input self-contained.
+    clip = "data:video/mp4;base64,Y2xpcA=="
+    payload = dict(video_path=clip, **fields)
     request = (
         {"files": {key: (None, str(value)) for key, value in payload.items()}}
         if multipart
@@ -76,7 +78,7 @@ def test_prompt_admission_and_sr_fields(tmp_path, multipart, prompt_required):
         dispatch.assert_awaited_once()
         _, batch = dispatch.call_args.args
         assert isinstance(batch.sampling_params, Kandinsky6SRSamplingParams)
-        assert batch.prompt == "" and batch.video_path == "unused.mp4"
+        assert batch.prompt == "" and batch.video_path == clip
         assert {key: vars(batch.sampling_params)[key] for key in fields} == fields
 
 

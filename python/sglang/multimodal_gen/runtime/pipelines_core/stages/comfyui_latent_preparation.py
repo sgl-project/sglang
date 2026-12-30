@@ -2,7 +2,7 @@
 """ComfyUI latent prep: restore the worker session and bind the pass-through scheduler.
 
 Multi-rank hops move CUDA tensors with NCCL, so this stage no longer walks
-every field to fix pickle/gloo device mismatches.
+every field to fix Gloo device mismatches.
 """
 
 from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import (

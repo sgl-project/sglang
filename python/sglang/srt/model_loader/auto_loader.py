@@ -16,26 +16,18 @@
 This module provides:
 - StackedParamsDispatch: reusable stacked-parameter routing (qkv_proj, gate_up_proj).
 - filter_pp_weights: generator that drops out-of-range PP layers.
-- register_weight_remap / get_weight_remap: architecture-specific name remap registration.
 - WeightsMapper and AutoWeightsLoader: weight name remapping and module-tree loading.
-
-Load / post-load split (PR1 protocol, see #31051):
-  load_weights(..., run_post_load=True)  -> WeightLoadResult
-  post_load_weights(loaded=result)       -> optional GPU derivations (MLA w_kc/w_vc, etc.)
-
-Migration plan: https://github.com/sgl-project/sglang/issues/31051 (RFC #24703).
 """
 
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
 import msgspec
 import torch
-from torch import nn
 from torch.nn import Parameter
 
 from sglang.srt.layers.utils.common import get_layer_id
@@ -47,12 +39,10 @@ __all__ = [
     "WeightsMapping",
     "StackedParamsDispatch",
     "STANDARD_QKV_MAPPING",
-    "STANDARD_GATE_UP_MAPPING",
     "STANDARD_STACKED_MAPPING",
+    "VL_STACKED_MAPPING",
     "LLAMA_STACKED_MAPPING",
     "filter_pp_weights",
-    "register_weight_remap",
-    "get_weight_remap",
 ]
 
 
@@ -359,13 +349,6 @@ STANDARD_QKV_MAPPING = StackedParamsDispatch(
     )
 )
 
-STANDARD_GATE_UP_MAPPING = StackedParamsDispatch(
-    mappings=(
-        ("gate_up_proj", "gate_proj", 0),
-        ("gate_up_proj", "up_proj", 1),
-    )
-)
-
 STANDARD_STACKED_MAPPING = StackedParamsDispatch(
     mappings=(
         ("qkv_proj", "q_proj", "q"),
@@ -373,6 +356,17 @@ STANDARD_STACKED_MAPPING = StackedParamsDispatch(
         ("qkv_proj", "v_proj", "v"),
         ("gate_up_proj", "gate_proj", 0),
         ("gate_up_proj", "up_proj", 1),
+    )
+)
+
+# Vision-language loaders match dotted attention names and check up before gate.
+VL_STACKED_MAPPING = StackedParamsDispatch(
+    mappings=(
+        (".qkv_proj", ".q_proj", "q"),
+        (".qkv_proj", ".k_proj", "k"),
+        (".qkv_proj", ".v_proj", "v"),
+        ("gate_up_proj", "up_proj", 1),
+        ("gate_up_proj", "gate_proj", 0),
     )
 )
 
@@ -408,58 +402,3 @@ def filter_pp_weights(
         if layer_id is not None and (layer_id < start_layer or layer_id >= end_layer):
             continue
         yield name, tensor
-
-
-# ---------------------------------------------------------------------------
-# Weight Remap Registry
-# ---------------------------------------------------------------------------
-
-_REMAP_REGISTRY: dict[str, Callable[[nn.Module], WeightsMapper]] = {}
-
-
-def register_weight_remap(*class_names: str):
-    """Decorator to register an architecture-specific weight remap function.
-
-    The decorated function receives a model instance and returns a
-    ``WeightsMapper``. If no remap is needed for a model, do not register it.
-
-    Example::
-
-        @register_weight_remap("LlamaForCausalLM")
-        def _llama_remap(model) -> WeightsMapper:
-            return WeightsMapper(orig_to_new_suffix={
-                ".activation_scale": ".input_scale",
-                ".weight_scale_inv": ".weight_scale",
-            })
-    """
-
-    def decorator(fn: Callable[[nn.Module], WeightsMapper]):
-        for cn in class_names:
-            _REMAP_REGISTRY[cn] = fn
-        return fn
-
-    return decorator
-
-
-def get_weight_remap(model: nn.Module) -> WeightsMapper | None:
-    """Get the registered weight remap for a model instance, or None."""
-    fn = _REMAP_REGISTRY.get(type(model).__name__)
-    if fn is None:
-        return None
-    return fn(model)
-
-
-# ---------------------------------------------------------------------------
-# Architecture-Specific Registrations
-# ---------------------------------------------------------------------------
-
-
-@register_weight_remap("LlamaForCausalLM")
-def _llama_remap(model: nn.Module) -> WeightsMapper:
-    """Llama-family FP8 scale suffix normalization."""
-    return WeightsMapper(
-        orig_to_new_suffix={
-            ".activation_scale": ".input_scale",
-            ".weight_scale_inv": ".weight_scale",
-        }
-    )

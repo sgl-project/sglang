@@ -4,10 +4,9 @@ export const config = {
   hardware: [
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "dgx-spark", label: "DGX Spark", vram: "128GB unified", vendor: "blackwell" },
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
     { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  groupHardware: false,
   matchDims: [],
   overlayDims: [
     {
@@ -136,7 +135,7 @@ export const config = {
       };
     },
   },
-  runModes: (s) => (["xeon", "arc_b"].includes(s.hw) ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (["xeon", "arc_b", "dgx-spark"].includes(s.hw) ? ["python"] : ["python", "docker"]),
   modelNames: { default: "circlestone-labs/Anima-Base-v1.0-Diffusers" },
   placeholders: {
     HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },
