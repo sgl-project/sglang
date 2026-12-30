@@ -3,7 +3,7 @@ use crate::cache_action::{CacheAction, DeviceFrees, MambaEvictExcessPathStates};
 use crate::components::{
     FULL, Family, FullComponent, MAMBA, MambaComponent, SWA, SwaComponent, native_family,
 };
-use crate::test_utils::expect_action;
+use crate::test_utils::{access_events_recorder, expect_action};
 use crate::unified_tree_core::CacheInitParams;
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 struct DefaultComponentForTest {
     component_type: ComponentType,
     count_scale: usize,
+    uncounted_tokens: usize,
     removed: Mutex<Vec<NodeId>>,
 }
 
@@ -19,6 +20,7 @@ impl Default for DefaultComponentForTest {
         Self {
             component_type: FULL,
             count_scale: 1,
+            uncounted_tokens: 0,
             removed: Mutex::default(),
         }
     }
@@ -34,7 +36,8 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
     }
 
     fn reclaimable_value_len(&self, node: &Node<Vec<i64>>) -> usize {
-        node.device_reclaimable_value_len(self.component_type) * self.count_scale
+        (node.device_reclaimable_value_len(self.component_type) * self.count_scale)
+            .saturating_sub(self.uncounted_tokens)
     }
 
     fn on_node_removed(&self, node_id: NodeId) {
@@ -436,4 +439,31 @@ fn removal_notifies_components_only_after_success() {
     assert_eq!(*observer.removed.lock().unwrap(), [child_id, parent_id]);
     assert!(core.arena.resolve(child_id).is_err());
     assert!(core.arena.resolve(parent_id).is_err());
+}
+
+#[test]
+fn access_events_report_the_driver_reclaimable_tokens() {
+    let (events, recorded) = access_events_recorder();
+    let driver = Arc::new(DefaultComponentForTest {
+        uncounted_tokens: 1,
+        ..Default::default()
+    });
+    let mut core = UnifiedTreeCore::with_components(CacheInitParams::default(), vec![driver]);
+    core.set_access_events(events);
+    let root = core.arena.root();
+    let node = core.add_new_node_(
+        root,
+        vec![1, 2, 3, 4],
+        &Tensor::from_slice(&[10i64, 11, 12, 13]),
+        0,
+        None,
+    );
+    let last_access = core.arena.node(node).last_access_counter;
+    core.evict_device_leaf(core.arena.node(node).id, /* is_write_back = */ false)
+        .unwrap();
+    // The driver counts 3 of the node's 4 device tokens as reclaimable.
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 3)]
+    );
 }
