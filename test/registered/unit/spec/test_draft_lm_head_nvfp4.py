@@ -10,12 +10,16 @@ import pytest
 import torch
 from torch import nn
 
+from sglang.srt.arg_groups.speculative_hook import _resolve_dspark_lm_head_dtype
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _model_load_weights_direct,
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.models.dspark import project_through_lm_head
+from sglang.srt.runtime_context import override_platform
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.draft_lm_head_nvfp4 import (
     make_nvfp4_draft_lm_head,
     nvfp4_draft_lm_head_applies,
@@ -23,6 +27,7 @@ from sglang.srt.speculative.draft_lm_head_nvfp4 import (
     refresh_draft_lm_head_from_target,
     refresh_nvfp4_draft_lm_head,
 )
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -155,6 +160,47 @@ class TestOnlineWeightUpdate(CustomTestCase):
         ref = x.float() @ deq.T
         out = head.quant_method.apply(head, x).float()
         self.assertLess(((out - ref).norm() / ref.norm()).item(), 1e-2)
+
+
+class TestDsparkNvfp4LmHead(CustomTestCase):
+    def _assert_projects(self, head, weight):
+        deq = _dequantize(*quantize_nvfp4(weight))
+        # 8 requests of 5 drafts; a draft may hand over FP32 hidden states.
+        for dtype in (torch.bfloat16, torch.float32):
+            x = torch.randn(40, 2048, device="cuda").to(dtype)
+            out = project_through_lm_head(x, head)
+            ref = x.float() @ deq.T
+            self.assertEqual(out.dtype, torch.bfloat16)
+            self.assertLess(((out - ref).norm() / ref.norm()).item(), 1e-2)
+
+    def test_target_update_reaches_the_packed_copy_in_place(self):
+        source = _head(seed=0)
+        head = make_nvfp4_draft_lm_head(source)
+        self._assert_projects(head, source.weight.data)
+        ptrs = {name: getattr(head, name).data_ptr() for name in _PARAMS}
+        source.weight.data.copy_(_head(seed=1).weight.data)
+        DSparkWorkerV2.refresh_weight_copies(
+            SimpleNamespace(
+                _hosts_draft=True,
+                draft_model=SimpleNamespace(lm_head=head),
+                _nvfp4_lm_head_source=source,
+            )
+        )
+        self.assertEqual(
+            ptrs, {name: getattr(head, name).data_ptr() for name in _PARAMS}
+        )
+        self._assert_projects(head, source.weight.data)
+
+    def test_unsupported_setups_are_rejected(self):
+        for is_sm120, deterministic in ((False, False), (True, True)):
+            with self.subTest(is_sm120=is_sm120), override_platform(is_sm120=is_sm120):
+                args = ServerArgs(
+                    model_path="dummy",
+                    speculative_dspark_lm_head_dtype="nvfp4",
+                    enable_deterministic_inference=deterministic,
+                )
+                with self.assertRaisesRegex(ValueError, "nvfp4"):
+                    _resolve_dspark_lm_head_dtype(args)
 
 
 class TestDraftHeadPlacement(CustomTestCase):
