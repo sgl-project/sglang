@@ -992,7 +992,13 @@ class Magi2BaseDenoisingStage(DenoisingStage):
                 for i in range(len(times)):
                     self.check_cancelled(batch)
                     if ssa2 is not None and i == ssa2[1]:
-                        batch.extra["_magi2_ssa2"] = (tuple(grid), ssa2[0])
+                        batch.extra["_magi2_ssa2"] = (
+                            tuple(grid),
+                            ssa2[0],
+                            server_args.attention_backend_config.get(
+                                "ssa2_backend", "sage"
+                            ),
+                        )
                     x[:v, :channels] = video.flatten(1).T
                     x[audio_start:audio_end] = audio
                     time = features[i].index_select(0, time_ids)

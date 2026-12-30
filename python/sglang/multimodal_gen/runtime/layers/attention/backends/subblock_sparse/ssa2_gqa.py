@@ -27,6 +27,7 @@ def gqa_video_attention(
     sparsity: float,
     dense,
     sinks: torch.Tensor,
+    backend: str = "sage",
 ) -> torch.Tensor | None:
     """Run one KV group at a time, sharing the dense context across groups."""
     frame_tokens = grid[1] * grid[2]
@@ -89,7 +90,7 @@ def gqa_video_attention(
             plan = ssa2_prepare(
                 torch.stack((query, key, value), dim=2), keep, frame_tokens=frame_tokens
             )
-            selected, selected_lse, centering = _selected(plan)
+            selected, selected_lse, centering = _selected(plan, backend)
             if i == 0:
                 current.wait_stream(aux)
                 for tensor in (tail, ctx, ctx_lse):

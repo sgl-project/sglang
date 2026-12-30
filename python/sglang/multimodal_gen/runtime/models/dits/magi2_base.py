@@ -1764,13 +1764,14 @@ class _Attention(nn.Module):
                     gqa_video_attention,
                 )
 
-                grid, sparsity = partition
+                grid, sparsity, backend = partition
                 sparse = gqa_video_attention(
                     q_valid[0],
                     k_valid[0],
                     v_valid[0],
                     grid=grid,
                     sparsity=sparsity,
+                    backend=backend,
                     dense=self.impl,
                     sinks=sink,
                 )

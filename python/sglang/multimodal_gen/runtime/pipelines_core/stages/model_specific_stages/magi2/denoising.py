@@ -260,6 +260,7 @@ class Magi2DenoisingStage(DenoisingStage):
         ref_patches: torch.Tensor | None = None,
         ref_special: torch.Tensor | None = None,
         ssa2_sparsity: float | None = None,
+        ssa2_backend: str = "sage",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         extra = {}
         # Only the preview accepts ref images; the refiner's allowlist raises on them.
@@ -267,6 +268,7 @@ class Magi2DenoisingStage(DenoisingStage):
             extra = {"ref_patches": ref_patches, "ref_special": ref_special}
         if ssa2_sparsity is not None:
             extra["ssa2_sparsity"] = ssa2_sparsity
+            extra["ssa2_backend"] = ssa2_backend
         return self.transformer(
             video_latents=video,
             audio_latents=audio,
@@ -318,10 +320,12 @@ class Magi2DenoisingStage(DenoisingStage):
         )
 
         sparsity = None
+        backend = "sage"
         if not self.refiner_only and batch.sampling_params.quality == "high":
-            sparsity = preview_ssa2_sparsity(
-                getattr(server_args, "attention_backend_config", None)
-            )
+            config = getattr(server_args, "attention_backend_config", None)
+            sparsity = preview_ssa2_sparsity(config)
+            if sparsity is not None:
+                backend = config.get("ssa2_backend", "sage")
 
         for step, timestep in enumerate(batch.timesteps):
             # Use the same ten dense steps for both guidance branches.
@@ -342,6 +346,7 @@ class Magi2DenoisingStage(DenoisingStage):
                 ref_patches=ref_patches,
                 ref_special=ref_special,
                 ssa2_sparsity=active_sparsity,
+                ssa2_backend=backend,
             )
 
             if negative is not None:
@@ -357,6 +362,7 @@ class Magi2DenoisingStage(DenoisingStage):
                     ref_patches=ref_patches,
                     ref_special=ref_special,
                     ssa2_sparsity=active_sparsity,
+                    ssa2_backend=backend,
                 )
                 cond_video = apply_guidance(
                     latent=video,

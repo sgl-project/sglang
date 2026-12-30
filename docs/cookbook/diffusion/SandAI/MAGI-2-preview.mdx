@@ -422,6 +422,11 @@ sparsity is **75%**. Leave the attention backend on FlashAttention for dense
 steps, audio, text, reference images and the refiner. Requests at `exact` or
 `lossless` keep dense attention.
 
+On SM120, Preview also supports the
+[optional DeCo backend](/cookbook/diffusion/SandAI/MAGI-2#optional-deco-backend-on-sm120)
+for selected video blocks. The backend choice leaves Preview's sparsity
+and dense steps unchanged.
+
 The following command uses the `06_basketball_drive` prompt from the
 [ten-prompt SSA2 evaluation](https://github.com/sgl-project/sglang/pull/61263).
 For each prompt, reset the seed to **42** for the dense reference and again

@@ -27,14 +27,21 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-def preview_ssa2_sparsity(config) -> float | None:
-    """Resolve the opt-in video partition without changing the dense backend."""
-    if not config:
-        return None
+def _ssa2_enabled(config) -> bool:
     enabled = config.get("ssa2", False)
     if not isinstance(enabled, bool):
         raise ValueError("MAGI-2 ssa2 must be a boolean")
-    if not enabled:
+    backend = config.get("ssa2_backend", "sage")
+    if backend not in ("sage", "deco", "deco_fast"):
+        raise ValueError("ssa2_backend must be sage, deco or deco_fast")
+    if not enabled and backend != "sage":
+        raise ValueError("DeCo requires ssa2=true")
+    return enabled
+
+
+def preview_ssa2_sparsity(config) -> float | None:
+    """Resolve the opt-in video partition without changing the dense backend."""
+    if not config or not _ssa2_enabled(config):
         return None
     value = config.get("sparsity", 0.75)
     if type(value) not in (float, int) or not 0 < value < 1:
@@ -346,9 +353,7 @@ class Magi2BasePipelineConfig(PipelineConfig):
             Magi2PipelineConfig._stream_text_encoder_by_default(server_args)
         cfg = server_args.attention_backend_config or {}
         self.ssa2_config = None
-        if not isinstance(cfg.get("ssa2", False), bool):
-            raise ValueError("MAGI-2 ssa2 must be a boolean")
-        if cfg.get("ssa2"):
+        if _ssa2_enabled(cfg):
             if (
                 not current_platform.is_cuda()
                 or server_args.attention_backend not in (None, "fa")

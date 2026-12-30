@@ -349,6 +349,19 @@ must select at least 12 complete 64-token blocks and omit at least one.
 Ineligible shapes fall back to dense attention. Reference inputs, first-frame
 conditioning, rollout, `exact` and `lossless` also use dense attention.
 
+#### Optional DeCo backend on SM120
+
+SSA2 uses Sage for selected blocks by default. To try DeCo, install the
+[experimental DeCo build with FP32 log-sum-exp output](https://github.com/sgl-project/sglang/pull/62691)
+and use `--attention-backend-config '{"ssa2":true,"ssa2_backend":"deco"}'`.
+The build must support an odd number of 64-token blocks for MAGI-2 Base.
+The default clip has 3,543 complete blocks.
+
+DeCo quantizes Q and K to NVFP4 and uses FP8 for the probability–value
+product. The optional `deco_fast` mode skips some of these products and
+disables V mean compensation, which can reduce fidelity. Both modes keep
+SSA2's compensation for omitted blocks and the same dense steps.
+
 <a id="try-sol-on-four-nvidia-gpus" />
 
 ### Try Sol on NVIDIA GPUs

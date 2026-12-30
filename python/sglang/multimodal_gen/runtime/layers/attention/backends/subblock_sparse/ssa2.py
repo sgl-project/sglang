@@ -52,7 +52,41 @@ def _sm120_ops():
     )
 
 
-def _selected(plan):
+def _deco_selected(plan, *, fast: bool):
+    try:
+        from deco_lse.api import bsa_attn_sm120_blk64_deco_fwd
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("deco_lse", "deco_lse.api"):
+            raise
+        raise ImportError(
+            "SSA2 DeCo needs the LSE-enabled DeCo extension (deco_lse). "
+            "Install the extension or use ssa2_backend=sage."
+        ) from exc
+
+    # Treat each independent head as a batch item so BSHD is a view of HSD.
+    indices = plan.indices.unsqueeze(1)
+    counts = torch.full(
+        indices.shape[:3], indices.shape[-1], dtype=torch.int32, device=indices.device
+    )
+    out, lse = bsa_attn_sm120_blk64_deco_fwd(
+        plan.q.unsqueeze(2),
+        plan.k.unsqueeze(2),
+        plan.v.unsqueeze(2),
+        indices,
+        counts,
+        sorted_unique=True,
+        pv_mass_skip=fast,
+        skip_v_mean_compensation=fast,
+    )
+    return out.squeeze(2), lse.squeeze(1), None
+
+
+def _selected(plan, backend: str = "sage"):
+    if backend in ("deco", "deco_fast"):
+        if torch.cuda.get_device_capability(plan.q.device) != (12, 0):
+            raise ValueError("SSA2 DeCo requires SM120")
+        return _deco_selected(plan, fast=backend == "deco_fast")
+
     q, k, v = plan.q, plan.k, plan.v
     ids = plan.indices.unsqueeze(0)
     keep = ids.shape[-1]
@@ -114,6 +148,7 @@ def video_attention(
     valid_tokens: int,
     sparsity: float,
     dense,
+    backend: str = "sage",
 ) -> torch.Tensor | None:
     """One Ulysses head shard in token-major order, with optional pad rows.
 
@@ -165,7 +200,7 @@ def video_attention(
                 return_softmax_lse=True,
             )
         plan = ssa2_prepare(_pack(q[:n], k[:n], v[:n], grid), keep)
-        selected, lse, centering = _selected(plan)
+        selected, lse, centering = _selected(plan, backend)
         out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         current.wait_stream(aux)
         for tensor in (ctx_out, ctx, ctx_lse):
