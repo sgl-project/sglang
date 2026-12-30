@@ -2265,6 +2265,12 @@ class FlashInferIndicesUpdaterPrefill:
             multi_item_params=multi_item_params,
             seq_lens_cpu=seq_lens_cpu,
             custom_kv_indices=custom_kv_indices,
+            ragged_only=(
+                use_ragged
+                and extend_prefix_lens_cpu is not None
+                and paged_kernel_lens_sum == 0
+                and custom_kv_indices is None
+            ),
             plan=plan,
         )
 
@@ -2479,6 +2485,22 @@ class FlashInferIndicesUpdaterPrefill:
                 plan=plan,
             )
 
+    def _plan_ragged(
+        self,
+        wrapper: BatchPrefillWithRaggedKVCacheWrapper,
+        qo_indptr: torch.Tensor,
+        window_left: int = -1,
+    ):
+        wrapper.begin_forward(
+            qo_indptr,
+            qo_indptr,
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            q_data_type=self.q_data_type,
+            window_left=window_left,
+        )
+
     def call_begin_forward(
         self,
         wrapper_ragged: BatchPrefillWithRaggedKVCacheWrapper,
@@ -2502,6 +2524,7 @@ class FlashInferIndicesUpdaterPrefill:
         window: Optional[WindowRead] = None,
         *,
         plan: IterationIds,
+        ragged_only: bool = False,
     ):
         bs = len(seq_lens)
         # Unified SWA wrapper-0: gather from the swa canonical directly -- its
@@ -2513,6 +2536,12 @@ class FlashInferIndicesUpdaterPrefill:
         if spec_info is None:
             assert prefix_lens is not None
             assert len(seq_lens) == len(req_pool_indices)
+            qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
+            qo_indptr = qo_indptr[: bs + 1]
+            if ragged_only:
+                self._plan_ragged(wrapper_ragged, qo_indptr)
+                return
+
             # Normal extend
             # custom_kv_indices uses exact dq_paged_kernel_lens so FlashInfer causal
             # offsets are based on real token counts, not page-aligned padding.
@@ -2544,9 +2573,6 @@ class FlashInferIndicesUpdaterPrefill:
                     kv_start_idx=kv_start_idx,
                     kind=read_kind,
                 )
-            qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
-            qo_indptr = qo_indptr[: bs + 1]
-
             custom_mask = cross_attention_custom_mask
         else:
             assert isinstance(spec_info, SpecInput)
@@ -2566,15 +2592,10 @@ class FlashInferIndicesUpdaterPrefill:
 
         # extend part
         if use_ragged:
-            wrapper_ragged.begin_forward(
+            self._plan_ragged(
+                wrapper_ragged,
                 qo_indptr,
-                qo_indptr,
-                self.num_qo_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                q_data_type=self.q_data_type,
-                # window.window_left is the paged pass's: -1 on this prefix read,
-                # which its custom mask keeps to the window.
+                # window.window_left controls the paged pass, not the ragged pass.
                 window_left=window.window if window is not None else -1,
             )
 
