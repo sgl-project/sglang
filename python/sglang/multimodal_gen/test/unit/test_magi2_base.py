@@ -1297,9 +1297,7 @@ def test_magi2_sink_perm_head_gate_bitexact(use_perm, strided_lse, valid_total):
     )
     perm = torch.randperm(total, device="cuda", generator=gen) if use_perm else None
 
-    got = magi2_sink_perm_head_gate(
-        out, lse, sinks, gate, perm, total_seqlen=total, apply_sigmoid=True
-    )
+    got = magi2_sink_perm_head_gate(out, lse, sinks, gate, perm, total_seqlen=total)
     if valid == 0:
         assert torch.equal(
             got, torch.zeros((total, heads * head_dim), device="cuda", dtype=out.dtype)

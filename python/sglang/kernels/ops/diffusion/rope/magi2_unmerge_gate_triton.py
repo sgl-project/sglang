@@ -10,10 +10,11 @@ Provides:
   - ``magi2_unmerge_perm_head_gate_fast``: grid-swapped ROCm-tuned single-tensor
     unmerge + perm + FP32 head gate (5.68 TB/s on MI355X with ``BH=16, NW=4``
     for ``W=1`` and ``BH=8, NW=2`` for ``W>1``).
-  - ``magi2_sink_perm_head_gate``: single-pass zero-copy strided LSE attention
-    sink + trailing zero-pad + row ``perm`` gather + FP32 per-head gating for
-    single-rank (``W=1``) MAGI-2 attention, eliminating the padded
-    ``[1, S, H, D]`` intermediate allocation and HBM roundtrip.
+  - ``magi2_sink_perm_head_gate``: CUDA-only single-pass strided LSE attention
+    sink + trailing zero-pad + row ``perm`` gather + FP32 sigmoid per-head
+    gating for single-rank (``W=1``) MAGI-2 attention, eliminating the
+    intermediate sink HBM roundtrip (and padded staging buffer when
+    ``valid < total``).
 
 Bit-for-bit identical (``torch.equal``) to the eager PyTorch reference.
 """
@@ -910,8 +911,6 @@ def _sink_perm_head_gate_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_PERM: tl.constexpr,
-    APPLY_SIGMOID: tl.constexpr,
-    CUDA: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1).to(tl.int64)
@@ -933,18 +932,10 @@ def _sink_perm_head_gate_kernel(
     ).to(tl.float32)
     sink = tl.load(sink_ptr + h, mask=hm, other=0.0).to(tl.float32)
     diff = tl.where(lse == float("-inf"), float("-inf"), lse - sink)
-    if CUDA:
-        one = tl.full((BLOCK_H, 1), 1.0, tl.float32)
-        w = tl.div_rn(one, one + libdevice.exp(-diff))
-    else:
-        w = tl.fdiv(1.0, 1.0 + tl.exp(-diff), ieee_rounding=True)
+    one = tl.full((BLOCK_H, 1), 1.0, tl.float32)
+    w = tl.div_rn(one, one + libdevice.exp(-diff))
     g = tl.load(gate_ptr + row * H + h, mask=hm, other=0.0).to(tl.float32)
-    if APPLY_SIGMOID:
-        if CUDA:
-            one = tl.full((BLOCK_H, 1), 1.0, tl.float32)
-            g = tl.div_rn(one, one + libdevice.exp(-g))
-        else:
-            g = tl.fdiv(1.0, 1.0 + tl.exp(-g), ieee_rounding=True)
+    g = tl.div_rn(one, one + libdevice.exp(-g))
     # Round through out.dtype between sink rescaling and head gating so the
     # single-pass output matches apply_attention_sink_and_pad + unmerge bit-for-bit.
     v_sink = tl.where(
@@ -962,15 +953,17 @@ def magi2_sink_perm_head_gate(
     perm: torch.Tensor | None = None,
     *,
     total_seqlen: int | None = None,
-    apply_sigmoid: bool = True,
 ) -> torch.Tensor:
-    """Zero-copy fused sink + pad + row ``perm`` gather + FP32 per-head gating (``W=1``).
+    """CUDA-only fused sink + pad + row ``perm`` gather + FP32 sigmoid gate (``W=1``).
 
     Reads strided ``out`` ``[1, valid, H, D]`` and strided ``lse`` ``[1, H, valid]``
-    directly without materializing the padded ``[1, total_seqlen, H, D]`` sink
-    intermediate. Preserves bit-for-bit (``torch.equal``) parity with
-    ``apply_attention_sink_and_pad`` followed by ``magi2_unmerge_perm_head_gate``.
+    with raw ``gate`` logits ``[total, H]`` and an optional 1D index ``perm``
+    (``None`` for identity) in a single pass. Preserves bit-for-bit
+    (``torch.equal``) parity with ``apply_attention_sink_and_pad`` followed by
+    ``magi2_unmerge_perm_head_gate(..., apply_sigmoid=True)``.
     """
+    if torch.version.cuda is None or not out.is_cuda:
+        raise RuntimeError("magi2_sink_perm_head_gate requires CUDA")
     if out.ndim != 4 or out.shape[0] != 1:
         raise ValueError(
             f"Expected [1, valid, H, D] attention output, got {tuple(out.shape)}"
@@ -992,10 +985,6 @@ def magi2_sink_perm_head_gate(
         raise ValueError(
             f"Expected gate shape {(total, num_heads)}, got {tuple(gate.shape)}"
         )
-    if isinstance(perm, slice):
-        if perm != slice(None):
-            raise ValueError(f"Unsupported slice perm: {perm}")
-        perm = None
     if perm is not None and perm.shape != (total,):
         raise ValueError(f"Expected perm shape {(total,)}, got {tuple(perm.shape)}")
 
@@ -1021,7 +1010,6 @@ def magi2_sink_perm_head_gate(
     block_d = triton.next_power_of_2(head_dim)
     block_h = min(16, triton.next_power_of_2(num_heads))
     num_warps = 4 if block_h >= 16 else 2
-    use_cuda = torch.version.cuda is not None
     _sink_perm_head_gate_kernel[(total, triton.cdiv(num_heads, block_h))](
         out,
         lse,
@@ -1039,8 +1027,6 @@ def magi2_sink_perm_head_gate(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         HAS_PERM=perm is not None,
-        APPLY_SIGMOID=apply_sigmoid,
-        CUDA=use_cuda,
         num_warps=num_warps,
         enable_fp_fusion=False,
     )

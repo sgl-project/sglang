@@ -3033,7 +3033,6 @@ class _Attention(nn.Module):
                 gate,
                 perm,
                 total_seqlen=total_seqlen,
-                apply_sigmoid=True,
             )
             del out_valid, lse, gate
             return self._project_output(gated, ids)
