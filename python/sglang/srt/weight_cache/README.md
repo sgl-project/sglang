@@ -175,7 +175,7 @@ directly.
 
 ## Final-state validation (Part E1, draft)
 
-[`SNAPSHOT_MODELS`](model_support.py) maps the exact resolved
+[`SNAPSHOT_MODELS`](config.py) maps the exact resolved
 `LoadSpec.model_class` to a snapshot profile. A profile pairs supported
 quantization methods, VMM dtypes and layout checks with a lazy factory for
 the validator's extra handlers. Unregistered implementations remain
