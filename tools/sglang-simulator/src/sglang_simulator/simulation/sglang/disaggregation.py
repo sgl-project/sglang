@@ -8,6 +8,7 @@ bootstrap server reports concurrent arrivals from all Prefills.
 import math
 import os
 import struct
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -643,6 +644,11 @@ def install_transport_hooks():
     mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine = (
         maybe_init_engine
     )
+    bootstrap = sys.modules.get("sglang.srt.distributed.bootstrap")
+    if bootstrap is not None and hasattr(
+        bootstrap, "maybe_init_shared_mooncake_transfer_engine"
+    ):
+        bootstrap.maybe_init_shared_mooncake_transfer_engine = maybe_init_engine
     if blocking:
         # Import after installing get_kv_class: this module captures the selector.
         from sglang.srt.managers import disagg_service

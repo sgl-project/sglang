@@ -614,6 +614,11 @@ def transport_modules(monkeypatch):
     )
     module(
         monkeypatch,
+        "sglang.srt.distributed.bootstrap",
+        maybe_init_shared_mooncake_transfer_engine=init_engine,
+    )
+    module(
+        monkeypatch,
         "sglang.srt.runtime_context",
         get_disagg=lambda: mode,
         get_memory=lambda: memory,
@@ -657,13 +662,19 @@ def test_simulator_uses_fake_classes_without_engine(transport_modules):
     )
     before = len(calls)
     engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
-    assert len(calls) == before + 1
+    sys.modules[
+        "sglang.srt.distributed.bootstrap"
+    ].maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
+    assert len(calls) == before + 2
     sys.modules["sglang.srt.runtime_context"].get_memory = lambda: SimpleNamespace(
         enable_hierarchical_cache=True,
         hicache_storage_backend="mooncake",
     )
     before = len(calls)
     engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
+    sys.modules[
+        "sglang.srt.distributed.bootstrap"
+    ].maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
     assert len(calls) == before
 
 
