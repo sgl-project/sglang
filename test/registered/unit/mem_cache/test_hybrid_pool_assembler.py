@@ -11,6 +11,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.device_pool_info import IndexKeyLayout, MLABufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -34,22 +35,29 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
-from sglang.srt.mem_cache.memory_pool import (
-    DSATokenToKVPool,
+from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, KVCache
+from sglang.srt.mem_cache.page_interleave import (
+    PageInterleavePlacement,
+    PageShardSpec,
 )
+from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
+from sglang.srt.mem_cache.pool_host.base import HostKVCache
+from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
+from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.sdsa import SdsaIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import build_test_unified_pools
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestBlockGroupPrefetch(CustomTestCase):
@@ -250,6 +258,7 @@ def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = No
     pool.dsa_kv_cache_store_fp8 = False
     pool.host_capacity_tokens = None
     pool.skip_topk_layers = [False] * layer_num
+    pool.skip_kv_layers = [False] * layer_num
     pool.index_key_cache = SimpleNamespace(
         buffer=[torch.empty((2, 64 * 132), dtype=torch.uint8) for _ in range(layer_num)]
     )
@@ -411,6 +420,44 @@ class TestPackedDraftPairing(CustomTestCase):
                 packed_draft_device_pools=(partial,),
             )
 
+    def _target_with_optional_indexer(self, layer_num=2):
+        # The target allows a draft to omit its index keys, as SDSA's pool does.
+        target = _dsa_pool_stub(layer_num=layer_num)
+        infos = DSATokenToKVPool.get_device_pool_infos(target)
+        target.get_device_pool_infos = lambda: tuple(
+            msgspec.structs.replace(
+                info, draft_may_omit=info.pool_name is PoolName.INDEXER
+            )
+            for info in infos
+        )
+        return target
+
+    def _prepare(self, target, drafts):
+        return prepare_host_pool_config(
+            root=target,
+            full_layer_mapping={i: i for i in range(target.layer_num)},
+            transfer_layer_id_max=target.layer_num,
+            transfer_page_size=64,
+            packed_draft_device_pools=drafts,
+        )
+
+    def test_draft_may_omit_a_sidecar_the_target_allows(self):
+        target = self._target_with_optional_indexer()
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        config = self._prepare(target, (no_index,))
+        self.assertEqual([s.pool_name for s in config.sidecars], [PoolName.INDEXER])
+
+    def test_drafts_must_agree_on_an_optional_sidecar(self):
+        # Sidecar layers are numbered by position among the drafts that carry
+        # them, so a mixed set would map keys to the wrong draft layer.
+        target = self._target_with_optional_indexer()
+        with_index = _dsa_pool_stub(layer_num=1)
+        no_index = _dsa_pool_stub(layer_num=1)
+        no_index.index_key_cache = SimpleNamespace(buffer=[])
+        with self.assertRaisesRegex(ValueError, "some packed drafts"):
+            self._prepare(target, (with_index, no_index))
+
     def test_index_key_layout_mismatch_is_rejected(self):
         target = _dsa_pool_stub(layer_num=2)
         wide = _dsa_pool_stub(layer_num=1)
@@ -430,6 +477,56 @@ class TestPackedDraftPairing(CustomTestCase):
         self.assertEqual(
             [d.pool_name for d in pool.get_device_pool_infos()], [PoolName.KV]
         )
+
+
+class TestKeyRowSidecarHosts(CustomTestCase):
+    """Uncompressed key rows (SDSA) and compressed ones (QSA) build different hosts,
+    and QSA keeps rejecting an uncompressed ratio."""
+
+    def _config(self, compress_ratio):
+        info = SimpleNamespace(
+            key_layout=IndexKeyLayout.KEY_ROWS,
+            compress_ratio=compress_ratio,
+            page_size=64,
+        )
+        return SimpleNamespace(
+            pool_name=PoolName.INDEXER,
+            buffer_info=info,
+            device_to_host_layer={0: 0},
+        )
+
+    def test_qsa_host_rejects_uncompressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "QSA indexer host"):
+            hybrid_pool_assembler._build_qsa_indexer_host_pool(
+                config=self._config(1), root_host_pool=SimpleNamespace(page_size=64)
+            )
+
+    def test_sdsa_host_rejects_compressed_rows(self):
+        with self.assertRaisesRegex(ValueError, "one key row per KV token"):
+            SdsaIndexerPoolHost(self._config(4).buffer_info)
+
+    def test_host_pool_names_follow_the_subclass(self):
+        info = self._config(1).buffer_info
+        info.validate = lambda: None
+        info.page_views = lambda: []
+        info.page_bytes = 64
+        seen = {}
+
+        def fake_init(self, **kw):
+            seen[type(self).__name__] = kw["pool_name"]
+
+        with (
+            patch(
+                "sglang.srt.mem_cache.pool_host.qsa.DeepSeekV4PagedHostPool.__init__",
+                fake_init,
+            ),
+            patch.object(QSAIndexerPoolHost, "get_size_per_token", return_value=0),
+        ):
+            kw = dict(num_host_pages=1, layout="layer_first")
+            QSAIndexerPoolHost(info, **kw)
+            SdsaIndexerPoolHost(info, **kw)
+        self.assertEqual(seen["QSAIndexerPoolHost"], "qsa_indexer")
+        self.assertEqual(seen["SdsaIndexerPoolHost"], "sdsa_indexer")
 
 
 class TestKvHostPoolRow(CustomTestCase):
@@ -477,7 +574,10 @@ class TestKvHostPoolRow(CustomTestCase):
                 hybrid_pool_assembler,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    hicache_ratio=2, hicache_size=0, hicache_mem_layout="page_first"
+                    hicache_ratio=2,
+                    hicache_size=0,
+                    hicache_io_backend="kernel",
+                    hicache_mem_layout="page_first",
                 ),
             ),
             patch.object(
@@ -646,8 +746,8 @@ def _build_unified_host_pair(bundle):
 class TestFusedDraftHiCacheValidation(CustomTestCase):
     def test_fused_draft_binding_uses_its_host_sub_pool(self):
         """Every fused band backs up its complete host entry."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         # The pool's window states no length: its sub-pool is "window", which
         # hosts as a window.
@@ -655,8 +755,7 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
             with self.subTest(host=host):
                 placement = FusedDraftPlacement.from_counts(
                     counts={host: [1]},
-                    regions={host: region},
-                    hosted=None,
+                    geometries={host: geometry},
                 )
                 bundle = _build_unified_swa_pool(fused_draft=placement)
                 draft = DraftMHAView(
@@ -672,6 +771,47 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                     bundle.storage.plan.sub_pool(host).spec.entry_bytes()
                     * bundle.token_to_kv_pool.page_size,
                 )
+
+    def test_registration_checks_every_sub_pool_holding_draft_parts(self):
+        """Each sub-pool holding draft parts, a draft-only band included, must
+        back up to a host pool that keeps its complete entry; a target sub-pool
+        holding no part is not checked."""
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
+        )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1], "window_64": [1]},
+            geometries={"full": geometry, "window_64": geometry},
+            lifetimes={"window_64": WindowLifetime(window=64)},
+        )
+        storage = _build_unified_swa_pool(fused_draft=placement).storage
+        hosting = storage.draft_hosting_sub_pools()
+        self.assertEqual(set(hosting), {"full", "window_64"})
+        envelope = object.__new__(UnifiedPageEnvelopeHostPool)
+
+        def tree_cache(host_pool_of):
+            entries = {
+                storage.host_pool_name(name): SimpleNamespace(
+                    host_pool=host_pool_of(name)
+                )
+                for name in hosting
+            }
+            return SimpleNamespace(
+                kv_storage=lambda: storage,
+                cache_controller=SimpleNamespace(
+                    mem_pool_host=SimpleNamespace(entry_map=entries)
+                ),
+            )
+
+        validate_fused_hicache_draft(tree_cache=tree_cache(lambda name: envelope))
+        with self.assertRaisesRegex(
+            ValueError, "'window_64' must preserve the complete declared entry"
+        ):
+            validate_fused_hicache_draft(
+                tree_cache=tree_cache(
+                    lambda name: envelope if name == "full" else object()
+                )
+            )
 
 
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
@@ -745,11 +885,11 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
     def test_fused_draft_description_has_no_page_envelope(self):
         """Fused draft K/V rides in its host's envelopes, so describing it must not
         request an envelope of its own."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=2, head_dim=4, store_dtype=torch.float16
+        geometry = MHAGeometry(
+            head_num=2, head_dim=4, v_head_dim=4, kv_cache_dtype=torch.float16
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": geometry}
         )
         bundle = _build_unified_swa_pool(fused_draft=placement)
         draft = DraftMHAView(
@@ -968,8 +1108,10 @@ def _unified_memory(backend):
         hicache_storage_backend=backend,
         hicache_size=0,
         hicache_ratio=1.0,
+        hicache_io_backend="kernel",
         hicache_mem_layout="layer_first",
         hicache_host_memory_mode="auto",
+        hicache_mamba_dtype="auto",
     )
 
 
@@ -1022,6 +1164,7 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
                             return_value=SimpleNamespace(
                                 hicache_ratio=1.0,
                                 hicache_size=0,
+                                hicache_io_backend="kernel",
                                 hicache_mem_layout=layout,
                             ),
                         ),
@@ -1097,6 +1240,317 @@ class TestHostLoadEvictsTheTargetWindowOnly(CustomTestCase):
         # The cache measures the shortfall on the target's own room.
         self.assertEqual(len(evicted), 1)
         self.assertEqual(evicted[0].window_tokens, {"window_4096": 16})
+
+
+class _NativeHostPool:
+    def __init__(self):
+        self.layout = "page_first"
+        self.page_size = 64
+        self.page_num = 8
+        self.device = torch.device("cpu")
+        self.size = self.page_num * self.page_size
+        self.logical_size = self.size
+        self.pin_memory = False
+        self.size_per_token = 576
+        self.can_use_write_back_jit = False
+        self.storage_format_tag = "hnd"
+        self.storage_rank_sharded = True
+        self.dcp_size = 1
+        self.dcp_rank = 0
+        self.lock = threading.RLock()
+        self.freed = []
+        self.destroyed = False
+
+    def alloc(self, need_size, **_kwargs):
+        return torch.arange(need_size)
+
+    def free(self, indices):
+        self.freed.append(indices)
+        return len(indices)
+
+    def available_size(self):
+        return self.size
+
+    def clear(self):
+        pass
+
+    def destroy(self):
+        self.destroyed = True
+
+    def get_size_per_token(self):
+        return self.size_per_token
+
+    def init_kv_buffer(self):
+        return None
+
+    def get_data_page(self, index, flat=True):
+        return torch.empty(0)
+
+    def get_dummy_flat_data_page(self):
+        return torch.empty(0)
+
+    def set_from_flat_data_page(self, index, data_page):
+        pass
+
+    def backup_from_device_all_layer(self, *args, **kwargs):
+        pass
+
+    def load_to_device_per_layer(self, *args, **kwargs):
+        pass
+
+
+class _DelegatingHostPoolWrapper(HostKVCache):
+    def __init__(self, native_pool):
+        self.host_pool = native_pool
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "host_pool"), name)
+
+    @property
+    def logical_size(self) -> int:
+        return self.host_pool.logical_size
+
+    @property
+    def storage_format_tag(self):
+        return self.host_pool.storage_format_tag
+
+    @property
+    def storage_rank_sharded(self) -> bool:
+        return self.host_pool.storage_rank_sharded
+
+    @property
+    def dcp_size(self) -> int:
+        return self.host_pool.dcp_size
+
+    @property
+    def dcp_rank(self) -> int:
+        return self.host_pool.dcp_rank
+
+    def alloc(self, need_size: int):
+        return self.host_pool.alloc(need_size)
+
+    def free(self, indices: torch.Tensor) -> int:
+        return self.host_pool.free(indices)
+
+    def available_size(self):
+        return self.host_pool.available_size()
+
+    def clear(self):
+        self.host_pool.clear()
+
+    def destroy(self):
+        self.host_pool.destroy()
+
+    def get_size_per_token(self):
+        return self.host_pool.get_size_per_token()
+
+    def init_kv_buffer(self):
+        return self.host_pool.init_kv_buffer()
+
+    def load_to_device_per_layer(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        *,
+        is_draft: bool = False,
+    ) -> None:
+        self.host_pool.load_to_device_per_layer(
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend,
+            is_draft=is_draft,
+        )
+
+    def backup_from_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend
+    ) -> None:
+        self.host_pool.backup_from_device_all_layer(
+            device_pool, host_indices, device_indices, io_backend
+        )
+
+    def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
+        return self.host_pool.get_data_page(index, flat=flat)
+
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+        return self.host_pool.get_dummy_flat_data_page()
+
+    def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
+        self.host_pool.set_from_flat_data_page(index, data_page)
+
+
+class _WrapperDevicePool(KVCache):
+    def __init__(self):
+        self.kv_cache_dim = 576
+        self.start_layer = 0
+        self.end_layer = 0
+        self.size = 8
+        self.host_capacity_tokens = None
+        self.layer_shard_enabled = False
+        self.hicache_write_back_staging = False
+        self._buffer_info = MLABufferInfo(
+            buffers=(),
+            data_ptrs=None,
+            layer_indices=(0,),
+            device_layer_num=1,
+            page_size=64,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            kv_cache_dim=576,
+            dtype=torch.bfloat16,
+            device=torch.device("cpu"),
+        )
+
+    def get_device_pool_infos(self):
+        return (SimpleNamespace(buffer_info=self._buffer_info),)
+
+    def get_key_buffer(self, layer_id: int) -> torch.Tensor:
+        return torch.empty(0)
+
+    def get_value_buffer(self, layer_id: int) -> torch.Tensor:
+        return torch.empty(0)
+
+    def get_kv_buffer(self, layer_id: int):
+        return torch.empty(0), torch.empty(0)
+
+    def set_kv_buffer(self, layer, loc, cache_k, cache_v, *args, **kwargs):
+        pass
+
+
+class TestHostPoolWrapperHook(CustomTestCase):
+    def _build(self, device_pool):
+        native = _NativeHostPool()
+        memory = SimpleNamespace(
+            hicache_ratio=2,
+            hicache_size=0,
+            hicache_mem_layout="page_first",
+            hicache_io_backend="kernel",
+        )
+        with (
+            patch.object(
+                hybrid_pool_assembler, "MLATokenToKVPoolHost", return_value=native
+            ),
+            patch.object(
+                hybrid_pool_assembler,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    dcp_enabled=False, attn_dcp_size=1, attn_dcp_rank=0
+                ),
+            ),
+            patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
+            patch.object(
+                hybrid_pool_assembler, "_get_allocator_type", return_value="default"
+            ),
+            patch.object(
+                hybrid_pool_assembler,
+                "resolve_kv_host_geometry",
+                return_value=SimpleNamespace(
+                    page_unified_layout=None, target_layer_num=1
+                ),
+            ),
+        ):
+            return (
+                hybrid_pool_assembler.build_kv_host_pool(
+                    kv_pool=device_pool, page_size=64
+                ),
+                native,
+            )
+
+    def test_pool_without_the_hook_gets_the_native_pool(self):
+        built, native = self._build(_WrapperDevicePool())
+        self.assertIs(built, native)
+
+    def test_returned_wrapper_replaces_the_native_pool(self):
+        class _WrappingPool(_WrapperDevicePool):
+            def get_host_pool_wrapper(self, native_pool):
+                return _DelegatingHostPoolWrapper(native_pool)
+
+        built, native = self._build(_WrappingPool())
+        self.assertIsInstance(built, HostKVCache)
+        self.assertIs(built.host_pool, native)
+        self.assertEqual(built.layout, native.layout)
+        self.assertEqual(built.size, native.size)
+        self.assertEqual(built.logical_size, native.logical_size)
+        self.assertEqual(built.storage_format_tag, "hnd")
+        self.assertTrue(built.storage_rank_sharded)
+        built.free(torch.arange(64))
+        self.assertEqual(len(native.freed), 1)
+
+    def test_none_keeps_the_native_pool(self):
+        class _OptOutPool(_WrapperDevicePool):
+            def get_host_pool_wrapper(self, native_pool):
+                return None
+
+        built, native = self._build(_OptOutPool())
+        self.assertIs(built, native)
+
+    def test_a_wrapper_that_does_not_answer_the_contract_is_rejected(self):
+        class _BrokenPool(_WrapperDevicePool):
+            def get_host_pool_wrapper(self, native_pool):
+                self.native_pool = native_pool
+                return object()
+
+        pool = _BrokenPool()
+        with self.assertRaisesRegex(TypeError, "expected HostKVCache"):
+            self._build(pool)
+        self.assertTrue(pool.native_pool.destroyed)
+
+    def test_a_wrapper_that_changes_the_page_geometry_is_rejected(self):
+        class _ChangedGeometryWrapper(_DelegatingHostPoolWrapper):
+            @property
+            def page_num(self):
+                return self.host_pool.page_num + 1
+
+        class _ChangedGeometryPool(_WrapperDevicePool):
+            def get_host_pool_wrapper(self, native_pool):
+                self.native_pool = native_pool
+                return _ChangedGeometryWrapper(native_pool)
+
+        pool = _ChangedGeometryPool()
+        with self.assertRaisesRegex(ValueError, "page_num"):
+            self._build(pool)
+        self.assertTrue(pool.native_pool.destroyed)
+
+    def test_a_non_kvcache_pool_ignores_a_same_named_hook(self):
+        class _LookalikePool:
+            def __init__(self):
+                pool = _WrapperDevicePool()
+                self.__dict__.update(pool.__dict__)
+                self._pool = pool
+
+            def get_device_pool_infos(self):
+                return self._pool.get_device_pool_infos()
+
+            def get_host_pool_wrapper(self, native_pool):
+                return _DelegatingHostPoolWrapper(native_pool)
+
+        built, native = self._build(_LookalikePool())
+        self.assertIs(built, native)
+
+    def test_page_interleave_pool_composes_the_sharded_facade(self):
+        placement = PageInterleavePlacement(
+            PageShardSpec(
+                shard_rank=0,
+                shard_size=2,
+                page_size=64,
+                max_prefix_tokens=256,
+                chunk_tokens=64,
+            )
+        )
+
+        class _PageInterleavePool(PageInterleaveKVPoolMixin, _WrapperDevicePool):
+            def __init__(self):
+                super().__init__()
+                self.placement = placement
+
+        built, native = self._build(_PageInterleavePool())
+        self.assertIsInstance(built, PageInterleaveHostPool)
+        self.assertIs(built.host_pool, native)
+        self.assertIs(built.placement, placement)
 
 
 if __name__ == "__main__":

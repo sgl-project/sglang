@@ -102,8 +102,6 @@ def test_batch_operation(config: HiCacheStorageConfig):
 
     store.register_mem_pool_host(mock_host_kv_cache)
 
-    value_size = value_elements * buffer.element_size()
-
     set_keys, get_keys, exist_keys = generate_batch_query_keys(kv_num, config)
     set_slices = [
         buffer[i * value_elements : (i + 1) * value_elements]

@@ -9,7 +9,6 @@ from tvm_ffi import Module
 
 from sglang.kernels.jit.utils import (
     cache_once,
-    cuda_stubs_dir,
     empty_sentinel,
     is_arch_support_pdl,
     lazy_register_class,
@@ -205,7 +204,6 @@ class Communicator(tvm_ffi.Object):
 def _init_ipc_manager() -> None:
     module = load_jit(
         "cuda_ipc",
-        extra_ldflags=[f"-L{cuda_stubs_dir()}", "-lcuda"],
         cuda_files=["distributed/ipc.cuh"],
         cuda_wrappers=[("register_once", "register_ipc_manager")],
     )
@@ -233,11 +231,24 @@ SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 @cache_once
 def get_all_reduce_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+    wrappers = [("all_reduce", f"AllReduceKernel<{args}>::run")]
+    flags = []
+    if torch.version.hip and torch.cuda.get_device_properties().gcnArchName.startswith(
+        "gfx1250"
+    ):
+        wrappers.append(("all_reduce_inbox", f"AllReduceKernel<{args}>::run_inbox"))
+        wrappers.append(
+            ("all_gather_inbox", f"AllReduceKernel<{args}>::run_all_gather_inbox")
+        )
+        # Applies to the whole module: the inbox kernels' scalar arguments go to
+        # SGPRs; kernels whose first argument is a struct compile as before.
+        flags = ["-mllvm", "--amdgpu-kernarg-preload-count=32"]
     return load_jit(
         "custom_all_reduce",
         *args,
         cuda_files=["distributed/custom_all_reduce.cuh"],
-        cuda_wrappers=[("all_reduce", f"AllReduceKernel<{args}>::run")],
+        cuda_wrappers=wrappers,
+        extra_cuda_cflags=flags,
     )
 
 
@@ -257,6 +268,60 @@ def custom_all_reduce(
     if isinstance(result, torch.Tensor):
         return result
     return torch.from_dlpack(result)
+
+
+@cache_once
+def get_all_reduce_rmsnorm_module(dtype: torch.dtype, world_size: int) -> Module:
+    args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
+    return load_jit(
+        "custom_all_reduce_rmsnorm",
+        *args,
+        cuda_files=["distributed/custom_all_reduce_rmsnorm.cuh"],
+        cuda_wrappers=[("all_reduce_rmsnorm", f"AllReduceRMSNormKernel<{args}>::run")],
+    )
+
+
+@debug_kernel_api
+def custom_all_reduce_rmsnorm(
+    comm: Communicator,
+    input: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    algo: AllReduceAlgo = AllReduceAlgo.TWO_SHOT_PUSH,
+    partials: torch.Tensor | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``residual_out = all_reduce(input) + residual``;
+    ``output = rmsnorm(residual_out) * weight``, over the push plane with
+    ``algo`` (1shot_push or 2shot_push).
+
+    1shot_push needs ``partials``: a rank-local int64 buffer of at least
+    ``rows * ceil(hidden * itemsize / 16 / 32)`` entries, owned by the caller
+    and used only by this kernel on ``comm``. It must start zero-filled, as a
+    stale word carrying the current round's tag reads as published; after that
+    the round tags make a reset unnecessary.
+
+    :returns: ``(output, residual_out)``
+    """
+    assert algo.is_push(), algo
+    if partials is None:
+        assert algo == AllReduceAlgo.TWO_SHOT_PUSH, "1shot_push needs partials"
+        partials = torch.empty(0, dtype=torch.int64, device=input.device)
+    module = get_all_reduce_rmsnorm_module(input.dtype, comm.world_size)
+    output = torch.empty_like(input)
+    residual_out = torch.empty_like(residual)
+    module.all_reduce_rmsnorm(
+        comm,
+        input,
+        residual,
+        weight,
+        output,
+        residual_out,
+        partials,
+        eps,
+        algo.algo_name,
+    )
+    return output, residual_out
 
 
 @cache_once

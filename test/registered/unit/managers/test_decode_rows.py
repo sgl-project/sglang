@@ -1,3 +1,5 @@
+"""DecodeRows steady-state SamplingBatchInfo caching and per-launch penalty isolation."""
+
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -6,36 +8,13 @@ import torch
 
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.custom_logit_processor import DisallowedTokensLogitsProcessor
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.sampling_test_utils import make_sampling_req, publish_sampling_context
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-POOL = "sglang.srt.sampling.sampling_params_pool"
-
-
-def _req(slot, temperature=1.0, penalty_index=None):
-    return SimpleNamespace(
-        kv=SimpleNamespace(req_pool_idx=slot),
-        sampling_params=SimpleNamespace(
-            temperature=temperature,
-            top_p=1.0,
-            top_k=TOP_K_ALL,
-            min_p=0.0,
-            sampling_seed=None,
-            watermark=None,
-        ),
-        filler_seed=0,
-        penalty_index=penalty_index,
-        logit_bias_entries=None,
-    )
-
-
-class _SamplingInfo:
-    def set_step_state(self, reqs, rows, *, num_prefill_rows):
-        self.rows = rows
 
 
 def _batch(reqs, slots=None, forward_mode=ForwardMode.DECODE):
@@ -43,7 +22,7 @@ def _batch(reqs, slots=None, forward_mode=ForwardMode.DECODE):
         reqs=list(reqs),
         forward_mode=forward_mode,
         num_prefill_rows=lambda: 0,
-        sampling_info=_SamplingInfo(),
+        sampling_info=None,
         decode_rows=None,
     )
     _set_slots(batch, slots or [r.kv.req_pool_idx for r in reqs])
@@ -56,49 +35,65 @@ def _set_slots(batch, slots):
 
 
 class TestDecodeRows(CustomTestCase):
-    """A running batch's decode steps share one gather while its requests and
-    their slots stay the same."""
+    """A running batch's decode steps share one gather and SamplingBatchInfo
+    while its requests and their slots stay the same."""
 
     def setUp(self):
         super().setUp()
-        exec_ns = SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=False),
-            features=SimpleNamespace(watermark_algorithm=None),
-        )
-        for target, value in (
-            (f"{POOL}.get_exec", exec_ns),
-            (f"{POOL}.get_spec", SimpleNamespace(speculative_algorithm=None)),
-            (f"{POOL}.num_watermark_fields", 0),
-        ):
-            p = patch(target, lambda value=value: value)
-            p.start()
-            self.addCleanup(p.stop)
+        publish_sampling_context(self, enable_custom_logit_processor=True)
         self.pool = SamplingParamsPool(num_rows=8, vocab_size=8, device="cpu")
-        self.reqs = [_req(1, 0.5), _req(2, 0.25), _req(3, 0.75)]
-        self.pool.write(self.reqs)
+        self.reqs = [
+            make_sampling_req(slot=1, temperature=0.5),
+            make_sampling_req(slot=2, temperature=0.25),
+            make_sampling_req(slot=3, temperature=0.75),
+        ]
+        self.pool.admit(self.reqs)
         p = patch.object(self.pool, "gather", wraps=self.pool.gather)
         p.start()
         self.addCleanup(p.stop)
 
     def launch(self, batch):
         scheduler = SimpleNamespace(sampling_params_pool=self.pool)
-        Scheduler._set_sampling_step_state(scheduler, batch)
-        return batch.sampling_info.rows
+        Scheduler._set_sampling_launch_state(scheduler, batch)
+        return batch.sampling_info
 
-    def test_an_unchanged_step_gathers_nothing(self):
-        batch = _batch(self.reqs)
+    def test_an_unchanged_step_reuses_full_sampling_info_without_gathering(self):
+        """Steady decode reuses the full frozen SamplingBatchInfo -- grammars,
+        sampling masks, and custom logit processors included."""
+        grammar = object()
+        rich_reqs = [
+            make_sampling_req(slot=1, temperature=0.5, grammar=grammar),
+            make_sampling_req(
+                slot=2,
+                temperature=0.25,
+                return_sampling_mask=True,
+                sampling_logprobs_mode="support",
+            ),
+            make_sampling_req(
+                slot=3,
+                temperature=0.75,
+                custom_logit_processor=DisallowedTokensLogitsProcessor.to_str(),
+                custom_params={"token_ids": [1]},
+            ),
+        ]
+        self.pool.admit(rich_reqs)
+        batch = _batch(rich_reqs)
         first = self.launch(batch)
         decode_rows = batch.decode_rows
         self.pool.gather.reset_mock()
 
-        rows = self.launch(batch)
+        second = self.launch(batch)
 
         self.pool.gather.assert_not_called()
-        self.assertIs(rows.temperatures, first.temperatures)
+        self.assertIs(second, first)
         self.assertIs(batch.decode_rows, decode_rows)
+        self.assertEqual(second.grammars, [grammar, None, None])
+        self.assertEqual(second.sampling_mask_batch_indices.tolist(), [1])
+        self.assertEqual(len(second.custom_logit_processors), 1)
+        self.assertEqual(second.custom_logit_processors[0].rows_host, [2])
 
     def test_each_key_change_gathers_again(self):
-        successor = _req(2, 0.125)
+        successor = make_sampling_req(slot=2, temperature=0.125)
         cases = {
             "a new request in a reused slot": (
                 [self.reqs[0], successor, self.reqs[2]],
@@ -110,17 +105,18 @@ class TestDecodeRows(CustomTestCase):
             "a request readmitted into another slot": (
                 self.reqs,
                 [1, 6, 3],
-                [_req(6, 0.25)],
+                [make_sampling_req(slot=6, temperature=0.25)],
                 [0.5, 0.25, 0.75],
             ),
         }
         for name, (reqs, slots, writes, temperatures) in cases.items():
             with self.subTest(name):
-                self.pool.write(self.reqs)
+                self.pool.admit(self.reqs)
                 batch = _batch(self.reqs)
                 self.launch(batch)
                 decode_rows = batch.decode_rows
-                self.pool.write(writes)
+                if writes:
+                    self.pool.admit(writes)
                 batch.reqs = list(reqs)
                 _set_slots(batch, slots)
 
@@ -139,7 +135,7 @@ class TestDecodeRows(CustomTestCase):
 
         rows = self.launch(batch)
 
-        self.assertIs(rows.temperatures, first.temperatures)
+        self.assertIs(rows, first)
         self.assertEqual(batch.decode_rows.slots, [1, 2, 3])
 
     def test_non_decode_launches_leave_the_decode_rows(self):
@@ -156,23 +152,32 @@ class TestDecodeRows(CustomTestCase):
 
         self.assertIsNot(extend.temperatures, first.temperatures)
         self.assertIs(batch.decode_rows, decode_rows)
-        self.assertIs(rows.temperatures, first.temperatures)
+        self.assertIs(rows, first)
 
-    def test_each_launch_gets_its_own_step_penalties(self):
-        """StepPenalties caches its launch's penalties from the counts then."""
-        self.pool.penalty_status_pool = SimpleNamespace(kinds=[1])
-        self.reqs[1].penalty_index = 0
-        self.pool.write([self.reqs[1]])
-        batch = _batch(self.reqs)
+    def test_each_launch_gets_its_own_penalties(self):
+        """for_another_launch reuses cached tensors while giving each decode
+        launch its own PenaltyRows reflecting newly committed tokens."""
+        penalized = make_sampling_req(slot=2, temperature=0.25, frequency_penalty=1.0)
+        reqs = [self.reqs[0], penalized, self.reqs[2]]
+        self.pool.admit(reqs)
+        batch = _batch(reqs)
 
-        first = self.launch(batch).step_penalties
-        first._logit_penalties = (None, None)
-        second = self.launch(batch).step_penalties
+        first = self.launch(batch)
+        first_add, _ = first.penalties.logit_penalties()
+        self.assertEqual(first_add[1, 3].item(), 0.0)
+        first.penalties.commit(torch.tensor([0, 3, 0]))
 
+        second = self.launch(batch)
         self.assertIsNot(second, first)
-        self.assertIsNone(second._logit_penalties)
-        self.assertIs(second.penalty_indices, first.penalty_indices)
-        self.assertEqual(second.batch_indices.tolist(), [1])
+        self.assertIs(second.temperatures, first.temperatures)
+        self.assertIsNot(second.penalties, first.penalties)
+        self.assertIs(second.penalties.penalty_indices, first.penalties.penalty_indices)
+        self.assertEqual(second.penalties.rows.tolist(), [1])
+
+        second_add, _ = second.penalties.logit_penalties()
+        self.assertEqual(second_add[1, 3].item(), -1.0)
+        # First launch keeps its own cached pre-commit penalties.
+        self.assertEqual(first.penalties.logit_penalties()[0][1, 3].item(), 0.0)
 
 
 if __name__ == "__main__":

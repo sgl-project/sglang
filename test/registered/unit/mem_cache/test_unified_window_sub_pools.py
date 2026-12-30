@@ -15,6 +15,7 @@ import torch
 from test_unified_chain_realize import _live_bytes, _page_bytes
 
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
+from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import feasible, first_plan
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
@@ -22,7 +23,9 @@ from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     MLAGeometry,
     WindowLayers,
+    WindowLifetime,
     kv_layer_decls,
+    target_lifetimes,
     window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.plan import (
@@ -33,8 +36,8 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
-register_cuda_ci(est_time=20, stage="extra-a", runner_config="1-gpu-small")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cuda_ci(est_time=15, stage="extra-a", runner_config="1-gpu-small")
 
 _MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16)
 _MLA = MLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16)
@@ -92,7 +95,6 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
         """A draft window equal to any target window shares that window's
         entries; one equal to none gets a band of its own, named by its length
         as a target window of that length would be."""
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
         from sglang.srt.mem_cache.layout.fused_draft import (
             DraftKVGeometry,
             DraftKVProfile,
@@ -123,23 +125,34 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
                         },
                     ),
                     num_runners=1,
-                    ctx=PlacementContext(
-                        host_names=sub_pool_names(decls),
-                        target_windows=target_windows,
-                    ),
+                    ctx=PlacementContext(target_lifetimes=target_lifetimes(decls)),
                     store_dtype=torch.bfloat16,
                 ).placement
                 self.assertEqual(placement.hosts(), (host,))
-                self.assertEqual(host in placement.new_bands, new_band)
-                self.assertEqual(placement.host_kind(host).name, "window")
+                self.assertEqual(
+                    host in placement.own_bands(target_lifetimes(decls)), new_band
+                )
+                self.assertIsInstance(placement.parts[host].lifetime, WindowLifetime)
                 plan = plan_kv_storage(decls, page_size=4, fused_draft=placement)
                 carriers = [
-                    s.name for s in plan.sub_pools if s.spec.draft_region is not None
+                    s.name for s in plan.sub_pools if s.spec.draft_part is not None
                 ]
                 self.assertEqual(carriers, [host])
                 self.assertEqual(
                     len(plan.windows()), len(target_windows) + int(new_band)
                 )
+
+
+def _tree(*, evictable):
+    return SimpleNamespace(
+        full_evictable_size=lambda: evictable,
+        window_evictable_size=lambda name: evictable,
+        supports_mamba=lambda: False,
+        supports_prefix_sharing=lambda: False,
+        window_retain_size=lambda name: 16,
+        window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda: 0,
+    )
 
 
 class TestEveryWindowBudget(CustomTestCase):
@@ -151,17 +164,11 @@ class TestEveryWindowBudget(CustomTestCase):
         return storage.allocator
 
     def _fits(self, allocator, held_back):
-        """A one-page request beside what each window's budget holds back
-        (a pool sharing memory counts its budgets from zero)."""
         page = allocator.page_size
         names = allocator.window_pool_names()
-        demand = KVDemand(page, dict.fromkeys(names, page), 0)
-        return allocator.prealloc_fits(
-            demand,
-            evictable={},
-            full_budget_tokens=0,
-            window_budget_tokens={name: -tokens for name, tokens in held_back.items()},
-        )
+        budget = create_prefill_budget(allocator, _tree(evictable=0))
+        budget.hold_at_least(0, held_back)
+        return budget.admits(KVDemand(page, dict.fromkeys(names, page), 0))
 
     def _room(self, allocator, window):
         """The most tokens ``window`` can hold back beside the request."""
@@ -192,8 +199,6 @@ class TestEveryWindowBudget(CustomTestCase):
         # ... and holding back one page more for running requests' growth
         # refuses it, though the target's window could serve.
         self.assertFalse(self._fits(allocator, {further: room + page}))
-        # A budget above zero holds nothing back.
-        self.assertTrue(self._fits(allocator, {further: -page}))
 
 
 class TestSharedBytesServeEitherSide(CustomTestCase):
@@ -229,14 +234,8 @@ class TestSharedBytesServeEitherSide(CustomTestCase):
         # More owner tokens than evicting the owner's own entries frees.
         demand = KVDemand(held + held // 2, {window: 4}, 0)
         self.assertTrue(allocator.admits(demand, evictable=evictable))
-        # Budgets holding nothing back (counted from zero) admit it too.
         self.assertTrue(
-            allocator.prealloc_fits(
-                demand,
-                evictable=evictable,
-                full_budget_tokens=0,
-                window_budget_tokens={window: 0},
-            )
+            create_prefill_budget(allocator, _tree(evictable=held)).admits(demand)
         )
 
 
