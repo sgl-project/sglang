@@ -22,6 +22,9 @@ from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftMode
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+from sglang.srt.mem_cache.kv_cache_configurator.pool_sizing import (
+    dflash_pd_window_draft_reach,
+)
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import (
     fixed_host_token_capacity,
@@ -440,6 +443,25 @@ def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> 
     )
 
 
+def _bind_window_retention(
+    req_to_token_pool, allocator, sliding_window_size, draft_window_reaches
+):
+    # The tail a running request keeps of each window, which the prefix tree,
+    # PD peers and admission read from the storage alone.
+    draft_reach = dflash_pd_window_draft_reach()
+    if (
+        draft_reach is not None
+        and (window_pool := allocator.target_window_pool()) is not None
+    ):
+        draft_window_reaches = dict(draft_window_reaches or {})
+        draft_window_reaches[window_pool] = max(
+            draft_window_reaches.get(window_pool, 0), draft_reach
+        )
+    kv_storage_of(req_to_token_pool, allocator).bind_window_retention(
+        sliding_window_size, draft_window_reaches
+    )
+
+
 def build_tree_cache(
     *,
     server_args: ServerArgs,
@@ -488,10 +510,11 @@ def build_tree_cache(
         )
 
     req_to_token_pool, token_to_kv_pool_allocator, _ = tp_worker.get_memory_pool()
-    # The tail a running request keeps of each window, which the prefix tree,
-    # PD peers and admission read from the storage alone.
-    kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator).bind_window_retention(
-        sliding_window_size, draft_window_reaches
+    _bind_window_retention(
+        req_to_token_pool,
+        token_to_kv_pool_allocator,
+        sliding_window_size,
+        draft_window_reaches,
     )
     mtp_draft_device_pools = (
         () if hicache_draft_plan is None else hicache_draft_plan.packed_device_pools

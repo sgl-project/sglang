@@ -1203,7 +1203,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._verify_planner.set_forced_budget_frac(frac)
 
     def clear_info_records(self) -> None:
-        self._info_dumper.clear()
+        if self._hosts_draft:
+            self._info_dumper.clear()
 
     def extra_internal_state(self) -> dict[str, Any]:
         if not self._hosts_draft:

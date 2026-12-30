@@ -752,6 +752,10 @@ class Envs:
     # SWA pool) instead of its full-attention slots. Needs draft window <= the
     # target's sliding window; ignored (with the reason logged) where it does not apply.
     SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV = EnvBool(True)
+    # Under PD disaggregation keep that pool on the sliding-window slots and send
+    # it with the target's window state instead of as KV pages. Set it on both
+    # servers; mori transfer backend only.
+    SGLANG_ROCM_DFLASH_PD_WINDOW_DRAFT_KV = EnvBool(False)
 
     # ===================================================================
     # Scheduler token budgeting and admission
@@ -848,6 +852,10 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # Opt grouped MoRI prefill into the PP last-chunk early send.
+    SGLANG_PP_DISAGG_PREFILL_EARLY_KV_SEND = EnvBool(False)
+    # Compare scheduled requests before a stage waits on the previous stage's tensors.
+    SGLANG_PP_DISAGG_PREFILL_CHECK_STAGE_BATCHES = EnvBool(False)
     # PD prefill under PP: copy each result's sampled ids and EAGLE draft rows to the
     # host on the copy stream, before the result event. False copies them synchronously
     # in result processing, which waits for the forward just launched. Only the last
@@ -2655,6 +2663,8 @@ class Envs:
     # ===================================================================
     # Muse Spark Hopper (SM90) kernels; off: the stock paths.
     SGLANG_MUSE_SPARK_HOPPER_KERNELS = EnvBool(True)
+    # KV head groups per pipeline stage, one per decode attention-TP rank.
+    SGLANG_ROCM_MUSE_PP_KV_GROUPS = EnvInt(0)
     # FP8 Q (per-tensor dynamic scale) for full-layer extend of >= 256 tokens.
     SGLANG_ROCM_MUSE_EXTEND_FP8_Q = EnvBool(True)
     # Target verify full layers on FP8 Q / K MFMA and FP8 P (the prefill FP8 path's numerics); =0 keeps exact BF16.

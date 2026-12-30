@@ -427,19 +427,29 @@ class SchedulerPPMixin:
 
     def _pp_pd_early_send_enabled(self: Scheduler) -> bool:
         """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND, where the last chunk needs nothing
-        that only the result brings and the engine can leave the aux to another stage
-        (only the Mooncake sender takes ``send_aux``), on a verified layout."""
+        that only the result brings and only the last stage writes the aux."""
         if not (
             envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get()
             and get_parallel().pp_size > 1
         ):
             return False
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        backend = get_disagg().disaggregation_transfer_backend
+        if backend == "mori":
+            if not (
+                envs.SGLANG_PP_DISAGG_PREFILL_EARLY_KV_SEND.get()
+                and kv_mgr.kv_args.kv_head_groups is not None
+            ):
+                return False
+            allowed_states = {StateType.SWA}
+        elif backend == "mooncake":
+            allowed_states = _PP_PD_EARLY_SEND_STATE_TYPES
+        else:
+            return False
         return (
-            get_disagg().disaggregation_transfer_backend == "mooncake"
-            and isinstance(self.tree_cache, UnifiedRadixCache)
+            isinstance(self.tree_cache, UnifiedRadixCache)
             and not kv_mgr.is_hybrid_mla_backend
-            and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
+            and set(kv_mgr.kv_args.state_types) <= allowed_states
             and not defers_decode_allocation()
             and self.kv_checksum_computer is None
             and not self.enable_staging
@@ -485,8 +495,12 @@ class SchedulerPPMixin:
                 # A decode rank that never pulls the last stage (decode runs PP)
                 # reads its aux from this stage, so it keeps the result path.
                 sender = req.disagg_kv_sender
-                if sender.kv_mgr.decode_pulls_last_pp_stage(
-                    sender.bootstrap_room, last_stage_layers
+                # MoRI writes aux only on the last stage, including on the result path.
+                if (
+                    get_disagg().disaggregation_transfer_backend == "mori"
+                    or sender.kv_mgr.decode_pulls_last_pp_stage(
+                        sender.bootstrap_room, last_stage_layers
+                    )
                 ):
                     self._pp_pd_send_last_chunk_early(req, launch_event, None)
             return
@@ -696,6 +710,8 @@ class SchedulerPPMixin:
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
             )
 
+        check_batches = envs.SGLANG_PP_DISAGG_PREFILL_CHECK_STAGE_BATCHES.get()
+        batch_send_work = []
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -717,6 +733,10 @@ class SchedulerPPMixin:
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
+                if check_batches:
+                    if not self.pp_group.is_first_rank:
+                        prev_batch = self._pp_recv_pyobj_from_prev_stage()
+                    self._pp_commit_comm_work(batch_send_work)
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
@@ -746,6 +766,23 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
+                if check_batches:
+                    digest = (
+                        [
+                            (req.rid, req.prefix_len, req.extend_end)
+                            for req in batch.reqs
+                        ]
+                        if batch
+                        else []
+                    )
+                    if (
+                        not self.pp_group.is_first_rank
+                        and [tuple(row) for row in prev_batch] != digest
+                    ):
+                        raise RuntimeError(
+                            f"Pipeline stage {get_parallel().pp_rank} scheduled {digest} "
+                            f"but the previous stage scheduled {prev_batch} (rid, prefix_len, extend_end)"
+                        )
                 self.cur_batch_for_debug = cur_batch
                 if cur_batch:
                     server_is_idle = False
@@ -799,6 +836,10 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
+                    if check_batches:
+                        batch_send_work = self._pp_send_pyobj_to_next_stage(
+                            digest, async_send=True
+                        )
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
