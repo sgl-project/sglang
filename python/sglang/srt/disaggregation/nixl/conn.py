@@ -2985,6 +2985,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 continue
             src_dim = src_state_dim_per_tensor[i]
             dst_dim = dst_state_dim_per_tensor[j]
+            # Slice offsets use the destination stride, but copy sizes use the source.
+            if src_dim and dst_dim and src_item_len * dst_dim != dst_item_len * src_dim:
+                raise RuntimeError(
+                    "Mamba state bytes per sharded dimension differ between "
+                    f"prefill and decode: src[{i}]={src_item_len}/{src_dim}, "
+                    f"dst[{j}]={dst_item_len}/{dst_dim}"
+                )
 
             conv_shard_groups = (
                 src_state_conv_shard_groups[i]
@@ -3326,9 +3333,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         raise RuntimeError(
                             f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {st.upper()} hybrid models yet."
                         )
-                    # Without layer IDs the flat copy uses the source stride on both sides.
-                    if not (src_lids or dst_lids) and list(src_lens) != list(dst_lens):
-                        raise RuntimeError("QSA state item length mismatch")
                     if not should_send_replicated_state(
                         src_attn_tp_size=src_tp_size,
                         dst_attn_tp_size=decode_tp_size,

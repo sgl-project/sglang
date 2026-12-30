@@ -231,16 +231,21 @@ class TestNixlReplicatedState(CustomTestCase):
         dst_tp=1,
         *,
         mixed=False,
+        shard_bytes=(16, 32),
         dst_bytes=8,
         missing_dims=False,
     ):
         mgr = object.__new__(NixlKVManager)
-        mgr.is_mla_backend = mgr.enable_unified_memory = False
+        mgr.is_mla_backend = mgr.is_hybrid_mla_backend = False
+        mgr.enable_unified_memory = False
         mgr.pp_size = 1
         mgr.attn_tp_size = mgr.state_tp_size = src_tp
         mgr._prepared_state_plans = weakref.WeakKeyDictionary()
         src = [0x10000, 0x20000] if mixed else [0x10000]
         dst = [0x30000, 0x40000] if mixed else [0x30000]
+        layer_ids = (
+            [[0]] if st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED) else [[]]
+        )
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,
             engine_rank=rank,
@@ -249,8 +254,8 @@ class TestNixlReplicatedState(CustomTestCase):
             state_types=[st],
             state_sub_pools=[None],
             state_data_ptrs=[src],
-            state_layer_ids=[[]],
-            state_item_lens=[[16, 8] if mixed else [8]],
+            state_layer_ids=layer_ids,
+            state_item_lens=[[shard_bytes[0], 8] if mixed else [8]],
             state_dim_per_tensor=[[4, 0] if mixed else [0]],
         )
         agent = StagingFakeAgent()
@@ -263,7 +268,8 @@ class TestNixlReplicatedState(CustomTestCase):
             peer_gpu_id=1,
             peer_layout=nixl_peer_layout(
                 attn_tp_size=dst_tp,
-                state_item_lens=[[32, dst_bytes] if mixed else [dst_bytes]],
+                state_layer_ids=layer_ids,
+                state_item_lens=[[shard_bytes[1], dst_bytes] if mixed else [dst_bytes]],
                 state_dim_per_tensor=[] if missing_dims else [[8, 0] if mixed else [0]],
             ),
         )
@@ -282,6 +288,23 @@ class TestNixlReplicatedState(CustomTestCase):
                 expected.append([0x40010, 8, 1])
             np.testing.assert_array_equal(dst, expected)
             self.assertEqual(len(src), len(expected))
+
+    @patch.object(NixlKVManager, "_transfer_copies")
+    def test_reject_mismatched_mamba_shard_widths_before_transfer(self, transfer):
+        # TP2 -> TP1, with four source and eight destination elements per slot.
+        for src_bytes, dst_bytes in ((4, 2), (2, 4)):
+            for rank in range(2):
+                with self.subTest(src_bytes=src_bytes, dst_bytes=dst_bytes, rank=rank):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "bytes per sharded dimension"
+                    ):
+                        self._send(
+                            StateType.MAMBA,
+                            rank,
+                            mixed=True,
+                            shard_bytes=(4 * src_bytes, 8 * dst_bytes),
+                        )
+                    transfer.assert_not_called()
 
     def test_reject_heterogeneous_qsa_staging(self):
         mgr = object.__new__(NixlKVManager)
@@ -322,8 +345,12 @@ class TestNixlReplicatedState(CustomTestCase):
                             self.assertEqual(calls, [])
 
     def test_reject_mismatched_lengths_and_unrelated_state(self):
-        for st in (StateType.MAMBA, StateType.QSA_PENDING, StateType.QSA_COMPRESSED):
-            with self.assertRaisesRegex((ValueError, RuntimeError), "length"):
+        with self.assertRaisesRegex(ValueError, "length"):
+            self._send(StateType.MAMBA, 0, dst_bytes=16)
+        for st in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED):
+            with self.assertRaisesRegex(
+                RuntimeError, "item length mismatch for paired"
+            ):
                 self._send(st, 0, dst_bytes=16)
         with self.assertRaisesRegex(RuntimeError, "different TP"):
             self._send(StateType.BLOCK_SCALE, 0)
