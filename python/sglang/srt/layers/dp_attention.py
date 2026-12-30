@@ -698,17 +698,16 @@ def get_dp_local_slice_cpu(
     return local_start_pos, local_num_tokens
 
 
-from sglang.kernels.ops.memory.memcpy_triton import (
-    memcpy_triton,
-    move_rows_zero_pad,
-)
+from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
 from sglang.srt.distributed.utils import all_gather_single
 
 
 # TODO: write c++ kernel for cpu
-def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False):
+def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False, addend=None):
     assert dim == 0, "Only dim=0 supported"
     assert src.shape[1:] == dst.shape[1:], "src and dst must have same trailing shape"
+    if addend is not None:
+        src = src + addend
 
     total_rows_dst, total_rows_src = dst.shape[0], src.shape[0]
     dst_start, src_start = 0, 0
@@ -738,14 +737,16 @@ def memcpy_cpu(dst, src, dim, offset, sz, offset_src, zero_rest=False):
 memcpy_func = memcpy_cpu if _is_cpu else memcpy_triton
 
 
-def memcpy(dst, src, dim, offset, sz, offset_src, zero_rest=False):
-    memcpy_func(dst, src, dim, offset, sz, offset_src, zero_rest=zero_rest)
+def memcpy(dst, src, dim, offset, sz, offset_src, zero_rest=False, addend=None):
+    memcpy_func(
+        dst, src, dim, offset, sz, offset_src, zero_rest=zero_rest, addend=addend
+    )
 
 
 def dp_fused_row_moves(tokens: torch.Tensor) -> bool:
-    """Whether a DP gather by all-reduce or a DP scatter of ``tokens`` zero-fills
-    its destination and moves the rank's rows in one kernel: on gfx1250, unless
-    SGLANG_DP_FUSED_ROW_MOVES is off."""
+    """Whether a DP gather by all-reduce of ``tokens`` adds the residual in the
+    kernel that places the rank's rows, and may hand on the all-reduce's output
+    without copying it back: on gfx1250, unless SGLANG_DP_FUSED_ROW_MOVES is off."""
     return (
         _is_gfx1250
         and tokens.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -802,21 +803,9 @@ def _dp_gather_via_all_reduce(
     )
     if addend is not None and not fused:
         local_tokens += addend
+        addend = None
 
-    if fused:
-        assert local_tokens.untyped_storage() is not global_tokens.untyped_storage(), (
-            "aliasing between global_tokens and local_tokens not allowed"
-        )
-        # Zero fill, the rank's rows and the add in one launch.
-        move_rows_zero_pad(
-            global_tokens,
-            local_tokens,
-            local_start_pos,
-            local_num_tokens,
-            False,
-            addend,
-        )
-    elif local_tokens.shape[0] > 0 and writes:
+    if local_tokens.shape[0] > 0 and writes:
         assert local_tokens.untyped_storage() is not global_tokens.untyped_storage(), (
             "aliasing between global_tokens and local_tokens not allowed"
         )
@@ -830,6 +819,7 @@ def _dp_gather_via_all_reduce(
                 local_num_tokens,
                 False,
                 zero_rest=True,
+                addend=addend,
             )
         else:
             global_tokens.fill_(0)
@@ -1418,25 +1408,6 @@ def dp_scatter(
     # local_num_tokens is not necessarily the same as local_tokens.shape[0],
     # since local_tokens may be padded for cuda graph
     local_start_pos, local_num_tokens = get_dp_local_info(forward_batch)
-
-    # A residual can be FP32 even when the gathered buffer is BF16. The
-    # original copy casts between dtypes; the fused row move does not.
-    if (
-        cp_shard_counts is None
-        and dp_fused_row_moves(local_tokens)
-        and local_tokens.dtype == global_tokens.dtype
-    ):
-        assert local_tokens.is_contiguous()
-        assert global_tokens.is_contiguous()
-        if local_tokens.shape[0] > 0:
-            assert (
-                local_tokens.untyped_storage() is not global_tokens.untyped_storage()
-            ), "aliasing between local_tokens and global_tokens not allowed"
-            # Zero fill and the rank's rows in one launch.
-            move_rows_zero_pad(
-                local_tokens, global_tokens, local_start_pos, local_num_tokens, True
-            )
-        return
 
     assert local_tokens.is_contiguous()
     assert global_tokens.is_contiguous()

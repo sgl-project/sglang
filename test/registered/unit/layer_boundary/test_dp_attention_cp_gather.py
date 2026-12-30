@@ -151,8 +151,8 @@ class TestFusedDpRowMoves(CustomTestCase):
                 with dp_attention.envs.SGLANG_DP_FUSED_ROW_MOVES.override(False):
                     self.assertFalse(dp_attention.dp_fused_row_moves(rows))
 
-    def test_gather_and_residual_scatter(self):
-        # Keep the real dispatch and emulate only the device kernel and collective.
+    def test_gather_adds_residual_and_scatter_returns_it(self):
+        # Keep the real dispatch; the CPU copy stands in for the device kernel.
         parallel = SimpleNamespace(
             attn_tp_rank=0, attn_cp_rank=0, attn_cp_size=1, tp_group=None
         )
@@ -162,21 +162,13 @@ class TestFusedDpRowMoves(CustomTestCase):
             dp_local_num_tokens=torch.tensor(2),
         )
 
-        def move(dst, src, offset, size, offset_src, addend=None):
-            self.assertEqual(dst.dtype, src.dtype)
-            if addend is not None:
-                self.assertEqual(src.dtype, addend.dtype)
-                src = src + addend
-            dst.zero_()
-            dp_attention.memcpy_cpu(dst, src, 0, offset, size, offset_src)
-
         bf16, fp32 = torch.bfloat16, torch.float32
-        for hidden_dtype, residual_dtype, buffer_dtype, symm_mem, expected_moves in (
-            (bf16, bf16, bf16, False, 2),
-            (bf16, bf16, bf16, True, 2),
-            (bf16, fp32, bf16, False, 0),
-            (fp32, fp32, bf16, False, 0),
-            (torch.double, torch.double, torch.double, False, 0),
+        for hidden_dtype, residual_dtype, buffer_dtype, symm_mem, fused in (
+            (bf16, bf16, bf16, False, True),
+            (bf16, bf16, bf16, True, True),
+            (bf16, fp32, bf16, False, False),
+            (fp32, fp32, bf16, False, False),
+            (torch.double, torch.double, torch.double, False, False),
         ):
             buf = torch.full((4, HIDDEN), PAD_VALUE, dtype=buffer_dtype)
             hidden = torch.full((3, HIDDEN), 2, dtype=hidden_dtype)
@@ -200,10 +192,9 @@ class TestFusedDpRowMoves(CustomTestCase):
                     dp_attention, "world_dp_gather_enabled", return_value=False
                 ),
                 patch.object(dp_attention, "dp_gather_is_variable", return_value=False),
-                patch.object(dp_attention, "memcpy_func", dp_attention.memcpy_cpu),
                 patch.object(
-                    dp_attention, "move_rows_zero_pad", side_effect=move
-                ) as moves,
+                    dp_attention, "memcpy_func", side_effect=dp_attention.memcpy_cpu
+                ) as copies,
                 patch.object(
                     dp_attention, "tensor_model_parallel_all_reduce", lambda x: x + 1
                 ),
@@ -217,11 +208,13 @@ class TestFusedDpRowMoves(CustomTestCase):
                 expected_back = torch.full_like(residual, 6)
                 expected_back[2:] = 0
                 torch.testing.assert_close(back, expected_back)
-                self.assertEqual(moves.call_count, expected_moves)
+                gather_copy, scatter_copy = copies.call_args_list
+                self.assertEqual(gather_copy.kwargs["addend"] is not None, fused)
+                self.assertIsNone(scatter_copy.kwargs["addend"])
                 if symm_mem:
                     # Copied back: the buffer may be in the symmetric pool.
                     torch.testing.assert_close(buf, expected)
-                elif expected_moves:
+                elif fused:
                     # The reduction result was consumed without a copy back.
                     torch.testing.assert_close(buf, expected - 1)
 

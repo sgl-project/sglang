@@ -1282,11 +1282,10 @@ class Envs:
     # aiter all-gather's registered input pool with the pad rows zeroed (one kernel),
     # in place of masked_fill on the rows plus the all-gather's own copy-in.
     SGLANG_HIP_DP_FUSED_PAD_GATHER = EnvBool(False)
-    # gfx1250 only: DP gather by all-reduce and DP scatter of floating-point rows
-    # take one kernel that zero-fills the destination and moves the rank's rows
-    # (the gather of _dp_gather_sum_read also adds the residual in it), and that
-    # gather hands on the all-reduce's output instead of copying it back into its
-    # buffer. Set to 0 for the separate fill, add and copies.
+    # gfx1250 only: the DP gather by all-reduce of _dp_gather_sum_read adds the
+    # residual in the kernel that places the rank's rows, and hands on the
+    # all-reduce's output instead of copying it back into its buffer. Set to 0 for
+    # the separate add and the copy back.
     SGLANG_DP_FUSED_ROW_MOVES = EnvBool(True)
     # MAX_LEN DP gather + aiter MoE runner on HIP: route the gathered pad rows (zero-filled
     # before the gather) to an expert this rank masks off, so the MoE sort drops them

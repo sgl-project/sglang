@@ -1,6 +1,6 @@
-"""memcpy_triton with zero_rest must copy the rows counted by the GPU size tensor and
-zero the rest of dst in both directions, also when a captured graph replays with new
-offsets and sizes."""
+"""memcpy_triton with zero_rest must copy the rows counted by the GPU size tensor, plus
+an optional addend, and zero the rest of dst in both directions, also when a captured
+graph replays with new offsets and sizes."""
 
 import sys
 
@@ -86,6 +86,29 @@ def test_zero_rest_stops_at_the_end_of_src(monkeypatch, hidden, offset_src):
     memcpy_triton(dst, src, 0, offset_gpu, count_gpu, offset_src, zero_rest=True)
     copied = held - offset if offset_src else held
     assert torch.equal(dst, _expected(dst, src, offset, copied, offset_src))
+
+
+@pytest.mark.parametrize("offset_src", [True, False], ids=["scatter", "gather"])
+@pytest.mark.parametrize("rows", [0, 17, _LOCAL_ROWS])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_addend_matches_a_separate_add(zero_rest_path, dtype, rows, offset_src):
+    """The rows copied must equal torch's src + addend bit for bit, src unchanged."""
+    from sglang.kernels.ops.memory.memcpy_triton import memcpy_triton
+
+    offset = 5
+    backing, dst, src = _buffers(offset_src, 7168, dtype)
+    # Random fractions, so that the sums need rounding.
+    src.normal_()
+    addend = torch.randn_like(src)
+    src_before = src.clone()
+    offset_gpu = torch.tensor(offset, device=_DEVICE)
+    rows_gpu = torch.tensor(rows, device=_DEVICE)
+    memcpy_triton(
+        dst, src, 0, offset_gpu, rows_gpu, offset_src, zero_rest=True, addend=addend
+    )
+    assert torch.equal(dst, _expected(dst, src + addend, offset, rows, offset_src))
+    assert torch.equal(src, src_before)
+    assert torch.all(backing[-1] == 77)
 
 
 @pytest.mark.parametrize("offset_src", [True, False], ids=["scatter", "gather"])
