@@ -26,7 +26,10 @@ from sglang.multimodal_gen.runtime.observability.logging import (  # isort: skip
 globally_suppress_loggers()
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    SamplingParams,
+    quality_allows,
+)
 from sglang.multimodal_gen.runtime.distributed import (
     get_replica_group,
     get_sp_group,
@@ -377,6 +380,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             max_bytes=budget * 1024**2 if budget is not None else None,
         )
         self.memory_occupation: MemoryOccupationController | None = None
+        self.overlap_image_encoding = (
+            gpus_per_replica == 1
+            and current_platform.is_cuda()
+            and getattr(self.pipeline, "overlap_image_encoding", False)
+        )
         self._async_output_save = (
             server_args.async_output_save
             and self.is_output_rank
@@ -1172,7 +1180,16 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # Perf-instrumented requests stay synchronous: their finalize runs a
         # replica-wide all_reduce that must not fire from a second thread.
         return (
-            self._async_output_save
+            (
+                self._async_output_save
+                or (
+                    self.overlap_image_encoding
+                    and req.return_image_bytes
+                    and not req.enable_upscaling
+                    and not req.profile
+                    and quality_allows(req.quality, "lossless")
+                )
+            )
             and not req.is_warmup
             and not req.extra.get("server_internal_prewarm")
             # Realtime chunks of adapters that opt in convert their frames to
