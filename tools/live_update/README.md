@@ -111,15 +111,69 @@ and cannot reverse arbitrary writes. Changing `cache.setdefault(key, 2)` to use 
 old keys at 2. Undo can leave new keys at 3. Invalidate both sets or restart the owner.
 If the client reports no changes, stop. Undo could revert an earlier trial.
 
+## Warm up the workload you edit
+
+On the first launch of a development text server, Live Update sends a few
+short, non-streaming greedy requests to observe Chat, batched Completions,
+prefix reuse and scoring. Each example generates one token per prompt.
+The batch primes a prefix for the next request. Only the native scoring
+requests ask for log probabilities. Use a custom example for OpenAI top-k
+output scores, sampling penalties or streaming. Live Update skips Chat
+without a template and prefix reuse without Radix Cache. The chunking
+probe uses the configured chunk size plus
+32 tokens only if the prompt fits within 1,024 tokens, the input limit and
+the request budget with 16 tokens to spare.
+
+The built-in HTTP examples are optional. A failed request logs a warning.
+They share a five-second request budget. In-flight cleanup can take longer.
+A short greedy check scores three input and two output tokens, then flushes
+the prefix cache. This check and worker validation must succeed before edits
+are accepted. Replacement workers repeat only the short check.
+`--skip-server-warmup` skips all these requests.
+
+Set `LU_WARMUP_FILE` to a JSON file to replace the built-in HTTP examples
+with small requests from your own tests. Use `[]` for the short check alone.
+A failed custom request stops Live Update startup so a broken test is visible.
+For example, save this as `warmup.json`.
+
+```json
+[
+  {"path": "/v1/completions", "body": {"prompt": "A prime number is", "temperature": 0, "max_tokens": 3}},
+  {"path": "/generate", "body": {"text": "Explain prefix caching.", "sampling_params": {"temperature": 0, "max_new_tokens": 3}, "return_logprob": true}}
+]
+```
+
+```bash
+LU_WARMUP_FILE="$PWD/warmup.json" sglang-dev launch --model-path "$MODEL" --host 127.0.0.1
+```
+
+The server sends the requests in order to its own `/generate`,
+`/v1/completions` or `/v1/chat/completions` endpoints during initial startup.
+It uses the served model for omitted OpenAI model names. Use trusted text inputs
+and small token limits. Custom requests can compile kernels or consume RNG
+state. They run once at launch. Live Update waits for HTTP cleanup, including
+streaming background tasks, before accepting the first edit. A worker restart
+runs only the short scoring probe. Check the plan again after a restart.
+
 ## Stage defaults for new code
 
-Choose a directory that matches **when the engine uses the code**. Warmup can
-miss existing functions on branches it never runs. The same lookup applies to
-existing functions, new helpers and functions in new files.
+Use directories with a stable lifecycle. A new subdirectory inherits the nearest
+mapped parent. If a change introduces initialization, registration, persistent
+state or weight generation into a request or forward path, restart the owner
+and explicitly refresh any incompatible weights. Test session edits with no
+sessions that need to survive the update.
 
-1. Use the function's recorded stages if available.
-2. Look up an exact file in [`STAGE_DEFAULTS`](sglang_live_update/contracts.py).
-3. Walk up to the nearest mapped directory.
+For ordinary functions in loaded modules, structural and binding checks still apply.
+
+1. Use recorded execution stages when available.
+2. Treat unobserved initialization and loading names such as `_init_*`, `create_*`
+   and `weight_loader*` as startup work. A request helper with such a name can
+   need a restart if warmup missed it.
+3. Check the exact file in [`STAGE_DEFAULTS`](sglang_live_update/contracts.py),
+   then walk up to the nearest mapped directory. In the quantization subtree,
+   forward and supported apply methods are eligible for forward updates.
+4. For startup work or a missing default, restart workers when only workers or
+   the detokenizer loaded the module. Restart the service if HTTP loaded it too.
 
 Edit `tools/live_update/sglang_live_update/contracts.py` **before starting the server**.
 Rebuild and reinstall if using a wheel.
@@ -149,8 +203,9 @@ import-time registration and unmapped new modules may require a restart.
 A directory rule cannot refresh weights or reset persistent state.
 
 In the check API, `inferred_stage` is a default and `stages` holds observations.
-Each process watches an unobserved installed function until its first Python
-entry or removal. This can inform the **next** edit. CUDA Graph replay may
+After warmup, ordinary requests do not record previously unseen functions
+automatically. A successful swap can arm a local probe for an installed function
+until its first Python entry or removal. The result can inform the **next** edit. CUDA Graph replay may
 skip the Python call, and one call cannot establish every possible use.
 
 ## Inspecting a dormant branch
@@ -169,24 +224,52 @@ observation. A nested resource stage re-enables observation.
 
 ## Tune an idle engine
 
-Use the same initialized client with a synchronized checkout. Send configuration and
-source edits separately. For example, start with a 512-token chunk and 16-token pages.
+Submit settings separately from source edits. Run `check` first. Use `apply`
+for Runtime or Model Forward, and `restart` for warm restart. The examples
+assume a fixed 512-token chunk allocation and 16-token pages.
 
 ```bash
+sglang-dev check --config '{"chunked_prefill_size":256}'
 sglang-dev apply --config '{"chunked_prefill_size":256}'
-sglang-dev restart --config '{"context_length":8192,"mem_fraction_static":0.33}'
+sglang-dev check --config '{"max_running_requests":12}'
+sglang-dev restart --config '{"max_running_requests":12}'
+
+# With decode shapes through 16 and prefill shapes through 512 at worker launch
+sglang-dev check --config '{"cuda_graph_max_bs_decode":8}'
+sglang-dev apply --config '{"cuda_graph_max_bs_decode":8}'  # after a Model Forward result
 ```
 
-- `apply` accepts only a positive, page-aligned chunk size within the current worker's
-  fixed allocation. It clears prefix caches and preserves the previous code undo slot.
-- `restart` rebuilds workers from the launch inputs and accumulated settings. The six
-  allowed keys are `disable_overlap_schedule`, `chunked_prefill_size`,
-  `context_length`, `mem_fraction_static`, `page_size` and `mamba_ssm_dtype`.
-  Other keys are rejected. A worker restart retires the code undo slot.
-  Use it to grow past the current chunk allocation. Compatible cached weights stay resident.
-- Read effective values in `/server_info` under `internal_states`. Top-level flags describe
-  startup. Send the previous values to undo tuning. Restart the entire service to reset
-  the session. Use the native `/set_internal_state` for `max_running_requests_cap`.
+The check resolves the proposed launch settings without stopping workers or
+consuming the undo slot. It cannot predict available GPU memory or prove the
+model uses an option. Verify the changed path and the effective settings in
+the worker states under `/server_info`. Top-level flags describe startup.
+
+| Plan | Allowed keys |
+| --- | --- |
+| Runtime when the chunk fits, otherwise warm restart | `chunked_prefill_size` |
+| Warm restart for scheduling and KV memory | `disable_overlap_schedule`, `context_length`, `mem_fraction_static`, `page_size`, `max_running_requests`, `max_total_tokens`, `max_prefill_tokens`, `disable_radix_cache` |
+| Warm restart for attention | `attention_backend` (flashinfer or triton) |
+| Model Forward within the original capture sizes, otherwise warm restart | `cuda_graph_max_bs_decode`, `cuda_graph_max_bs_prefill`, `disable_decode_cuda_graph`, `disable_prefill_cuda_graph` |
+| Warm restart for Mamba state | `mamba_ssm_dtype`, `max_mamba_cache_size`, `mamba_full_memory_ratio`, `mamba_track_interval` |
+
+- A single positive, page-aligned chunk change within the fixed allocation
+  clears prefix caches and keeps the last code undo.
+- For graph settings, use `apply` only after `check` reports Model Forward.
+  This needs a supported text engine and a graph-only request. Each enabled
+  phase must use its original backend and a subset of its launch sizes.
+  Disabling a phase moves it to eager execution. You can re-enable it within
+  the same limits. Larger or mixed changes need an explicit `restart`.
+- Graph updates drain the engine, clear caches and recapture all enabled
+  phases on the same workers. Changing the graphs retires the code undo slot.
+  Repeating the active graph settings returns `noop` and keeps that slot.
+  Reapply old settings to restore the earlier configuration. Check actual
+  graph sizes, the model path and outputs against a fresh launch.
+- `restart` re-resolves accumulated settings, replaces workers and retires
+  the code undo. HTTP and compatible cached weights remain available.
+  Changing Mamba state precision can also change its auto-selected decoder.
+- Other keys or conflicting overrides are rejected. Use the native
+  `/set_internal_state` for `max_running_requests_cap`, a temporary cap within
+  existing capacity. Restart the whole service to reset the session.
 
 ## Weight Cache
 

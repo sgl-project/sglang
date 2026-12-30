@@ -916,7 +916,7 @@ def test_r2_audit_regressions(tmp_path):
     """Regression coverage for every Round-2 GPT-6.3 P0/P1 finding."""
     pkg = package_root()
 
-    # Loader-like names alone do not establish a worker startup dependency.
+    # An unobserved edit can require a restart without refreshing the snapshot.
     recs, roster = _make_records(
         rank_loaded=(
             "srt/layers/quantization/fp8_utils.py",
@@ -958,7 +958,12 @@ def test_r2_audit_regressions(tmp_path):
             backend_certified=True,
             allow_live_runtime=True,
         )
-        assert p.level == Level.RUNTIME and not p.reload_weights, (rel, fn_name, p)
+        expected = (
+            Level.WARM_RESTART
+            if rel.startswith("srt/layers/quantization/")
+            else Level.MODEL_FORWARD
+        )
+        assert p.level == expected and not p.reload_weights, (rel, fn_name, p)
 
     p_daemon_only = plan.plan(
         [
@@ -1139,7 +1144,7 @@ def test_r2_audit_regressions(tmp_path):
         and not p_ln.reload_weights
     )
 
-    # Unobserved FP8 helper follows the ordinary runtime policy.
+    # Unobserved FP8 helpers require a fresh worker unless they are compute entries.
     fp8_src = SourceTree(str(pkg)).read("srt/layers/quantization/fp8_utils.py")
     idx = fp8_src.index(":\n", fp8_src.index("def per_block_cast_to_fp8(")) + 2
     fp8_new = fp8_src[:idx] + "    _p_r3 = 1\n" + fp8_src[idx:]
@@ -1154,7 +1159,7 @@ def test_r2_audit_regressions(tmp_path):
         backend_certified=True,
         allow_live_runtime=True,
     )
-    assert p_fp8.level == Level.RUNTIME and not p_fp8.reload_weights
+    assert p_fp8.level == Level.WARM_RESTART and not p_fp8.reload_weights
 
     # R3-P0-1: Unloaded semantic edit lazily imported later fails undo_covered!
     p_unloaded = plan.plan(
