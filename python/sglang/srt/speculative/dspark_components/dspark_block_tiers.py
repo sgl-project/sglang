@@ -26,6 +26,7 @@ import msgspec
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     get_spec,
@@ -58,12 +59,12 @@ def dspark_default_adaptive_config(launch_block: int) -> dict[str, dict]:
 
 
 def dspark_default_table_fixed_reason(cfg) -> Optional[str]:
-    """Why the built-in table runs the launch block fixed: no rank reaches a tier that allows a shorter block.
+    """Why the built-in table runs the launch block fixed: no rank reaches the tier that leaves it.
     cfg: the resolving view once the running limit is resolved."""
     if cfg.speculative_adaptive_config is not None or cfg.cuda_graph_config is None:
         return None
     decode = cfg.cuda_graph_config.decode
-    short_from = DSPARK_DEFAULT_TIER_STARTS[1]
+    short_from = DSPARK_DEFAULT_TIER_STARTS[-1]
     if decode.backend == Backend.DISABLED or not decode.bs:
         limit = "decode graphs are off"
     else:
@@ -79,7 +80,7 @@ def dspark_default_table_fixed_reason(cfg) -> Optional[str]:
             "(graph sizes and --max-running-requests)"
         )
     return (
-        f"{limit}, and the built-in table allows a shorter block only from {short_from} "
+        f"{limit}, and the built-in table switches to a shorter block only from {short_from} "
         "requests in a decode graph; --speculative-adaptive-config sets other tiers"
     )
 
@@ -87,6 +88,10 @@ def dspark_default_table_fixed_reason(cfg) -> Optional[str]:
 def dspark_adaptive_unsupported_reason(server_args: ServerArgs) -> Optional[str]:
     """Why the arguments rule out adaptive DSPARK; the worker checks the rest at start-up."""
     view = resolved_view(server_args)
+    if not current_platform.is_cuda():
+        return (
+            "it needs NVIDIA GPUs (start-up warms the CUDA attention backend's kernels)"
+        )
     if view.disaggregation_mode == "prefill":
         return "a prefill server runs no decode step"
     if not attn_dp_enabled_of(view) or view.attn_dp_size != view.tp_size:
@@ -239,7 +244,6 @@ class DSparkBlockPolicy:
         self._tiers = tiers  # the table the states and graphs are built for
         self._choice_tiers = tiers
         self._current_block = launch_block
-        self._cuda_graph_bs: Optional[list[int]] = None
         self.switch_ct = 0
         self._logged_at = 0.0
 
@@ -248,7 +252,7 @@ class DSparkBlockPolicy:
         return self._tiers.candidate_blocks
 
     def set_cuda_graph_bs(self, cuda_graph_bs: Optional[list[int]]) -> None:
-        self._cuda_graph_bs = sorted(cuda_graph_bs) if cuda_graph_bs else None
+        """Unused: the graph runners prune their own sizes (dspark_adaptive_graph_bs)."""
 
     def keep_launch_block_past_graphs(
         self, *, largest_graph: int, max_requests: int
@@ -285,6 +289,4 @@ class DSparkBlockPolicy:
         return None
 
     def cuda_graph_bs_for_step(self, step: int) -> Optional[list[int]]:
-        if self._cuda_graph_bs is None:
-            return None
-        return self._tiers.graph_bs(self._cuda_graph_bs, block=step)
+        return None

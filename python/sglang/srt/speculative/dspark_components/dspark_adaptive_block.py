@@ -33,6 +33,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
 from sglang.kernels.ops.speculative.reject_sampling import (
+    chain_launch_config,
     speculative_sampling_classic,
 )
 from sglang.srt.environ import envs
@@ -333,6 +334,9 @@ def _classic_accept_zeros(
 ) -> None:
     zeros = functools.partial(torch.zeros, dtype=torch.float32, device=device)
     num_slots = gamma + 1
+    block_reduce, block_v, num_warps = chain_launch_config(
+        vocab_size, block_verification
+    )
     speculative_sampling_classic(
         predicts=zeros((num_slots,), dtype=torch.int32),
         accept_index=zeros((1, num_slots), dtype=torch.int32),
@@ -344,6 +348,9 @@ def _classic_accept_zeros(
         target_probs=zeros((1, num_slots, vocab_size)),
         draft_probs=zeros((1, gamma, draft_width)),
         block_verification=block_verification,
+        block_reduce=block_reduce,
+        block_v=block_v,
+        num_warps=num_warps,
     )
 
 
@@ -529,8 +536,6 @@ def _shared_sampler_buffers(
         launch_sampler.greedy_draft
         or logits is None
         or logits.dtype != launch_sampler.markov_head.step_logits_dtype(torch.bfloat16)
-        # The INT8 Markov walk keeps its own [max_bs, gamma, vocab] bf16 logits.
-        or envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get()
     ):
         return None
     rows, _, width = logits.shape
@@ -548,6 +553,7 @@ class DSparkBlockStates:
         self._worker = worker
         self.launch_block = worker.gamma
         self.speculative_num_steps = worker.gamma
+        self._reports_steps = get_parallel().tp_rank == 0
         self._steps = {}
         self._timed_steps = {}
         self._step_seconds = {}
@@ -580,10 +586,6 @@ class DSparkBlockStates:
     ) -> DSparkBlockState:
         w, tic = self._worker, time.perf_counter()
         launch = self.snapshot()
-        if w.draft_kv_ring is not None:
-            raise ValueError(
-                "--speculative-adaptive with DSPARK needs no draft KV ring"
-            )
         with get_spec().override(
             speculative_num_draft_tokens=speculative_num_draft_tokens
         ):
@@ -689,6 +691,8 @@ class DSparkBlockStates:
         self.speculative_num_steps = state.speculative_num_steps
 
     def note_decode_step(self) -> None:
+        if not self._reports_steps:
+            return
         block, now = self.speculative_num_steps, time.perf_counter()
         self._steps[block] = self._steps.get(block, 0) + 1
         last, self._last_step = self._last_step, (block, now)

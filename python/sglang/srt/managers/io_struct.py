@@ -1927,6 +1927,8 @@ class RequestOutputStats(
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
     spec_target_only_ct: int = 0
+    # Req.spec_num_proposed_drafts; 0 = the server's width - 1 per draft round.
+    spec_num_proposed_drafts: int = 0
 
 
 def flat_top_logprobs_layout(
@@ -2059,7 +2061,6 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     spec_verify_ct: Optional[List[int]] = None
     # Accepted drafts
     spec_num_correct_drafts: Optional[List[int]] = None
-    spec_num_proposed_drafts: Optional[List[int]] = None
     spec_num_block_accept_tokens: Optional[List[int]] = None
     spec_num_cap_tokens: Optional[List[int]] = None
     # Acceptance histogram
@@ -2153,7 +2154,6 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     spec_verify_ct: Optional[List[int]] = None
     # Accepted drafts
     spec_num_correct_drafts: Optional[List[int]] = None
-    spec_num_proposed_drafts: Optional[List[int]] = None
     spec_num_block_accept_tokens: Optional[List[int]] = None
     spec_num_cap_tokens: Optional[List[int]] = None
     # Acceptance histogram

@@ -1124,7 +1124,10 @@ def _chain_speculative_sampling_block_split(
     )
 
 
-def _launch_config(vocab_size: int, block_verification: bool) -> tuple[int, int, int]:
+def chain_launch_config(
+    vocab_size: int, block_verification: bool
+) -> tuple[int, int, int]:
+    """(BLOCK_REDUCE, BLOCK_V, num_warps) of the chain sampling kernels."""
     # Keep CDF tiles small, and cap multi-tile reductions to avoid register spills.
     block_reduce = min(triton.next_power_of_2(vocab_size), 32768)
     num_warps = 8 if block_verification and block_reduce > 4096 else 4
@@ -1143,12 +1146,12 @@ def speculative_sampling_classic(
     target_probs,
     draft_probs,
     block_verification: bool,
+    block_reduce: int,
+    block_v: int,
+    num_warps: int,
 ):
     """One program per request, the path chain_speculative_sampling_triton takes from 128 requests
     under block verification and from one request per multiprocessor without."""
-    block_reduce, block_v, num_warps = _launch_config(
-        target_probs.shape[-1], block_verification
-    )
     speculative_sampling_classic_kernel[(candidates.shape[0],)](
         predicts,
         accept_index,
@@ -1200,7 +1203,9 @@ def chain_speculative_sampling_triton(
 ):
     batch_size, num_slots = candidates.shape
     vocab_size = target_probs.shape[-1]
-    block_reduce, block_v, num_warps = _launch_config(vocab_size, block_verification)
+    block_reduce, block_v, num_warps = chain_launch_config(
+        vocab_size, block_verification
+    )
 
     # The split path keeps partial sums in fp32 scratch, which is the classic kernel's
     # accumulation type, and so its result bit for bit, only for fp32 p and q.
@@ -1262,4 +1267,7 @@ def chain_speculative_sampling_triton(
         target_probs=target_probs,
         draft_probs=draft_probs,
         block_verification=block_verification,
+        block_reduce=block_reduce,
+        block_v=block_v,
+        num_warps=num_warps,
     )

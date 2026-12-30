@@ -769,8 +769,13 @@ class TestLazyMlpSyncGpuTransfers(CustomTestCase):
         """Adaptive DSPARK runs a block shorter than the launch block: the busiest rank's
         rows stay whole blocks of the forward's width, so no row belongs to no request."""
         reqs = [67, 10, 0, 5]
-        # (draft worker, launch width, forward width): verify 6 -> 4, draft 5 -> 3
-        for is_draft, launch, width in ((False, 6, 4), (True, 5, 3), (False, 6, 6)):
+        # (draft worker, launch width, forward width): verify 6 -> 4, draft 5 -> 3 and 1
+        for is_draft, launch, width in (
+            (False, 6, 4),
+            (True, 5, 3),
+            (True, 5, 1),
+            (False, 6, 6),
+        ):
             with self.subTest(is_draft=is_draft, width=width):
                 rows = reqs[0] * width
                 fb = self._make_fb(

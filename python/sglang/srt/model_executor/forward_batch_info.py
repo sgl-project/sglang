@@ -314,7 +314,7 @@ def _dspark_fixed_block_alignment(
         and not batch.dp_spec_prefill_coordination_applied
         else -1
     )
-    if width <= 1:
+    if width < 0:
         decode_width_fn = getattr(model_runner, "decode_num_tokens_per_req", None)
         width = decode_width_fn() if callable(decode_width_fn) else None
     if isinstance(width, bool) or not isinstance(width, int) or width <= 1:

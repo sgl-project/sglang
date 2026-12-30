@@ -12,6 +12,7 @@ from sglang.srt.arg_groups import speculative_hook
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
 from sglang.srt.platforms.cuda import CudaSRTPlatform
+from sglang.srt.platforms.rocm import RocmSRTPlatform
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.adaptive_spec_params import (
@@ -20,6 +21,7 @@ from sglang.srt.speculative.adaptive_spec_params import (
     adaptive_unsupported_reason,
     resolve_candidate_steps_from_config,
 )
+from sglang.srt.speculative.dspark_components import dspark_block_tiers
 from sglang.srt.speculative.dspark_components.dspark_block_tiers import (
     DSparkBlockPolicy,
     DSparkBlockTiers,
@@ -353,9 +355,6 @@ class TestDSparkBlockTiers(CustomTestCase):
         policy = DSparkBlockPolicy(tiers=_dspark_tiers(), launch_block=5)
         policy.keep_launch_block_past_graphs(largest_graph=64, max_requests=128)
         self.assertEqual(self._walk(policy), [5, 5, 5, 3, 3, 5, 5, 5, 5, 3, 3, 3, 5, 5])
-        # The graphs are built for the unchanged table: block 3 keeps its sizes up to 64.
-        policy.set_cuda_graph_bs(self._V41_H200_GRAPH_BS)
-        self.assertEqual(policy.cuda_graph_bs_for_step(3), [44, 48, 52, 56, 60, 64])
 
     def test_bad_tables_raise(self):
         for cfg in (
@@ -463,6 +462,9 @@ class TestDSparkBlockTiers(CustomTestCase):
                     speculative_hook, "current_platform", CudaSRTPlatform()
                 ),
                 mock.patch.object(
+                    dspark_block_tiers, "current_platform", CudaSRTPlatform()
+                ),
+                mock.patch.object(
                     speculative_hook, "_load_draft_hf_config", lambda cfg: draft
                 ),
                 mock.patch.object(
@@ -477,16 +479,19 @@ class TestDSparkBlockTiers(CustomTestCase):
         return resolved_view(args).speculative_adaptive
 
     def test_default_table_runs_fixed_when_no_rank_reaches_the_short_block(self):
-        """A rank that never reaches 44 requests in a decode graph never runs block 3: the built-in table then
-        runs the launch block fixed (adaptive off at resolution) instead of failing on block 3's empty graph
-        list. DSPARK's default running limit (48 to 128 over the attention-DP ranks) is such a case."""
+        """A rank that never reaches 48 requests in a decode graph never leaves the launch block (44 to 47 keeps
+        the current one): the built-in table then runs it fixed (adaptive off at resolution) instead of
+        capturing block 3 for nothing. DSPARK's default running limit (48 to 128 over the attention-DP ranks) is such a case."""
         for attn_dp, running, graph_max, adaptive in (
             (4, None, 64, False),
             (8, None, 64, False),
             (4, 256, 64, True),
             (8, 256, 64, False),
             (4, 256, 32, False),
-            (4, 256, 44, True),
+            (4, 256, 44, False),
+            (4, 176, 64, False),
+            (4, 192, 64, True),
+            (4, 256, 48, True),
         ):
             self.assertEqual(
                 self._resolve(attn_dp=attn_dp, running=running, graph_max=graph_max),
@@ -521,14 +526,14 @@ class TestDSparkBlockTiers(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
-        self.assertEqual(
-            dspark_adaptive_graph_bs(_DSPARK_GRAPH_BS, num_draft_tokens=6),
-            _DSPARK_GRAPH_BS,
-        )
-        self.assertEqual(
-            dspark_adaptive_graph_bs(_DSPARK_GRAPH_BS, num_draft_tokens=4),
-            [s for s in _DSPARK_GRAPH_BS if s >= 44],
-        )
+        for ladder in (_DSPARK_GRAPH_BS, self._V41_H200_GRAPH_BS):
+            self.assertEqual(
+                dspark_adaptive_graph_bs(ladder, num_draft_tokens=6), ladder
+            )
+            self.assertEqual(
+                dspark_adaptive_graph_bs(ladder, num_draft_tokens=4),
+                [s for s in ladder if s >= 44],
+            )
 
     def test_arguments_that_rule_out_adaptive(self):
         base = dict(
@@ -538,7 +543,14 @@ class TestDSparkBlockTiers(CustomTestCase):
             tp_size=4,
             attn_dp_size=4,
         )
-        self.assertIsNone(adaptive_unsupported_reason(ServerArgs(**base)))
+
+        def reason_on(platform, **change):
+            with mock.patch.object(dspark_block_tiers, "current_platform", platform):
+                return adaptive_unsupported_reason(ServerArgs(**{**base, **change}))
+
+        self.assertIsNone(reason_on(CudaSRTPlatform()))
+        # The start-up warm-up drives the CUDA attention backend; HIP's has another interface.
+        self.assertIsNotNone(reason_on(RocmSRTPlatform()))
         for change in (
             dict(attn_dp_size=1),
             dict(attn_dp_size=2),
@@ -547,8 +559,7 @@ class TestDSparkBlockTiers(CustomTestCase):
             dict(enable_two_batch_overlap=True),
             dict(forward_hooks=[{"target_modules": ["model"], "hook_factory": "x"}]),
         ):
-            reason = adaptive_unsupported_reason(ServerArgs(**{**base, **change}))
-            self.assertIsNotNone(reason, change)
+            self.assertIsNotNone(reason_on(CudaSRTPlatform(), **change), change)
 
 
 if __name__ == "__main__":

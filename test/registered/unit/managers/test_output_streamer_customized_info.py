@@ -35,6 +35,7 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
     _GenerationStreamAccumulator,
 )
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import (
     hide_forced_text,
     req_state,
@@ -594,6 +595,36 @@ class TestOutputStreamerRequestStats(unittest.TestCase):
         [finished] = output(finished=True)
         self.assertEqual(finished.retraction_count, 1)
         self.assertEqual(finished.time_stats.queue_time, 0.5)
+
+    def test_finished_row_reports_the_drafts_of_mixed_dspark_blocks(self):
+        """Adaptive DSPARK proposes a different number of drafts per round: the finished
+        row's stats carry the sum, and the acceptance rate divides by it."""
+        self._set_metrics(False)
+        outputs = []
+        streamer = _streamer(outputs)
+        streamer.spec_algorithm = SpeculativeAlgorithm.DSPARK
+        req = _metered_req()
+        # Verify rounds of block 5, 3 and 3.
+        for proposed, correct, finished in ((5, 4, False), (3, 2, False), (3, 0, True)):
+            req.spec_verify_ct += 1
+            req.spec_num_proposed_drafts += proposed
+            req.spec_num_correct_drafts += correct
+            req.output_ids.extend([7] * (correct + 1))
+            if finished:
+                req.finished_reason = FINISH_LENGTH(length=len(req.output_ids))
+            streamer.stream_output([req], False)
+
+        self.assertIsNone(outputs[1].request_stats)
+        meta = {}
+        with patch(
+            "sglang.srt.managers.tokenizer_manager.get_spec",
+            return_value=SimpleNamespace(speculative_num_draft_tokens=6),
+        ):
+            TokenizerManager._calculate_spec_decoding_metrics(
+                None, meta, outputs[-1], 0, outputs[-1].request_stats[0]
+            )
+        self.assertEqual(meta["spec_num_proposed_drafts"], 11)
+        self.assertEqual(meta["spec_accept_rate"], 6 / 11)
 
     def test_embedding_rows_carry_their_request_stats(self):
         """An embedding request is output once, finished, and its row carries
