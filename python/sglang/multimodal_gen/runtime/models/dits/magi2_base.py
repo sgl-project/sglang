@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Literal
 
 import msgspec
@@ -3446,6 +3446,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     projection_pipeline = None
     _expert_prefetch = None
+    _prefetched_cache_step = None
 
     def configure_projection_prefetch(self):
         from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
@@ -4370,7 +4371,12 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 and not _is_graph_mode()
                 else nullcontext()
             ):
-                for block in self.blocks:
+                blocks = self.blocks
+                if self._prefetched_cache_step is not None:
+                    # Cache-DiT wraps the whole stack in one block during forward.
+                    (cached,) = blocks
+                    blocks = (partial(self._prefetched_cache_step, cached),)
+                for block in blocks:
                     hidden = block(
                         hidden,
                         sorted_ids,
