@@ -26,9 +26,6 @@ if TYPE_CHECKING:
 # MXFP4 group size, fixed at 32 by the msmodelslim export format.
 MXFP4_BLOCK_SIZE = 32
 
-# DeepGEMM Combine uses a uint32 mask for routed and shared inputs.
-_DEEPGEMM_COMBINE_MASK_BITS = 32
-
 
 def _wrap_mxfp4_scale_weight_loader(weight_loader):
     def load_scale(param, loaded_weight, *args, **kwargs):
@@ -150,17 +147,14 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
             get_moe_a2a_backend().is_ascend_ops()
             and get_moe_ascend_ops_config().fused_op_provider == "deepgemm"
         ):
-            from inspect import signature
-
-            from deep_gemm.mega import inference
-
-            # Post-scaling needs one extra bit for the shared FFN. At Top-32
-            # all bits are taken, so scale in Top-K as on older providers.
-            params = signature(inference.fp8_fp4_mega_moe).parameters
-            self.fuse_routed_scaling_factor_in_topk = (
-                "shared_routed_post_scale" not in params
-                or moe_runner_config.top_k == _DEEPGEMM_COMBINE_MASK_BITS
+            from sglang.srt.hardware_backend.npu.moe.deepgemm import (
+                should_scale_in_topk,
             )
+
+            self.fuse_routed_scaling_factor_in_topk = should_scale_in_topk(
+                moe_runner_config.top_k
+            )
+
         self.runner = create_ascend_moe_runner(
             layer,
             moe_runner_config,
