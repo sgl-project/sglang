@@ -126,18 +126,22 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
 
     _validate_decode_admission_cap(server_args)
 
+    if cfg.disaggregation_decode_enable_radix_cache and (
+        cfg.disaggregation_mode == "decode" or cfg.enable_pd_role_switch
+    ):
+        if cfg.enable_hisparse:
+            raise ValueError(
+                "--disaggregation-decode-enable-radix-cache is incompatible "
+                "with --enable-hisparse"
+            )
+        if cfg.disaggregation_transfer_backend == "fake":
+            raise ValueError(
+                "--disaggregation-decode-enable-radix-cache is incompatible "
+                "with --disaggregation-transfer-backend fake"
+            )
+
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
-            if cfg.enable_hisparse:
-                raise ValueError(
-                    "--disaggregation-decode-enable-radix-cache is incompatible "
-                    "with --enable-hisparse"
-                )
-            if cfg.disaggregation_transfer_backend == "fake":
-                raise ValueError(
-                    "--disaggregation-decode-enable-radix-cache is incompatible "
-                    "with --disaggregation-transfer-backend fake"
-                )
             if attn_dp_enabled_of(resolved_view(server_args)):
                 logger.warning(
                     "EXPERIMENTAL: Decode radix cache with DP attention. "

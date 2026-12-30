@@ -616,5 +616,283 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(roles, ["decode"] * len(schedulers))
 
 
+class _RoleSwitchTarget:
+    """Minimal harness holding real prefix-cache and KV pools for role_switch."""
+
+    def __init__(self, server_args, *, disable_radix_cache: bool, pool_size: int = 256):
+        import torch
+
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.unified_cache.components import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.tree_slots import tree_slots_of
+
+        self.server_args = server_args
+        self.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            size=pool_size,
+            dtype=torch.float32,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        self.req_to_token_pool = ReqToTokenPool(
+            size=4,
+            row_width=pool_size,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        self.tree_cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=disable_radix_cache,
+                tree_core_backend="python",
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                page_size=1,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+        self.disable_radix_cache = disable_radix_cache
+        self._configured_disable_radix_cache = disable_radix_cache
+        self._pd_role_switch_unhealthy = False
+        self._pd_role_switch_in_progress = False
+        self._event_loop_should_restart = False
+        self.tp_worker = SimpleNamespace(
+            get_decode_cuda_graph_bs=lambda: [1],
+            ensure_decode_cuda_graphs=lambda _bs=None: None,
+        )
+        self.gc_controller = SimpleNamespace(on_cache_reset=lambda: None)
+
+    @property
+    def disaggregation_mode(self) -> DisaggregationMode:
+        return DisaggregationMode(rc.get_disagg().disaggregation_mode)
+
+    def is_fully_idle(self) -> bool:
+        return True
+
+    def request_lists(self):
+        return {}
+
+    def init_disaggregation(self) -> None:
+        pass
+
+    def emit_graph_memory_usage(self) -> None:
+        pass
+
+
+def _run_decode_request_to_finish(target: _RoleSwitchTarget, rid: str, prompt_ids):
+    """Run one decode request through prealloc -> init_next_round_input -> release."""
+    from array import array
+
+    from sglang.srt.disaggregation.decode import _bind_root_prefix
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.req_types import FINISH_LENGTH
+    from sglang.srt.mem_cache.common import release_kv_cache
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    pool = target.req_to_token_pool
+    allocator = target.token_to_kv_pool_allocator
+    cache = target.tree_cache
+
+    req = Req(
+        rid=rid,
+        origin_input_text="",
+        origin_input_ids=array("q", prompt_ids),
+        sampling_params=SamplingParams(max_new_tokens=1),
+    )
+    kv_storage_of(pool, allocator).acquire([req])
+    fill_len = len(prompt_ids)
+    # Mirror DecodePreallocQueue.pop_preallocated when decode radix cache is off:
+    # allocate fresh slots for the entire prompt without prefix locking.
+    slots = allocator.alloc(fill_len + 1)
+    pool.write((req.kv.req_pool_idx, slice(0, fill_len + 1)), slots)
+    req.kv.allocate_prealloc(fill_len + 1)
+    req.kv.commit_prealloc(fill_len)
+
+    # Mirror Scheduler.get_next_batch_to_run in decode mode (decode.py).
+    if rc.get_disagg().disaggregation_decode_enable_radix_cache:
+        if req.last_node is None:
+            _bind_root_prefix(req, cache)
+        tree_cache = None
+    else:
+        tree_cache = cache
+    req.init_next_round_input(tree_cache)
+    req.kv.commit_decode(1)
+    req.output_ids.append(9999)
+    req.finished_reason = FINISH_LENGTH(length=len(req.output_ids))
+    release_kv_cache(req, cache, checkpoint=True)
+
+
+class TestPdRoleSwitchPrefixCacheSync(unittest.IsolatedAsyncioTestCase):
+    """A prefill-launched worker flipped to decode without
+    --disaggregation-decode-enable-radix-cache must disable its prefix tree so
+    decode requests sharing a prefix do not leak preallocated KV slots, and
+    must restore prefix caching on a return flip to prefill while preserving
+    a startup-disabled tree as a lower bound."""
+
+    def setUp(self):
+        rc.reset_context()
+        self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
+
+    def tearDown(self):
+        rc.reset_context()
+
+    def _make_target(self, mode: str, **sa_kwargs) -> _RoleSwitchTarget:
+        from sglang.srt.arg_groups.pd_disaggregation_hook import (
+            handle_pd_disaggregation,
+        )
+
+        sa = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode=mode,
+            disaggregation_transfer_backend="mooncake",
+            enable_pd_role_switch=True,
+            moe_a2a_backend="none",
+            **sa_kwargs,
+        )
+        handle_pd_disaggregation(sa)
+        rc.get_context().set_server_args(sa)
+        return _RoleSwitchTarget(
+            sa, disable_radix_cache=rc.get_memory().disable_radix_cache
+        )
+
+    def test_prefill_to_decode_switch_prevents_shared_prefix_kv_leak(self):
+        target = self._make_target("prefill")
+        free_before = target.token_to_kv_pool_allocator.available_size()
+
+        out = role_switch.handle_pd_role_switch(
+            target, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertTrue(out.success)
+
+        # Two decode requests sharing a 6-token prefix must release all slots
+        # without leaving evictable entries or leaking the shared prefix.
+        shared_prefix = [10, 11, 12, 13, 14, 15]
+        _run_decode_request_to_finish(target, "r1", shared_prefix + [20, 21, 22, 23])
+        _run_decode_request_to_finish(target, "r2", shared_prefix + [30, 31, 32, 33])
+
+        self.assertEqual(target.tree_cache.evictable_size(), 0)
+        self.assertEqual(
+            target.token_to_kv_pool_allocator.available_size(), free_before
+        )
+        self.assertTrue(target.disable_radix_cache)
+        self.assertTrue(target.tree_cache.disable)
+        self.assertTrue(rc.get_memory().disable_radix_cache)
+
+    def test_prefill_decode_prefill_roundtrip_restores_prefix_cache(self):
+        from array import array
+
+        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        target = self._make_target("prefill")
+        out_d = role_switch.handle_pd_role_switch(
+            target, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertTrue(out_d.success)
+        self.assertTrue(target.tree_cache.disable)
+
+        out_p = role_switch.handle_pd_role_switch(
+            target, PdRoleSwitchReqInput(new_role="prefill")
+        )
+        self.assertTrue(out_p.success)
+        self.assertFalse(target.disable_radix_cache)
+        self.assertFalse(target.tree_cache.disable)
+        self.assertFalse(rc.get_memory().disable_radix_cache)
+
+        # Prefill prefix caching works again after returning from decode.
+        prompt = [100, 101, 102, 103, 104, 105]
+        _run_decode_request_to_finish(target, "p1", prompt)
+        matched = target.tree_cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", prompt)))
+        )
+        self.assertEqual(matched.device_prefix_len, len(prompt))
+
+    def test_decode_launch_flip_to_prefill_keeps_disabled_prefix_cache(self):
+        target = self._make_target("decode")
+        self.assertTrue(target.tree_cache.disable)
+
+        out = role_switch.handle_pd_role_switch(
+            target, PdRoleSwitchReqInput(new_role="prefill")
+        )
+        self.assertTrue(out.success)
+        self.assertTrue(target.disable_radix_cache)
+        self.assertTrue(target.tree_cache.disable)
+        self.assertTrue(rc.get_memory().disable_radix_cache)
+
+    def test_explicit_decode_radix_cache_stays_enabled_and_validates_on_prefill(self):
+        from sglang.srt.arg_groups.pd_disaggregation_hook import (
+            handle_pd_disaggregation,
+        )
+
+        target = self._make_target(
+            "prefill", disaggregation_decode_enable_radix_cache=True
+        )
+        out = role_switch.handle_pd_role_switch(
+            target, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertTrue(out.success)
+        self.assertFalse(target.disable_radix_cache)
+        self.assertFalse(target.tree_cache.disable)
+        self.assertFalse(rc.get_memory().disable_radix_cache)
+
+        # Prefill launch with --enable-pd-role-switch + decode radix cache must
+        # still enforce decode radix cache incompatibilities at startup.
+        bad_sa = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            enable_pd_role_switch=True,
+            moe_a2a_backend="none",
+            disaggregation_decode_enable_radix_cache=True,
+            enable_hisparse=True,
+        )
+        with self.assertRaisesRegex(ValueError, "enable-hisparse"):
+            handle_pd_disaggregation(bad_sa)
+
+    async def test_tokenizer_manager_role_switch_syncs_disable_radix_cache(self):
+        from sglang.srt.managers import tokenizer_control_mixin as control
+        from sglang.srt.managers.io_struct import PdRoleSwitchReqOutput
+
+        target = self._make_target("prefill")
+
+        # Return a worker result without mutating this process's runtime_context,
+        # mirroring the separate-process boundary between Scheduler and TokenizerManager.
+        async def fanout(req):
+            return [
+                PdRoleSwitchReqOutput(
+                    success=True,
+                    message="ok",
+                    old_role=rc.get_disagg().disaggregation_mode,
+                    new_role=req.new_role,
+                )
+            ]
+
+        def record_updates(source, **fields):
+            rc.get_context().override(source, **fields)
+
+        manager = SimpleNamespace(
+            server_args=target.server_args,
+            auto_create_handle_loop=lambda: None,
+            pd_role_switch_communicator=fanout,
+            record_config_updates=record_updates,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        out_d = await control.TokenizerControlMixin.pd_role_switch(
+            manager, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertTrue(out_d.success)
+        self.assertTrue(rc.get_memory().disable_radix_cache)
+
+        out_p = await control.TokenizerControlMixin.pd_role_switch(
+            manager, PdRoleSwitchReqInput(new_role="prefill")
+        )
+        self.assertTrue(out_p.success)
+        self.assertFalse(rc.get_memory().disable_radix_cache)
+
+
 if __name__ == "__main__":
     unittest.main()

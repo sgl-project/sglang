@@ -18,7 +18,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     assert_empty,
 )
-from sglang.srt.runtime_context import get_context, get_device, get_disagg
+from sglang.srt.runtime_context import get_context, get_device, get_disagg, get_memory
 from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
@@ -29,6 +29,45 @@ logger = logging.getLogger(__name__)
 
 class PdRoleSwitchRestart(Exception):
     """Break out of the current role's event loop after a successful switch."""
+
+
+def effective_disable_radix_cache(
+    *,
+    base_disable: bool,
+    new_role: str,
+    decode_enable_radix_cache: bool,
+) -> bool:
+    """Compute effective ``disable_radix_cache`` after switching to ``new_role``.
+
+    A startup-disabled prefix cache (``base_disable=True``) stays disabled so a
+    worker launched in ``decode`` mode never activates an unconfigured tree on a
+    flip to ``prefill``.
+    """
+    return base_disable or (new_role == "decode" and not decode_enable_radix_cache)
+
+
+def sync_prefix_cache_for_role(scheduler: Scheduler, new_role: str) -> bool:
+    """Flip ``disaggregation_mode`` and keep prefix-cache disable state in sync."""
+    base_disable = getattr(scheduler, "_configured_disable_radix_cache", None)
+    if base_disable is None:
+        base_disable = getattr(
+            scheduler, "disable_radix_cache", get_memory().disable_radix_cache
+        )
+    effective_disable = effective_disable_radix_cache(
+        base_disable=base_disable,
+        new_role=new_role,
+        decode_enable_radix_cache=get_disagg().disaggregation_decode_enable_radix_cache,
+    )
+    get_context().override(
+        "role_switch.flip",
+        disaggregation_mode=new_role,
+        disable_radix_cache=effective_disable,
+    )
+    scheduler.disable_radix_cache = effective_disable
+    tree_cache = getattr(scheduler, "tree_cache", None)
+    if tree_cache is not None:
+        tree_cache.disable = effective_disable
+    return effective_disable
 
 
 def run_event_loop_supervisor(
@@ -142,7 +181,7 @@ def handle_pd_role_switch(
         try:
             teardown_disaggregation(scheduler)
             scheduler.gc_controller.on_cache_reset()
-            get_context().override("role_switch.flip", disaggregation_mode=new_role)
+            sync_prefix_cache_for_role(scheduler, new_role)
             scheduler.init_disaggregation()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
