@@ -393,6 +393,17 @@ class LoRAManager:
                 f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support DoRA adapters"
             )
 
+        # PEFT lists the classification heads in every sequence classification adapter.
+        trained_modules = set(lora_config.modules_to_save or ()) - {
+            "classifier",
+            "pre_classifier",
+            "score",
+        }
+        if trained_modules:
+            raise ValueError(
+                f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support fully trained modules (modules_to_save={sorted(trained_modules)})"
+            )
+
         for existing_lora_ref in self.lora_refs.values():
             if lora_ref.lora_name == existing_lora_ref.lora_name:
                 raise ValueError(

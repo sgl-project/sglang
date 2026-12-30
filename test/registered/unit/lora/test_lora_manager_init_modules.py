@@ -153,11 +153,17 @@ class TestLoRAWeightLoading(CustomTestCase):
             target_modules=targets,
         )
 
-    def _load(self, manager, weights):
+    def _load(self, manager, weights, **config):
         return manager.load_lora_adapter_from_tensors(
             LoRARef("id", "test", "test", False),
             weights,
-            dict(peft_type="LORA", r=2, lora_alpha=2, target_modules="all-linear"),
+            dict(
+                peft_type="LORA",
+                r=2,
+                lora_alpha=2,
+                target_modules="all-linear",
+                **config,
+            ),
         )
 
     def test_reject_incompatible_moe_hot_load_before_registration(self):
@@ -174,6 +180,21 @@ class TestLoRAWeightLoading(CustomTestCase):
             self.assertIn(error, result.error_message)
             self.assertFalse(manager.loras or manager.configs or manager.lora_refs)
         self.assertTrue(self._load(manager, {key: torch.ones(4, 8, 2)}).success)
+
+    def test_reject_adapter_with_fully_trained_modules(self):
+        """Serving an adapter without its trained lm_head gives wrong answers. The
+        classification heads PEFT always lists don't stop an adapter from loading."""
+        model = torch.nn.Linear(8, 8)
+        model.config = SimpleNamespace(
+            num_hidden_layers=1, vocab_size=8, hidden_size=8, n_routed_experts=4
+        )
+        manager = self._manager(model, {"gate_up_proj", "down_proj"})
+        weights = {"layers.0.mlp.experts.down_proj.lora_B.weight": torch.ones(4, 8, 2)}
+        result = self._load(manager, weights, modules_to_save=["lm_head"])
+        self.assertFalse(result.success)
+        self.assertIn("modules_to_save=['lm_head']", result.error_message)
+        heads = ["classifier", "score", "pre_classifier"]
+        self.assertTrue(self._load(manager, weights, modules_to_save=heads).success)
 
     def test_fused_compressor_respects_partial_targets(self):
         from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Compressor
