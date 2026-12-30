@@ -289,10 +289,14 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
     full_tokens_per_layer = (
         tp_worker.get_tokens_per_layer_info()[0] if tp_worker.is_hybrid_swa else None
     )
+    sliding_window_size = (
+        tp_worker.sliding_window_size if tp_worker.is_hybrid_swa else None
+    )
     # Host-pool retraction has no recurrent-state sidecar, so a model with
     # recurrent state stays on cpu_tensor.
     supports_host_pool = (
-        not unified_hybrid_swa
+        _is_auto_retraction_host_pool_eligible()
+        and not unified_hybrid_swa
         and not uses_ssm_state(tp_worker.model_runner.model_config)
         and (
             isinstance(kv_cache, MHATokenToKVPool)
@@ -306,9 +310,8 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
         and not has_per_token_kv_scales(kv_cache)
     )
     schedule = get_schedule()
-    host_pool_eligible = _is_auto_retraction_host_pool_eligible()
     if (
-        host_pool_eligible
+        disagg.disaggregation_mode == "decode"
         and not memory.enable_hierarchical_cache
         and memory.hicache_host_memory_fraction is not None
     ):
@@ -326,7 +329,12 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
             if schedule.page_size is not None
             else (kv_cache.page_size if supports_host_pool else 1)
         )
-        min_cpu_bytes = min_cpu_retraction_bytes(req_pool, allocator, kv_cache)
+        min_cpu_bytes = min_cpu_retraction_bytes(
+            req_pool,
+            allocator,
+            kv_cache,
+            sliding_window_size=sliding_window_size,
+        )
         (
             all_support,
             all_host_pool_fit,
@@ -367,9 +375,7 @@ def resolve_decode_retraction_backend(*, tp_worker: BaseTpWorker) -> str:
                 )
             backend = "none"
     else:
-        backend = (
-            "host_pool" if host_pool_eligible and supports_host_pool else "cpu_tensor"
-        )
+        backend = "host_pool" if supports_host_pool else "cpu_tensor"
     get_context().override(
         "tree_cache_builder.decode_retraction",
         disaggregation_decode_retraction_backup=backend,
@@ -692,7 +698,7 @@ def build_tree_cache(
     if (
         auto_selected_retraction
         and retraction_backup == "cpu_tensor"
-        and _is_auto_retraction_host_pool_eligible()
+        and get_disagg().disaggregation_mode == "decode"
         and not enable_hierarchical_cache
         and get_memory().hicache_host_memory_fraction is not None
     ):
@@ -700,6 +706,7 @@ def build_tree_cache(
             req_to_token_pool,
             token_to_kv_pool_allocator,
             token_to_kv_pool,
+            sliding_window_size=sliding_window_size,
         )
     allow_retraction_fallback = (
         not enable_hierarchical_cache

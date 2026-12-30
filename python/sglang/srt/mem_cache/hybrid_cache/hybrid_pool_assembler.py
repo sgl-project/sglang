@@ -2353,6 +2353,7 @@ def build_swa_draft_pools(
             layout=target_swa_host_pool.layout,
             allocator_type=_get_allocator_type(),
             pool_label="draft_swa",
+            host_token_capacity=target_swa_host_pool.size,
         )
 
     layer_mapping = {i: i for i in range(draft_swa_pool.layer_num)}
