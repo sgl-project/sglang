@@ -26,11 +26,16 @@ from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
+    from sglang.srt.beam_search.paged_kv import (
+        GRPagedBatchMetadata,
+        GRPagedForwardMetadata,
+    )
     from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
     from sglang.srt.beam_search.shared_context_attention_variable_width import (
         VariableWidthBeamAttentionMetadata,
     )
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.attention.gr_paged_backend import _DecodeMetadata
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -46,6 +51,9 @@ class BeamForwardInputs:
     # Ask for the logits as the LM head wrote them, without an fp32 copy; the
     # LogitsProcessor decides whether it can.
     logits_in_lm_head_dtype: bool = False
+    gr_paged_metadata: Optional[
+        GRPagedForwardMetadata | GRPagedBatchMetadata | _DecodeMetadata
+    ] = None
 
 
 def asks_logits_in_lm_head_dtype(
@@ -65,6 +73,22 @@ def build_beam_forward_inputs(
     batch: ScheduleBatch, model_runner: ModelRunner
 ) -> Optional[BeamForwardInputs]:
     trie_levels = build_trie_row_levels(batch, model_runner)
+    gr_paged_metadata = batch.gr_paged_metadata
+    if gr_paged_metadata is not None:
+        from sglang.srt.beam_search.beam_decode_cuda_graph_runner import (
+            BeamDecodeCudaGraphRunner,
+        )
+
+        if isinstance(model_runner.decode_cuda_graph_runner, BeamDecodeCudaGraphRunner):
+            return BeamForwardInputs(
+                trie_levels=trie_levels, gr_paged_metadata=gr_paged_metadata
+            )
+        # Ordinary graphs consume ForwardBatch.gr_paged_metadata directly
+        # and reject beam-only inputs. A compact trie head still runs eagerly.
+        if trie_levels is None:
+            return None
+        return BeamForwardInputs(trie_levels=trie_levels)
+
     attention_metadata = shared_context_attention.build_metadata(batch, model_runner)
     if trie_levels is None and attention_metadata is None:
         return None
