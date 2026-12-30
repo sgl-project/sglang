@@ -150,7 +150,7 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
     _load_fused_indexer_wk,
 )
-from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.models.deepseek_v2 import CpMxfp8MoEInput, DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE as Glm5NextMoE
 from sglang.srt.models.deepseek_v2 import GatheredMxfp8MoEInput
@@ -1556,6 +1556,7 @@ class Glm5NextDecoderLayer(nn.Module):
             isinstance(self.mlp, Glm5NextMoE)
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
+            and isinstance(hidden_states, torch.Tensor)
             and isinstance(hidden_states_orig, torch.Tensor)
             and hidden_states_orig.shape[0] == hidden_states.shape[0]
             # GLM LoopLM's region entry writes its input as the residual; when the add+norm
@@ -1571,6 +1572,10 @@ class Glm5NextDecoderLayer(nn.Module):
             _mlp_ctx = nullcontext()
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
+            if self.is_layer_sparse and self.mlp.cp_local_shared:
+                return self._forward_cp_moe(
+                    hidden_states, forward_batch, gemm_output_zero_allocator, ffn_exit
+                ), topk_indices
             extra = {}
             if (
                 self.is_layer_sparse
@@ -1612,6 +1617,36 @@ class Glm5NextDecoderLayer(nn.Module):
         hidden_states = ffn_exit.finish(hidden_states)
 
         return (hidden_states, topk_indices)
+
+    def _forward_cp_moe(self, hidden_states, forward_batch, allocator, ffn_exit):
+        if isinstance(hidden_states, CpMxfp8MoEInput):
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                finalize_flashinfer_trtllm_deferred_output,
+            )
+
+            shared = hidden_states.local_shared
+            target = ffn_exit.prepare_cp_finalize_scatter(
+                hidden_states.routed, forward_batch
+            )
+            deferred = self.mlp.experts.forward_deferred_finalize(
+                hidden_states.routed,
+                hidden_states.topk,
+                input_scale=hidden_states.scale,
+            )
+            if target is not None:
+                routed = target.finalize(deferred, None)
+                if routed is target.output:
+                    return ffn_exit.finish(routed.add_(shared))
+            else:
+                routed = finalize_flashinfer_trtllm_deferred_output(deferred, None)
+        else:
+            # Decode and short extends keep the normal BF16 input. Keep the
+            # replicated result separate until the boundary completes its sum.
+            pieces = self.mlp(
+                hidden_states, forward_batch, allocator, leave_output_sum=True
+            )
+            routed, shared = pieces.get_merged(), pieces.shared
+        return ffn_exit.finish_with_shared(routed, shared, forward_batch)
 
     def _run_attn(self, **kwargs):
         forward_batch = kwargs.get("forward_batch")
@@ -2454,7 +2489,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             router_logits = module.gate(hidden_states)
             topk_output = module.topk(hidden_states, router_logits)
             experts(hidden_states, topk_output)
-            max_defer = module._effective_deferred_finalize_max_tokens()
+            max_defer = module._effective_deferred_finalize_max_tokens(
+                cp_block_mxfp8=module.cp_local_shared
+            )
             supports_defer = (
                 experts.supports_deferred_finalize
                 if topk_output.format == TopKOutputFormat.BYPASSED
@@ -2467,7 +2504,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     or experts.runner_backend.is_flashinfer_trtllm_routed()
                 )
                 and module.shared_experts is not None
-                and not module._shared_expert_tp1
+                and (module.cp_local_shared or not module._shared_expert_tp1)
                 and module.num_fused_shared_experts == 0
                 and supports_defer
                 and (max_defer <= 0 or num_tokens <= max_defer)
@@ -2973,13 +3010,13 @@ def _collect_cp_finalize_variants(layers) -> tuple[tuple[torch.dtype, int, bool]
         if (
             getattr(layer, "is_layer_sparse", False)
             and isinstance(mlp, Glm5NextMoE)
-            and not mlp._shared_expert_tp1
+            and (not mlp._shared_expert_tp1 or mlp.cp_local_shared)
             and mlp.num_fused_shared_experts == 0
             and getattr(mlp.experts, "supports_routed_deferred_finalize", False)
             and _ffn_boundary_has_cp_reduce_scatter(layer)
         ):
             top_k = int(mlp.config.num_experts_per_tok)
-            has_shared = mlp.shared_experts is not None
+            has_shared = mlp.shared_experts is not None and not mlp._shared_expert_tp1
             variants.add((torch.float32, top_k, has_shared))
             variants.add((torch.bfloat16, top_k, has_shared))
     return tuple(sorted(variants, key=lambda v: (str(v[0]), v[1], v[2])))

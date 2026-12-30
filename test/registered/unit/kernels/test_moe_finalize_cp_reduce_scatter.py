@@ -674,6 +674,13 @@ class TestMoeFinalizeCpReduceScatter(unittest.TestCase):
             ((torch.bfloat16, 8, True), (torch.float32, 8, True)),
         )
 
+        local = _make_layer(attn_cp_reduce_scatter_output)
+        local.mlp._shared_expert_tp1 = local.mlp.cp_local_shared = True
+        self.assertEqual(
+            _collect_cp_finalize_variants([local]),
+            ((torch.bfloat16, 8, False), (torch.float32, 8, False)),
+        )
+
         # Heterogeneous variant lists across ranks intersect to empty -> zero workspace alloc.
         clear_cp_finalize_workspaces()
         pg = SimpleNamespace(group_name="fake_het_pg")

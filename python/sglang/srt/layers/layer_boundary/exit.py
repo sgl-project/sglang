@@ -225,6 +225,7 @@ class ExitPolicy:
         forward_batch: ForwardBatch,
         *,
         already_reduced: bool = False,
+        post_sum_add=None,
         update_context=None,
     ):
         """Complete the output of the operation-scheduled producer path, which
@@ -241,6 +242,7 @@ class ExitPolicy:
             steps=steps,
             output_move=steps.output_move,
             update=update,
+            post_sum_add=post_sum_add,
             owes_sum=not already_reduced
             and steps.output.group is not None
             and not steps.output_move_completes_sum,
@@ -397,6 +399,7 @@ class ExitPolicy:
         steps,
         output_move: Optional[Callable],
         owes_sum: bool,
+        post_sum_add=None,
         update=None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """This layer's postprocess, run with the attention-DP step already
@@ -426,6 +429,13 @@ class ExitPolicy:
                 residual=residual,
                 forward_batch=forward_batch,
             )
+        if post_sum_add is not None:
+            if post_sum_add.shape[0] != hidden_states.shape[0]:
+                parallel = get_parallel()
+                post_sum_add = post_sum_add.tensor_split(parallel.attn_cp_size)[
+                    parallel.attn_cp_rank
+                ]
+            hidden_states.add_(post_sum_add)
         if update is None:
             update = bind_update(steps.output.update, forward_batch)
         if residual is not None and (update.applied_at_exit or steps.writes_at_handoff):
@@ -700,6 +710,12 @@ class FfnExit:
         if target is not None:
             self._scattered_output = target.output
         return target
+
+    def finish_with_shared(self, routed, shared, forward_batch):
+        """Complete the routed sum before adding a replicated or CP-local expert."""
+        return self.boundary.complete_now(
+            routed, self._stream, forward_batch, post_sum_add=shared
+        )
 
     def __enter__(self) -> FfnExit:
         self._scope.__enter__()

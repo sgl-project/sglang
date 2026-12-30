@@ -36,7 +36,12 @@ def build_stages(*stages, previous=None, terminal=False):
     # The stack's neighbours are layers another pipeline rank holds; here
     # they stand for this rank's, so nothing is handed off to them.
     with (
-        mock.patch.object(factories, "_handed_off", lambda declaration: declaration),
+        mock.patch.object(factories, "_previous_stage_moe_scattered", lambda: None),
+        mock.patch.object(
+            factories,
+            "_handed_off",
+            lambda declaration, moe_scattered=None: declaration,
+        ),
         layer_stack(
             previous_layers=[lambda: (previous,)] if previous is not None else [],
             next_layers=[] if terminal else [lambda: (declare_attn(),)],

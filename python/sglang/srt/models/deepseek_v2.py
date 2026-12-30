@@ -57,6 +57,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,
     model_forward_stages,
 )
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.model_config import (
     compute_mla_mscale_scaling,
     dsa_kv_source_layers,
@@ -140,6 +141,9 @@ from sglang.srt.layers.moe.topk import (
     TopK,
     TopKOutput,
     TopKOutputFormat,
+    biased_topk_aot_gate_numerics,
+    build_precomputed_topk_output,
+    can_postprocess_precomputed_topk,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
     is_routed_scaling_factor_fused_in_topk,
@@ -174,6 +178,7 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     accepts_mxfp8_swizzled_input,
+    batch_invariant_or_deterministic,
 )
 from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -798,6 +803,13 @@ def _scale_routed_and_add_shared(
     return routed
 
 
+class CpMxfp8MoEInput(NamedTuple):
+    routed: torch.Tensor
+    scale: torch.Tensor
+    topk: StandardTopKOutput
+    local_shared: torch.Tensor
+
+
 class GatheredMxfp8MoEInput(NamedTuple):
     routed: torch.Tensor
     routed_scale: torch.Tensor
@@ -1045,6 +1057,7 @@ class DeepseekV2MoE(nn.Module):
         self.shared_experts_weight_block_size = None
         self.shared_experts: Optional[DeepseekV2MLP] = None
         self._shared_expert_tp1 = False
+        self.cp_local_shared = False
         self.mega_shared_l1_weights = None
         # SMs a separate shared expert keeps beside a decode MegaMoE (0: none).
         self.mega_moe_decode_reserved_sms = 0
@@ -1058,11 +1071,25 @@ class DeepseekV2MoE(nn.Module):
             and not _uses_per_rank_shared_slots
         ):
             intermediate_size = config.moe_intermediate_size * config.n_shared_experts
-            # Disable TP for shared experts for A2A/FP4 allgather paths, or when
-            # explicitly requested for DSV4 checkpoints whose shared scales are
-            # not divisible by the global TP size.
+            # Only the full-width CP stage can run the K128 shared MLP on
+            # its own rows and gather just the routed MXFP8 operand.
+            self.cp_local_shared = (
+                is_glm_loop_config(config)
+                and not is_nextn
+                and get_parallel().enable_prefill_cp
+                and get_parallel().attn_cp_size == self.tp_size > 1
+                and self.experts.runner_backend == MoeRunnerBackend.FLASHINFER_TRTLLM
+                and isinstance(self.experts.quant_method, Fp8MoEMethod)
+                and self.experts.quant_method.block_fp8_as_mxfp8
+                and self.experts.supports_routed_deferred_finalize
+                and not self.topk.enable_waterfill
+                and not batch_invariant_or_deterministic()
+                and get_exec().moe.ep_dispatch_algorithm != "fake"
+                and can_postprocess_precomputed_topk(self.topk.topk_config)
+            )
             _shared_expert_use_tp1 = (
-                get_moe_a2a_backend().is_deepep()
+                self.cp_local_shared
+                or get_moe_a2a_backend().is_deepep()
                 or get_moe_a2a_backend().is_pplx()
                 or get_moe_a2a_backend().is_mooncake()
                 or get_moe_a2a_backend().is_nixl()
@@ -2258,11 +2285,54 @@ class DeepseekV2MoE(nn.Module):
             None,
         )
 
+    def _gather_cp_routed_mxfp8(self, local: torch.Tensor) -> CpMxfp8MoEInput:
+        from sglang.kernels.ops.gemm.mxfp8_cp_meta import pack_cp_mxfp8_meta
+        from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
+        from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
+
+        shared = self._forward_shared_experts(local)
+        cfg = self.topk.topk_config
+        # GLM Loop's ordinary selector, before placement, capture or accounting.
+        weights, ids = biased_topk_aot_gate_numerics(
+            gating_output=self.gate(local),
+            correction_bias=cfg.correction_bias,
+            topk=cfg.top_k,
+            renormalize=cfg.renormalize,
+            num_expert_group=cfg.num_expert_group,
+            num_fused_shared_experts=0,
+            routed_scaling_factor=cfg.routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=cfg.apply_routed_scaling_factor_on_output,
+        )
+        q, scales = flashinfer_mxfp8_quantize(local, False)
+        scales = scales.view(torch.uint8).view(local.shape[0], -1)
+        meta = pack_cp_mxfp8_meta(scales, weights, ids)
+        full_q = attn_cp_interleave_gather(q.view(torch.uint8)).view(q.dtype)
+        # The shared expert consumed BF16 locally. Only linear scales travel
+        # with the logical routes, in the same rank order as the CP scatter.
+        sf, tw, ti = attn_cp_interleave_gather(meta).split(
+            (
+                scales.shape[1],
+                cfg.top_k * weights.element_size(),
+                cfg.top_k * ids.element_size(),
+            ),
+            dim=1,
+        )
+        bound, dispatch = self.topk.routing_inputs()
+        topk = build_precomputed_topk_output(
+            tw.view(weights.dtype).contiguous(),
+            ti.view(ids.dtype).contiguous(),
+            cfg,
+            self.layer_id,
+            num_token_non_padded=bound,
+            expert_location_dispatch_info=dispatch,
+        )
+        return CpMxfp8MoEInput(full_q, sf.contiguous(), topk, shared)
+
     def cp_pre_gather_mxfp8(
         self,
         local_hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-    ) -> Optional[torch.Tensor]:
+    ) -> Optional[Union[torch.Tensor, CpMxfp8MoEInput]]:
         capturing = get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
         forward_mode = getattr(forward_batch, "forward_mode", None)
         allow_breakable_capture = (
@@ -2281,10 +2351,8 @@ class DeepseekV2MoE(nn.Module):
             and (not capturing or allow_breakable_capture)
             and not self.experts.moe_runner_config.inplace
             and self.experts.runner_backend is not None
-            and self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
             and self.shared_experts is not None
             and self.num_fused_shared_experts == 0
-            and not self._shared_expert_tp1
             and not self._fuse_shared_experts_inside_sbo
             and not self._enable_a2a_moe
             and self.gate.e_score_correction_bias_vl is None
@@ -2296,7 +2364,14 @@ class DeepseekV2MoE(nn.Module):
             and not isinstance(self.experts.quant_method, KTEPWrapperMethod)
             and bool(getattr(self.experts.quant_method, "use_mxfp8", False))
             and self.experts.supports_routed_deferred_finalize
-            and accepts_mxfp8_swizzled_input(self.shared_experts.gate_up_proj)
+            and (
+                self.cp_local_shared
+                or (
+                    self.experts.runner_backend.is_flashinfer_trtllm_mxfp8_decode()
+                    and not self._shared_expert_tp1
+                    and accepts_mxfp8_swizzled_input(self.shared_experts.gate_up_proj)
+                )
+            )
         ):
             return None
         cp_size = get_parallel().attn_cp_size
@@ -2309,9 +2384,15 @@ class DeepseekV2MoE(nn.Module):
         # BF16 block-decode kernel before prequantized MXFP8 operands are consumed.
         if total_tokens <= fp8_block_decode_moe.MAX_TOKENS:
             return None
-        max_tok = self._effective_deferred_finalize_max_tokens()
+        max_tok = self._effective_deferred_finalize_max_tokens(
+            cp_block_mxfp8=self.cp_local_shared
+        )
         if max_tok > 0 and total_tokens > max_tok:
             return None
+        if self.cp_local_shared:
+            if torch.compiler.is_compiling() or forward_batch.can_run_tbo:
+                return None
+            return self._gather_cp_routed_mxfp8(local_hidden_states)
         from sglang.kernels.ops.gemm.mxfp8_cp_meta import (
             can_use_mxfp8_cp_meta,
             pack_cp_mxfp8_meta,

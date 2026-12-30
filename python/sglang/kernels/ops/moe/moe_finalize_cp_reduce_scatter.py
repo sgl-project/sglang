@@ -649,7 +649,7 @@ def prepare_cp_finalize_target(
         not isinstance(source, torch.Tensor)
         or not source.is_cuda
         or source.ndim != 2
-        or source.dtype != torch.bfloat16
+        or source.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
     ):
         return None
     world_size = getattr(group, "world_size", 1)
