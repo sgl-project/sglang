@@ -4,6 +4,8 @@ Guards, on a gfx950 device:
   * the planned split matches an fp32 reference as closely as the fixed split, for both GQA ratios the
     kernel ships (16 and 8), skewed and tiny lengths, bs 1 / 2 / 24 / 64 and ragged query lengths;
   * the plan itself (segment length T, work list, per-token segment count) matches a Python reference;
+  * the plan the fused decode KV write builds matches build_seg_plan, including padded (slot -1) rows,
+    and fusing it leaves the written K/V and the attention output bit-identical;
   * the per-forward plan cache: one plan launch per forward, reset / in-place update / other tensor
     each trigger a rebuild, cached output bit-identical to uncached.
 """
@@ -142,6 +144,95 @@ class TestVattnSegPlan(CustomTestCase):
         self.assertTrue(sum(nseg) <= target or slack <= 0)
         exp_tn = [nseg[s] for s, ql in enumerate(qlens) for _ in range(ql)]
         self.assertEqual(tok_nseg.tolist(), exp_tn)
+
+    def test_fused_kv_write_plan_matches_build_seg_plan(self):
+        from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+
+        V = self.V
+        decode_cases = [
+            (
+                [248000, 120000, 76000, 60000, 34000, 20000, 9000, 3000]
+                + [1500, 500, 100, 40, 17, 5, 1, 0],
+                "skew + tiny",
+            ),
+            ([248000], "bs1 248k"),
+            ([0], "bs1 len0"),
+            ([200000, 3000], "bs2 skew"),
+            ([2000 + 3000 * (i % 7) for i in range(64)], "bs64 clamp"),
+        ]
+        for hkv in (1, 2):
+            for lens, tag in decode_cases:
+                with self.subTest(case=tag, hkv=hkv):
+                    bs = len(lens)
+                    k, v, bt, q, cu_q, seq_lens, kd, vd = make(lens, [1] * bs, 16, hkv)
+                    key = torch.randn(bs, hkv, HD, dtype=torch.bfloat16)
+                    value = torch.randn(bs, hkv, HD, dtype=torch.bfloat16)
+                    num_slots = k.shape[0] * PAGE
+                    slots = torch.randperm(num_slots)[:bs]
+                    # Padded rows: the KV write skips them, the plan must still cover them.
+                    slots[0] = -1
+                    if bs > 2:
+                        slots[bs // 2] = -1
+
+                    seg_plan = V.alloc_seg_plan(seq_lens, hkv)
+                    _, plan, tok_nseg, seg_max, _ = seg_plan
+                    plan.fill_(-7)
+                    tok_nseg.fill_(-7)
+                    k_fused, v_fused = k.clone(), v.clone()
+                    launch_reshape_and_cache_flash(
+                        key,
+                        value,
+                        k_fused,
+                        v_fused,
+                        slots,
+                        k_scale=kd,
+                        v_scale=vd,
+                        seg_plan=seg_plan,
+                    )
+                    k_plain, v_plain = k.clone(), v.clone()
+                    launch_reshape_and_cache_flash(
+                        key, value, k_plain, v_plain, slots, k_scale=kd, v_scale=vd
+                    )
+                    ref_plan, ref_tok_nseg = V.build_seg_plan(
+                        seq_lens, cu_q, bs, seg_max, hkv
+                    )
+                    torch.cuda.synchronize()
+
+                    self.assertEqual(plan.tolist(), ref_plan.tolist())
+                    self.assertEqual(tok_nseg.tolist(), ref_tok_nseg.tolist())
+                    self.assertTrue(
+                        torch.equal(
+                            k_fused.view(torch.uint8), k_plain.view(torch.uint8)
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            v_fused.view(torch.uint8), v_plain.view(torch.uint8)
+                        )
+                    )
+
+                    scale = 1.0 / math.sqrt(HD)
+                    V.reset_seg_plan_cache()
+                    o_self = V.mtp_verify_attn_fwd_asm(
+                        q, k_fused, v_fused, bt, seq_lens, cu_q, kd, vd, scale
+                    )
+                    o_fused = V.mtp_verify_attn_fwd_asm(
+                        q,
+                        k_fused,
+                        v_fused,
+                        bt,
+                        seq_lens,
+                        cu_q,
+                        kd,
+                        vd,
+                        scale,
+                        num_segments=seg_max,
+                        plan=plan,
+                        tok_nseg=tok_nseg,
+                    )
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(o_fused, o_self))
+                    torch.cuda.empty_cache()
 
     def test_planned_split_matches_reference(self):
         V = self.V
