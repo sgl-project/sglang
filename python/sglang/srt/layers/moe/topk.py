@@ -1753,6 +1753,13 @@ def biased_topk_jit_kernel_impl(
     num_token_non_padded on"""
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
     assert num_shared_append == 0 or router_logits_partials is not None
+    assert to_physical_map is None or (
+        _use_aiter
+        and scoring_func == "sqrtsoftplus"
+        and num_fused_shared_experts == 0
+        and not isinstance(router_logits_partials, RouterSortInput)
+        and (router_logits_partials is not None or padded_id is not None)
+    ), "only rocm_router_gate applies to_physical_map"
 
     if _use_aiter and scoring_func == "sqrtsoftplus" and num_fused_shared_experts == 0:
         assert packed_out is None, "aiter topk_gating cannot emit packed ids"

@@ -475,6 +475,39 @@ def test_static_eplb_gate_map_leaves_simulation_and_shared_slots_to_the_remap(
     assert (gate_map is to_physical) is gate_maps
 
 
+class _SortInput:
+    pass
+
+
+@pytest.mark.parametrize(
+    "use_aiter, partials, padded_id",
+    [
+        # Neither the partials nor padded_id takes the gate to rocm_router_gate.
+        (True, None, None),
+        # The TP router's gate writes logical ids.
+        (True, _SortInput(), None),
+        (False, torch.zeros(1), 8),
+    ],
+)
+def test_to_physical_map_off_rocm_router_gate_fails_loudly(
+    monkeypatch, use_aiter, partials, padded_id
+):
+    monkeypatch.setattr(topk_module, "_use_aiter", use_aiter)
+    monkeypatch.setattr(topk_module, "RouterSortInput", _SortInput, raising=False)
+    with pytest.raises(AssertionError, match="only rocm_router_gate"):
+        topk_module.biased_topk_jit_kernel_impl(
+            hidden_states=torch.zeros(2, 4),
+            gating_output=torch.zeros(2, 8),
+            correction_bias=torch.zeros(8),
+            topk=2,
+            renormalize=True,
+            scoring_func="sqrtsoftplus",
+            router_logits_partials=partials,
+            padded_id=padded_id,
+            to_physical_map=torch.arange(8),
+        )
+
+
 def test_gfx1250_megamoe_keeps_in_range_padded_ids(monkeypatch):
     # MegaMoEGfx1250's dispatch has no dropped id.
     monkeypatch.setattr(topk_module, "_is_hip", True)
