@@ -406,7 +406,9 @@ async def benchmark(
             slowdown_factor=args.mooncake_slowdown_factor,
         )
 
-    sampled_lora_names = args.sample_lora_names() if args.lora_name else None
+    sampled_lora_names = (
+        args.sample_lora_names(seed=args.seed) if args.lora_name else None
+    )
     pbar = None if args.disable_tqdm else tqdm(total=pbar_total)
     benchmark_requests: List[DatasetRow] = []
     async for request in request_generator:

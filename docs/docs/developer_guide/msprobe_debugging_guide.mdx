@@ -140,7 +140,7 @@ Create `msprobe-config.json` (dump statistics data for rank0/1, step0/1, mix lev
 Launch the SGLang server and specify the configuration file path with `--msprobe-dump-config`:
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
  --model-path Qwen/Qwen2.5-0.5B-Instruct \
  --host 127.0.0.1 \
  --port 1027 \

@@ -42,6 +42,7 @@ from sglang.multimodal_gen.test.test_utils import (
     find_free_port,
     wait_for_server_health,
 )
+from sglang.srt.utils import get_device_count
 from sglang.srt.utils.network import get_free_port_below_ephemeral, is_port_available
 from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
@@ -389,7 +390,7 @@ def _generate_image(api_port: int, model: str, **overrides) -> bytes:
 
 
 def _require_gpus(n: int) -> None:
-    available = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    available = get_device_count()
     if available < n:
         raise unittest.SkipTest(f"need {n} GPUs, have {available}")
 
@@ -745,7 +746,7 @@ class TestStageEncoderPools(CustomTestCase):
                     expected = {**text, **image}
                     self.assertTrue(
                         all(
-                            t.is_cuda and torch.isfinite(t).all()
+                            t.device.type != "cpu" and torch.isfinite(t).all()
                             for t in tree_leaves(expected)
                         )
                     )
