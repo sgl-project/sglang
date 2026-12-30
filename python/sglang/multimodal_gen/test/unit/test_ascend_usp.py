@@ -9,9 +9,9 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from sglang.multimodal_gen.runtime.layers import usp
 from sglang.multimodal_gen.runtime.layers.attention import layer
 from sglang.multimodal_gen.runtime.layers.attention.backends import ascend_fa
+from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 
 MX = {"precision": "mxfp8", "comm_dtype": "mxfp8"}
@@ -118,10 +118,10 @@ def test_delegate_once_before_exchange(dispatch, qkv, rotation, chunk):
     config = {**MX, "head_chunk_size": chunk}
     if rotation == "disabled":
         config["qk_rotation"] = False
-    options = dict(
-        softmax_scale=0.37,
-        quant_config=SimpleNamespace(use_offline_qk_rotation=rotation == "offline"),
-    )
+    options = {"softmax_scale": 0.37}
+    if rotation == "offline":
+        buffers = {"q_rot": torch.eye(64), "k_rot": -torch.eye(64)}
+        options["get_rotation_buffer"] = buffers.get
     torch.testing.assert_close(run(qkv, config, options=options), qkv[2])
     dispatch.quant.assert_not_called()
     dispatch.exchange.assert_not_called()
@@ -133,8 +133,12 @@ def test_delegate_once_before_exchange(dispatch, qkv, rotation, chunk):
     assert state.group is dispatch.group and state.quantized_comm
     assert sdk.supports_mxfp8_usp_reuse.call_args.kwargs["state"] is state
     assert set(kw) == {"state", "q_rot", "k_rot", "scale", "fia_head_chunk_size"}
-    assert kw["q_rot"] is kw["k_rot"]
-    assert (kw["q_rot"] is not None) == (rotation == "online")
+    if rotation == "offline":
+        for name in ("q_rot", "k_rot"):
+            torch.testing.assert_close(kw[name], buffers[name].to(qkv[0]))
+    else:
+        assert kw["q_rot"] is kw["k_rot"]
+        assert (kw["q_rot"] is not None) == (rotation == "online")
     assert kw["scale"] == 0.37 and kw["fia_head_chunk_size"] == (chunk or None)
 
 
