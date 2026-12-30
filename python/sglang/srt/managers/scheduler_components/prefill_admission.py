@@ -262,6 +262,7 @@ class PrefillAdder:
         # chunked request.
         self.counted_reqs: List[Req] = []
         self.preempt_list = []
+        self._preempt_ids: set[int] = set()
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
@@ -1496,7 +1497,7 @@ class PrefillAdder:
         valid_running_reqs = (
             r
             for r in self.running_batch.reqs
-            if r not in self.preempt_list
+            if id(r) not in self._preempt_ids
             and not r.finished()
             and r.beam_group is None
             and r.reprefill_action() is not RetractionAction.ABORT
@@ -1553,6 +1554,7 @@ class PrefillAdder:
                     evict_for_req_count=len(self.running_batch.reqs) - release_counter,
                 ):
                     self.preempt_list.append(running_req)
+                    self._preempt_ids.add(id(running_req))
                 else:
                     refused.append(running_req)
             else:
