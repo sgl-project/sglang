@@ -146,6 +146,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _IS_HIP_BUILD = torch.version.hip is not None
+# TODO(perf): try gfx942.
 _CACHE_PREFILL_INDICES = is_gfx95_supported() or is_gfx1250_supported()
 
 SWA_WINDOW = 128
@@ -322,6 +323,8 @@ class UnifiedKvMetadata:
     c128_out_loc: Optional[torch.Tensor] = None
 
     def apply_cp_reindex(self) -> None:
+        if self.pf_state_slot is None:
+            return
         sl = slice(get_parallel().attn_cp_rank, None, get_parallel().attn_cp_size)
         self.pf_chunk_start = self.pf_chunk_start[sl].contiguous()
         self.pf_cu_q = self.pf_cu_q[sl].contiguous()
@@ -1314,12 +1317,7 @@ class DeepseekV4HipRadixBackend(
         if cp_active:
             core_attn_metadata.apply_cp_reindex(num_tokens=num_tokens)
             if _CACHE_PREFILL_INDICES and core_attn_metadata.unified is not None:
-                from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
-                    is_unified_kv_triton,
-                )
-
-                if is_unified_kv_triton():
-                    core_attn_metadata.unified.apply_cp_reindex()
+                core_attn_metadata.unified.apply_cp_reindex()
             if need_compress:
                 core_attn_metadata.init_flashmla_related()
         if attach_decode_streams:
@@ -2804,6 +2802,8 @@ class DeepseekV4HipRadixBackend(
                 core.c1_flashmla_metadata = _create_flashmla_metadata()
             if 2 in core.low_ratios:
                 core.c2_flashmla_metadata = _create_flashmla_metadata()
+            if core.unified is not None:
+                core.unified.pf_indices.clear()
 
         # Warmup upgraded raw->full on the host;
         # restore raw so capture re-runs the upgrade inside the graph.
@@ -3227,19 +3227,17 @@ class DeepseekV4HipRadixBackend(
         if _cp_active:
             positions_full = forward_batch.positions.to(torch.int64)
         if _CACHE_PREFILL_INDICES:
-            kpre_i, kpre_p, kext_i, kext_p = (
-                DeepseekV4HipRadixBackend._cached_prefill_indices(
-                    core_attn_metadata,
-                    positions=positions,
-                    cp_active=_cp_active,
-                    compress_ratio=compress_ratio,
-                    T=T,
-                    win=win,
-                    ring_stride=ring_stride,
-                    swa_pages=swa_pages,
-                    c128_pi=c128_pi,
-                    c4_pi=c4_pi,
-                )
+            kpre_i, kpre_p, kext_i, kext_p = _cached_prefill_indices(
+                core_attn_metadata,
+                positions=positions,
+                cp_active=_cp_active,
+                compress_ratio=compress_ratio,
+                T=T,
+                win=win,
+                ring_stride=ring_stride,
+                swa_pages=swa_pages,
+                c128_pi=c128_pi,
+                c4_pi=c4_pi,
             )
         else:
             if _cp_active:
@@ -3328,70 +3326,6 @@ class DeepseekV4HipRadixBackend(
                 ),
             )
         return o
-
-    @staticmethod
-    def _cached_prefill_indices(
-        core_attn_metadata,
-        *,
-        positions: torch.Tensor,
-        cp_active: bool,
-        compress_ratio: int,
-        T: int,
-        win: int,
-        ring_stride: int,
-        swa_pages: int,
-        c128_pi: Optional[torch.Tensor],
-        c4_pi: Optional[torch.Tensor],
-    ):
-        """Prefill index streams built once per forward; only the C4 top-k tail is per layer."""
-        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import runtime
-
-        meta = core_attn_metadata.unified
-        state_slot = meta.pf_state_slot
-        if cp_active:
-            state_slot = meta.pf_cp_state_slot
-            assert state_slot.shape[0] == meta.pf_cu_q.shape[0] == T, (
-                state_slot.shape,
-                T,
-            )
-            positions = core_attn_metadata.positions_casual
-        c4_len = (
-            core_attn_metadata.c4_sparse_topk_lengths_raw[:T]
-            if compress_ratio == 4
-            else None
-        )
-        # Breakable prefill shares metadata across warmups and capture. The
-        # graph must record the build so replay reads the refreshed inputs.
-        cache = None if is_in_breakable_cuda_graph() else meta.pf_indices
-        key = (compress_ratio, T)
-        streams = cache.get(key) if cache is not None else None
-        if streams is None:
-            streams = runtime.build_prefill_indices(
-                compress_ratio=compress_ratio,
-                state_slot=state_slot,
-                positions=positions,
-                chunk_start=meta.pf_chunk_start,
-                cu_q=meta.pf_cu_q,
-                win=win,
-                ring_stride=ring_stride,
-                swa_pages=swa_pages,
-                c128_page_indices=c128_pi,
-                c4_topk_lengths=c4_len,
-                c4_topk_width=0 if c4_len is None else c4_pi.shape[1],
-            )
-            if cache is not None:
-                cache[key] = streams
-        kpre_i, kpre_p, kext_i, kext_p, kpre_swa_len = streams
-        if c4_len is not None:
-            runtime.fill_compress_tail(
-                indices=kpre_i,
-                indptr=kpre_p,
-                prefix_len=kpre_swa_len,
-                page_indices=c4_pi[:T],
-                valid_len=c4_len,
-                swa_pages=swa_pages,
-            )
-        return kpre_i, kpre_p, kext_i, kext_p
 
     def prepare_decoder_tail_store(self, num_rows: int) -> None:
         """Point the decoder tail graphs' store target at this step's tail rows: the
@@ -4281,3 +4215,81 @@ def _match_num_queries(
             ],
             dim=0,
         )
+
+
+def _cached_prefill_indices(
+    core_attn_metadata: DSV4AttnMetadata,
+    *,
+    positions: torch.Tensor,
+    cp_active: bool,
+    compress_ratio: int,
+    T: int,
+    win: int,
+    ring_stride: int,
+    swa_pages: int,
+    c128_pi: Optional[torch.Tensor],
+    c4_pi: Optional[torch.Tensor],
+):
+    from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import runtime
+
+    meta = core_attn_metadata.unified
+    state_slot = meta.pf_state_slot
+    chunk_start = meta.pf_chunk_start
+    cu_q = meta.pf_cu_q
+    if cp_active:
+        state_slot = meta.pf_cp_state_slot
+        assert state_slot.shape[0] == cu_q.shape[0] == T, (
+            state_slot.shape,
+            T,
+        )
+        positions = core_attn_metadata.positions_casual
+    elif state_slot.shape[0] > T:
+        state_slot = state_slot[:T]
+        chunk_start = chunk_start[:T]
+        cu_q = cu_q[:T]
+    n_meta = state_slot.shape[0]
+    c4_len = (
+        core_attn_metadata.c4_sparse_topk_lengths_raw[:n_meta]
+        if compress_ratio == 4
+        else None
+    )
+    is_capturing = is_in_breakable_cuda_graph() or (
+        positions.is_cuda and torch.cuda.is_current_stream_capturing()
+    )
+    # Breakable prefill and full-graph capture share metadata across warmups and
+    # capture. The graph must record the build so replay reads refreshed inputs.
+    cache = None if is_capturing else meta.pf_indices
+    key = (compress_ratio, T)
+    streams = cache.get(key) if cache is not None else None
+    if streams is None:
+        kpre_i, kpre_p, kext_i, kext_p, kpre_swa_len = runtime.build_prefill_indices(
+            compress_ratio=compress_ratio,
+            state_slot=state_slot,
+            positions=positions[:n_meta],
+            chunk_start=chunk_start,
+            cu_q=cu_q,
+            win=win,
+            ring_stride=ring_stride,
+            swa_pages=swa_pages,
+            c128_page_indices=None if c128_pi is None else c128_pi[:n_meta],
+            c4_topk_lengths=c4_len,
+            c4_topk_width=0 if c4_len is None else c4_pi.shape[1],
+        )
+        if kpre_p.shape[0] < T + 1:
+            pad = T + 1 - kpre_p.shape[0]
+            kpre_p = torch.cat([kpre_p, kpre_p[-1:].expand(pad)])
+            kext_p = torch.cat([kext_p, kext_p[-1:].expand(pad)])
+        streams = (kpre_i, kpre_p, kext_i, kext_p, kpre_swa_len)
+        if cache is not None:
+            cache[key] = streams
+    kpre_i, kpre_p, kext_i, kext_p, kpre_swa_len = streams
+    if c4_len is not None:
+        runtime.fill_compress_tail(
+            indices=kpre_i,
+            indptr=kpre_p,
+            prefix_len=kpre_swa_len,
+            page_indices=c4_pi[:n_meta],
+            valid_len=c4_len,
+            swa_pages=swa_pages,
+        )
+    return kpre_i, kpre_p, kext_i, kext_p

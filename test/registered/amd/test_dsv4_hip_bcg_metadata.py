@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
     DSV4Metadata,
     DSV4RawDSparkDraftMetadata,
     UnifiedKvMetadata,
+    _cached_prefill_indices,
     _match_num_queries,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -212,6 +213,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         backend.has_c128 = False
         backend._init_low_ratio_indexer_metadata = mock.Mock(return_value={})
         core = self._make_core_metadata(0)
+        core.unified = None
         events = []
         core.apply_cp_reindex = mock.Mock(
             side_effect=lambda **_: events.append("reindex")
@@ -459,7 +461,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         positions = ints([1, 2])
 
         def build():
-            return DeepseekV4HipRadixBackend._cached_prefill_indices(
+            return _cached_prefill_indices(
                 core,
                 positions=positions,
                 cp_active=False,
