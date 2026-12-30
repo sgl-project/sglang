@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from array import array
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -159,8 +160,8 @@ class TestSplitKVRecovery(_RestoreFixture):
         (Branch B) succeeds, an L1 follower on Branch A must NOT become READY
         just because latest Gen 2 succeeded."""
         # Seed two distinct branches sharing [0, 128) in L1, each with L2 [128, 256).
-        tokens_a = list(range(100, 100 + 384))
-        tokens_b = tokens_a[:128] + list(range(5000, 5000 + 256))
+        tokens_a = array("q", range(100, 100 + 384))
+        tokens_b = tokens_a[:128] + array("q", range(5000, 5000 + 256))
 
         def seed_branch(toks):
             key = RadixKey(toks[:256])
@@ -188,7 +189,7 @@ class TestSplitKVRecovery(_RestoreFixture):
             req = Req(
                 rid=rid,
                 origin_input_text="",
-                origin_input_ids=list(toks),
+                origin_input_ids=toks[:],
                 sampling_params=SamplingParams(max_new_tokens=4),
             )
             res = match_kv_cache(req, self.cache, req.origin_input_ids)
@@ -310,7 +311,7 @@ class TestSplitKVRecovery(_RestoreFixture):
         # Branch 1: L1 [0, 128), L2 [128, 256), L2 host-only child [256, 384).
         self._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=384)
         # Branch 2: unrelated branch locked so full_protected_size() > 0.
-        unrelated_tokens = list(range(9000, 9000 + 128))
+        unrelated_tokens = array("q", range(9000, 9000 + 128))
         unrelated_slots = self.allocator.alloc(128)
         self.cache.insert(
             InsertParams(key=RadixKey(unrelated_tokens), value=unrelated_slots)
