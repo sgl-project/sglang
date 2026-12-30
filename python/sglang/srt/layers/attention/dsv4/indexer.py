@@ -928,6 +928,7 @@ class C4IndexerBackendMixin:
                     indexer_metadata.compressed_page_size,
                     topk_plan,
                     row_raw_indices,
+                    use_gvr2=indexer_metadata.topk_use_gvr2,
                 )
             else:
                 # SGLANG_OPT_USE_TOPK_V2 off, ROCm / XPU only (CUDA always runs v2).

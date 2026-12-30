@@ -191,6 +191,9 @@ class PagedIndexerMetadata:
     # Indexer source compression ratio: 4 for c4, 1 or 2 for the dsv41 sources.
     compress_ratio: int = 4
     rows_per_request: int = 1
+    # The decode graph variant runs FlashInfer's gvr_2 top-k (select_topk_v2_gvr2)
+    # instead of the v2 kernels.
+    topk_use_gvr2: bool = False
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
@@ -198,7 +201,7 @@ class PagedIndexerMetadata:
     # The request of each query row of a chunk (all rows if unchunked) when the
     # schedule is varlen, else None; a shorter last chunk takes its prefix.
     deep_gemm_indices: Any = field(init=False, repr=False, default=None)
-    topk_metadata: torch.Tensor = field(init=False, repr=False)
+    topk_metadata: Optional[torch.Tensor] = field(init=False, repr=False)
     nonpaged_plan: Optional[NonPagedIndexerPlan] = field(
         init=False, repr=False, default=None
     )
@@ -305,7 +308,10 @@ class PagedIndexerMetadata:
 
             assert isinstance(self.deep_gemm_metadata, (torch.Tensor, list))
 
-        if self.use_topk_v2:
+        if self.use_topk_v2 and self.topk_use_gvr2:
+            # gvr_2 needs no plan.
+            self.topk_metadata = None
+        elif self.use_topk_v2:
             from sglang.kernels.ops.attention.dsv4 import plan_topk_v2
 
             self.topk_metadata = plan_topk_v2(self.compressed_seq_lens)
@@ -412,6 +418,7 @@ class PagedIndexerMetadata:
                 "use_topk_v2",
                 "rows_per_request",
                 "deep_gemm_varlen",
+                "topk_use_gvr2",
             ],
             copy_fields=copy_fields,
             assign_fields=assign_fields,

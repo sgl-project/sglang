@@ -131,13 +131,14 @@ struct TopKPagedParams {
   int64_t page_table_stride;
   uint32_t topk;
   uint32_t page_bits;
-  uint32_t static_cluster_floor;  // only used in small batch variant
+  uint32_t static_cluster_floor;  // small-batch row cutoff and persistent-pool launch gate
   uint32_t batch_size;
   int64_t out_stride;
   const int32_t* __restrict__ token_seq_lens;
   const int32_t* __restrict__ out_offsets;
   uint32_t pool_bits;
   uint32_t out_cols;
+  uint32_t small_batch_reg4_max_seq_len = kReg4MaxSeqLen;  // small-batch kernel: rows up to this run Register4
 
   SGL_DEVICE const GlobalMetadata& global() const {
     return *reinterpret_cast<const GlobalMetadata*>(metadata);
@@ -671,9 +672,27 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
 #define SGL_TOPK_V2_MAX_C16_OCC1 0
 #endif
 
+#ifndef SGL_TOPK_V2_DEVICE_SM100
+// The device itself is sm_100; a family build compiles sm_103 as SGL_CUDA_ARCH 1000 too.
+#define SGL_TOPK_V2_DEVICE_SM100 0
+#endif
+
+#ifndef SGL_TOPK_V2_MAX_C8_OCC1
+// C8 clusters co-resident at one CTA per SM (driver query, sm_103 only); 0 (not probed, or no capacity) disables
+// the small-batch split below.
+#define SGL_TOPK_V2_MAX_C8_OCC1 0
+#endif
+
+#ifndef SGL_TOPK_V2_DEVICE_SM103
+// The device itself is sm_103 (from the device capability, not the build arch).
+#define SGL_TOPK_V2_DEVICE_SM103 0
+#endif
+
 constexpr uint32_t kNumPersistentClusters = SGL_TOPK_V2_MAX_C8_OCC2;
 constexpr uint32_t kMaxCluster16BatchSize = SGL_TOPK_V2_MAX_C16_OCC1;
 constexpr uint32_t kClusterMaxBatch = 512;
+/// The plan never routes a row of this many columns or fewer to the persistent pool.
+constexpr uint32_t kPoolMinSeqLen = 32768;
 #define CLUSTER_TOPK_KERNEL TOPK_KERNEL __cluster_dims__(1, kClusterSize, 1)
 
 // Inlined on Blackwell, where calling the cold path puts per-item state on the stack; on Hopper
@@ -732,10 +751,10 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     problem.out = s_topk_indices;  // write into stage buffer in smem first
   }
   // for small batch, we will fuse in the cluster case
-  if (problem.seq_len <= kReg4MaxSeqLen) {
+  if (problem.seq_len <= params.small_batch_reg4_max_seq_len) {
     if (by != worker_rank) return;
     Register4::forward<kPDL>(problem, &smem);
-  } else if (problem.seq_len <= params.static_cluster_floor) {
+  } else if (problem.seq_len > kReg4MaxSeqLen && problem.seq_len <= params.static_cluster_floor) {
     if (by != worker_rank) return;
     Streaming::forward<kPDL>(problem, &smem);
   } else {
@@ -823,91 +842,182 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   // bounds how many long items go to the persistent pool. The pool runs N items in
   // ceil(N / kNumPersistentClusters) waves; the longer the seq the more waves pay
   // off (streaming a single block over a long item is very slow), so cap_j is the
-  // measured cluster-vs-streaming crossover (B200, occ2) and GROWS with T -- a flat
-  // cap = pool size only fits the shortest (~98K, one-wave) bucket. (Plan is tunable.)
+  // measured cluster-vs-streaming crossover and GROWS with T. (Plan is tunable.)
+  constexpr uint32_t kNotCandidate = UINT32_MAX;
   struct Pair {
     uint32_t threshold;
     uint32_t max_batch_size;
+    uint32_t max_b200_batch_size = kNotCandidate;
   };
-  constexpr Pair kCandidates[] = {
 #if SGL_ARCH_BLACKWELL_OR_GREATER
-      // Tuned on B300 with the exact paths. The pool runs its items in waves of
-      // kNumPersistentClusters and Streaming runs every row in one wave, so the pool
-      // only pays off for few, long rows.
+  // B200 and B300 can report the same cluster count and share an sm_100 family build, so
+  // the B200-tuned third column is selected by the device (SGL_TOPK_V2_DEVICE_SM100).
+  constexpr uint32_t N = kNumPersistentClusters;
+  constexpr bool kB200Policy = SGL_TOPK_V2_DEVICE_SM100 && N > 0;
+  constexpr Pair kCandidates[] = {
+      // Tuned on B300 (second column) and B200 (third) with the exact paths. The B200 caps
+      // are in pool waves of N clusters: one wave, just past one, 1.5 and 2 waves, then 4.
+      // The kReg4MaxSeqLen row is never chosen; it counts the rows that stream.
+      {kReg4MaxSeqLen, kNotCandidate, kNotCandidate},
+      {kPoolMinSeqLen, kNotCandidate, N - 1},
+      {49152, kNotCandidate, N + 1},
+      {65535, kNotCandidate, (3 * N - 3) / 2},
+      {90112, kNotCandidate, 2 * N - 2},
       {122880, 48},
-      {163840, 66},
-      {229376, 99},
+      {163840, 66, 2 * N},
+      {229376, 99, 4 * N - 4},
+  };
 #else  // tuned on H200
+  constexpr bool kB200Policy = false;
+  constexpr Pair kCandidates[] = {
       {65536, 30},
       {98304, 45},
       {131072, 60},
       {196608, 80},
       {262144, 112},
       {393216, 128},
-#endif
   };
+#endif
   constexpr uint32_t kNumCandidates = std::size(kCandidates);
+  // The B200 batch window scales with the pool (64..128 at 33 clusters).
+  constexpr uint32_t kB200MinBatch = 2 * kNumPersistentClusters - 2;
+  constexpr uint32_t kB200MaxBatch = 4 * kNumPersistentClusters - 4;
+  // Rows before kFirstDefault only feed the B200 policy.
+  constexpr uint32_t kFirstDefault = [](const auto& candidates) {
+    uint32_t j = 0;
+    while (candidates[j].max_batch_size == kNotCandidate)
+      ++j;
+    return j;
+  }(kCandidates);
+  static_assert(!kB200Policy || kCandidates[0].threshold == kReg4MaxSeqLen);
 
   __shared__ uint32_t s_counts[kNumCandidates];
   __shared__ uint32_t s_threshold;
   __shared__ uint32_t s_count;
 
   const auto tx = threadIdx.x;
-  if (tx < kNumCandidates) s_counts[tx] = 0;
-  if (tx == 0) s_count = 0;
-  __syncthreads();
 
   if (static_cluster_threshold >= 0) {
-    if (tx == 0) s_threshold = static_cluster_threshold;
+    if (tx == 0) {
+      s_threshold = static_cluster_threshold;
+      s_count = UINT32_MAX;
+    }
   } else {
+    const bool use_b200 = kB200Policy && batch_size >= kB200MinBatch && batch_size <= kB200MaxBatch;
+    const uint32_t first = use_b200 ? 0 : kFirstDefault;
+    if (tx < kNumCandidates) s_counts[tx] = 0;
+    __syncthreads();
     for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
       const uint32_t seq_len = seq_lens[i];
       uint32_t count = 0;
 #pragma unroll
       for (uint32_t j = 0; j < kNumCandidates; ++j) {
-        count += (seq_len > kCandidates[j].threshold ? 1 : 0);
+        count += (j >= first && seq_len > kCandidates[j].threshold ? 1 : 0);
       }
-      if (count > 0) atomicAdd(&s_counts[count - 1], 1);
+      if (count > 0) atomicAdd(&s_counts[first + count - 1], 1);
     }
     __syncthreads();
     if (tx == 0) {
-      uint32_t accum = 0;
 #if SGL_ARCH_BLACKWELL_OR_GREATER
       // More long rows than even the largest candidate admits: nothing goes to the pool.
       uint32_t chosen = UINT32_MAX;
 #else
       uint32_t chosen = kCandidates[kNumCandidates - 1].threshold;
 #endif
+      uint32_t accum = 0, chosen_count = 0, b200_chosen = UINT32_MAX, b200_admitted = 0;
+      bool fits = true, b200_fits = use_b200;
 #pragma unroll
       for (uint32_t i = 0; i < kNumCandidates; ++i) {
         const auto j = kNumCandidates - 1 - i;
+        if (j < first) break;
+        const auto& c = kCandidates[j];
         accum += s_counts[j];  // # items with seq_len > kCandidates[j].threshold
-        if (accum > kCandidates[j].max_batch_size) break;
-        chosen = kCandidates[j].threshold;
+        fits = fits && accum <= c.max_batch_size;
+        b200_fits = b200_fits && accum <= c.max_b200_batch_size;
+        if (j == kNumCandidates - 1) chosen_count = accum;  // rows past the Hopper fallback threshold
+        if (fits && c.max_batch_size != kNotCandidate) {
+          chosen = c.threshold;
+          chosen_count = accum;
+        }
+        if (b200_fits && c.max_b200_batch_size != kNotCandidate) {
+          b200_chosen = c.threshold;
+          b200_admitted = accum;
+        }
+      }
+      // Measured on B200: pooling the medium rows only the B200 column admits is a loss while
+      // any row wider than kReg4MaxSeqLen still streams (accum counts them all). At the default
+      // thresholds its caps only admit more long rows, a win whatever streams beside them; the
+      // smaller threshold keeps a default admission its walk passed over.
+      if (use_b200 && (b200_chosen >= kCandidates[kFirstDefault].threshold || b200_admitted == accum) &&
+          b200_chosen < chosen) {
+        chosen = b200_chosen;
+        chosen_count = b200_admitted;
       }
       s_threshold = chosen;
+      // No row past the chosen threshold: an empty pool, without the scans.
+      s_count = chosen == UINT32_MAX || chosen_count == 0 ? 0 : UINT32_MAX;
     }
   }
   __syncthreads();
 
-  constexpr uint32_t kClusterFloor = 32768;  // a very loose lower bound on threshold
-  const auto cluster_threshold = max(s_threshold, kClusterFloor);
+  const auto cluster_threshold = max(s_threshold, kPoolMinSeqLen);
+  auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
+  if (s_count == 0) {
+    if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = 0};
+    return;
+  }
 
-  // Compact items with seq_len > threshold into metadata[1..N]: their batch ids
-  // are the work list the persistent cluster pool fetches.
-  for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
-    const uint32_t seq_len = seq_lens[i];
-    assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
-    if (seq_len > cluster_threshold) {
-      const auto pos = atomicAdd(&s_count, 1);
-      metadata[1 + pos] = {i, seq_len};
+  // Compact items with seq_len > threshold into metadata[1..N], in batch order within the long and
+  // the medium rows: the order decides which cluster runs which row, and so which rows share SMs,
+  // so it comes from ballots and scans of the warp counts, not from a shared counter.
+  static_assert(kClusterMaxBatch <= kBlockSize && kBlockSize == device::kWarpThreads * device::kWarpThreads);
+  __shared__ uint32_t s_warp_offset[device::kWarpThreads];
+  __shared__ uint32_t s_warp_offset_long[device::kWarpThreads];
+  __shared__ uint32_t s_count_long;
+  const uint32_t lane = tx % device::kWarpThreads, warp = tx / device::kWarpThreads;
+  const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
+  assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
+  const bool pooled = seq_len > cluster_threshold;
+  // Rows the default table admits, beside the medium rows only the B200 column adds.
+  const bool is_long = pooled && seq_len > kCandidates[kFirstDefault].threshold;
+  const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled && !is_long);
+  const uint32_t ballot_long = __ballot_sync(device::warp::kFullMask, is_long);
+  if (lane == 0) {
+    s_warp_offset[warp] = __popc(ballot);
+    s_warp_offset_long[warp] = __popc(ballot_long);
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const uint32_t count = s_warp_offset[lane], count_long = s_warp_offset_long[lane];
+    // One scan for both: a warp count is at most 32, so either sum fits in 16 bits.
+    const uint32_t inclusive_both = device::warp::inclusive_sum(count | count_long << 16, lane);
+    const uint32_t inclusive = inclusive_both & 0xffffu, inclusive_long = inclusive_both >> 16;
+    s_warp_offset[lane] = inclusive - count;
+    s_warp_offset_long[lane] = inclusive_long - count_long;
+    if (lane == device::kWarpThreads - 1) {
+      s_count = inclusive + inclusive_long;
+      s_count_long = inclusive_long;
     }
   }
   __syncthreads();
-  if (tx == 0) {
-    auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
-    *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
+  if (pooled) {
+    const uint32_t below = (1u << lane) - 1;
+    const uint32_t rank = s_warp_offset[warp] + __popc(ballot & below);
+    const uint32_t rank_long = s_warp_offset_long[warp] + __popc(ballot_long & below);
+    const uint32_t num_items = s_count, num_long = s_count_long;
+    uint32_t pos = rank + rank_long;
+    if (kNumPersistentClusters > 0 && num_items > kNumPersistentClusters) {
+      // Cluster c runs items num_items-1-c, num_items-1-c-kNumPersistentClusters, ..., so items
+      // [first_light, kNumPersistentClusters) run on the clusters with one item fewer. The long rows
+      // take the last of them, the lowest such clusters; the medium rows fill the extra wave.
+      const uint32_t first_light = (num_items - 1) % kNumPersistentClusters + 1;
+      const uint32_t light_tail = kNumPersistentClusters - min(num_long, kNumPersistentClusters);
+      const uint32_t first_long = min(max(first_light, light_tail), num_items - num_long);
+      pos = is_long ? first_long + rank_long : rank + (rank < first_long ? 0 : num_long);
+    }
+    metadata[1 + pos] = {tx, seq_len};
   }
+  if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
 }
 
 /**
@@ -1371,22 +1481,52 @@ struct TopKKernel {
   }
 
   static uint32_t get_static_cluster_floor(uint32_t batch_size) {
-    // NOTE: 15 is exactly 0.5 wave which saturate all cluster-8 SMs on Hopper/Blackwell
     if constexpr (SGL_ARCH_BLACKWELL_OR_GREATER) {
-      return batch_size <= 15 ? 24576 : 30720;
+#if SUPPORT_CLUSTER
+      // Past the small-batch kernel this gates the persistent pool, which the plan gives no shorter row.
+      if (batch_size > std::max(kNumPersistentClusters, kMaxCluster16BatchSize)) return kPoolMinSeqLen;
+#endif
+      // Measured on B200, 1-33 rows, all top-k modes: a row one block streams is bound by its SM,
+      // so the cluster wins from kReg4MaxSeqLen + 1 columns (24K: ~4.5-6 us vs ~7.5 us).
+      return kReg4MaxSeqLen;
     } else if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {
+      // NOTE: 15 is exactly 0.5 wave which saturate all cluster-8 SMs on Hopper
       return batch_size <= 15 ? 32768 : 65536;
     } else {
       return UINT_MAX;
     }
   }
 
+#if SUPPORT_CLUSTER
+  // Measured on B300 (sm_103) only: rows up to this stay on Register4, longer ones split over the cluster.
+  // With 8-14 rows, rows of 10K-12K columns lose split and rows from 12800 win.
+  static constexpr uint32_t kSmallBatchReg4Cutoff = 12 * 1024;
+
+  // The host knows the score width, not the longest row: a narrow width (eager decode, extend) usually
+  // follows the batch's longest row, while CUDA-graph decode passes the full buffer and keeps the default.
+  static TopKPagedParams small_batch_params(TopKPagedParams params, uint32_t max_seq_len) {
+    const uint32_t narrow_width_max = params.static_cluster_floor + kReg2MaxSeqLen;
+    // A split row gains little per CTA (B300, 12.8K columns: ~6.8K cycles per rank vs ~8.9K on one CTA), and
+    // ranks that share an SM lose it. Split only when the launch's clusters can fit at one CTA per SM; that is a
+    // capacity bound, not a guarantee of exclusive placement under concurrent work.
+    if (SGL_TOPK_V2_DEVICE_SM103 && max_seq_len <= narrow_width_max && params.batch_size <= SGL_TOPK_V2_MAX_C8_OCC1) {
+      params.small_batch_reg4_max_seq_len = kSmallBatchReg4Cutoff;
+    }
+    return params;
+  }
+#endif
+
   template <TopKMode kMode>
   static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
     using namespace host;
     const auto batch_size = params.batch_size;
 #if SUPPORT_CLUSTER
-    const bool use_cluster = (max_seq_len > params.static_cluster_floor) && (batch_size <= kClusterMaxBatch);
+    // B200/B300, top-k 512, at most two of 33 C8 clusters free: C8 is up to 1.14x Streaming at 16385-20480
+    // columns. Once wider scores launch C8, splitting 18432-column rows is 0.77-0.89x Streaming.
+    const bool fills_c8 = params.topk <= 512 && batch_size + 2 >= kNumPersistentClusters;
+    const uint32_t launch_floor =
+        fills_c8 ? std::max(params.static_cluster_floor, 20480u) : params.static_cluster_floor;
+    const bool use_cluster = (max_seq_len > launch_floor) && (batch_size <= kClusterMaxBatch);
     if (use_cluster) {
       if constexpr (kMaxCluster16BatchSize > 0) {
         if (batch_size <= kMaxCluster16BatchSize) {
@@ -1404,7 +1544,7 @@ struct TopKKernel {
           });
           return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel, params);
+              .launch(kernel, small_batch_params(params, max_seq_len));
         }
       }
 
@@ -1422,7 +1562,7 @@ struct TopKKernel {
           });
           return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel8, params);
+              .launch(kernel8, small_batch_params(params, max_seq_len));
         } else {
           // TODO(perf): one C8 launch could also run two TopKCluster<4> halves per cluster when the
           // pool has many items (a per-call width bit from the plan). Measured (B300): C4 is
@@ -1558,7 +1698,6 @@ struct TopKKernel {
         .page_table_stride = page_table_stride,
         .topk = topk,
         .page_bits = page_bits,
-        // only used in small batch variant
         .static_cluster_floor = get_static_cluster_floor(batch_size),
         // used for persistent cluster kernel and main kernel
         .batch_size = batch_size,

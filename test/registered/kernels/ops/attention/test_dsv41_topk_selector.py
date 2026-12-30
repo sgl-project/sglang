@@ -137,6 +137,7 @@ def _paged_metadata(lens, page_table, page_size, *, use_topk_v2):
         compressed_page_size=page_size,
         use_topk_v2=use_topk_v2,
         topk_metadata=plan_topk_v2(lens) if use_topk_v2 else None,
+        topk_use_gvr2=False,
     )
 
 

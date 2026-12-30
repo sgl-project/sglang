@@ -215,6 +215,7 @@ class DFlashDraftInputV2(SpecInput):
         # eagle_utils.eagle_prepare_for_decode. Backend consumers gate on
         # seq_lens_cpu, so leaving this set in mirror mode is a no-op.
         batch.max_seq_len_host = max(allocated_lens)
+        batch.sum_seq_len_host = sum(allocated_lens)
         committed_seq_lens_sum = sum(committed_lens)
         nxt_kv_lens_sum = sum(target_lens)
         max_top_k = max(top_ks)
