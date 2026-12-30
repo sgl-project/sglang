@@ -12,13 +12,13 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
     is_kimi_k31,
     is_q8_raw_fp8_nope_layout,
+    mla_attention_dcp_size,
 )
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_memory,
-    get_model,
     get_parallel,
     get_spec,
 )
@@ -34,7 +34,10 @@ _is_npu = is_npu()
 
 
 def should_elide_dsa_index_k(
-    *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
+    *,
+    is_draft_worker: bool,
+    kv_cache_dtype: torch.dtype | None = None,
+    kv_cache_dtype_str: str | None = None,
 ) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache, PD and the direct linker skip them."""
     memory_config = get_memory()
@@ -50,7 +53,7 @@ def should_elide_dsa_index_k(
         ):
             return False
         if not (
-            kv_cache_dtype == torch.float8_e4m3fn
+            (kv_cache_dtype == torch.float8_e4m3fn or kv_cache_dtype_str == "mxfp4")
             and is_npu_arch35()
             and parallel.attn_dcp_size == 1
         ):
@@ -126,21 +129,20 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
     return flags if any(flags) else None
 
 
-def _draft_quant_config(draft_model_config: ModelConfig):
-    """The quant config the draft model keeps once built, which its `auto` KV
-    cache dtype resolves from; read before the draft loads."""
-    from sglang.srt.configs.load_config import LoadConfig
-    from sglang.srt.model_loader.loader import built_quant_config
-
-    load_config = LoadConfig(
-        download_dir=get_model().download_dir,
-        model_loader_extra_config=get_model().model_loader_extra_config,
+def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) -> int:
+    execution_width = (
+        mla_attention_dcp_size(hf_config, dcp_size=dcp_size, is_nextn=True)
+        if use_mla_backend
+        else 1
     )
-    return built_quant_config(draft_model_config, load_config)
+    return dcp_size // execution_width
 
 
 def calculate_mla_kv_cache_dim(
-    *, model_config: ModelConfig, kv_cache_dtype: torch.dtype
+    *,
+    model_config: ModelConfig,
+    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype_str: str | None = None,
 ) -> int:
     is_dsa_model = is_deepseek_dsa(model_config.hf_config)
     kv_lora_rank = model_config.kv_lora_rank
@@ -150,6 +152,17 @@ def calculate_mla_kv_cache_dim(
     # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim
     if not is_dsa_model:
         return kv_cache_dim
+
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.kv_capability import (
+            dsa_kv_cache_dim_override,
+        )
+
+        dim = dsa_kv_cache_dim_override(
+            kv_cache_dtype_str, kv_lora_rank, qk_rope_head_dim
+        )
+        if dim is not None:
+            return dim
 
     # TRTLLM and Prims-TS use the raw MLA KV layout. In disaggregated serving
     # only the backend for the local role determines the local pool layout; the
@@ -214,7 +227,7 @@ def calculate_mla_kv_cache_dim(
     if (
         _is_hip
         and kv_cache_dtype == torch.uint8
-        and get_model().kv_cache_dtype == "mxfp4_ds_mla"
+        and kv_cache_dtype_str == "mxfp4_ds_mla"
     ):
         return 400
 

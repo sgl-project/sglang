@@ -157,6 +157,12 @@ def retire_window_rows(
         from sglang.srt.layers.cp.utils import from_cp_sharded
 
         window_page_size = from_cp_sharded(window_page_size)
+        if retain_ranges:
+            last_window = max(end for _, end in retain_ranges) - sliding_window_size
+            retain_floor = (
+                last_window if retain_floor is None else min(retain_floor, last_window)
+            )
+            retain_ranges = None
     evicted_seqlen = max(evicted_seqlen, req.kv.window_dead_lo(window_page_size))
     req.kv.set_evicted_seqlen(window_sub_pool, evicted_seqlen)
 
@@ -186,7 +192,6 @@ def retire_window_rows(
         # Keep only the given windows of the span the cursor passes; the rows
         # between them go back now. The request owns the kept ranges until the
         # tree adopts them or the cache frees them (ReqKvInfo.retained_windows).
-        assert not cp_sharded, "retained windows do not support CP-sharded rows"
         row = req_to_token_pool.req_to_token[req.kv.req_pool_idx]
         lo = evicted_seqlen
         for start, end in sorted(retain_ranges):
