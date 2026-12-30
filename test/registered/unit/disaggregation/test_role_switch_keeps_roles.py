@@ -213,11 +213,11 @@ class KeptTree(unittest.TestCase):
                     **more,
                 )
             )
-            w = object.__new__(eagle_worker_v2.EagleDraftWorker)
-            w.draft_worker, w.draft_runner, w.topk = mock.Mock(), mock.Mock(), 1
+            w = object.__new__(eagle_worker_v2.EAGLEWorkerV2)
+            w.draft_runner, w.topk = mock.Mock(), 1
             w.target_embed_and_head_shared = True
             w.hot_token_id = torch.arange(8)
-            w.target_worker = NS(model_config=NS(vocab_size=16))
+            w._target_worker = NS(model_config=NS(vocab_size=16))
             with mock.patch.multiple(
                 eagle_worker_v2,
                 alloc_draft_runner_memory_pool=mock.DEFAULT,
