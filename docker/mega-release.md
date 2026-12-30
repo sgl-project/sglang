@@ -1,5 +1,24 @@
 # NVIDIA megakernel versions in Docker images
 
+## Branch `agentx/glm53-flash-unified-20261230`
+
+This branch is `glm53-flash-agentx/gb300-lowlat` plus the merged GLM-5.3-Flash GB300 C61 and
+TP4/TP8/TP16 C1 profiles. `docker/Dockerfile` builds Mega from
+`https://github.com/sgl-project/sgl-nvidia-mega.git` at `GLM53_FLASH_AGENTX_MEGA_COMMIT`,
+which equals `docker/mega-release-ref.txt`: the head of sgl-nvidia-mega branch
+`agentx/glm53-flash-unified-20261230` (`698bfc46129d0aac724572ea14ffaba2276363c6`). The
+`ai-dynamo`/`ai-dynamo-runtime` and `nixl`/`nixl-cu13` pins are unchanged from
+`glm53-flash-agentx/gb300-lowlat`.
+
+Build the image (CUDA 13.0.3) with this branch's copy of `release-agentx-image.yml`, which
+publishes `lmsysorg/sglang-agentx:<tag>`:
+
+```bash
+gh workflow run release-agentx-image.yml -R sgl-project/sglang \
+  --ref agentx/glm53-flash-unified-20261230 \
+  -f branch=agentx/glm53-flash-unified-20261230 -f tag=<tag>
+```
+
 ## Branch `glm53-flash-agentx/gb300-lowlat`
 
 This branch is `glm53-flash-agentx/consolidated` plus the GB300 GLM-5.3-Flash low-latency
