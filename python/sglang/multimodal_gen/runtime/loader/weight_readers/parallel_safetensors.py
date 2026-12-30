@@ -674,7 +674,11 @@ def ranks_can_stage(
     group: dist.ProcessGroup,
 ) -> bool:
     """Whether the window fits next to the loaded tensors on every rank of the group."""
-    free_bytes = torch.cuda.mem_get_info(device)[0]
+    free_bytes = (
+        torch.cuda.mem_get_info(device)[0]
+        + torch.cuda.memory_reserved(device)
+        - torch.cuda.memory_allocated(device)
+    )
     fits = free_bytes - retained_bytes - STAGING_HEADROOM_BYTES >= staging_bytes
     agreed = torch.tensor([int(fits)], device=device)
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)

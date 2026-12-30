@@ -6,6 +6,7 @@
 # Copyright 2024 The TorchTune Authors.
 # Copyright 2025 The sglang-diffusion Authors.
 
+import contextlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Generator
 from types import MethodType
@@ -26,6 +27,7 @@ from torch.distributed.fsdp import (
 )
 from torch.nn.modules.module import _IncompatibleKeys
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
 from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     owned_by_other_stage,
@@ -278,6 +280,26 @@ def _checkpoint_target_dtype(
     return lambda name: dtypes.get(param_names_mapping(name)[0])
 
 
+def _reserve_device_memory(model: nn.Module, device: torch.device) -> None:
+    # Tensors with a segment each leave gaps that merged tensors do not fit into. The
+    # allocator carves the model out of the one block that is freed here.
+    if device.type != "cuda":
+        return
+    model_bytes = sum(
+        tensor.nbytes
+        for tensor in (*model.parameters(), *model.buffers())
+        if tensor.is_meta
+    )
+    cached_bytes = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+        device
+    )
+    # The load reports a lack of memory to the other ranks.
+    with contextlib.suppress(torch.OutOfMemoryError):
+        torch.empty(
+            max(model_bytes - cached_bytes, 0), dtype=torch.uint8, device=device
+        )
+
+
 # TODO(PY): add compile option
 def maybe_load_fsdp_model(
     model_cls: type[nn.Module],
@@ -468,6 +490,13 @@ def maybe_load_fsdp_model(
         if weights_iterator is not None:
             weight_iterator = weights_iterator
         elif weight_load_plan.load_full_state_dict_on_device:
+            # FSDP keeps a slice of each tensor, and a quantized model gets smaller.
+            if (
+                envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+                and not use_fsdp
+                and init_params.get("quant_config") is None
+            ):
+                _reserve_device_memory(model, weight_load_plan.checkpoint_load_device)
             weight_iterator = safetensors_weights_iterator(
                 weight_dir_list,
                 key_filter=checkpoint_key_filter,

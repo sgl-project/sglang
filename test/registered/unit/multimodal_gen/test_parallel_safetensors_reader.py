@@ -146,8 +146,11 @@ class TestReaderSetup(CustomTestCase):
     def test_windows_leave_room_for_the_loaded_tensors(self):
         gib = 1 << 30
         with (
-            mock.patch.object(
-                torch.cuda, "mem_get_info", return_value=(22 * gib, 32 * gib)
+            mock.patch.multiple(
+                torch.cuda,
+                mem_get_info=mock.Mock(return_value=(20 * gib, 32 * gib)),
+                memory_reserved=mock.Mock(return_value=5 * gib),
+                memory_allocated=mock.Mock(return_value=3 * gib),
             ),
             mock.patch.object(parallel_safetensors.dist, "all_reduce"),
         ):
