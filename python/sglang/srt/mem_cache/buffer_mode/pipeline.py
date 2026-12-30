@@ -690,10 +690,7 @@ class BufferModePipeline:
             tail = self._swa_tail_pages(pool)
             if tail and len(keys) > tail:
                 pool_keys[pool] = keys[-tail:]
-        if (
-            envs.SGLANG_SWA_INTERIOR_POINTS_L1_ONLY.get()
-            and self._cache.backup_skips_swa(snapshot.node_id)
-        ):
+        if self._cache.backup_skips_swa(snapshot.node_id):
             # A device-only interior resume point: Full KV only.
             for component in self._swa_components():
                 pool_keys.pop(component.pool_name, None)

@@ -195,8 +195,8 @@ class ReqKvInfo:
     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
     # Window rows the request still owns below a window's cursor: the window
-    # behind each interior resume point of an unpublished span
-    # (SGLANG_SWA_RETAIN_WINDOWS_ONLY). Per sub-pool, ascending disjoint
+    # behind each interior resume point of an unpublished span.
+    # Per sub-pool, ascending disjoint
     # half-open [start, end) row positions; they go to the tree with the point
     # or back to the allocator (`UnifiedRadixCache`), never by the cursor.
     retained_windows: dict[str, list[tuple[int, int]]] = dataclasses.field(
@@ -917,6 +917,12 @@ class Req(ReqDllmMixin):
 
     def reprefill_action(self) -> RetractionAction:
         if self.eviction_request is not None:
+            return RetractionAction.ABORT
+        from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+
+        if ring_swa_requested():
+            # The ring keeps only the window, so a re-prefill would have to
+            # rebuild it; abort instead of resuming with stale KV.
             return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
