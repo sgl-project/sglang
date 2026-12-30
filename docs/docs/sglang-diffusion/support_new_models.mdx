@@ -669,7 +669,10 @@ examples.
 
 Native pipeline lookup imports only the module selected by name. Define a
 literal `pipeline_name` on each local class and export it as `EntryClass`
-(or a list of classes for variants). Pre-commit regenerates the index in
+(or a list of classes for variants). A class that sets `pipeline_config_cls` and
+`sampling_params_cls` must import both from config modules. The index records
+them, so the server starts its workers before it imports the pipeline.
+Pre-commit regenerates the index in
 `runtime/pipelines/__init__.py`; stage it with your pipeline. To refresh it
 manually, run `python3 scripts/ci/generate_diffusion_pipeline_index.py` from
 the repository root. Out-of-tree packages use `register_pipeline` as before.

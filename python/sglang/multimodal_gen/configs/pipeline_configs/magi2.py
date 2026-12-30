@@ -384,7 +384,4 @@ def register():
         pipeline_config_cls=Magi2BasePipelineConfig,
         hf_model_paths=["sand-ai/MAGI-2"],
         model_detectors=[lambda name: name.lower() == "magi2basepipeline"],
-        pipeline_config_registry_entries={
-            "Magi2BasePipeline": (Magi2BasePipelineConfig, Magi2BaseSamplingParams)
-        },
     )

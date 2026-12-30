@@ -250,12 +250,18 @@ class ServerArgsAutoTuner:
         states_own_rule = (
             type(config).checkpoint_subfolder is not PipelineConfig.checkpoint_subfolder
         )
-        if args.pipeline_class_name is None or not states_own_rule:
+        from sglang.multimodal_gen.registry import (
+            get_non_diffusers_pipeline_name,
+            get_pipeline_class,
+        )
+
+        if not states_own_rule or args.pipeline_class_name in (
+            None,
+            get_non_diffusers_pipeline_name(args.model_path),
+        ):
             return config.checkpoint_subfolder(args)
         # --pipeline-class-name may name another pipeline than the one whose rule
         # this config states: ask the named one
-        from sglang.multimodal_gen.registry import get_pipeline_class
-
         pipeline_cls = get_pipeline_class(args.pipeline_class_name)
         if pipeline_cls is None:
             return args.model_subfolder

@@ -343,7 +343,4 @@ def register():
         model_detectors=[
             lambda hf_id: any(p in hf_id.lower() for p in FLUX3_IMAGE_NAME_PATTERNS),
         ],
-        pipeline_config_registry_entries={
-            "Flux3ImagePipeline": (Flux3ImagePipelineConfig, Flux3ImageSamplingParams)
-        },
     )

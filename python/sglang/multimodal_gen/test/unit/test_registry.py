@@ -127,8 +127,15 @@ def test_auto_backend_falls_back_when_the_pipeline_fails_to_import(
     assert not registry._PIPELINE_REGISTRY
 
 
+@pytest.mark.parametrize(
+    "index_class, pipeline",
+    [
+        ("QwenImagePipeline", "QwenImagePipeline"),
+        ("CogVideoXPipeline", "DiffusersPipeline"),
+    ],
+)
 def test_deferring_the_pipeline_import_leaves_it_to_first_use(
-    tmp_path, monkeypatch, undiscovered_pipelines
+    tmp_path, monkeypatch, undiscovered_pipelines, index_class, pipeline
 ):
     """A launcher that defers the import must resolve the classes an undeferred
     one resolves, and import the pipeline only when its class is used."""
@@ -142,11 +149,11 @@ def test_deferring_the_pipeline_import_leaves_it_to_first_use(
     monkeypatch.setattr(registry, "_register_pipeline_module", record)
     path = _checkpoint_dir(
         tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
-        index_class="QwenImagePipeline",
+        index_class=index_class,
     )
     with registry.defer_pipeline_import():
         deferred = registry.get_model_info(path)
-        assert deferred.pipeline == "QwenImagePipeline"
+        assert deferred.pipeline == pipeline
         assert imported == []
         pipeline_cls = deferred.pipeline_cls
         assert imported == [pipeline_cls.__module__]
@@ -186,6 +193,12 @@ def test_a_deferred_pipeline_that_fails_to_import_is_resolved_again(
 
 
 def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipelines):
+    indexed = {
+        name: registry.get_pipeline_config_classes(name)
+        for name in registry._BUILTIN_MODULES
+    }
+    assert not registry._PIPELINE_REGISTRY
+    registry._PIPELINE_CONFIG_REGISTRY.clear()
     registry.get_registered_pipeline_names()
     builtins = {
         name: cls
@@ -195,6 +208,7 @@ def test_every_importable_builtin_pipeline_matches_the_index(undiscovered_pipeli
     assert builtins
     for name, cls in builtins.items():
         assert registry._BUILTIN_MODULES[name] == cls.__module__, name
+        assert registry._PIPELINE_CONFIG_REGISTRY.get(name) == indexed[name], name
 
 
 def test_unknown_pipeline_does_not_import_builtins(undiscovered_pipelines):
@@ -1037,9 +1051,9 @@ def test_the_launcher_resolves_h3_without_the_pipeline_stack():
     """Before it starts its workers, the launcher asks for the pipeline's config
     classes, for the model's classes with the pipeline import deferred and, in
     auto and speed mode, for the checkpoint partition to size. The config module
-    answers all three, so none may import the pipeline, which brings every
-    loader and the quantization registry; and the classes must be the pair the
-    pipeline class itself declares."""
+    answers all three, with and without the pipeline's name given, so none may
+    import the pipeline, which brings every loader and the quantization
+    registry."""
     code = """
 import sys
 from types import SimpleNamespace
@@ -1049,24 +1063,24 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 )
 from sglang.multimodal_gen.runtime.server_args.auto_tune import ServerArgsAutoTuner
 
-declared = dict(registry._PIPELINE_CONFIG_REGISTRY)
 assert registry.get_pipeline_config_classes("MiniMaxH3Pipeline") is not None
 with registry.defer_pipeline_import():
     info = registry.get_model_info("MiniMaxAI/MiniMax-H3")
 assert info.pipeline == "MiniMaxH3Pipeline", info
 assert info.pipeline_config_cls is MiniMaxH3PipelineConfig, info
-tuner = ServerArgsAutoTuner(
-    SimpleNamespace(
-        pipeline_class_name=None,
-        pipeline_config=MiniMaxH3PipelineConfig(),
-        model_path="MiniMaxAI/MiniMax-H3",
-        model_variant="fl2va",
-        model_subfolder=None,
-        is_arg_explicitly_set=lambda name: False,
-        explicit_residency_mode=lambda component: None,
+for name in (None, "MiniMaxH3Pipeline"):
+    tuner = ServerArgsAutoTuner(
+        SimpleNamespace(
+            pipeline_class_name=name,
+            pipeline_config=MiniMaxH3PipelineConfig(),
+            model_path="MiniMaxAI/MiniMax-H3",
+            model_variant="fl2va",
+            model_subfolder=None,
+            is_arg_explicitly_set=lambda name: False,
+            explicit_residency_mode=lambda component: None,
+        )
     )
-)
-assert tuner._checkpoint_subfolder() == "FL2VA"
+    assert tuner._checkpoint_subfolder() == "FL2VA"
 runtime = "sglang.multimodal_gen.runtime."
 heavy = [
     name
@@ -1079,32 +1093,6 @@ heavy = [
     if name in sys.modules
 ]
 assert not heavy, heavy
-for name, classes in declared.items():
-    pipeline = registry.get_pipeline_class(name)
-    assert (pipeline.pipeline_config_cls, pipeline.sampling_params_cls) == classes, name
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
-    )
-    assert result.returncode == 0, result.stderr[-2000:]
-
-
-def test_a_config_that_adds_cli_flags_declares_its_pipelines():
-    """The launcher adds a config's own flags to the parser from the pipeline
-    names that config modules declare; it does not import a pipeline to ask. So
-    a pipeline whose config adds flags must be declared by a config module, with
-    the classes the pipeline itself names."""
-    code = """
-from sglang.multimodal_gen import registry
-
-declared = dict(registry._PIPELINE_CONFIG_REGISTRY)
-registry._discover_and_register_pipelines()
-undeclared = {
-    name: classes
-    for name, classes in registry._PIPELINE_CONFIG_REGISTRY.items()
-    if hasattr(classes[0], "add_pipeline_cli_args") and declared.get(name) != classes
-}
-assert not undeclared, sorted(undeclared)
 """
     result = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=600

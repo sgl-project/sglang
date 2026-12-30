@@ -186,20 +186,20 @@ def get_pipeline_config_classes(
     """
     Get the configuration classes for a pipeline.
     """
-    load_external_model_package()
-    # A config module may declare its pipeline's classes itself
-    # (pipeline_config_registry_entries); the pipeline, which imports its
-    # whole model and loader stack, is then not needed to answer.
-    if pipeline_class_name not in _PIPELINE_CONFIG_REGISTRY:
+    classes = get_declared_pipeline_config_classes(pipeline_class_name)
+    # The index answers for every builtin pipeline, also that it names no
+    # classes. Importing the pipeline would bring its model and loader stack.
+    if classes is None and pipeline_class_name not in _BUILTIN_MODULES:
         _ensure_pipeline_registered(pipeline_class_name)
-    return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
+        classes = _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
+    return classes
 
 
 def get_declared_pipeline_config_classes(
     pipeline_class_name: str,
 ) -> Tuple[Type[PipelineConfig], Type[Any]] | None:
-    """The configuration classes a config module or an external package declares
-    for a pipeline (pipeline_config_registry_entries), without importing it."""
+    """The configuration classes that the pipeline index, a config module or an
+    external package declares for a pipeline, without importing it."""
     load_external_model_package()
     return _PIPELINE_CONFIG_REGISTRY.get(pipeline_class_name)
 
@@ -224,7 +224,7 @@ def _has_pipeline(pipeline_class_name: str) -> bool:
 
 
 class PipelineImportError(ValueError):
-    """A native pipeline that was resolved by name could not be imported."""
+    """A pipeline that was resolved by name could not be imported."""
 
 
 # Set by defer_pipeline_import().
@@ -237,7 +237,7 @@ def is_pipeline_import_deferred() -> bool:
 
 @contextmanager
 def defer_pipeline_import() -> Iterator[None]:
-    """Resolve native models by their pipeline's name, without importing it.
+    """Resolve models by their pipeline's name, without importing it.
 
     For a launcher whose workers import the pipeline. The import brings the
     pipeline's models and loaders, which resolving the server arguments does
@@ -478,6 +478,18 @@ def _discover_and_register_configs() -> None:
                 f"register() failed for {module_name}: {exc}",
                 exc_info=True,
             )
+
+    for name, classes in pipelines.CONFIG_CLASSES_BY_PIPELINE.items():
+        try:
+            pipeline_config_cls, sampling_params_cls = map(
+                pkgutil.resolve_name, classes
+            )
+        except Exception as exc:
+            logger.warning("Skipping the configuration of %s: %s", name, exc)
+            continue
+        _PIPELINE_CONFIG_REGISTRY.setdefault(
+            name, (pipeline_config_cls, sampling_params_cls)
+        )
 
 
 def get_model_short_name(model_id: str) -> str:
@@ -720,8 +732,8 @@ class ModelInfo:
 
     sampling_param_cls: Any
     pipeline_config_cls: Type[PipelineConfig]
-    # The class, or under defer_pipeline_import() the name of a native pipeline,
-    # which pipeline_cls imports on first use.
+    # The class, or under defer_pipeline_import() the pipeline's name, which
+    # pipeline_cls imports on first use.
     pipeline: Union[Type["ComposedPipelineBase"], str]
 
     @property
@@ -774,9 +786,14 @@ def _get_diffusers_model_info(
     from sglang.multimodal_gen.configs.sample.diffusers_generic import (
         DiffusersGenericSamplingParams,
     )
-    from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import (
-        DiffusersPipeline,
-    )
+
+    pipeline: Union[Type[ComposedPipelineBase], str] = "DiffusersPipeline"
+    if not _PIPELINE_IMPORT_DEFERRED:
+        from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import (
+            DiffusersPipeline,
+        )
+
+        pipeline = DiffusersPipeline
 
     sampling_param_cls = DiffusersGenericSamplingParams
     pipeline_config_cls = DiffusersGenericPipelineConfig
@@ -807,7 +824,7 @@ def _get_diffusers_model_info(
     return ModelInfo(
         sampling_param_cls=sampling_param_cls,
         pipeline_config_cls=pipeline_config_cls,
-        pipeline=DiffusersPipeline,
+        pipeline=pipeline,
     )
 
 
