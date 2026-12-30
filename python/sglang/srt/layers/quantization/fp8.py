@@ -1706,9 +1706,11 @@ def _align_fp8_moe_tensor(
     w_aligned = torch.cat(q_shards, dim=1) if num_shards > 1 else q_shards[0]
     s_aligned = torch.cat(s_shards_list, dim=1) if num_shards > 1 else s_shards_list[0]
     if dim == 2:
-        return w_aligned.transpose(1, 2).contiguous(), s_aligned.transpose(
-            1, 2
-        ).contiguous()
+        # Preserve canonical row-major strides even when the last dim is 1.
+        return (
+            w_aligned.transpose(1, 2).clone(memory_format=torch.contiguous_format),
+            s_aligned.transpose(1, 2).clone(memory_format=torch.contiguous_format),
+        )
     return w_aligned, s_aligned
 
 
