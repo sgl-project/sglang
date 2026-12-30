@@ -100,8 +100,7 @@ def npu_wrapper_preprocess(func):
                     max_pixels=size.longest_edge,
                 )
                 if (
-                    stacked_images.device.type == "npu"
-                    and envs.SGLANG_USE_NPU_QWEN_VL_FIXED_POINT_RESIZE.get()
+                    envs.SGLANG_USE_NPU_QWEN_VL_FIXED_POINT_RESIZE.get()
                     and stacked_images.dtype == torch.uint8
                     and stacked_images.ndim == 4
                     and stacked_images.shape[1] == 3
