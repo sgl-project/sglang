@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
 import torch
@@ -82,6 +82,9 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         draft_token_num: int,
         bs: int,
         greedy_mask: torch.Tensor | None = None,
+        build_target_probs: Callable[
+            ..., torch.Tensor
+        ] = build_speculative_verify_target_probs,
     ) -> SpeculativeSamplingMaskCapture | None:
         """Rebuild the verified target policy after acceptance; returns None
         when no request in the batch captures sampling output."""
@@ -89,7 +92,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
             return None
         target_probs = None
         if not sampling_info.facts.all_greedy:
-            target_probs = build_speculative_verify_target_probs(
+            target_probs = build_target_probs(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
                 draft_token_num=draft_token_num,

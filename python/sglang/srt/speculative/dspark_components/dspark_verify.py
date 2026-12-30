@@ -1569,6 +1569,11 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
     return draft_probs
 
 
+def _seeded_draw_group(vocab: int) -> int:
+    """Rows per group; bounds scratch at 4M entries (32 MiB per fp64 buffer)."""
+    return max(1, (4 * 1024 * 1024) // vocab)
+
+
 def _seeded_target_predictions(
     target_logits: torch.Tensor,
     sampling_info,
@@ -1585,8 +1590,7 @@ def _seeded_target_predictions(
 
     vocab = target_logits.shape[-1]
     target_logits = target_logits.view(-1, vocab)
-    # Bound scratch at 4M entries per group (32 MiB per fp64 buffer).
-    group = max(1, (4 * 1024 * 1024) // vocab)
+    group = _seeded_draw_group(vocab)
     slots = torch.arange(width, dtype=prefix_lens.dtype, device=prefix_lens.device)
     positions = (prefix_lens[:, None] + slots).flatten()
     seeds = sampling_info.sampling_seeds.repeat_interleave(width)
@@ -1629,6 +1633,53 @@ def _seeded_target_predictions(
             tokens = indices.gather(1, selected).view(-1).to(torch.int32)
         draws.append(tokens)
     return torch.cat(draws).view(-1, width)
+
+
+def dspark_verify_target_probs(
+    *,
+    next_token_logits: torch.Tensor,
+    sampling_info,
+    draft_token_num: int,
+    bs: int,
+    **kwargs,
+) -> torch.Tensor:
+    """The distribution ``accept_draft_tokens`` verified against. The seeded draw
+    cuts tied tokens in sorted order, unlike the renorm kernels."""
+    if not (_is_cuda and sampling_info.facts.seeded):
+        return build_speculative_verify_target_probs(
+            next_token_logits=next_token_logits,
+            sampling_info=sampling_info,
+            draft_token_num=draft_token_num,
+            bs=bs,
+            **kwargs,
+        )
+    from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torch
+
+    temperatures, top_ks, top_ps, min_ps = (
+        values.repeat_interleave(draft_token_num, dim=0)
+        for values in (
+            sampling_info.temperatures,
+            sampling_info.top_ks,
+            sampling_info.top_ps,
+            sampling_info.min_ps,
+        )
+    )
+    target_probs = torch.empty_like(next_token_logits)
+    group = _seeded_draw_group(next_token_logits.shape[-1])
+    for start in range(0, next_token_logits.shape[0], group):
+        span = slice(start, start + group)
+        probs = torch.softmax(next_token_logits[span] / temperatures[span], dim=-1)
+        weights, indices = probs.sort(dim=-1, descending=True)
+        top_k_top_p_min_p_filter_sorted_probs_torch(
+            weights,
+            top_ks[span],
+            top_ps[span],
+            min_ps[span],
+            sampling_info.facts.need_min_p,
+        )
+        weights /= weights.sum(dim=-1, keepdim=True)
+        target_probs[span].scatter_(1, indices, weights)
+    return target_probs.view(bs, draft_token_num, -1)
 
 
 def accept_draft_tokens(

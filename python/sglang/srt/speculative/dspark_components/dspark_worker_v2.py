@@ -103,6 +103,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
     _shard_row_align,
     draft_folds_static_commit,
+    dspark_verify_target_probs,
     target_model_type,
 )
 from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
@@ -1719,6 +1720,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_token_num=self.verify_num_draft_tokens,
             bs=bs,
             greedy_mask=draft_block.greedy_mask,
+            build_target_probs=dspark_verify_target_probs,
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(

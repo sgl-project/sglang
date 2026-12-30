@@ -6,6 +6,7 @@ When several logits tie at a row's top-k boundary, which of them keep the mass
 is chosen deterministically but may differ from ``torch.topk``; the kept count
 and the probability values are the same."""
 
+import math
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,6 +24,10 @@ from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
     _dflash_top_p_renorm_prob,
     build_speculative_verify_target_probs,
+)
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    _seeded_target_predictions,
+    dspark_verify_target_probs,
 )
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -318,6 +323,47 @@ def test_dspark_capture_describes_the_top_p_accept():
             accept_lens=torch.full((bs,), width, device=device),
         )
         torch.testing.assert_close(output.selected_logprobs, drawn[..., token].log())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="seeded accept is CUDA only")
+@pytest.mark.parametrize("top_k, top_p, kept", [(TOP_K_ALL, 0.3, 1), (2, 1.0, 2)])
+def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept):
+    """Three tokens tie for the largest logit and the filter keeps ``kept`` of them."""
+    bs, width, vocab = 64, 3, 32000
+    logits = torch.zeros((bs * width, vocab), device="cuda")
+    logits[:, [7, 900, 31000]] = 30.0
+    info = SimpleNamespace(
+        temperatures=torch.ones((bs, 1), device="cuda"),
+        top_ks=torch.full((bs,), top_k, dtype=torch.int32, device="cuda"),
+        top_ps=torch.full((bs,), top_p, device="cuda"),
+        min_ps=torch.zeros(bs, device="cuda"),
+        facts=SamplingFacts(
+            need_top_k=top_k != TOP_K_ALL,
+            need_top_p=top_p < 1,
+            max_top_k=None if top_k == TOP_K_ALL else top_k,
+            seeded=True,
+        ),
+        sampling_seeds=torch.arange(bs, device="cuda"),
+        sampling_mask_batch_indices=torch.arange(bs, device="cuda"),
+        sampling_support_logprobs_capture_indices=None,
+        sampling_mask_top_ks=[0] * bs,
+    )
+    drawn = _seeded_target_predictions(
+        logits, info, torch.arange(bs, device="cuda"), width
+    )
+    output = SpeculativeSamplingMaskCapture.from_logits(
+        info,
+        next_token_logits=logits,
+        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+        draft_token_num=width,
+        bs=bs,
+        build_target_probs=dspark_verify_target_probs,
+    ).build_output(
+        accept_tokens=drawn.long(),
+        accept_lens=torch.full((bs,), width, device="cuda"),
+    )
+    want = torch.full((bs, width), -math.log(kept), device="cuda")
+    torch.testing.assert_close(output.selected_logprobs, want, rtol=0, atol=1e-5)
 
 
 if __name__ == "__main__":
