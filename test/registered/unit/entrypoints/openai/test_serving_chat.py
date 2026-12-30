@@ -5242,6 +5242,7 @@ class ServingChatTestCase(CustomTestCase):
         class Qwen4Tokenizer:
             chat_template = None
             bos_token_id = None
+            eos_token_id = tids["<|im_end|>"]
 
             def convert_tokens_to_ids(self, token):
                 return tids.get(token)
