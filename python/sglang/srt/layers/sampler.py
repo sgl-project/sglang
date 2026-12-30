@@ -251,10 +251,16 @@ class Sampler(nn.Module):
                 and not self.use_ascend_backend
                 and (use_rl_logprob_sampling or need_returned_scaled_logprobs)
             ):
-                # TODO: use more inplace ops to save memory
-                logits_div_temperature = (
-                    logits.bfloat16().div(sampling_info.temperatures).bfloat16()
+                # Miles divides Megatron's FP32 logits before rounding for log_softmax.
+                unscaled = (
+                    logits.float()
+                    if self.rl_on_policy_target == "megatron"
+                    else logits.bfloat16()
                 )
+                logits_div_temperature = unscaled.div(
+                    sampling_info.temperatures
+                ).bfloat16()
+                del unscaled
                 logprobs_via_logsoftmax_kernel = torch.log_softmax(
                     logits_div_temperature, dim=-1
                 )

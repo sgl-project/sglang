@@ -13,6 +13,7 @@
 # ==============================================================================
 
 import logging
+import math
 from array import array
 from typing import Iterable, List, Optional, Tuple
 
@@ -187,7 +188,12 @@ class MuseGlimmerAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
 
-        self.scaling = config.qk_scale_factor / self.head_dim
+        self.query_scale = None
+        if config.is_glimmer_1_5:
+            self.query_scale = config.qk_scale_factor / math.sqrt(self.head_dim)
+            self.scaling = 1.0 / math.sqrt(self.head_dim)
+        else:
+            self.scaling = config.qk_scale_factor / self.head_dim
 
         self.use_rope = config.no_rope_layers[layer_id] == 1
         self.is_sliding = config.layer_types[layer_id] == "sliding_attention"
@@ -310,6 +316,10 @@ class MuseGlimmerAttention(nn.Module):
                 head_dim=self.head_dim,
             )
 
+        # Glimmer 1.5 rounds the scaled query before applying RoPE.
+        if self.query_scale is not None:
+            q = q * self.query_scale
+
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
 
@@ -369,6 +379,16 @@ class MuseGlimmerDecoderLayer(nn.Module):
         return hidden_states
 
 
+class _NormalizedTextEmbedding:
+    def __init__(self, embedding: nn.Module, norm: nn.Module):
+        self.embedding = embedding
+        self.norm = norm
+        self.num_embeddings = embedding.num_embeddings
+
+    def __call__(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.embedding(input_ids))
+
+
 class MuseGlimmerModel(nn.Module):
     def __init__(
         self,
@@ -404,8 +424,13 @@ class MuseGlimmerModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self.layers_to_capture: List[int] = []
+        self.normalize_before_scatter = (
+            config.is_glimmer_1_5 and self.embed_norm is not None
+        )
 
-    def get_input_embeddings(self) -> nn.Module:
+    def get_input_embeddings(self) -> nn.Module | _NormalizedTextEmbedding:
+        if self.normalize_before_scatter:
+            return _NormalizedTextEmbedding(self.embed_tokens, self.embed_norm)
         return self.embed_tokens
 
     def forward(
@@ -414,11 +439,12 @@ class MuseGlimmerModel(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
+        embeddings_normalized: bool = False,
     ) -> torch.Tensor:
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
-        if self.embed_norm is not None:
+        if self.embed_norm is not None and not embeddings_normalized:
             hidden_states = self.embed_norm(hidden_states)
 
         aux_hidden_states = []
@@ -434,7 +460,7 @@ class MuseGlimmerModel(nn.Module):
 
 
 def muse_glimmer_bilinear_pos_embed_lookup(
-    grid_thw: torch.Tensor, num_grid_per_side: int
+    grid_thw: torch.Tensor, num_grid_per_side: int, *, use_ij_pos_encoding: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Bilinear resample of the position-embedding grid; returns (indices, weights) to gather-and-sum."""
     side = num_grid_per_side
@@ -443,9 +469,9 @@ def muse_glimmer_bilinear_pos_embed_lookup(
     weight_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
 
     for t, h, w in grid_thw.tolist():
-        # Matches the trainer reference, which samples the position grid with
-        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
-        t, h, w = int(t), int(w), int(h)
+        # Legacy xy indexing swaps the sampled axes.
+        if not use_ij_pos_encoding:
+            h, w = w, h
         h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
         w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
 
@@ -515,6 +541,7 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ):
         super().__init__()
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
         self.patch_embedding = ReplicatedLinear(
             config.patch_temporal * 3 * config.patch_size**2,
             config.hidden_size,
@@ -531,7 +558,9 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ) -> torch.Tensor:
         embeddings, _ = self.patch_embedding(pixel_values)
         indices, weights = muse_glimmer_bilinear_pos_embed_lookup(
-            grid_thw, self.num_grid_per_side
+            grid_thw,
+            self.num_grid_per_side,
+            use_ij_pos_encoding=self.use_ij_pos_encoding,
         )
         indices = indices.to(embeddings.device)
         weights = weights.to(device=embeddings.device, dtype=torch.float32)
@@ -803,6 +832,39 @@ class MuseGlimmerVisionAdapter(nn.Module):
         return self.act(x)
 
 
+class MuseGlimmerLogitsProcessor(LogitsProcessor):
+    def _logits_dtype(self, dtype: torch.dtype) -> torch.dtype:
+        return torch.float32
+
+    def lm_head_scratch_bytes(
+        self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding
+    ) -> tuple[int, int]:
+        fixed, per_row = super().lm_head_scratch_bytes(hidden_states, lm_head)
+        projection_dtype = super()._logits_dtype(hidden_states.dtype)
+        if projection_dtype != torch.float32:
+            width = (
+                lm_head.num_embeddings_per_partition
+                if isinstance(lm_head, VocabParallelEmbedding)
+                else lm_head.weight.shape[0]
+            )
+            per_row += width * projection_dtype.itemsize
+        return fixed, per_row
+
+    def _compute_lm_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        embedding_bias: torch.Tensor | None = None,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Keep the projection in model precision and scale its result in FP32.
+        logits = super()._compute_lm_head(
+            hidden_states, lm_head, embedding_bias, out=out
+        )
+        return logits.float()
+
+
 class MuseGlimmerForCausalLM(nn.Module):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -840,9 +902,10 @@ class MuseGlimmerForCausalLM(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("lm_head", prefix),
         )
-        self.logits_processor = LogitsProcessor(
-            config, logit_scale=config.output_multiplier
+        processor = (
+            MuseGlimmerLogitsProcessor if config.is_glimmer_1_5 else LogitsProcessor
         )
+        self.logits_processor = processor(config, logit_scale=config.output_multiplier)
         self.capture_aux_hidden_states = False
 
     def get_attention_sliding_window_size(self):
@@ -1028,6 +1091,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
                 language_model=self.model,
                 multimodal_model=self,
                 positions=positions,
+                embeddings_normalized=self.model.normalize_before_scatter,
             )
 
         aux_hidden_states = None
