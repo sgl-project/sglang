@@ -33,7 +33,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
 
-register_cuda_ci(est_time=60, stage="base-c", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=60, stage="extra-b", runner_config="4-gpu-b200")
 pytestmark = pytest.mark.skipif(
     not is_cuda() or "LOCAL_RANK" not in os.environ,
     reason="run through the four-GPU entry point",
