@@ -261,9 +261,23 @@ def subblock_has_dc_space(
     )
 
 
+def _is_graph_capturing(device: torch.device) -> bool:
+    if device.type == "cuda":
+        return torch.cuda.is_current_stream_capturing()
+    if device.type == "xpu":
+        fn = getattr(torch.xpu, "is_current_stream_capturing", None)
+        return bool(fn()) if fn is not None else False
+    return False
+
+
 def pack_scale_gate_u16(sc: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """Pack positive FP16 scale (bits 0..14) + 1-bit DC gate (bit 15) into uint16."""
-    sc_f16 = sc.abs().clamp(0.0, 65504.0).to(torch.float16).contiguous()
+    sc_f16 = (
+        torch.nan_to_num(sc.abs(), nan=0.0, posinf=65504.0, neginf=0.0)
+        .clamp(0.0, 65504.0)
+        .to(torch.float16)
+        .contiguous()
+    )
     sc_i32 = sc_f16.view(torch.int16).to(torch.int32) & 0x7FFF
     g_mask = gate.to(torch.int32) << 15
     return (sc_i32 | g_mask).to(torch.int16).view(torch.uint16)
@@ -298,7 +312,8 @@ def get_lloyd_max_codebook(
         )
     t = 0.5 * (c[:-1] + c[1:])
     res = (c, t)
-    _LM_CACHE[key] = res
+    if not _is_graph_capturing(dev):
+        _LM_CACHE[key] = res
     return res
 
 
@@ -320,7 +335,7 @@ def build_rht_matrix(
 def _rope_pair_rms(
     g: torch.Tensor, rotary_dim: int, is_neox_style: bool = True
 ) -> torch.Tensor:
-    gf = g.detach().float()
+    gf = g.detach().float().reshape(-1)
     out = gf.abs().clone()
     rdim = min(max(int(rotary_dim), 0), gf.numel())
     rdim -= rdim & 1
@@ -351,13 +366,20 @@ def compute_postrope_cs_precond(
     `d_q = sqrt(bar{g}_k / bar{g}_q)` and `d_k_inv = 1 / d_q` so
     `<(d_q * q) R, (d_k_inv * k) R> = <q, k>` identically for every RoPE angle."""
     bar_gk = _rope_pair_rms(k_norm_w, rotary_dim, is_neox_style=is_neox_style)
-    bar_gq = _rope_pair_rms(q_norm_w, rotary_dim, is_neox_style=is_neox_style)
+    bar_gq = _rope_pair_rms(q_norm_w, rotary_dim, is_neox_style=is_neox_style).to(
+        bar_gk.device
+    )
     d_q = torch.sqrt(bar_gk.clamp_min(1e-6) / bar_gq.clamp_min(1e-6)).clamp(0.25, 4.0)
     d_k_inv = torch.where(bar_gk > 1e-8, 1.0 / d_q, torch.zeros_like(d_q))
     return d_q, d_k_inv
 
 
 def _is_unit_offset_norm(norm_mod: object, w: torch.Tensor | None) -> bool:
+    if hasattr(norm_mod, "scale_shift"):
+        try:
+            return float(getattr(norm_mod, "scale_shift")) != 0.0
+        except (TypeError, ValueError):
+            pass
     if getattr(norm_mod, "add_unit_offset", False):
         return True
     if w is not None and getattr(w, "dummy_weight_value", None) == 0.0:
@@ -397,10 +419,10 @@ def _effective_qk_norm_weight(norm_mod: object, D: int) -> torch.Tensor | None:
                 v = torch.empty((1, D), device=dev, dtype=dt)
                 v[0, 0::2] = 1.0
                 v[0, 1::2] = -1.0
-                y_pos = norm_mod(v)
+                y_pos = norm_mod(v.clone())
                 if isinstance(y_pos, tuple):
                     y_pos = y_pos[0]
-                y_neg = norm_mod(-v)
+                y_neg = norm_mod((-v).clone())
                 if isinstance(y_neg, tuple):
                     y_neg = y_neg[0]
                 if y_pos.numel() == D and y_neg.numel() == D:
@@ -481,14 +503,24 @@ def attach_manifold_qk_norm_weights(model: torch.nn.Module) -> int:
         if attn is None or k_norm is None or q_norm is None:
             continue
         kw_raw = getattr(k_norm, "weight", None)
-        D = getattr(attn, "head_size", kw_raw.numel() if kw_raw is not None else 0)
+        D = getattr(
+            attn,
+            "qk_head_dim",
+            getattr(
+                attn,
+                "head_dim",
+                getattr(attn, "head_size", kw_raw.numel() if kw_raw is not None else 0),
+            ),
+        )
         if not isinstance(D, int) or D <= 0:
             continue
         kw = _effective_qk_norm_weight(k_norm, D)
         qw = _effective_qk_norm_weight(q_norm, D)
         if kw is None or qw is None:
             continue
-        rotary_emb = getattr(mod, "rotary_emb", None)
+        rotary_emb = getattr(mod, "rotary_emb", None) or getattr(
+            model, "rotary_emb", None
+        )
         if rotary_emb is not None:
             rotary_dim = getattr(rotary_emb, "rotary_dim", D)
             is_neox = bool(getattr(rotary_emb, "is_neox_style", True))
@@ -546,7 +578,8 @@ def get_s4d_shapes_f32(device: torch.device | str) -> torch.Tensor:
             device=dev,
             dtype=torch.float32,
         ).contiguous()
-        _S4D_SHAPES_CACHE[key] = t
+        if not _is_graph_capturing(dev):
+            _S4D_SHAPES_CACHE[key] = t
     return t
 
 
@@ -563,7 +596,8 @@ def get_s4d_lut_f32(device: torch.device | str) -> torch.Tensor:
             dim=-1,
         )
         t = (sgn * shapes[shape_idx]).contiguous()
-        _S4D_LUT_F32_CACHE[key] = t
+        if not _is_graph_capturing(dev):
+            _S4D_LUT_F32_CACHE[key] = t
     return t
 
 
@@ -573,7 +607,8 @@ def get_s4d_lut_fp16(device: torch.device | str) -> torch.Tensor:
     t = _S4D_LUT_FP16_CACHE.get(key)
     if t is None:
         t = get_s4d_lut_f32(dev).to(torch.float16).contiguous()
-        _S4D_LUT_FP16_CACHE[key] = t
+        if not _is_graph_capturing(dev):
+            _S4D_LUT_FP16_CACHE[key] = t
     return t
 
 
@@ -583,7 +618,8 @@ def get_s4d_lut_fp8(device: torch.device | str) -> torch.Tensor:
     t = _S4D_LUT_FP8_CACHE.get(key)
     if t is None:
         t = get_s4d_lut_f32(dev).to(torch.float8_e4m3fn).contiguous()
-        _S4D_LUT_FP8_CACHE[key] = t
+        if not _is_graph_capturing(dev):
+            _S4D_LUT_FP8_CACHE[key] = t
     return t
 
 

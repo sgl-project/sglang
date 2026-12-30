@@ -84,9 +84,10 @@ class MHATokenToKVPoolManifold(MHATokenToKVPool):
         )
 
     def _create_buffers(self):
-        if self.head_dim not in (64, 128, 256):
+        if self.head_dim not in (64, 128, 256, 512):
             raise ValueError(
-                f"ManifoldKV requires head_dim in (64, 128, 256), got {self.head_dim}."
+                f"ManifoldKV requires head_dim in (64, 128, 256, 512), "
+                f"got {self.head_dim}."
             )
         if self.v_head_dim != self.head_dim:
             raise ValueError(

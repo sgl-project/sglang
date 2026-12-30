@@ -166,7 +166,7 @@ if HAVE_TRITON:
 
         if HAS_SINK_MASK:
             is_sk = tl.load(sink_mask_ptr + tok_idx) != 0
-            w = tl.where(is_sk, 0.0, 1.0)
+            w_mask = ~is_sk
         else:
             # 2-pass outlier exclusion (excludes massive-activation sinks > 3x inlier
             # mean)
@@ -175,11 +175,12 @@ if HAVE_TRITON:
             w0 = tl.where(k_norm <= 2.0 * tl.maximum(m0, 1e-6), 1.0, 0.0)
             c0 = tl.maximum(tl.sum(w0, axis=0), 1.0)
             m1 = tl.sum(k_norm * w0, axis=0) / c0
-            w = tl.where(k_norm <= 3.0 * tl.maximum(m1, 1e-6), 1.0, 0.0)
+            w_mask = k_norm <= 3.0 * tl.maximum(m1, 1e-6)
 
+        w = tl.where(w_mask, 1.0, 0.0)
         cnt = tl.maximum(tl.sum(w, axis=0), 1.0)
-        k_mean = tl.sum(k * w[:, None], axis=0) / cnt  # (HEAD_DIM,)
-        v_mean = tl.sum(v * w[:, None], axis=0) / cnt
+        k_mean = tl.sum(tl.where(w_mask[:, None], k, 0.0), axis=0) / cnt  # (HEAD_DIM,)
+        v_mean = tl.sum(tl.where(w_mask[:, None], v, 0.0), axis=0) / cnt
 
         k_mu_f16 = tl.maximum(tl.minimum(k_mean, 65504.0), -65504.0).to(tl.float16)
         v_mu_f16 = tl.maximum(tl.minimum(v_mean, 65504.0), -65504.0).to(tl.float16)
@@ -308,6 +309,8 @@ if HAVE_TRITON:
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         SUB_BLK: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -338,6 +341,12 @@ if HAVE_TRITON:
 
         PACK_D: tl.constexpr = HEAD_DIM // 4
         offs_p = tl.arange(0, PACK_D)
+
+        if (not HAS_GATES) and (off_t == 0):
+            z_mu = tl.zeros((HEAD_DIM,), dtype=tl.float16)
+            offs_d = tl.arange(0, HEAD_DIM)
+            tl.store((sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z_mu)
+            tl.store((sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z_mu)
 
         if not IS_S4D:
             c0 = tl.load(cb_ptr + 0)
@@ -500,6 +509,8 @@ if HAVE_TRITON:
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         SUB_BLK: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -529,6 +540,11 @@ if HAVE_TRITON:
 
         PACK_D: tl.constexpr = HEAD_DIM // 2
         offs_p = tl.arange(0, PACK_D)
+        if (not HAS_GATES) and (off_t == 0):
+            z_mu = tl.zeros((HEAD_DIM,), dtype=tl.float16)
+            offs_d = tl.arange(0, HEAD_DIM)
+            tl.store((sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z_mu)
+            tl.store((sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z_mu)
         gk = (
             tl.load(k_gate_ptr + pid_n * stride_gn + pid_h * stride_gh)
             if HAS_GATES
@@ -609,6 +625,8 @@ if HAVE_TRITON:
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
         VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         SUB_BLK: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -640,6 +658,11 @@ if HAVE_TRITON:
         HALF_D: tl.constexpr = HEAD_DIM // 2
         PACK_D: tl.constexpr = (HEAD_DIM * 5) // 8
         g = tl.arange(0, N_GRP)
+        if (not HAS_GATES) and (off_t == 0):
+            z_mu = tl.zeros((HEAD_DIM,), dtype=tl.float16)
+            offs_d = tl.arange(0, HEAD_DIM)
+            tl.store((sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z_mu)
+            tl.store((sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d, z_mu)
         gk = (
             tl.load(k_gate_ptr + pid_n * stride_gn + pid_h * stride_gh)
             if HAS_GATES
@@ -905,27 +928,27 @@ if HAVE_TRITON:
         k_e = tl.sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, axis=1)
 
         if HAS_SINK_MASK:
-            w = tl.where(tl.load(sink_mask_ptr + tok_idx) != 0, 0.0, 1.0)
+            w_mask = tl.load(sink_mask_ptr + tok_idx) == 0
         else:
             k_norm = tl.sqrt(tl.maximum(k_e, 1e-12))
             m0 = tl.sum(k_norm, axis=0) / SUB_BLK
             w0 = tl.where(k_norm <= 2.0 * tl.maximum(m0, 1e-6), 1.0, 0.0)
             c0w = tl.maximum(tl.sum(w0, axis=0), 1.0)
             m1 = tl.sum(k_norm * w0, axis=0) / c0w
-            w = tl.where(k_norm <= 3.0 * tl.maximum(m1, 1e-6), 1.0, 0.0)
-        cnt = tl.maximum(tl.sum(w, axis=0), 1.0)
-        w2 = w[:, None]
+            w_mask = k_norm <= 3.0 * tl.maximum(m1, 1e-6)
+        cnt = tl.maximum(tl.sum(tl.where(w_mask, 1.0, 0.0), axis=0), 1.0)
+        w2 = w_mask[:, None]
         km0 = tl.maximum(
-            tl.minimum(tl.sum(x0 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x0, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km1 = tl.maximum(
-            tl.minimum(tl.sum(x1 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x1, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km2 = tl.maximum(
-            tl.minimum(tl.sum(x2 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x2, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km3 = tl.maximum(
-            tl.minimum(tl.sum(x3 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x3, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
         tl.store(kmu_p + offs_p * 4 + 0, km0)
@@ -1003,16 +1026,16 @@ if HAVE_TRITON:
         y3 = tl.load(vb + offs_p[None, :] * 4 + 3).to(tl.float32)
         v_e = tl.sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3, axis=1)
         vm0 = tl.maximum(
-            tl.minimum(tl.sum(y0 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y0, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm1 = tl.maximum(
-            tl.minimum(tl.sum(y1 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y1, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm2 = tl.maximum(
-            tl.minimum(tl.sum(y2 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y2, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm3 = tl.maximum(
-            tl.minimum(tl.sum(y3 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y3, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
         tl.store(vmu_p + offs_p * 4 + 0, vm0)
@@ -1142,21 +1165,21 @@ if HAVE_TRITON:
         k_e = tl.sum(x0 * x0 + x1 * x1, axis=1)
 
         if HAS_SINK_MASK:
-            w = tl.where(tl.load(sink_mask_ptr + tok_idx) != 0, 0.0, 1.0)
+            w_mask = tl.load(sink_mask_ptr + tok_idx) == 0
         else:
             k_norm = tl.sqrt(tl.maximum(k_e, 1e-12))
             m0 = tl.sum(k_norm, axis=0) / SUB_BLK
             w0 = tl.where(k_norm <= 2.0 * tl.maximum(m0, 1e-6), 1.0, 0.0)
             c0w = tl.maximum(tl.sum(w0, axis=0), 1.0)
             m1 = tl.sum(k_norm * w0, axis=0) / c0w
-            w = tl.where(k_norm <= 3.0 * tl.maximum(m1, 1e-6), 1.0, 0.0)
-        cnt = tl.maximum(tl.sum(w, axis=0), 1.0)
-        w2 = w[:, None]
+            w_mask = k_norm <= 3.0 * tl.maximum(m1, 1e-6)
+        cnt = tl.maximum(tl.sum(tl.where(w_mask, 1.0, 0.0), axis=0), 1.0)
+        w2 = w_mask[:, None]
         km0 = tl.maximum(
-            tl.minimum(tl.sum(x0 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x0, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km1 = tl.maximum(
-            tl.minimum(tl.sum(x1 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x1, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
         tl.store(kmu_p + offs_p * 2 + 0, km0)
@@ -1197,10 +1220,10 @@ if HAVE_TRITON:
         y1 = tl.load(vb + offs_p[None, :] * 2 + 1).to(tl.float32)
         v_e = tl.sum(y0 * y0 + y1 * y1, axis=1)
         vm0 = tl.maximum(
-            tl.minimum(tl.sum(y0 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y0, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm1 = tl.maximum(
-            tl.minimum(tl.sum(y1 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y1, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
         tl.store(vmu_p + offs_p * 2 + 0, vm0)
@@ -1305,39 +1328,39 @@ if HAVE_TRITON:
         )
 
         if HAS_SINK_MASK:
-            w = tl.where(tl.load(sink_mask_ptr + tok_idx) != 0, 0.0, 1.0)
+            w_mask = tl.load(sink_mask_ptr + tok_idx) == 0
         else:
             k_norm = tl.sqrt(tl.maximum(k_e, 1e-12))
             m0 = tl.sum(k_norm, axis=0) / SUB_BLK
             w0 = tl.where(k_norm <= 2.0 * tl.maximum(m0, 1e-6), 1.0, 0.0)
             c0w = tl.maximum(tl.sum(w0, axis=0), 1.0)
             m1 = tl.sum(k_norm * w0, axis=0) / c0w
-            w = tl.where(k_norm <= 3.0 * tl.maximum(m1, 1e-6), 1.0, 0.0)
-        cnt = tl.maximum(tl.sum(w, axis=0), 1.0)
-        w2 = w[:, None]
+            w_mask = k_norm <= 3.0 * tl.maximum(m1, 1e-6)
+        cnt = tl.maximum(tl.sum(tl.where(w_mask, 1.0, 0.0), axis=0), 1.0)
+        w2 = w_mask[:, None]
         km0 = tl.maximum(
-            tl.minimum(tl.sum(x0 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x0, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km1 = tl.maximum(
-            tl.minimum(tl.sum(x1 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x1, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km2 = tl.maximum(
-            tl.minimum(tl.sum(x2 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x2, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km3 = tl.maximum(
-            tl.minimum(tl.sum(x3 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x3, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km4 = tl.maximum(
-            tl.minimum(tl.sum(x4 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x4, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km5 = tl.maximum(
-            tl.minimum(tl.sum(x5 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x5, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km6 = tl.maximum(
-            tl.minimum(tl.sum(x6 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x6, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         km7 = tl.maximum(
-            tl.minimum(tl.sum(x7 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, x7, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
         tl.store(kmu_p + g * 8 + 0, km0)
@@ -1477,28 +1500,28 @@ if HAVE_TRITON:
             axis=1,
         )
         vm0 = tl.maximum(
-            tl.minimum(tl.sum(y0 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y0, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm1 = tl.maximum(
-            tl.minimum(tl.sum(y1 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y1, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm2 = tl.maximum(
-            tl.minimum(tl.sum(y2 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y2, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm3 = tl.maximum(
-            tl.minimum(tl.sum(y3 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y3, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm4 = tl.maximum(
-            tl.minimum(tl.sum(y4 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y4, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm5 = tl.maximum(
-            tl.minimum(tl.sum(y5 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y5, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm6 = tl.maximum(
-            tl.minimum(tl.sum(y6 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y6, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vm7 = tl.maximum(
-            tl.minimum(tl.sum(y7 * w2, axis=0) / cnt, 65504.0), -65504.0
+            tl.minimum(tl.sum(tl.where(w2, y7, 0.0), axis=0) / cnt, 65504.0), -65504.0
         ).to(tl.float16)
         vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
         tl.store(vmu_p + g * 8 + 0, vm0)
@@ -1669,6 +1692,8 @@ if HAVE_TRITON:
         blk_idx = pos0 // BLOCK_SIZE
         sub_in_blk = (pos0 - blk_idx * BLOCK_SIZE) // SUB_BLK
         phys_blk = tl.load(block_table_ptr + blk_idx).to(tl.int64)
+        if phys_blk < 0:
+            return
         sub_base = (
             kv_sub_ptr
             + phys_blk * stride_cb
@@ -1707,7 +1732,9 @@ if HAVE_TRITON:
                 val_i = tl.where(
                     ci == 0, c0, tl.where(ci == 1, c1, tl.where(ci == 2, c2, c3))
                 )
-            vi = val_i * k_sc[:, None] + g_k[:, None] * kmu_i[None, :]
+            vi = val_i * k_sc[:, None] + tl.where(
+                g_k[:, None] != 0.0, kmu_i[None, :], 0.0
+            )
             tl.store(
                 ko + offs_p[None, :] * 4 + i, vi.to(tl.bfloat16), mask=valid[:, None]
             )
@@ -1740,7 +1767,9 @@ if HAVE_TRITON:
                 val_i = tl.where(
                     ci == 0, vc0, tl.where(ci == 1, vc1, tl.where(ci == 2, vc2, vc3))
                 )
-            vi = val_i * v_sc[:, None] + g_v[:, None] * vmu_i[None, :]
+            vi = val_i * v_sc[:, None] + tl.where(
+                g_v[:, None] != 0.0, vmu_i[None, :], 0.0
+            )
             tl.store(
                 vo + offs_p[None, :] * 4 + i, vi.to(tl.bfloat16), mask=valid[:, None]
             )
@@ -1781,6 +1810,8 @@ if HAVE_TRITON:
         blk_idx = pos0 // BLOCK_SIZE
         sub_in_blk = (pos0 - blk_idx * BLOCK_SIZE) // SUB_BLK
         phys_blk = tl.load(block_table_ptr + blk_idx).to(tl.int64)
+        if phys_blk < 0:
+            return
         sub_base = (
             kv_sub_ptr
             + phys_blk * stride_cb
@@ -1813,7 +1844,7 @@ if HAVE_TRITON:
             ko + offs_p[None, :] * 2 + 0,
             (
                 tl.load(cb_k_ptr + (kb & 0x0F)) * k_sc[:, None]
-                + g_k[:, None] * kmu0[None, :]
+                + tl.where(g_k[:, None] != 0.0, kmu0[None, :], 0.0)
             ).to(tl.bfloat16),
             mask=valid[:, None],
         )
@@ -1821,7 +1852,7 @@ if HAVE_TRITON:
             ko + offs_p[None, :] * 2 + 1,
             (
                 tl.load(cb_k_ptr + ((kb >> 4) & 0x0F)) * k_sc[:, None]
-                + g_k[:, None] * kmu1[None, :]
+                + tl.where(g_k[:, None] != 0.0, kmu1[None, :], 0.0)
             ).to(tl.bfloat16),
             mask=valid[:, None],
         )
@@ -1848,7 +1879,7 @@ if HAVE_TRITON:
             vo + offs_p[None, :] * 2 + 0,
             (
                 tl.load(cb_v_ptr + (vb & 0x0F)) * v_sc[:, None]
-                + g_v[:, None] * vmu0[None, :]
+                + tl.where(g_v[:, None] != 0.0, vmu0[None, :], 0.0)
             ).to(tl.bfloat16),
             mask=valid[:, None],
         )
@@ -1856,7 +1887,7 @@ if HAVE_TRITON:
             vo + offs_p[None, :] * 2 + 1,
             (
                 tl.load(cb_v_ptr + ((vb >> 4) & 0x0F)) * v_sc[:, None]
-                + g_v[:, None] * vmu1[None, :]
+                + tl.where(g_v[:, None] != 0.0, vmu1[None, :], 0.0)
             ).to(tl.bfloat16),
             mask=valid[:, None],
         )
@@ -1896,6 +1927,8 @@ if HAVE_TRITON:
         blk_idx = pos0 // BLOCK_SIZE
         sub_in_blk = (pos0 - blk_idx * BLOCK_SIZE) // SUB_BLK
         phys_blk = tl.load(block_table_ptr + blk_idx).to(tl.int64)
+        if phys_blk < 0:
+            return
         sub_base = (
             kv_sub_ptr
             + phys_blk * stride_cb
@@ -1938,14 +1971,12 @@ if HAVE_TRITON:
         kmu1 = tl.load(
             (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16)) + offs_p * 2 + 1
         ).to(tl.float32)
-        kv0 = (
-            tl.where(((ksb >> sgn_bit0[None, :]) & 1) != 0, -km0, km0) * k_sc[:, None]
-            + g_k[:, None] * kmu0[None, :]
-        )
-        kv1 = (
-            tl.where(((ksb >> sgn_bit1[None, :]) & 1) != 0, -km1, km1) * k_sc[:, None]
-            + g_k[:, None] * kmu1[None, :]
-        )
+        kv0 = tl.where(((ksb >> sgn_bit0[None, :]) & 1) != 0, -km0, km0) * k_sc[
+            :, None
+        ] + tl.where(g_k[:, None] != 0.0, kmu0[None, :], 0.0)
+        kv1 = tl.where(((ksb >> sgn_bit1[None, :]) & 1) != 0, -km1, km1) * k_sc[
+            :, None
+        ] + tl.where(g_k[:, None] != 0.0, kmu1[None, :], 0.0)
         ko = k_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
         tl.store(ko + offs_p[None, :] * 2 + 0, kv0.to(tl.bfloat16), mask=valid[:, None])
         tl.store(ko + offs_p[None, :] * 2 + 1, kv1.to(tl.bfloat16), mask=valid[:, None])
@@ -1978,14 +2009,12 @@ if HAVE_TRITON:
         vmu1 = tl.load(
             (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_p * 2 + 1
         ).to(tl.float32)
-        vv0 = (
-            tl.where(((vsb >> sgn_bit0[None, :]) & 1) != 0, -vm0, vm0) * v_sc[:, None]
-            + g_v[:, None] * vmu0[None, :]
-        )
-        vv1 = (
-            tl.where(((vsb >> sgn_bit1[None, :]) & 1) != 0, -vm1, vm1) * v_sc[:, None]
-            + g_v[:, None] * vmu1[None, :]
-        )
+        vv0 = tl.where(((vsb >> sgn_bit0[None, :]) & 1) != 0, -vm0, vm0) * v_sc[
+            :, None
+        ] + tl.where(g_v[:, None] != 0.0, vmu0[None, :], 0.0)
+        vv1 = tl.where(((vsb >> sgn_bit1[None, :]) & 1) != 0, -vm1, vm1) * v_sc[
+            :, None
+        ] + tl.where(g_v[:, None] != 0.0, vmu1[None, :], 0.0)
         vo = v_out_ptr + pos[:, None] * stride_ot + pid_h * stride_oh
         tl.store(vo + offs_p[None, :] * 2 + 0, vv0.to(tl.bfloat16), mask=valid[:, None])
         tl.store(vo + offs_p[None, :] * 2 + 1, vv1.to(tl.bfloat16), mask=valid[:, None])
@@ -2079,7 +2108,7 @@ def _compute_full_subblock_dc(
         and on_gpu
         and (D & (D - 1)) == 0
         and (sub_blk & (sub_blk - 1)) == 0
-        and (D <= 128 or k_rot.is_cuda)
+        and (D <= 128 or (k_rot.is_cuda and D <= 256))
     )
 
     # Fast zero-sort path for contiguous aligned full sub-blocks (standard chunked
@@ -2208,7 +2237,7 @@ def _compute_full_subblock_dc(
 
     if sink_token_mask is not None:
         is_sk = sink_token_mask[sorted_idx]  # (M, sub_blk) bool
-        w = (~is_sk).float().unsqueeze(-1).unsqueeze(-1)  # (M, sub_blk, 1, 1)
+        w_mask = (~is_sk).unsqueeze(-1).unsqueeze(-1)  # (M, sub_blk, 1, 1)
     else:
         # Automatically exclude massive-activation sinks (Prop 4(1): ||x|| > 3x
         # sub-block median)
@@ -2216,10 +2245,10 @@ def _compute_full_subblock_dc(
         # metadata.
         k_norm = k_grp.square().sum(dim=-1).sqrt()  # (M, sub_blk, Hk)
         k_med = k_norm.median(dim=1, keepdim=True).values.clamp_min(1e-6)
-        w = (k_norm <= 3.0 * k_med).float().unsqueeze(-1)  # (M, sub_blk, Hk, 1)
-    cnt = w.sum(dim=1).clamp_min(1.0)
-    k_mean = (k_grp * w).sum(dim=1) / cnt  # (M, Hk, D)
-    v_mean = (v_grp * w).sum(dim=1) / cnt
+        w_mask = (k_norm <= 3.0 * k_med).unsqueeze(-1)  # (M, sub_blk, Hk, 1)
+    cnt = w_mask.float().sum(dim=1).clamp_min(1.0)
+    k_mean = torch.where(w_mask, k_grp, 0.0).sum(dim=1) / cnt  # (M, Hk, D)
+    v_mean = torch.where(w_mask, v_grp, 0.0).sum(dim=1) / cnt
 
     k_mu_fp16 = k_mean.clamp(-65504.0, 65504.0).to(torch.float16).contiguous()
     v_mu_fp16 = v_mean.clamp(-65504.0, 65504.0).to(torch.float16).contiguous()
@@ -2303,7 +2332,7 @@ def manifold_store(
         and preset.use_dc_gate
         and (sub_blk & (sub_blk - 1)) == 0
         and sub_blk <= N
-        and (D <= 128 or key.is_cuda)
+        and (D <= 128 or (key.is_cuda and D <= 256))
         and not _is_graph_capturing(key.device)
     )
 
@@ -2415,6 +2444,8 @@ def manifold_store(
                     V_OFF=layout["v_codes"][0],
                     KSC_OFF=layout["k_sc"][0],
                     VSC_OFF=layout["v_sc"][0],
+                    KMU_OFF=layout["k_mu"][0],
+                    VMU_OFF=layout["v_mu"][0],
                     BLOCK_SIZE=block_size,
                     SUB_BLK=sub_blk,
                     HEAD_DIM=D,
@@ -2489,6 +2520,8 @@ def manifold_store(
             V_OFF=layout["v_codes"][0],
             KSC_OFF=layout["k_sc"][0],
             VSC_OFF=layout["v_sc"][0],
+            KMU_OFF=layout["k_mu"][0],
+            VMU_OFF=layout["v_mu"][0],
             BLOCK_SIZE=block_size,
             SUB_BLK=sub_blk,
             HEAD_DIM=D,
@@ -2516,6 +2549,8 @@ def manifold_store(
     v_pack = (D * preset.v_bits) // 8
     k0, v0 = layout["k_codes"][0], layout["v_codes"][0]
     ksc0, vsc0 = layout["k_sc"][0], layout["v_sc"][0]
+    kmu0, kmu1 = layout["k_mu"]
+    vmu0, vmu1 = layout["v_mu"]
 
     valid_idx = (sm >= 0).nonzero(as_tuple=False).squeeze(-1)
     if valid_idx.numel() > 0:
@@ -2529,6 +2564,9 @@ def manifold_store(
             pb = int(phys_blks[i].item())
             sb = int(sibs[i].item())
             ot = int(offs[i].item())
+            if k_gate is None and ot == 0:
+                kv_sub4d[pb, sb, :, kmu0:kmu1] = 0
+                kv_sub4d[pb, sb, :, vmu0:vmu1] = 0
             kv_sub4d[pb, sb, :, k0 + ot * k_pack : k0 + (ot + 1) * k_pack] = k_codes[vi]
             kv_sub4d[pb, sb, :, v0 + ot * v_pack : v0 + (ot + 1) * v_pack] = v_codes[vi]
             kv_sub4d[pb, sb, :, ksc0 + ot * 2 : ksc0 + (ot + 1) * 2] = k_sc_b[vi]
@@ -2595,8 +2633,12 @@ def _dequant_planar_subblock(
         .float()
     )
 
-    k_rot = k_q * k_sc.unsqueeze(-1) + g_k.unsqueeze(-1) * k_mu.unsqueeze(2)
-    v_rot = v_q * v_sc.unsqueeze(-1) + g_v.unsqueeze(-1) * v_mu.unsqueeze(2)
+    k_rot = k_q * k_sc.unsqueeze(-1) + torch.where(
+        g_k.unsqueeze(-1) != 0.0, k_mu.unsqueeze(2), 0.0
+    )
+    v_rot = v_q * v_sc.unsqueeze(-1) + torch.where(
+        g_v.unsqueeze(-1) != 0.0, v_mu.unsqueeze(2), 0.0
+    )
 
     k_rot = k_rot.transpose(1, 2).contiguous()  # (M, sub_blk, Hk, D)
     v_rot = v_rot.transpose(1, 2).contiguous()
@@ -2711,8 +2753,11 @@ def manifold_dequant_kv(
         kb = kb.reshape(n_subs_needed * sub_blk, Hk, head_dim)[:L]
         vb = vb.reshape(n_subs_needed * sub_blk, Hk, head_dim)[:L]
         if sink_k is not None and sink_v is not None and blk_to_sink is not None:
-            s_slot = int(blk_to_sink[int(blks[0].item())].item())
-            if s_slot >= 0:
+            b0 = int(blks[0].item())
+            s_slot = (
+                int(blk_to_sink[b0].item()) if 0 <= b0 < blk_to_sink.shape[0] else -1
+            )
+            if 0 <= s_slot < sink_k.shape[0]:
                 ns = min(NUM_EXACT_SINKS, L)
                 sk = sink_k[s_slot, :ns].float()
                 sv = sink_v[s_slot, :ns].float()
@@ -2742,6 +2787,8 @@ def manifold_unpack_paged_to_bf16(
     """Single-launch fused Triton unpack of planar ManifoldKV-v2 (+ DC mean & exact
     sinks)
     directly into rotated BF16 scratch."""
+    if kv_len <= 0:
+        return
     num_blocks, block_size, Hk, ss = kv_cache.shape
     sub_blk = dc_subblock_size(block_size)
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
@@ -2839,10 +2886,12 @@ def manifold_unpack_paged_to_bf16(
             s_slot = sink_slot
         elif blk_to_sink is not None:
             b0 = int(bt[0].item())
-            s_slot = int(blk_to_sink[b0].item())
+            s_slot = (
+                int(blk_to_sink[b0].item()) if 0 <= b0 < blk_to_sink.shape[0] else -1
+            )
         else:
             s_slot = -1
-        if s_slot >= 0:
+        if 0 <= s_slot < sink_k.shape[0]:
             ns = min(NUM_EXACT_SINKS, kv_len)
             k_out[:ns].copy_(sink_k[s_slot, :ns].to(k_out.dtype))
             v_out[:ns].copy_(sink_v[s_slot, :ns].to(v_out.dtype))

@@ -38,6 +38,7 @@ from sglang.srt.layers.attention.manifold.format import (
 from sglang.srt.layers.attention.manifold.tail_ring import compute_bp_tail_layout
 from sglang.srt.layers.attention.manifold.triton_store import (
     _decode_sc_gate_i16,
+    _is_graph_capturing,
     as_planar_subblocks,
     manifold_dequant_kv,
 )
@@ -71,9 +72,10 @@ def _cast_r_t(
     if entry is not None and entry[0]() is R:
         return entry[1]
     out = R.to(device=device, dtype=dtype).T.contiguous()
-    if len(_R_T_CACHE) >= 128:
-        _R_T_CACHE.clear()
-    _R_T_CACHE[key] = (weakref.ref(R), out)
+    if not _is_graph_capturing(device):
+        if len(_R_T_CACHE) >= 128:
+            _R_T_CACHE.clear()
+        _R_T_CACHE[key] = (weakref.ref(R), out)
     return out
 
 
@@ -95,7 +97,8 @@ def _get_cb_fp16(bits: int, device: torch.device) -> torch.Tensor:
             t = torch.cat([cb_pos, -cb_pos], dim=0).to(torch.float16).contiguous()
         else:
             raise ValueError(f"Unsupported bits={bits}")
-        _CB_FP16_CACHE[key] = t
+        if not _is_graph_capturing(device):
+            _CB_FP16_CACHE[key] = t
     return t
 
 
@@ -105,7 +108,8 @@ def _get_cb_fp8(bits: int, device: torch.device) -> torch.Tensor:
     if t is None:
         cb, _ = get_lloyd_max_codebook(bits, device)
         t = cb.to(torch.float8_e4m3fn).contiguous()
-        _CB_FP8_CACHE[key] = t
+        if not _is_graph_capturing(device):
+            _CB_FP8_CACHE[key] = t
     return t
 
 
@@ -249,6 +253,8 @@ if HAVE_TRITON:
         stride_lb,
         stride_lq,
         stride_lh,
+        num_sink_blks,
+        num_sink_slots,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -330,15 +336,22 @@ if HAVE_TRITON:
                             if HAS_SLOT_IDS
                             else (t_phys_blk % TAIL_SLOTS)
                         )
-                        if (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
+                        if (t_phys_blk >= 0) and (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
                             if (tl.load(tail_owner_blk_ptr + t_sl) == t_phys_blk) and (
                                 tl.load(tail_valid_sub_ptr + t_sl) == cur_sub
                             ):
-                                use_tail = True
-                                tail_slot = t_sl
-                                tail_start = cur_sub * 64
-                                tail_rem = t_rem
-                                quant_end = tail_start
+                                tail_ok = True
+                                if HAS_PAGED_TAIL:
+                                    ts_chk = t_sl.to(tl.int64)
+                                    tail_ok = (
+                                        tl.load(tail_k_ptr + (ts_chk >> 3)) != 0
+                                    ) and (tl.load(tail_v_ptr + (ts_chk >> 3)) != 0)
+                                if tail_ok:
+                                    use_tail = True
+                                    tail_slot = t_sl
+                                    tail_start = cur_sub * 64
+                                    tail_rem = t_rem
+                                    quant_end = tail_start
 
         t_start_all = start_all // TILE_T
         t_end_all = (quant_end + TILE_T - 1) // TILE_T
@@ -385,8 +398,13 @@ if HAVE_TRITON:
         if HAS_EXACT_SINKS:  # noqa: SIM102
             if eff_len > 0:
                 blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
-                sink_slot = tl.load(blk_to_sink_ptr + blk0)
-                has_seq_sink = (sink_slot >= 0) and (start_all < 4)
+                if (blk0 >= 0) and (blk0 < num_sink_blks):
+                    sink_slot = tl.load(blk_to_sink_ptr + blk0)
+                    has_seq_sink = (
+                        (sink_slot >= 0)
+                        and (sink_slot < num_sink_slots)
+                        and (start_all < 4)
+                    )
 
         if HAS_EXACT_SINKS and pid_s == 0:  # noqa: SIM102
             if has_seq_sink:
@@ -642,7 +660,8 @@ if HAVE_TRITON:
                 dot_z = tl.dot(q3, tl.trans(tl.load(cb_k_ptr + ((kb >> 6) & 3))), dot_z)
 
             raw_logits = scale * (
-                dot_z * k_sc[None, :] + q_dot_kmu[:, None] * g_k[None, :]
+                dot_z * k_sc[None, :]
+                + tl.where(g_k[None, :] != 0.0, q_dot_kmu[:, None], 0.0)
             )
             if Q_LEN > 1:
                 pair_valid = valid[None, :] & (
@@ -710,10 +729,18 @@ if HAVE_TRITON:
             vm1 = tl.load(vmu_p + offs_p * 4 + 1).to(tl.float32)
             vm2 = tl.load(vmu_p + offs_p * 4 + 2).to(tl.float32)
             vm3 = tl.load(vmu_p + offs_p * 4 + 3).to(tl.float32)
-            acc0 += p_g_sum[:, None] * vm0[None, :]
-            acc1 += p_g_sum[:, None] * vm1[None, :]
-            acc2 += p_g_sum[:, None] * vm2[None, :]
-            acc3 += p_g_sum[:, None] * vm3[None, :]
+            acc0 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm0[None, :], 0.0
+            )
+            acc1 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm1[None, :], 0.0
+            )
+            acc2 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm2[None, :], 0.0
+            )
+            acc3 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm3[None, :], 0.0
+            )
 
         inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
         mo_base = (
@@ -782,6 +809,8 @@ if HAVE_TRITON:
         stride_lb,
         stride_lq,
         stride_lh,
+        num_sink_blks,
+        num_sink_slots,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -862,15 +891,22 @@ if HAVE_TRITON:
                             if HAS_SLOT_IDS
                             else (t_phys_blk % TAIL_SLOTS)
                         )
-                        if (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
+                        if (t_phys_blk >= 0) and (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
                             if (tl.load(tail_owner_blk_ptr + t_sl) == t_phys_blk) and (
                                 tl.load(tail_valid_sub_ptr + t_sl) == cur_sub
                             ):
-                                use_tail = True
-                                tail_slot = t_sl
-                                tail_start = cur_sub * 64
-                                tail_rem = t_rem
-                                quant_end = tail_start
+                                tail_ok = True
+                                if HAS_PAGED_TAIL:
+                                    ts_chk = t_sl.to(tl.int64)
+                                    tail_ok = (
+                                        tl.load(tail_k_ptr + (ts_chk >> 3)) != 0
+                                    ) and (tl.load(tail_v_ptr + (ts_chk >> 3)) != 0)
+                                if tail_ok:
+                                    use_tail = True
+                                    tail_slot = t_sl
+                                    tail_start = cur_sub * 64
+                                    tail_rem = t_rem
+                                    quant_end = tail_start
 
         t_start_all = start_all // TILE_T
         t_end_all = (quant_end + TILE_T - 1) // TILE_T
@@ -908,8 +944,13 @@ if HAVE_TRITON:
         if HAS_EXACT_SINKS:  # noqa: SIM102
             if eff_len > 0:
                 blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
-                sink_slot = tl.load(blk_to_sink_ptr + blk0)
-                has_seq_sink = (sink_slot >= 0) and (start_all < 4)
+                if (blk0 >= 0) and (blk0 < num_sink_blks):
+                    sink_slot = tl.load(blk_to_sink_ptr + blk0)
+                    has_seq_sink = (
+                        (sink_slot >= 0)
+                        and (sink_slot < num_sink_slots)
+                        and (start_all < 4)
+                    )
 
         if HAS_EXACT_SINKS and pid_s == 0:  # noqa: SIM102
             if has_seq_sink:
@@ -1113,7 +1154,8 @@ if HAVE_TRITON:
             dot_z = tl.dot(q1, tl.trans(kv1), dot_z)
 
             raw_logits = scale * (
-                dot_z * k_sc[None, :] + q_dot_kmu[:, None] * g_k[None, :]
+                dot_z * k_sc[None, :]
+                + tl.where(g_k[None, :] != 0.0, q_dot_kmu[:, None], 0.0)
             )
             if Q_LEN > 1:
                 pair_valid = valid[None, :] & (
@@ -1160,8 +1202,12 @@ if HAVE_TRITON:
             vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
             vm0 = tl.load(vmu_p + offs_p * 2 + 0).to(tl.float32)
             vm1 = tl.load(vmu_p + offs_p * 2 + 1).to(tl.float32)
-            acc0 += p_g_sum[:, None] * vm0[None, :]
-            acc1 += p_g_sum[:, None] * vm1[None, :]
+            acc0 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm0[None, :], 0.0
+            )
+            acc1 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm1[None, :], 0.0
+            )
 
         inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
         mo_base = (
@@ -1228,6 +1274,8 @@ if HAVE_TRITON:
         stride_lb,
         stride_lq,
         stride_lh,
+        num_sink_blks,
+        num_sink_slots,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -1308,15 +1356,22 @@ if HAVE_TRITON:
                             if HAS_SLOT_IDS
                             else (t_phys_blk % TAIL_SLOTS)
                         )
-                        if (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
+                        if (t_phys_blk >= 0) and (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
                             if (tl.load(tail_owner_blk_ptr + t_sl) == t_phys_blk) and (
                                 tl.load(tail_valid_sub_ptr + t_sl) == cur_sub
                             ):
-                                use_tail = True
-                                tail_slot = t_sl
-                                tail_start = cur_sub * 64
-                                tail_rem = t_rem
-                                quant_end = tail_start
+                                tail_ok = True
+                                if HAS_PAGED_TAIL:
+                                    ts_chk = t_sl.to(tl.int64)
+                                    tail_ok = (
+                                        tl.load(tail_k_ptr + (ts_chk >> 3)) != 0
+                                    ) and (tl.load(tail_v_ptr + (ts_chk >> 3)) != 0)
+                                if tail_ok:
+                                    use_tail = True
+                                    tail_slot = t_sl
+                                    tail_start = cur_sub * 64
+                                    tail_rem = t_rem
+                                    quant_end = tail_start
 
         t_start_all = start_all // TILE_T
         t_end_all = (quant_end + TILE_T - 1) // TILE_T
@@ -1358,8 +1413,13 @@ if HAVE_TRITON:
         if HAS_EXACT_SINKS:  # noqa: SIM102
             if eff_len > 0:
                 blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
-                sink_slot = tl.load(blk_to_sink_ptr + blk0)
-                has_seq_sink = (sink_slot >= 0) and (start_all < 4)
+                if (blk0 >= 0) and (blk0 < num_sink_blks):
+                    sink_slot = tl.load(blk_to_sink_ptr + blk0)
+                    has_seq_sink = (
+                        (sink_slot >= 0)
+                        and (sink_slot < num_sink_slots)
+                        and (start_all < 4)
+                    )
 
         if HAS_EXACT_SINKS and pid_s == 0:  # noqa: SIM102
             if has_seq_sink:
@@ -1567,7 +1627,8 @@ if HAVE_TRITON:
             dot_z = tl.dot(q1, tl.trans(kv1), dot_z)
 
             raw_logits = scale * (
-                dot_z * k_sc[None, :] + q_dot_kmu[:, None] * g_k[None, :]
+                dot_z * k_sc[None, :]
+                + tl.where(g_k[None, :] != 0.0, q_dot_kmu[:, None], 0.0)
             )
             if Q_LEN > 1:
                 pair_valid = valid[None, :] & (
@@ -1618,8 +1679,12 @@ if HAVE_TRITON:
             vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
             vm0 = tl.load(vmu_p + offs_p * 2 + 0).to(tl.float32)
             vm1 = tl.load(vmu_p + offs_p * 2 + 1).to(tl.float32)
-            acc0 += p_g_sum[:, None] * vm0[None, :]
-            acc1 += p_g_sum[:, None] * vm1[None, :]
+            acc0 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm0[None, :], 0.0
+            )
+            acc1 += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * vm1[None, :], 0.0
+            )
 
         inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
         mo_base = (
@@ -1766,6 +1831,8 @@ if HAVE_TRITON:
         stride_lb,
         stride_lq,
         stride_lh,
+        num_sink_blks,
+        num_sink_slots,
         K_OFF: tl.constexpr,
         V_OFF: tl.constexpr,
         KSC_OFF: tl.constexpr,
@@ -1847,15 +1914,22 @@ if HAVE_TRITON:
                             if HAS_SLOT_IDS
                             else (t_phys_blk % TAIL_SLOTS)
                         )
-                        if (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
+                        if (t_phys_blk >= 0) and (t_sl >= 0) and (t_sl < TAIL_SLOTS):  # noqa: SIM102
                             if (tl.load(tail_owner_blk_ptr + t_sl) == t_phys_blk) and (
                                 tl.load(tail_valid_sub_ptr + t_sl) == cur_sub
                             ):
-                                use_tail = True
-                                tail_slot = t_sl
-                                tail_start = cur_sub * 64
-                                tail_rem = t_rem
-                                quant_end = tail_start
+                                tail_ok = True
+                                if HAS_PAGED_TAIL:
+                                    ts_chk = t_sl.to(tl.int64)
+                                    tail_ok = (
+                                        tl.load(tail_k_ptr + (ts_chk >> 3)) != 0
+                                    ) and (tl.load(tail_v_ptr + (ts_chk >> 3)) != 0)
+                                if tail_ok:
+                                    use_tail = True
+                                    tail_slot = t_sl
+                                    tail_start = cur_sub * 64
+                                    tail_rem = t_rem
+                                    quant_end = tail_start
 
         t_start_all = start_all // TILE_T
         t_end_all = (quant_end + TILE_T - 1) // TILE_T
@@ -1893,8 +1967,13 @@ if HAVE_TRITON:
         if HAS_EXACT_SINKS:  # noqa: SIM102
             if eff_len > 0:
                 blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
-                sink_slot = tl.load(blk_to_sink_ptr + blk0)
-                has_seq_sink = (sink_slot >= 0) and (start_all < 4)
+                if (blk0 >= 0) and (blk0 < num_sink_blks):
+                    sink_slot = tl.load(blk_to_sink_ptr + blk0)
+                    has_seq_sink = (
+                        (sink_slot >= 0)
+                        and (sink_slot < num_sink_slots)
+                        and (start_all < 4)
+                    )
 
         if HAS_EXACT_SINKS and pid_s == 0:  # noqa: SIM102
             if has_seq_sink:
@@ -2089,7 +2168,8 @@ if HAVE_TRITON:
                 )
             dot_z = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * q_sc[:, None]
             raw_logits = scale * (
-                dot_z * k_sc[None, :] + q_dot_kmu[:, None] * g_k[None, :]
+                dot_z * k_sc[None, :]
+                + tl.where(g_k[None, :] != 0.0, q_dot_kmu[:, None], 0.0)
             )
             if Q_LEN > 1:
                 pair_valid = valid[None, :] & (
@@ -2160,7 +2240,9 @@ if HAVE_TRITON:
             v_mu = tl.load(
                 (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16)) + offs_d
             ).to(tl.float32)
-            acc += p_g_sum[:, None] * v_mu[None, :]
+            acc += tl.where(
+                p_g_sum[:, None] != 0.0, p_g_sum[:, None] * v_mu[None, :], 0.0
+            )
 
         inv_l = (1.0 / tl.maximum(l_i, 1e-12))[:, None]
         mo_base = (
@@ -2435,6 +2517,8 @@ def _launch_splitk(
         mid_lse.stride(0) if write_lse else 0,
         mid_lse.stride(1) if write_lse else 0,
         mid_lse.stride(2) if write_lse else 0,
+        blk_to_sink.shape[0] if (has_exact_sinks and blk_to_sink is not None) else 0,
+        exact_sink_k.shape[0] if (has_exact_sinks and exact_sink_k is not None) else 0,
         K_OFF=layout["k_codes"][0],
         V_OFF=layout["v_codes"][0],
         KSC_OFF=layout["k_sc"][0],
@@ -2665,6 +2749,12 @@ def manifold_paged_decode_attention(
         if R_q_mat is not None
         else R_v
     )
+    use_exact_sinks_cpu = (
+        exact_sink_k is not None
+        and exact_sink_v is not None
+        and blk_to_sink is not None
+        and sinks is None
+    )
     ks, vs = manifold_dequant_kv(
         kv_cache,
         block_table,
@@ -2673,14 +2763,16 @@ def manifold_paged_decode_attention(
         R_v,
         preset,
         out_dtype=torch.float32,
-        sink_k=exact_sink_k,
-        sink_v=exact_sink_v,
-        blk_to_sink=blk_to_sink,
+        sink_k=exact_sink_k if use_exact_sinks_cpu else None,
+        sink_v=exact_sink_v if use_exact_sinks_cpu else None,
+        blk_to_sink=blk_to_sink if use_exact_sinks_cpu else None,
         rotated_space=True,
     )
     has_tail_cpu = (
         exact_tail_k is not None
         and exact_tail_v is not None
+        and exact_tail_k.ndim == 4
+        and exact_tail_v.ndim == 4
         and tail_owner_blk is not None
         and tail_valid_sub is not None
         and dc_subblock_size(block_size) == 64
@@ -2715,12 +2807,13 @@ def manifold_paged_decode_attention(
                 t_rem = L - t_start
                 kb = kb.clone()
                 vb = vb.clone()
-                # Preserve exact sinks 0..3 when cur_sub == 0
-                c0 = (
-                    4
-                    if (cur_sub == 0 and exact_sink_k is not None and sinks is None)
-                    else 0
-                )
+                # Preserve exact sinks 0..3 when cur_sub == 0 and blk0 has a sink slot
+                has_b0_sink = False
+                if cur_sub == 0 and use_exact_sinks_cpu and blk_to_sink is not None:
+                    b0 = int(block_table[b, 0].item())
+                    if 0 <= b0 < blk_to_sink.shape[0]:
+                        has_b0_sink = int(blk_to_sink[b0].item()) >= 0
+                c0 = 4 if has_b0_sink else 0
                 if t_rem > c0:
                     kb[t_start + c0 : L] = exact_tail_k[t_sl, c0:t_rem].float()
                     vb[t_start + c0 : L] = exact_tail_v[t_sl, c0:t_rem].float()

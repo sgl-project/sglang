@@ -16,7 +16,11 @@ from sglang.srt.layers.attention.manifold.format import (
     attach_manifold_qk_norm_weights,
     build_rht_matrix,
     compute_postrope_cs_precond,
+    dc_subblock_size,
     get_manifold_preset,
+)
+from sglang.srt.layers.attention.manifold.tail_ring import (
+    MAX_TAIL_SLOTS as _MAX_TAIL_SLOTS,
 )
 from sglang.srt.layers.attention.manifold.tail_ring import (
     TAIL_SUB_BLK as _TAIL_SUB_BLK,
@@ -51,6 +55,21 @@ logger = logging.getLogger(__name__)
 
 _MAX_EVICT_FLUSH = 16
 _SCRATCH_KV: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_FA2_CAP_CACHE: dict[int, bool] = {}
+
+
+def _supports_fa2(device: torch.device) -> bool:
+    if device.type != "cuda" or not hasattr(
+        torch.ops.aten, "_scaled_dot_product_flash_attention"
+    ):
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cap = _FA2_CAP_CACHE.get(idx)
+    if cap is None:
+        major, _ = torch.cuda.get_device_capability(idx)
+        cap = major >= 8
+        _FA2_CAP_CACHE[idx] = cap
+    return cap
 
 
 def _get_scratch_kv(
@@ -94,15 +113,22 @@ class _TailSlotAllocator:
             slot = self.free_slots.pop()
         else:
             slot = -1
-            for _ in range(self.num_slots):
-                cand = self._evict_cursor
-                self._evict_cursor = (self._evict_cursor + 1) % self.num_slots
-                owner = self.slot_to_blk[cand]
-                if owner not in protected:
-                    if owner >= 0:
-                        self.blk_to_slot.pop(owner, None)
-                        self.blk_state.pop(owner, None)
-                    slot = cand
+            # Prefer evicting an unprotected slot that is already flushed (not in
+            # blk_state) before falling back to any unprotected slot.
+            for prefer_clean in (True, False):
+                for _ in range(self.num_slots):
+                    cand = self._evict_cursor
+                    self._evict_cursor = (self._evict_cursor + 1) % self.num_slots
+                    owner = self.slot_to_blk[cand]
+                    if owner not in protected and (
+                        not prefer_clean or owner not in self.blk_state
+                    ):
+                        if owner >= 0:
+                            self.blk_to_slot.pop(owner, None)
+                            self.blk_state.pop(owner, None)
+                        slot = cand
+                        break
+                if slot >= 0:
                     break
             if slot < 0:
                 return -1
@@ -125,9 +151,12 @@ class _TailSlotAllocator:
         cur_sub_idxs: list[int],
         cur_valid_lens: list[int],
         overwritten_blks: set[int] | None = None,
+        extra_protected: set[int] | None = None,
         max_evicts: int = _MAX_EVICT_FLUSH,
     ) -> tuple[list[int], list[tuple[int, int, int, int, int]]]:
         protected: set[int] = {pb for pb in cur_phys_blks if pb >= 0}
+        if extra_protected:
+            protected.update(pb for pb in extra_protected if pb >= 0)
         reused = overwritten_blks or set()
 
         evicts: list[tuple[int, int, int, int, int]] = []
@@ -202,7 +231,7 @@ class ManifoldAttnBackend(AttentionBackend):
         ) // self.page_size + 1
 
         max_bs = max(1, int(self.req_to_token_pool.size))
-        self._tail_slots = max_bs + 4
+        self._tail_slots = min(max_bs + 4, _MAX_TAIL_SLOTS)
         self._tail_alloc = _TailSlotAllocator(self._tail_slots)
         self._block_table_buf = torch.zeros(
             (max_bs + 16, self.max_pages), dtype=torch.int32, device=self.device
@@ -218,6 +247,7 @@ class ManifoldAttnBackend(AttentionBackend):
         )
         self._evict_meta_cpu = torch.zeros((_MAX_EVICT_FLUSH, 5), dtype=torch.int32)
         self._layer_tail_pools: list[PagedTailPool] = []
+        self._layers: list[Any] = []
         self._cg_max_bs: int = 0
         self.forward_metadata: ManifoldForwardMetadata | None = None
 
@@ -326,6 +356,7 @@ class ManifoldAttnBackend(AttentionBackend):
             layer._mkv_tail_v = None
             layer._mkv_tail_owner_blk = None
             layer._mkv_tail_valid_sub = None
+        self._layers.append(layer)
         layer._mkv_initialized = True
 
     def _ensure_sink_map(
@@ -348,14 +379,26 @@ class ManifoldAttnBackend(AttentionBackend):
         v_sinks: torch.Tensor,
         num_pages: int,
         already_rotated: bool = False,
+        sink_start: int = 0,
     ) -> None:
-        if getattr(layer, "sinks", None) is not None or k_sinks.shape[0] == 0:
+        if (
+            getattr(layer, "sinks", None) is not None
+            or k_sinks.shape[0] == 0
+            or phys_blk0 < 0
+            or phys_blk0 >= num_pages
+            or sink_start < 0
+            or sink_start >= NUM_EXACT_SINKS
+        ):
             return
         self._ensure_sink_map(layer, num_pages, k_sinks.device)
         b2s = layer._mkv_blk_to_sink
+        if b2s is None or phys_blk0 >= b2s.shape[0]:
+            return
         b2s_cpu: dict[int, int] = layer._mkv_blk_to_sink_cpu
         s_slot = b2s_cpu.get(phys_blk0, -1)
         if s_slot < 0:
+            if sink_start > 0:
+                return
             n_sink = int(layer._mkv_sink_slots)
             s_slot = layer._mkv_sink_cursor
             layer._mkv_sink_cursor = (s_slot + 1) % n_sink
@@ -366,17 +409,112 @@ class ManifoldAttnBackend(AttentionBackend):
             layer._mkv_sink_owner[s_slot] = phys_blk0
             b2s[phys_blk0] = s_slot
             b2s_cpu[phys_blk0] = s_slot
-        ns = min(NUM_EXACT_SINKS, k_sinks.shape[0])
+        ns = min(NUM_EXACT_SINKS - sink_start, k_sinks.shape[0])
+        if sink_start == 0 and ns < NUM_EXACT_SINKS:
+            layer._mkv_sink_k[s_slot, ns:].zero_()
+            layer._mkv_sink_v[s_slot, ns:].zero_()
         if already_rotated:
-            layer._mkv_sink_k[s_slot, :ns].copy_(k_sinks[:ns].to(torch.bfloat16))
-            layer._mkv_sink_v[s_slot, :ns].copy_(v_sinks[:ns].to(torch.bfloat16))
+            layer._mkv_sink_k[s_slot, sink_start : sink_start + ns].copy_(
+                k_sinks[:ns].to(torch.bfloat16)
+            )
+            layer._mkv_sink_v[s_slot, sink_start : sink_start + ns].copy_(
+                v_sinks[:ns].to(torch.bfloat16)
+            )
         else:
             k_rot = torch.matmul(k_sinks[:ns].float(), layer._mkv_R_k).to(
                 torch.bfloat16
             )
             v_rot = torch.matmul(v_sinks[:ns].float(), layer._mkv_R).to(torch.bfloat16)
-            layer._mkv_sink_k[s_slot, :ns].copy_(k_rot)
-            layer._mkv_sink_v[s_slot, :ns].copy_(v_rot)
+            layer._mkv_sink_k[s_slot, sink_start : sink_start + ns].copy_(k_rot)
+            layer._mkv_sink_v[s_slot, sink_start : sink_start + ns].copy_(v_rot)
+
+    def _reseed_decode_tail_slot(
+        self,
+        phys_blk: int,
+        slot: int,
+        sub_idx: int,
+        sub_in_blk: int,
+        off: int,
+    ) -> None:
+        """Repopulate a freshly assigned mid-subblock tail slot from kv_cache.
+
+        Prevents silent token drops in ``_manifold_tail_append_kernel`` when a
+        decode request resumes mid-subblock (``off > 0``) after its previous tail
+        slot was evicted during a prefill burst or preemption.
+        """
+        if phys_blk < 0 or slot < 0 or off <= 0 or off >= _TAIL_SUB_BLK:
+            return
+        if not self._layers:
+            return
+        bt_row = torch.tensor([phys_blk], device=self.device, dtype=torch.int32)
+        kv_len_local = sub_in_blk * _TAIL_SUB_BLK + off
+        t0 = sub_in_blk * _TAIL_SUB_BLK
+        for layer in self._layers:
+            pool: PagedTailPool | None = getattr(layer, "_mkv_tail_pool", None)
+            if pool is None or slot >= pool.max_slots:
+                continue
+            pool.ensure_slots(slot + 1)
+            if slot >= pool.allocated_slots:
+                continue
+            kv_cache = self._get_kv_buffer(layer.layer_id)
+            if phys_blk >= kv_cache.shape[0]:
+                continue
+            D = int(layer.qk_head_dim)
+            Hk = int(layer.tp_k_head_num)
+            preset = layer._mkv_preset
+            sinks = getattr(layer, "sinks", None)
+            use_exact_sinks = sub_idx == 0 and sinks is None
+            sink_k = layer._mkv_sink_k if use_exact_sinks else None
+            sink_v = layer._mkv_sink_v if use_exact_sinks else None
+            blk_to_sink = layer._mkv_blk_to_sink if use_exact_sinks else None
+            k_tmp, v_tmp = _get_scratch_kv(self.device, kv_len_local, Hk, D)
+            on_gpu = kv_cache.is_cuda or getattr(kv_cache, "is_xpu", False)
+            if (
+                _HAVE_MANIFOLD_TRITON
+                and on_gpu
+                and (D & (D - 1)) == 0
+                and preset.k_bits == preset.v_bits
+                and (self.page_size % 16 == 0)
+            ):
+                s_slot = (
+                    layer._mkv_blk_to_sink_cpu.get(phys_blk, -1)
+                    if use_exact_sinks
+                    else -1
+                )
+                manifold_unpack_paged_to_bf16(
+                    kv_cache=kv_cache,
+                    block_table_row=bt_row,
+                    kv_len=kv_len_local,
+                    head_dim=D,
+                    preset=preset,
+                    k_out=k_tmp,
+                    v_out=v_tmp,
+                    sink_k=sink_k,
+                    sink_v=sink_v,
+                    blk_to_sink=blk_to_sink,
+                    sink_slot=s_slot,
+                )
+            else:
+                ks_p, vs_p = manifold_dequant_kv(
+                    kv_cache,
+                    bt_row.unsqueeze(0),
+                    torch.tensor([kv_len_local], device=self.device, dtype=torch.int32),
+                    D,
+                    layer._mkv_R,
+                    preset,
+                    out_dtype=torch.bfloat16,
+                    sink_k=sink_k,
+                    sink_v=sink_v,
+                    blk_to_sink=blk_to_sink,
+                    rotated_space=True,
+                )
+                k_tmp.copy_(ks_p[0])
+                v_tmp.copy_(vs_p[0])
+            tk_slot, tv_slot = pool.slot_views(slot)
+            tk_slot[:off].copy_(k_tmp[t0:kv_len_local])
+            tv_slot[:off].copy_(v_tmp[t0:kv_len_local])
+            layer._mkv_tail_owner_blk[slot] = phys_blk
+            layer._mkv_tail_valid_sub[slot] = sub_idx
 
     def _build_page_table(
         self,
@@ -400,6 +538,10 @@ class ManifoldAttnBackend(AttentionBackend):
         self._block_table_buf[:bs, :n_pages].copy_(pages)
         return self._block_table_buf[:bs, :n_pages]
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return True
+
     def get_cuda_graph_seq_len_fill_value(self) -> int:
         return 1
 
@@ -415,12 +557,19 @@ class ManifoldAttnBackend(AttentionBackend):
             self._tail_slot_ids_buf = torch.zeros(
                 (max_bs + 16,), dtype=torch.int32, device=self.device
             )
-        if max_bs + 4 > self._tail_slots:
-            self._tail_slots = max_bs + 4
+        pool_cap = (
+            min(p.max_slots for p in self._layer_tail_pools)
+            if self._layer_tail_pools
+            else _MAX_TAIL_SLOTS
+        )
+        desired_slots = min(max_bs + 4, _MAX_TAIL_SLOTS, pool_cap)
+        if desired_slots > self._tail_slots:
+            self._tail_slots = desired_slots
             self._tail_alloc = _TailSlotAllocator(self._tail_slots)
         self._block_table_buf[:max_bs].zero_()
+        ar = torch.arange(max_bs, dtype=torch.int32, device=self.device)
         self._tail_slot_ids_buf[:max_bs].copy_(
-            torch.arange(max_bs, dtype=torch.int32, device=self.device)
+            torch.where(ar < self._tail_slots, ar, torch.full_like(ar, -1))
         )
         self._evict_meta_buf.fill_(-1)
         needed = min(self._tail_slots, max_bs + 4)
@@ -438,17 +587,27 @@ class ManifoldAttnBackend(AttentionBackend):
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
         bs = forward_batch.batch_size
+        if not in_capture and bs > self._block_table_buf.shape[0]:
+            self._block_table_buf = torch.zeros(
+                (bs + 16, self.max_pages), dtype=torch.int32, device=self.device
+            )
+            self._seq_lens_buf = torch.zeros(
+                (bs + 16,), dtype=torch.int32, device=self.device
+            )
+            self._tail_slot_ids_buf = torch.zeros(
+                (bs + 16,), dtype=torch.int32, device=self.device
+            )
         seq_lens = forward_batch.seq_lens.to(torch.int32)
-        self._seq_lens_buf[:bs].copy_(seq_lens)
-        seq_lens_view = self._seq_lens_buf[:bs]
-
         is_decode = forward_batch.forward_mode.is_decode_or_idle()
         if in_capture:
+            self._seq_lens_buf[:bs].copy_(seq_lens)
+            seq_lens_view = self._seq_lens_buf[:bs]
             max_seq_len = self.max_context_len
             self._block_table_buf[:bs, : self.max_pages].zero_()
             block_table = self._block_table_buf[:bs, : self.max_pages]
+            ar = torch.arange(bs, dtype=torch.int32, device=self.device)
             self._tail_slot_ids_buf[:bs].copy_(
-                torch.arange(bs, dtype=torch.int32, device=self.device)
+                torch.where(ar < self._tail_slots, ar, torch.full_like(ar, -1))
             )
             tail_slot_ids = self._tail_slot_ids_buf[:bs]
             self._evict_meta_buf.fill_(-1)
@@ -466,11 +625,46 @@ class ManifoldAttnBackend(AttentionBackend):
             )
             return
 
-        seq_lens_cpu = seq_lens.tolist()
-        max_seq_len = max(seq_lens_cpu) if seq_lens_cpu else 1
-        block_table = self._build_page_table(
-            forward_batch.req_pool_indices, seq_lens_view, max_seq_len
+        # Zero out CUDA-graph padded rows and IDLE replays so they never alias
+        # req_pool_indices[0] and overwrite request 0's exact sinks or tail ring.
+        num_padding = int(getattr(forward_batch, "num_padding", 0) or 0)
+        actual_mode = getattr(
+            forward_batch, "actual_forward_mode", forward_batch.forward_mode
         )
+        raw_bs = 0 if actual_mode.is_idle() else max(0, min(bs, bs - num_padding))
+        if raw_bs > 0:
+            self._seq_lens_buf[:raw_bs].copy_(seq_lens[:raw_bs])
+        if raw_bs < bs:
+            self._seq_lens_buf[raw_bs:bs].zero_()
+        seq_lens_view = self._seq_lens_buf[:bs]
+
+        seq_lens_cpu = (seq_lens[:raw_bs].tolist() if raw_bs > 0 else []) + [0] * (
+            bs - raw_bs
+        )
+        max_seq_len = max(seq_lens_cpu) if seq_lens_cpu else 1
+        max_seq_len = max(1, max_seq_len)
+        if raw_bs > 0:
+            block_table_real = self._build_page_table(
+                forward_batch.req_pool_indices[:raw_bs],
+                self._seq_lens_buf[:raw_bs],
+                max_seq_len,
+            )
+            n_pages = block_table_real.shape[1]
+            if raw_bs < bs:
+                self._block_table_buf[raw_bs:bs, :n_pages].zero_()
+            block_table = self._block_table_buf[:bs, :n_pages]
+        else:
+            self._block_table_buf[:bs, :1].zero_()
+            block_table = self._block_table_buf[:bs, :1]
+
+        extend_seq_lens_cpu: list[int] | None = None
+        extend_prefix_lens_cpu: list[int] | None = None
+        extend_contig_sub_ids: torch.Tensor | None = None
+        if not is_decode:
+            if getattr(forward_batch, "extend_seq_lens", None) is not None:
+                extend_seq_lens_cpu = forward_batch.extend_seq_lens.tolist()
+            if getattr(forward_batch, "extend_prefix_lens", None) is not None:
+                extend_prefix_lens_cpu = forward_batch.extend_prefix_lens.tolist()
 
         tail_slot_ids: torch.Tensor | None = None
         tail_slot_ids_cpu: list[int] | None = None
@@ -499,6 +693,22 @@ class ManifoldAttnBackend(AttentionBackend):
                     cur_sidxs.append(pos_last // 64)
                     cur_vlens.append(sl & 63)
 
+            prefix_tail_blks: set[int] = set()
+            if (
+                not is_decode
+                and extend_prefix_lens_cpu is not None
+                and extend_seq_lens_cpu is not None
+            ):
+                for r, (pl, ql) in enumerate(
+                    zip(extend_prefix_lens_cpu, extend_seq_lens_cpu)
+                ):
+                    if ql > 0 and pl > 0 and (pl & 63) != 0 and r < bt_cpu.shape[0]:
+                        c_col = (pl - 1) // self.page_size
+                        if c_col < bt_cpu.shape[1]:
+                            c_pb = int(bt_cpu[r, c_col].item())
+                            if c_pb >= 0:
+                                prefix_tail_blks.add(c_pb)
+
             overwritten: set[int] = set()
             if not is_decode and forward_batch.out_cache_loc is not None:
                 oc = forward_batch.out_cache_loc
@@ -508,17 +718,29 @@ class ManifoldAttnBackend(AttentionBackend):
                         .unique()
                         .tolist()
                     )
+                    if prefix_tail_blks:
+                        overwritten.difference_update(prefix_tail_blks)
 
+            had_live_tail = (
+                {
+                    pb
+                    for pb in cur_blks
+                    if pb >= 0 and pb in self._tail_alloc.blk_to_slot
+                }
+                if is_decode
+                else set()
+            )
             slot_ids_list, evicts = self._tail_alloc.assign_and_collect_evicts(
                 cur_blks,
                 cur_sibs,
                 cur_sidxs,
                 cur_vlens,
                 overwritten_blks=overwritten,
+                extra_protected=prefix_tail_blks,
             )
             tail_slot_ids_cpu = slot_ids_list
             self._tail_slot_ids_buf[:bs].copy_(
-                torch.tensor(slot_ids_list, dtype=torch.int32), non_blocking=True
+                torch.tensor(slot_ids_list, dtype=torch.int32), non_blocking=False
             )
             tail_slot_ids = self._tail_slot_ids_buf[:bs]
 
@@ -533,18 +755,44 @@ class ManifoldAttnBackend(AttentionBackend):
             if needed_slots > 0:
                 for layer_pool in self._layer_tail_pools:
                     layer_pool.ensure_slots(needed_slots)
-            self._evict_meta_buf.copy_(self._evict_meta_cpu, non_blocking=True)
+            self._evict_meta_buf.copy_(self._evict_meta_cpu, non_blocking=False)
 
-        extend_seq_lens_cpu: list[int] | None = None
-        extend_prefix_lens_cpu: list[int] | None = None
-        extend_contig_sub_ids: torch.Tensor | None = None
+            if is_decode:
+                reseed_items: list[tuple[int, int, int, int, int]] = []
+                for i in range(raw_bs):
+                    sl = seq_lens_cpu[i]
+                    pb = cur_blks[i]
+                    slot = slot_ids_list[i]
+                    if sl > 0 and pb >= 0 and slot >= 0 and pb not in had_live_tail:
+                        off = (sl - 1) & 63
+                        if off > 0:
+                            reseed_items.append(
+                                (pb, slot, cur_sidxs[i], cur_sibs[i], off)
+                            )
+                if reseed_items:
+                    # Flush any pending partial evictions before overwriting tail
+                    # slots during reseed so an evicted owner's tokens are never lost.
+                    if has_pending_evicts:
+                        for layer in self._layers:
+                            if getattr(layer, "_mkv_tail_k", None) is not None:
+                                manifold_tail_flush_evicted(
+                                    kv_cache=self._get_kv_buffer(layer.layer_id),
+                                    evict_meta=self._evict_meta_buf,
+                                    tail_k=layer._mkv_tail_k,
+                                    tail_v=layer._mkv_tail_v,
+                                    tail_owner_blk=layer._mkv_tail_owner_blk,
+                                    tail_valid_sub=layer._mkv_tail_valid_sub,
+                                    preset=layer._mkv_preset,
+                                    head_dim=int(layer.qk_head_dim),
+                                )
+                        self._evict_meta_buf.fill_(-1)
+                        has_pending_evicts = False
+                    for pb, slot, sidx, sib, off in reseed_items:
+                        self._reseed_decode_tail_slot(pb, slot, sidx, sib, off)
+
         if not is_decode:
-            if getattr(forward_batch, "extend_seq_lens", None) is not None:
-                extend_seq_lens_cpu = forward_batch.extend_seq_lens.tolist()
-            if getattr(forward_batch, "extend_prefix_lens", None) is not None:
-                extend_prefix_lens_cpu = forward_batch.extend_prefix_lens.tolist()
             oc = forward_batch.out_cache_loc
-            sub_blk = min(self.page_size, _TAIL_SUB_BLK)
+            sub_blk = dc_subblock_size(self.page_size)
             if (
                 oc is not None
                 and sub_blk > 0
@@ -592,6 +840,7 @@ class ManifoldAttnBackend(AttentionBackend):
         extend_seq_lens: list[int],
         k_rot_all: torch.Tensor | None = None,
         v_rot_all: torch.Tensor | None = None,
+        prefix_tail_seeds: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> None:
         pool: PagedTailPool | None = getattr(layer, "_mkv_tail_pool", None)
         if pool is None or self.page_size < _TAIL_SUB_BLK:
@@ -611,6 +860,7 @@ class ManifoldAttnBackend(AttentionBackend):
             if q_len <= 0:
                 continue
             kv_len = prefix_len + q_len
+            flushed_prefix_blk = -1
             if prefix_len > 0 and (prefix_len & 63) != 0:
                 c_sub = (prefix_len - 1) // 64
                 c_rem = prefix_len & 63
@@ -625,6 +875,7 @@ class ManifoldAttnBackend(AttentionBackend):
                 c_slot = self._tail_alloc.lookup(c_phys_blk)
                 if (
                     0 <= c_slot < n_tail
+                    and c_slot < pool.allocated_slots
                     and int(layer._mkv_tail_owner_blk[c_slot].item()) == c_phys_blk
                     and int(layer._mkv_tail_valid_sub[c_slot].item()) == c_sub
                 ):
@@ -656,11 +907,13 @@ class ManifoldAttnBackend(AttentionBackend):
                             tail_slot_id=c_slot,
                             head_dim=int(layer.qk_head_dim),
                         )
+                        flushed_prefix_blk = c_phys_blk
                     else:
                         continue
 
             rem = kv_len & 63
-            if rem > 0 and q_len >= rem:
+            t_phys_blk = -1
+            if rem > 0:
                 t_sub = (kv_len - 1) // 64
                 t_col = (kv_len - 1) // self.page_size
                 t_phys_blk = int(
@@ -676,22 +929,49 @@ class ManifoldAttnBackend(AttentionBackend):
                     t_slot = int(meta.tail_slot_ids[r].item())
                 else:
                     t_slot = self._tail_alloc.lookup(t_phys_blk)
-                if 0 <= t_slot < n_tail:
-                    if k_rot_all is not None and v_rot_all is not None:
-                        k_tail = k_rot_all[e - rem : e].to(torch.bfloat16)
-                        v_tail = v_rot_all[e - rem : e].to(torch.bfloat16)
-                    else:
-                        k_tail = torch.matmul(k_3d[e - rem : e].float(), R_k).to(
-                            torch.bfloat16
-                        )
-                        v_tail = torch.matmul(v_3d[e - rem : e].float(), R).to(
-                            torch.bfloat16
-                        )
-                    tk_slot, tv_slot = pool.slot_views(t_slot)
-                    tk_slot[:rem].copy_(k_tail)
-                    tv_slot[:rem].copy_(v_tail)
-                    layer._mkv_tail_owner_blk[t_slot] = t_phys_blk
-                    layer._mkv_tail_valid_sub[t_slot] = t_sub
+                if 0 <= t_slot < n_tail and t_slot < pool.allocated_slots:
+                    if q_len >= rem:
+                        if k_rot_all is not None and v_rot_all is not None:
+                            k_tail = k_rot_all[e - rem : e].to(torch.bfloat16)
+                            v_tail = v_rot_all[e - rem : e].to(torch.bfloat16)
+                        else:
+                            k_tail = torch.matmul(k_3d[e - rem : e].float(), R_k).to(
+                                torch.bfloat16
+                            )
+                            v_tail = torch.matmul(v_3d[e - rem : e].float(), R).to(
+                                torch.bfloat16
+                            )
+                        tk_slot, tv_slot = pool.slot_views(t_slot)
+                        tk_slot[:rem].copy_(k_tail)
+                        tv_slot[:rem].copy_(v_tail)
+                        layer._mkv_tail_owner_blk[t_slot] = t_phys_blk
+                        layer._mkv_tail_valid_sub[t_slot] = t_sub
+                    elif prefix_tail_seeds is not None and r in prefix_tail_seeds:
+                        # Continuation / radix-cache hit whose prior partial tail
+                        # slot was evicted: seed [0:c_rem] from unpacked prefix and
+                        # [c_rem:rem] from current chunk so decode never drops tokens.
+                        k_seed, v_seed = prefix_tail_seeds[r]
+                        c_rem = int(k_seed.shape[0])
+                        if c_rem + q_len == rem:
+                            if k_rot_all is not None and v_rot_all is not None:
+                                k_cur = k_rot_all[s:e].to(torch.bfloat16)
+                                v_cur = v_rot_all[s:e].to(torch.bfloat16)
+                            else:
+                                k_cur = torch.matmul(k_3d[s:e].float(), R_k).to(
+                                    torch.bfloat16
+                                )
+                                v_cur = torch.matmul(v_3d[s:e].float(), R).to(
+                                    torch.bfloat16
+                                )
+                            tk_slot, tv_slot = pool.slot_views(t_slot)
+                            tk_slot[:c_rem].copy_(k_seed)
+                            tv_slot[:c_rem].copy_(v_seed)
+                            tk_slot[c_rem:rem].copy_(k_cur)
+                            tv_slot[c_rem:rem].copy_(v_cur)
+                            layer._mkv_tail_owner_blk[t_slot] = t_phys_blk
+                            layer._mkv_tail_valid_sub[t_slot] = t_sub
+            if flushed_prefix_blk >= 0 and flushed_prefix_blk != t_phys_blk:
+                self._tail_alloc.blk_state.pop(flushed_prefix_blk, None)
 
     def forward_extend(
         self,
@@ -776,14 +1056,14 @@ class ManifoldAttnBackend(AttentionBackend):
 
         num_pages = kv_cache.shape[0]
 
-        # Save exact BF16 sinks (positions 0..3) for first-chunk requests
-        if sinks is None:
+        # Save exact BF16 sinks (positions 0..3) for requests covering positions < 4
+        if save_kv_cache and sinks is None:
             offset = 0
             for r, (prefix_len, q_len) in enumerate(
                 zip(extend_prefix_lens, extend_seq_lens)
             ):
-                if q_len > 0 and prefix_len == 0:
-                    ns = min(NUM_EXACT_SINKS, q_len)
+                if q_len > 0 and prefix_len < NUM_EXACT_SINKS:
+                    ns = min(NUM_EXACT_SINKS - prefix_len, q_len)
                     blk0 = int(
                         (
                             bt_cpu[r, 0]
@@ -799,6 +1079,7 @@ class ManifoldAttnBackend(AttentionBackend):
                             v_rot_cur[offset : offset + ns],
                             num_pages,
                             already_rotated=True,
+                            sink_start=prefix_len,
                         )
                     else:
                         self._save_exact_sinks(
@@ -807,6 +1088,7 @@ class ManifoldAttnBackend(AttentionBackend):
                             k_3d[offset : offset + ns],
                             v_3d[offset : offset + ns],
                             num_pages,
+                            sink_start=prefix_len,
                         )
                 offset += q_len
 
@@ -828,14 +1110,17 @@ class ManifoldAttnBackend(AttentionBackend):
         blk_to_sink = layer._mkv_blk_to_sink
         b2s_cpu: dict[int, int] = layer._mkv_blk_to_sink_cpu
         can_fa2_split = (
-            q.is_cuda
+            _supports_fa2(q.device)
             and causal
             and sw is None
             and q.dtype in (torch.bfloat16, torch.float16)
             and D <= 256
             and (D % 8 == 0)
-            and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
         )
+        sdpa_dtype = (
+            q.dtype if q.dtype in (torch.float16, torch.bfloat16) else torch.bfloat16
+        )
+        prefix_tail_seeds: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
         offset = 0
         for r, (prefix_len, q_len) in enumerate(
@@ -860,7 +1145,14 @@ class ManifoldAttnBackend(AttentionBackend):
                     .transpose(0, 1)
                     .to(q.dtype)
                 )
-            elif can_triton and causal and q_len <= 16 and prefix_len > 0:
+            elif (
+                can_triton
+                and causal
+                and save_kv_cache
+                and q_len <= 16
+                and prefix_len > 0
+                and (prefix_len & 63) == 0
+            ):
                 out_r = manifold_paged_verify_attention(
                     query=q_3d[s:e],
                     kv_cache=kv_cache,
@@ -940,15 +1232,16 @@ class ManifoldAttnBackend(AttentionBackend):
                             ).item()
                         )
                         c_slot = self._tail_alloc.lookup(c_phys_blk)
+                        t_start = c_sub * 64
                         if (
                             0 <= c_slot < pool.max_slots
+                            and c_slot < pool.allocated_slots
                             and int(layer._mkv_tail_owner_blk[c_slot].item())
                             == c_phys_blk
                             and int(layer._mkv_tail_valid_sub[c_slot].item()) == c_sub
                         ):
                             c0 = 4 if (c_sub == 0 and sinks is None) else 0
                             if c_rem > c0:
-                                t_start = c_sub * 64
                                 tk_slot, tv_slot = pool.slot_views(c_slot)
                                 k_rot[t_start + c0 : prefix_len].copy_(
                                     tk_slot[c0:c_rem]
@@ -956,11 +1249,16 @@ class ManifoldAttnBackend(AttentionBackend):
                                 v_rot[t_start + c0 : prefix_len].copy_(
                                     tv_slot[c0:c_rem]
                                 )
+                        elif save_kv_cache and (kv_len & 63) > 0 and q_len < (kv_len & 63):
+                            prefix_tail_seeds[r] = (
+                                k_rot[t_start:prefix_len].clone(),
+                                v_rot[t_start:prefix_len].clone(),
+                            )
 
                 if use_lowp:
                     q_rot = torch.matmul(q_3d[s:e], R_q_low)
                 else:
-                    q_rot = torch.matmul(q_3d[s:e].float(), R_q).to(torch.bfloat16)
+                    q_rot = torch.matmul(q_3d[s:e].float(), R_q).to(sdpa_dtype)
 
                 if k_rot_cur is not None and v_rot_cur is not None:
                     k_loc = k_rot_cur[s:e]
@@ -969,8 +1267,8 @@ class ManifoldAttnBackend(AttentionBackend):
                     k_loc = torch.matmul(k_3d[s:e], layer._mkv_R_k_low)
                     v_loc = torch.matmul(v_3d[s:e], layer._mkv_R_low)
                 else:
-                    k_loc = torch.matmul(k_3d[s:e].float(), R_k).to(torch.bfloat16)
-                    v_loc = torch.matmul(v_3d[s:e].float(), R).to(torch.bfloat16)
+                    k_loc = torch.matmul(k_3d[s:e].float(), R_k).to(sdpa_dtype)
+                    v_loc = torch.matmul(v_3d[s:e].float(), R).to(sdpa_dtype)
 
                 if can_fa2_split and prefix_len > 0:
                     # 2-stage FA2 (non-causal prefix + causal local) + online-softmax
@@ -990,13 +1288,32 @@ class ManifoldAttnBackend(AttentionBackend):
                     o_loc, lse_loc = torch.ops.aten._scaled_dot_product_flash_attention(
                         q_b, kl_b, vl_b, 0.0, True, scale=layer.scaling
                     )[:2]
-                    w_pre = torch.sigmoid(lse_pre - lse_loc).unsqueeze(-1)
-                    out_rot = (
-                        (o_pre * w_pre + o_loc * (1.0 - w_pre))
-                        .to(q_rot.dtype)
-                        .squeeze(0)
-                        .transpose(0, 1)
-                    )
+                    if sinks is not None:
+                        s_lse = sinks.to(device=q.device, dtype=torch.float32).view(
+                            1, Hq, 1
+                        )
+                        m_all = torch.maximum(torch.maximum(lse_pre, lse_loc), s_lse)
+                        e_pre = torch.exp(lse_pre - m_all)
+                        e_loc = torch.exp(lse_loc - m_all)
+                        e_snk = torch.exp(s_lse - m_all)
+                        inv_z = 1.0 / (e_pre + e_loc + e_snk).clamp_min(1e-30)
+                        out_rot = (
+                            (
+                                o_pre.float() * (e_pre * inv_z).unsqueeze(-1)
+                                + o_loc.float() * (e_loc * inv_z).unsqueeze(-1)
+                            )
+                            .to(q_rot.dtype)
+                            .squeeze(0)
+                            .transpose(0, 1)
+                        )
+                    else:
+                        w_pre = torch.sigmoid(lse_pre - lse_loc).unsqueeze(-1)
+                        out_rot = (
+                            (o_pre * w_pre + o_loc * (1.0 - w_pre))
+                            .to(q_rot.dtype)
+                            .squeeze(0)
+                            .transpose(0, 1)
+                        )
                 else:
                     k_rot[prefix_len:kv_len].copy_(k_loc.to(torch.bfloat16))
                     v_rot[prefix_len:kv_len].copy_(v_loc.to(torch.bfloat16))
@@ -1013,18 +1330,50 @@ class ManifoldAttnBackend(AttentionBackend):
                     )
                     if sw is not None:
                         attn_mask = attn_mask & (k_pos >= q_pos - sw + 1)
-                    out_rot = (
-                        F.scaled_dot_product_attention(
-                            q_rot.to(torch.bfloat16).transpose(0, 1).unsqueeze(0),
-                            k_rot.transpose(0, 1).unsqueeze(0),
-                            v_rot.transpose(0, 1).unsqueeze(0),
-                            attn_mask=attn_mask.unsqueeze(0).unsqueeze(0),
-                            scale=layer.scaling,
-                            enable_gqa=(Hk < Hq),
+                    if sinks is not None:
+                        qf = q_rot.float().transpose(0, 1)  # (Hq, q_len, D)
+                        kf = (
+                            k_rot[:kv_len]
+                            .float()
+                            .transpose(0, 1)
+                            .repeat_interleave(Hq // Hk, dim=0)
                         )
-                        .squeeze(0)
-                        .transpose(0, 1)
-                    )
+                        vf = (
+                            v_rot[:kv_len]
+                            .float()
+                            .transpose(0, 1)
+                            .repeat_interleave(Hq // Hk, dim=0)
+                        )
+                        scores = torch.bmm(qf, kf.transpose(1, 2)) * layer.scaling
+                        scores = scores.masked_fill(~attn_mask.unsqueeze(0), -float("inf"))
+                        sink_col = (
+                            sinks.to(device=q.device, dtype=torch.float32)
+                            .view(Hq, 1, 1)
+                            .expand(Hq, q_len, 1)
+                        )
+                        probs = F.softmax(
+                            torch.cat([scores, sink_col], dim=-1), dim=-1
+                        )[..., :kv_len]
+                        out_rot = torch.bmm(probs, vf).transpose(0, 1).to(sdpa_dtype)
+                    else:
+                        out_rot = (
+                            F.scaled_dot_product_attention(
+                                q_rot.to(sdpa_dtype).transpose(0, 1).unsqueeze(0),
+                                k_rot[:kv_len]
+                                .to(sdpa_dtype)
+                                .transpose(0, 1)
+                                .unsqueeze(0),
+                                v_rot[:kv_len]
+                                .to(sdpa_dtype)
+                                .transpose(0, 1)
+                                .unsqueeze(0),
+                                attn_mask=attn_mask.unsqueeze(0).unsqueeze(0),
+                                scale=layer.scaling,
+                                enable_gqa=(Hk < Hq),
+                            )
+                            .squeeze(0)
+                            .transpose(0, 1)
+                        )
                 if use_lowp:
                     out_r = torch.matmul(out_rot.to(R_T_low.dtype), R_T_low).to(q.dtype)
                 else:
@@ -1042,6 +1391,7 @@ class ManifoldAttnBackend(AttentionBackend):
                 extend_seq_lens,
                 k_rot_all=k_rot_cur,
                 v_rot_all=v_rot_cur,
+                prefix_tail_seeds=prefix_tail_seeds,
             )
         return out.reshape(q.shape)
 

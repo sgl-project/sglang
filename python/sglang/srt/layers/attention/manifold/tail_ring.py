@@ -41,8 +41,9 @@ TAIL_SUB_BLK = 64
 TAIL_CHUNK_SLOTS = 8
 TAIL_CHUNK_SHIFT = 3
 MAX_TAIL_CHUNKS = (
-    64  # Up to 512 concurrent tail slots via 512-byte static uint64 pointer table
+    256  # Up to 2048 concurrent tail slots via 2 KiB static uint64 pointer table
 )
+MAX_TAIL_SLOTS = MAX_TAIL_CHUNKS * TAIL_CHUNK_SLOTS
 # At most 8 BlockPool blocks per 64-tok BF16 tail (2b D=128/256 -> 8; 4b/5b -> 4; hybrid
 # -> 1)
 MAX_BP_TAIL_BLOCKS = 8
@@ -70,7 +71,9 @@ def compute_bp_tail_layout(
     if toks_per_blk <= 0:
         return 0, 0
     k_tail = (TAIL_SUB_BLK + toks_per_blk - 1) // toks_per_blk
-    return min(MAX_BP_TAIL_BLOCKS, k_tail), toks_per_blk
+    if k_tail > MAX_BP_TAIL_BLOCKS:
+        return 0, 0
+    return k_tail, toks_per_blk
 
 
 def bp_tail_write_slice(
@@ -325,6 +328,8 @@ if HAVE_TRITON:
         stride_ts,
         stride_tt,
         stride_th,
+        num_sink_blks,
+        num_sink_slots,
         BLOCK_SIZE: tl.constexpr,
         TAIL_SLOTS: tl.constexpr,
         HEAD_DIM: tl.constexpr,
@@ -354,6 +359,8 @@ if HAVE_TRITON:
         off = pos - sub_idx * 64
         blk_idx = pos // BLOCK_SIZE
         cur_phys_blk = tl.load(block_table_ptr + pid_b * stride_btb + blk_idx)
+        if cur_phys_blk < 0:
+            return
 
         offs_d = tl.arange(0, HEAD_DIM)
         kv = tl.load(k_rot_ptr + pid_b * stride_kb + pid_h * stride_kh + offs_d).to(
@@ -365,11 +372,12 @@ if HAVE_TRITON:
 
         if HAS_EXACT_SINKS and pos < 4:
             blk0 = tl.load(block_table_ptr + pid_b * stride_btb).to(tl.int64)
-            s_slot = tl.load(blk_to_sink_ptr + blk0)
-            if s_slot >= 0:
-                sk_off = s_slot * stride_sks + pos * stride_skt + pid_h * stride_skh
-                tl.store(sink_k_ptr + sk_off + offs_d, kv)
-                tl.store(sink_v_ptr + sk_off + offs_d, vv)
+            if (blk0 >= 0) and (blk0 < num_sink_blks):
+                s_slot = tl.load(blk_to_sink_ptr + blk0)
+                if (s_slot >= 0) and (s_slot < num_sink_slots):
+                    sk_off = s_slot * stride_sks + pos * stride_skt + pid_h * stride_skh
+                    tl.store(sink_k_ptr + sk_off + offs_d, kv)
+                    tl.store(sink_v_ptr + sk_off + offs_d, vv)
 
         if HAS_BP_TAIL:
             tb_i = off // TOKS_PER_BLK
@@ -394,13 +402,15 @@ if HAVE_TRITON:
             t_slot = (cur_phys_blk % TAIL_SLOTS).to(tl.int64)
 
         if HAS_PAGED_TAIL:
+            tk_slab = tl.load(tail_k_ptr + (t_slot >> 3))
+            tv_slab = tl.load(tail_v_ptr + (t_slot >> 3))
+            if (tk_slab == 0) or (tv_slab == 0):
+                return
             tk_slot_base = (
-                tl.load(tail_k_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
-                + (t_slot & 7) * stride_ts
+                tk_slab.to(tl.pointer_type(tl.bfloat16)) + (t_slot & 7) * stride_ts
             )
             tv_slot_base = (
-                tl.load(tail_v_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
-                + (t_slot & 7) * stride_ts
+                tv_slab.to(tl.pointer_type(tl.bfloat16)) + (t_slot & 7) * stride_ts
             )
         else:
             tk_slot_base = tail_k_ptr + t_slot * stride_ts
@@ -509,6 +519,8 @@ if HAVE_TRITON:
             if tl.load(tail_valid_sub_ptr + t_slot) != sub_idx:
                 return
 
+        if phys_blk_i32 < 0:
+            return
         phys_blk = phys_blk_i32.to(tl.int64)
         sub_base = (
             kv_sub_ptr
@@ -521,13 +533,17 @@ if HAVE_TRITON:
         offs_p = tl.arange(0, PACK_D)
         if not HAS_BP_TAIL:
             if HAS_PAGED_TAIL:
+                tk_slab = tl.load(tail_k_ptr + (t_slot >> 3))
+                tv_slab = tl.load(tail_v_ptr + (t_slot >> 3))
+                if (tk_slab == 0) or (tv_slab == 0):
+                    return
                 tk_base_ptr = (
-                    tl.load(tail_k_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
+                    tk_slab.to(tl.pointer_type(tl.bfloat16))
                     + (t_slot & 7) * stride_ts
                     + pid_h * stride_th
                 )
                 tv_base_ptr = (
-                    tl.load(tail_v_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
+                    tv_slab.to(tl.pointer_type(tl.bfloat16))
                     + (t_slot & 7) * stride_ts
                     + pid_h * stride_th
                 )
@@ -887,6 +903,8 @@ if HAVE_TRITON:
             if tl.load(tail_valid_sub_ptr + t_slot) != sub_idx:
                 return
 
+        if phys_blk_i32 < 0:
+            return
         phys_blk = phys_blk_i32.to(tl.int64)
         sub_base = (
             kv_sub_ptr
@@ -899,13 +917,17 @@ if HAVE_TRITON:
         offs_p = tl.arange(0, PACK_D)
         if not HAS_BP_TAIL:
             if HAS_PAGED_TAIL:
+                tk_slab = tl.load(tail_k_ptr + (t_slot >> 3))
+                tv_slab = tl.load(tail_v_ptr + (t_slot >> 3))
+                if (tk_slab == 0) or (tv_slab == 0):
+                    return
                 tk_base_ptr = (
-                    tl.load(tail_k_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
+                    tk_slab.to(tl.pointer_type(tl.bfloat16))
                     + (t_slot & 7) * stride_ts
                     + pid_h * stride_th
                 )
                 tv_base_ptr = (
-                    tl.load(tail_v_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
+                    tv_slab.to(tl.pointer_type(tl.bfloat16))
                     + (t_slot & 7) * stride_ts
                     + pid_h * stride_th
                 )
@@ -1136,6 +1158,8 @@ if HAVE_TRITON:
             if tl.load(tail_valid_sub_ptr + t_slot) != sub_idx:
                 return
 
+        if phys_blk_i32 < 0:
+            return
         phys_blk = phys_blk_i32.to(tl.int64)
         sub_base = (
             kv_sub_ptr
@@ -1150,13 +1174,17 @@ if HAVE_TRITON:
         g = tl.arange(0, N_GRP)
         if not HAS_BP_TAIL:
             if HAS_PAGED_TAIL:
+                tk_slab = tl.load(tail_k_ptr + (t_slot >> 3))
+                tv_slab = tl.load(tail_v_ptr + (t_slot >> 3))
+                if (tk_slab == 0) or (tv_slab == 0):
+                    return
                 tk_base_ptr = (
-                    tl.load(tail_k_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
+                    tk_slab.to(tl.pointer_type(tl.bfloat16))
                     + (t_slot & 7) * stride_ts
                     + pid_h * stride_th
                 )
                 tv_base_ptr = (
-                    tl.load(tail_v_ptr + (t_slot >> 3)).to(tl.pointer_type(tl.bfloat16))
+                    tv_slab.to(tl.pointer_type(tl.bfloat16))
                     + (t_slot & 7) * stride_ts
                     + pid_h * stride_th
                 )
@@ -1734,6 +1762,8 @@ def manifold_tail_update_and_flush(
         t_stride_s,
         t_stride_t,
         t_stride_h,
+        blk_to_sink.shape[0] if (has_exact_sinks and blk_to_sink is not None) else 0,
+        sink_k.shape[0] if (has_exact_sinks and sink_k is not None) else 0,
         BLOCK_SIZE=block_size,
         TAIL_SLOTS=tail_slots,
         HEAD_DIM=D,
