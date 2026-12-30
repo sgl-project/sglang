@@ -1,10 +1,5 @@
-"""Qwen3-MoE's XPU fused QK-norm + RoPE call against the model's unfused path.
-
-Kernel correctness is tested in sgl-kernel-xpu; this guards the sglang side of
-the contract: ``RotaryEmbedding.cos_sin_cache`` (including RoPE scaling baked
-into it) is what ``sgl_kernel.fused_inplace_qknorm_rope`` reads, fed the way
-``Qwen3MoeAttention.apply_qk_norm_rope`` feeds it.
-"""
+"""XPU ``fused_inplace_qknorm_rope`` fed from ``RotaryEmbedding.cos_sin_cache``
+(including baked-in RoPE scaling) against the unfused path."""
 
 import sys
 
@@ -20,16 +15,15 @@ if is_xpu():
     from sgl_kernel import fused_inplace_qknorm_rope
 
     from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.layers.qk_norm import apply_qk_norm
     from sglang.srt.layers.rotary_embedding import get_rope
-    from sglang.srt.models.utils import apply_qk_norm
 
 pytestmark = pytest.mark.skipif(not is_xpu(), reason="XPU required")
 
 DEVICE = "xpu"
 DTYPE = torch.bfloat16
 EPS = 1e-6
-# Same tolerance as kernels/ops/diffusion/test_rope.py: the fused kernel skips
-# the unfused path's bf16 rounding between norm and RoPE.
+# The fused kernel skips the unfused path's bf16 rounding between norm and RoPE.
 ATOL = 8e-2
 RTOL = 1e-2
 YARN_SCALING = {
@@ -51,7 +45,6 @@ def test_qknorm_rope_matches_model_unfused_path(
     is_neox: bool,
     num_tokens: int,
 ) -> None:
-    """The fused call fed from a model's RotaryEmbedding matches its unfused apply_qk_norm + rotary_emb path."""
     num_q_heads, num_kv_heads = 8, 1
     max_position = 131072
     rotary_emb = get_rope(

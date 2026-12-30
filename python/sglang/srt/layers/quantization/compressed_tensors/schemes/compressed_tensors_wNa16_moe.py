@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 import torch
 from compressed_tensors import CompressionFormat
 
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.gpu.quantization.gptq_kernels import (
     gptq_marlin_moe_repack,
 )
@@ -28,7 +27,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs
@@ -48,10 +47,8 @@ __all__ = [
     "NPUCompressedTensorsW4A16Int4DynamicMoE",
 ]
 
-_is_hip = is_hip()
-_is_cuda = is_cuda()
 
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 if _use_aiter:
     pass
@@ -81,6 +78,7 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         quant_config: CompressedTensorsConfig,
         weight_quant: QuantizationArgs,
         num_gpu_experts: int = -1,
+        scheme_format: str | None = None,
     ):
         self.quant_config = quant_config
         # Per-layer scheme already resolved by get_moe_scheme(); reuse it directly
@@ -93,8 +91,14 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         self.actorder = _normalize_actorder(config.actorder)
         self.sym = config.symmetric
 
+        effective_format = scheme_format or self.quant_config.quant_format
+        allowed_formats = (
+            (CompressionFormat.pack_quantized.value,)
+            if scheme_format is not None
+            else (CompressionFormat.pack_quantized.value, "mixed-precision")
+        )
         if not (
-            self.quant_config.quant_format == CompressionFormat.pack_quantized.value
+            effective_format in allowed_formats
             and self.num_bits in WNA16_SUPPORTED_BITS
         ):
             raise ValueError(
@@ -391,9 +395,12 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         )
         replace_tensor("w2_weight_packed", marlin_w2_qweight)
         # Repack scales
+        # w13 K is hidden_size (same formula as w2 below); the packed weight's
+        # shape[2] is the *output* dim and must never be used as size_k here.
         marlin_w13_scales = marlin_moe_permute_scales(
             layer.w13_weight_scale,
-            layer.w13_weight_packed.shape[2],
+            layer.w13_weight_scale.shape[1]
+            * (self.group_size if self.group_size != -1 else self.packed_factor),
             layer.w13_weight_scale.shape[2],
             self.group_size,
         )
@@ -598,8 +605,9 @@ class CompressedTensorsWNA16DeepGemmMoE(CompressedTensorsWNA16MoE):
         quant_config: CompressedTensorsConfig,
         weight_quant: QuantizationArgs,
         num_gpu_experts: int = -1,
+        scheme_format: str | None = None,
     ):
-        super().__init__(quant_config, weight_quant, num_gpu_experts)
+        super().__init__(quant_config, weight_quant, num_gpu_experts, scheme_format)
         # ``get_deep_gemm_quant_info`` forwards only the packed weights and
         # scales -- no zero points, g_idx or sort indices -- so anything but a
         # symmetric, non-act-order checkpoint would quietly compute the wrong

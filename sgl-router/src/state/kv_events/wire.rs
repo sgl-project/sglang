@@ -72,6 +72,8 @@ pub struct BlockStored {
     pub lora_id: Option<i64>,
     pub lora_name: Option<String>,
     pub cache_salt: Option<String>,
+    /// Whether `token_ids` arrived as `[t_i, t_{i+1}]` pairs, i.e. the worker's
+    /// block-hash mode; the index uses it to pick the query hasher.
     pub is_bigram: bool,
     /// Storage tier (`"GPU"`, `"CPU_PINNED"`, `"DISK"`, `"EXTERNAL"`).
     /// Optional in the Python schema (`= None` default), so it may be
@@ -212,6 +214,31 @@ impl<'de> Deserialize<'de> for BoundedI64Vec {
     }
 }
 
+struct TokenScalar(u32);
+
+impl<'de> Deserialize<'de> for TokenScalar {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = TokenScalar;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an integer token id")
+            }
+            // Multimodal pad tokens carry 64-bit content hashes on the wire.
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<TokenScalar, E> {
+                Ok(TokenScalar(v as u32))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<TokenScalar, E> {
+                Ok(TokenScalar(v as u32))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 /// One element of a `token_ids` array. SGLang emits a flat `u32` per token for
 /// unigram pages, but a 2-element `[t_i, t_{i+1}]` array per token for *bigram*
 /// pages (`mem_cache/events.py`, `is_bigram` branch — DeepSeek-V4-class models).
@@ -250,7 +277,7 @@ impl<'de> Deserialize<'de> for TokenCell {
                     Some(h) => Vec::with_capacity(h.min(8)),
                     None => Vec::new(),
                 };
-                while let Some(t) = seq.next_element::<u32>()? {
+                while let Some(TokenScalar(t)) = seq.next_element::<TokenScalar>()? {
                     if ts.len() >= MAX_TOKENS_PER_EVENT {
                         return Err(de::Error::custom(format!(
                             "{PAYLOAD_TOO_LARGE_TAG}:token_ids:{}:{MAX_TOKENS_PER_EVENT}",
@@ -758,6 +785,52 @@ mod tests {
                 assert_eq!(b.parent_block_hash, None);
                 assert_eq!(b.block_size, 2);
                 assert_eq!(b.token_ids, vec![10, 20, 20, 30]);
+                assert!(b.is_bigram);
+            }
+            other => panic!("expected BlockStored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_block_stored_with_wide_multimodal_bigram_token_ids() {
+        let wide_pos: i64 = 3_460_923_499_596_966_237;
+        let wide_neg: i64 = -2_198_451_007_331_845_129;
+        let mut event = Vec::new();
+        write_event_map(
+            &mut event,
+            "BlockStored",
+            block_stored_field_count(Some("GPU"), &[]),
+        );
+        write_block_stored_fields(
+            &mut event,
+            &[222_i64],
+            None,
+            |buf| {
+                mp::write_array_len(buf, 2).unwrap();
+                mp::write_array_len(buf, 2).unwrap();
+                mp::write_uint(buf, 10).unwrap();
+                mp::write_sint(buf, wide_pos).unwrap();
+                mp::write_array_len(buf, 2).unwrap();
+                mp::write_uint(buf, wide_pos as u64).unwrap();
+                mp::write_sint(buf, wide_neg).unwrap();
+            },
+            2,
+            None,
+            Some("GPU"),
+            &[],
+        );
+        let bytes = build_batch_bytes(2.0, &[event], Some(0), true);
+
+        let batch = decode_event_batch(&bytes).expect("decode wide multimodal bigram token_ids");
+        assert_eq!(batch.events.len(), 1);
+        match &batch.events[0] {
+            KvCacheEvent::BlockStored(b) => {
+                assert_eq!(b.block_hashes, vec![222]);
+                assert_eq!(
+                    b.token_ids,
+                    vec![10, wide_pos as u32, wide_pos as u32, wide_neg as u32]
+                );
+                assert!(b.is_bigram);
             }
             other => panic!("expected BlockStored, got {other:?}"),
         }
@@ -784,6 +857,7 @@ mod tests {
                 assert_eq!(b.block_hashes, vec![1234567890123_i64, -987654321_i64]);
                 assert_eq!(b.parent_block_hash, Some(42));
                 assert_eq!(b.token_ids, vec![10, 20, 30, 40]);
+                assert!(!b.is_bigram);
                 assert_eq!(b.block_size, 4);
                 assert_eq!(b.lora_id, Some(7));
                 assert_eq!(b.medium.as_deref(), Some("GPU"));

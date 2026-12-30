@@ -17,12 +17,13 @@ A request that already holds its req_to_token row passes its prefix as an int32
 view of that row marked in place. The writer (the Triton kernel, or the
 per-request fallback) leaves that prefix as it is and writes only the extend
 tokens. Row contents, returned indices and paged `last_loc` must equal the
-copy-based path."""
+copy-based path. A step that fails after the token take gives the taken slots back."""
 
 import unittest
 from array import array
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -35,27 +36,48 @@ from sglang.srt.mem_cache.allocation import (
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import get_context
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.srt.utils import get_device
+from sglang.srt.utils.device import get_device_module
+from sglang.test.ci.ci_register import (
+    register_cpu_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+register_xpu_ci(est_time=35, suite="extra-test-1-gpu-xpu")
 
-_HAS_CUDA = torch.cuda.is_available()
+# Devices whose Triton writer these cases cover; the CPU cases run without one.
+_ACCEL_DEVICES = ("cuda", "xpu")
+
+
+def _accelerator():
+    # get_device() raises when the host has no accelerator.
+    try:
+        device = get_device()
+    except RuntimeError:
+        return None
+    return device if device in _ACCEL_DEVICES else None
+
+
+_ACCEL = _accelerator()
+_HAS_ACCEL = _ACCEL is not None
 # (device, attention backend): torch_native takes the per-request fallback
 # writer, triton the kernel.
 _WRITERS = [("cpu", "torch_native")] + (
-    [("cuda", "torch_native"), ("cuda", "triton")] if _HAS_CUDA else []
+    [(_ACCEL, "torch_native"), (_ACCEL, "triton")] if _HAS_ACCEL else []
 )
 _UNSET = -7  # every req_to_token slot no test writes
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+@unittest.skipUnless(_HAS_ACCEL, "needs a CUDA or XPU device")
 class TestWriteReqToTokenInPlacePrefix(CustomTestCase):
     def test_null_prefix_pointer_keeps_row_and_writes_extend(self):
         from sglang.kernels.ops.memory.common import write_req_to_token_pool_triton
 
-        device = "cuda"
+        device = _ACCEL
         max_context = 4096
         req_to_token = torch.full(
             (4, max_context), -7, dtype=torch.int32, device=device
@@ -85,7 +107,7 @@ class TestWriteReqToTokenInPlacePrefix(CustomTestCase):
             out_cache_loc,
             req_to_token.shape[1],
         )
-        torch.cuda.synchronize()
+        get_device_module().synchronize()
 
         expected = torch.full_like(req_to_token, -7)
         expected[2, :3000] = held_prefix
@@ -304,7 +326,7 @@ class TestAllocForExtendHeldPrefix(CustomTestCase):
 
 class TestPrefixLastLocs(CustomTestCase):
     def test_matches_copy_based_including_empty_held_prefix(self):
-        for device in ["cpu"] + (["cuda"] if _HAS_CUDA else []):
+        for device in ["cpu"] + ([_ACCEL] if _HAS_ACCEL else []):
             with self.subTest(device=device):
                 pool = _pool(device)
                 held = _held_req(pool, 1, [10, 11, 12, 13, 14, 15])
@@ -336,7 +358,7 @@ class TestPrefixLastLocs(CustomTestCase):
     def test_all_held_batch_is_int64(self):
         # With no tree or empty entry, torch.cat would not promote an int32
         # tail read off req_to_token.
-        for device in ["cpu"] + (["cuda"] if _HAS_CUDA else []):
+        for device in ["cpu"] + ([_ACCEL] if _HAS_ACCEL else []):
             with self.subTest(device=device):
                 pool = _pool(device)
                 reqs = [_held_req(pool, 1, [10, 11]), _held_req(pool, 2, [40])]
@@ -376,7 +398,7 @@ class TestPrefixLastLocsHeldCounts(CustomTestCase):
         return reqs
 
     def test_last_loc_matches_copy_based(self):
-        for device in ["cpu"] + (["cuda"] if _HAS_CUDA else []):
+        for device in ["cpu"] + ([_ACCEL] if _HAS_ACCEL else []):
             for num_held in self._COUNTS:
                 for with_new in (False, True):
                     with self.subTest(
@@ -502,11 +524,11 @@ class TestWriteCacheIndicesInPlace(CustomTestCase):
                             pool, [1, 2], [1, 1], [1, 1], [tree], [False, False]
                         )
 
-    @unittest.skipUnless(_HAS_CUDA, "needs CUDA")
+    @unittest.skipUnless(_HAS_ACCEL, "needs a CUDA or XPU device")
     def test_kernel_rejects_int32_prefix_to_copy(self):
         with _attention_backend("triton"):
-            pool = _pool("cuda")
-            int32_prefix = torch.tensor([20, 21], dtype=torch.int32, device="cuda")
+            pool = _pool(_ACCEL)
+            int32_prefix = torch.tensor([20, 21], dtype=torch.int32, device=_ACCEL)
             with self.assertRaisesRegex(TypeError, "must be int64"):
                 self._write(pool, [1], [2], [1], [int32_prefix], [False])
             self.assertTrue(bool((pool.req_to_token == _UNSET).all()))
@@ -524,6 +546,53 @@ class TestGetExtendIds(CustomTestCase):
             self.assertEqual(
                 Req.get_extend_ids(req), Req.get_fill_ids(req)[prefix_len:]
             )
+
+
+class _RecordingAllocator(_FakeAllocator):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.freed = []
+
+    def free(self, ids):
+        self.freed.append(ids.clone())
+
+
+class TestAllocForExtendFailureReturnsSlots(CustomTestCase):
+    """A step of `alloc_for_extend` that fails after the token take, before the row
+    lengths record the slots, gives every taken slot back before the error surfaces;
+    a caller that recovers (the PP chunk-size probe) would leak them otherwise."""
+
+    def test_failure_after_the_take_frees_the_taken_slots(self):
+        for step in ("write_cache_indices", "alloc_aux_to_lengths"):
+            for page_size in (1, 4):
+                with (
+                    self.subTest(step=step, page_size=page_size),
+                    _attention_backend("torch_native"),
+                ):
+                    pool = _pool("cpu")
+                    reqs = [
+                        _new_req("new", [], "cpu"),
+                        _new_req("tree", [20, 21], "cpu"),
+                    ]
+                    allocator = _RecordingAllocator(
+                        "cpu", base=700, page_size=page_size
+                    )
+                    error = torch.OutOfMemoryError("synthetic out of memory")
+                    if step == "write_cache_indices":
+                        failing = patch(
+                            "sglang.srt.mem_cache.allocation.write_cache_indices",
+                            side_effect=error,
+                        )
+                    else:
+                        failing = patch.object(
+                            pool, "alloc_aux_to_lengths", side_effect=error
+                        )
+                    with failing, self.assertRaises(torch.OutOfMemoryError):
+                        alloc_for_extend(_batch(pool, allocator, reqs, [3, 4]))
+
+                    (freed,) = allocator.freed
+                    self.assertEqual(freed.tolist(), list(range(700, 707)))
+                    self.assertEqual([r.kv.kv_allocated_len for r in reqs], [0, 0])
 
 
 if __name__ == "__main__":

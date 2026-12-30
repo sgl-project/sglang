@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
+from sglang.test.scheduler_test_utils import make_inflight_steps
 from sglang.test.test_utils import CustomTestCase
 
 IDLE = SimpleNamespace(is_empty=lambda: True)
@@ -44,7 +45,11 @@ class TestPendingResults(CustomTestCase):
     def test_pending_results(self):
         for case, batches, ignore, expected in self.CASES:
             with self.subTest(case):
-                sched = SimpleNamespace(result_queue=[(b, object()) for b in batches])
+                sched = SimpleNamespace(
+                    inflight_steps=make_inflight_steps(
+                        *((b, object()) for b in batches)
+                    )
+                )
                 self.assertEqual(Scheduler._pending_results(sched, ignore), expected)
 
 

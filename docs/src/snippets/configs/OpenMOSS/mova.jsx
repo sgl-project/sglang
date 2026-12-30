@@ -37,10 +37,9 @@ export const config = (() => {
     modelName: "MOVA",
     supportedHardware: ["b200", "h200", "h100", "a100", "xeon"],
     hardware: [
-      { id: "a100", label: "A100", vram: "", vendor: "nvidia" },
+      { id: "a100", label: "A100", vram: "", vendor: "ampere" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {
