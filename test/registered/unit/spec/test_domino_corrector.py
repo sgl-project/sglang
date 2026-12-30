@@ -7,6 +7,7 @@ from torch import nn
 
 from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative import domino_corrector as dc
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     CorrectorDraftSampler,
@@ -14,6 +15,7 @@ from sglang.srt.speculative.domino_corrector import (
     TransformerCorrector,
     check_corrector_pd_transfer,
 )
+from sglang.srt.speculative.domino_utils import corrector_pool_size
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -176,7 +178,7 @@ class TestDominoCorrector(unittest.TestCase):
             sampling=CorrectorSampling(
                 temperatures=temperatures,
                 greedy_mask=torch.tensor([False, True, False]),
-                noise=torch.empty(3, 5),
+                noise=torch.empty(3, 3, 5).exponential_(),
             ),
         )
         # q is conditioned on the tokens the walk drew, not on the greedy ones.
@@ -213,12 +215,95 @@ class TestDominoCorrector(unittest.TestCase):
             sampling=CorrectorSampling(
                 temperatures=torch.full((rows,), 2.0),
                 greedy_mask=torch.zeros(rows, dtype=torch.bool),
-                noise=torch.empty(rows, 4),
+                noise=torch.empty(1, rows, 4).exponential_(),
             ),
         )
         drawn = (pool == picks).float().mean(0)
         self.assertGreater(q_rows[0, 0].min().item(), 0.05)
         torch.testing.assert_close(drawn, q_rows[0, 0], atol=0.015, rtol=0)
+
+
+class TestRolloutKernelDispatch(unittest.TestCase):
+    def test_pool_size_is_zero_without_a_pool(self):
+        pool = dict(candidate_pool_size=8, vocab_size=13)
+        self.assertEqual(corrector_pool_size(num_corrected_slots=2, **pool), 8)
+        self.assertEqual(corrector_pool_size(num_corrected_slots=0, **pool), 0)
+        # a pool no smaller than the vocabulary scores over the vocabulary
+        self.assertEqual(
+            corrector_pool_size(
+                num_corrected_slots=2, candidate_pool_size=13, vocab_size=13
+            ),
+            0,
+        )
+        self.assertEqual(
+            corrector_pool_size(
+                num_corrected_slots=2, candidate_pool_size=0, vocab_size=13
+            ),
+            0,
+        )
+
+    def test_serving_decision_is_made_once_per_shape(self):
+        model, _, _, hidden, *_ = _corrector_case()
+        shape = dict(num_unary_slots=1, pool=8, emb_dim=5)
+        with patch.object(
+            dc, "_rollout_kernel_decides", wraps=dc._rollout_kernel_decides
+        ) as decides:
+            for _ in range(3):
+                self.assertFalse(dc._rollout_kernel_serves(hidden, model, **shape))
+            self.assertEqual(decides.call_count, 1)
+            dc._rollout_kernel_serves(hidden, model, **{**shape, "pool": 4})
+            self.assertEqual(decides.call_count, 2)
+
+
+class TestWideHead(unittest.TestCase):
+    def test_weight_update_rewrites_the_cached_copy_in_place(self):
+        model, *_ = _corrector_case()
+        weight = nn.Parameter(torch.randn(5, 10, dtype=torch.bfloat16))
+        self.assertIsNone(model._direct_weight_update_error)
+        wide = model._wide_head(weight, 6, torch.float32)
+        torch.testing.assert_close(wide, weight[:, :6].float())
+        self.assertIs(model._wide_head(weight, 6, torch.float32), wide)
+        # direct updates skip post_load_weights, so they are refused once a copy exists
+        self.assertIsNotNone(model._direct_weight_update_error)
+        # loaders write through .data, which leaves the version counter unchanged
+        weight.data.mul_(2)
+        # what a loader's post_load_weights does; captured graphs keep reading ``wide``
+        model.refresh_derived_weights()
+        torch.testing.assert_close(wide, weight[:, :6].float())
+        self.assertIs(model._wide_head(weight, 6, torch.float32), wide)
+
+
+class TestOneLaunchInputs(unittest.TestCase):
+    def _inputs(self, model, hidden_products):
+        hidden = torch.randn(2, 3, 6)
+        embed_proj = nn.Sequential(
+            nn.Linear(14, 5, bias=False), nn.SiLU(), nn.Linear(5, 13, bias=False)
+        )
+        with patch.object(dc, "_rollout_kernel_serves", return_value=True):
+            return model.one_launch_inputs(
+                hidden=hidden,
+                anchors=torch.tensor([1, 3]),
+                context_kv=torch.randn(2, 3, 2, 16),
+                context_mask=torch.ones(2, 3, dtype=torch.bool),
+                token_inputs=torch.randn(13, 8),
+                embed_proj=embed_proj,
+                num_unary_slots=1,
+                pool=4,
+                sampling=None,
+                hidden_products=hidden_products,
+                hidden_rows=hidden.reshape(-1, 6),
+            )
+
+    def test_hidden_products_replace_the_two_products(self):
+        model = _corrector_case()[0].float()
+        part, query = torch.randn(2, 3, 5), torch.randn(2, 3, 8)
+        prepared = self._inputs(model, lambda rows: (part, query))
+        self.assertIs(prepared.hidden_part, part)
+        torch.testing.assert_close(prepared.hidden_query, query)
+        # a runtime that does not serve the batch returns None: computed here
+        prepared = self._inputs(model, lambda rows: None)
+        self.assertEqual(tuple(prepared.hidden_part.shape), (2, 3, 5))
+        self.assertEqual(tuple(prepared.hidden_query.shape), (2, 3, 8))
 
 
 class TestCorrectorContext(unittest.TestCase):

@@ -6,8 +6,8 @@
 // config only carries the A3 cells, so it can fold into a config-driven
 // GLM-5.1 page as-is. Recipes are transcribed from the Ascend GLM-5.1 best
 // practice (/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1):
-//   PD Mixed          -> "W4A8 16P IN3K5 OUT1K5 50ms" (2 A3 nodes, 32 dies).
-//   Prefill / Decode  -> "W4A8 1P1D 32P IN65K OUT1K5 PREFIX90 25ms" (4 A3 nodes, 2 per role).
+//   PD Mixed          -> "W4A8 16Cards IN3K5 OUT1K5 50ms" (2 A3 nodes, 32 dies).
+//   Prefill / Decode  -> "W4A8 1P1D 32Cards IN65K OUT1K5 PREFIX90 25ms" (4 A3 nodes, 2 per role).
 // Transcribed from the 2026-10-15 revision of that page (CANN 9.1.0 update, #44432);
 // mapping and deviation list updated for the current revision (#54615), where the
 // prefill flag is now --moe-dense-tp-size and the scripts no longer set
@@ -66,7 +66,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --dataset-name {{DATASET}} \\
@@ -93,8 +93,8 @@ export const config = {
     {
       match: { hw: "a3", quant: "w4a8", pdMode: "unified" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "SGLANG_SET_CPU_AFFINITY=1",
@@ -139,8 +139,8 @@ export const config = {
     {
       match: { hw: "a3", quant: "w4a8", pdMode: "prefill" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       // The engine renders `warn` as plain text plus [label](#anchor) links only.
       warn: "This is the prefill role of a 1P1D deployment on four A3 nodes: run it on two nodes, run PD Disagg · Decode on the other two, then front both roles with the router. All four nodes need the same ASCEND_MF_STORE_URL — see [Ascend NPU deployment](#ascend-npu-deployment).",
       env: [
@@ -198,8 +198,8 @@ export const config = {
     {
       match: { hw: "a3", quant: "w4a8", pdMode: "decode" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       warn: "This is the decode role of a 1P1D deployment on four A3 nodes: run it on the two nodes not used by PD Disagg · Prefill, start it after the prefill role, then front both roles with the router. All four nodes need the same ASCEND_MF_STORE_URL — see [Ascend NPU deployment](#ascend-npu-deployment).",
       env: [
         "SGLANG_USE_MODELSCOPE=1",

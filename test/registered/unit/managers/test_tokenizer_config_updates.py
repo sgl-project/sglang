@@ -17,7 +17,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _manager(case, **fields):
@@ -103,38 +103,6 @@ class TestTokenizerConfigUpdates(CustomTestCase):
         resolved = manager.resolved_config_dict({"model_path": "at-startup"})
         self.assertEqual(resolved["model_path"], "after-update")
         self.assertEqual(resolved["served_model_name"], "after-update")
-
-
-CONTROL_PLANE_FIELDS = (
-    "weight_version",
-    "model_path",
-    "served_model_name",
-    "load_format",
-    "hicache_storage_backend",
-    "hicache_storage_backend_extra_config",
-    "hicache_storage_prefetch_policy",
-    "hicache_write_policy",
-)
-
-# Modules that answer readbacks or fill responses; the tokenizer manager's own
-# __init__ seeds attributes from the constructor argument, which is not a
-# readback and not matched by the patterns below. Prometheus label sets are
-# exempt: a label must stay fixed for the lifetime of the series, so the metrics
-# collector keeps the name the server started with.
-EXEMPT_LINES = (
-    (
-        "srt/managers/tokenizer_manager.py",
-        '"model_name": self.server_args.served_model_name',
-    ),
-)
-READBACK_MODULES = (
-    "srt/managers/tokenizer_manager.py",
-    "srt/managers/tokenizer_control_mixin.py",
-    "srt/managers/multi_tokenizer_mixin.py",
-    "srt/entrypoints/http_server.py",
-    "srt/entrypoints/engine.py",
-    "srt/entrypoints/openai",
-)
 
 
 if __name__ == "__main__":
