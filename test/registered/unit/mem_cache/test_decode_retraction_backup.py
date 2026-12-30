@@ -123,19 +123,19 @@ class TestDecodeRetractionBackup(CustomTestCase):
     device = "cuda"
 
     @staticmethod
-    def _cache_for_backup_release(count=1):
+    def _cache_for_backup_release(count=1, *, page_size=1):
         cache = UnifiedRadixCache(
             CacheInitParams(
                 disable=True,
                 req_to_token_pool=None,
                 token_to_kv_pool_allocator=None,
-                page_size=1,
+                page_size=page_size,
                 tree_slots=tree_slots_of((ComponentType.FULL,)),
                 tree_core_backend="python",
             )
         )
         pools = {
-            name: LogicalHostPool(size=2, page_size=1)
+            name: LogicalHostPool(size=2 * page_size, page_size=page_size)
             for name in (PoolName.KV, PoolName.SWA, PoolName.INDEXER)
         }
         cache.host_pool_group = HostPoolGroup(
@@ -161,6 +161,44 @@ class TestDecodeRetractionBackup(CustomTestCase):
         for pool in pools.values():
             self.assertEqual(pool.available_size(), pool.size)
             self.assertEqual(torch.unique(pool.alloc(pool.size)).numel(), pool.size)
+
+    def test_failed_backup_keeps_submitted_pages_until_copy_completes(self):
+        """A failed tail submission and wait must not release the first copy's slots."""
+        cache, pools = self._cache_for_backup_release(count=0, page_size=2)
+        anchor = pools[PoolName.KV]
+        cache.req_to_token_pool = SimpleNamespace(req_to_token=torch.arange(4)[None])
+        cache.cache_controller = Mock()
+        cache.cache_controller.allocate_host_transfers.return_value = (
+            anchor.alloc(4),
+            None,
+        )
+        req = SimpleNamespace(seqlen=4, kv=SimpleNamespace(req_pool_idx=0))
+        device = torch.accelerator.current_accelerator()
+        kv = torch.arange(512).reshape(2, 2, 128).to(torch.bfloat16)
+        source = kv.to(device)
+        host = torch.full(kv.shape, -1, dtype=kv.dtype, pin_memory=True)
+        done = torch.get_device_module(device).Event()
+        fence = Mock(wraps=done)
+        fence.synchronize.side_effect = RuntimeError("copy fence")
+
+        def submit(operation, after_stream=None):
+            if after_stream is not None:
+                raise RuntimeError("tail submission")
+            self.assertEqual(operation.host_indices.tolist(), [0, 1])
+            host.copy_(source, non_blocking=True)
+            done.record()
+            return SimpleNamespace(finish_event=fence)
+
+        with patch.object(cache, "_submit_backup_copy", submit):
+            with self.assertRaises(RuntimeError):
+                cache.backup_kv_cache(req)
+        self.assertIsNone(anchor.alloc(2))
+        with self.assertRaisesRegex(RuntimeError, "copy fence"):
+            cache.release_host_resources()
+        fence.synchronize.side_effect = None
+        cache._discard_restore_backups()
+        torch.testing.assert_close(host, kv, atol=0, rtol=0)
+        self._assert_reclaimed(cache, pools)
 
     def test_retry_reset_returns_each_restored_slot_once(self):
         """A retried restore drain must not return completed slots or transfers twice."""
