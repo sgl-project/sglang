@@ -167,37 +167,22 @@ class NpuDwdpManager:
 
     def _allgather_small_params(self, layers) -> None:
         for experts in layers.values():
-            # Agree on all local work for the layer before entering device collectives.
-            params = self._setup_stage(self._prepare_small_params, experts)
-            if not params:
-                continue
-            for _, data, shards, _ in params:
+            for name, data in experts.named_per_expert_tensors(self._local_experts):
+                # MX GMM requires matching transpose flags on weights and scales.
+                mx_scale = (
+                    name in ("w13_weight_scale", "w2_weight_scale")
+                    and getattr(experts, name.removesuffix("_scale")).dtype
+                    == torch.float8_e4m3fn
+                )
+                if mx_scale:
+                    data = data.transpose(1, 2)
+                data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
+                shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
                 dist.all_gather(shards, data, group=self._group.device_group)
-            self._setup_stage(self._bind_small_params, experts, params)
-
-    def _prepare_small_params(self, experts):
-        params = []
-        for name, data in experts.named_per_expert_tensors(self._local_experts):
-            # MX GMM requires matching transpose flags on weights and scales.
-            mx_scale = (
-                name in ("w13_weight_scale", "w2_weight_scale")
-                and getattr(experts, name.removesuffix("_scale")).dtype
-                == torch.float8_e4m3fn
-            )
-            if mx_scale:
-                data = data.transpose(1, 2)
-            data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
-            shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
-            params.append((name, data, shards, mx_scale))
-        return params
-
-    @staticmethod
-    def _bind_small_params(experts, params) -> None:
-        for name, _, shards, mx_scale in params:
-            full = torch.cat(shards, dim=0)
-            if mx_scale:
-                full = full.transpose(1, 2)
-            experts.replace_expert_tensor(name, full)
+                full = torch.cat(shards, dim=0)
+                if mx_scale:
+                    full = full.transpose(1, 2)
+                experts.replace_expert_tensor(name, full)
 
     def _prefetch_layer(self, position: int) -> None:
         layer = self._layer_indices[position]
