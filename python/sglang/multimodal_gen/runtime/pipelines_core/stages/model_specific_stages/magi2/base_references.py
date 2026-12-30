@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     GroupCoordinator,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import is_skipped_component
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -381,8 +382,10 @@ class Magi2BaseReferenceStage(PipelineStage):
     def _resolve_audio_capable_ranks(self, group) -> tuple[int, ...]:
         if self._audio_capable_ranks is not None:
             return self._audio_capable_ranks
-        local_has = self.audio_vae is not None and not isinstance(
-            self.audio_vae, nn.Identity
+        local_has = (
+            self.audio_vae is not None
+            and not isinstance(self.audio_vae, nn.Identity)
+            and not is_skipped_component(self.audio_vae)
         )
         if group.world_size <= 1:
             self._audio_capable_ranks = (0,) if local_has else ()
@@ -882,6 +885,7 @@ class Magi2BaseReferenceStage(PipelineStage):
                 world > 1
                 and self.vae is not None
                 and not isinstance(self.vae, nn.Identity)
+                and not is_skipped_component(self.vae)
                 and _is_single_node_group(group, server_args)
                 and quality_allows(quality, "lossless")
             )

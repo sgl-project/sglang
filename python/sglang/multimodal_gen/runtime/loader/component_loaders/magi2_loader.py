@@ -38,12 +38,16 @@ from sglang.multimodal_gen.configs.models.vaes.magi2 import (
     Magi2VideoVAEConfig,
 )
 from sglang.multimodal_gen.runtime.distributed import get_sp_group
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
     TextEncoderLoader,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import SkippedDiTStub
 from sglang.multimodal_gen.runtime.loader.utils import (
     get_param_names_mapping,
     set_default_torch_dtype,
@@ -3027,6 +3031,31 @@ class _Magi2WeightsLoader(ComponentLoader):
 
 
 class Magi2BaseDiTLoader(_Magi2WeightsLoader):
+    def load_skipped_stub(
+        self,
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+    ):
+        server_args.model_paths[component_name] = component_model_path
+        dit_config = server_args.pipeline_config.dit_config
+        sp_size = (
+            get_sp_group().ulysses_world_size if model_parallel_is_initialized() else 1
+        )
+        stub = SkippedDiTStub(
+            component_name=component_name,
+            model_cls=Magi2BaseDiT,
+            config=dit_config.arch_config,
+        )
+        stub.size = sp_size
+        logger.info(
+            "Skipping DiT weight loading for %s (--skip-dit-load); initialized "
+            "MAGI-2 Base arch config (sp_size=%d)",
+            component_name,
+            sp_size,
+        )
+        return stub, 0.0
+
     def resolve_component_quantization_override(
         self, server_args: ServerArgs, component_name: str
     ) -> str | None:

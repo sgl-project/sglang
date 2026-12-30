@@ -27,6 +27,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
     _Magi2WeightsLoader,
     remap_wan_pth_state_dict,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import SkippedVAEStub
 from sglang.multimodal_gen.runtime.models.vaes.magi2_audio_vae import (
     remap_stable_audio_decoder_state_dict,
 )
@@ -216,6 +217,19 @@ class _BaseVAELoader(_Magi2WeightsLoader):
     rank_zero_only = True
     supports_world_broadcast = False
     dtype: torch.dtype
+
+    def load_skipped_stub(
+        self,
+        component_model_path: str,
+        server_args,
+        component_name: str,
+    ):
+        server_args.model_paths[component_name] = component_model_path
+        logger.info(
+            "Skipping VAE weight loading for %s (--vae-load-mode none)",
+            component_name,
+        )
+        return SkippedVAEStub(component_name=component_name, dtype=self.dtype), 0.0
 
     def _resolve_world_broadcast(
         self, target_device: torch.device

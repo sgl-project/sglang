@@ -537,3 +537,69 @@ def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
         skip_dit_load=True, vae_load_mode=VAELoadMode.NONE.value
     )
     opt_in_pipe._validate_skip_load_before_load()
+
+
+def test_magi2_base_skip_load_stubs_and_reference_guards(tmp_path: Path):
+    """MAGI-2 Base loaders return zero-byte stubs and fail closed on encoder_only."""
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
+        Magi2BaseTurboLoader,
+        Magi2BaseWanLoader,
+        Magi2EarLoader,
+    )
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import (
+        Magi2BaseDiTLoader,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
+        base_references,
+    )
+
+    fake_args = types.SimpleNamespace(
+        skip_dit_load=True,
+        vae_load_mode=VAELoadMode.NONE.value,
+        pipeline_config=Magi2BasePipelineConfig(),
+        model_paths={},
+    )
+    dit_stub, dit_mem = Magi2BaseDiTLoader().load(
+        str(tmp_path / "base"), fake_args, "transformer", "diffusers"
+    )
+    assert isinstance(dit_stub, SkippedDiTStub)
+    assert dit_mem == 0.0
+    assert list(dit_stub.parameters()) == []
+    assert dit_stub.config is fake_args.pipeline_config.dit_config.arch_config
+    assert dit_stub.size == 1
+    assert fake_args.model_paths["transformer"] == str(tmp_path / "base")
+
+    for loader_cls, name, expected_dtype in (
+        (Magi2BaseWanLoader, "vae", torch.float32),
+        (Magi2BaseTurboLoader, "turbo_vae", torch.bfloat16),
+        (Magi2EarLoader, "audio_vae", torch.float32),
+    ):
+        vae_stub, vae_mem = loader_cls().load(
+            str(tmp_path / name), fake_args, name, "diffusers"
+        )
+        assert isinstance(vae_stub, SkippedVAEStub)
+        assert vae_mem == 0.0
+        assert vae_stub.dtype == expected_dtype
+        assert list(vae_stub.parameters()) == []
+
+    enc_only_args = types.SimpleNamespace(
+        skip_dit_load=False,
+        vae_load_mode=VAELoadMode.ENCODER_ONLY.value,
+        pipeline_config=Magi2BasePipelineConfig(),
+        model_paths={},
+    )
+    with pytest.raises(ComponentCheckpointUnsupportedError, match="encoder_only"):
+        Magi2BaseWanLoader().load(
+            str(tmp_path / "vae"), enc_only_args, "vae", "diffusers"
+        )
+
+    # Skipped audio/video VAEs are excluded from parallel-encode capability checks.
+    ref_stage = base_references.Magi2BaseReferenceStage(
+        vae=SkippedVAEStub("vae", dtype=torch.float32),
+        audio_vae=SkippedVAEStub("audio_vae", dtype=torch.float32),
+    )
+    single_rank_group = types.SimpleNamespace(world_size=1, rank_in_group=0)
+    assert ref_stage._resolve_audio_capable_ranks(single_rank_group) == ()
