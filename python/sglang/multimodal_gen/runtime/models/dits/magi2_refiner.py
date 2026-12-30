@@ -71,7 +71,7 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     _fsdp_shard_conditions = [is_block]
     _compile_conditions = [is_block]
-    param_names_mapping: dict = {}
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     layer_names = ["blocks"]
     _fsdp_mixed_dtype_params = True
     # flex_attention drives the grid mask; this only picks the dense fallback.

@@ -1257,6 +1257,10 @@ class Magi2ModalityLinear(nn.Module):
         self._w_bf16x3: (
             tuple[tuple[int, int, tuple[int, ...], torch.device], torch.Tensor] | None
         ) = None
+        # Optional TP shard layout (tp_size, tp_rank, col_parts) and pre-mutation hook
+        # (e.g. unpermuting QKV subgroup rows before in-place LoRA merge/unmerge).
+        self._tp_shard_spec: tuple[int, int, tuple[int, ...]] | None = None
+        self._pre_weight_mutate = None
         self._register_load_state_dict_pre_hook(self._on_load_state_dict_pre_hook)
 
     def _on_load_state_dict_pre_hook(

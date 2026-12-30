@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
     Magi2DecodingStage,
     Magi2DenoisingStage,
@@ -49,7 +50,7 @@ _COMPONENT_DIRS: dict[str, str] = {
 }
 
 
-class Magi2Pipeline(ComposedPipelineBase):
+class Magi2Pipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "Magi2Pipeline"
     is_video_pipeline = True
     pipeline_config_cls = Magi2PipelineConfig

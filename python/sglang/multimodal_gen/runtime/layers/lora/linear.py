@@ -1086,6 +1086,14 @@ class LinearWithLoRA(BaseLayerWithLoRA):
     not a tuple of (output, bias).
     """
 
+    @property
+    def in_features(self) -> int:
+        return self.base_layer.in_features
+
+    @property
+    def out_features(self) -> int:
+        return self.base_layer.out_features
+
     @torch.compile()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         runtime_lora_scale = self._runtime_lora_scale()
@@ -1141,11 +1149,19 @@ def wrap_with_lora_layer(
     """
     transform the given layer to its corresponding LoRA layer
     """
+    from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+        Magi2ModalityLinearWithLoRA,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        Magi2ModalityLinear,
+    )
+
     supported_layer_types: dict[type[nn.Module], type[BaseLayerWithLoRA]] = {
         # the order matters
         # Weight-only FP8 LoRA is currently dynamic-only and intended for
         # single-GPU deployments.
         WeightOnlyFP8Linear: WeightOnlyFP8LinearWithLoRA,
+        Magi2ModalityLinear: Magi2ModalityLinearWithLoRA,
         QKVParallelLinear: QKVParallelLinearWithLoRA,
         MergedColumnParallelLinear: MergedColumnParallelLinearWithLoRA,
         ColumnParallelLinear: ColumnParallelLinearWithLoRA,

@@ -40,6 +40,9 @@ from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    has_active_lora_delta,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
@@ -519,6 +522,7 @@ def _swiglu_linear(
     rowwise quantization whenever ``linear`` runs in FP8."""
     if (
         linear._can_run_fp8(gate_up)
+        and not has_active_lora_delta(linear)
         and gate_up.is_cuda
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
@@ -894,7 +898,8 @@ class _HyperConnection(nn.Module):
                     )
                 return branch(x_branch, ids, *args), None, None
 
-            if _rocm_lossless(streams):
+            proj_has_lora = has_active_lora_delta(self.proj)
+            if _rocm_lossless(streams) and not proj_has_lora:
                 if (
                     isinstance(branch, (_Attention, _Dense, _MoE))
                     and streams.shape[1] == 4
@@ -963,7 +968,7 @@ class _HyperConnection(nn.Module):
                 if fuse_norm
                 else {}
             )
-            if request_allows("high"):
+            if request_allows("high") and not proj_has_lora:
                 runs = (
                     modality_runs(ids)
                     if self.proj.num_modality > 1
@@ -1019,6 +1024,13 @@ class _HyperConnection(nn.Module):
                     values = _rms(streams[part].flatten(1))
                     if modality is None:
                         logits[part] = self.proj(values, ids) + self.bias
+                    elif has_active_lora_delta(self.proj):
+                        logits[part] = (
+                            self.proj(
+                                values, slice_modality_ids(ids, part.start, part.stop)
+                            )
+                            + self.bias
+                        )
                     else:
                         weight = self.proj.weight.view(
                             self.proj.num_modality,
@@ -1227,6 +1239,12 @@ class _Attention(nn.Module):
         self.linear_g = Magi2ModalityLinear(c, h, num_modality=modalities).float()
         self.linear_qkv = _linear(c, sum(self.widths), modalities)
         self.linear_proj = _linear(self.widths[0], c, modalities)
+        self.linear_qkv._pre_weight_mutate = lambda: self._set_qkv_q_grouped(False)
+        if self.tp_size > 1:
+            tp_rank = self.tp_group.rank_in_group
+            self.linear_qkv._tp_shard_spec = (self.tp_size, tp_rank, self.widths)
+            self.linear_g._tp_shard_spec = (self.tp_size, tp_rank, (h,))
+            self.linear_proj._tp_shard_spec = (self.tp_size, tp_rank, ())
         self.sinks = nn.Parameter(torch.empty(h, dtype=torch.float32))
         self.impl = None
         self.npu_qkv_fusion = envs.SGLANG_MAGI2_NPU_QKV_FUSION
@@ -1284,6 +1302,8 @@ class _Attention(nn.Module):
         ):
             return False
         lin = self.linear_qkv
+        if has_active_lora_delta(lin):
+            return False
         if lin._w_fp8 is not None:
             sub_width = self.widths[0] // 4
             kv_width = self.widths[1] + self.widths[2]
@@ -2395,6 +2415,7 @@ class _Attention(nn.Module):
             or self.size <= 1
             or self.num_heads % self.size != 0
             or self.num_kv_heads % self.size != 0
+            or has_active_lora_delta(self.linear_qkv)
         ):
             return None
         tokens = x.size(0)
@@ -2530,6 +2551,7 @@ class _Attention(nn.Module):
             unmerge = magi2_unmerge_perm_head_gate_from_sdma
             if (
                 self.linear_proj._can_run_fp8(x)
+                and not has_active_lora_delta(self.linear_proj)
                 and not self.linear_proj._w_bf16_modalities
                 and not self.linear_proj._w8a16_bypass_modalities
                 and (skip_exact_check or verification_key in SDMA_A2A.verified)
@@ -3059,6 +3081,10 @@ class _Dense(nn.Module):
         self.pre_norm = Magi2ModalityRMSNorm(c, num_modality=modalities).float()
         self.gate_up_proj = _linear(c, 2 * f, modalities)
         self.down_proj = _linear(f, c, modalities)
+        if self.tp_size > 1:
+            tp_rank = self.tp_group.rank_in_group
+            self.gate_up_proj._tp_shard_spec = (self.tp_size, tp_rank, (f, f))
+            self.down_proj._tp_shard_spec = (self.tp_size, tp_rank, ())
         self.chunk_rows = 0
 
     def forward(self, x, ids):
@@ -3206,6 +3232,7 @@ class _MoE(nn.Module):
 
         return_fp8_routed = (
             self.merge_linear._can_run_fp8(split)
+            and not has_active_lora_delta(self.merge_linear)
             and not self.merge_linear._w_bf16_modalities
             and not self.merge_linear._w8a16_bypass_modalities
         )
@@ -3501,6 +3528,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     """One pre-packed request. Only the narrow velocity rows are gathered."""
 
     layer_names = ["blocks"]
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     _bcg_readonly_inputs = (
         "plan_cos",
         "plan_sin",
@@ -3607,7 +3635,27 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             raise ValueError(
                 "Restart MAGI-2 with projection prefetch disabled to apply LoRA"
             )
+        unsupported = [name for name in layer_names if ".moe_mlp." in name]
+        if unsupported:
+            examples = ", ".join(unsupported[:4])
+            raise ValueError(
+                "MAGI-2 LoRA supports non-expert layers only; unsupported expert/router "
+                f"target(s): {examples}"
+            )
         super().validate_lora_layers(layer_names)
+
+    def prepare_lora_adapter(
+        self, adapter: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        layer_names = sorted(
+            {
+                key.rsplit(".", 1)[0]
+                for key in adapter
+                if key.endswith((".lora_A", ".lora_B", ".lora_output_offset"))
+            }
+        )
+        self.validate_lora_layers(layer_names)
+        return adapter
 
     def park_non_layer_weights(self, *, force: bool = False) -> None:
         if self.projection_pipeline is not None:

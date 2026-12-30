@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_mode
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_decoding import (
     Magi2BaseDecodingStage,
 )
@@ -34,7 +35,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 
-class Magi2BasePipeline(ComposedPipelineBase):
+class Magi2BasePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "Magi2BasePipeline"
     is_video_pipeline = True
     pipeline_config_cls = Magi2BasePipelineConfig

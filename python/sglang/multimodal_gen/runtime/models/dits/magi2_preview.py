@@ -78,7 +78,7 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     # Per block, not the whole stack: fusing the mHC and norm chains is the win, and
     # the expert GEMMs inside stay uncompiled.
     _compile_conditions = [is_block]
-    param_names_mapping: dict = {}
+    param_names_mapping: dict = {r"^block\.layers\.": r"blocks."}
     # Adapters/mHC are fp32 and blocks bf16, so FSDP gathers per-parameter dtypes.
     _fsdp_mixed_dtype_params = True
     layer_names = ["blocks"]
@@ -109,6 +109,29 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.post_adapter = Magi2PostAdapter(arch)
 
         self.__post_init__()
+
+    def validate_lora_layers(self, layer_names: list[str]) -> None:
+        unsupported = [name for name in layer_names if ".moe_mlp." in name]
+        if unsupported:
+            examples = ", ".join(unsupported[:4])
+            raise ValueError(
+                "MAGI-2 LoRA supports non-expert layers only; unsupported expert/router "
+                f"target(s): {examples}"
+            )
+        super().validate_lora_layers(layer_names)
+
+    def prepare_lora_adapter(
+        self, adapter: dict[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        layer_names = sorted(
+            {
+                key.rsplit(".", 1)[0]
+                for key in adapter
+                if key.endswith((".lora_A", ".lora_B", ".lora_output_offset"))
+            }
+        )
+        self.validate_lora_layers(layer_names)
+        return adapter
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """Sink impls hold a dtype-cast copy of the logits, and the rope projection is
