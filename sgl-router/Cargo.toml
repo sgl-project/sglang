@@ -23,7 +23,7 @@ unused_qualifications = "warn"
 
 [dependencies]
 # Pin Dynamo versions and commit Cargo.lock so builds are reproducible.
-dynamo-tokenizers = "=5.0.0"
+dynamo-tokenizers = { version = "=5.1.1", default-features = false, features = ["fastokens", "baseten"] }
 # SGLang chat rendering shared with the Rust server; DeepSeek-V4, GLM-5.3, Kimi-K3,
 # MiniMax-M3, Qwen3.8, StepFun, and HF Jinja templates render through it.
 sglang-processor = { path = "../rust/sglang-processor", default-features = false, features = ["render", "openai", "tokenizer"] }
