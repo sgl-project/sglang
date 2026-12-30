@@ -8,8 +8,8 @@ from collections.abc import Callable
 import msgspec
 import torch
 
-from .schema import SnapshotManifest
-from .transport import WeightTransport
+from ..schema import SnapshotManifest
+from .base import WeightTransport
 
 # A failed synchronous read can still have outstanding DMA. Keep the engine
 # and registered destinations alive until the failed worker exits.

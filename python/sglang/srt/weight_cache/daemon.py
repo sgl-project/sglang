@@ -73,7 +73,7 @@ from .protocol import (
     send_msg,
     weight_cache_incompatibility,
 )
-from .transport import (
+from .transports.ipc import (
     TORCH_IPC_BACKEND,
     check_hip_vmm_support,
     resolve_daemon_transport,

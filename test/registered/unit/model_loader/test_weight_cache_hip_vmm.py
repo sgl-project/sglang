@@ -10,9 +10,10 @@ from unittest import mock
 import torch
 
 from sglang.srt.utils import hip_vmm_utils as hip
-from sglang.srt.weight_cache import transport, vmm_driver
+from sglang.srt.weight_cache import vmm_driver
 from sglang.srt.weight_cache.protocol import UnsupportedQuantForIPCError, recv_msg
-from sglang.srt.weight_cache.transport import VmmFdTransportBackend
+from sglang.srt.weight_cache.transports import ipc as transport
+from sglang.srt.weight_cache.transports.ipc import VmmFdTransportBackend
 from sglang.srt.weight_cache.vmm_driver import HipVmmDriver
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -87,7 +88,9 @@ class HipDriverTest(unittest.TestCase):
     def test_map_failure_rolls_back_and_releases_every_import(self):
         self.lib.hipMemSetAccess.side_effect = [0, 1]
         with (
-            mock.patch("sglang.srt.weight_cache.transport.is_hip", return_value=True),
+            mock.patch(
+                "sglang.srt.weight_cache.transports.ipc.is_hip", return_value=True
+            ),
             mock.patch("torch.cuda.current_device", return_value=3),
         ):
             storage = transport.VmmWeightStorage()
