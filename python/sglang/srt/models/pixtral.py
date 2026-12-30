@@ -39,6 +39,7 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.conv import Conv2dLayer
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -545,6 +546,7 @@ class PixtralHFMLP(nn.Module):
             output_sizes=[config.intermediate_size, config.intermediate_size],
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
             prefix=f"{prefix}.gate_up_proj",
         )
 
@@ -553,6 +555,8 @@ class PixtralHFMLP(nn.Module):
             output_size=config.hidden_size,
             bias=False,
             quant_config=quant_config,
+            parallel_group="attn_tp",
+            use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=f"{prefix}.down_proj",
         )
 
@@ -570,7 +574,7 @@ class PixtralHFMLP(nn.Module):
 
 
 class VisionLanguageAdapter(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, dim: int):
+    def __init__(self, args: VisionEncoderArgs, dim: int, gelu_approximate="none"):
         super().__init__()
         assert isinstance(args, VisionEncoderArgs)
         self.w_in = nn.Linear(
@@ -578,7 +582,7 @@ class VisionLanguageAdapter(nn.Module):
             dim,
             bias=args.adapter_bias,
         )
-        self.gelu = nn.GELU()
+        self.gelu = nn.GELU(approximate=gelu_approximate)
         self.w_out = nn.Linear(dim, dim, bias=args.adapter_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -625,6 +629,7 @@ class PixtralHFTransformerBlock(nn.Module):
             num_dummy_heads=num_dummy_heads,
             qkv_bias=False,
             proj_bias=False,
+            use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=f"{prefix}.attention",
         )
 

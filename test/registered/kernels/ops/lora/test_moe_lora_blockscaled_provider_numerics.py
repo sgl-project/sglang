@@ -354,8 +354,9 @@ def _reference(
     return out
 
 
-def test_blockscaled_shared_outer_decode_matches_reference(monkeypatch):
-    family, phase = "mxfp8", Phase.DECODE
+@pytest.mark.parametrize("family", ("mxfp8", "nvfp4"))
+def test_blockscaled_shared_outer_decode_matches_reference(monkeypatch, family):
+    phase = Phase.DECODE
     _skip_unless_sm100()
     monkeypatch.setattr(MoeLoraRunner, "_allocate_output", standalone_output_allocation)
     g, rand = _seeded(29)
@@ -370,12 +371,36 @@ def test_blockscaled_shared_outer_decode_matches_reference(monkeypatch):
     # Slots 0, 1 and the base path (-1) in turn.
     mapping = ((torch.arange(tokens, device="cuda") + 1) % 3 - 1).to(torch.int32)
     dispatch, batch = _dispatch(hidden, topk_ids), _batch(adapters, mapping, phase)
-    ref = _reference(quant, adapters, hidden, topk_ids, mapping, decode=True)
-    assert rel_l2(_forward(runner, dispatch, batch).float(), ref) < _RUNNER_TOL
-    base = _reference(
-        quant, adapters, hidden, topk_ids, torch.full_like(mapping, -1), decode=True
+    reference = partial(_reference, quant, adapters, hidden, topk_ids, decode=True)
+    ref = reference(mapping)
+    initial = _forward(runner, dispatch, batch)
+    assert rel_l2(initial.float(), ref) < _RUNNER_TOL
+    assert rel_l2(reference(torch.full_like(mapping, -1)), ref) > 0.1
+
+    # NVFP4 builds the second route on a nested side stream; MXFP8 opts out.
+    nested = any(
+        name == "route:beside_a:done" for _, _, name in runner.workspace._events
     )
-    assert rel_l2(base, ref) > 0.1
+    assert nested == (family == "nvfp4")
+    if family == "nvfp4":
+        original_mapping, original_experts = mapping.clone(), topk_ids.clone()
+
+        def load(changed):
+            mapping.copy_(original_mapping.roll(1) if changed else original_mapping)
+            topk_ids.copy_(original_experts.flip(1) if changed else original_experts)
+
+        load(True)
+        changed = _forward(runner, dispatch, batch)
+        assert rel_l2(changed.float(), reference(mapping)) < _RUNNER_TOL
+        _check_replay(
+            runner,
+            dispatch,
+            batch,
+            selected.plan,
+            load,
+            (False, True, False),
+            {False: initial, True: changed},
+        )
 
 
 # Both the minimum normal and minimum subnormal BF16 amax give FP32-subnormal scales.
@@ -420,6 +445,7 @@ def test_blockscaled_per_expert_per_token_plans_match_reference(monkeypatch, pha
         )
     quant_info = struct_replace(quant_info, recipe=recipe)
     selected, runner = _runner("nvfp4_pt", quant_info, phase, rank)
+    assert not runner.providers[selected.base_gemm_rows].routes_beside_base
     assert selected.name == (
         "decode.per_expert" if decode else "prefill.per_expert.cutedsl_blockscaled"
     )

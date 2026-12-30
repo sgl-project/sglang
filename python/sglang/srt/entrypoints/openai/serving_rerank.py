@@ -6,7 +6,6 @@ from typing import Any, Dict, List, NamedTuple, Optional, Union
 
 import jinja2
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
 
 from sglang.srt.configs.embedding_model_spec import RerankInputFormat
 from sglang.srt.entrypoints.openai.protocol import (
@@ -20,6 +19,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.utils.json_response import ORJSONResponse
 
 logger = logging.getLogger(__name__)
 

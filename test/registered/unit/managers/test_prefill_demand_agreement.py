@@ -11,7 +11,10 @@ import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -20,9 +23,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    PrefillWrite,
     WindowRetirement,
     demand_inputs,
     largest_fitting_chunk,
@@ -32,13 +37,12 @@ from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     StateGeometry,
     WindowLayers,
+    WindowLifetime,
     kv_layer_decls,
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -56,6 +60,11 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
 RETIRE_AT_ONCE = dict(prefill_retire_lag=0, eviction_interval=1)
+
+
+def tearDownModule():
+    # pytest runs module teardown but omits unittest's module cleanup stack.
+    unittest.doModuleCleanups()
 
 
 def setUpModule():
@@ -108,12 +117,12 @@ def _draft_window(window):
     """A fused draft whose window layers get a band of their own."""
     return FusedDraftPlacement.from_counts(
         counts={"draft_swa": [1]},
-        regions={
-            "draft_swa": DenseDraftRegion(
-                lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
+        geometries={
+            "draft_swa": MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=window)},
+        lifetimes={"draft_swa": WindowLifetime(window=window)},
     )
 
 
@@ -237,7 +246,7 @@ class _AdderCase(CustomTestCase):
             tree_cache=self.tree,
             token_to_kv_pool_allocator=allocator,
             running_batch=batch,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=10000,
             rem_chunk_tokens=chunk,
         )
@@ -266,7 +275,8 @@ class _AdderCase(CustomTestCase):
         if adder.new_chunked_req is not req:
             return True
         for _ in range(prompt):
-            if self._adder(allocator).add_chunked_req(req) is None:
+            adder = self._adder(allocator)
+            if adder.add_chunked_req(req, adder.chunk_budget(req)) is None:
                 self._write_chunk(allocator, req, held)
                 return True
             if req.extend_end <= req.prefix_len:
@@ -325,7 +335,8 @@ class TestAdmission(_AdderCase):
         if self.adder.new_chunked_req is not req:
             return True
         for _ in range(len(req.full_untruncated_fill_ids)):
-            if self._adder(allocator, chunk=chunk).add_chunked_req(req) is None:
+            adder = self._adder(allocator, chunk=chunk)
+            if adder.add_chunked_req(req, adder.chunk_budget(req)) is None:
                 self._write_chunk(allocator, req, held)
                 return True
             if req.extend_end <= req.prefix_len:
@@ -348,11 +359,12 @@ class TestAdmission(_AdderCase):
         self.adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
 
         self.assertEqual(self.adder.can_run_list, [req])
+        self.assertLess(req.extend_end - req.prefix_len, 32)
         self.assertTrue(self._finish(allocator, req, prefix[-8:], chunk=32))
 
     def test_ignore_eos_admission_selects_the_chunk_as_every_admission(self):
-        """BUG REGRESSION. An ignore-EOS request selects, runs and commits its
-        chunk as any admission does, instead of waiting forever when idle."""
+        """An ignore-EOS request on a window pool selects, runs and commits
+        its chunk as any admission does."""
         commitments = {}
         for ignore_eos in (False, True):
             with self.subTest(ignore_eos=ignore_eos):
@@ -481,12 +493,18 @@ class TestMemoryClip(_AdderCase):
         its own length, never the target model's window parameter."""
         only = _storage(state=True, fused_draft=_draft_window(8)).allocator
         self.assertEqual(only._ceiling_windows(63), {"draft_swa": 8})
+        # Before retention binds, the stated length still wins; once bound, the
+        # retained length does.
+        with patch.object(only, "retained_windows", None):
+            self.assertEqual(only._ceiling_windows(63), {"draft_swa": 8})
+        with patch.object(only, "retained_windows", {"draft_swa": 16}):
+            self.assertEqual(only._ceiling_windows(63), {"draft_swa": 16})
         kwargs = dict(token_capacity=64, sliding_window_size=63, chunk_size=None)
-        own = only.max_new_tokens_for_memory(16, 46, **kwargs, **RETIRE_AT_ONCE)
+        own = only.max_new_tokens_for_memory(16, 100, **kwargs, **RETIRE_AT_ONCE)
         with patch.object(only, "retained_windows", {"draft_swa": 63}):
-            target = only.max_new_tokens_for_memory(16, 46, **kwargs, **RETIRE_AT_ONCE)
+            target = only.max_new_tokens_for_memory(16, 100, **kwargs, **RETIRE_AT_ONCE)
         self.assertIsNotNone(own)
-        self.assertGreaterEqual(own, target or 0)
+        self.assertGreater(own, target or 0)
 
 
 class TestHostHitChargedAlike(CustomTestCase):
@@ -494,6 +512,11 @@ class TestHostHitChargedAlike(CustomTestCase):
     (page-ceiled with the extend): admission passes nothing the check refuses."""
 
     def test_both_checks_agree_on_every_fill(self):
+        for extend, host_hit in ((15, 2), (4, 10), (1, 14), (8, 8), (20, 12)):
+            with self.subTest(extend=extend, host_hit=host_hit):
+                self._check_every_fill(extend, host_hit)
+
+    def _check_every_fill(self, extend, host_hit):
         from sglang.srt.mem_cache.capacity import create_prefill_budget
 
         setup_allocator_context()
@@ -515,7 +538,9 @@ class TestHostHitChargedAlike(CustomTestCase):
             window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
-        page, extend, host_hit, max_new = 16, 15, 2, 4
+        page, max_new = 16, 4
+        tree = _tree_cache(window=None)
+        tree.supports_prefix_sharing.return_value = True
         overhead = page
         verdicts = set()
         held = []
@@ -530,14 +555,36 @@ class TestHostHitChargedAlike(CustomTestCase):
                 host_hit_tokens=host_hit,
             )
             fits = budget.can_allocate_prefill(
-                paged_input=budget.ceil_paged_tokens(host_hit + extend) + overhead,
-                extend_input_len=extend,
-                max_new_tokens=max_new,
-                chunk_limit=None,
-                cached_tokens=host_hit,
+                budget.price(
+                    PrefillWrite(
+                        checked_input_tokens=budget.ceil_paged_tokens(host_hit + extend)
+                        + overhead,
+                        extend_input_len=extend,
+                        max_new_tokens=max_new,
+                        chunk_limit=None,
+                        cached_tokens=host_hit,
+                    )
+                )
             )
             with self.subTest(available=allocator.full_available_size()):
                 self.assertEqual(admitted, fits)
+                req = _req("host", extend + host_hit, max_new_tokens=max_new)
+                req.host_hit_length = host_hit
+                adder = PrefillAdder(
+                    page_size=page,
+                    tree_cache=tree,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=SimpleNamespace(reqs=[]),
+                    estimator=DecodeTokenEstimator.fixed(1.0),
+                    rem_input_tokens=10000,
+                    rem_chunk_tokens=None,
+                )
+                # The adder's own shape check admits exactly what admission did.
+                with patch.object(adder, "_commit_prefill_admission") as commit:
+                    adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertEqual(commit.called, admitted)
             verdicts.add(admitted)
             ids = allocator.alloc(page)
             if ids is None:
@@ -551,9 +598,13 @@ class TestDecodeCeiling(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.token_to_kv_pool_allocator = storage.allocator
         queue.req_to_token_pool = storage.requests
-        queue.num_reserved_decode_tokens = 0
         queue.max_total_num_tokens = 10**6
-        queue._uses_swa_tail_prealloc = lambda: False
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            bind_window_tails=False,
+        )
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             output_streamer=MagicMock(),

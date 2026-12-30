@@ -31,11 +31,12 @@ def _load_module_by_path(name: str, path: Path):
 
 
 try:
-    from sglang.benchmark.one_batch_server import (
-        DEFAULT_TIMEOUT,
+    from sglang.benchmark.endpoint import DEFAULT_TIMEOUT
+    from sglang.benchmark.server_batch import (
         should_skip_due_to_max_running_requests,
         should_skip_due_to_token_capacity,
     )
+    from sglang.benchmark.traffic_requests import get_server_info
     from sglang.benchmark.utils import get_tokenizer
     from sglang.srt.speculative.dspark_components.dspark_sps import (
         SpsAdditiveCostTable,
@@ -57,6 +58,7 @@ except ImportError as exc:
     load_sps_table_from_path = _table_module.load_sps_table_from_path
     profile_sps_table = _table_module.profile_sps_table
     DEFAULT_TIMEOUT = 60
+    get_server_info = None
     get_tokenizer = None
     should_skip_due_to_max_running_requests = None
     should_skip_due_to_token_capacity = None
@@ -427,9 +429,7 @@ def fetch_server_context(
     admin_api_key: Optional[str] = None,
     load_url: Optional[str] = None,
 ) -> ServerContext:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    info = response.json()
+    info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
 
     speculative_algorithm = info.get("speculative_algorithm")
     if speculative_algorithm not in PROFILED_ALGORITHMS:
@@ -896,9 +896,8 @@ def set_forced_budget_frac(
 
 
 def fetch_rank_rows(*, base_url: str) -> list[list[SpsRow]]:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    internal_states = response.json().get("internal_states") or []
+    server_info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
+    internal_states = server_info.get("internal_states") or []
     rank_rows: list[list[SpsRow]] = []
     for state in internal_states:
         payload = state.get(INFO_RECORD_PAYLOAD_KEY) or {}
@@ -1209,8 +1208,25 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
     def mbin(m):
         return round(m / mbin_w) * mbin_w
 
+    def m_weights(m):
+        """Each M probe's share of theta(m)."""
+        if not fit_slope:
+            return {mbin(m): 1.0}
+        low, high = mbins
+        share = (m - low) / (high - low)
+        return {low: 1.0 - share, high: share}
+
     bslist = sorted({c["bs"] for c in cells})
     mbins = sorted({mbin(c["M"]) for c in cells})
+    # One bin prices every verify budget the same. A bin per M has more unknowns
+    # than cells, since M differs in nearly every cell, so fit one slope instead.
+    # Batch sizes with a single M each cannot separate it from alpha.
+    fit_slope = len(mbins) == 1 and len({(c["bs"], c["M"]) for c in cells}) > len(
+        bslist
+    )
+    if fit_slope:
+        lengths = [c["M"] for c in cells]
+        mbins = [min(lengths), max(lengths)]
     bs_col = {b: i for i, b in enumerate(bslist[1:])}
     m_col = {m: i for i, m in enumerate(mbins[1:])}
     num_cols = 1 + len(bs_col) + len(m_col)
@@ -1221,8 +1237,9 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
         design[row, 0] = 1.0
         if c["bs"] in bs_col:
             design[row, 1 + bs_col[c["bs"]]] = 1.0
-        if mbin(c["M"]) in m_col:
-            design[row, 1 + len(bs_col) + m_col[mbin(c["M"])]] = 1.0
+        for m, weight in m_weights(c["M"]).items():
+            if m in m_col:
+                design[row, 1 + len(bs_col) + m_col[m]] = weight
 
     beta, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
     bias = float(beta[0])
@@ -1233,7 +1250,13 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
     for m in mbins[1:]:
         theta[m] = float(beta[1 + len(bs_col) + m_col[m]])
 
-    resid = [c["T"] - (bias + alpha[c["bs"]] + theta[mbin(c["M"])]) for c in cells]
+    resid = [
+        c["T"]
+        - bias
+        - alpha[c["bs"]]
+        - sum(theta[m] * weight for m, weight in m_weights(c["M"]).items())
+        for c in cells
+    ]
     rel = [abs(r) / c["T"] * 100 for r, c in zip(resid, cells)]
     rms = (sum(r * r for r in resid) / len(resid)) ** 0.5
     tbar = statistics.fmean(c["T"] for c in cells)

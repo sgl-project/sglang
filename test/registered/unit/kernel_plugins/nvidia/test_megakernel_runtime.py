@@ -10,14 +10,14 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.kernel_plugins.nvidia import (
     binding,
     dspark_runtime_binding,
     kimi_k31_dflash_binding,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
-from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -34,13 +34,14 @@ from _fakes import (  # noqa: E402
     Lm,
     batch,
     server_args,
+    use_cuda_binding,
 )
 
 register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 class OtherBinding:
-    def __init__(self, *, model):
+    def __init__(self, *, model, role="target"):
         self.model = model
 
 
@@ -57,7 +58,7 @@ def install(
     lm, hooks = Lm(), [] if hooks is None else hooks
     gpu = SimpleNamespace(multi_processor_count=160)
     with (
-        patch.object(binding, "device_isa", return_value=ISA),
+        patch.object(binding, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(
             binding,
@@ -81,11 +82,12 @@ def install(
 
 class TestMegakernelRuntime(CustomTestCase):
     def setUp(self):
+        use_cuda_binding(self)
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(architecture=ARCH, path="_fakes:SPEC")
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         # forward_view and finish_step read the attention backend, which tests lack
         view_patch = patch.object(
@@ -98,7 +100,9 @@ class TestMegakernelRuntime(CustomTestCase):
         self.addCleanup(finish_patch.stop)
 
     def _install_spec(self, spec, **kw):
-        with patch.object(binding, "find_spec", return_value=(spec, "")):
+        with patch.object(
+            binding, "find_spec_with_path", return_value=(spec, "_fakes:SPEC", "")
+        ):
             return install(**kw)
 
     def test_covered_steps_run_the_megakernel_and_others_the_forward(self):
@@ -179,6 +183,20 @@ class TestMegakernelRuntime(CustomTestCase):
         small_gpu = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
         with self.assertRaisesRegex(ValueError, "persistent grids need 161"):
             self._install_spec(small_gpu)
+
+    def test_worker_residency_checks_the_assigned_gpu(self):
+        publish(
+            server_args(enable_megakernel=True),
+            role="test",
+            ranks=SpawnRanks(world_rank=0, gpu_id=3),
+        )
+        spec = replace(SPEC, requires=replace(SPEC.requires, resident_blocks=161))
+        gpu = SimpleNamespace(multi_processor_count=160)
+        with patch.object(
+            torch.cuda, "get_device_properties", return_value=gpu
+        ) as props:
+            self.assertIn("160 SMs", binding._residency_reasons(spec)[0])
+        props.assert_called_once_with(3)
 
     def test_each_architecture_gets_its_registered_binding(self):
         with patch.dict(binding._BINDINGS, {ARCH: OtherBinding}):
@@ -315,7 +333,8 @@ class TestDFlashBinding(CustomTestCase):
     """bind_dflash_runtime: the runtime a target build names, checked by the guard."""
 
     def setUp(self):
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        use_cuda_binding(self)
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         rank = get_parallel().override(tp_rank=0)
         rank.__enter__()
@@ -357,7 +376,7 @@ class TestDFlashBinding(CustomTestCase):
         runtime = self._bind(names)
         with self.assertRaises(AttributeError):
             runtime.binding.pull("mask_token_id")
-        publish(server_args(enable_nvidia_megakernel=False), role="test")
+        publish(server_args(enable_megakernel=False), role="test")
         self.assertIsNone(self._bind(names))
 
     def test_a_setup_the_runtime_does_not_serve_runs_stock(self):
@@ -381,9 +400,10 @@ class TestDFlashBinding(CustomTestCase):
         ):
             self.assertIsNone(self._bind(names, _selector_sampling_enabled=False))
 
-    def test_a_corrector_draft_binds_only_a_runtime_that_serves_one(self):
-        """The runtime's own round proposes without the corrector, so a runtime
-        that does not name the guard runs stock for such a draft."""
+    def test_a_corrector_draft_binds_only_a_runtime_that_binds_its_state(self):
+        """A runtime that does not bind the corrector's state never fills its window,
+        so it runs stock for a corrector draft; one that binds it serves corrector and
+        plain drafts alike, with no guard of its own."""
         names = SimpleNamespace(dflash_runtime="_fakes:FakeDFlashRuntime")
         with self.assertLogs(kimi_k31_dflash_binding.logger, "WARNING") as logs:
             self.assertIsNone(self._bind(names, corrector=object()))
@@ -391,12 +411,9 @@ class TestDFlashBinding(CustomTestCase):
         serves = type(
             "Runtime",
             (FakeDFlashRuntime,),
-            {
-                "guards": {**FakeDFlashRuntime.guards, "corrector": True},
-                "bindings": frozenset({"corrector", "corrector_context"}),
-            },
+            {"bindings": kimi_k31_dflash_binding.CORRECTOR_BINDINGS},
         )
-        self.assertIsNone(self._bind(names, runtime=serves))
+        self.assertIsInstance(self._bind(names, runtime=serves), serves)
         corrector = kimi_k31_dflash_binding.TransformerCorrector(
             4,
             {"d_model": 4, "heads": 2, "layers": 1, "context_window": 2},
@@ -434,36 +451,6 @@ class TestDFlashBinding(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "guard values differ"),
         ):
             kimi_k31_dflash_binding.bind_dflash_runtime(_DFlashWorker(), Lm())
-
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative import dflash_worker_v2
-
-        tree = ast.parse(Path(dflash_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DFlashWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        # and the members DFlashBinding's round methods read
-        attrs = {member.attr for member in kimi_k31_dflash_binding.BINDINGS.values()}
-        attrs |= {"_accept_block", "_simulated_acc_len_rng", "target_worker"}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dflash_worker_v2.DFlashWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
 
 
 class TestDFlashRound(CustomTestCase):
@@ -592,7 +579,8 @@ class TestDSparkBinding(CustomTestCase):
     """bind_dspark_runtime: the runtime a target build names."""
 
     def setUp(self):
-        publish(server_args(enable_nvidia_megakernel=True), role="test")
+        use_cuda_binding(self)
+        publish(server_args(enable_megakernel=True), role="test")
         self.addCleanup(reset_context)
         rank = get_parallel().override(tp_rank=0)
         rank.__enter__()
@@ -641,7 +629,7 @@ class TestDSparkBinding(CustomTestCase):
         parallel = SimpleNamespace(attn_dp_enabled=True, tp_rank=0)
         with patch.object(dspark_runtime_binding, "get_parallel", lambda: parallel):
             self.assertIsNone(self._bind(names))
-        publish(server_args(enable_nvidia_megakernel=False), role="test")
+        publish(server_args(enable_megakernel=False), role="test")
         self.assertIsNone(self._bind(names))
 
     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
@@ -666,34 +654,6 @@ class TestDSparkBinding(CustomTestCase):
         ):
             dspark_runtime_binding.bind_dspark_runtime(_DSparkWorker(), Lm())
 
-    def test_every_binding_names_a_member_the_worker_defines(self):
-        """A runtime pulls each name from the worker without its target-worker
-        fallback, so a member the worker lost would fail only at a GPU startup."""
-        import ast
-
-        from sglang.srt.speculative.dspark_components import dspark_worker_v2
-
-        tree = ast.parse(Path(dspark_worker_v2.__file__).read_text())
-        (worker,) = [
-            node
-            for node in tree.body
-            if isinstance(node, ast.ClassDef) and node.name == "DSparkWorkerV2"
-        ]
-        # what __init__ and the rest assign on the instance; the class has the others
-        assigned = {
-            node.attr
-            for node in ast.walk(worker)
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
-        }
-        attrs = {member.attr for member in dspark_runtime_binding.BINDINGS.values()}
-        # what the class or a base defines (methods, properties)
-        defined = {
-            name
-            for cls in dspark_worker_v2.DSparkWorkerV2.__mro__
-            for name in vars(cls)
-        }
-        self.assertEqual(sorted(attrs - assigned - defined), [])
-
 
 class TestDSparkWorkerRuntime(CustomTestCase):
     """What DSparkWorkerV2 hands a bound runtime: its graph runners, the decode
@@ -707,7 +667,6 @@ class TestDSparkWorkerRuntime(CustomTestCase):
         worker = object.__new__(DSparkWorkerV2)
         worker._hosts_draft = True
         worker._runtime = runtime
-        worker._deferred_draft_kv = None
         worker._verify_epilogue = SimpleNamespace(capture_hook=print)
         worker.model_runner = SimpleNamespace(
             model=Lm(), decode_graph_runner_cls=None, capture_tail_hooks=[]

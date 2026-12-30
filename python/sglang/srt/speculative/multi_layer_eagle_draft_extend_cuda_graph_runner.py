@@ -93,7 +93,7 @@ if is_npu():
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-        MultiLayerEagleDraftWorker,
+        MultiLayerEagleWorkerV2,
     )
 
 
@@ -144,7 +144,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     exist) attaches them and runs capture.
     """
 
-    def __init__(self, eagle_worker: MultiLayerEagleDraftWorker, step: int):
+    def __init__(self, eagle_worker: MultiLayerEagleWorkerV2, step: int):
         # Parse args
         self.step = step
         self.eagle_worker = eagle_worker
@@ -321,10 +321,13 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         if self.prune_draft_extend_logits:
             spec_info.select_index = buffers.select_index[:bs]
 
-        capture_mode = (
-            CaptureHiddenMode.NULL
-            if self.model_runner.spec_algorithm.is_standalone()
-            else CaptureHiddenMode.FULL
+        capture_mode = self.eagle_worker._draft_step_capture_mode(
+            self.step,
+            (
+                CaptureHiddenMode.NULL
+                if self.model_runner.spec_algorithm.is_standalone()
+                else CaptureHiddenMode.FULL
+            ),
         )
 
         # Forward batch
@@ -564,7 +567,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
     rotates_in_graph = False
     captures_proposal = True
 
-    def __init__(self, eagle_worker: MultiLayerEagleDraftWorker):
+    def __init__(self, eagle_worker: MultiLayerEagleWorkerV2):
         if is_npu():
             self.captures_proposal = False
         self.eagle_worker = eagle_worker
@@ -1008,7 +1011,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
 class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
     MultiLayerEagleMultiStepDraftExtendCudaGraphRunner
 ):
-    """Single-CG variant (SGLANG_ENABLE_SINGLE_CG_DRAFT): captures all draft steps'
+    """Capture all draft steps'
     forwards + the inter-step input_ids rotation in ONE graph per bucket, instead
     of one graph per step. The worker drops its per-step rotation (rotates_in_graph).
 

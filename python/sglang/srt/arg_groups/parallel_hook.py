@@ -7,10 +7,12 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.arg_groups.attention_hook import _check_dcp_kv_head_layout
 from sglang.srt.arg_groups.cp_tp_group_sharing_hook import (
     resolve_cp_tp_group_sharing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     ep_offset_joiner_of,
     model_config_of,
     resolved_view,
@@ -28,11 +30,13 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
     get_platform,
+    should_use_elastic_mooncake_ep,
 )
 from sglang.srt.utils.common import parse_connector_type
 
@@ -52,6 +56,7 @@ def _boundary_parallelism_overrides(cfg, model_type: str, architecture: str) -> 
         "KimiK31ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
     )
+    hy4 = architecture in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
     if nemotron and cfg.attn_cp_size > 1:
         raise ValueError("Nemotron-H does not support --attn-cp-size > 1")
     if longcat and cfg.enable_prefill_cp and cfg.attn_cp_size > 1:
@@ -64,6 +69,15 @@ def _boundary_parallelism_overrides(cfg, model_type: str, architecture: str) -> 
         # None of these models enters the input-scattered attention scope.
         logger.warning(
             "Disabling input-scattered attention for %s: its forward does not enter that scope",
+            architecture,
+        )
+        return {"enable_attn_tp_input_scattered": False}
+    if hy4 and cfg.enable_attn_tp_input_scattered and cfg.pp_size > 1:
+        # A later pipeline rank's stages cannot bind the input-scattered rows,
+        # so the model's own conditions come too late to turn the path off.
+        logger.warning(
+            "Disabling input-scattered attention for %s: not supported with "
+            "pipeline parallelism",
             architecture,
         )
         return {"enable_attn_tp_input_scattered": False}
@@ -165,6 +179,11 @@ def handle_context_parallelism(server_args: Any):
                 f"(tp_size={cfg.tp_size}, attn_dp_size={view.attn_dp_size}, "
                 f"attn_cp_size={view.attn_cp_size})."
             )
+        _, decode_backend = attention_backends_of(view)
+        if decode_backend == "trtllm_mha":
+            _check_dcp_kv_head_layout(
+                model_config_of(server_args), attn_tp_size, cfg.dcp_size
+            )
 
     if cfg.moe_dp_size > 1:
         # The tp_size is the world size, not the real tensor parallel size
@@ -206,10 +225,22 @@ def handle_context_parallelism(server_args: Any):
         )
 
 
+_KIMI_K3_ARCHS = ("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+_SHARED_EXPERTS_EP_A2A_BACKENDS = (
+    "deepep",
+    "megamoe",
+    "flashinfer_megamoe",
+    "mooncake",
+    "ascend_ops",
+    "ascend_fuseep",
+    "mori",
+)
+
+
 def handle_shared_experts_tp(server_args: Any):
     cfg = resolving_view(server_args)
     size = cfg.shared_experts_tp_size
-    if size is None:
+    if size is None and not cfg.enable_shared_experts_attn_tp:
         return
 
     view = resolved_view(server_args)
@@ -218,6 +249,32 @@ def handle_shared_experts_tp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        model_arch = None
+    else:
+        model_arch = model_config_of(server_args).hf_config.architectures[0]
+    is_kimi_k3 = model_arch in _KIMI_K3_ARCHS
+    ep_a2a = cfg.moe_a2a_backend in _SHARED_EXPERTS_EP_A2A_BACKENDS
+    if size is None:
+        # The deprecated bool only took effect on Ergo and on Kimi-K3 under EP a2a.
+        if model_arch != "ErgoForCausalLM" and not (is_kimi_k3 and ep_a2a):
+            return
+        size = attn_tp_size
+        declare_resolution(
+            server_args, "handle_shared_experts_tp", shared_experts_tp_size=size
+        )
+
+    if model_arch == "ErgoForCausalLM":
+        if size not in (1, attn_tp_size):
+            raise ValueError(
+                f"--shared-experts-tp-size ({size}) for Ergo must be 1 or the "
+                f"attention TP size ({attn_tp_size})."
+            )
+        return
+    if not is_kimi_k3:
+        raise ValueError(
+            "--shared-experts-tp-size is only supported for Kimi-K3 and Ergo."
+        )
     # Shared experts can gather token rows across CP as well as attention TP,
     # then reduce-scatter to the original shards. A subgroup must still fit
     # inside one attention-DP replica / PP stage.
@@ -227,30 +284,41 @@ def handle_shared_experts_tp(server_args: Any):
             f"--shared-experts-tp-size ({size}) must be a positive divisor "
             f"of attention replica size ({replica_size}, attention TP x CP)."
         )
-    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
-        raise ValueError(
-            "--shared-experts-tp-size requires a Kimi-K3 model configuration."
-        )
-    model_arch = model_config_of(server_args).hf_config.architectures[0]
-    if model_arch not in (
-        "KimiK3ForConditionalGeneration",
-        "KimiK31ForConditionalGeneration",
-    ):
-        raise ValueError("--shared-experts-tp-size is only supported for Kimi-K3.")
-    if cfg.moe_a2a_backend not in (
-        "deepep",
-        "megamoe",
-        "mooncake",
-        "ascend_fuseep",
-        "mori",
-    ):
+    if not ep_a2a:
         raise ValueError(
             "--shared-experts-tp-size requires an expert-parallel all-to-all "
-            "backend (deepep, megamoe, mooncake, ascend_fuseep or mori)."
+            "backend (" + ", ".join(_SHARED_EXPERTS_EP_A2A_BACKENDS) + ")."
         )
 
 
-_KDA_DWDP_LOAD_FORMATS_REFUSED = (
+def handle_lm_head_vp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.lm_head_vp_size
+    if size == 1:
+        return
+    if size < 1 or cfg.tp_size % size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must be a positive number that divides "
+            f"the TP size ({cfg.tp_size})."
+        )
+    # GPUs serving one attention DP replica.
+    replica_size = cfg.tp_size // cfg.attn_dp_size
+    if replica_size % size != 0 and size % replica_size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must divide or be a multiple of "
+            f"TP size / attention DP size ({replica_size})."
+        )
+    # TODO(kpham-sgl): Extend VP to other architectures by picking the group in ParallelLMHead.
+    model_arch = (
+        None
+        if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+        else model_config_of(server_args).hf_config.architectures[0]
+    )
+    if model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError("--lm-head-vp-size currently supports only DeepSeek-V4.")
+
+
+_DENSE_DWDP_LOAD_FORMATS_REFUSED = (
     "sharded_state",
     "presharded",
     "remote",
@@ -259,21 +327,60 @@ _KDA_DWDP_LOAD_FORMATS_REFUSED = (
 )
 
 
-def handle_kda_dwdp(server_args: Any):
+def handle_dense_dwdp(server_args: Any):
     cfg = resolving_view(server_args)
-    size = cfg.kda_dwdp_size
+    size = cfg.dense_dwdp_size
     if size is None:
         return
+    if cfg.shared_experts_dwdp_size is not None:
+        raise ValueError(
+            "--dense-dwdp-size and --shared-experts-dwdp-size are mutually exclusive."
+        )
+    attn_tp_size = _validate_dwdp(server_args, flag="--dense-dwdp-size", size=size)
+    if cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
+        raise ValueError(
+            f"--dense-dwdp-size ({size}) needs attention DP and must divide the "
+            f"attention-DP size ({cfg.attn_dp_size}; attention TP {attn_tp_size})."
+        )
+
+
+def handle_shared_experts_dwdp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.shared_experts_dwdp_size
+    if size is None:
+        return
+    attn_tp_size = _validate_dwdp(
+        server_args, flag="--shared-experts-dwdp-size", size=size
+    )
+    if cfg.attn_dp_size > 1:
+        raise ValueError(
+            "--shared-experts-dwdp-size does not support attention DP; use "
+            "--dense-dwdp-size."
+        )
+    shared_tp = cfg.shared_experts_tp_size
+    if shared_tp is None and cfg.enable_shared_experts_attn_tp:
+        shared_tp = attn_tp_size
+    ep_a2a = MoeA2ABackend(cfg.moe_a2a_backend).is_ep_a2a()
+    if not ep_a2a or shared_tp not in (None, 1):
+        raise ValueError(
+            "--shared-experts-dwdp-size shards replicated shared experts: it needs an "
+            f"EP all-to-all MoE backend (got {cfg.moe_a2a_backend!r}) and "
+            f"--shared-experts-tp-size 1 (got {shared_tp})."
+        )
+
+
+def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
+    cfg = resolving_view(server_args)
     if cfg.disaggregation_mode != "prefill":
         raise ValueError(
-            "--kda-dwdp-size runs on PD prefill workers only "
+            f"{flag} runs on PD prefill workers only "
             f"(--disaggregation-mode prefill; got {cfg.disaggregation_mode!r}): a "
             "decoding server would re-gather the sharded weights every step (about "
             "54 GB per rank for K3 at attention TP 1 and N=8)."
         )
     if size < 2 or cfg.tp_size % size != 0:
         raise ValueError(
-            f"--kda-dwdp-size ({size}) must be >= 2 and divide TP size ({cfg.tp_size})."
+            f"{flag} ({size}) must be >= 2 and divide TP size ({cfg.tp_size})."
         )
     view = resolved_view(server_args)
     attn_tp_size = derive_attn_tp_size(
@@ -281,44 +388,39 @@ def handle_kda_dwdp(server_args: Any):
         attn_cp_size=view.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if cfg.attn_dp_size <= 1 or cfg.attn_dp_size % size != 0:
-        raise ValueError(
-            f"--kda-dwdp-size ({size}) needs attention DP and must divide the "
-            f"attention-DP size ({cfg.attn_dp_size}; attention TP {attn_tp_size})."
-        )
     if view.attn_cp_size > 1:
-        raise ValueError("--kda-dwdp-size does not support --attn-cp-size > 1.")
+        raise ValueError(f"{flag} does not support --attn-cp-size > 1.")
     if cfg.pp_size > 1:
-        raise ValueError("--kda-dwdp-size does not support pipeline parallelism.")
-    if cfg.load_format in _KDA_DWDP_LOAD_FORMATS_REFUSED:
+        raise ValueError(f"{flag} does not support pipeline parallelism.")
+    if cfg.load_format in _DENSE_DWDP_LOAD_FORMATS_REFUSED:
         raise ValueError(
-            f"--kda-dwdp-size does not support --load-format {cfg.load_format}: "
+            f"{flag} does not support --load-format {cfg.load_format}: "
             "the shards are filled by the model's load_weights (use a checkpoint format "
             "such as auto or safetensors, or dummy)."
         )
     if cfg.weight_cache_mode != "off":
         raise ValueError(
-            "--kda-dwdp-size does not support --weight-cache-mode "
+            f"{flag} does not support --weight-cache-mode "
             f"{cfg.weight_cache_mode}: cached weights skip the shard loaders."
         )
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
-        raise ValueError("--kda-dwdp-size requires a Kimi-K3 model configuration.")
+        raise ValueError(f"{flag} requires a Kimi-K3 model configuration.")
     from sglang.srt.configs.model_config import is_kimi_k3
 
     hf_config = model_config_of(server_args).hf_config
     if not is_kimi_k3(hf_config):
         raise ValueError(
-            "--kda-dwdp-size is only supported for Kimi-K3 "
-            f"(got {hf_config.architectures[0]})."
+            f"{flag} is only supported for Kimi-K3 (got {hf_config.architectures[0]})."
         )
     graph = cfg.cuda_graph_config
     for phase in ("prefill", "decode"):
         if graph is not None and getattr(graph, phase).backend == Backend.FULL:
             raise ValueError(
-                "--kda-dwdp-size issues its layer-weight gathers between graph "
+                f"{flag} issues its layer-weight gathers between graph "
                 f"segments and cannot run inside a full {phase} CUDA graph; use "
                 f"--cuda-graph-backend-{phase} breakable or disabled."
             )
+    return attn_tp_size
 
 
 def handle_decode_context_parallelism(server_args: Any):
@@ -657,6 +759,19 @@ def handle_elastic_ep(server_args: Any):
         assert cfg.elastic_ep_backend is not None, (
             "--elastic-ep-join-mode requires --elastic-ep-backend to be set."
         )
+        assert not (
+            cfg.ep_join_mode == "recover"
+            and cfg.ep_join_rank_offset == 0
+            and cfg.moe_a2a_backend == "mooncake"
+            and should_use_elastic_mooncake_ep(
+                max_ep_size=cfg.max_ep_size,
+                elastic_ep_initial_size=cfg.elastic_ep_initial_size,
+                tp_size=cfg.tp_size,
+            )
+        ), (
+            "Elastic Mooncake EP recover requires --elastic-ep-join-rank-offset > 0; "
+            "bare-fault recovery requires peer disconnect and reconnect coordination."
+        )
         if cfg.ep_join_mode == "scale":
             assert cfg.node_rank == 1, (
                 "Elastic EP scale-up requires one joining TP group at "
@@ -682,9 +797,16 @@ def handle_elastic_ep(server_args: Any):
         assert cfg.elastic_ep_backend is not None, (
             "--elastic-ep-reuse-cuda-graph requires --elastic-ep-backend to be set."
         )
-        # Only NIXL takes a dispatch width wider than the live cohort.
-        assert cfg.moe_a2a_backend == "nixl", (
+        assert cfg.moe_a2a_backend == "nixl" or (
+            cfg.moe_a2a_backend == "mooncake"
+            and should_use_elastic_mooncake_ep(
+                max_ep_size=cfg.max_ep_size,
+                elastic_ep_initial_size=cfg.elastic_ep_initial_size,
+                tp_size=cfg.tp_size,
+            )
+        ), (
             "--elastic-ep-reuse-cuda-graph requires --moe-a2a-backend nixl "
+            "or elastic mooncake "
             f"(got {cfg.moe_a2a_backend})."
         )
         # A shrink rebuilds the LPLB solvers, and a kept graph replays the old ones.
@@ -710,6 +832,10 @@ def handle_elastic_ep(server_args: Any):
         assert scaling_active, (
             "An Elastic EP joiner requires --elastic-ep-backend and "
             "--max-ep-size larger than its local TP size."
+        )
+    if not scaling_active and cfg.elastic_ep_live_scale:
+        raise ValueError(
+            "--elastic-ep-live-scale requires an elastic deployment with --max-ep-size larger than the local TP size."
         )
     if scaling_active:
         resolved = resolved_view(server_args)
@@ -883,10 +1009,66 @@ def handle_elastic_ep(server_args: Any):
             f"(got ep_size={resolved.ep_size}, tp_size={cfg.tp_size}); "
             "physical EP membership must coincide with the launch-time TP span."
         )
-        assert resolved.moe_a2a_backend == "nixl", (
-            "Elastic EP scale-up requires --moe-a2a-backend nixl "
+        assert resolved.moe_a2a_backend in ("nixl", "mooncake"), (
+            "Elastic EP scale-up requires --moe-a2a-backend nixl or mooncake "
             f"(got moe_a2a_backend={resolved.moe_a2a_backend})."
         )
+
+        if cfg.elastic_ep_live_scale:
+            _validate_live_scale(cfg, attn_tp_size, decode_backend == Backend.FULL)
+
+
+def _validate_live_scale(cfg, attn_tp_size: int, graphs: bool) -> None:
+    if cfg.max_ep_size <= cfg.elastic_ep_initial_size:
+        raise ValueError(
+            "--elastic-ep-live-scale requires room to grow beyond the initial EP size."
+        )
+    if cfg.device != "cuda" or attn_tp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError(
+            "--elastic-ep-live-scale requires CUDA, attention TP 1 and DCP 1."
+        )
+    if cfg.speculative_algorithm is not None or cfg.enable_two_batch_overlap:
+        raise ValueError(
+            "--elastic-ep-live-scale does not support speculative decoding or two-batch overlap."
+        )
+    if (
+        envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+        or envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+    ):
+        raise ValueError(
+            "--elastic-ep-live-scale requires scheduler all-gather and does not support graph-pool borrowing."
+        )
+    if graphs:
+        if not cfg.elastic_ep_reuse_cuda_graph or cfg.moe_dense_tp_size != 1:
+            raise ValueError(
+                "Live scale with full decode graphs requires --elastic-ep-reuse-cuda-graph and --moe-dense-tp-size 1."
+            )
+    elif not cfg.disable_overlap_schedule:
+        raise ValueError("Eager live scale requires --disable-overlap-schedule.")
+    if not _nixl_supports_live_connect():
+        raise ValueError(
+            "--elastic-ep-live-scale requires the NIXL EP CUDA wheel version 1.5.0 or later."
+        )
+
+
+def _nixl_supports_live_connect() -> bool:
+    from importlib.metadata import version
+
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        from nixl_ep import Buffer
+
+        # The 1.4 wheels accept activate=False but invalidate in-flight memory
+        # views. Check the loaded CUDA backend wheel, not the nixl meta package.
+        package = Buffer.__module__.split(".")[0]
+        if package not in ("nixl_ep_cu12", "nixl_ep_cu13"):
+            return False
+        return Version(version(package.replace("nixl_ep_", "nixl-"))) >= Version(
+            "1.5.0"
+        )
+    except (ImportError, OSError, InvalidVersion):
+        return False
 
 
 def handle_eplb_and_dispatch(server_args: Any):

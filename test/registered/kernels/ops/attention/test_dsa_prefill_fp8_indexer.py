@@ -352,6 +352,11 @@ def test_fp8_indexer_topk(cell, heads, row_slice):
         ks, ke, q, w = ks[lo:hi], ke[lo:hi], q[lo:hi], w[lo:hi]
     out = fp8_indexer_topk(q, w, kv, sf, ks, ke, TOPK, out_offsets=ks)
     torch.cuda.synchronize()
+    check_topk(out, q, w, kv, sf, ks, ke)
+
+
+def check_topk(out, q, w, kv, sf, ks, ke):
+    """`out` (offset by `ks`) against DeepGEMM's logits + an exact top-k."""
     lens = (ke - ks).long()
     for r0 in range(0, ks.numel(), 256):
         r1 = min(r0 + 256, ks.numel())
@@ -381,6 +386,39 @@ def test_fp8_indexer_topk(cell, heads, row_slice):
             "key above the k-th logit missed"
         )
         del logits
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+@pytest.mark.parametrize("heads", HEADS)
+def test_fp8_indexer_topk_wide_ties(heads):
+    """Wide exact ties at the k-th logit over 16K keys (zero-gate rows, every logit 0; rows with 1600
+    copies of the k-th logit and distinct logits in its fp16 bin) still return min(topk, len) keys."""
+    ks, ke, keys = make_ragged([(16384, 8, "last")])
+    rows = ks.numel()
+    # Unit q and K along one dim, weights 1 / heads: every logit is exactly kv_scale[key].
+    q = torch.zeros(rows, heads, HEAD_DIM, device="cuda")
+    q[:, :, 0] = 1.0
+    kv = torch.zeros(keys, HEAD_DIM, device="cuda")
+    kv[:, 0] = 1.0
+    w = torch.full((rows, heads), 1.0 / heads, device="cuda")
+    w[0::2] = 0.0
+    g = torch.Generator(device="cuda").manual_seed(13)
+    # 600 keys above the k-th logit 1.0 and 1600 copies of it; the 6000 at 0.5 hold the sampled T,
+    # which puts 1.001-1.003 in the bin of 1.0.
+    sf = torch.cat(
+        [
+            2.0 + torch.arange(500, device="cuda") / 512,
+            1.0 + 1e-3 * (1 + torch.arange(100, device="cuda") % 3),
+            torch.full((1600,), 1.0, device="cuda"),
+            torch.full((6000,), 0.5, device="cuda"),
+            0.25 + 0.2 * torch.rand(keys - 8200, device="cuda", generator=g),
+        ]
+    )
+    sf = sf[torch.randperm(keys, device="cuda", generator=g)].contiguous()
+    q, kv = q.to(torch.float8_e4m3fn), kv.to(torch.float8_e4m3fn)
+    out = fp8_indexer_topk(q, w, kv, sf, ks, ke, TOPK, out_offsets=ks)
+    torch.cuda.synchronize()
+    check_topk(out, q, w, kv, sf, ks, ke)
 
 
 def test_sample_grid_cap():
