@@ -40,6 +40,8 @@ def _mixed_precision_moe_quant_algos(hf_config: Any) -> set:
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5ForCausalLM",
     "Qwen4ExpForConditionalGeneration",
+    "WeMMVideoForConditionalGeneration",
+    "WeMMVideoMoeForConditionalGeneration",
 )
 def _qwen3_moe_family_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)

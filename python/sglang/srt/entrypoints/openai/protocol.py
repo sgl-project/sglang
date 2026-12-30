@@ -606,14 +606,67 @@ class ChatCompletionMessageContentVideoURL(BaseModel):
     max_dynamic_patch: Optional[int] = None
     min_dynamic_patch: Optional[int] = None
     fps: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    num_frames: Optional[int] = Field(default=None, strict=True, gt=0)
+    nframes: Optional[int] = Field(default=None, strict=True, gt=0)
+    min_frames: Optional[int] = Field(default=None, strict=True, ge=2)
     max_frames: Optional[int] = Field(default=None, gt=0)
     max_tokens_per_frame: Optional[int] = Field(default=None, gt=0)
     max_image_tokens: Optional[int] = Field(default=None, gt=0)
+    min_pixels: Optional[int] = Field(default=None, strict=True, gt=0)
+    max_pixels: Optional[int] = Field(default=None, strict=True, gt=0)
+    total_pixels: Optional[int] = Field(default=None, strict=True, gt=0)
     max_long_side_pixel: Optional[int] = None
+    use_audio: Optional[bool] = None
+    audio: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_frame_bounds(self):
+        if (
+            self.num_frames is not None
+            and self.nframes is not None
+            and self.num_frames != self.nframes
+        ):
+            raise ValueError("Conflicting num_frames and nframes")
+        if self.min_frames is not None and self.max_frames is not None:
+            if self.min_frames > self.max_frames:
+                raise ValueError("min_frames must not exceed max_frames")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_video_options(self, handler):
+        # Unspecified WeMM options must leave the legacy URL payload unchanged
+        # so server defaults and other models keep their existing behavior.
+        value = handler(self)
+        for key in (
+            "fps",
+            "num_frames",
+            "nframes",
+            "min_frames",
+            "max_frames",
+            "min_pixels",
+            "max_pixels",
+            "total_pixels",
+            "use_audio",
+            "audio",
+        ):
+            if value.get(key) is None:
+                value.pop(key, None)
+        return value
 
 
 class ChatCompletionMessageContentAudioURL(BaseModel):
     url: str
+
+    timestamp_interval_sec: Optional[float] = Field(
+        default=None, strict=True, gt=0, allow_inf_nan=False
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_timestamp_interval_key(cls, values):
+        if isinstance(values, dict) and "TIMESTAMP_INTERVAL_SEC" in values:
+            raise ValueError("Use lowercase timestamp_interval_sec in audio options")
+        return values
 
 
 class ChatCompletionMessageContentImagePart(BaseModel):
@@ -628,8 +681,26 @@ class ChatCompletionMessageContentImagePart(BaseModel):
 
 
 class ChatCompletionMessageContentVideoPart(BaseModel):
-    type: Literal["video_url"]
-    video_url: ChatCompletionMessageContentVideoURL
+    type: Literal["video_url", "video_audio_url"]
+    video_url: Optional[Union[ChatCompletionMessageContentVideoURL, str]] = None
+    audio_url: Optional[Union[ChatCompletionMessageContentAudioURL, str]] = None
+    uuid: Optional[Union[str, int]] = None
+
+    @model_serializer(mode="wrap")
+    def serialize_media_options(self, handler):
+        value = handler(self)
+        for key in ("audio_url", "uuid"):
+            if value.get(key) is None:
+                value.pop(key, None)
+        return value
+
+    @model_validator(mode="after")
+    def validate_media_sources(self):
+        if not self.video_url and (self.type == "video_url" or not self.audio_url):
+            raise ValueError(
+                "Video part requires video_url; video_audio_url needs at least one media URL"
+            )
+        return self
 
 
 class ChatCompletionMessageContentInputAudio(BaseModel):
@@ -646,6 +717,25 @@ _AUDIO_FORMAT_TO_MIME_TYPE = {
 class ChatCompletionMessageContentAudioURLPart(BaseModel):
     type: Literal["audio_url"]
     audio_url: ChatCompletionMessageContentAudioURL
+
+    timestamp_interval_sec: Optional[float] = Field(
+        default=None, strict=True, gt=0, allow_inf_nan=False
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_timestamp_interval_key(cls, values):
+        if isinstance(values, dict) and "TIMESTAMP_INTERVAL_SEC" in values:
+            raise ValueError("Use lowercase timestamp_interval_sec in audio options")
+        return values
+
+    @model_validator(mode="after")
+    def validate_timestamp_interval(self):
+        values = [self.timestamp_interval_sec, self.audio_url.timestamp_interval_sec]
+        values = [value for value in values if value is not None]
+        if values and any(value != values[0] for value in values[1:]):
+            raise ValueError("Conflicting timestamp interval options")
+        return self
 
 
 class ChatCompletionMessageContentAudioInlinePart(BaseModel):

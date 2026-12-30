@@ -1649,7 +1649,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         prepared = getattr(forward_batch, "_qwen_mtp_qkv", None)
         if prepared is not None:
             return prepared
-        if _is_cuda and self.attn_output_gate:
+        # The fused CUDA kernel accepts only [tokens] positions. MRoPE uses
+        # [3, tokens]; passing it to that kernel silently drops the spatial
+        # axes. Keep the native rotary path for multimodal positions.
+        if _is_cuda and self.attn_output_gate and positions.ndim == 1:
             return self.forward_prepare_cuda_fused(
                 positions=positions,
                 hidden_states=hidden_states,

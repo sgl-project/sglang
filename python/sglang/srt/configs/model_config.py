@@ -265,6 +265,39 @@ _DSA_ARCHITECTURES = frozenset(
 )
 
 
+def _normalize_wemm_architecture(config):
+    """Select native MoE on this instance's config; release files stay public."""
+    if (
+        _hf_arch(config) == "WeMMVideoForConditionalGeneration"
+        and _hf_attr(_hf_attr(config, "text_config"), "model_type")
+        == "qwen3_5_moe_text"
+    ):
+        from sglang.srt.configs.qwen3_5 import Qwen3_5MoeTextConfig
+
+        # The release's custom HF config lacks SGLang's layer/cache properties.
+        # Convert only the isolated runtime text config, preserving its values.
+        original = config.text_config
+        native = Qwen3_5MoeTextConfig(**original.to_dict())
+        layer_types = getattr(original, "layer_types", None)
+        if layer_types is not None:
+            expected = [
+                "attention" if name == "full_attention" else name
+                for name in layer_types
+            ]
+            if native.layers_block_type != expected:
+                raise ValueError(
+                    "WeMM MoE layer_types differs from SGLang "
+                    "full_attention_interval layout"
+                )
+        config.text_config = native
+        config.architectures = [
+            "WeMMVideoMoeForConditionalGeneration"
+            if name == "WeMMVideoForConditionalGeneration"
+            else name
+            for name in config.architectures
+        ]
+
+
 def is_deepseek_dsa(config) -> bool:
     dsa_config = get_dsa_config(config)
     return (
@@ -935,6 +968,7 @@ class ModelConfig:
             self.pointer_head = load_pointer_adapter(self.model_path, revision)
             self.model_path, self.revision = base
             revision = self.revision
+        _normalize_wemm_architecture(self.hf_config)
         self.hf_text_config = get_hf_text_config(self.hf_config)
         if inkling2_loop_num_passes is not None or inkling2_loop_share_cache:
             self._configure_inkling2_loop(
@@ -2891,6 +2925,8 @@ multimodal_model_archs = [
     "Qwen3VLForConditionalGeneration",
     "Qwen3VLMoeForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
+    "WeMMVideoForConditionalGeneration",
+    "WeMMVideoMoeForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "InternS2PreviewForConditionalGeneration",
