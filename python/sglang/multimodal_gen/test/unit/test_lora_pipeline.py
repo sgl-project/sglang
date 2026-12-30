@@ -90,8 +90,15 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
     registry = CollectorRegistry()
     worker = GPUWorker.__new__(GPUWorker)
     worker.pipeline = pipeline
+    worker.server_args = SimpleNamespace()
     worker.metrics = DiffusionMetrics(role="monolithic", replica="0", registry=registry)
-    with patch(_RANK_PATCH, return_value=0):
+    with (
+        patch(_RANK_PATCH, return_value=0),
+        patch(
+            "sglang.multimodal_gen.runtime.managers.gpu_worker"
+            ".get_global_component_residency_manager"
+        ) as residency_manager,
+    ):
         worker.set_lora(
             ["adapter", "second"],
             [None, None],
@@ -99,6 +106,8 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
             strength=[0.5, 0.5],
             merge_mode="merge",
         )
+    # the merge snapshots device weights against the worker's host pin budget
+    residency_manager.assert_called_once_with(pipeline, worker.server_args)
     assert (
         registry.get_sample_value(
             "sglang:diffusion_lora_active_adapters",
@@ -708,6 +717,74 @@ def test_lora_alpha_override_updates_cached_adapter_scale():
     assert pipeline.loaded_adapter_alphas["adapter"] == 8
     assert layer.lora_rank == 1
     assert layer.lora_alpha == 8
+
+
+def test_dynamic_lora_switch_same_path_different_alpha_reapplies_scale(
+    file_lora_pipeline, tmp_path
+):
+    """Switching between cached nicknames sharing a path must apply the target nickname's alpha."""
+    adapter_path = str(tmp_path / "shared.safetensors")
+    save_file(
+        {
+            "linear.lora_A.weight": torch.eye(8),
+            "linear.lora_B.weight": torch.eye(8),
+        },
+        adapter_path,
+    )
+    base = torch.nn.Linear(8, 8, bias=False)
+    with torch.no_grad():
+        base.weight.zero_()
+    layer = wrap_with_lora_layer(base)
+    pipeline = file_lora_pipeline
+    pipeline.lora_layers = {"linear": layer}
+    pipeline.lora_adapters.clear()
+    pipeline.loaded_adapter_paths.clear()
+    pipeline.loaded_adapter_alphas.clear()
+
+    x = torch.ones(1, 8)
+    with torch.compiler.set_stance("force_eager"), torch.no_grad():
+        pipeline.set_lora(
+            "adapter_a",
+            adapter_path,
+            target="transformer",
+            strength=1.0,
+            lora_alpha=8,
+            merge_mode="dynamic",
+        )
+        torch.testing.assert_close(layer(x), x, rtol=0, atol=0)
+
+        pipeline.set_lora(
+            "adapter_b",
+            adapter_path,
+            target="transformer",
+            strength=1.0,
+            lora_alpha=16,
+            merge_mode="dynamic",
+        )
+        torch.testing.assert_close(layer(x), 2.0 * x, rtol=0, atol=0)
+
+        # Switching back to cached adapter_a at strength=0.5 must restore alpha=8 (scale 0.5, not 1.0).
+        pipeline.set_lora(
+            "adapter_a",
+            adapter_path,
+            target="transformer",
+            strength=0.5,
+            merge_mode="dynamic",
+        )
+        assert layer.lora_alpha == 8
+        torch.testing.assert_close(layer(x), 0.5 * x, rtol=0, atol=0)
+
+        # Updating only strength on the already-installed adapter_a still uses in-place reactivation.
+        installed_a = layer.lora_A
+        pipeline.set_lora(
+            "adapter_a",
+            None,
+            target="transformer",
+            strength=0.25,
+            merge_mode="dynamic",
+        )
+        assert layer.lora_A is installed_a
+        torch.testing.assert_close(layer(x), 0.25 * x, rtol=0, atol=0)
 
 
 def _rank0_download_fails(rank, init_method):
