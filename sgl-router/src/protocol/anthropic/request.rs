@@ -233,9 +233,12 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
     let budget = field("budget_tokens");
     let display = field("display");
     if let Some(d) = display {
-        if !matches!(d.as_str(), Some("summarized" | "omitted")) {
+        if !matches!(
+            d.as_str(),
+            Some("summarized" | "omitted" | "updates" | "highlights")
+        ) {
             return Err(format!(
-                "thinking.display: expected summarized or omitted, got {d}"
+                "thinking.display: expected summarized, omitted, updates or highlights, got {d}"
             ));
         }
     }

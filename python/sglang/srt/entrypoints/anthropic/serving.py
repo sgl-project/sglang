@@ -1250,11 +1250,11 @@ class AnthropicServing:
             # The backend has no adaptive throttle, so ``adaptive`` runs as ``enabled``.
             enabled = anthropic_request.thinking.type != "disabled"
             display = anthropic_request.thinking.display
-            if display in ("omitted", "updates"):
+            if display not in (None, "summarized"):
                 logger.warning(
                     "Anthropic thinking.display=%r is accepted for "
-                    "SDK compatibility but reasoning text will still be "
-                    "emitted to the client",
+                    "SDK compatibility but not enforced; full reasoning text "
+                    "will still be emitted to the client",
                     display,
                 )
             self.openai_serving_chat.apply_reasoning_enabled(chat_request, enabled)
