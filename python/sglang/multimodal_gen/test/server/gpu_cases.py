@@ -6,6 +6,7 @@ from pathlib import Path
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_FLUX2_FP8_TRANSFORMER,
+    MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
     MODELOPT_FLUX2_NVFP4_WEIGHTS,
     MODELOPT_HUNYUANVIDEO_FP8_TRANSFORMER,
     MODELOPT_NVFP4_B200_ENV_VARS,
@@ -16,6 +17,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_WAN22_NVFP4_B200_ENV_VARS,
     MODELOPT_WAN22_NVFP4_MODEL,
     T2V_PROMPT,
+    CONVROT_INT8_I2V_CI_sampling_params,
     COSMOS3_NANO_CI_sampling_params,
     DiffusionSamplingParams,
     DiffusionServerArgs,
@@ -758,6 +760,7 @@ if not current_platform.is_hip():
 if current_platform.is_hip():
     ONE_GPU_MODELOPT_FP8_CASES = []
     ONE_GPU_MODELOPT_NVFP4_CASES = []
+    ONE_GPU_CONVROT_INT8_CASES = []
 else:
     ONE_GPU_MODELOPT_FP8_CASES = [
         _make_modelopt_ci_case(
@@ -808,6 +811,17 @@ else:
             run_perf_check=True,
         ),
         _make_modelopt_ci_case(
+            "flux_2_klein_modelopt_nvfp4_t2i",
+            model_path=MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
+            modality="image",
+            sampling_params=T2I_sampling_params,
+            extras=[],
+            env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
+            run_consistency_check=True,
+            run_perf_check=True,
+            disabled="reducing CI load;",
+        ),
+        _make_modelopt_ci_case(
             "ideogram4_nvfp4_t2i",
             model_path="Comfy-Org/Ideogram-4",
             modality="image",
@@ -836,6 +850,25 @@ else:
             env_vars=MODELOPT_WAN22_NVFP4_B200_ENV_VARS,
             run_consistency_check=True,
             run_perf_check=True,
+        ),
+    ]
+    # ConvRot INT8 smoke case (Wan2.2 I2V); the first-frame check covers conditioning.
+    ONE_GPU_CONVROT_INT8_CASES = [
+        _make_modelopt_ci_case(
+            "wan22_convrot_int8_i2v",
+            model_path=DEFAULT_WAN_2_2_I2V_A14B_MODEL_NAME_FOR_TEST,
+            modality="video",
+            sampling_params=CONVROT_INT8_I2V_CI_sampling_params,
+            extras=[
+                "--quantization",
+                "convrot_int8",
+                "--quantization-ignored-layers",
+                "proj_out",
+            ],
+            # Consistency: no golden file at the pinned ci-data-diffusion revision yet.
+            run_consistency_check=False,
+            min_input_first_frame_psnr=18.0,
+            disabled="reducing CI load",
         ),
     ]
 
@@ -1622,6 +1655,7 @@ if not current_platform.is_hip():
     )
 
 ONE_GPU_CASES += ONE_GPU_MODELOPT_FP8_CASES
+ONE_GPU_CASES += ONE_GPU_CONVROT_INT8_CASES
 TWO_GPU_CASES = _with_default_num_gpus(TWO_GPU_CASES, 2)
 
 

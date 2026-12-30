@@ -534,6 +534,8 @@ remove_stale_cuda12_nvidia_wheels() {
     for spec in "${INSTALLED_NVIDIA_WHEELS[@]}"; do
         package_name="${spec%%==*}"
         case "$package_name" in
+            # nvidia-cutlass-dsl[cu13] requires both runtimes in separate cu12/ and cu13/ directories.
+            nvidia-cutlass-dsl-libs-cu12) continue ;;
             *-cu12) STALE_CUDA12_NVIDIA_WHEELS+=("$package_name") ;;
             *) NVIDIA_WHEELS_TO_RESTORE+=("$spec") ;;
         esac
