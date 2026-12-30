@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+from contextlib import nullcontext
 from itertools import groupby
 
 import msgspec
@@ -738,12 +739,12 @@ class Magi2BaseDenoisingStage(DenoisingStage):
         count = getattr(batch.sampling_params, "magi2_chunk_count", 1)
         if count != 1 and getattr(batch, "rollout", False):
             raise ValueError("MAGI-2 latent chunking does not support rollout")
-        with self.use_declared_component(
-            component_name="transformer", module=self.transformer
-        ) as transformer:
-            if count == 1:
-                self._denoise_once(batch, server_args, transformer=transformer)
-            else:
+        if count == 1:
+            self._denoise_once(batch, server_args, transformer=None)
+        else:
+            with self.use_declared_component(
+                component_name="transformer", module=self.transformer
+            ) as transformer:
                 self._denoise_chunks(batch, server_args, transformer, count)
         return batch
 
@@ -915,116 +916,126 @@ class Magi2BaseDenoisingStage(DenoisingStage):
             valid=valid,
             pipeline_config=server_args.pipeline_config,
         )
-        times = torch.stack(
-            (
-                batch.timesteps,
-                batch.paired_timesteps,
-                torch.zeros_like(batch.timesteps),
-            ),
-            dim=1,
+        transformer_ctx = (
+            nullcontext(transformer)
+            if transformer is not None
+            else self.use_declared_component(
+                component_name="transformer", module=self.transformer
+            )
         )
-        dim = server_args.pipeline_config.dit_config.arch_config.time_channel_dim
-        features = sinusoidal_embedding_1d(dim, times.to(video.device) * 1000.0)
-        dt_v_all = dt_a_all = None
-        if isinstance(sampler, Magi2EulerScheduler):
-            dt_v_all, dt_a_all = sampler.precompute_dts(video.device)
+        with transformer_ctx as active_transformer:
+            times = torch.stack(
+                (
+                    batch.timesteps,
+                    batch.paired_timesteps,
+                    torch.zeros_like(batch.timesteps),
+                ),
+                dim=1,
+            )
+            dim = server_args.pipeline_config.dit_config.arch_config.time_channel_dim
+            features = sinusoidal_embedding_1d(dim, times.to(video.device) * 1000.0)
+            dt_v_all = dt_a_all = None
+            if isinstance(sampler, Magi2EulerScheduler):
+                dt_v_all, dt_a_all = sampler.precompute_dts(video.device)
 
-        self._maybe_enable_cache_dit(len(times), batch)
-        if sol_anchor_ranges:
-            batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)
-        batch.extra["_magi2_has_video_ref"] = bool(conditions.get("ref_videos"))
-        try:
-            with (
-                self.progress_bar(
-                    total=len(times), batch=batch, desc="MAGI-2 denoising"
-                ) as bar,
-            ):
-                self._maybe_toggle_quality_fusions(batch)
-                step_plan = (
-                    transformer.prepare_step_plan(
-                        text,
-                        coords,
-                        modality,
-                        valid,
-                        force_dense_video_ranges=tuple(
-                            batch.extra.get("_magi2_sol_anchor_ranges") or ()
-                        ),
+            self._maybe_enable_cache_dit(len(times), batch)
+            if sol_anchor_ranges:
+                batch.extra["_magi2_sol_anchor_ranges"] = tuple(sol_anchor_ranges)
+            batch.extra["_magi2_has_video_ref"] = bool(conditions.get("ref_videos"))
+            try:
+                with (
+                    self.progress_bar(
+                        total=len(times), batch=batch, desc="MAGI-2 denoising"
+                    ) as bar,
+                ):
+                    self._maybe_toggle_quality_fusions(batch)
+                    step_plan = (
+                        active_transformer.prepare_step_plan(
+                            text,
+                            coords,
+                            modality,
+                            valid,
+                            force_dense_video_ranges=tuple(
+                                batch.extra.get("_magi2_sol_anchor_ranges") or ()
+                            ),
+                        )
+                        if hasattr(active_transformer, "prepare_step_plan")
+                        else None
                     )
-                    if hasattr(transformer, "prepare_step_plan")
-                    else None
-                )
-                bcg_runner = (
-                    self._maybe_get_bcg_runner(transformer)
-                    if self._can_use_bcg(
-                        transformer,
-                        step_plan=step_plan,
-                        enable_breakable_cuda_graph=server_args.enable_breakable_cuda_graph,
-                        rollout=rollout,
-                        quality=batch.sampling_params.quality,
-                        cache_dit_enabled=self._cache_dit_enabled,
-                        device=x.device,
-                    )
-                    else None
-                )
-                bcg_plan_kwargs = (
-                    step_plan.bcg_kwargs() if bcg_runner is not None else None
-                )
-                for i in range(len(times)):
-                    self.check_cancelled(batch)
-                    x[:v, :channels] = video.flatten(1).T
-                    x[audio_start:audio_end] = audio
-                    time = features[i].index_select(0, time_ids)
-                    time[valid:] = 0
-                    with (
-                        set_forward_context(
-                            current_timestep=i,
-                            attn_metadata=None,
-                            forward_batch=batch,
+                    bcg_runner = (
+                        self._maybe_get_bcg_runner(active_transformer)
+                        if self._can_use_bcg(
+                            active_transformer,
+                            step_plan=step_plan,
+                            enable_breakable_cuda_graph=(
+                                server_args.enable_breakable_cuda_graph
+                            ),
+                            rollout=rollout,
                             quality=batch.sampling_params.quality,
-                        ),
-                    ):
-                        if bcg_runner is not None:
-                            step_phase = transformer.bcg_step_phase(
-                                i,
+                            cache_dit_enabled=self._cache_dit_enabled,
+                            device=x.device,
+                        )
+                        else None
+                    )
+                    bcg_plan_kwargs = (
+                        step_plan.bcg_kwargs() if bcg_runner is not None else None
+                    )
+                    for i in range(len(times)):
+                        self.check_cancelled(batch)
+                        x[:v, :channels] = video.flatten(1).T
+                        x[audio_start:audio_end] = audio
+                        time = features[i].index_select(0, time_ids)
+                        time[valid:] = 0
+                        with (
+                            set_forward_context(
+                                current_timestep=i,
+                                attn_metadata=None,
+                                forward_batch=batch,
                                 quality=batch.sampling_params.quality,
-                                device=x.device,
-                            )
-                            velocity = bcg_runner(
-                                x=x,
-                                time_features=time,
-                                plan_step_phase=step_phase,
-                                **bcg_plan_kwargs,
-                            )
-                        elif step_plan is not None:
-                            velocity = transformer(
-                                x, time_features=time, step_plan=step_plan
-                            )
-                        else:
-                            velocity = transformer(
-                                x, text, coords, modality, time, valid
-                            )
-                    deltas = (
-                        {"dt_v": dt_v_all[i], "dt_a": dt_a_all[i]}
-                        if dt_v_all is not None and dt_a_all is not None
-                        else {}
-                    )
-                    video, audio = sampler.step(
-                        i,
-                        video,
-                        audio,
-                        velocity[:v, :channels].T.reshape_as(video),
-                        velocity[audio_start:audio_end],
-                        **deltas,
-                    )
-                    if first_frame is not None and not rollout:
-                        video[:, :1] = first_frame
-                    # Keep the previous prediction from splitting a large free block
-                    # during the next transformer call.
-                    del time, velocity
-                    bar.update()
-        finally:
-            batch.extra.pop("_magi2_sol_anchor_ranges", None)
-            _release_denoising_workspaces(self.transformer)
+                            ),
+                        ):
+                            if bcg_runner is not None:
+                                step_phase = active_transformer.bcg_step_phase(
+                                    i,
+                                    quality=batch.sampling_params.quality,
+                                    device=x.device,
+                                )
+                                velocity = bcg_runner(
+                                    x=x,
+                                    time_features=time,
+                                    plan_step_phase=step_phase,
+                                    **bcg_plan_kwargs,
+                                )
+                            elif step_plan is not None:
+                                velocity = active_transformer(
+                                    x, time_features=time, step_plan=step_plan
+                                )
+                            else:
+                                velocity = active_transformer(
+                                    x, text, coords, modality, time, valid
+                                )
+                        deltas = (
+                            {"dt_v": dt_v_all[i], "dt_a": dt_a_all[i]}
+                            if dt_v_all is not None and dt_a_all is not None
+                            else {}
+                        )
+                        video, audio = sampler.step(
+                            i,
+                            video,
+                            audio,
+                            velocity[:v, :channels].T.reshape_as(video),
+                            velocity[audio_start:audio_end],
+                            **deltas,
+                        )
+                        if first_frame is not None and not rollout:
+                            video[:, :1] = first_frame
+                        # Keep the previous prediction from splitting a large free block
+                        # during the next transformer call.
+                        del time, velocity
+                        bar.update()
+            finally:
+                batch.extra.pop("_magi2_sol_anchor_ranges", None)
+                _release_denoising_workspaces(self.transformer)
         finalize_magi2_rollout(
             batch,
             video=video,
