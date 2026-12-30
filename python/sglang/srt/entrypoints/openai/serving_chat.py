@@ -3325,7 +3325,8 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             result = self._apply_conversation_template(request, is_multimodal)
 
-        # Share one prompt-derived state across XGrammar and inline output parsing.
+        # Share one prompt-derived state across XGrammar, the scheduler's reasoning
+        # gate and inline output parsing.
         prompt_opens_reasoning = False
         if self.uses_qwen4_thinking_kwargs:
             start_tok, end_tok = self._inline_think_tokens()
@@ -3524,7 +3525,12 @@ class OpenAIServingChat(OpenAIServingBase):
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
         result.tool_call_constraint_covers_answer = tool_call_constraint_covers_answer
-        result.require_reasoning = thinking_mode
+        # A continued or pre-tokenized prompt may have closed its think block already;
+        # the scheduler would then hold the grammar for a </think> that never comes.
+        # Only Qwen4 fills this state today; None keeps the thinking setting.
+        result.require_reasoning = (
+            thinking_mode and request._inline_reasoning_open is not False
+        )
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
                 request, result, template_tool_parser
@@ -4823,15 +4829,11 @@ class OpenAIServingChat(OpenAIServingBase):
             elif opening:
                 text = self._restore_tool_call_stop(text, finish_reason, request)
             elif self.reasoning_parser and request.separate_reasoning:
-                force_reasoning = (
-                    self.template_manager.force_reasoning
-                    or self._get_reasoning_from_request(request)
-                )
                 try:
                     parser = ReasoningParser(
                         model_type=self.reasoning_parser,
                         stream_reasoning=False,
-                        force_reasoning=force_reasoning,
+                        force_reasoning=self._output_starts_in_reasoning(request),
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
@@ -5263,6 +5265,16 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         return ChoiceLogprobs(content=token_logprobs)
 
+    def _output_starts_in_reasoning(self, request: ChatCompletionRequest) -> bool:
+        # Set only for Qwen4: its prompt can be past </think> with thinking on, and
+        # the output then has no </think> to end the reasoning.
+        if request._inline_reasoning_open is False:
+            return False
+        return (
+            self.template_manager.force_reasoning
+            or self._get_reasoning_from_request(request)
+        )
+
     def _process_reasoning_stream(
         self,
         index: int,
@@ -5277,14 +5289,10 @@ class OpenAIServingChat(OpenAIServingBase):
             if self._continued_tool_call(request):
                 reasoning_parser_dict[index] = None
                 return None, delta
-            is_force_reasoning = (
-                self.template_manager.force_reasoning
-                or self._get_reasoning_from_request(request)
-            )
             reasoning_parser_dict[index] = ReasoningParser(
                 self.reasoning_parser,
                 request.stream_reasoning,
-                is_force_reasoning,
+                self._output_starts_in_reasoning(request),
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=self._tool_call_parsing_active(request),

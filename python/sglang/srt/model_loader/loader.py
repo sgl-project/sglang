@@ -471,12 +471,22 @@ def post_load_weights(model: nn.Module) -> None:
 def _rename_mxfp8_scales(
     *, model: nn.Module, weights: Iterable[Tuple[str, torch.Tensor]]
 ) -> Iterable[Tuple[str, torch.Tensor]]:
-    """An MXFP8 checkpoint says weight_scale for what a model calls weight_scale_inv."""
+    """An MXFP8 checkpoint says weight_scale for what a model calls weight_scale_inv. A
+    mixed ModelOpt checkpoint does so for its MXFP8 scales, which are uint8."""
     quant_config = getattr(model, "quant_config", None)
-    if quant_config is None or quant_config.get_name() != "mxfp8":
+    quant_name = quant_config.get_name() if quant_config is not None else None
+    if quant_name not in ("mxfp8", "modelopt_mixed"):
         return weights
     return (
-        (f"{name}_inv" if name.endswith(".weight_scale") else name, tensor)
+        (
+            (
+                f"{name}_inv"
+                if name.endswith(".weight_scale")
+                and (quant_name == "mxfp8" or tensor.dtype == torch.uint8)
+                else name
+            ),
+            tensor,
+        )
         for name, tensor in weights
     )
 
