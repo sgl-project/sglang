@@ -2812,5 +2812,46 @@ def test_qsa_triton_empty_rows_and_all_masked_tiles_are_finite():
     assert torch.equal(out_pf[1], torch.zeros_like(out_pf[1]))
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 0),
+    reason="SM80 paired prefill",
+)
+@pytest.mark.parametrize("shift", [0, 15, 512])
+def test_paired_sm80_preserves_selection_and_tail(shift):
+    # A union of 527 blocks puts the final six tail slots across a tile boundary.
+    n, length = 4, 4112
+    device = torch.device("cuda")
+    dtype = torch.float16
+    q = torch.randn(n, 16, 256, device=device, dtype=dtype)
+    k, v = torch.randn(2, length, 2, 256, device=device, dtype=dtype)
+    blocks = torch.arange(512, device=device, dtype=torch.int32).repeat(n, 1)
+    blocks[1::2] += shift
+    counts = torch.arange(n, device=device, dtype=torch.int32)
+    cols = torch.arange(3, device=device, dtype=torch.int32)
+    tail = torch.where(cols < counts[:, None], cols + 4096, -1)
+    expanded = (
+        4 * blocks[:, :, None] + torch.arange(4, device=device, dtype=torch.int32)
+    ).reshape(n, -1)
+    ids = torch.cat((expanded, tail), dim=1)
+    actual = sparse_gqa_fwd_interface_triton_ck(
+        q,
+        k,
+        v,
+        ids,
+        torch.tensor([0, n], device=device, dtype=torch.int32),
+        torch.tensor([0, length], device=device, dtype=torch.int32),
+        torch.tensor([length], device=device, dtype=torch.int32),
+        1 / 16,
+        n,
+        paired_sm80=True,
+    )
+    for row in range(n):
+        selected = ids[row][ids[row] >= 0].long()
+        keys, values = [x[selected].transpose(0, 1).float() for x in (k, v)]
+        scores = q[row].view(2, 8, 256).float() @ keys.transpose(1, 2)
+        ref = ((scores / 16).softmax(-1) @ values).reshape(16, 256)
+        torch.testing.assert_close(actual[row].float(), ref, atol=0.0004, rtol=0.02)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

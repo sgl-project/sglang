@@ -427,8 +427,35 @@ def pack_qsa_prefill_kv(
 
 
 def sparse_gqa_fwd_interface_triton_ck(
-    q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
+    q,
+    k,
+    v,
+    indices,
+    cu_q,
+    cu_k,
+    kv_lens,
+    scale,
+    max_q: Optional[int] = None,
+    *,
+    paired_sm80: bool = False,
 ):
+    """For paired_sm80, pass one packed request with no padded query rows.
+
+    Each selection must list 512 distinct aligned four-token blocks, followed
+    by up to three causal tokens padded with -1. The caller guarantees that
+    cu_q and cu_k span their tensors and kv_lens equals the packed length.
+    """
+    if paired_sm80:
+        from sglang.kernels.ops.attention.qsa_prefill.paired_sm80 import paired_prefill
+
+        if (
+            cu_q.numel() != 2
+            or cu_k.numel() != 2
+            or kv_lens.numel() != 1
+            or scale != 1 / 16
+        ):
+            raise ValueError("Paired QSA requires one request with scale 1/16")
+        return paired_prefill(q, k, v, indices)
     k, v = k.contiguous(), v.contiguous()
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
