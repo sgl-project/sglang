@@ -781,26 +781,16 @@ class QSAIndexer(MultiPlatformOp):
         )
 
         rows = q.shape[0]
-        # .to(int32) does not densify a strided int32 view; scorer and selector
-        # disagree on stride, so normalize metadata before launch.
-        lengths = compressed_lengths.to(torch.int32).reshape(-1).contiguous()
+        # The scorer reads lengths and page ids with unit stride.
+        lengths = compressed_lengths.to(torch.int32).contiguous()
         page_table = compressed_page_table.to(torch.int32).contiguous()
-        if page_table.stride(-1) != 1:
-            page_table = page_table.contiguous()
         request_rows = torch.arange(rows, device=q.device, dtype=torch.int32)
         if rows_per_request > 1 and rows % rows_per_request == 0:
             # Verify rows of one request are consecutive and share its page-table row.
             page_table = page_table[::rows_per_request].contiguous()
-            request_rows = (request_rows // rows_per_request).contiguous()
+            request_rows = request_rows // rows_per_request
         else:
             rows_per_request = 1
-        # Score-free path when every complete-block count fits in top-k.
-        if rows > 0 and int(lengths.max().item()) <= self.block_topk:
-            out = lengths.new_full((rows, self.block_topk), -1)
-            cols = torch.arange(self.block_topk, device=q.device, dtype=torch.int32)
-            live = cols[None, :] < lengths[:, None]
-            out = torch.where(live, cols[None, :].expand_as(out), out)
-            return out
         logits = launch_gluon_qsa_block_scores_gfx950(
             q[:, : self.index_n_heads],
             compressed_cache.view(-1, 1, compressed_cache.shape[-1]),
@@ -808,6 +798,7 @@ class QSAIndexer(MultiPlatformOp):
             request_rows,
             lengths,
             page_size=compressed_cache.shape[1],
+            min_scored_len=self.block_topk,
             queries_per_request=rows_per_request,
         )
         return launch_gluon_qsa_block_topk_select_gfx950(

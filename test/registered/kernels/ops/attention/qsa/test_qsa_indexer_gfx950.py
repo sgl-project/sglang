@@ -2,8 +2,7 @@
 
 ``QSAIndexer`` takes the ported gfx950 Gluon block scorer and radix top-k in
 ``kernels/ops/attention/qsa_indexer_gluon_gfx950.py`` for decode rows under ``SGLANG_ROCM_GFX950_QSA_INDEXER``.
-Each case checks the same block selection as the in-tree TileLang scorer and fast_topk on the
-same inputs.
+Each case checks the same block selection as the in-tree scorer and top-k on the same inputs.
 """
 
 import unittest
@@ -41,7 +40,7 @@ def _indexer():
     return _IndexerStub()
 
 
-def _decode_inputs(requests, rows_per_request, max_blocks, seed):
+def _decode_inputs(requests, rows_per_request, max_blocks, seed, base=None):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     pages = -(-max_blocks // _PAGE)
     rows = requests * rows_per_request
@@ -53,9 +52,16 @@ def _decode_inputs(requests, rows_per_request, max_blocks, seed):
     q = torch.zeros(rows, _PADDED_HEADS, _DIM, device="cuda", dtype=torch.bfloat16)
     q[:, :_HEADS] = torch.randn(rows, _HEADS, _DIM, generator=gen, device="cuda")
     # The verify rows of a request see one more compressed block each, at most.
-    base = torch.randint(
-        1, max_blocks - rows_per_request + 2, (requests,), generator=gen, device="cuda"
-    )
+    if base is None:
+        base = torch.randint(
+            1,
+            max_blocks - rows_per_request + 2,
+            (requests,),
+            generator=gen,
+            device="cuda",
+        )
+    else:
+        base = torch.tensor(base, device="cuda")
     step = torch.arange(rows_per_request, device="cuda").repeat(requests)
     lengths = (base.repeat_interleave(rows_per_request) + step).to(torch.int32)
     page_table = request_pages.repeat_interleave(rows_per_request, dim=0)
@@ -85,10 +91,15 @@ class TestQSAIndexerGfx950(CustomTestCase):
     def tearDown(self):
         qsa_indexer._gfx950_indexer_enabled.cache_clear()
 
-    def _assert_same_blocks(self, requests, rows_per_request, max_blocks, seed):
-        inputs = _decode_inputs(requests, rows_per_request, max_blocks, seed)
-        expected = _select(False, inputs, rows_per_request)
+    def _assert_same_blocks(
+        self, requests, rows_per_request, max_blocks, seed, base=None
+    ):
+        inputs = _decode_inputs(requests, rows_per_request, max_blocks, seed, base)
         actual = _select(True, inputs, rows_per_request)
+        self._assert_in_tree_blocks(actual, inputs, rows_per_request)
+
+    def _assert_in_tree_blocks(self, actual, inputs, rows_per_request):
+        expected = _select(False, inputs, rows_per_request)
         self.assertEqual(actual.shape, expected.shape)
         lengths = inputs[3].tolist()
         for row, length in enumerate(lengths):
@@ -111,6 +122,32 @@ class TestQSAIndexerGfx950(CustomTestCase):
 
     def test_rows_within_topk_select_every_block(self):
         self._assert_same_blocks(requests=6, rows_per_request=4, max_blocks=400, seed=2)
+
+    def test_lengths_around_topk_select_the_in_tree_blocks(self):
+        base = [0, 1, 511, 512, 513]
+        self._assert_same_blocks(
+            requests=5, rows_per_request=1, max_blocks=528, seed=3, base=base
+        )
+
+    def test_verify_group_that_crosses_topk_selects_the_in_tree_blocks(self):
+        # The rows of the second request have 511, 512, 513, and 514 blocks.
+        self._assert_same_blocks(
+            requests=3, rows_per_request=4, max_blocks=2000, seed=4, base=[7, 511, 1500]
+        )
+
+    def test_graph_captured_with_short_rows_replays_long_rows(self):
+        inputs = _decode_inputs(
+            requests=3, rows_per_request=4, max_blocks=2000, seed=5, base=[1, 100, 508]
+        )
+        _select(True, inputs, rows_per_request=4)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = _select(True, inputs, rows_per_request=4)
+        lengths = inputs[3]
+        for added_blocks in (0, 4, 1400):
+            lengths += added_blocks
+            graph.replay()
+            self._assert_in_tree_blocks(actual, inputs, rows_per_request=4)
 
 
 class TestQSAIndexerGfx950Switch(CustomTestCase):

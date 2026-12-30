@@ -33,9 +33,8 @@
 query rows with one MFMA: the rows' index heads form the M dimension, so a
 gathered key tile is shared by every row of the tile that belongs to its
 request. ``gluon_qsa_block_topk_select_gfx950`` selects each row's top
-blocks from the FP32 scores. ``launch_gluon_qsa_block_topk_stream_gfx950``
-runs both over row chunks whose scores fit a scratch budget. See the "gfx950
-QSA indexer" section of ``ops/README.md``.
+blocks from the FP32 scores. A row that fits the top-k selects every block, so
+neither kernel computes or reads its scores.
 """
 
 from __future__ import annotations
@@ -56,7 +55,6 @@ cdna4 = gl.amd.cdna4
 __all__ = [
     "launch_gluon_qsa_block_scores_gfx950",
     "launch_gluon_qsa_block_topk_select_gfx950",
-    "launch_gluon_qsa_block_topk_stream_gfx950",
 ]
 
 # MFMA M rows (query rows x padded index heads) per score tile: the MFMA's
@@ -251,6 +249,13 @@ def _head_sum(
         )
 
 
+@gluon.jit
+def _scored_blocks(complete, min_scored_len, num_blocks):
+    # A row of at most min_scored_len blocks selects them all, so it needs no
+    # scores. The test is on the device: a captured graph replays any lengths.
+    return gl.where(complete > min_scored_len, gl.minimum(complete, num_blocks), 0)
+
+
 @gluon.jit(
     launch_metadata=_score_metadata,
     do_not_specialize=["rows", "num_blocks", "col_splits"],
@@ -265,6 +270,7 @@ def gluon_qsa_block_scores_gfx950(
     rows,
     num_blocks,
     page_size,
+    min_scored_len,
     col_splits,
     stride_q_n,
     stride_q_h,
@@ -314,6 +320,7 @@ def gluon_qsa_block_scores_gfx950(
         gl.int32
     )
     complete = cdna4.buffer_load(complete_blocks, q_rows, mask=row_mask, other=0)
+    scored = _scored_blocks(complete, min_scored_len, num_blocks)
 
     m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, q_layout))
     d = gl.arange(0, HEAD_DIM_PAD, layout=gl.SliceLayout(0, q_layout))
@@ -351,6 +358,7 @@ def gluon_qsa_block_scores_gfx950(
     score_cols: gl.constexpr = gl.SliceLayout(0, score_layout)
     s_rows = row0 + gl.arange(0, BLOCK_Q, layout=score_rows)
     s_complete = cdna4.buffer_load(complete_blocks, s_rows, mask=s_rows < rows, other=0)
+    s_scored = _scored_blocks(s_complete, min_scored_len, num_blocks)
     s_requests = cdna4.buffer_load(
         request_indices, s_rows, mask=s_rows < rows, other=-1
     ).to(gl.int32)
@@ -370,20 +378,16 @@ def gluon_qsa_block_scores_gfx950(
         )
         in_run = row_mask & (q_idx >= start) & (q_idx < run_end)
         frontier = gl.where(
-            request >= 0,
-            gl.minimum(gl.max(gl.where(in_run, complete, 0), axis=0), num_blocks),
-            0,
+            request >= 0, gl.max(gl.where(in_run, scored, 0), axis=0), 0
         ).to(gl.int32)
         # This program's tiles of the run: split, split + col_splits, ...
         my_tiles = gl.maximum(gl.cdiv(frontier, BLOCK_N) - split, 0)
         my_tiles = gl.cdiv(my_tiles, col_splits)
-        # Store the run's rows below their own complete prefix (selection
+        # Store the run's rows below their own scored prefix (selection
         # reads only that prefix).
-        s_limit = gl.where(
-            (s_rows < rows) & (s_requests == request),
-            gl.minimum(s_complete, num_blocks),
-            0,
-        ).to(gl.int32)
+        s_limit = gl.where((s_rows < rows) & (s_requests == request), s_scored, 0).to(
+            gl.int32
+        )
         for chunk in range(0, my_tiles, CHUNK_TILES):
             chunk_tiles = gl.minimum(my_tiles - chunk, CHUNK_TILES)
             first_tile = split + chunk * col_splits
@@ -687,7 +691,6 @@ def gluon_qsa_block_topk_select_gfx950(
     stride_l_n,
     stride_o_n,
     stride_len,
-    HAS_LENGTHS: gl.constexpr,
     TOPK: gl.constexpr,
     GROUP: gl.constexpr,
     LIST_VEC: gl.constexpr,
@@ -733,11 +736,16 @@ def gluon_qsa_block_topk_select_gfx950(
     # The launcher checks 16-byte aligned rows.
     row_ptr = gl.multiple_of(logits + row.to(gl.int64) * stride_l_n, 16)
     out_row = out + row.to(gl.int64) * stride_o_n
-    if HAS_LENGTHS:
-        # Score tails may be uninitialized. Bound every pass by the live prefix.
-        n_cols = gl.minimum(
-            gl.maximum(gl.load(lengths + row * stride_len), 0), n_cols
-        ).to(gl.int32)
+    # Score tails may be uninitialized. Bound every pass by the live prefix.
+    n_cols = gl.minimum(gl.maximum(gl.load(lengths + row * stride_len), 0), n_cols).to(
+        gl.int32
+    )
+    pad = gl.arange(0, TOPK, layout=out_layout)
+    if n_cols <= TOPK:
+        # Every block is selected. The scorer skips these rows, so their
+        # scores must not be read.
+        gl.store(out_row + pad, gl.where(pad < n_cols, pad, -1))
+        return
 
     smem_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     # The group histogram's BINS bins, then eight 256-bin histograms for the
@@ -854,7 +862,6 @@ def gluon_qsa_block_topk_select_gfx950(
             num_warps,
         )
     # Fewer than TOPK finite scores: pad with -1.
-    pad = gl.arange(0, TOPK, layout=out_layout)
     gl.store(
         out_row + pad,
         gl.full([TOPK], -1, gl.int32, out_layout),
@@ -870,7 +877,7 @@ def _launch_block_scores(
     complete_blocks: torch.Tensor,
     *,
     page_size: int,
-    out: torch.Tensor | None,
+    min_scored_len: int,
     block_q: int,
     heads_pad: int,
     chunk_tiles: int,
@@ -880,11 +887,7 @@ def _launch_block_scores(
 
     rows, num_heads, head_dim = query.shape
     num_blocks = page_table.shape[1] * page_size
-    if out is None:
-        out = torch.empty((rows, num_blocks), dtype=torch.float32, device=query.device)
-    elif out.shape != (rows, num_blocks) or out.stride(-1) != 1:
-        raise ValueError("QSA score output must be [rows, blocks] with contiguous rows")
-    logits = out
+    logits = torch.empty((rows, num_blocks), dtype=torch.float32, device=query.device)
     if rows == 0 or num_blocks == 0:
         return logits
     if query.stride(-1) != 1 or key_cache.stride(-1) != 1:
@@ -924,6 +927,7 @@ def _launch_block_scores(
         rows,
         num_blocks,
         page_size,
+        min_scored_len,
         col_splits,
         query.stride(0),
         query.stride(1),
@@ -963,8 +967,8 @@ def launch_gluon_qsa_block_scores_gfx950(
     complete_blocks: torch.Tensor,
     *,
     page_size: int,
+    min_scored_len: int,
     queries_per_request: int | None,
-    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Score every compressed block for each query row.
 
@@ -978,16 +982,15 @@ def launch_gluon_qsa_block_scores_gfx950(
             contiguous.
         complete_blocks: Fully compressed block count per row.
         page_size: Compressed rows per page.
+        min_scored_len: Rows with at most this many blocks are not scored.
         queries_per_request: Uniform consecutive rows per request, or
             ``None`` for ragged runs. It only picks the tile: small batches
             of one row per request score one row per tile.
-        out: Optional FP32 destination shaped ``[rows, pages * page_size]``
-            with a contiguous last dimension.
 
     Returns:
         FP32 scores shaped ``[rows, pages * page_size]``: ``sum_h relu(q_h .
-        k)`` below each row's ``complete_blocks``. Values outside that prefix
-        are undefined. Scores do not depend on the tile.
+        k)`` below each scored row's ``complete_blocks``. All other values are
+        undefined. Scores do not depend on the tile.
     """
 
     num_heads = query.shape[1]
@@ -1012,7 +1015,7 @@ def launch_gluon_qsa_block_scores_gfx950(
         request_indices,
         complete_blocks,
         page_size=page_size,
-        out=out,
+        min_scored_len=min_scored_len,
         **tile,
     )
 
@@ -1021,19 +1024,19 @@ def launch_gluon_qsa_block_topk_select_gfx950(
     logits: torch.Tensor,
     topk: int,
     *,
-    lengths: torch.Tensor | None,
-    out: torch.Tensor | None = None,
+    lengths: torch.Tensor,
 ) -> torch.Tensor:
     """Select each row's ``topk`` largest finite scores.
+
+    A row with at most ``topk`` columns selects them all, and its scores are
+    not read.
 
     Args:
         logits: FP32 scores shaped ``[rows, cols]`` with 16-byte aligned,
             contiguous rows; ``-inf`` and NaN entries are never selected.
         topk: Entries selected per row, a power of two below 65536.
         lengths: Per-row valid column counts, clamped to the score width.
-            Pass None to scan full rows. Columns past the counts are not read.
-        out: Optional int32 destination shaped ``[rows, topk]`` with a
-            contiguous last dimension.
+            Columns past the counts are not read.
 
     Returns:
         Int32 column ids shaped ``[rows, topk]`` in increasing order, padded
@@ -1042,11 +1045,7 @@ def launch_gluon_qsa_block_topk_select_gfx950(
     """
 
     rows, cols = logits.shape
-    if out is None:
-        out = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
-    elif out.shape != (rows, topk) or out.stride(-1) != 1:
-        raise ValueError("QSA top-k output must be [rows, topk] with contiguous rows")
-    selected = out
+    selected = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
     if rows == 0:
         return selected
     if logits.stride(-1) != 1:
@@ -1071,8 +1070,7 @@ def launch_gluon_qsa_block_topk_select_gfx950(
         cols,
         logits.stride(0),
         selected.stride(0),
-        lengths.stride(0) if lengths is not None else 0,
-        HAS_LENGTHS=lengths is not None,
+        lengths.stride(0),
         TOPK=topk,
         GROUP=cap // (2 * topk),
         LIST_VEC=cap // (64 * warps),
@@ -1080,70 +1078,4 @@ def launch_gluon_qsa_block_topk_select_gfx950(
         GROUP_UNROLL=_SELECT_GROUP_UNROLL if rows < _SELECT_UNROLL_ROWS else 1,
         **extern_compile_options(),
     )
-    return selected
-
-
-def launch_gluon_qsa_block_topk_stream_gfx950(
-    query: torch.Tensor,
-    key_cache: torch.Tensor,
-    page_table: torch.Tensor,
-    request_indices: torch.Tensor,
-    complete_blocks: torch.Tensor,
-    *,
-    page_size: int,
-    block_topk: int,
-    max_partial_bytes: int,
-) -> torch.Tensor:
-    """Select each query row's ``block_topk`` best blocks within a score budget.
-
-    Scores rows in chunks whose FP32 scores fit ``max_partial_bytes`` and
-    selects each chunk's blocks before scoring the next, so the selection
-    equals that of :func:`launch_gluon_qsa_block_scores_gfx950` followed by
-    :func:`launch_gluon_qsa_block_topk_select_gfx950` over all rows.
-
-    Args:
-        query, key_cache, page_table, request_indices, complete_blocks,
-            page_size: As :func:`launch_gluon_qsa_block_scores_gfx950`.
-        block_topk: Blocks selected per row, a power of two below 65536.
-        max_partial_bytes: Scratch budget for one chunk's scores; it must
-            hold at least one row of ``pages * page_size`` FP32 scores.
-
-    Returns:
-        Int32 block ids shaped ``[rows, block_topk]`` in increasing order,
-        padded with ``-1`` for rows with fewer complete blocks.
-    """
-
-    rows = query.shape[0]
-    num_blocks = page_table.shape[1] * page_size
-    selected = torch.empty((rows, block_topk), dtype=torch.int32, device=query.device)
-    if rows == 0:
-        return selected
-    chunk_rows = min(rows, max_partial_bytes // (4 * max(num_blocks, 1)))
-    if chunk_rows == 0:
-        raise ValueError(
-            f"QSA streaming budget of {max_partial_bytes} bytes cannot hold one "
-            f"row of {num_blocks} FP32 block scores"
-        )
-    scores = torch.empty(
-        (chunk_rows, num_blocks), dtype=torch.float32, device=query.device
-    )
-    for start in range(0, rows, chunk_rows):
-        end = min(rows, start + chunk_rows)
-        # Streamed chunks are prefill-sized: wide M tiles share each key tile.
-        chunk = _launch_block_scores(
-            query[start:end],
-            key_cache,
-            page_table,
-            request_indices[start:end],
-            complete_blocks[start:end],
-            page_size=page_size,
-            out=scores[: end - start],
-            **_large_score_tile(query.shape[1]),
-        )
-        launch_gluon_qsa_block_topk_select_gfx950(
-            chunk,
-            block_topk,
-            lengths=complete_blocks[start:end],
-            out=selected[start:end],
-        )
     return selected
