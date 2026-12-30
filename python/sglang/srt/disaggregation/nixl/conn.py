@@ -88,6 +88,7 @@ from sglang.srt.disaggregation.nixl.transport import (
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire import v1 as nixl_v1
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -391,6 +392,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     reports_transfer_latency = True
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    supports_role_switch = True
+    _TEARDOWN_JOIN_TIMEOUT_S = 3.0
     enable_unified_memory: bool = False
     supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = nixl_v1.BODIES
@@ -464,6 +467,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._peer_reload_times: weakref.WeakKeyDictionary[NixlPeer, float] = (
             weakref.WeakKeyDictionary()
         )
+        self._stopped = False
+        self._torn_down = False
+        self._worker_threads: List[threading.Thread] = []
+        self.transfer_queues: List[FastQueue] = []
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             if self.kv_args.kv_item_lens:
@@ -478,9 +485,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 sorted(self._prepared_state_components),
             )
             transfer_queue_size = envs.SGLANG_DISAGGREGATION_QUEUE_SIZE.get()
-            self.transfer_queues: List[FastQueue] = [
-                FastQueue() for _ in range(transfer_queue_size)
-            ]
+            self.transfer_queues = [FastQueue() for _ in range(transfer_queue_size)]
             if self.enable_kv_packing:
                 from sglang.srt.disaggregation.nixl.packed import PackedKVSender
 
@@ -534,27 +539,138 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 # Bind to this rank's device: transfer_worker makes device calls
                 # (the DCP pack's stream switch) that would otherwise use device 0.
-                threading.Thread(
-                    target=run_on_device,
-                    args=(
-                        self.kv_args.gpu_id,
-                        self.transfer_worker,
-                        queue,
-                        staging_buffer,
-                        i,
-                    ),
-                    daemon=True,
-                ).start()
+                self._start_worker(
+                    run_on_device,
+                    self.kv_args.gpu_id,
+                    self.transfer_worker,
+                    queue,
+                    staging_buffer,
+                    i,
+                )
             self._start_bootstrap_thread()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             if self.enable_staging:
                 self._init_staging_decode_ctx()
             self._start_decode_listener_thread()
-            self._start_heartbeat_checker_thread()
+            self._worker_threads.append(self._start_heartbeat_checker_thread())
         else:
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
+
+    def _start_worker(self, target, *args, **kwargs) -> None:
+        thread = threading.Thread(target=target, args=args, kwargs=kwargs, daemon=True)
+        thread.start()
+        self._worker_threads.append(thread)
+
+    def _stop_workers(self) -> None:
+        if not self._stopped:
+            self._stopped = True
+            if self.disaggregation_mode == DisaggregationMode.DECODE:
+                self._heartbeat_shutdown.set()
+                executor = self._prefill_recompute_executor
+                if executor is not None:
+                    # A late /generate failure can reopen receiver sockets to send ABORT.
+                    # Bound the executor drain by the same join timeout as the listeners.
+                    self._start_worker(
+                        executor.shutdown, wait=True, cancel_futures=True
+                    )
+            for queue in self.transfer_queues:
+                queue.put(None)
+
+        # A timed-out worker may still be polling ZMQ or writing registered memory.
+        for thread in self._worker_threads:
+            thread.join(timeout=self._TEARDOWN_JOIN_TIMEOUT_S)
+        self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
+        if self._worker_threads:
+            names = ", ".join(t.name for t in self._worker_threads)
+            raise RuntimeError(f"NIXL teardown timed out waiting for workers: {names}")
+        if self._deferred_ack_poisoned_rooms:
+            raise RuntimeError(
+                "NIXL teardown cannot confirm completion of failed writes"
+            )
+        self.transfer_queues.clear()
+
+    def _close_sockets(self) -> None:
+        with self._socket_lock:
+            sockets = [*self._socket_cache.values(), *self._monitor_cache.values()]
+            if (
+                self.disaggregation_mode == DisaggregationMode.PREFILL
+                and self.enable_staging
+            ):
+                sockets.extend(self._staging_ctx.prefetch_sockets.values())
+                self._staging_ctx.prefetch_sockets.clear()
+            sockets.append(self.server_socket)
+            for sock in sockets:
+                try:
+                    sock.close(linger=0)
+                except Exception:
+                    logger.exception("Failed to close NIXL control socket")
+            self._socket_cache.clear()
+            self._monitor_cache.clear()
+            self._socket_send_locks.clear()
+        self._zmq_ctx.destroy(linger=0)
+
+    def _close_decode_connections(self) -> None:
+        self._prefill_recompute_executor = None
+        self._staging_handler = None
+        with self.session_pool_lock:
+            for session in self.session_pool.values():
+                try:
+                    session.close()
+                except Exception:
+                    logger.exception("Failed to close NIXL heartbeat session")
+            self.session_pool.clear()
+        with self.connection_lock:
+            self.connection_pool.clear()
+            self.prefill_info_table.clear()
+            self.heartbeat_failures.clear()
+            self.addr_to_rooms_tracker.clear()
+        self.prefill_response_tracker.clear()
+        self.required_prefill_response_num_table.clear()
+        self._deferred_abort_ack_tracker.clear()
+
+    def teardown(self) -> None:
+        if self._torn_down:
+            return
+        self._stop_workers()
+        self._close_sockets()
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            self._close_decode_connections()
+        else:
+            self.transfer_infos.clear()
+            self.req_to_decode_prefix_len.clear()
+            self.decode_kv_args_table.clear()
+            self._peer_wire_versions = None
+
+        # Keep scratch allocations alive until NIXL has deregistered them.
+        self.transport.close()
+        self._kv_packers.clear()
+        self._cp_slice_pack_buffers.clear()
+        self._dcp_pack_buffers = None
+        self.kv_buffer_tensors = None
+        self._staging_ctx = None
+        self._staging_keys.clear()
+        self._slice_src = None
+        self._peers.clear()
+        self._peer_agents.clear()
+        self._peer_reload_times.clear()
+        self._prepared_state_plans.clear()
+        self._send_records = None
+        self._success_times = None
+        self._staging_outstanding.clear()
+        self._deferred_ack_targets.clear()
+        self._dropped_aux_rooms = None
+        self._closed_rooms.clear()
+        self.failure_records.clear()
+        if isinstance(self.request_status, PPConsensusStore):
+            self.request_status.close()
+        else:
+            self.request_status.clear()
+        self._torn_down = True
+        logger.info(
+            "NixlKVManager torn down (was role=%s)", self.disaggregation_mode.value
+        )
 
     def _prepared_state_component_indices(self, backend: str) -> frozenset[int]:
         if get_device().device != "cuda" or backend != "UCX":
@@ -875,14 +991,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         Started unconditionally: KV_STATUS carries prefill-side transfer results,
         which are independent of staging and deferred KV release."""
 
-        def decode_listener_thread():
-            self._serve_control_messages(
-                self.server_socket.recv_multipart,
-                self._parse_decode_inbound,
-                self._on_decode_inbound,
-            )
-
-        threading.Thread(target=decode_listener_thread, daemon=True).start()
+        self._start_worker(
+            self._serve_control_messages,
+            self._make_worker_recv(self.server_socket),
+            self._parse_decode_inbound,
+            self._on_decode_inbound,
+        )
 
     def _prefetch_staging_reqs(self, room: int, upto_tokens: Optional[int] = None):
         """Reserve staging for chunks up to the prefill bound, or the whole room."""
@@ -1456,6 +1570,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         while True:
             kv_chunk: TransferKVChunk = queue.get()
+            if kv_chunk is None:
+                break
             room = kv_chunk.room
             room_transfer_infos = None
             try:
@@ -3636,7 +3752,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 raise
 
-        threading.Thread(target=bootstrap_thread_guarded).start()
+        self._start_worker(bootstrap_thread_guarded)
 
     def _has_staging_allocator(self) -> bool:
         return self.enable_staging and self._staging_ctx.allocator is not None
