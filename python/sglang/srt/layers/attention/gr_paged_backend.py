@@ -323,7 +323,7 @@ class GRPagedAttentionBackend(AttentionBackend):
     def init_forward_metadata_out_graph(self, batch, in_capture=False):
         if not batch.forward_mode.is_decode():
             return self.init_forward_metadata(batch)
-        beam = batch.beam
+        beam = batch.beam if in_capture else None
         meta = beam.gr_paged_metadata if beam is not None else None
         if meta is None:
             meta = batch.gr_paged_metadata
