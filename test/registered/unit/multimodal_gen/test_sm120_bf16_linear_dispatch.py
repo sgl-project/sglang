@@ -154,7 +154,7 @@ class TestSm120Bf16Linear(CustomTestCase):
         # performance gate is relaxed; shapes, dtypes and kernel calls are real.
         for m, n, module, name in (
             (394, 6144, AutoTuner.get(), "choose_one"),
-            (808, 24576, gemm_interface, "gemm_out"),
+            (808, 24576, gemm_interface, "gemm"),
         ):
             with (
                 self.subTest(m=m, n=n),

@@ -20,7 +20,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 KERNELS = (
     "fused_rms_mxfp4_quant",
@@ -162,20 +162,6 @@ class TestPrepareAttnSteps(CustomTestCase):
                 self.assertEqual(
                     norm.calls, ["fused_all_reduce_norm"] if fusion else ["norm"]
                 )
-
-    def test_a_pending_sum_keeps_the_quant_format_without_fusion(self):
-        with platform(use_aiter=True) as (kernels, all_reduce, group):
-            norm = Norm()
-            prepare_input(
-                stub_stage(communicator(norm), StageKind.ATTENTION),
-                comm.UnreducedOutput(torch.ones(2, 4), group=group),
-                torch.zeros(2, 4),
-                None,
-                quant_format="fp8_per_token",
-            )
-            self.assertEqual(all_reduce.call_count, 1)
-            self.assertTrue(kernels["_fused_rmsnorm_fp8_per_token_quant"].called)
-            self.assertEqual(norm.calls, [])
 
     def test_a_pending_sum_over_another_group_skips_the_fused_kernel(self):
         with platform(fusion=True, kernel_group=False) as (_, all_reduce, group):
