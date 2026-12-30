@@ -15,15 +15,14 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
-
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
 from sglang.kernels.ops.gemm import fp8_prefill_gemm as prefill
 from sglang.kernels.ops.gemm import fp8w_small_m_gemm as small
 from sglang.kernels.ops.quantization import fp8_kernel
 from sglang.srt.rocm_muse_spark import fused_norm_residual
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 FNUZ = torch.float8_e4m3fnuz
 FNUZ_MAX = 224.0
