@@ -932,7 +932,9 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
                 SimpleNamespace(tree_cache=cache), decode_req
             )
 
-        self.assertEqual(req.load_back_refusals, 1)
+        # The prefill writes the request's state, so the anchor's missing one is
+        # not a refusal to count: the restore fails on the tokens it could not load.
+        self.assertEqual(req.load_back_refusals, 0)
         self.assertFalse(queued)
         self.assertEqual(decode_req.hicache_restore_status, HiCacheRestoreResult.FAILED)
         self.assertIsNone(decode_req.hicache_restore_lock)

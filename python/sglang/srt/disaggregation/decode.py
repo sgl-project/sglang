@@ -64,6 +64,8 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodePrefixMatch,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
+    lock_matched_prefix,
+    pin_promised_host_prefix,
     release_promised_host_prefix,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
@@ -269,7 +271,11 @@ class _ReceiveScan:
         return self.queue.preallocator.prepare_state(req) and self.remaining > 0
 
     def admit(
-        self, req: Req, fill: int, resident: int
+        self,
+        req: Req,
+        fill: int,
+        resident: int,
+        before_reclaim: Optional[Callable[[], None]] = None,
     ) -> ReceiveStatus | ReclaimShortfall:
         memory = self.queue.preallocator
         allocated = memory.prepare_receive(req, fill, resident)
@@ -280,6 +286,7 @@ class _ReceiveScan:
             credit=self.credit,
             budget=self.budget(),
             clip=CLIP_MAX_NEW_TOKEN,
+            before_reclaim=before_reclaim,
         )
 
     def record_take(self, restore_tokens: int):
@@ -1207,7 +1214,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             match_mode=PrefixMatchMode.PREFILL,
             max_prefix_len=max_prefix_len,
         )
-        req.lock = self.tree_cache.lock(result.last_device_node)
+        req.lock = lock_matched_prefix(self.tree_cache, req, result)
         return self._build_decode_prefix_match(
             req, result, max_prefix_len=max_prefix_len
         )
@@ -1711,6 +1718,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             use_decode_radix_cache = (
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
+                and decode_req.kv_receiver.skips_cached_state_pages
             )
             if not scan.prepare(decode_req.req, will_match=use_decode_radix_cache):
                 break
@@ -1724,10 +1732,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 prefix_match.prefix_indices if prefix_match is not None else None
             )
             prefix_len = prefix_match.l1_prefix_len if prefix_match is not None else 0
-            result = scan.admit(decode_req.req, fill_len, prefix_len)
+            result = scan.admit(
+                decode_req.req,
+                fill_len,
+                prefix_len,
+                before_reclaim=partial(
+                    pin_promised_host_prefix, self.tree_cache, prefix_match
+                ),
+            )
             if result is not ReceiveStatus.READY:
                 release_promised_host_prefix(self.tree_cache, prefix_match)
-                if prefix_len > 0:
+                if prefix_match is not None:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
                 if result is ReceiveStatus.NO_ROOM:

@@ -322,6 +322,8 @@ class TestDecodeHiCacheRestoreGate(CustomTestCase):
 
 
 class _PollingReceiver:
+    skips_cached_state_pages = True
+
     def __init__(self, poll=KVPoll.WaitingForInput):
         self.clear_called = False
         self.conclude_state = None
@@ -957,6 +959,7 @@ class TestDecodePreallocReclaim(CustomTestCase):
         receiver.abort = MagicMock()
         decode_req = _decode_req(receiver)
         decode_req.req.return_logprob = False
+        decode_req.req.lock = None
         queue = _deferring_queue([decode_req])
         queue.request_retirer = leaving_retirer()
         queue.kv_manager.enable_deferred_decode_kv_release = False

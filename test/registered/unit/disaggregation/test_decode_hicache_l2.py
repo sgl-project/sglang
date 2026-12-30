@@ -5,6 +5,7 @@ import unittest
 from array import array
 from contextlib import nullcontext
 from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCacheTransferMixin,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
+    pin_promised_host_prefix,
 )
 from sglang.srt.disaggregation.utils import poll_and_all_reduce
 from sglang.srt.managers.cache_controller import HiCacheAck
@@ -30,6 +32,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, ReceiveStatus
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
@@ -194,6 +197,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
         result = match_kv_cache(req, self.cache, req.origin_input_ids)
         req.lock = self.cache.lock(result.last_device_node)
         pm = self.queue._build_decode_prefix_match(req, result)
+        pin_promised_host_prefix(self.cache, pm)
         self.pool.write((index, slice(0, pm.l1_prefix_len)), pm.prefix_indices)
         return DecodeRequest(
             req=req,
@@ -377,6 +381,55 @@ class TestDecodeHiCacheL2(CustomTestCase):
                 self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.READY)
                 self.queue._commit_hicache_local_restore_to_req(dr)
                 self.assertEqual(dr.req.prefix_len, 256)
+                self.cache.unlock(dr.req.lock)
+                self.cache.sanity_check()
+
+    def test_admission_pins_the_prefix_only_once_the_request_fits(self):
+        """A request that finds no room rematches every tick, so it must not pin
+        the host prefix; one that fits must hold it before anything is evicted."""
+        for fits in (False, True):
+            with self.subTest(fits=fits):
+                self._build(page_size=128)
+                self._host_prefix()
+                dr = self._request(0)
+                self.cache.host_unlock(dr.prefix_match.host_lock)
+                dr.prefix_match.host_lock = None
+
+                pinned_at_reclaim = []
+                memory = SimpleNamespace(
+                    allocator=self.allocator,
+                    bind_window_tails=False,
+                    prices_windows=True,
+                    _admission_tokens=lambda *args: 0,
+                    pending_state_slots=lambda req: None,
+                    demand=lambda *args, **kwargs: None,
+                    reclaim=lambda take, rid: pinned_at_reclaim.append(
+                        dr.prefix_match.host_lock is not None
+                    ),
+                )
+                with patch.object(
+                    self.cache, "host_lock", wraps=self.cache.host_lock
+                ) as host_lock:
+                    status = DecodePreallocator.admit_receive(
+                        memory,
+                        dr.req,
+                        allocated=128,
+                        resident=128,
+                        credit=SimpleNamespace(full=0, windows=None),
+                        budget=SimpleNamespace(admits=lambda demand: fits),
+                        clip=8,
+                        before_reclaim=partial(
+                            pin_promised_host_prefix, self.cache, dr.prefix_match
+                        ),
+                    )
+                if fits:
+                    self.assertIs(status, ReceiveStatus.READY)
+                    self.assertEqual(pinned_at_reclaim, [True])
+                else:
+                    self.assertIs(status, ReceiveStatus.NO_ROOM)
+                    self.assertEqual(pinned_at_reclaim, [])
+                    host_lock.assert_not_called()
+                self.queue._clean_hicache_prefetch_resources(dr)
                 self.cache.unlock(dr.req.lock)
                 self.cache.sanity_check()
 

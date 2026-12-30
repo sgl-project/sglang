@@ -33,7 +33,9 @@ class DecodePrefixMatch:
     last_device_node: Any
     last_host_node: Any = None
     prefetch_registered: bool = False
-    # Host pin on the L2 anchor, held until load-back takes the span over.
+    # Where the L2 span ends, and the host pin on it from admission until
+    # load-back takes the span over.
+    best_match_node: Any = None
     host_lock: Optional[TreeLock] = None
 
     @property
@@ -52,6 +54,38 @@ class DecodePrefixMatch:
     def restore_token_count(self) -> int:
         """Number of tokens that need L2/L3 load_back to device."""
         return self.decode_prefix_len - self.l1_prefix_len
+
+
+def restore_span_len(tree_cache, req: Req, result: Any) -> int:
+    """Tokens from the device anchor to the matched node, where a restore ends.
+
+    ``host_hit_length`` counts the ones with a host copy. A page past the anchor
+    can also be on the device alone: splitting a leaf leaves its recurrent
+    checkpoint on the tail, so under write_back the head stays resident without
+    a state to anchor at."""
+    if result.host_hit_length <= 0:
+        return result.host_hit_length
+    path = tree_cache.tree_core.collect_path_info([result.best_match_node])[0]
+    matched_len = path[-1].path_end if path else 0
+    return max(result.host_hit_length, matched_len - req.prefix_len)
+
+
+def lock_matched_prefix(tree_cache, req: Req, result: Any) -> Optional[TreeLock]:
+    """Lock the device pages the match relies on: also those past the anchor when
+    one of them has no host copy to restore from."""
+    if restore_span_len(tree_cache, req, result) > result.host_hit_length:
+        return tree_cache.lock(result.best_match_node)
+    return tree_cache.lock(result.last_device_node)
+
+
+def pin_promised_host_prefix(tree_cache, prefix_match) -> None:
+    """Pin the L2 span of an admitted request, before anything is evicted for it.
+
+    A write_back backup into a full host pool takes the matched leaf with it,
+    and the prefill is promised these tokens. A request that finds no room
+    evicts nothing and rematches next tick, so it takes no pin."""
+    if prefix_match is not None and prefix_match.l2_host_hit_length > 0:
+        prefix_match.host_lock = tree_cache.host_lock(prefix_match.best_match_node)
 
 
 def release_promised_host_prefix(tree_cache, prefix_match) -> None:
@@ -98,7 +132,7 @@ class DecodeHiCachePreallocMixin:
         """
         prefix_indices = self.tree_cache.prefix_device_indices(req)
         l1_prefix_len = len(prefix_indices)
-        l2_host_hit_length = result.host_hit_length
+        l2_host_hit_length = restore_span_len(self.tree_cache, req, result)
 
         l3_storage_hit_length = 0
         last_host_node = None
@@ -140,13 +174,8 @@ class DecodeHiCachePreallocMixin:
             last_host_node=(
                 result.last_host_node if l3_storage_hit_length > 0 else None
             ),
-            # Admission evicts between this match and the restore, and a
-            # write_back backup into a full host pool takes the matched leaf
-            # with it. The prefill is promised these tokens, so pin them.
-            host_lock=(
-                self.tree_cache.host_lock(result.best_match_node)
-                if l2_host_hit_length > 0
-                else None
+            best_match_node=(
+                result.best_match_node if l2_host_hit_length > 0 else None
             ),
         )
 
@@ -389,8 +418,10 @@ class DecodeHiCacheTransferMixin:
 
     def _commit_hicache_local_restore_to_req(self, decode_req: DecodeRequest) -> None:
         prefix_match = decode_req.prefix_match
+        if prefix_match is None:
+            return
         release_promised_host_prefix(self.tree_cache, prefix_match)
-        if prefix_match is None or not prefix_match.needs_local_restore:
+        if not prefix_match.needs_local_restore:
             return
 
         req = decode_req.req

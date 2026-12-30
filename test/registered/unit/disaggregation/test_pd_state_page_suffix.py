@@ -13,8 +13,14 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.disaggregation.prefill import _send_state_indices
+from sglang.srt.disaggregation.utils import (
+    PAGE_STATE_SUFFIX_LAYOUT,
+    drop_cached_state_pages,
+    get_page_state_layout,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -56,7 +62,9 @@ def _request(pages, prefix_len):
 
 def _kv_args():
     return SimpleNamespace(
-        state_types=list(PAGE_STATES), state_sub_pools=[None] * len(PAGE_STATES)
+        state_types=list(PAGE_STATES),
+        state_sub_pools=[None] * len(PAGE_STATES),
+        page_size=PAGE,
     )
 
 
@@ -131,6 +139,68 @@ class TestPdStatePageSuffix(CustomTestCase):
             with self.subTest(state=state):
                 np.testing.assert_array_equal(dst, pages)
                 np.testing.assert_array_equal(src, PREFILL_PAGES)
+
+
+class TestPdStatePageSuffixMixedVersions(CustomTestCase):
+    """An older peer lists every page of the QSA and dense MiniMax states, the
+    cached prefix included, and a page-count mismatch stops the sender."""
+
+    PAGES = [CACHED, STALE, SUFFIX]
+
+    def _info(self, state_pages, prefix_len):
+        cached = prefix_len // PAGE
+        return SimpleNamespace(
+            decode_prefix_len=prefix_len,
+            dst_kv_indices=np.array(self.PAGES[cached:], dtype=np.int32),
+            dst_state_indices=state_pages,
+        )
+
+    def test_prefill_takes_only_the_uncached_pages_of_an_older_decode(self):
+        prefix_len = 2 * PAGE
+        full, suffix = self.PAGES, [SUFFIX]
+        info = self._info([full, full, suffix, suffix], prefix_len)
+
+        manager = CommonKVManager.__new__(CommonKVManager)
+        manager.kv_args = _kv_args()
+        manager.kv_layout = get_page_state_layout(manager.kv_args)
+        manager.transfer_infos = {}
+        manager._record_transfer_info_locked(7, "peer", info, required_dst_info_num=2)
+        self.assertIs(manager.transfer_infos[7]["peer"], info)
+
+        prefill_req, prefill_row, _ = _request(PREFILL_PAGES, prefix_len)
+        for state, dst, src in zip(
+            PAGE_STATES,
+            info.dst_state_indices,
+            _prefill_payloads(prefill_req, prefill_row),
+        ):
+            with self.subTest(state=state):
+                np.testing.assert_array_equal(dst, [SUFFIX])
+                self.assertEqual(len(dst), len(src))
+
+    def test_prefill_keeps_what_a_current_decode_lists(self):
+        for prefix_len in (0, 2 * PAGE, None):
+            with self.subTest(prefix_len=prefix_len):
+                pages = self.PAGES[(prefix_len or 0) // PAGE :]
+                info = self._info([pages] * len(PAGE_STATES), prefix_len or 0)
+                info.decode_prefix_len = prefix_len
+                drop_cached_state_pages(_kv_args(), info)
+                for dst in info.dst_state_indices:
+                    np.testing.assert_array_equal(dst, pages)
+
+    def test_decode_offers_no_prefix_to_a_prefill_that_sends_every_page(self):
+        def skips(decode_layout, prefill_layout):
+            receiver = CommonKVReceiver.__new__(CommonKVReceiver)
+            receiver.kv_mgr = SimpleNamespace(kv_layout=decode_layout)
+            receiver.prefill_info = SimpleNamespace(kv_layout=prefill_layout)
+            return receiver.skips_cached_state_pages
+
+        self.assertEqual(get_page_state_layout(_kv_args()), PAGE_STATE_SUFFIX_LAYOUT)
+        self.assertIsNone(
+            get_page_state_layout(SimpleNamespace(state_types=[StateType.DSA]))
+        )
+        self.assertTrue(skips(PAGE_STATE_SUFFIX_LAYOUT, PAGE_STATE_SUFFIX_LAYOUT))
+        self.assertFalse(skips(PAGE_STATE_SUFFIX_LAYOUT, None))
+        self.assertTrue(skips(None, None))
 
 
 if __name__ == "__main__":
