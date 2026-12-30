@@ -251,18 +251,23 @@ class ServerArgsAutoTuner:
             type(config).checkpoint_subfolder is not PipelineConfig.checkpoint_subfolder
         )
         from sglang.multimodal_gen.registry import (
+            get_imported_pipeline_class,
             get_non_diffusers_pipeline_name,
             get_pipeline_class,
         )
 
-        if not states_own_rule or args.pipeline_class_name in (
-            None,
-            get_non_diffusers_pipeline_name(args.model_path),
-        ):
+        known_name = get_non_diffusers_pipeline_name(args.model_path)
+        name = args.pipeline_class_name or known_name
+        if name is None or isinstance(config, DiffusersGenericPipelineConfig):
             return config.checkpoint_subfolder(args)
-        # --pipeline-class-name may name another pipeline than the one whose rule
-        # this config states: ask the named one
-        pipeline_cls = get_pipeline_class(args.pipeline_class_name)
+        # the config of an external pipeline may not state the rule
+        pipeline_cls = get_imported_pipeline_class(name)
+        if pipeline_cls is None:
+            if not states_own_rule or name == known_name:
+                return config.checkpoint_subfolder(args)
+            # --pipeline-class-name may name another pipeline than the one whose
+            # rule this config states: ask the named one
+            pipeline_cls = get_pipeline_class(name)
         if pipeline_cls is None:
             return args.model_subfolder
         try:

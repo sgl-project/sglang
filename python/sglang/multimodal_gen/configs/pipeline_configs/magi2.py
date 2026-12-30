@@ -129,14 +129,10 @@ class Magi2PipelineConfig(PipelineConfig):
         hold for these strides and rates. A checkpoint with other strides would
         decode at the wrong speed, geometry or audio alignment without an error."""
         from sglang.multimodal_gen.configs.sample.magi2 import (
+            AUDIO_LATENT_FPS,
+            AUDIO_TIME_COMPRESSION,
             MAGI2_PREVIEW_FPS,
             MAGI2_REFINER_FPS,
-        )
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.packed_sequence import (
-            AUDIO_TIME_COMPRESSION,
-        )
-        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.preparation import (
-            AUDIO_LATENT_FPS,
         )
 
         preview = self.dit_config.arch_config

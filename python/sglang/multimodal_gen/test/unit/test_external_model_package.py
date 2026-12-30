@@ -63,6 +63,7 @@ def test_external_diffusion_package_registration(tmp_path):
 
             class ExternalPipeline(ComposedPipelineBase):
                 pipeline_name = "ExternalPipeline"
+                default_model_subfolder = "partition"
 
                 def create_pipeline_stages(self, server_args):
                     pass
@@ -75,6 +76,7 @@ def test_external_diffusion_package_registration(tmp_path):
 
     script = textwrap.dedent("""
         import sys
+        from types import SimpleNamespace
 
         from sglang.cli.utils import get_is_diffusion_model
         from sglang.multimodal_gen.registry import (
@@ -82,6 +84,9 @@ def test_external_diffusion_package_registration(tmp_path):
             get_pipeline_config_classes,
         )
         from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
+        from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+            ServerArgsAutoTuner,
+        )
 
         assert get_is_diffusion_model(sys.argv[1])
         model_cls, architecture = ModelRegistry.resolve_model_cls(
@@ -100,6 +105,17 @@ def test_external_diffusion_package_registration(tmp_path):
         )
         assert pipeline_config_cls is model_info.pipeline_config_cls
         assert sampling_param_cls is model_info.sampling_param_cls
+
+        # The checkpoint is sized where the pipeline loads it.
+        args = SimpleNamespace(
+            pipeline_class_name="ExternalPipeline",
+            pipeline_config=pipeline_config_cls(),
+            model_path=sys.argv[1],
+            model_subfolder=None,
+            is_arg_explicitly_set=lambda name: False,
+            explicit_residency_mode=lambda component: None,
+        )
+        assert ServerArgsAutoTuner(args)._checkpoint_subfolder() == "partition"
         """)
     env = os.environ.copy()
     env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "external_diffusion_plugin"

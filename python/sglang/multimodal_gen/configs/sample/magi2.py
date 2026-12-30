@@ -20,6 +20,9 @@ MAGI2_NUM_FRAMES = 249
 MAGI2_PREVIEW_FPS = 12.5
 MAGI2_REFINER_FPS = 25
 
+AUDIO_LATENT_FPS = 25.0
+AUDIO_TIME_COMPRESSION = 8
+
 MAGI2_NEGATIVE_PROMPT = (
     "Bright tones, overexposed, static, blurred details, subtitles, style, "
     "works, paintings, images, static, overall gray, worst quality, low "

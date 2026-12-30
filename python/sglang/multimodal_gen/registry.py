@@ -212,6 +212,15 @@ def get_pipeline_class(
     return _PIPELINE_REGISTRY.get(pipeline_class_name)
 
 
+def get_imported_pipeline_class(
+    pipeline_class_name: str,
+) -> Type["ComposedPipelineBase"] | None:
+    """The class of an external pipeline, or of a builtin one that is imported
+    already."""
+    load_external_model_package()
+    return _PIPELINE_REGISTRY.get(pipeline_class_name)
+
+
 def _has_pipeline(pipeline_class_name: str) -> bool:
     """Whether a pipeline is registered or declared by a builtin module, without
     importing a builtin module that only declares it."""

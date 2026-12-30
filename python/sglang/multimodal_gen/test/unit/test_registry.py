@@ -1053,11 +1053,12 @@ def test_the_launcher_resolves_h3_without_the_pipeline_stack():
     auto and speed mode, for the checkpoint partition to size. The config module
     answers all three, with and without the pipeline's name given, so none may
     import the pipeline, which brings every loader and the quantization
-    registry."""
+    registry. The same holds for the stage constants that MAGI-2 checks."""
     code = """
 import sys
 from types import SimpleNamespace
 from sglang.multimodal_gen import registry
+from sglang.multimodal_gen.configs.pipeline_configs.magi2 import Magi2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
@@ -1081,6 +1082,7 @@ for name in (None, "MiniMaxH3Pipeline"):
         )
     )
     assert tuner._checkpoint_subfolder() == "FL2VA"
+Magi2PipelineConfig().check_stage_invariants()
 runtime = "sglang.multimodal_gen.runtime."
 heavy = [
     name

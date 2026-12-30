@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from sglang.multimodal_gen.configs.sample.magi2 import (
+    AUDIO_LATENT_FPS,
     MAGI2_CLIP_SECONDS,
     MAGI2_REFINER_FPS,
 )
@@ -88,7 +89,6 @@ class Magi2InputStage(PipelineStage):
         return batch
 
 
-AUDIO_LATENT_FPS = 25.0
 AUDIO_LATENT_DIM = 64
 
 
