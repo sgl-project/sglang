@@ -1076,11 +1076,14 @@ def build_mega_moe_shared_weights(
 
 
 def _is_mega_moe_localization_enabled() -> bool:
-    return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE.get() and _device_sm in [
-        100,
-        103,
-        107,
-    ]
+    # DeepGEMM MegaMoE localization stays opt-in (explicit =1 via
+    # SGLANG_OPT_MOE_LOCALITY_DOMAIN or its deprecated alias).
+    enabled = envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.get()
+    return (
+        enabled
+        and envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.is_set()
+        and _device_sm in (100, 103, 107)
+    )
 
 
 def _transform_mega_moe_shared_sf(linear) -> torch.Tensor:

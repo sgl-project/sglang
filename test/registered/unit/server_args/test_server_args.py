@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -304,6 +305,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             {"SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION": "0"},
         ):
             os.environ.pop("SGLANG_OPT_MOE_LOCALITY_DOMAIN", None)
+            os.environ.pop("SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE", None)
             self.assertEqual(
                 self.resolve(platform="sm107").moe_runner_backend,
                 "flashinfer_prims_ts",
@@ -332,10 +334,68 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         with patch.dict(os.environ):
             os.environ.pop("SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION", None)
             os.environ.pop("SGLANG_OPT_MOE_LOCALITY_DOMAIN", None)
+            os.environ.pop("SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE", None)
             self.assertEqual(
                 self.resolve(platform="sm107").moe_runner_backend,
                 "flashinfer_trtllm",
             )
+
+    def test_moe_locality_domain_deprecated_mega_moe_alias(self):
+        import sglang.srt.layers.moe.mega_moe as mega_moe
+        from sglang.srt.environ import envs
+
+        with patch.dict(os.environ):
+            os.environ.pop("SGLANG_OPT_MOE_LOCALITY_DOMAIN", None)
+            os.environ.pop("SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE", None)
+            self.assertTrue(envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.get())
+            for sm in (100, 103, 107):
+                with patch.object(mega_moe, "_device_sm", sm):
+                    self.assertFalse(mega_moe._is_mega_moe_localization_enabled())
+
+            # Deprecated alias opts MegaMoE in with a FutureWarning.
+            os.environ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE"] = "1"
+            with (
+                patch.object(mega_moe, "_device_sm", 103),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always")
+                self.assertTrue(mega_moe._is_mega_moe_localization_enabled())
+            self.assertTrue(
+                any(
+                    issubclass(w.category, FutureWarning)
+                    and "SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE" in str(w.message)
+                    for w in caught
+                )
+            )
+
+            # Deprecated alias =0 disables both routed MoE and MegaMoE localization.
+            os.environ.pop("SGLANG_OPT_MOE_LOCALITY_DOMAIN", None)
+            os.environ["SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE"] = "0"
+            with (
+                patch.object(mega_moe, "_device_sm", 107),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always")
+                self.assertFalse(mega_moe._is_mega_moe_localization_enabled())
+                self.assertFalse(envs.SGLANG_OPT_MOE_LOCALITY_DOMAIN.get())
+            self.assertTrue(
+                any(
+                    issubclass(w.category, FutureWarning)
+                    and "SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE" in str(w.message)
+                    for w in caught
+                )
+            )
+
+            # Canonical env var =1 opts MegaMoE in without deprecation warning.
+            os.environ.pop("SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE", None)
+            os.environ["SGLANG_OPT_MOE_LOCALITY_DOMAIN"] = "1"
+            with (
+                patch.object(mega_moe, "_device_sm", 107),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always")
+                self.assertTrue(mega_moe._is_mega_moe_localization_enabled())
+            self.assertEqual(caught, [])
 
     def test_megamoe_conditions_and_opt_out(self):
         self.assertTrue(self.resolve().enable_megamoe_for_layernorm_sp)
