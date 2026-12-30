@@ -79,7 +79,10 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     build_mask_mod,
     cached_block_mask,
 )
-from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import pad_time_replicate
+from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
+    pad_time_replicate,
+    rms_norm_channels,
+)
 from sglang.multimodal_gen.runtime.pipelines.magi2 import Magi2Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
@@ -106,6 +109,20 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
 from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
+
+
+class TestTurboVAEChannelNorm(unittest.TestCase):
+    @torch.no_grad()
+    def test_matches_fp32_product_without_mutating_input(self):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            x = torch.randn(1, 5, 8, 3, 4, dtype=dtype).transpose(1, 2)
+            original = x.clone()
+            variance = x.float().pow(2).mean(dim=1, keepdim=True)
+            expected = (x * torch.rsqrt(variance + 1e-8)).to(dtype)
+            actual = rms_norm_channels(x, eps=1e-8)
+            self.assertEqual(actual.dtype, dtype)
+            self.assertTrue(torch.equal(actual, expected))
+            self.assertTrue(torch.equal(x, original))
 
 
 class TestTurboVAEPadTimeReplicate(unittest.TestCase):

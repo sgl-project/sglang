@@ -39,6 +39,13 @@ class Qwen25Detector(BaseFormatDetector):
         self.eot_token = "\n</tool_call>"
         self.tool_call_separator = "\n"
         self._normal_text_buffer = ""  # Buffer for handling partial end tokens
+        self.continued_tool_call = False
+
+    @property
+    def incomplete_tool_call_indices(self) -> set[int]:
+        if self.continued_tool_call and self.current_tool_name_sent:
+            return {self.current_tool_id}
+        return set()
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains a Qwen 2.5 format tool call."""
