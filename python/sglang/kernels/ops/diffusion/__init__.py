@@ -178,6 +178,12 @@ _EXPORTS: dict[str, str] = {
     "magi2_mhc_pre_mix_rmsnorm": "modulate.magi2_mhc_triton",
     "magi2_mhc_sinkhorn_pre_mix": "modulate.magi2_mhc_triton",
     "magi2_unmerge_perm_head_gate": "modulate.magi2_mhc_triton",
+    "magi2_preview_attn_sigmoid_gate_inplace": "modulate.magi2_preview_mhc_triton",
+    "magi2_preview_mhc_mix_input": "modulate.magi2_preview_mhc_triton",
+    "magi2_preview_mhc_mix_input_and_norm": "modulate.magi2_preview_mhc_triton",
+    "magi2_preview_mhc_mix_output_and_prep": "modulate.magi2_preview_mhc_triton",
+    "magi2_preview_mhc_mix_output_inplace": "modulate.magi2_preview_mhc_triton",
+    "magi2_preview_mhc_prep": "modulate.magi2_preview_mhc_triton",
     "indexed_gate_bf16": "modulate.indexed_modulation_triton",
     "indexed_gate_bf16_": "modulate.indexed_modulation_triton",
     "indexed_scale_shift_bf16_": "modulate.indexed_modulation_triton",
@@ -439,6 +445,15 @@ _register(
     frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
 )
 _register("rmsnorm_mean_square_bitexact", KernelBackend.TRITON)
+for _symbol in (
+    "magi2_preview_attn_sigmoid_gate_inplace",
+    "magi2_preview_mhc_mix_input",
+    "magi2_preview_mhc_mix_input_and_norm",
+    "magi2_preview_mhc_mix_output_and_prep",
+    "magi2_preview_mhc_mix_output_inplace",
+    "magi2_preview_mhc_prep",
+):
+    _register(_symbol, KernelBackend.TRITON)
 _register("try_winograd_conv3d", KernelBackend.TRITON, op="winograd_conv3d")
 _register(
     "fused_depthwise_conv3x3_bias_glu",
