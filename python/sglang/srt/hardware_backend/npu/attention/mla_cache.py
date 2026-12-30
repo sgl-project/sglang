@@ -4,7 +4,10 @@ from collections.abc import Sequence
 
 import torch
 
-from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
+from sglang.srt.hardware_backend.npu.kv_capability import (
+    DSA_KV_QUANT_BLOCK_SIZE,
+    DSA_MXFP4_BLOCK_SIZE,
+)
 
 
 def dequantize_dsa_int8_kv(
@@ -109,3 +112,21 @@ def gather_mla_cache_tokens(
         tokens.view(torch.uint8) if tokens.dtype == torch.float8_e4m3fn else tokens
     )
     return torch.index_select(backing, 0, token_indices).view(cache.dtype)
+
+
+def dequantize_mxfp4_kv_cache(records: torch.Tensor, rank: int):
+    """Unpack C4 rows into BF16 latent and RoPE."""
+    import torch_npu
+
+    end = rank // 2
+    blocks = rank // DSA_MXFP4_BLOCK_SIZE
+    offset = end + blocks
+    latent = torch_npu.npu_anti_mx_quant(
+        records[..., :end].contiguous().view(-1, end),
+        records[..., end:offset].contiguous().view(-1, blocks // 2, 2),
+        src_type=torch_npu.float4_e2m1fn_x2,
+        dst_type=torch.bfloat16,
+    )
+    return latent.view(*records.shape[:-1], rank), records[..., offset:].view(
+        torch.bfloat16
+    )

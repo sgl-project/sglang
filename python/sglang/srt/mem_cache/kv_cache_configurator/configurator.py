@@ -21,6 +21,7 @@ from sglang.srt.configs.hybrid_arch import (
     hybrid_kda_config,
     mambaish_config,
 )
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
@@ -47,6 +48,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_state
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
+from sglang.srt.layers.attention.ling.csa_pending import LingCSAPendingCache
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -2657,7 +2659,9 @@ class KVCacheConfigurator:
         use_compact_indexer_layout = (
             is_dsa_model
             and sizing_helpers.should_elide_dsa_index_k(
-                is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
+                is_draft_worker=self.is_draft_worker,
+                kv_cache_dtype=self.kv_cache_dtype,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
             )
         )
         indexer_layer_ids = None
@@ -2673,7 +2677,11 @@ class KVCacheConfigurator:
         # Only the DSA layout has a packed record; dense MLA and ModelSlim KV
         # pools keep their own layouts.
         kv_capability = (
-            resolve_npu_kv_capability(self.kv_cache_dtype) if is_dsa_model else None
+            resolve_npu_kv_capability(
+                self.kv_cache_dtype, kv_cache_dtype_str=self.kv_cache_dtype_str
+            )
+            if is_dsa_model
+            else None
         )
         dsa_pool_kwargs = {}
         if is_dsa_model and get_dsa_index_kpool(self.model_config.hf_config) > 1:
@@ -2758,7 +2766,9 @@ class KVCacheConfigurator:
             indexer_layer_ids=indexer_layer_ids,
             kv_cache_dim=(
                 sizing_helpers.calculate_mla_kv_cache_dim(
-                    model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
+                    model_config=self.model_config,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if main_kv_packed
                 else None
@@ -2768,6 +2778,7 @@ class KVCacheConfigurator:
             indexer_quant_mode=resolve_indexer_quant_mode(
                 self.server_args.indexer_kv_cache_dtype,
                 self.kv_cache_dtype,
+                main_kv_cache_dtype_str=self.kv_cache_dtype_str,
                 kpool_compressed=get_dsa_index_kpool(self.model_config.hf_config) > 1
                 and get_dsa_index_kpool_compress(self.model_config.hf_config),
             ),
@@ -3230,6 +3241,19 @@ class KVCacheConfigurator:
                         tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
                         max_running_requests=(req_to_token_pool.req_to_token.shape[0]),
                     )
+            elif sparse := ling_sparse_config_of(self.model_config):
+                extra_args.update(
+                    use_dsa=True,
+                    index_head_dim=sparse.index_head_dim,
+                    kv_cache_dim=sizing_helpers.calculate_mla_kv_cache_dim(
+                        model_config=self.model_config,
+                        kv_cache_dtype=self.kv_cache_dtype,
+                    ),
+                    index_kpool=sparse.compress_ratio,
+                    request_tail_cache=LingCSAPendingCache(
+                        sparse, full_attention_layer_ids, req_to_token_pool, self.device
+                    ),
+                )
         quant_method = self._build_mha_quant_method(
             num_layers=len(full_attention_layer_ids)
         )
@@ -3326,6 +3350,17 @@ class KVCacheConfigurator:
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
                 qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
+            )
+        if self.kv_cache_dtype_str == "hif8":
+            from sglang.srt.hardware_backend.npu.kv_capability import (
+                resolve_npu_kv_capability,
+            )
+
+            full_pool_class = partial(
+                full_pool_class,
+                kv_capability=resolve_npu_kv_capability(
+                    self.kv_cache_dtype, kv_cache_dtype_str=self.kv_cache_dtype_str
+                ),
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
@@ -3467,6 +3502,8 @@ class KVCacheConfigurator:
 
             return NPUMHATokenToKVPool
         if self.use_mla_backend:
+            if ling_sparse_config_of(self.model_config) is not None:
+                return dsa_pool_class
             return mla_pool_class
         # MXFP8 KV cache needs the block-scaled pool (data + UE8M0 scale
         # buffers) for the full-attention layers, same as the SWA branch.
