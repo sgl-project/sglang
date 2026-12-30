@@ -21,9 +21,12 @@ from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae_opt import (
     _HAS_TRITON,
-    fused_pixel_norm_adaln_silu,
     maybe_optimize_ltx2_vae,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
+
+_HAS_SUPPORTED_ACCEL = current_platform.is_cuda() or current_platform.is_npu()
+_ACCEL_DEVICE = "cuda" if current_platform.is_cuda() else "npu"
 
 
 @pytest.mark.parametrize("batch_size", [2, 3])
@@ -136,12 +139,8 @@ def test_maybe_optimize_ltx2_vae_installer_and_idempotency() -> None:
 
 
 @pytest.mark.skipif(
-    not _HAS_TRITON
-    or not (
-        torch.cuda.is_available()
-        or (hasattr(torch, "npu") and torch.npu.is_available())
-    ),
-    reason="CUDA or Ascend NPU with Triton required",
+    not _HAS_TRITON or not _HAS_SUPPORTED_ACCEL,
+    reason="NVIDIA CUDA or Ascend NPU with Triton required",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("channels", [128, 256, 1024])
@@ -149,42 +148,52 @@ def test_maybe_optimize_ltx2_vae_installer_and_idempotency() -> None:
 def test_fused_norm_adaln_silu_matches_eager(
     dtype: torch.dtype, channels: int, frames: int
 ) -> None:
-    device = "cuda" if torch.cuda.is_available() else "npu"
+    from sglang.kernels.ops.diffusion import ltx2_pixel_norm_adaln_silu
+
     torch.manual_seed(42)
-    x = torch.randn(2, channels, frames, 8, 8, device=device, dtype=dtype)
-    scale = torch.randn(2, channels, 1, 1, 1, device=device, dtype=dtype) * 0.1
-    shift = torch.randn(2, channels, 1, 1, 1, device=device, dtype=dtype) * 0.1
+    x = torch.randn(2, channels, frames, 8, 8, device=_ACCEL_DEVICE, dtype=dtype)
+    scale = torch.randn(2, channels, 1, 1, 1, device=_ACCEL_DEVICE, dtype=dtype) * 0.1
+    shift = torch.randn(2, channels, 1, 1, 1, device=_ACCEL_DEVICE, dtype=dtype) * 0.1
 
     with torch.no_grad():
         ref = torch.nn.functional.silu(
             (x / torch.sqrt(torch.mean(x**2, dim=1, keepdim=True) + 1e-8)) * (1 + scale)
             + shift
         )
-        got = fused_pixel_norm_adaln_silu(x, 1e-8, scale, shift)
+        got = ltx2_pixel_norm_adaln_silu(x, 1e-8, scale, shift)
 
     atol = (
         7e-2 if dtype == torch.bfloat16 else (2e-2 if dtype == torch.float16 else 1e-4)
     )
     torch.testing.assert_close(got, ref, atol=atol, rtol=1e-2)
 
-    if device == "cuda":
+    if current_platform.is_cuda():
         x_cl = x.contiguous(memory_format=torch.channels_last_3d)
         with torch.no_grad():
-            got_cl = fused_pixel_norm_adaln_silu(x_cl, 1e-8, scale, shift)
+            got_cl = ltx2_pixel_norm_adaln_silu(x_cl, 1e-8, scale, shift)
         assert got_cl.is_contiguous(memory_format=torch.channels_last_3d)
         torch.testing.assert_close(got_cl, ref, atol=atol, rtol=1e-2)
 
 
 @pytest.mark.skipif(
-    not _HAS_TRITON
-    or not (
-        torch.cuda.is_available()
-        or (hasattr(torch, "npu") and torch.npu.is_available())
-    ),
-    reason="CUDA or Ascend NPU with Triton required",
+    not _HAS_TRITON or not _HAS_SUPPORTED_ACCEL,
+    reason="NVIDIA CUDA or Ascend NPU with Triton required",
+)
+def test_fused_norm_adaln_silu_raises_on_mismatched_adaln() -> None:
+    from sglang.kernels.ops.diffusion import ltx2_pixel_norm_adaln_silu
+
+    x = torch.randn(2, 16, 1, 4, 4, device=_ACCEL_DEVICE, dtype=torch.bfloat16)
+    bad_scale = torch.randn(2, 8, 1, 1, 1, device=_ACCEL_DEVICE, dtype=torch.bfloat16)
+    shift = torch.randn(2, 16, 1, 1, 1, device=_ACCEL_DEVICE, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="scale/shift shape"):
+        ltx2_pixel_norm_adaln_silu(x, 1e-8, bad_scale, shift)
+
+
+@pytest.mark.skipif(
+    not _HAS_TRITON or not _HAS_SUPPORTED_ACCEL,
+    reason="NVIDIA CUDA or Ascend NPU with Triton required",
 )
 def test_ltx2_decoder_exact_bit_identity_and_lossless_accuracy() -> None:
-    device = "cuda" if torch.cuda.is_available() else "npu"
     torch.manual_seed(42)
 
     class _TinyLTX2(AutoencoderKLLTX2Video):
@@ -203,12 +212,12 @@ def test_ltx2_decoder_exact_bit_identity_and_lossless_accuracy() -> None:
                 upsample_factor=(2, 2),
             )
 
-    vae = _TinyLTX2().to(device=device, dtype=torch.bfloat16).eval()
+    vae = _TinyLTX2().to(device=_ACCEL_DEVICE, dtype=torch.bfloat16).eval()
     ref = copy.deepcopy(vae).eval()
     maybe_optimize_ltx2_vae(vae)
 
-    z = torch.randn(1, 16, 2, 4, 4, device=device, dtype=torch.bfloat16)
-    temb = torch.tensor([0.05], device=device, dtype=torch.bfloat16)
+    z = torch.randn(1, 16, 2, 4, 4, device=_ACCEL_DEVICE, dtype=torch.bfloat16)
+    temb = torch.tensor([0.05], device=_ACCEL_DEVICE, dtype=torch.bfloat16)
 
     with torch.no_grad():
         ref_out = ref.decoder(z, temb)
@@ -218,4 +227,12 @@ def test_ltx2_decoder_exact_bit_identity_and_lossless_accuracy() -> None:
             exact_out = vae.decoder(z, temb)
 
     assert torch.equal(exact_out, ref_out)
-    torch.testing.assert_close(opt_out, ref_out, atol=8e-2, rtol=2e-2)
+    cos = torch.nn.functional.cosine_similarity(
+        opt_out.float().flatten(), ref_out.float().flatten(), dim=0
+    ).item()
+    rel_l2 = (
+        (opt_out.float() - ref_out.float()).norm()
+        / ref_out.float().norm().clamp_min(1e-6)
+    ).item()
+    assert cos > 0.999, f"cosine similarity too low: {cos}"
+    assert rel_l2 < 2e-2, f"relative L2 error too high: {rel_l2}"

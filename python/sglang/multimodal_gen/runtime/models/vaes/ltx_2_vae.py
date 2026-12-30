@@ -33,10 +33,6 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     can_install_spatial_shard_parallel_decode,
     should_run_spatial_shard_parallel_decode,
 )
-from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae_opt import (
-    can_use_fused_norm_adaln_silu,
-    fused_pixel_norm_adaln_silu,
-)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -58,6 +54,19 @@ else:
     can_use_conv_bias_epilogue = None
     pixel_norm_silu = None
     can_use_pixel_norm_silu = None
+
+if current_platform.is_cuda() or current_platform.is_npu():
+    try:
+        from sglang.kernels.ops.diffusion import (
+            can_use_ltx2_pixel_norm_adaln_silu,
+            ltx2_pixel_norm_adaln_silu,
+        )
+    except ImportError:  # pragma: no cover
+        can_use_ltx2_pixel_norm_adaln_silu = None
+        ltx2_pixel_norm_adaln_silu = None
+else:
+    can_use_ltx2_pixel_norm_adaln_silu = None
+    ltx2_pixel_norm_adaln_silu = None
 
 logger = init_logger(__name__)
 
@@ -558,29 +567,24 @@ class LTX2VideoResnetBlock3d(nn.Module):
     ) -> torch.Tensor:
         hidden_states = inputs
         # Without timestep conditioning each conv reads ``silu(norm(x))``
-        # directly, so the conv can take the pair as a fused CUDA prologue.
-        # On platforms without the bit-exact CUDA prologue (e.g. Ascend NPU),
-        # keep norm_in_conv False so the quality-gated Triton path can run.
+        # directly, so the conv can take the pair as a fused prologue.
         norm_in_conv = (
             pixel_norm_silu is not None
-            and hidden_states.is_cuda
             and self.scale_shift_table is None
             and type(self.nonlinearity) is nn.SiLU
             and (self.dropout.p == 0.0 or not self.training)
         )
 
-        gate = getattr(self, "_sgl_gate", None)
-        use_triton_norm = (
-            gate is not None
-            and gate.enabled
-            and type(self.nonlinearity) is nn.SiLU
-            and type(self.norm1) is PerChannelRMSNorm
-            and type(self.norm2) is PerChannelRMSNorm
-            and (self.dropout.p == 0.0 or not self.training)
-        )
-
         shift_1 = scale_1 = shift_2 = scale_2 = None
+        use_triton_norm = False
         if not norm_in_conv:
+            gate = getattr(self, "_sgl_gate", None)
+            use_triton_norm = (
+                ltx2_pixel_norm_adaln_silu is not None
+                and gate is not None
+                and gate.enabled
+                and (self.dropout.p == 0.0 or not self.training)
+            )
             if self.scale_shift_table is not None:
                 temb = (
                     temb.unflatten(1, (4, -1))
@@ -588,10 +592,10 @@ class LTX2VideoResnetBlock3d(nn.Module):
                 )
                 shift_1, scale_1, shift_2, scale_2 = temb.unbind(dim=1)
 
-            if use_triton_norm and can_use_fused_norm_adaln_silu(
-                hidden_states, self.norm1, scale_1, shift_1
+            if use_triton_norm and can_use_ltx2_pixel_norm_adaln_silu(
+                hidden_states, scale_1
             ):
-                hidden_states = fused_pixel_norm_adaln_silu(
+                hidden_states = ltx2_pixel_norm_adaln_silu(
                     hidden_states, self.norm1.eps, scale_1, shift_1
                 )
             else:
@@ -621,10 +625,10 @@ class LTX2VideoResnetBlock3d(nn.Module):
             )
 
         if not norm_in_conv:
-            if use_triton_norm and can_use_fused_norm_adaln_silu(
-                hidden_states, self.norm2, scale_2, shift_2
+            if use_triton_norm and can_use_ltx2_pixel_norm_adaln_silu(
+                hidden_states, scale_2
             ):
-                hidden_states = fused_pixel_norm_adaln_silu(
+                hidden_states = ltx2_pixel_norm_adaln_silu(
                     hidden_states, self.norm2.eps, scale_2, shift_2
                 )
             else:
@@ -1429,6 +1433,51 @@ class LTX2VideoEncoder3d(nn.Module):
 
 
 # Like LTX 1.0 LTXVideoDecoder3d, but has only 3 symmetric up blocks which are causal and residual with upsample_factor 2
+def _apply_decoder_norm_out(
+    hidden_states: torch.Tensor,
+    norm_out: nn.Module,
+    conv_act: nn.Module,
+    time_embedder: Optional[nn.Module],
+    scale_shift_table: Optional[nn.Parameter],
+    temb: Optional[torch.Tensor],
+    gate: Optional[object],
+) -> torch.Tensor:
+    shift = scale = None
+    if time_embedder is not None:
+        # Under autocast, eager norm_out promotes hidden_states to fp32 before
+        # time_embedder runs; pass the matching hidden_dtype once for both paths.
+        embed_dtype = (
+            torch.float32
+            if torch.is_autocast_enabled(hidden_states.device.type)
+            else hidden_states.dtype
+        )
+        temb_out = time_embedder(
+            timestep=temb.flatten(),
+            resolution=None,
+            aspect_ratio=None,
+            batch_size=hidden_states.size(0),
+            hidden_dtype=embed_dtype,
+        )
+        temb_out = temb_out.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(
+            1, (2, -1)
+        )
+        temb_out = temb_out + scale_shift_table[None, ..., None, None, None]
+        shift, scale = temb_out.unbind(dim=1)
+
+    if (
+        ltx2_pixel_norm_adaln_silu is not None
+        and gate is not None
+        and gate.enabled
+        and can_use_ltx2_pixel_norm_adaln_silu(hidden_states, scale)
+    ):
+        return ltx2_pixel_norm_adaln_silu(hidden_states, norm_out.eps, scale, shift)
+
+    hidden_states = norm_out(hidden_states)
+    if scale is not None:
+        hidden_states = hidden_states * (1 + scale) + shift
+    return conv_act(hidden_states)
+
+
 class LTX2VideoDecoder3d(nn.Module):
     r"""
     The `LTXVideoDecoder3d` layer of a variational autoencoder that decodes its latent representation into an output
@@ -1600,74 +1649,19 @@ class LTX2VideoDecoder3d(nn.Module):
 
         norm_in_conv = (
             pixel_norm_silu is not None
-            and hidden_states.is_cuda
             and self.time_embedder is None
             and type(self.conv_act) is nn.SiLU
         )
-        gate = getattr(self, "_sgl_gate", None)
-        try_fused_out = (
-            not norm_in_conv
-            and gate is not None
-            and gate.enabled
-            and type(self.conv_act) is nn.SiLU
-            and type(self.norm_out) is PerChannelRMSNorm
-        )
-        if try_fused_out:
-            shift = scale = None
-            if self.time_embedder is not None:
-                # Under autocast, eager norm_out promotes hidden_states to fp32
-                # before time_embedder runs; match that hidden_dtype here.
-                embed_dtype = (
-                    torch.float32
-                    if torch.is_autocast_enabled(hidden_states.device.type)
-                    else hidden_states.dtype
-                )
-                temb_out = self.time_embedder(
-                    timestep=temb.flatten(),
-                    resolution=None,
-                    aspect_ratio=None,
-                    batch_size=hidden_states.size(0),
-                    hidden_dtype=embed_dtype,
-                )
-                temb_out = temb_out.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(
-                    1, (2, -1)
-                )
-                temb_out = (
-                    temb_out + self.scale_shift_table[None, ..., None, None, None]
-                )
-                shift, scale = temb_out.unbind(dim=1)
-            if can_use_fused_norm_adaln_silu(
-                hidden_states, self.norm_out, scale, shift
-            ):
-                hidden_states = fused_pixel_norm_adaln_silu(
-                    hidden_states, self.norm_out.eps, scale, shift
-                )
-            else:
-                hidden_states = self.norm_out(hidden_states)
-                if scale is not None:
-                    hidden_states = hidden_states * (1 + scale) + shift
-                hidden_states = self.conv_act(hidden_states)
-        else:
-            if not norm_in_conv:
-                hidden_states = self.norm_out(hidden_states)
-
-            if self.time_embedder is not None:
-                temb = self.time_embedder(
-                    timestep=temb.flatten(),
-                    resolution=None,
-                    aspect_ratio=None,
-                    batch_size=hidden_states.size(0),
-                    hidden_dtype=hidden_states.dtype,
-                )
-                temb = temb.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(
-                    1, (2, -1)
-                )
-                temb = temb + self.scale_shift_table[None, ..., None, None, None]
-                shift, scale = temb.unbind(dim=1)
-                hidden_states = hidden_states * (1 + scale) + shift
-
-            if not norm_in_conv:
-                hidden_states = self.conv_act(hidden_states)
+        if not norm_in_conv:
+            hidden_states = _apply_decoder_norm_out(
+                hidden_states,
+                self.norm_out,
+                self.conv_act,
+                self.time_embedder,
+                self.scale_shift_table,
+                temb,
+                getattr(self, "_sgl_gate", None),
+            )
         hidden_states = self.conv_out(
             hidden_states,
             causal=causal,
@@ -1848,72 +1842,19 @@ class LTX23VideoDecoder3d(nn.Module):
 
         norm_in_conv = (
             pixel_norm_silu is not None
-            and hidden_states.is_cuda
             and (self.time_embedder is None or temb is None)
             and type(self.conv_act) is nn.SiLU
         )
-        gate = getattr(self, "_sgl_gate", None)
-        try_fused_out = (
-            not norm_in_conv
-            and gate is not None
-            and gate.enabled
-            and type(self.conv_act) is nn.SiLU
-            and type(self.norm_out) is PerChannelRMSNorm
-        )
-        if try_fused_out:
-            shift = scale = None
-            if self.time_embedder is not None and temb is not None:
-                embed_dtype = (
-                    torch.float32
-                    if torch.is_autocast_enabled(hidden_states.device.type)
-                    else hidden_states.dtype
-                )
-                temb_out = self.time_embedder(
-                    timestep=temb.flatten(),
-                    resolution=None,
-                    aspect_ratio=None,
-                    batch_size=hidden_states.size(0),
-                    hidden_dtype=embed_dtype,
-                )
-                temb_out = temb_out.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(
-                    1, (2, -1)
-                )
-                temb_out = (
-                    temb_out + self.scale_shift_table[None, ..., None, None, None]
-                )
-                shift, scale = temb_out.unbind(dim=1)
-            if can_use_fused_norm_adaln_silu(
-                hidden_states, self.norm_out, scale, shift
-            ):
-                hidden_states = fused_pixel_norm_adaln_silu(
-                    hidden_states, self.norm_out.eps, scale, shift
-                )
-            else:
-                hidden_states = self.norm_out(hidden_states)
-                if scale is not None:
-                    hidden_states = hidden_states * (1 + scale) + shift
-                hidden_states = self.conv_act(hidden_states)
-        else:
-            if not norm_in_conv:
-                hidden_states = self.norm_out(hidden_states)
-
-            if self.time_embedder is not None and temb is not None:
-                temb = self.time_embedder(
-                    timestep=temb.flatten(),
-                    resolution=None,
-                    aspect_ratio=None,
-                    batch_size=hidden_states.size(0),
-                    hidden_dtype=hidden_states.dtype,
-                )
-                temb = temb.view(hidden_states.size(0), -1, 1, 1, 1).unflatten(
-                    1, (2, -1)
-                )
-                temb = temb + self.scale_shift_table[None, ..., None, None, None]
-                shift, scale = temb.unbind(dim=1)
-                hidden_states = hidden_states * (1 + scale) + shift
-
-            if not norm_in_conv:
-                hidden_states = self.conv_act(hidden_states)
+        if not norm_in_conv:
+            hidden_states = _apply_decoder_norm_out(
+                hidden_states,
+                self.norm_out,
+                self.conv_act,
+                self.time_embedder if temb is not None else None,
+                self.scale_shift_table,
+                temb,
+                getattr(self, "_sgl_gate", None),
+            )
         hidden_states = self.conv_out(
             hidden_states,
             causal=causal,
