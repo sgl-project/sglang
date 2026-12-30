@@ -1262,6 +1262,124 @@ class TestManifoldKVBackend(unittest.TestCase):
         rel_err = (out_all - ref_all).norm() / ref_all.norm()
         self.assertLess(rel_err.item(), 0.08, f"Learned sink extend rel_err={rel_err.item()}")
 
+    def test_continuation_extend_evicted_sink_uses_tail_0_to_3(self):
+        dev = _device()
+        torch.manual_seed(909)
+        Hq, Hk, D, page_size = 8, 2, 128, 64
+        scale = 1.0 / math.sqrt(D)
+
+        runner, _pool = _make_mock_runner(
+            "manifold_4b4b",
+            head_dim=D,
+            num_kv_heads=Hk,
+            page_size=page_size,
+            num_pages=6,
+            max_reqs=2,
+            max_ctx=256,
+        )
+        backend = ManifoldAttnBackend(runner)
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=Hq,
+            tp_k_head_num=Hk,
+            qk_head_dim=D,
+            v_head_dim=D,
+            scaling=scale,
+            sliding_window_size=None,
+            is_cross_attention=False,
+            attn_type=AttentionType.DECODER,
+            sinks=None,
+        )
+
+        # Prefill 1 token at page 1, then decode 5 tokens -> positions 1..5 exist
+        # ONLY in the exact BF16 tail ring (not yet flushed to kv_cache).
+        k_hist, v_hist = [], []
+        loc0 = torch.tensor([64], device=dev, dtype=torch.int32)
+        runner.req_to_token_pool.req_to_token[0, 0] = loc0[0]
+        q0 = torch.randn((1, Hq * D), device=dev, dtype=torch.bfloat16)
+        k0 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) + 1.0
+        v0 = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) - 1.0
+        k_hist.append(k0)
+        v_hist.append(v0)
+        fb0 = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=torch.tensor([0], device=dev, dtype=torch.int32),
+            seq_lens=torch.tensor([1], device=dev, dtype=torch.int32),
+            extend_seq_lens=torch.tensor([1], device=dev, dtype=torch.int32),
+            extend_prefix_lens=torch.tensor([0], device=dev, dtype=torch.int32),
+            out_cache_loc=loc0,
+        )
+        backend.init_forward_metadata_out_graph(fb0)
+        backend.forward_extend(q0, k0, v0, layer, fb0, save_kv_cache=True)
+
+        for pos in range(1, 6):
+            loc_d = torch.tensor([64 + pos], device=dev, dtype=torch.int32)
+            runner.req_to_token_pool.req_to_token[0, pos] = loc_d[0]
+            qd = torch.randn((1, Hq * D), device=dev, dtype=torch.bfloat16)
+            kd = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) + 2.0
+            vd = torch.randn((1, Hk, D), device=dev, dtype=torch.bfloat16) - 2.0
+            k_hist.append(kd)
+            v_hist.append(vd)
+            fb_d = SimpleNamespace(
+                batch_size=1,
+                forward_mode=ForwardMode.DECODE,
+                req_pool_indices=torch.tensor([0], device=dev, dtype=torch.int32),
+                seq_lens=torch.tensor([pos + 1], device=dev, dtype=torch.int32),
+                out_cache_loc=loc_d,
+            )
+            backend.init_forward_metadata_out_graph(fb_d)
+            backend.forward_decode(qd, kd, vd, layer, fb_d, save_kv_cache=True)
+
+        # Evict page 1's exact sink slot so s_slot == -1 during continuation extend
+        layer._mkv_blk_to_sink_cpu.pop(1, None)
+        layer._mkv_blk_to_sink[1] = -1
+
+        # Continuation extend (prefix=6, q_len=4) must copy tk_slot[0:6] (not skip 0..3!)
+        locs_c = torch.arange(70, 74, device=dev, dtype=torch.int32)
+        runner.req_to_token_pool.req_to_token[0, 6:10] = locs_c
+        qc = torch.randn((4, Hq * D), device=dev, dtype=torch.bfloat16)
+        kc = torch.randn((4, Hk, D), device=dev, dtype=torch.bfloat16) + 1.0
+        vc = torch.randn((4, Hk, D), device=dev, dtype=torch.bfloat16) - 1.0
+        k_hist.append(kc)
+        v_hist.append(vc)
+        fb_c = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.EXTEND,
+            req_pool_indices=torch.tensor([0], device=dev, dtype=torch.int32),
+            seq_lens=torch.tensor([10], device=dev, dtype=torch.int32),
+            extend_seq_lens=torch.tensor([4], device=dev, dtype=torch.int32),
+            extend_prefix_lens=torch.tensor([6], device=dev, dtype=torch.int32),
+            out_cache_loc=locs_c,
+        )
+        backend.init_forward_metadata_out_graph(fb_c)
+        out_c = backend.forward_extend(qc, kc, vc, layer, fb_c, save_kv_cache=True)
+
+        k_all = torch.cat(k_hist, dim=0)
+        v_all = torch.cat(v_hist, dim=0)
+        q_pos = torch.arange(6, 10, device=dev).unsqueeze(1)
+        k_pos = torch.arange(10, device=dev).unsqueeze(0)
+        mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+        ref_c = (
+            F.scaled_dot_product_attention(
+                qc.view(4, Hq, D).transpose(0, 1).unsqueeze(0).float(),
+                k_all.transpose(0, 1).unsqueeze(0).float(),
+                v_all.transpose(0, 1).unsqueeze(0).float(),
+                attn_mask=mask,
+                scale=scale,
+                enable_gqa=True,
+            )
+            .squeeze(0)
+            .transpose(0, 1)
+            .reshape(4, Hq * D)
+        )
+        cos_c = F.cosine_similarity(out_c.float().flatten(), ref_c.flatten(), dim=0).item()
+        self.assertGreater(
+            cos_c,
+            0.999,
+            f"Evicted-sink continuation extend skipped tail[0:4]: cos={cos_c}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

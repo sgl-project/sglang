@@ -1240,7 +1240,13 @@ class ManifoldAttnBackend(AttentionBackend):
                             == c_phys_blk
                             and int(layer._mkv_tail_valid_sub[c_slot].item()) == c_sub
                         ):
-                            c0 = 4 if (c_sub == 0 and sinks is None) else 0
+                            has_valid_sink = (
+                                c_sub == 0
+                                and sinks is None
+                                and sink_k is not None
+                                and 0 <= s_slot < sink_k.shape[0]
+                            )
+                            c0 = 4 if has_valid_sink else 0
                             if c_rem > c0:
                                 tk_slot, tv_slot = pool.slot_views(c_slot)
                                 k_rot[t_start + c0 : prefix_len].copy_(
