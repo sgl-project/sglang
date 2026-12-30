@@ -9,6 +9,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
+    record_of,
     resolved_view,
     resolving_view,
 )
@@ -36,7 +37,11 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
-from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
+from sglang.srt.utils.device import (
+    get_device_sm,
+    is_gfx1250_supported,
+    is_sm100_supported,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,14 +108,21 @@ def handle_moe_kernel_config(server_args: Any):
             "modelopt_fp4",
             "modelopt_fp8",
             "modelopt_mixed",
+            "w4afp8",
             None,
         ], (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', or bfloat16 (None)."
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer Cutlass MOE supports only: 'modelopt_fp4', 'modelopt_fp8', 'modelopt_mixed', 'w4afp8', or bfloat16 (None)."
         )
         assert view.ep_size in [
             1,
             cfg.tp_size,
         ], "The expert parallel size must be 1 or the same as the tensor parallel size"
+
+        if view.quantization == "w4afp8" and view.moe_a2a_backend != "none":
+            raise ValueError(
+                "FlashInfer W4AFP8 supports only --moe-a2a-backend none. "
+                "For DeepEP, use --moe-runner-backend cutlass."
+            )
 
     if view.moe_runner_backend == "flashinfer_cutedsl":
         # modelopt_mixed with non-NVFP4 MoE layers is rejected at load time.
@@ -121,11 +133,13 @@ def handle_moe_kernel_config(server_args: Any):
                 "modelopt_mixed",
                 "nvfp4_online",
                 "mxfp8",
+                "mxfp4",
                 "minimax_m3_nvfp4",
+                "mistral5_mx",
             ]
             or model_config_of(server_args).nvfp4_moe_meta is not None
         ), (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'minimax_m3_nvfp4', or hybrid NVFP4 models."
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'mxfp4', 'minimax_m3_nvfp4', 'mistral5_mx', or hybrid NVFP4 models."
         )
         if view.moe_a2a_backend == "none":
             # The standard runner uses both the local expert range and the
@@ -195,19 +209,90 @@ def handle_moe_kernel_config(server_args: Any):
             f"Invalid quantization '{view.quantization}'. \nFlashInfer TRTLLM routed MOE supports only: 'fp8', 'mxfp8', 'modelopt_fp4', 'modelopt_mixed', 'nvfp4_online', 'minimax_m3_nvfp4', or bfloat16 (None)."
         )
 
+    if view.moe_runner_backend == "flashinfer_prims_ts":
+        architectures = (
+            getattr(model_config_of(server_args).hf_config, "architectures", None) or []
+        )
+        if "ErgoForCausalLM" not in architectures:
+            raise ValueError(
+                "flashinfer_prims_ts returns unweighted permuted routes "
+                "(no_combine=True) and requires a model with a route "
+                "finalizer (ErgoForCausalLM); "
+                f"got architectures={list(architectures)!r}."
+            )
+
+    if view.moe_runner_backend == "flashinfer_batch_invariant":
+        from sglang.srt.arg_groups.overrides import (
+            _SUPPORTED_BI_MOE_QUANTIZATIONS,
+            _effective_moe_quantization,
+            _flashinfer_bi_moe_platform_reason,
+            _flashinfer_bi_moe_unsupported_arch,
+            _has_mixed_fp4_experts,
+            _lora_targets_moe_experts,
+        )
+
+        if not view.enable_deterministic_inference:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant requires "
+                "--enable-deterministic-inference."
+            )
+        if _has_mixed_fp4_experts(view):
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                "mixed FP8 checkpoints with MXFP4-packed routed experts "
+                "(is_fp4_experts=True)."
+            )
+        effective_quant = _effective_moe_quantization(view)
+        if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant supports "
+                "quantization in "
+                f"{list(_SUPPORTED_BI_MOE_QUANTIZATIONS)}, "
+                f"got quantization={effective_quant!r}."
+            )
+        platform_reason = _flashinfer_bi_moe_platform_reason(effective_quant)
+        if platform_reason is not None:
+            raise ValueError(
+                f"--moe-runner-backend flashinfer_batch_invariant {platform_reason}."
+            )
+        unsupported_arch = _flashinfer_bi_moe_unsupported_arch(view)
+        if unsupported_arch is not None:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                f"architecture {unsupported_arch!r}."
+            )
+        if view.moe_a2a_backend != "none":
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant requires "
+                f"--moe-a2a-backend none, got {view.moe_a2a_backend!r}."
+            )
+        if view.ep_size != 1:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                f"expert parallelism (ep_size={view.ep_size})."
+            )
+        if view.enable_eplb:
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                "--enable-eplb."
+            )
+        if _lora_targets_moe_experts(view):
+            raise ValueError(
+                "--moe-runner-backend flashinfer_batch_invariant does not support "
+                "LoRA targeting MoE expert modules."
+            )
+
     # The runner-driven shared-experts fusion disables moved to the
     # pipeline (arg_groups/overrides.py: _moe_runner_fusion_disable),
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _moe_runner_fusion_disable)
 
-    if resolved_view(server_args).moe_runner_backend == "cutlass" and resolved_view(
-        server_args
-    ).quantization in [
-        "fp8",
-        "mxfp8",
-    ]:
+    if (
+        resolved_view(server_args).moe_runner_backend == "cutlass"
+        and resolved_view(server_args).quantization == "fp8"
+    ):
         assert resolved_view(server_args).ep_size == 1, (
-            "FP8/MXFP8 Cutlass MoE is only supported with ep_size == 1"
+            "FP8 Cutlass MoE is only supported with ep_size == 1"
         )
 
 
@@ -297,6 +382,19 @@ def validate_flashinfer_megamoe_envs() -> None:
         )
 
 
+def validate_flashinfer_megamoe_w4a4(server_args: Any) -> None:
+    if not model_config_of(server_args).is_fp4_experts:
+        raise ValueError(
+            "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
+            "needs an FP4-expert (MXFP4) checkpoint."
+        )
+    if get_device_sm() != 107:
+        raise ValueError(
+            "--enable-w4a4-mxfp4-megamoe with --moe-a2a-backend flashinfer_megamoe "
+            "needs an SM107 GPU: FlashInfer's MXFP4 x MXFP4 MegaMoE is SM107-only."
+        )
+
+
 def validate_flashinfer_megamoe_model(server_args: Any) -> None:
     model_config = model_config_of(server_args)
     architectures = model_config.hf_config.architectures or []
@@ -357,6 +455,25 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
             "FlashInfer MegaMOE builds the decode workspace only for ModelOpt "
             "NVFP4 MoE layers, got quantization=%r.",
             quantization,
+        )
+
+
+def validate_mscclpp_model(server_args: Any) -> None:
+    architectures = model_config_of(server_args).hf_config.architectures or []
+    # Models whose MSCCL++ path, including replicated shared experts, is validated.
+    validated_architectures = (
+        "Qwen3MoeForCausalLM",
+        "Qwen2MoeForCausalLM",
+        "DeepseekV2ForCausalLM",
+        "DeepseekV3ForCausalLM",
+    )
+    if not any(
+        architecture in validated_architectures for architecture in architectures
+    ):
+        raise ValueError(
+            "MSCCL++ MoE A2A is not validated for model architectures "
+            f"{architectures}. Supported architectures: "
+            f"{sorted(validated_architectures)}."
         )
 
 
@@ -444,6 +561,127 @@ def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
         ) from e
 
 
+def validate_mlu_moe_config(view: Any) -> dict:
+    """Validate MLU MoE backend and execution-mode compatibility."""
+    if view.device == "mlu" and view.enforce_shared_experts_fusion:
+        raise NotImplementedError(
+            "MLU MoE does not support --enforce-shared-experts-fusion."
+        )
+    if view.device == "mlu" and view.expert_distribution_recorder_mode == "stat_approx":
+        raise NotImplementedError(
+            "MLU MoE does not support --expert-distribution-recorder-mode stat_approx yet. "
+            "Use --expert-distribution-recorder-mode stat."
+        )
+
+    def validate_runner(backend: str, flag: str) -> None:
+        if view.device == "mlu" and backend not in ("auto", "mlu", "triton"):
+            raise ValueError(f"MLU MoE requires {flag} auto, mlu, or triton.")
+        if backend == "mlu" and view.device != "mlu":
+            raise ValueError(f"{flag} mlu requires --device mlu.")
+
+    validate_runner(view.moe_runner_backend, "--moe-runner-backend")
+    draft_runner = view.speculative_moe_runner_backend
+    draft_a2a = view.speculative_moe_a2a_backend
+    if view.speculative_algorithm and view.device == "mlu":
+        # All supported MLU draft algorithms use both backend overrides.
+        if draft_runner is not None:
+            validate_runner(draft_runner, "--speculative-moe-runner-backend")
+        if draft_a2a not in (None, "none"):
+            raise ValueError(
+                "MLU speculative decoding requires --speculative-moe-a2a-backend none."
+            )
+    elif view.speculative_algorithm and "mlu" in (draft_runner, draft_a2a):
+        # Other devices only need to reject MLU overrides the draft actually uses.
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        algorithm = SpeculativeAlgorithm.from_string(view.speculative_algorithm)
+        if draft_runner == "mlu" and (
+            algorithm.is_eagle() or algorithm.is_standalone()
+        ):
+            validate_runner(draft_runner, "--speculative-moe-runner-backend")
+        # Multi-layer EAGLE uses the target's A2A backend.
+        if draft_a2a == "mlu" and (
+            algorithm.is_standalone()
+            or algorithm.is_frozen_kv_mtp()
+            or (algorithm.is_eagle() and not view.enable_multi_layer_eagle)
+        ):
+            raise ValueError("--speculative-moe-a2a-backend mlu requires --device mlu.")
+
+    moe_a2a_backend = view.moe_a2a_backend
+    # Waterfill may already have rewritten the requested backend to DeepEP.
+    if view.enable_waterfill and record_of(view).moe_a2a_backend == "mlu":
+        raise ValueError("MLU MoE A2A does not support --enable-waterfill.")
+    if view.device == "mlu" and moe_a2a_backend not in ("none", "mlu"):
+        raise ValueError("MLU MoE requires --moe-a2a-backend none or mlu.")
+    if (
+        view.device == "mlu"
+        and moe_a2a_backend == "none"
+        and envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
+    ):
+        raise NotImplementedError(
+            "MLU StandardDispatcher does not support SGLANG_OPT_MASK_DP_PAD_MOE=1."
+        )
+    if (
+        view.device == "mlu"
+        and view.moe_runner_backend in ("auto", "mlu")
+        and (view.enable_lora or (view.enable_lora is None and view.lora_paths))
+    ):
+        from sglang.srt.arg_groups.lora_hook import _has_routed_experts
+
+        if _has_routed_experts(model_config_of(view)):
+            raise NotImplementedError("The MLU MoE runner does not support LoRA.")
+    if moe_a2a_backend != "mlu":
+        return {}
+
+    if view.device != "mlu":
+        raise ValueError("--moe-a2a-backend mlu requires --device mlu.")
+    if view.moe_runner_backend != "mlu":
+        raise ValueError("MLU MoE A2A requires --moe-runner-backend mlu.")
+    if view.moe_dp_size != 1:
+        raise ValueError("MLU MoE A2A requires --moe-dp-size 1.")
+    if view.ep_size == 1 and view.deepep_mode != "normal":
+        raise ValueError(
+            "MLU CNCLEP requires EP > 1. Use --moe-a2a-backend none for TP1."
+        )
+    if (
+        view.attn_dp_size > 1
+        and view.deepep_mode == "auto"
+        and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+    ):
+        raise ValueError(
+            "MLU MoE A2A with --deepep-mode auto and attention DP > 1 requires "
+            "all ranks to agree on the transport. Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER."
+        )
+    if view.tp_size > 1 and "HunYuanMoEV1ForCausalLM" in (
+        model_config_of(view).hf_config.architectures or []
+    ):
+        raise ValueError(
+            "HunYuan V1 MoE would reduce routed expert outputs twice with MLU A2A "
+            "and TP > 1. Use --moe-a2a-backend none."
+        )
+    if view.enable_torch_compile:
+        raise ValueError("MLU MoE A2A does not support --enable-torch-compile.")
+    if view.speculative_algorithm is not None:
+        raise ValueError(
+            "MLU MoE A2A does not support speculative decoding. "
+            "Use --moe-a2a-backend none."
+        )
+    if view.enable_single_batch_overlap or view.enable_two_batch_overlap:
+        raise ValueError(
+            "MLU MoE A2A does not support --enable-single-batch-overlap "
+            "or --enable-two-batch-overlap."
+        )
+    if (
+        view.deepep_mode == "normal"
+        and view.cuda_graph_config.decode.backend != Backend.DISABLED
+    ):
+        raise ValueError(
+            "MLU All2AllV does not support decode graph capture. "
+            "Use --deepep-mode auto or disable decode graphs."
+        )
+    return {}
+
+
 def handle_a2a_moe(server_args: Any):
     # The backend overrides and the ep_size=tp_size adjustments moved to
     # the resolution pipeline (arg_groups/overrides.py:
@@ -463,13 +701,23 @@ def handle_a2a_moe(server_args: Any):
     run_post_process_pass(server_args, _a2a_backend_overrides)
     run_post_process_pass(server_args, _a2a_ep_size)
 
+    if (
+        cfg.moe_a2a_backend == "mlu"
+        and cfg.deepep_mode == "auto"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.cuda_graph_config.decode.backend == Backend.DISABLED
+    ):
+        declare_resolution(server_args, "_handle_a2a_moe", deepep_mode="normal")
+        logger.warning("auto set deepep_mode=`normal` for MLU prefill-only MoE")
+
     # The a2a-driven shared-experts fusion adjustments moved to the
     # pipeline (arg_groups/overrides.py: _a2a_fusion_adjustments),
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _a2a_fusion_adjustments)
     run_post_process_pass(server_args, validate_ascend_ops_config)
+    run_post_process_pass(server_args, validate_mlu_moe_config)
 
-    a2a_backend = resolved_view(server_args).moe_a2a_backend
+    a2a_backend = cfg.moe_a2a_backend
     if cfg.enable_waterfill:
         declare_resolution(
             server_args, "_handle_a2a_moe", enforce_shared_experts_fusion=True
@@ -490,6 +738,8 @@ def handle_a2a_moe(server_args: Any):
         if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
             import torch
 
+            if get_device_sm() == 107:
+                raise ValueError("FlashInfer MegaMOE NVFP4 W4A16 requires Blackwell.")
             if model_config_of(server_args).dtype != torch.bfloat16:
                 raise ValueError(
                     "FlashInfer MegaMOE NVFP4 W4A16 requires --dtype bfloat16."
@@ -521,6 +771,8 @@ def handle_a2a_moe(server_args: Any):
                 "FlashInfer MegaMOE currently requires an SM100-family "
                 "CUDA device, or an SM120 device with an FP4-expert checkpoint."
             )
+        if cfg.enable_w4a4_mxfp4_megamoe:
+            validate_flashinfer_megamoe_w4a4(server_args)
         if cfg.nnodes == 1 and (
             cfg.speculative_algorithm is None
             or cfg.speculative_moe_a2a_backend in (None, "none")
@@ -579,6 +831,48 @@ def handle_a2a_moe(server_args: Any):
                 cuda_graph_config=with_phase(
                     cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
                 ),
+            )
+
+    if a2a_backend == "mscclpp" and (
+        cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap
+    ):
+        raise ValueError(
+            "MSCCL++ MoE does not support TBO/SBO overlap. Disable "
+            "--enable-two-batch-overlap and --enable-single-batch-overlap "
+            "when using --moe-a2a-backend mscclpp."
+        )
+    if a2a_backend == "mscclpp" and cfg.enforce_shared_experts_fusion:
+        raise ValueError(
+            "MSCCL++ MoE does not support fused shared experts. Remove "
+            "--enforce-shared-experts-fusion when using --moe-a2a-backend mscclpp."
+        )
+    # Skipped DP gathers leave stale per-rank counts, so buffers diverge (#30242).
+    if (
+        a2a_backend == "mscclpp"
+        and attn_dp_enabled_of(cfg)
+        and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+    ):
+        raise ValueError(
+            "MSCCL++ MoE with DP attention requires the scheduler DP all-gather. "
+            "Unset SGLANG_SCHEDULER_SKIP_ALL_GATHER when using "
+            "--moe-a2a-backend mscclpp."
+        )
+    if a2a_backend == "mscclpp":
+        validate_mscclpp_model(server_args)
+        # Pair auto with the layout's runner; initialize_moe_config still
+        # rejects unsupported combinations.
+        view = resolved_view(server_args)
+        layout_runner = {
+            "expert_major": "triton",
+            "rank_major": "flashinfer_cutlass",
+        }.get(view.mscclpp_ep_layout)
+        if view.moe_runner_backend == "auto" and layout_runner is not None:
+            declare_resolution(
+                server_args, "_handle_a2a_moe", moe_runner_backend=layout_runner
+            )
+            logger.info(
+                f"MSCCL++ MoE: resolved --moe-runner-backend auto -> {layout_runner} "
+                f"for --mscclpp-ep-layout {view.mscclpp_ep_layout}."
             )
 
     if a2a_backend == "deepep_v2":
@@ -804,6 +1098,22 @@ def handle_a2a_moe(server_args: Any):
                 "(chunked_prefill_size, or the decode cuda-graph batch size)"
             )
 
+    if (
+        a2a_backend == "mlu"
+        and cfg.deepep_mode != "normal"
+        and cfg.disaggregation_mode != "prefill"
+        and cfg.max_running_requests is None
+    ):
+        # CNCLEP buffers are fixed before KV sizing. Bound eager decode too.
+        max_requests = cfg.cuda_graph_config.decode.max_bs * cfg.attn_dp_size
+        declare_resolution(
+            server_args, "_handle_a2a_moe", max_running_requests=max_requests
+        )
+        logger.info(
+            "Defaulting --max-running-requests to %d for MLU CNCLEP decode.",
+            max_requests,
+        )
+
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
     """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
@@ -991,6 +1301,21 @@ def validate_deepep_v2_model_architecture(server_args: Any) -> None:
             "package must register its architecture with "
             "register_deepep_v2_model, because its combine and post-expert "
             "reduction semantics must be validated first."
+        )
+
+
+def validate_mlu_cnclep_prefill(server_args: Any) -> None:
+    view = resolving_view(server_args)
+    if (
+        view.moe_a2a_backend == "mlu"
+        and view.deepep_mode == "low_latency"
+        and view.disaggregation_mode != "decode"
+        and (view.chunked_prefill_size or 0) <= 0
+    ):
+        raise ValueError(
+            "MLU CNCLEP prefill requires --chunked-prefill-size > 0 "
+            "to size its fixed buffers. Enable chunked prefill or "
+            "use --deepep-mode auto."
         )
 
 

@@ -94,6 +94,9 @@ pub enum ApiError {
     #[error("model not found: {0}")]
     ModelNotFound(String),
 
+    #[error("{0}")]
+    MediaLoadFailed(String),
+
     #[error(transparent)]
     WorkerControl(#[from] crate::workers::control::WorkerControlError),
 
@@ -233,11 +236,18 @@ impl ApiError {
     fn class(&self) -> ErrorClass {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
-            ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
+            ApiError::OpenAiLowering(
+                "engine_settings_unknown"
+                | "engine_settings_differ"
+                | "worker_chat_encoder_differs"
+                | "worker_chat_template_override"
+                | "default_chat_template_kwargs_differ",
+            ) => ErrorClass::NoTarget,
             ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
             ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
             ApiError::ModelNotFound(_) => ErrorClass::NotFound,
+            ApiError::MediaLoadFailed(_) => ErrorClass::BadRequest,
             ApiError::WorkerControl(error) => match error {
                 crate::workers::control::WorkerControlError::Invalid(_)
                 | crate::workers::control::WorkerControlError::MissingRevision
@@ -287,6 +297,7 @@ impl ApiError {
             // contract rejections separately from malformed client requests.
             ApiError::SamplingContract { .. } => "sampling_contract_violation",
             ApiError::ModelNotFound(_) => "model_not_found",
+            ApiError::MediaLoadFailed(_) => "media_load_failed",
             ApiError::WorkerControl(error) => error.code(),
             ApiError::UpstreamUnreachable { .. } => "upstream_unreachable",
             ApiError::UpstreamClosed { .. } => "upstream_connection_closed",
@@ -323,6 +334,7 @@ impl ApiError {
             | ApiError::SamplingContract { .. }
             | ApiError::OpenAiLowering(_)
             | ApiError::ModelNotFound(_)
+            | ApiError::MediaLoadFailed(_)
             | ApiError::UpstreamUnreachable { .. }
             | ApiError::UpstreamClosed { .. }
             | ApiError::UpstreamTimeout { .. }
@@ -488,6 +500,7 @@ impl ApiError {
             }
             ApiError::BadRequest(_)
             | ApiError::ModelNotFound(_)
+            | ApiError::MediaLoadFailed(_)
             | ApiError::OpenAiLowering(_)
             | ApiError::SamplingContract { .. }
             | ApiError::UnsupportedEndpoint { .. }
@@ -989,6 +1002,13 @@ mod tests {
                 },
                 StatusCode::NOT_IMPLEMENTED,
                 "unsupported_endpoint",
+                None,
+            ),
+            (
+                "worker chat encoder differs",
+                ApiError::OpenAiLowering("worker_chat_encoder_differs"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "openai_lowering_failed",
                 None,
             ),
             (

@@ -19,13 +19,21 @@ from zmq import IPV6  # type: ignore
 from zmq import SUB, SUBSCRIBE, XPUB, XPUB_NODROP, XPUB_VERBOSE, Context  # type: ignore
 
 from sglang.srt.environ import envs
-from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto, get_open_port
+from sglang.srt.utils.network import (
+    NetworkAddress,
+    get_local_ip_auto,
+    get_open_port,
+    restrict_zmq_peers,
+    zmq_connect,
+)
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 # SGLANG_RINGBUFFER_WARNING_INTERVAL can be set to 60
 SGLANG_RINGBUFFER_WARNING_INTERVAL = int(
     os.environ.get("SGLANG_RINGBUFFER_WARNING_INTERVAL", "60")
 )
+# How often the writer warns while remote readers have not all subscribed.
+REMOTE_READER_WAIT_WARNING_INTERVAL_S = 30
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +245,9 @@ class MessageQueue:
             self.remote_socket = context.socket(XPUB)
             self.remote_socket.setsockopt(XPUB_NODROP, True)
             self.remote_socket.setsockopt(XPUB_VERBOSE, True)
+            # Every subscriber gets each pickled broadcast and counts toward
+            # wait_until_ready, so admit only allowlisted peers (before bind).
+            restrict_zmq_peers(context, self.remote_socket)
             remote_subscribe_port = get_open_port()
             na = NetworkAddress(connect_ip, remote_subscribe_port)
             if na.is_ipv6:
@@ -309,8 +320,18 @@ class MessageQueue:
             if na.is_ipv6:
                 self.remote_socket.setsockopt(IPV6, 1)
             socket_addr = na.to_tcp()
+            if (
+                envs.SGLANG_ZMQ_ALLOWED_PEERS.get()
+                and not envs.SGLANG_ZMQ_SOURCE_IP.get()
+            ):
+                logger.warning(
+                    "SGLANG_ZMQ_ALLOWED_PEERS is set but SGLANG_ZMQ_SOURCE_IP is not: "
+                    "the writer's ZAP allowlist may refuse this reader's connection "
+                    "to %s, and startup would then hang in wait_until_ready",
+                    socket_addr,
+                )
             logger.debug("Connecting to %s", socket_addr)
-            self.remote_socket.connect(socket_addr)
+            zmq_connect(self.remote_socket, socket_addr)
 
         return self
 
@@ -333,6 +354,16 @@ class MessageQueue:
             # remote readers
             for i in range(self.n_remote_reader):
                 # wait for subscription messages from all remote readers
+                while not self.remote_socket.poll(
+                    REMOTE_READER_WAIT_WARNING_INTERVAL_S * 1000
+                ):
+                    logger.warning(
+                        "Waiting for %d of %d remote readers; if "
+                        "SGLANG_ZMQ_ALLOWED_PEERS is set, check that readers connect "
+                        "from an allowed address (SGLANG_ZMQ_SOURCE_IP)",
+                        self.n_remote_reader - i,
+                        self.n_remote_reader,
+                    )
                 self.remote_socket.recv()
             if self.n_remote_reader > 0:
                 # send a message to all remote readers

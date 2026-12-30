@@ -23,12 +23,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, Protocol
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import FLAG, SupportsDSparkRuntime
+from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDSparkRuntime
 from sglang.srt.kernel_plugins.nvidia.binding import (
     built_megakernel,
     megakernel_agree,
     megakernel_enabled,
 )
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -95,6 +96,9 @@ BINDINGS: dict[str, WorkerMember] = {
     # the stock round's phases, for a runtime that composes its round from both
     "proposer": WorkerMember("_proposer", object),
     "draft_sampler": WorkerMember("_draft_sampler", object),  # set by init_cuda_graphs
+    "greedy_draft": WorkerMember("_greedy_draft", bool),
+    "sharded_accept": WorkerMember("_sharded_accept", bool),
+    "set_draft_sampler_buffers": WorkerMember("set_draft_sampler_buffers", Callable),
     "draft_context": WorkerMember("_draft_context", Callable),
     "observe_acceptance": WorkerMember("_observe_acceptance", Callable),
     "commit_target_mamba_states": WorkerMember(
