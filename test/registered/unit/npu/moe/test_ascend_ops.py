@@ -852,7 +852,6 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 return count
 
         batch = _Batch()
-        input_ids = torch.tensor([1, 2, 3])
 
         def run_forward():
             ctx = ForwardContext(
@@ -862,14 +861,11 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             with forward_context(ctx):
                 mask = self.mega_mod._get_active_mask(6, count)
                 self.assertIs(mask, self.mega_mod._get_active_mask(6, count))
-                return mask, self.mega_mod.get_image_mask(3, input_ids, 2)
+                return mask
 
-        first, first_image = run_forward()
+        first = run_forward()
         count.fill_(2)
-        input_ids[0] = 2
-        second, second_image = run_forward()
-        self.assertEqual(first_image.tolist(), [False, True, False])
-        self.assertEqual(second_image.tolist(), [True, True, False])
+        second = run_forward()
         self.assertIsNot(first, second)
         self.assertEqual(first.tolist(), [1, 1, 1, 1, 0, 0])
         self.assertEqual(second.tolist(), [1, 1, 0, 0, 0, 0])

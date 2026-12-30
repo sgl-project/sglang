@@ -283,7 +283,6 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
-    from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
 else:
     pass
 
@@ -1913,12 +1912,8 @@ class DeepseekV2MoE(nn.Module):
                     shared_output = self._forward_shared_experts(hidden_states)
             topk_kwargs = (
                 {"input_ids": input_ids_global}
-                if self.is_hash
-                else (
-                    npu_topk.visual_topk_kwargs(self, input_ids_global, forward_batch)
-                    if _is_npu
-                    else {}
-                )
+                if getattr(self, "is_hash", False)
+                else {}
             )
             topk_output = self.topk(
                 hidden_states,
