@@ -8,7 +8,6 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
-from sglang.srt.hardware_backend.npu.moe.routing_metadata import get_image_mask
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -28,37 +27,6 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
-def _use_visual_bias(moe, input_ids, forward_batch) -> bool:
-    if moe.gate.e_score_correction_bias_vl is None or input_ids is None:
-        return False
-    # Match vision_topk: normalized image IDs select the visual bias per
-    # row, regardless of batch composition or prefill graph capture.
-    return (
-        forward_batch is None
-        or forward_batch.forward_mode.is_extend_without_speculative()
-    )
-
-
-def ascend_ops_topk(moe, hidden_states, logits, input_ids, forward_batch):
-    """Select visual correction bias for image rows on AscendOps."""
-    if not _use_visual_bias(moe, input_ids, forward_batch):
-        return moe.topk(hidden_states, logits)
-
-    image = get_image_mask(logits.shape[0], input_ids, moe.config.image_token_id)
-    bound, dispatch_info = moe.topk.routing_inputs()
-    get_forward().set("npu_moe_valid_topk_ids", True)
-    return fused_topk_npu(
-        hidden_states,
-        logits,
-        moe.topk.topk_config,
-        num_token_non_padded=bound,
-        expert_location_dispatch_info=dispatch_info,
-        layer_id=moe.layer_id,
-        image_mask=image,
-        image_bias=moe.gate.e_score_correction_bias_vl,
-    )
-
-
 def fused_topk_npu(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -66,9 +34,6 @@ def fused_topk_npu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
-    *,
-    image_mask: Optional[torch.Tensor] = None,
-    image_bias: Optional[torch.Tensor] = None,
 ) -> "TopKOutput":
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
@@ -83,30 +48,21 @@ def fused_topk_npu(
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
         routed_scaling_factor = (
-            float(topk_config.routed_scaling_factor)
+            topk_config.routed_scaling_factor
             if topk_config.apply_routed_scaling_factor_on_output
             else 1.0
         )
-        logits = router_logits.float()
         topk_weights, topk_ids, _ = moe_gating_top_k(
-            x=logits,
+            x=router_logits.to(torch.float32),
             k=k_routed,
-            bias=correction_bias.float() if correction_bias is not None else None,
+            bias=(
+                correction_bias.to(torch.float32)
+                if correction_bias is not None
+                else None
+            ),
             norm_type=2,
-            routed_scaling_factor=routed_scaling_factor,
+            routed_scaling_factor=float(routed_scaling_factor),
         )
-        if image_mask is not None:
-            # CANN accepts one bias vector per call, not one per token.
-            image_weights, image_ids, _ = moe_gating_top_k(
-                x=logits,
-                k=k_routed,
-                bias=image_bias,
-                norm_type=2,
-                routed_scaling_factor=routed_scaling_factor,
-            )
-            image_mask = image_mask[:, None]
-            topk_weights = torch.where(image_mask, image_weights, topk_weights)
-            topk_ids = torch.where(image_mask, image_ids, topk_ids)
         topk_weights = topk_weights.to(torch.float32)
 
     # Fast path: simple top-k without grouped routing and bias. The op applies
@@ -268,6 +224,8 @@ def _finalize_topk_npu(
     recorder_ids = routed_ids
     if (
         num_token_non_padded is not None
+        # Check the configured mode because recording can start after capture.
+        # The graph must already mask padded expert IDs with -1 for the recorder.
         and get_exec().moe.expert_distribution_recorder_mode is not None
     ):
         rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
