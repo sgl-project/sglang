@@ -20,7 +20,10 @@ from sglang.multimodal_gen.runtime.distributed.rank_wire import (
     TensorMetadata,
     broadcast_values,
 )
-from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
+from sglang.multimodal_gen.runtime.distributed.utils import (
+    all_gather_single,
+    reduce_scatter_single,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
@@ -554,6 +557,44 @@ class GroupCoordinator:
             output_tensor = output_tensor.reshape(input_size)
             return output_tensor
 
+    def reduce_scatter(self, input_: torch.Tensor, dim: int = 0) -> torch.Tensor:
+        world_size = self.world_size
+        if world_size == 1:
+            return input_
+        assert -input_.dim() <= dim < input_.dim(), (
+            f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+        )
+        if dim < 0:
+            dim += input_.dim()
+        dim_size = input_.size(dim)
+        if dim_size == 0:
+            return input_
+        if dim_size % world_size != 0:
+            from .communication_op import reduce_scatter_sequence, sequence_counts
+
+            counts = sequence_counts(dim_size, self.device_group)
+            return reduce_scatter_sequence(input_, counts, self.device_group, dim=dim)
+        chunk_size = dim_size // world_size
+        if dim == 0:
+            packed = input_.contiguous()
+            output = torch.empty(
+                (chunk_size, *input_.shape[1:]),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+            reduce_scatter_single(output, packed, group=self.device_group)
+            return output
+        packed = (
+            input_.unflatten(dim, (world_size, chunk_size)).movedim(dim, 0).contiguous()
+        )
+        output = torch.empty(
+            packed.shape[1:],
+            dtype=input_.dtype,
+            device=input_.device,
+        )
+        reduce_scatter_single(output, packed.flatten(0, 1), group=self.device_group)
+        return output
+
     def gather(self, input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor:
         """
         NOTE: We assume that the input tensor is on the same device across
@@ -958,16 +999,23 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
 
     @classmethod
     def over_group(
-        cls, group: GroupCoordinator, ring_group: ProcessGroup
+        cls,
+        group: GroupCoordinator,
+        ring_group: ProcessGroup,
+        ulysses_group: ProcessGroup | None = None,
     ) -> "SequenceParallelGroupCoordinator":
-        """Pure-Ulysses SP over ``group``'s ranks that reuses its communicators.
+        """SP view over ``group``'s ranks reusing existing communicators.
 
-        ``ring_group`` is this rank's single-rank group. The result owns no
-        process group: destroying ``group`` releases it, never destroy it itself.
+        Defaults to pure-Ulysses over ``group.device_group`` when
+        ``ulysses_group`` is omitted. The result owns no process group:
+        destroying its backing groups releases it; never destroy it itself.
         """
         sp_group = cls.__new__(cls)
         sp_group.__dict__.update(vars(group))
-        sp_group._bind_sequence_groups(group.device_group, ring_group)
+        sp_group._bind_sequence_groups(
+            group.device_group if ulysses_group is None else ulysses_group,
+            ring_group,
+        )
         return sp_group
 
     def _bind_sequence_groups(
@@ -984,9 +1032,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         if (
             current_platform.is_cpu()
             and self.ulysses_world_size > 1
+            and self.ring_world_size == 1
             and hasattr(torch.ops.sgl_kernel, "shm_group_initialize")
         ):
-            # TODO: Initialize a dedicated SHM handle for the Ulysses subgroup
-            # when Ring Attention is supported on CPU. The current SP handle
-            # is only valid when ring_degree == 1.
             self.ulysses_shm_handle = self.shm_handle

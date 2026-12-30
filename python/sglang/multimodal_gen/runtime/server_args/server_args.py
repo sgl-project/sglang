@@ -1117,8 +1117,10 @@ class ServerArgs(DisaggServerArgsMixin):
         if (
             self.use_fsdp_inference
             and self.num_gpus > 1
-            # with data parallelism the FSDP mesh would span the replicas
-            and self.dp_size == 1
+            # FSDP shards across same-(dp, pp, tp) ranks; keep component offload
+            # only when no redundant intra-replica ranks remain to shard over.
+            and self.num_gpus // max(1, self.dp_size)
+            > (self.tp_size or 1) * max(1, self.pp_size)
             and self.dit_cpu_offload is None
             # a GGUF or pre-quantized override may not support FSDP
             and self.transformer_weights_path is None
@@ -1789,9 +1791,6 @@ class ServerArgs(DisaggServerArgsMixin):
             # CPU platform reuse num_gpus to represent num cpu numa nodes as devices
             self.num_gpus = self.tp_size
 
-        if self.hsdp_shard_dim is None:
-            self.hsdp_shard_dim = self.num_gpus
-
         # --cfg-parallel-size takes precedence over --enable-cfg-parallel bool.
         if self.cfg_parallel_degree is not None:
             if self.cfg_parallel_degree == 1:
@@ -1932,6 +1931,36 @@ class ServerArgs(DisaggServerArgsMixin):
         if current_platform.is_cpu():
             # On CPU, the number of GPUs is determined by the TP and SP degrees.
             self.num_gpus = self.tp_size * self.sp_degree
+
+        fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
+        if self.hsdp_shard_dim is None:
+            if self.tp_size > 1 or self.dp_size > 1 or self.pp_size > 1:
+                if (
+                    self.hsdp_replicate_dim > 1
+                    and fsdp_domain_size % self.hsdp_replicate_dim == 0
+                ):
+                    self.hsdp_shard_dim = fsdp_domain_size // self.hsdp_replicate_dim
+                else:
+                    self.hsdp_shard_dim = fsdp_domain_size
+            else:
+                self.hsdp_shard_dim = self.num_gpus
+
+        if (
+            self.use_fsdp_inference
+            and (self.tp_size > 1 or self.dp_size > 1)
+            and fsdp_domain_size == 1
+            and not self.is_arg_explicitly_set("use_fsdp_inference")
+        ):
+            logger.warning(
+                "Disabling automatic use_fsdp_inference because no intra-replica "
+                "non-TP ranks remain to shard over (tp_size=%d, dp_size=%d, "
+                "sp_degree=%d, cfg_parallel_degree=%d).",
+                self.tp_size,
+                self.dp_size,
+                self.sp_degree,
+                self.cfg_parallel_degree,
+            )
+            self.use_fsdp_inference = False
 
     def _dit_num_attention_heads(self) -> int:
         """Head count from the DiT arch config, or 0 when the config does not set it."""
@@ -4593,21 +4622,64 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"num_gpus ({self.num_gpus}) must be >= and divisible by sp_degree ({self.sp_degree})"
             )
 
-        if (
-            self.hsdp_replicate_dim > self.num_gpus
-            or self.num_gpus % self.hsdp_replicate_dim != 0
-        ):
-            raise ValueError(
-                f"num_gpus ({self.num_gpus}) must be >= and divisible by hsdp_replicate_dim ({self.hsdp_replicate_dim})"
-            )
+        fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
+        if self.tp_size > 1 or self.dp_size > 1:
+            if self.use_fsdp_inference and fsdp_domain_size == 1:
+                raise ValueError(
+                    "--use-fsdp-inference cannot shard across --tp-size or "
+                    "--dp-size boundaries and requires "
+                    "sp_degree * cfg_parallel_degree > 1 "
+                    f"(got tp_size={self.tp_size}, dp_size={self.dp_size}, "
+                    f"sp_degree={self.sp_degree}, "
+                    f"cfg_parallel_degree={self.cfg_parallel_degree})"
+                )
+            if (
+                self.hsdp_replicate_dim < 1
+                or self.hsdp_replicate_dim > fsdp_domain_size
+                or fsdp_domain_size % self.hsdp_replicate_dim != 0
+            ):
+                raise ValueError(
+                    f"FSDP domain size (sp_degree * cfg_parallel_degree = "
+                    f"{fsdp_domain_size}) must be >= and divisible by "
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim})"
+                )
+            if (
+                self.hsdp_shard_dim < 1
+                or self.hsdp_shard_dim > fsdp_domain_size
+                or fsdp_domain_size % self.hsdp_shard_dim != 0
+            ):
+                raise ValueError(
+                    f"FSDP domain size (sp_degree * cfg_parallel_degree = "
+                    f"{fsdp_domain_size}) must be >= and divisible by "
+                    f"hsdp_shard_dim ({self.hsdp_shard_dim})"
+                )
+            if (
+                self.use_fsdp_inference
+                and self.hsdp_replicate_dim * self.hsdp_shard_dim != fsdp_domain_size
+            ):
+                raise ValueError(
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim}) * "
+                    f"hsdp_shard_dim ({self.hsdp_shard_dim}) must equal "
+                    f"sp_degree * cfg_parallel_degree ({fsdp_domain_size})"
+                )
+        else:
+            if (
+                self.hsdp_replicate_dim > self.num_gpus
+                or self.num_gpus % self.hsdp_replicate_dim != 0
+            ):
+                raise ValueError(
+                    f"num_gpus ({self.num_gpus}) must be >= and divisible by "
+                    f"hsdp_replicate_dim ({self.hsdp_replicate_dim})"
+                )
 
-        if (
-            self.hsdp_shard_dim > self.num_gpus
-            or self.num_gpus % self.hsdp_shard_dim != 0
-        ):
-            raise ValueError(
-                f"num_gpus ({self.num_gpus}) must be >= and divisible by hsdp_shard_dim ({self.hsdp_shard_dim})"
-            )
+            if (
+                self.hsdp_shard_dim > self.num_gpus
+                or self.num_gpus % self.hsdp_shard_dim != 0
+            ):
+                raise ValueError(
+                    f"num_gpus ({self.num_gpus}) must be >= and divisible by "
+                    f"hsdp_shard_dim ({self.hsdp_shard_dim})"
+                )
 
         if self.num_gpus % self.dp_size != 0:
             raise ValueError(

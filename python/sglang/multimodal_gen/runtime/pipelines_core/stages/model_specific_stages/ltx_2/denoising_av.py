@@ -170,14 +170,26 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             return StageParallelismType.MAIN_RANK_ONLY
         return StageParallelismType.REPLICATED
 
+    def _heads_support_cfg_sp(self, cfg_sp_group) -> bool:
+        if not isinstance(self.server_args, ServerArgs):
+            return True
+        if self.server_args.kv_gather_degree > 1:
+            return True
+        num_heads = self.server_args._dit_num_attention_heads()
+        if num_heads <= 0:
+            return True
+        local_heads = num_heads // self.server_args.tp_size
+        return local_heads % cfg_sp_group.ulysses_world_size == 0
+
     def parallelism_type_for(self, batch: Req | list[Req]) -> StageParallelismType:
-        # stage 1 leaves the same latents on every CFG rank, so pure-CFG ranks
-        # can shard stage 2 as one Ulysses group once it is long enough.
+        # stage 1 leaves the same latents on every CFG rank, so CFG ranks can
+        # fold with SP into one sequence-parallel group once it is long enough.
         # Blackwell only amortizes the additional dispatch under CUDA graphs.
         cfg_sp_group = get_cfg_sequence_parallel_group()
         if (
             self.server_args.enable_cfg_parallel
             and cfg_sp_group is not None
+            and self._heads_support_cfg_sp(cfg_sp_group)
             and (
                 current_platform.is_hopper()
                 or (

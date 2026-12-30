@@ -2355,6 +2355,75 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertFalse(args.use_fsdp_inference)
         self.assertTrue(args.enable_cfg_parallel)
 
+    def test_orthogonal_fsdp_domain_defaults_and_validation(self):
+        # TP=2 x SP=2 and DP=2 x SP=2 each leave a 2-rank intra-replica non-TP domain.
+        for kwargs in (
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "dp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(valid=kwargs):
+                args = self._from_dict_with_pipeline_config(
+                    WanT2V480PConfig(), kwargs={"model_path": "/fake", **kwargs}
+                )
+                self.assertEqual(args.hsdp_shard_dim, 2)
+                self.assertFalse(args.dit_cpu_offload)
+
+        # HSDP split inside a 4-rank non-TP domain (TP=2 x SP=2 x CFG=2 on 8 GPUs).
+        hsdp = self._from_dict_with_pipeline_config(
+            WanT2V480PConfig(),
+            kwargs={
+                "model_path": "/fake",
+                "num_gpus": 8,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "cfg_parallel_degree": 2,
+                "hsdp_replicate_dim": 2,
+                "use_fsdp_inference": True,
+            },
+        )
+        self.assertEqual(hsdp.hsdp_shard_dim, 2)
+
+        # Pure TP or pure DP leaves no redundant same-(dp, pp, tp) ranks to FSDP-shard.
+        for invalid in (
+            {
+                "num_gpus": 2,
+                "tp_size": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 2,
+                "dp_size": 2,
+                "enable_cfg_parallel": False,
+                "use_fsdp_inference": True,
+            },
+            {
+                "num_gpus": 4,
+                "tp_size": 2,
+                "sp_degree": 2,
+                "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 4,
+                "use_fsdp_inference": True,
+            },
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self._from_dict_with_pipeline_config(
+                        WanT2V480PConfig(), kwargs={"model_path": "/fake", **invalid}
+                    )
+
     def test_cache_dit_allows_explicit_dit_layerwise_offload(self):
         with patch.dict(os.environ, {"SGLANG_CACHE_DIT_ENABLED": "true"}):
             args = self._qwen_image_args(

@@ -19,6 +19,18 @@ from sglang.kernels.ops.gemm.vidu_s3_int8 import sm90_gemm_available
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     BaseBreakableCudaGraphRunner,
 )
+from sglang.multimodal_gen.runtime.distributed.communication_op import (
+    gather_sequence as gather_sequence,
+)
+from sglang.multimodal_gen.runtime.distributed.communication_op import (
+    reduce_scatter_sequence as reduce_scatter_sequence,
+)
+from sglang.multimodal_gen.runtime.distributed.communication_op import (
+    sequence_counts as sequence_counts,
+)
+from sglang.multimodal_gen.runtime.distributed.communication_op import (
+    split_sequence as split_sequence,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 Mode = Literal["prefill", "decode"]
@@ -764,62 +776,9 @@ class CaptionEmbedding(nn.Module):
         return self.y_proj(prompt)
 
 
-# Sequence and head collectives on a caller-owned process group.
-
-
-def sequence_counts(total: int, group: dist.ProcessGroup | None) -> tuple[int, ...]:
-    size = dist.get_world_size(group) if group is not None else 1
-    return tuple((total + size - 1 - rank) // size for rank in range(size))
-
-
-def split_sequence(value: Tensor, group: dist.ProcessGroup | None) -> Tensor:
-    if group is None:
-        return value
-    counts = sequence_counts(value.shape[0], group)
-    rank = dist.get_rank(group)
-    return value.narrow(0, sum(counts[:rank]), counts[rank]).contiguous()
-
-
-def gather_sequence(
-    value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None
-) -> Tensor:
-    if group is None or sum(counts) == 0:
-        return value
-    width = max(counts)
-    if min(counts) == width:
-        gathered = value.new_empty((len(counts) * width, *value.shape[1:]))
-        dist.all_gather_into_tensor(gathered, value.contiguous(), group=group)
-        return gathered
-    padded = value.new_zeros((width, *value.shape[1:]))
-    padded[: value.shape[0]] = value
-    gathered = value.new_empty((len(counts) * width, *value.shape[1:]))
-    dist.all_gather_into_tensor(gathered, padded, group=group)
-    return torch.cat(
-        [
-            gathered[rank * width : rank * width + count]
-            for rank, count in enumerate(counts)
-        ]
-    )
-
-
-def reduce_scatter_sequence(
-    value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None
-) -> Tensor:
-    if group is None or sum(counts) == 0:
-        return value
-    width = max(counts)
-    if min(counts) == width:
-        output = value.new_empty((width, *value.shape[1:]))
-        dist.reduce_scatter_tensor(output, value.contiguous(), group=group)
-        return output
-    padded = value.new_zeros((len(counts), width, *value.shape[1:]))
-    start = 0
-    for rank, count in enumerate(counts):
-        padded[rank, :count] = value[start : start + count]
-        start += count
-    output = value.new_empty((width, *value.shape[1:]))
-    dist.reduce_scatter_tensor(output, padded.flatten(0, 1).contiguous(), group=group)
-    return output[: counts[dist.get_rank(group)]]
+# Head collectives on a caller-owned process group; sequence collectives
+# (sequence_counts, split_sequence, gather_sequence, reduce_scatter_sequence)
+# are re-exported from runtime.distributed.communication_op.
 
 
 def sequence_to_heads(

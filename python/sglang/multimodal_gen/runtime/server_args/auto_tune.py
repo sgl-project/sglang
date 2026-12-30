@@ -1541,6 +1541,13 @@ class ServerArgsAutoTuner:
         deployment_config = self._deployment_config()
         if not self._supports_high_confidence_fsdp():
             return False
+        effective_tp = args.tp_size or 1
+        effective_dp = args.dp_size or 1
+        effective_pp = max(1, args.pp_size or 1)
+        if (effective_tp > 1 or effective_dp > 1) and (
+            args.num_gpus // (effective_dp * effective_tp * effective_pp) <= 1
+        ):
+            return False
         if envs.SGLANG_CACHE_DIT_ENABLED:
             logger.info("Skipping automatic FSDP defaults because cache-dit is enabled")
             return False

@@ -4,6 +4,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/linear.py
 
 from abc import abstractmethod
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -19,6 +20,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
+    tensor_model_parallel_reduce_scatter,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -757,6 +759,8 @@ class ColumnParallelLinear(ParallelLinear):
         output_sizes: list[int] | None = None,
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
     ):
         # Divide the weight matrix along the last dimension.
         self.tp_group = tp_group or get_tp_group()
@@ -776,6 +780,8 @@ class ColumnParallelLinear(ParallelLinear):
         )
 
         self.gather_output = gather_output
+        self.sequence_parallel = sequence_parallel
+        self.sequence_dim = sequence_dim
 
         assert self.quant_method is not None
         self.quant_method.create_weights(
@@ -821,6 +827,34 @@ class ColumnParallelLinear(ParallelLinear):
             loaded_weight = loaded_weight.reshape(1)
         param.load_column_parallel_weight(loaded_weight=loaded_weight)
 
+    def parallel_input(
+        self,
+        input: torch.Tensor,
+        sequence_counts: Sequence[int] | None = None,
+    ) -> torch.Tensor:
+        if self.sequence_parallel and self.tp_size > 1:
+            return tensor_model_parallel_all_gather(
+                input,
+                dim=self.sequence_dim,
+                tp_group=self.tp_group,
+                counts=sequence_counts,
+            )
+        return input
+
+    def forward(
+        self,
+        input: torch.Tensor,
+        sequence_counts: Sequence[int] | None = None,
+    ) -> tuple[torch.Tensor, Parameter | None]:
+        if sequence_counts is None:
+            return super().forward(input)
+        input_parallel = self.parallel_input(input, sequence_counts=sequence_counts)
+        output_parallel, output_bias = self.apply_quant_method(
+            input_parallel, self.bias
+        )
+        output = self.collect_output(output_parallel)
+        return output, output_bias
+
     def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.gather_output:
             # All-gather across the partitions.
@@ -837,6 +871,8 @@ class ColumnParallelLinear(ParallelLinear):
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", gather_output={self.gather_output}"
+        if self.sequence_parallel:
+            s += f", sequence_parallel={self.sequence_parallel}"
         return s
 
 
@@ -874,6 +910,8 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
     ):
         tp_group = tp_group or get_tp_group()
         # Set output_sizes BEFORE super().__init__() so ColumnParallelLinear derives
@@ -889,6 +927,8 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             quant_config=quant_config,
             prefix=prefix,
             tp_group=tp_group,
+            sequence_parallel=sequence_parallel,
+            sequence_dim=sequence_dim,
         )
         assert all(output_size % self.tp_size == 0 for output_size in output_sizes)
 
@@ -1134,6 +1174,8 @@ class QKVParallelLinear(ColumnParallelLinear):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1171,6 +1213,8 @@ class QKVParallelLinear(ColumnParallelLinear):
             quant_config=quant_config,
             prefix=prefix,
             tp_group=tp_group,
+            sequence_parallel=sequence_parallel,
+            sequence_dim=sequence_dim,
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str) -> int | None:
@@ -1413,6 +1457,8 @@ class RowParallelLinear(ParallelLinear):
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
         input_sizes: list[int] | None = None,
+        sequence_parallel: bool = False,
+        sequence_dim: int = 1,
     ):
         # Divide the weight matrix along the first dimension.
         self.tp_group = tp_group or get_tp_group()
@@ -1426,6 +1472,11 @@ class RowParallelLinear(ParallelLinear):
                 )
             for size in input_sizes:
                 divide(size, self.tp_size)
+        if sequence_parallel and not reduce_results:
+            raise ValueError(
+                "sequence_parallel=True requires reduce_results=True on "
+                "RowParallelLinear"
+            )
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1436,6 +1487,8 @@ class RowParallelLinear(ParallelLinear):
 
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
+        self.sequence_parallel = sequence_parallel
+        self.sequence_dim = sequence_dim
 
         assert self.quant_method is not None
         self.quant_method.create_weights(
@@ -1521,20 +1574,44 @@ class RowParallelLinear(ParallelLinear):
         output_parallel = self.quant_method.apply(self, input, bias=bias)
         return output_parallel, output_bias
 
-    def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        input: torch.Tensor,
+        sequence_counts: Sequence[int] | None = None,
+    ) -> tuple[torch.Tensor, Parameter | None]:
+        if sequence_counts is None:
+            return super().forward(input)
+        input_parallel = self.parallel_input(input)
+        output_parallel, output_bias = self.apply_quant_method(
+            input_parallel, self.bias
+        )
+        output = self.collect_output(output_parallel, sequence_counts=sequence_counts)
+        return output, output_bias
+
+    def collect_output(
+        self,
+        output_parallel: torch.Tensor,
+        sequence_counts: Sequence[int] | None = None,
+    ) -> torch.Tensor:
         if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(
+            if self.sequence_parallel:
+                return tensor_model_parallel_reduce_scatter(
+                    output_parallel,
+                    dim=self.sequence_dim,
+                    tp_group=self.tp_group,
+                    counts=sequence_counts,
+                )
+            return tensor_model_parallel_all_reduce(
                 output_parallel, tp_group=self.tp_group
             )
-        else:
-            output = output_parallel
-        return output
+        return output_parallel
 
     def supports_partial_into(self, input_: torch.Tensor) -> bool:
         """Whether ``partial_into`` runs the GEMM ``forward`` runs on this input."""
         bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         return (
-            type(self.quant_method) is UnquantizedLinearMethod
+            not self.sequence_parallel
+            and type(self.quant_method) is UnquantizedLinearMethod
             and current_platform.is_cuda()
             # an out= GEMM is not differentiable
             and not torch.is_grad_enabled()
@@ -1562,4 +1639,6 @@ class RowParallelLinear(ParallelLinear):
         s += f", bias={self.bias is not None}"
         s += f", tp_size={self.tp_size}"
         s += f", reduce_results={self.reduce_results}"
+        if self.sequence_parallel:
+            s += f", sequence_parallel={self.sequence_parallel}"
         return s

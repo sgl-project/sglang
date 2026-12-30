@@ -3,7 +3,6 @@ import os
 from typing import Any
 
 import torch
-from torch.distributed import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from transformers import AutoTokenizer
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
@@ -14,7 +13,10 @@ from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
 )
-from sglang.multimodal_gen.runtime.loader.fsdp_load import shard_model
+from sglang.multimodal_gen.runtime.loader.fsdp_load import (
+    build_fsdp_device_mesh,
+    shard_model,
+)
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_checkpoint_files,
 )
@@ -231,10 +233,8 @@ class HunyuanImage3Pipeline(LoRAPipeline, ComposedPipelineBase):
             reduce_dtype=torch.float32,
             mp_policy=mp_policy,
         )
-        device_mesh = init_device_mesh(
-            current_platform.device_type,
-            mesh_shape=(server_args.hsdp_replicate_dim, server_args.hsdp_shard_dim),
-            mesh_dim_names=("replicate", "shard"),
+        device_mesh = build_fsdp_device_mesh(
+            server_args.hsdp_replicate_dim, server_args.hsdp_shard_dim
         )
         shard_model(
             model,

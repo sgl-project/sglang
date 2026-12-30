@@ -27,6 +27,13 @@ from torch.distributed.fsdp import (
 from torch.nn.modules.module import _IncompatibleKeys
 
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_dp_world_size,
+    get_fsdp_device_mesh,
+    get_pp_group,
+    get_tp_world_size,
+    model_parallel_is_initialized,
+)
 from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     owned_by_other_stage,
     prune_pipeline_stage,
@@ -257,6 +264,29 @@ def _move_to_device_preserving_meta(model: nn.Module, device: torch.device) -> N
     model._apply(lambda t: t if t.is_meta else t.to(device))
 
 
+def build_fsdp_device_mesh(
+    hsdp_replicate_dim: int,
+    hsdp_shard_dim: int,
+) -> DeviceMesh:
+    """Build an FSDP/HSDP mesh scoped to same-(dp, pp, tp) ranks when TP/DP/PP > 1."""
+    if model_parallel_is_initialized() and (
+        get_tp_world_size() > 1
+        or get_dp_world_size() > 1
+        or get_pp_group().world_size > 1
+    ):
+        return get_fsdp_device_mesh(
+            hsdp_replicate_dim=hsdp_replicate_dim,
+            hsdp_shard_dim=hsdp_shard_dim,
+            device_type=current_platform.device_type,
+        )
+    return init_device_mesh(
+        current_platform.device_type,
+        # (Replicate(), Shard(dim=0))
+        mesh_shape=(hsdp_replicate_dim, hsdp_shard_dim),
+        mesh_dim_names=("replicate", "shard"),
+    )
+
+
 def register_fsdp_entrypoints(model: torch.nn.Module) -> None:
     """Let FSDP2 unshard around forward passes that bypass ``__call__``.
 
@@ -397,12 +427,7 @@ def maybe_load_fsdp_model(
             for n, p in model.named_parameters()
             if getattr(p, "weight_loader", None)
         }
-        device_mesh = init_device_mesh(
-            current_platform.device_type,
-            # (Replicate(), Shard(dim=0))
-            mesh_shape=(hsdp_replicate_dim, hsdp_shard_dim),
-            mesh_dim_names=("replicate", "shard"),
-        )
+        device_mesh = build_fsdp_device_mesh(hsdp_replicate_dim, hsdp_shard_dim)
         shard_model(
             model,
             cpu_offload=False,

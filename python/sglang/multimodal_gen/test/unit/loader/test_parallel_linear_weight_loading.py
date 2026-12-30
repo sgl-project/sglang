@@ -169,3 +169,24 @@ def test_row_parallel_rejects_invalid_input_segments(sizes):
             input_sizes=sizes,
             tp_group=SimpleNamespace(world_size=2, rank_in_group=0),
         )
+
+
+def test_row_parallel_sequence_parallel_guards():
+    from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
+        defers_reduce,
+    )
+
+    tp2 = SimpleNamespace(world_size=2, rank_in_group=0)
+    with pytest.raises(ValueError, match="reduce_results=True"):
+        RowParallelLinear(
+            8,
+            4,
+            bias=False,
+            reduce_results=False,
+            sequence_parallel=True,
+            tp_group=tp2,
+        )
+
+    sp_row = RowParallelLinear(8, 4, bias=False, sequence_parallel=True, tp_group=tp2)
+    assert not defers_reduce(sp_row)
+    assert not sp_row.supports_partial_into(torch.empty(1, 4, 4))
