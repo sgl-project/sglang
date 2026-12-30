@@ -1213,6 +1213,7 @@ _DECODING_STAGE_MODULES = (
     "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.joy_echo.memory",
     "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky6.decoding",
     "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.decoding_av",
+    "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_decoding",
     "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ming_image",
     "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.decoding",
     "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.stages",
