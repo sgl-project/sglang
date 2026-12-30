@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1375,12 +1375,26 @@ class DefaultModelLoader(BaseModelLoader):
             # For full ModelOpt quantization, use ModelOptModelLoader
             return model.eval()
 
-        model = self.construct_model(
-            model_config=model_config, device_config=device_config
-        )
-        return self.load_weights(
-            model=model, model_config=model_config, device_config=device_config
-        )
+        weight_scope = nullcontext()
+        if (
+            _is_npu
+            and envs.SGLANG_NPU_ENABLE_WEIGHT_EXPANDABLE_SEGMENTS.get()
+            and device_config.device.type == "npu"
+            and is_pure_pd_decode()
+        ):
+            from sglang.srt.hardware_backend.npu.utils import (
+                expandable_segments_for_weights,
+            )
+
+            weight_scope = expandable_segments_for_weights()
+
+        with weight_scope:
+            model = self.construct_model(
+                model_config=model_config, device_config=device_config
+            )
+            return self.load_weights(
+                model=model, model_config=model_config, device_config=device_config
+            )
 
     @staticmethod
     def load_weights_and_postprocess(model, weights, target_device):

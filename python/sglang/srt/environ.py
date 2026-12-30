@@ -1518,6 +1518,8 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    # Use expandable segments for weight loading only on dedicated decode workers.
+    SGLANG_NPU_ENABLE_WEIGHT_EXPANDABLE_SEGMENTS = EnvBool(False)
     # Use FlashKDA for supported NPU KDA prefill shapes.
     SGLANG_NPU_FLASH_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
