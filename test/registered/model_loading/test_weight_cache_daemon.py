@@ -1,4 +1,5 @@
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -11,6 +12,7 @@ import torch
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_sm100_supported, kill_process_tree
 from sglang.srt.weight_cache.protocol import get_ready_path, get_socket_path
+from sglang.srt.weight_cache.transport import VmmWeightStorage
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TARGET_MODEL_EAGLE_DP_ATTN,
@@ -639,6 +641,40 @@ class _VmmFdVariant:
             "daemon exited.",
         )
         self.assertEqual(_greedy_completions(self.base_url, self.model), before)
+
+
+@unittest.skipUnless(torch.version.cuda, "Requires CUDA VMM")
+class TestVmmFdAddress(CustomTestCase):
+    def test_reimport_at_saved_address(self):
+        """An occupied address must fail, then be reusable with the same view offset."""
+        owner = VmmWeightStorage.for_export(torch.cuda.current_device())
+        self.addCleanup(owner.close)
+        data = torch.arange(16, device="cuda")
+        entry = owner.prepare_export({"view": (data[3:], True)})["view"]
+
+        def attach(address: int = 0) -> VmmWeightStorage:
+            storage = VmmWeightStorage(requested_address=address)
+            self.addCleanup(storage.close)
+            sender, receiver = socket.socketpair()
+            with sender, receiver:
+                owner.send_fds(sender)
+                storage.receive_fds(receiver, owner.allocation_sizes)
+            return storage
+
+        first = attach()
+        base = first.base_address
+        self.assertIsNotNone(base)
+        ptr = first.import_tensor(entry).data_ptr()
+        with self.assertRaises(RuntimeError):
+            attach(base)
+        with self.assertRaises(ValueError):
+            attach(base + 1)
+        self.assertTrue(torch.equal(first.import_tensor(entry), data[3:]))
+        first.close()
+
+        restored = attach(base).import_tensor(entry)
+        self.assertEqual(restored.data_ptr(), ptr)
+        self.assertTrue(torch.equal(restored, data[3:]))
 
 
 class TestWeightCacheDaemonTP1SmokeVmmFd(_VmmFdVariant, TestWeightCacheDaemonTP1Smoke):

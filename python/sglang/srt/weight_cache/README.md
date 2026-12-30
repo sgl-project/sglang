@@ -85,6 +85,17 @@ a read-only mapping, the loader rejects the snapshot.
 `VmmWeightStorage`. Closing the reader session leaves installed mappings
 alive. [`VmmTransport`](vmm_transport.py) imports read-only shared CUDA
 allocations by file descriptor and receives private bytes separately.
+
+A CUDA reader can save `storage.base_address` before closing a mapping. To
+restore the same packed weights, pass a fresh
+`VmmWeightStorage(requested_address=saved_base)` to `VmmTransport.fetch()`.
+The address belongs to the reader and stays out of the daemon protocol.
+Zero (the default) lets CUDA choose. A nonzero address must be aligned to
+the allocation granularity. If CUDA returns another base, the reader frees
+the reservation and fails before mapping any allocation. The caller must
+verify the same snapshot and layout and retire all uses of the old mapping
+before closing it. Private copies have independent addresses.
+
 On the owner, `get_export_transport()` provides the transport that prepares
 the weights for later pulls. Drop the model before publishing when the
 export transport consumes and repacks its storages.
