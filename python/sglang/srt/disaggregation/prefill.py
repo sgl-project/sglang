@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Callable, List, Mapping, NamedTuple, Optional
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
@@ -1095,28 +1096,28 @@ class PrefillBootstrapQueue:
         now = time.perf_counter()
         timeout_flags = [
             int(
-                0
-                < req.time_stats.prefill_bootstrap_queue_entry_time
+                0 < req.time_stats.prefill_bootstrap_queue_entry_time
                 and now - req.time_stats.prefill_bootstrap_queue_entry_time
                 > bootstrap_timeout
             )
             for req in queue
         ]
+        timeout_flags = all_reduce_flags(
+            timeout_flags,
+            self.scheduler.attn_tp_cpu_group,
+            op=dist.ReduceOp.MAX,
+        )
+        timeout_flags = all_reduce_flags(
+            timeout_flags,
+            self.scheduler.attn_cp_cpu_group,
+            op=dist.ReduceOp.MAX,
+        )
         if self.pp_size > 1:
+            # Every stage first agreed within its TP/CP group; the existing PP
+            # poll path has already validated the request order/rooms.
             timeout_flags = all_reduce_flags(
                 timeout_flags,
                 self.scheduler.pp_group.cpu_group,
-                op=dist.ReduceOp.MAX,
-            )
-        else:
-            timeout_flags = all_reduce_flags(
-                timeout_flags,
-                self.scheduler.attn_tp_cpu_group,
-                op=dist.ReduceOp.MAX,
-            )
-            timeout_flags = all_reduce_flags(
-                timeout_flags,
-                self.scheduler.attn_cp_cpu_group,
                 op=dist.ReduceOp.MAX,
             )
 
@@ -2162,21 +2163,21 @@ class SchedulerDisaggregationPrefillMixin:
             )
             for req, poll in zip(transfer_queue, polls)
         ]
+        timeout_flags = all_reduce_flags(
+            timeout_flags,
+            self.attn_tp_cpu_group,
+            op=dist.ReduceOp.MAX,
+        )
+        timeout_flags = all_reduce_flags(
+            timeout_flags,
+            self.attn_cp_cpu_group,
+            op=dist.ReduceOp.MAX,
+        )
         if parallel.pp_size > 1:
+            # The PP poll above already agreed this list's request order.
             timeout_flags = all_reduce_flags(
                 timeout_flags,
                 self.pp_group.cpu_group,
-                op=dist.ReduceOp.MAX,
-            )
-        else:
-            timeout_flags = all_reduce_flags(
-                timeout_flags,
-                self.attn_tp_cpu_group,
-                op=dist.ReduceOp.MAX,
-            )
-            timeout_flags = all_reduce_flags(
-                timeout_flags,
-                self.attn_cp_cpu_group,
                 op=dist.ReduceOp.MAX,
             )
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
