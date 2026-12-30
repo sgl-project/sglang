@@ -1297,6 +1297,27 @@ class MqaAttentionBase(nn.Module):
         # `weight`; other quant methods (GGUF) are decided above.
         return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
 
+    def _hopper_sparse_rope(self, positions, attn_backend):
+        if (
+            _is_cuda
+            and envs.SGLANG_OPT_DSV41_HOPPER_SPARSE.get()
+            and self.is_dsv41
+            and get_platform().is_sm90
+            and self.n_local_heads == 16
+            and 1 <= positions.numel() <= 48
+            and positions.dtype == torch.int64
+            and self.freqs_cis.dtype == torch.complex64
+            and self.freqs_cis.ndim == 2
+            and self.freqs_cis.shape[1] == 32
+            and getattr(attn_backend, "supports_hopper_sparse_rope", False)
+        ):
+            from sglang.kernels.ops.attention.dsv4.hopper_sparse_mla import (
+                HopperSparseRoPE,
+            )
+
+            return HopperSparseRoPE(positions, self.freqs_cis)
+        return None
+
     def _kernel_num_heads(self, num_tokens: int, attn_backend) -> int:
         if self.attn_tp_size == 1 or (
             self.is_dsv41 and getattr(attn_backend, "supports_unpadded_dsv41_q", False)
@@ -3215,8 +3236,18 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache,
                 )
             else:
+                hopper_rope = None
+                if (
+                    _is_cuda
+                    and not self.wo_a_fp8
+                    and not self.use_fused_wo_a
+                    and not self.use_fused_rope_quant
+                ):
+                    hopper_rope = self._hopper_sparse_rope(positions, attn_backend)
                 # Only HIP receives RoPE kwargs; share the dict with decode DP.
                 attn_kwargs = {} if inv_rope is None else {"inv_rope": inv_rope}
+                if hopper_rope is not None:
+                    attn_kwargs["hopper_rope"] = hopper_rope
                 if q_rope_freqs is not None:
                     attn_kwargs["q_rope_freqs"] = q_rope_freqs
                 if enable_decode_dp_for_prefill_cp:
@@ -3232,6 +3263,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache=save_kv_cache,
                     **attn_kwargs,
                 )
+                if hopper_rope is not None and hopper_rope.applied:
+                    inv_rope = hopper_rope
             o = o[:, tp_slice, :]
         o = self._project_wo_a(
             o,
