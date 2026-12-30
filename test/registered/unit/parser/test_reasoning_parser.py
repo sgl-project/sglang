@@ -1275,6 +1275,18 @@ class TestGptOssDetector(CustomTestCase):
 
         self.detector = GptOssDetector()
 
+    def test_finish_preserves_truncated_analysis_suffix(self):
+        """A pending prefix is reasoning text only once the stream ends."""
+        result = self.detector.parse_streaming_increment(
+            "<|channel|>analysis<|message|>x <"
+        )
+        self.assertEqual(result.reasoning_text, "x ")
+        self.assertEqual(self.detector.parse_streaming_increment("").reasoning_text, "")
+        tail = self.detector.finish()
+        self.assertEqual(tail.reasoning_text, "<")
+        self.assertEqual(tail.normal_text, "")
+        self.assertEqual(self.detector.finish().reasoning_text, "")
+
     def test_streaming_analysis_then_final(self):
         """Test streaming parse across multiple chunks."""
         chunks = [

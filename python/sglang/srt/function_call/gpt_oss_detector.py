@@ -77,15 +77,15 @@ class GptOssDetector(BaseFormatDetector):
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         """Parse incremental streaming text for TypeScript-style function calls."""
+        if not new_text:
+            return StreamingParseResult()
         self._buffer += new_text
 
         # Always use HarmonyParser for parsing to ensure proper filtering
         events = self.harmony_parser.parse(new_text)
 
-        # If there are no parsed events and the chunk contains no Harmony structural
-        # markers, treat it as plain text and pass it through. This fixes a bug where
-        # normal content was held in the buffer when tools were provided but not used.
-        if not events:
+        # Once a strategy is active, an empty event list can mean a held marker.
+        if not events and self.harmony_parser.strategy is None:
             has_harmony_markers = any(
                 marker in self._buffer
                 for marker in (

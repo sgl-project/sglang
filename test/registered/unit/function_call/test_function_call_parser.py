@@ -2556,6 +2556,14 @@ class TestGptOssDetector(unittest.TestCase):
         ]
         self.detector = GptOssDetector()
 
+    def test_split_analysis_end_stays_out_of_answer(self):
+        """A held analysis terminator must never appear as visible tool-parser text."""
+        header = "<|channel|>analysis<|message|>x"
+        for chunk in (header, "<", "|end|>"):
+            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.assertEqual(result.normal_text, "")
+            self.assertEqual(result.calls, [])
+
     def test_has_tool_call_detects_marker(self):
         # Guards the bot_token substring predicate, which detect_and_parse
         # does not exercise in isolation.

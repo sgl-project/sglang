@@ -1335,30 +1335,18 @@ class GptOssDetector(BaseReasoningFormatDetector):
         events = self.parser.parse(text)
         # Flush the buffer for one-shot parsing
         events += self.parser.parse("")
-
-        reasoning_text = "".join(
-            [e.content for e in events if e.event_type == "reasoning"]
-        )
-        normal_parts = []
-        for e in events:
-            if e.event_type == "normal":
-                normal_parts.append(e.content)
-            elif e.event_type == "tool_call":
-                # Use raw_text to preserve structural markers for function call detector
-                normal_parts.append(e.raw_text if e.raw_text else e.content)
-        normal_text = "".join(normal_parts)
-        # Tool call events preserve raw text with structural markers
-
-        return self._maybe_apply_force_nonempty_content(
-            StreamingParseResult(
-                normal_text=normal_text,
-                reasoning_text=reasoning_text,
-            )
-        )
+        return self._maybe_apply_force_nonempty_content(self._from_events(events))
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
-        events = self.parser.parse(new_text)
+        if not new_text:
+            return StreamingParseResult()
+        return self._from_events(self.parser.parse(new_text))
 
+    def finish(self) -> StreamingParseResult:
+        return self._from_events(self.parser.parse(""))
+
+    @staticmethod
+    def _from_events(events) -> StreamingParseResult:
         reasoning_text = "".join(
             [e.content for e in events if e.event_type == "reasoning"]
         )
