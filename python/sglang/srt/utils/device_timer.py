@@ -1,9 +1,12 @@
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Callable, Deque, Dict, List, Optional, Protocol
+from typing import TYPE_CHECKING, Callable, Deque, Dict, List, Optional, Protocol
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 def device_timer_ctx(timer: Optional["DeviceTimer"], category: str):
@@ -15,6 +18,11 @@ def device_timer_ctx(timer: Optional["DeviceTimer"], category: str):
     if timer is None:
         return nullcontext()
     return timer.wrap(metadata={"category": category})
+
+
+def prefill_timer_ctx(timer: Optional["DeviceTimer"], forward_mode: "ForwardMode"):
+    category = "target_verify" if forward_mode.is_target_verify() else "extend"
+    return device_timer_ctx(timer, category)
 
 
 class TimingObserver(Protocol):

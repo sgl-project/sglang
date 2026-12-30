@@ -7,7 +7,7 @@ Uses a subset of the public zai-org/GLM-5.3-Flash config; no weights, no CUDA.
 """
 
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -80,13 +80,15 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         self.captured_scattered = None
         self.embedding_all_reduces = None
         self.replayed_scattered = None
+        self.batch_loaded = False
         self.replays = 0
+        self.finalized = False
         self.backend = SimpleNamespace(replay_session=nullcontext)
         self.enable_cp_bcg_capture = False
         self._rank_barrier_shapes = frozenset()
         self._input_scattered_configured = True
         self.raw_num_tokens = 0
-        self.model_runner = None
+        self.model_runner = SimpleNamespace(device_timer=None)
         self.device_module = None
 
     def capture(self, batch):
@@ -102,6 +104,7 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         pass
 
     def load_batch(self, forward_batch, **kwargs):
+        self.batch_loaded = True
         return SimpleNamespace(input_ids=forward_batch.input_ids), None
 
     def _shape_key(self, static_num_tokens, forward_batch):
@@ -114,6 +117,7 @@ class FakePrefillGraphRunner(PrefillCudaGraphRunner):
         return True
 
     def _finalize_execute_output(self, output):
+        self.finalized = True
         return output
 
     def _execute_body_capture(self, forward_batch, *args, **kwargs):
@@ -165,7 +169,7 @@ class TestPrefillGraphReplayInputScattered(CustomTestCase):
         fake.device = "cuda"
         fake.decode_cuda_graph_runner = None
         fake.hisparse_coordinator = None
-        fake.device_timer = None
+        fake.device_timer = graph_runner.model_runner.device_timer
         fake.prefill_cuda_graph_runner = graph_runner
         fake.pp_group = SimpleNamespace(is_last_rank=False)
         fake.eager_runner.execute = lambda fb, **kw: self._eager(fb)
@@ -200,6 +204,24 @@ class TestPrefillGraphReplayInputScattered(CustomTestCase):
             return mr.ModelRunner._forward_raw(
                 self._model_runner_self(graph_runner), forward_batch, None
             )
+
+    def test_forward_timer_excludes_batch_loading_and_output_trimming(self):
+        """Only replay belongs in the prefill forward interval."""
+        runner = FakePrefillGraphRunner(self.ctx)
+        categories = []
+
+        @contextmanager
+        def wrap(metadata):
+            self.assertTrue(runner.batch_loaded)
+            self.assertEqual(runner.replays, 0)
+            yield
+            self.assertEqual(runner.replays, 1)
+            self.assertFalse(runner.finalized)
+            categories.append(metadata["category"])
+
+        runner.model_runner.device_timer = SimpleNamespace(wrap=wrap)
+        self._forward_raw(runner, _extend_batch())
+        self.assertEqual(categories, ["extend"])
 
     def test_eager_extend_is_scattered(self):
         runner = FakePrefillGraphRunner(self.ctx)

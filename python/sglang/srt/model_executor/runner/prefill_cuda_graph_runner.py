@@ -200,6 +200,7 @@ from sglang.srt.utils import (
     is_npu,
 )
 from sglang.srt.utils.aiter import maybe_pre_warm_aiter_chip_info
+from sglang.srt.utils.device_timer import prefill_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
 if TYPE_CHECKING:
@@ -2931,34 +2932,37 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
             self._wait_for_layer_loads()
 
-            if self.enable_cp_bcg_capture:
-                # assert self.max_context_size is None, (
-                #     "CP-v2 BCG replay does not support a fixed prefill context size"
-                # )
-                output = execute_prefill_cp_bcg(
-                    self,
-                    forward_batch,
-                    static_forward_batch,
-                    static_num_tokens,
-                    raw_num_tokens,
-                    **kwargs,
-                )
-            elif self._uses_eager_prefill_tail():
-                output = self._execute_body_capture(
-                    forward_batch,
-                    static_forward_batch,
-                    static_num_tokens,
-                    raw_num_tokens,
-                    shape_key,
-                    **kwargs,
-                )
-                return self._finalize_execute_output(output)
-            else:
-                output = self._execute_tc_piecewise(
-                    static_forward_batch,
-                    static_num_tokens,
-                    raw_num_tokens,
-                    **kwargs,
-                )
-            output = pack_mm_input_embeds(output=output, batch=static_forward_batch)
+            body_capture = (
+                not self.enable_cp_bcg_capture and self._uses_eager_prefill_tail()
+            )
+            with prefill_timer_ctx(
+                self.model_runner.device_timer, forward_batch.forward_mode
+            ):
+                if self.enable_cp_bcg_capture:
+                    output = execute_prefill_cp_bcg(
+                        self,
+                        forward_batch,
+                        static_forward_batch,
+                        static_num_tokens,
+                        raw_num_tokens,
+                        **kwargs,
+                    )
+                elif body_capture:
+                    output = self._execute_body_capture(
+                        forward_batch,
+                        static_forward_batch,
+                        static_num_tokens,
+                        raw_num_tokens,
+                        shape_key,
+                        **kwargs,
+                    )
+                else:
+                    output = self._execute_tc_piecewise(
+                        static_forward_batch,
+                        static_num_tokens,
+                        raw_num_tokens,
+                        **kwargs,
+                    )
+            if not body_capture:
+                output = pack_mm_input_embeds(output=output, batch=static_forward_batch)
             return self._finalize_execute_output(output)

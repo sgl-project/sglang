@@ -64,6 +64,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.utils import empty_context, get_free_cpu_memory, log_info_on_rank0
+from sglang.srt.utils.device_timer import prefill_timer_ctx
 from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
 logger = logging.getLogger(__name__)
@@ -2002,9 +2003,12 @@ class CPUGraphRunner:
     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
         with cpu_graph_patch_boundary_classes():
             if forward_batch.forward_mode.is_extend():
-                return self._execute_prefill_graph(
-                    forward_batch, pp_proxy_tensors=pp_proxy_tensors, **kwargs
-                )
+                with prefill_timer_ctx(
+                    self.model_runner.device_timer, forward_batch.forward_mode
+                ):
+                    return self._execute_prefill_graph(
+                        forward_batch, pp_proxy_tensors=pp_proxy_tensors, **kwargs
+                    )
 
             assert pp_proxy_tensors is None, (
                 "PPProxyTensors is not supported in CPUGraphRunner yet."
