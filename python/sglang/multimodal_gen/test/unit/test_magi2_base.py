@@ -1269,7 +1269,7 @@ def test_magi2_base_non_expert_lora_merged_vs_dynamic_and_expert_rejection(tmp_p
     )
     from sglang.multimodal_gen.runtime.pipelines.magi2_base import Magi2BasePipeline
     from sglang.multimodal_gen.runtime.post_training.weights_updater import (
-        WeightUpdater,
+        WeightsUpdater,
     )
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
@@ -1445,7 +1445,7 @@ def test_magi2_base_non_expert_lora_merged_vs_dynamic_and_expert_rejection(tmp_p
 
     # Post-training IPC LoRA update accepts official block.layers.* non-expert keys
     # and rejects expert targets before mutating weights.
-    updater = WeightUpdater(pipeline)
+    updater = WeightsUpdater(pipeline)
     ok_bad, msg_bad = updater._update_lora_from_tensor(
         named_tensors=[
             ("block.layers.1.mlp.moe_mlp.router.lora_A.weight", torch.zeros((2, 48))),
