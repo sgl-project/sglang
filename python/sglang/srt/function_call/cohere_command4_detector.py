@@ -134,6 +134,13 @@ class CohereCommand4Detector(BaseFormatDetector):
         self._buffer = current[block_end:]
         return result
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        if self.bot_token in self._buffer:
+            return StreamingParseResult()
+        text = self._buffer
+        self._buffer = ""
+        return StreamingParseResult(normal_text=text)
+
     def supports_structural_tag(self) -> bool:
         return False
 

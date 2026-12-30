@@ -4545,6 +4545,19 @@ class TestLfm2Detector(unittest.TestCase):
 
 
 class TestCohereCommand4Detector(unittest.TestCase):
+    def test_stream_end_preserves_plain_text_with_partial_opener(self):
+        """A possible tool opener remains plain text if the stream ends first."""
+        tools = [function_tool(name="search")]
+        detector = CohereCommand4Detector()
+        text = "x <"
+        segments = detector.parse_streaming_segments(text, tools)
+        segments.extend(detector.finish_streaming_segments(tools))
+        self.assertEqual("".join(segment.normal_text for segment in segments), text)
+        self.assertEqual(detector.finish(tools).normal_text, "")
+
+        detector.parse_streaming_segments(detector.bot_token + "unfinished", tools)
+        self.assertEqual(detector.finish(tools).normal_text, "")
+
     def test_streaming_tool_index_is_call_ordinal(self):
         """Streamed calls are numbered in emission order. Two calls to one
         tool must not share an index (a client would merge them), and the
