@@ -486,11 +486,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disable_overlap_schedule=False,  # overlap -> 2 chunks in flight
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         # The decode cap (10 per req) plus 2 * chunk(1000) + page(1).
