@@ -89,10 +89,9 @@ def _qwen3vl_hopper_serving_overrides(server_args: Any, hf_config: Any) -> dict:
         return {}
 
     cfg = resolving_view(server_args)
-    if not envs.SGLANG_VLM_CACHE_SIZE_MB.is_set():
-        # Repeated-image traffic can opt in to embedding retention. Disable
-        # it by default for streaming traffic, where every image is used once.
-        envs.SGLANG_VLM_CACHE_SIZE_MB.set(0)
+    # Repeated-image traffic can opt in to embedding retention. Disable
+    # it by default for streaming traffic, where every image is used once.
+    envs.SGLANG_VLM_CACHE_SIZE_MB.set_if_unset(0)
 
     updates = {}
     if cfg.mm_preprocess_cache_size_mb is None:

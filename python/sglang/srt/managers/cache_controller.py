@@ -801,6 +801,7 @@ class HiCacheController:
         self.storage_config = self._generate_storage_config(
             model_name,
             storage_backend_extra_config,
+            storage_backend=storage_backend,
             kv_sharded_store=kv_sharded_store,
         )
         self.storage_backend_type = storage_backend
@@ -964,10 +965,16 @@ class HiCacheController:
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         *,
+        storage_backend: Optional[str] = None,
         kv_sharded_store: bool = False,
     ):
-        if storage_backend_extra_config is None:
-            storage_backend_extra_config = {}
+        storage_backend_extra_config = dict(storage_backend_extra_config or {})
+        if storage_backend in ("file", "fast_file"):
+            file_storage_path = get_serving().file_storage_path
+            if file_storage_path:
+                storage_backend_extra_config.setdefault(
+                    "file_storage_path", file_storage_path
+                )
 
         parallel = get_parallel()
         if is_dp_attention_enabled():

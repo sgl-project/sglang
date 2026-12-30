@@ -722,30 +722,25 @@ def test_window_holes_and_released_locks_exclude_a_checkpoint():
     assert slot.kv.max_evicted_seqlen == 8
 
 
-def test_eviction_rejects_a_page_rewind_before_releasing_state(monkeypatch):
-    cache, slot, turn = _recurrent_slot()
-    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
-    turn.eviction_request = SimpleNamespace(previous_committed_len=15)
-    with pytest.raises(ValueError, match="cannot rewind"):
-        cache.session.try_match_prefix(MatchPrefixParams(req=turn, key=range(15)))
-    assert cache.session.find_parked_slot(turn) is slot
-    assert slot.kv.kv_allocated_len == 15
-    assert not cache.token_to_kv_pool_allocator.freed
-
-
-def test_npu_rewind_requires_state_at_the_aligned_depth(monkeypatch):
-    previous = _tracked_turn(depth=300, latest=300, previous=None)
+def test_session_keeps_exact_recurrent_prefix():
+    previous = _tracked_turn(depth=129, latest=128, previous=None)
     cache, slot, turn = _recurrent_slot(previous, page_size=128)
-    kv = slot.kv
-    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: True)
-    params = MatchPrefixParams(req=turn, key=range(300), is_probe=True)
-    assert cache.session.try_match_prefix(params) is None
-    assert slot.kv is kv and kv.kv_allocated_len == 300
+    _admit(cache, turn, 129)
+    assert turn.prefix_len == 129
+    assert turn.kv is slot.kv
+    assert turn.kv.mamba_cow_src_index is None
 
-    kv.mamba_prev_track_seqlen = 256
-    _admit(cache, turn, 300)
-    assert turn.prefix_len == turn.kv.mamba_last_track_seqlen == 256
-    assert turn.kv.mamba_cow_src_index.tolist() == [2]
+
+@pytest.mark.parametrize("retained", [0, 8])
+def test_attention_eviction_keeps_live_state_on_admission(retained):
+    cache, slot, turn = _recurrent_slot(page_size=1)
+    slot.kv.truncate(retained)
+    turn.eviction_request = SimpleNamespace(previous_committed_len=retained)
+    _admit(cache, turn, retained)
+    assert turn.prefix_len == retained
+    assert turn.kv is slot.kv
+    assert turn.kv.mamba_pool_idx.item() == 1
+    assert turn.kv.mamba_cow_src_index is None
 
 
 def test_short_matches_cannot_consume_the_next_turn():

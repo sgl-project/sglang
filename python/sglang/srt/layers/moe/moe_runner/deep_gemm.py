@@ -1441,6 +1441,15 @@ def pre_permute_standard_to_deep_gemm(
     )
     m_indices = torch.empty(all_tokens, device=hidden_states_device, dtype=torch.int32)
     src2dst = torch.empty_like(topk_ids, dtype=torch.int32)
+    # Amortize extra CTAs only on large standard EP batches. Use static
+    # shapes: reading the actual padding would synchronize during capture.
+    split_tail = (
+        _is_cuda
+        and num_assignments >= 8192
+        and runner_config.num_experts is not None
+        and runner_config.num_experts > num_experts
+        and get_moe_a2a_backend().is_none()
+    )
     ep_scatter(
         packed_input_source,
         packed_input_source_scale,
@@ -1456,6 +1465,7 @@ def pre_permute_standard_to_deep_gemm(
         quant_block_size=(quant_info.block_shape[1] if quant_info.block_shape else 128),
         expert_alignment=block_e,
         expert_start=expert_start,
+        tail_splits=32 if split_tail else 1,
     )
     # A prequantized input is borrowed: a separate shared expert may still read it.
     if pre_quant is None and packed_input_source is not hidden_states:
