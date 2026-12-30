@@ -206,6 +206,16 @@ class KDAKernelDispatcher:
         self.prefill_backend = prefill_backend
         triton_kernel = TritonKDAKernel()
         self.triton_kernel = triton_kernel
+        cpu_kernel = None
+        if any(
+            backend.is_intel_amx()
+            for backend in (decode_backend, prefill_backend, verify_backend)
+        ):
+            if not is_cpu():
+                raise ValueError("--linear-attn-backend intel_amx requires CPU")
+            from sglang.srt.layers.attention.linear.kernels.kda_cpu import CpuKDAKernel
+
+            cpu_kernel = CpuKDAKernel()
         helion_kernel = None
         if (
             decode_backend.is_helion()
@@ -226,6 +236,9 @@ class KDAKernelDispatcher:
 
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
+        elif decode_backend.is_intel_amx():
+            assert cpu_kernel is not None
+            self.decode_kernel = cpu_kernel
         elif decode_backend.is_helion():
             assert helion_kernel is not None
             self.decode_kernel = helion_kernel
@@ -245,7 +258,7 @@ class KDAKernelDispatcher:
         else:
             raise ValueError(
                 f"Unsupported KDA decode backend: {decode_backend}. "
-                "KDA supports 'triton', 'helion', 'cutedsl', or 'flashinfer'."
+                "KDA supports 'triton', 'intel_amx', 'helion', 'cutedsl', or 'flashinfer'."
             )
 
         # target_verify kernel, selected via --linear-attn-verify-backend (defaults
@@ -258,6 +271,9 @@ class KDAKernelDispatcher:
         #   nv_cutedsl: fused Kimi-K3/DSpARK dense verify.
         if verify_backend.is_triton():
             self.verify_kernel = triton_kernel
+        elif verify_backend.is_intel_amx():
+            assert cpu_kernel is not None
+            self.verify_kernel = cpu_kernel
         elif verify_backend.is_helion():
             assert helion_kernel is not None
             self.verify_kernel = helion_kernel
@@ -279,11 +295,14 @@ class KDAKernelDispatcher:
         else:
             raise ValueError(
                 f"Unsupported KDA verify backend: {verify_backend}. "
-                "KDA verify supports 'triton', 'helion', 'nv_cutedsl', or 'flashinfer'."
+                "KDA verify supports 'triton', 'intel_amx', 'helion', 'nv_cutedsl', or 'flashinfer'."
             )
 
         if prefill_backend.is_triton():
             self.extend_kernel = triton_kernel
+        elif prefill_backend.is_intel_amx():
+            assert cpu_kernel is not None
+            self.extend_kernel = cpu_kernel
         elif prefill_backend.is_helion():
             assert helion_kernel is not None
             self.extend_kernel = helion_kernel
@@ -351,7 +370,7 @@ class KDAKernelDispatcher:
         else:
             raise ValueError(
                 f"Unsupported KDA prefill backend: {prefill_backend}. "
-                "KDA supports 'triton', 'helion', 'flashinfer', 'flashkda', 'cutedsl', "
+                "KDA supports 'triton', 'intel_amx', 'helion', 'flashinfer', 'flashkda', 'cutedsl', "
                 "'nvidia_kda', or 'ptx_kda' (cutedsl/nvidia_kda prefill need "
                 "SM100, ptx_kda SM100 or SM103)."
             )
@@ -1575,6 +1594,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
             beta_is_raw=True,
+            output=kwargs.get("linear_attn_output"),
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             layer_id=layer.layer_id,

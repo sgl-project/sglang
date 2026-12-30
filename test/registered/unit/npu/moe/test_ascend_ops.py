@@ -1,6 +1,5 @@
 """Unit tests for sglang.srt.layers.moe.token_dispatcher.ascend_ops."""
 
-import os
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -551,8 +550,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         num_non_padded=4,
         valid_topk_ids=True,
         layers=1,
-        impl_env=None,
+        fail_compact=False,
+        ccl_buffer_size=200 * 1024 * 1024,
         arch35=False,
+        valid_compact_index_soc=True,
         quantized=True,
     ):
         hidden = _HIDDEN
@@ -605,6 +606,8 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         config = SimpleNamespace(
             layer=layer,
             num_experts=num_experts,
+            hidden_size=hidden,
+            intermediate_size_per_partition=inter,
             activation="silu",
             gemm1_clamp_limit=None,
             gemm1_alpha=None,
@@ -626,13 +629,18 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             if num_non_padded is None
             else torch.tensor(num_non_padded, dtype=torch.int32)
         )
-        fake_op = MagicMock(
-            side_effect=lambda **kw: (
+        compact_failed = [False]
+
+        def _fake_mega_moe(**kw):
+            if fail_compact and kw["x"].shape[0] < capacity and not compact_failed[0]:
+                compact_failed[0] = True
+                raise RuntimeError("compact index unsupported")
+            return (
                 torch.zeros_like(kw["x"]),
                 torch.zeros(local_experts, dtype=torch.int32),
             )
-        )
-        fake_op.__module__ = "sgl_kernel_npu.operators.moe.mega_moe"
+
+        fake_op = MagicMock(side_effect=_fake_mega_moe)
 
         state = _MegaMoEState(
             group="ep",
@@ -643,14 +651,21 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             ep_size=ep_size,
         )
         recorder = _OpRecorder()
-        env_patch = {} if impl_env is None else {"SGL_MEGA_MOE_ARCH22_IMPL": impl_env}
         with (
-            patch.dict(os.environ, env_patch, clear=False),
             patch.object(self.mega_mod, "_mega_moe_ops", return_value=(fake_op, None)),
-            patch.object(self.mega_mod, "_get_symm_buffer", return_value=object()),
+            patch.object(
+                self.mega_mod,
+                "_get_symm_buffer",
+                return_value=SimpleNamespace(ccl_buffer_size=ccl_buffer_size),
+            ),
             patch(
                 "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                 return_value=arch35,
+            ),
+            patch.object(
+                self.mega_mod,
+                "_is_valid_compact_index_soc",
+                return_value=valid_compact_index_soc and not arch35,
             ),
             (
                 patch.object(
@@ -671,16 +686,8 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 "get_forward_context",
                 return_value=SimpleNamespace(moe_num_token_non_padded=lambda: count),
             ),
-            patch.object(
-                self.mega_mod.torch.ops,
-                "npu",
-                SimpleNamespace(sgl_mega_moe=1),
-                create=True,
-            ),
             recorder,
         ):
-            if impl_env is None:
-                os.environ.pop("SGL_MEGA_MOE_ARCH22_IMPL", None)
             outputs = [
                 self.mega_mod.run_mega_moe(x, config, state) for _ in range(layers)
             ]
@@ -759,9 +766,9 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertTrue(any("aten.where" in n for n in self._op_names(recorder)))
 
     def test_provider_uses_fast_prepare_without_compact_index(self):
-        fake_op, recorder, _ = self._run_layers(impl_env="cann_ops_transformer")
+        fake_op, recorder, _ = self._run_layers(topk=9, num_experts=32)
         kw = fake_op.call_args.kwargs
-        # Provider skips sanitize but still pads (CompactIndex is ascendc-only).
+        # Provider skips sanitize but still pads when compact index does not apply.
         self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
         self.assertEqual(kw["x_active_mask"].shape, (96,))
         self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
@@ -837,30 +844,28 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertIs(capture_l1, capture_l2)
         self.assertIsNot(warmup_l1, capture_l1)
 
-    def test_is_arch22_ascendc_active(self):
-        fn = SimpleNamespace(__module__="sgl_kernel_npu.operators.moe.mega_moe")
-        with (
-            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
-            patch.object(
-                self.mega_mod.torch.ops, "npu", SimpleNamespace(), create=True
-            ),
-        ):
-            self.assertFalse(self.mega_mod._is_arch22_ascendc_active(fn))
-        with (
-            patch.dict(os.environ, {"SGL_MEGA_MOE_ARCH22_IMPL": "ascendc"}),
-            patch.object(
-                self.mega_mod.torch.ops,
-                "npu",
-                SimpleNamespace(sgl_mega_moe=1),
-                create=True,
-            ),
-        ):
-            self.assertTrue(self.mega_mod._is_arch22_ascendc_active(fn))
-            self.assertFalse(
-                self.mega_mod._is_arch22_ascendc_active(
-                    SimpleNamespace(__module__="cann_ops_transformer.ops")
-                )
-            )
+    def test_compact_index_failure_propagates_without_retry(self):
+        with self.assertRaisesRegex(RuntimeError, "compact index unsupported"):
+            self._run_layers(layers=2, fail_compact=True)
+
+    def test_compact_index_skipped_when_ccl_window_too_small(self):
+        fake_op, recorder, _ = self._run_layers(ccl_buffer_size=0)
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertEqual(kw["x_active_mask"].shape, (96,))
+        names = self._op_names(recorder)
+        for forbidden in ("aten.where", "aten.all", "aten.any"):
+            self.assertFalse(any(forbidden in n for n in names), names)
+
+    def test_unsupported_soc_skips_compact_index(self):
+        fake_op, _, _ = self._run_layers(
+            valid_compact_index_soc=False, num_non_padded=4
+        )
+        kw = fake_op.call_args.kwargs
+        self.assertEqual(tuple(kw["x"].shape), (96, _HIDDEN))
+        self.assertEqual(kw["x_active_mask"].shape, (96,))
+        self.assertEqual(kw["x_active_mask"][:4].tolist(), [1, 1, 1, 1])
+        self.assertEqual(int(kw["x_active_mask"][4:].sum()), 0)
 
 
 class TestMegaMoEShared(CustomTestCase):
