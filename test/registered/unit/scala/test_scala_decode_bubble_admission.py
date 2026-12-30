@@ -51,7 +51,6 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, reset_context
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
@@ -102,20 +101,6 @@ def _req(rid, prompt, *, max_new_tokens, stop_token_ids=None):
         origin_input_ids=array("q", prompt),
         sampling_params=params,
     )
-
-
-class _Sampling:
-    penalizer_orchestrator = SimpleNamespace(is_required=False)
-    facts = SamplingFacts()
-
-    def filter_batch(self, *args, **kwargs):
-        pass
-
-    def merge_batch(self, *args, **kwargs):
-        pass
-
-    def refresh_top_k_flags(self, *args, **kwargs):
-        pass
 
 
 class _LoopScheduler:
@@ -449,10 +434,6 @@ class _LoopScheduler:
         """Batch preparation without a sampler, on the torch row writer."""
         with (
             patch("sglang.srt.mem_cache.allocation.support_triton", return_value=False),
-            patch(
-                "sglang.srt.managers.schedule_batch.SamplingBatchInfo",
-                return_value=_Sampling(),
-            ),
             patch(
                 "sglang.srt.managers.scheduler.PrefillStats.from_adder",
                 return_value=None,

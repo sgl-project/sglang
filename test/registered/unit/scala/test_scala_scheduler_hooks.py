@@ -192,9 +192,6 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
         batch.model_config = SimpleNamespace(is_encoder_decoder=False)
         batch.enable_overlap = False
         batch.spec_algorithm = SimpleNamespace(is_none=lambda: True)
-        batch.sampling_info = SimpleNamespace(
-            penalizer_orchestrator=SimpleNamespace(is_required=False)
-        )
         batch.hisparse_coordinator = None
         batch.seq_lens = torch.tensor([3, 5], dtype=torch.int64)
         batch.seq_lens_cpu = torch.tensor([3, 5], dtype=torch.int64)
@@ -304,7 +301,6 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
                 "sglang.srt.managers.schedule_batch.prepare_prefill_checkpoints",
                 return_value=checkpoints,
             ),
-            patch("sglang.srt.managers.schedule_batch.SamplingBatchInfo"),
         ):
             batch.prepare_for_extend()
 
