@@ -36,6 +36,15 @@ try:
 except ImportError:
     _has_triton_kernels = False
 
+# Probed here, not through _fused_swiglu_oai, so that breaking it fails the tests.
+try:
+    from triton_kernels.matmul import FnSpecs, FusedActivation  # noqa: F401
+    from triton_kernels.swiglu import swiglu_fn  # noqa: F401
+
+    _has_fused_swiglu = quark_w4a4_mxfp4_moe._arch == "gfx942"
+except ImportError:
+    _has_fused_swiglu = False
+
 NUM_EXPERTS, HIDDEN, INTERMEDIATE, TOP_K = 8, 512, 256, 2
 EP_SIZE = 2
 LOCAL_EXPERTS = NUM_EXPERTS // EP_SIZE
@@ -236,6 +245,79 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
         out = _run(scheme, layer, self.hidden_states, self.topk_weights, self.topk_ids)
         self.assertEqual(out.shape, self.hidden_states.shape)
 
+    @unittest.skipUnless(_has_fused_swiglu, "needs gfx942 and triton_kernels.swiglu")
+    def test_fused_swiglu_oai_matches_the_unfused_path(self):
+        # The gate-up GEMM fuses the clamped SwiGLU-OAI over interleaved gate/up
+        # columns; it must match the split-halves torch path it replaces.
+        oai = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
+        fused_rank = _build_rank(self.weights, slice(None), oai)
+        self.assertIsNotNone(fused_rank[0]._w4a16_fused_act)
+        with mock.patch.object(
+            quark_w4a4_mxfp4_moe, "_fused_swiglu_oai", return_value=None
+        ):
+            unfused_rank = _build_rank(self.weights, slice(None), oai)
+        self.assertIsNone(unfused_rank[0]._w4a16_fused_act)
+
+        batch = (self.hidden_states, self.topk_weights, self.topk_ids)
+        fused, unfused = _run(*fused_rank, *batch), _run(*unfused_rank, *batch)
+        torch.testing.assert_close(fused.float(), unfused.float(), rtol=2e-2, atol=2e-2)
+
+        # Inputs that push gate and up past the limit.
+        batch = (self.hidden_states * 100, self.topk_weights, self.topk_ids)
+        fused, unfused = _run(*fused_rank, *batch), _run(*unfused_rank, *batch)
+        error = (fused.float() - unfused.float()).norm() / unfused.float().norm()
+        self.assertLess(float(error), 2e-2)
+
+    @unittest.skipUnless(_has_fused_swiglu, "needs gfx942 and triton_kernels.swiglu")
+    def test_consumer_rdna_keeps_the_unfused_path(self):
+        # The fused epilogue is measured on gfx942 alone.
+        oai = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
+        with mock.patch.object(quark_w4a4_mxfp4_moe, "_arch", "gfx1151"):
+            scheme, _ = _build_rank(self.weights, slice(None), oai)
+        self.assertIsNone(scheme._w4a16_fused_act)
+
+    @unittest.skipUnless(_has_fused_swiglu, "needs gfx942 and triton_kernels.swiglu")
+    def test_fused_swiglu_oai_ep_rank_outputs_sum_to_single_rank_output(self):
+        # The fused epilogue must also drop the -1 (other-rank) slots.
+        oai = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
+        scheme, layer = _build_rank(self.weights, slice(None), oai)
+        self.assertIsNotNone(scheme._w4a16_fused_act)
+        expected = _run(
+            scheme, layer, self.hidden_states, self.topk_weights, self.topk_ids
+        )
+
+        combined = torch.zeros_like(expected, dtype=torch.float32)
+        for rank in range(EP_SIZE):
+            experts = slice(rank * LOCAL_EXPERTS, (rank + 1) * LOCAL_EXPERTS)
+            scheme, layer = _build_rank(self.weights, experts, oai)
+            self.assertIsNotNone(scheme._w4a16_fused_act)
+            local_ids = _to_rank_local(self.topk_ids, rank)
+            self.assertTrue((local_ids < 0).any())
+            out = _run(scheme, layer, self.hidden_states, self.topk_weights, local_ids)
+            combined += out.float()
+
+        torch.testing.assert_close(combined, expected.float(), rtol=2e-2, atol=2e-2)
+
+    @unittest.skipUnless(_has_fused_swiglu, "needs gfx942 and triton_kernels.swiglu")
+    def test_fused_swiglu_oai_remote_only_tokens_produce_zero_output(self):
+        oai = MoeRunnerConfig(
+            activation="silu", gemm1_alpha=1.702, gemm1_clamp_limit=7.0
+        )
+        scheme, layer = _build_rank(self.weights, slice(0, LOCAL_EXPERTS), oai)
+        self.assertIsNotNone(scheme._w4a16_fused_act)
+        all_remote = torch.full_like(self.topk_ids, -1)
+
+        out = _run(scheme, layer, self.hidden_states, self.topk_weights, all_remote)
+
+        self.assertEqual(out.shape, self.hidden_states.shape)
+        self.assertTrue(torch.equal(out, torch.zeros_like(out)))
+
 
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
     # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
@@ -313,10 +395,12 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             input_config={"qscheme": "per_group", "is_dynamic": True},
         )
         self.assertIsNone(scheme._w4a16_experts)
+        self.assertIsNone(scheme._w4a16_fused_act)
 
     def test_only_batches_up_to_the_row_limit_take_the_kernel(self):
         scheme, layer = self._covered()
         self.assertIsNotNone(scheme._w4a16_experts)
+        self.assertIsNone(scheme._w4a16_fused_act)
         limit = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GFX942_MAX_ROWS
         small, large = self._batch(limit), self._batch(limit + 1)
 

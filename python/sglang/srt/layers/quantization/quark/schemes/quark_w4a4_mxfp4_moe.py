@@ -155,8 +155,7 @@ _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
 # it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
-# An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
-# its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
+# The loaded order, and the only order moe.w4a16_experts_gfx942 can read.
 _W4A16_W13_ROWS = "gate rows first"
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
@@ -340,11 +339,35 @@ def _clamped_swiglu_oai(
     gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
 ) -> torch.Tensor:
     """Clamped SwiGLU-OAI (gpt-oss / MiniMax-M3) over split gate/up halves.
-    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1."""
+    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1. Also the reference
+    for the fused W4A16 gate-up GEMM epilogue."""
     gate_up = gate_up.view(-1, 2 * intermediate_size)
     gate = gate_up[..., :intermediate_size].clamp(max=limit)
     up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def _fused_swiglu_oai(alpha: float, limit: float):
+    """triton_kernels' fused swiglu for the gate-up GEMM epilogue: clamp, then
+    gate * sigmoid(alpha * gate) * (up + 1), the same as _clamped_swiglu_oai. None
+    when the installed triton_kernels has no swiglu."""
+    try:
+        from triton_kernels.matmul import FnSpecs, FusedActivation
+        from triton_kernels.swiglu import swiglu_fn
+    except ImportError:
+        return None
+    return FusedActivation(
+        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit"), reduction_n=2), (alpha, limit)
+    )
+
+
+def _interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
+    """[E, 2I, ...] gate rows then up rows -> gate, up, gate, up, ... along dim 1,
+    the layout triton_kernels' fused swiglu reads. MX scales run along K, so the
+    same row permutation keeps every scale with its weights."""
+    intermediate_size = t.shape[1] // 2
+    gate, up = t[:, :intermediate_size], t[:, intermediate_size:]
+    return torch.stack((gate, up), dim=2).reshape(t.shape).contiguous()
 
 
 def _swizzle_mxfp4(quant_tensor, scale, num_warps):
@@ -398,6 +421,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_experts = None
         # Per-expert GEMM biases of the W4A16 path (gpt-oss has them), else None.
         self._w13_bias = self._w2_bias = None
+        # The same, for a clamped SwiGLU-OAI layer the kernel above does not cover.
+        self._w4a16_fused_act = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1553,35 +1578,50 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_tile_table = _w4a16_opt_flags_table(
             self.num_experts, layer.w2_weight.shape[1], self.intermediate_size
         )
-        # A change of the w13 row order below names its order here: the kernel reads
-        # the rows in place and cannot tell one order from another.
-        w13_rows = _W4A16_W13_ROWS
-        precision_configs = []
-        for name in ("w13", "w2"):
-            weight, flex, scale = _swizzle_mxfp4(
-                getattr(layer, f"{name}_weight").data,
-                getattr(layer, f"{name}_weight_scale").data,
-                _TRITON_W4A16_NUM_WARPS,
+
+        def swizzle(name, *, interleave=False):
+            data = getattr(layer, f"{name}_weight").data
+            scales = getattr(layer, f"{name}_weight_scale").data
+            if interleave:
+                data = _interleave_gate_up(data)
+                scales = _interleave_gate_up(scales)
+            weight, flex, scale = _swizzle_mxfp4(data, scales, _TRITON_W4A16_NUM_WARPS)
+            return weight, PrecisionConfig(
+                b_mx_scale=scale,
+                b_microblock_size=OCP_MX_BLOCK_SIZE,
+                flex_ctx=FlexCtx(rhs_data=flex),
+                # Keep w2's scattered rows in fp32 until the top_k sum.
+                out_dtype=torch.float32 if name == "w2" else None,
             )
-            setattr(self, f"{name}_triton_weight", weight)
-            precision_configs.append(
-                PrecisionConfig(
-                    b_mx_scale=scale,
-                    b_microblock_size=OCP_MX_BLOCK_SIZE,
-                    flex_ctx=FlexCtx(rhs_data=flex),
-                    # w2's scattered rows are summed over top_k below; keep them
-                    # in fp32 until then.
-                    out_dtype=torch.float32 if name == "w2" else None,
-                )
-            )
-        self.w13_precision_config, self.w2_precision_config = precision_configs
+
         for name in ("w13", "w2"):
             bias = getattr(layer, f"{name}_weight_bias", None)
             setattr(self, f"_{name}_bias", None if bias is None else bias.data)
-        # Holds the swizzled tensors' addresses: build it again if one is replaced.
+        # The gfx942 small-batch kernel holds addresses into the gate-first
+        # weights. Its Triton fallback must share that order at every batch size.
+        self.w13_triton_weight, self.w13_precision_config = swizzle("w13")
+        self.w2_triton_weight, self.w2_precision_config = swizzle("w2")
         self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
-            layer, w13_rows=w13_rows
+            layer, w13_rows=_W4A16_W13_ROWS
         )
+        self._w4a16_fused_act = None
+        # Measured on gfx942 alone. swiglu_fn is SwiGLU-OAI, which needs an alpha.
+        if (
+            _arch == "gfx942"
+            and clamp_limit
+            and self._w4a16_alpha is not None
+            and self._w4a16_experts is None
+        ):
+            self._w4a16_fused_act = _fused_swiglu_oai(self._w4a16_alpha, clamp_limit)
+            if self._w4a16_fused_act is not None:
+                self.w13_triton_weight, self.w13_precision_config = swizzle(
+                    "w13", interleave=True
+                )
+            else:
+                logger.warning_once(
+                    "triton_kernels has no swiglu module; the W4A16 MoE runs the clamped "
+                    "SwiGLU-OAI as a separate kernel instead of fused in the gate-up GEMM."
+                )
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
@@ -1690,8 +1730,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             a_ragged_metadata=ragged,
             gather_indx=gather,
             precision_config=self.w13_precision_config,
+            fused_activation=self._w4a16_fused_act,
         )
-        if self._w4a16_clamp_limit:
+        if self._w4a16_fused_act is not None:
+            act = gate_up
+        elif self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
                 self.intermediate_size,
