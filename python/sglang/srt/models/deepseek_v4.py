@@ -3215,6 +3215,8 @@ class MQALayer(MqaAttentionBase):
                     save_kv_cache,
                 )
             else:
+                # Overlap small verification stats with sparse attention after Q/K projection.
+                mhc.run_deferred_attn_stats_fork()
                 # Only HIP receives RoPE kwargs; share the dict with decode DP.
                 attn_kwargs = {} if inv_rope is None else {"inv_rope": inv_rope}
                 if q_rope_freqs is not None:
