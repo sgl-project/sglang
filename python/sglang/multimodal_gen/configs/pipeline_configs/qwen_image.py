@@ -30,9 +30,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 from sglang.multimodal_gen.configs.post_training.denoising_env import (
     register_denoising_env_args,
 )
-from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
-    QwenImageRolloutPipelineMixin,
-)
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
@@ -154,14 +151,13 @@ _QWEN_IMAGE_ENV_ARGS = [
     "encoder_hidden_states",
     "encoder_hidden_states_mask",
     "txt_seq_lens",
-    "freqs_cis",
     "img_shapes",
 ]
 
 
 @register_denoising_env_args(_QWEN_IMAGE_ENV_ARGS)
 @dataclass
-class QwenImagePipelineConfig(QwenImageRolloutPipelineMixin, ImagePipelineConfig):
+class QwenImagePipelineConfig(ImagePipelineConfig):
     """Configuration for the QwenImage pipeline."""
 
     should_use_guidance: bool = False

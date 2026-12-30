@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (
     load_comfyui_transformer,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    ComponentCheckpointUnsupportedError,
     ComponentLoader,
     PipelineComponentLoader,
 )
@@ -75,6 +76,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args.server_args import VAELoadMode
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     external_component_path,
     maybe_download_model,
@@ -109,6 +111,10 @@ class ComposedPipelineBase(ABC):
     _external_component_paths: Mapping[str, str] = MappingProxyType({})
     # Exact module keys; unspecified components retain the default loader dispatch.
     component_loaders: ClassVar[dict[str, type[ComponentLoader]]] = {}
+    # Subclasses overriding ``load_modules`` bypass ``ComponentLoader`` unless
+    # they delegate to ``super().load_modules(...)`` or honor skip-load flags;
+    # leave ``None`` on standard pipelines and set ``True`` on such overrides.
+    supports_skip_load: ClassVar[bool | None] = None
     stage_specs: ClassVar[tuple[StageSpec, ...]] = ()
     deployment_plan: ExecutionPlan | None = None
     server_args: ServerArgs | None = None
@@ -201,6 +207,7 @@ class ComposedPipelineBase(ABC):
         self.memory_usages: dict[str, float] = {}
         # Load modules directly in initialization
         logger.info("Loading pipeline modules...")
+        self._validate_skip_load_before_load()
         self.modules = self.load_modules(server_args, loaded_modules)
 
         self.__post_init__()
@@ -238,6 +245,28 @@ class ComposedPipelineBase(ABC):
                 raise ValueError(
                     f"Instantiated stages {tuple(self._stage_name_mapping)} do not match placement {expected}"
                 )
+
+    def _validate_skip_load_before_load(self) -> None:
+        """Fail closed before opening checkpoints if a custom ``load_modules``
+        override does not declare skip-load support."""
+        skip_dit = self.server_args.skip_dit_load
+        vae_mode = self.server_args.vae_load_mode
+        if not skip_dit and vae_mode == VAELoadMode.FULL.value:
+            return
+        supports = self.supports_skip_load
+        if supports is None:
+            supports = type(self).load_modules is ComposedPipelineBase.load_modules
+        if supports:
+            return
+        flags = []
+        if skip_dit:
+            flags.append("--skip-dit-load")
+        if vae_mode != VAELoadMode.FULL.value:
+            flags.append(f"--vae-load-mode {vae_mode}")
+        raise ComponentCheckpointUnsupportedError(
+            f"{', '.join(flags)} is not supported by {type(self).__name__}: "
+            "pipeline overrides load_modules without skip-load support"
+        )
 
     def _check_light_decoder_support(self) -> None:
         """Refuse a light decoder at startup rather than ignore it per request."""

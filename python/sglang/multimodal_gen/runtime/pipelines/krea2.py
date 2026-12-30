@@ -37,6 +37,7 @@ class Krea2Pipeline(LoRAPipeline, ComposedPipelineBase):
 
     pipeline_config_cls = Krea2PipelineConfig
     sampling_params_cls = Krea2SamplingParams
+    supports_skip_load = True
 
     # Every entry is a diffusers/transformers component declared in model_index.json,
     # so the base loader handles them. "processor" is added in load_modules (no entry).

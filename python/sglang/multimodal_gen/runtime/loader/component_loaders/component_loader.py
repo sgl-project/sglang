@@ -25,6 +25,10 @@ from transformers.quantizers import AutoHfQuantizer
 
 from sglang.multimodal_gen.configs.attention_roles import AttentionRole
 from sglang.multimodal_gen.configs.models.base import ModelConfig
+from sglang.multimodal_gen.runtime.disaggregation.roles import (
+    RoleType,
+    get_module_role,
+)
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
@@ -62,6 +66,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args.server_args import VAELoadMode
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     get_diffusers_component_config,
     get_hf_config,
@@ -242,6 +247,40 @@ class ComponentLoader(ABC):
             )
         return False
 
+    def should_skip_component_load(
+        self, server_args: ServerArgs, component_name: str
+    ) -> bool:
+        """Return whether startup weight loading should return a zero-byte stub."""
+        role = get_module_role(self.structural_component_name(component_name))
+        if role == RoleType.DENOISER:
+            return bool(server_args.skip_dit_load)
+        if role == RoleType.DECODER:
+            return server_args.vae_load_mode == VAELoadMode.NONE.value
+        return False
+
+    def load_skipped_stub(
+        self,
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+    ) -> tuple[nn.Module, float]:
+        """Return ``(stub, 0.0)`` when startup weight loading is skipped.
+
+        DiT and VAE loaders override this hook to initialize arch metadata and
+        return a ``SkippedComponentStub``. Loaders that do not override it fail
+        closed rather than silently loading weights.
+        """
+        role = get_module_role(self.structural_component_name(component_name))
+        flag = (
+            "--skip-dit-load"
+            if role == RoleType.DENOISER
+            else f"--vae-load-mode {server_args.vae_load_mode}"
+        )
+        raise ComponentCheckpointUnsupportedError(
+            f"{type(self).__name__} does not support {flag} for component "
+            f"{component_name!r}"
+        )
+
     def component_attention_backend_context(
         self,
         attn_backend: Any,
@@ -353,6 +392,10 @@ class ComponentLoader(ABC):
 
         """
         self._native_load_manages_placement = False
+        if self.should_skip_component_load(server_args, component_name):
+            return self.load_skipped_stub(
+                component_model_path, server_args, component_name
+            )
         self.component_load_precision(server_args, component_name)
         component_weight_override = self.resolve_component_weight_override(
             server_args, component_name
