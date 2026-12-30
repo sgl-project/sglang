@@ -25,6 +25,11 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_STATE
+from sglang.srt.mem_cache.prefill_checkpoint import (
+    HISTORY_STRIDE,
+    RECENT_STRIDE,
+    selective_checkpoint,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
@@ -80,6 +85,7 @@ class MambaComponent(TreeComponent):
     family = TREE_STATE
     # Subclasses that skip this __init__ (MLX auxiliary state) keep the LRU walk.
     state_cost: Optional[StateCostStrategy] = None
+    selective = False
     # Nothing parked, for the same subclasses (they reach _try_alloc_mamba_slot).
     _parked: Sequence = ()
     _step = 0
@@ -109,6 +115,7 @@ class MambaComponent(TreeComponent):
         self.mamba_max_states_per_path = mamba.mamba_path_state_cap
         self.checkpoints_level = mamba.hybrid_cache_checkpoints_level
         policy = mamba.hybrid_cache_checkpoint_policy
+        self.selective = policy == "selective"
         self.publishes_prompt_end = policy != "decode"
         self.prompt_only = self.checkpoints_level == 2 and policy == "prefill"
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
@@ -124,6 +131,14 @@ class MambaComponent(TreeComponent):
         )
 
         self.host_only_checkpoint = host_only_mamba_checkpoint()
+        if self.selective and (
+            self.host_only_checkpoint
+            or not params.enable_mamba_extra_buffer
+            or RECENT_STRIDE % self.mamba_checkpoint_grid
+        ):
+            raise ValueError(
+                "Selective checkpoints require compatible extra-buffer device snapshots without SWA."
+            )
         # (scheduler step, tracking slot, copy done event) of finished requests'
         # checkpoints still being copied to host; see reap_parked_slots.
         self._parked: list = []
@@ -522,6 +537,24 @@ class MambaComponent(TreeComponent):
             return
         cache_actions.append(MambaEvictExcessPathStates(tail.id))
 
+    @staticmethod
+    def _selective_victims(
+        holders: list[tuple[UnifiedTreeNode, bool]],
+        offsets: dict[UnifiedTreeNode, int],
+        depth: int,
+    ) -> tuple[list[tuple[UnifiedTreeNode, bool]], int]:
+        stale, sparse, short = [], [], []
+        for item in reversed(holders[2:]):
+            position = depth - offsets[item[0]]
+            if not short and RECENT_STRIDE <= position < HISTORY_STRIDE:
+                short.append(item)
+            elif selective_checkpoint(position, depth):
+                sparse.append(item)
+            else:
+                stale.append(item)
+        # The same eviction guards apply to stale states and explicit caps.
+        return stale + sparse + short + holders[1::-1], len(stale)
+
     def _evict_excess_path_states(
         self,
         tail: UnifiedTreeNode,
@@ -547,10 +580,16 @@ class MambaComponent(TreeComponent):
         count_host = self.tree_core.mamba_path_cap_counts_host
         host_holders = self._mamba_host_only_checkpoint() or count_host
         holders: list[tuple[UnifiedTreeNode, bool]] = []
+        offsets = {}
+        depth = 0
         seen_fork_below = False
         node = tail
         while node is not None and node is not self.tree_core.root_node:
             cd = node.component_data[ct]
+            if self.selective:
+                # Include stateless edges so a split cannot move a checkpoint.
+                offsets[node] = depth
+                depth += len(node.key)
             if cd.value is not None or (host_holders and cd.host_value is not None):
                 holders.append((node, seen_fork_below))
                 seen_fork_below = False
@@ -559,12 +598,17 @@ class MambaComponent(TreeComponent):
             node = node.parent
 
         excess = len(holders) - cap
-        if excess <= 0:
+        stale = 0
+        if self.selective and len(holders) > 2:
+            victims, stale = self._selective_victims(holders, offsets, depth)
+        elif excess <= 0:
             return
+        else:
+            victims = reversed(holders)
 
         tracker = {component: 0 for component in self.cache.tree_components}
-        for node, protects_fork in reversed(holders):
-            if excess <= 0 or node is tail:
+        for index, (node, protects_fork) in enumerate(victims):
+            if (excess <= 0 and index >= stale) or node is tail:
                 break
             cd = node.component_data[ct]
             has_device = cd.value is not None
@@ -1155,7 +1199,9 @@ class MambaComponent(TreeComponent):
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         prompt_len = len(req.origin_input_ids)
         if completed_len < prompt_len:
-            return True
+            return not (
+                self.selective and selective_checkpoint(checkpoint_len, prompt_len)
+            )
         if get_disagg().disaggregation_mode == "prefill":
             return False
         return not self.publishes_prompt_end or checkpoint_len > prompt_len

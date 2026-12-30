@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.configs.mamba_utils import SnapshotGrid
+from sglang.srt.layers.attention.mamba.prefill_track_metadata import encode_track_seqlen
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -27,7 +28,10 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
-from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
+from sglang.srt.mem_cache.prefill_checkpoint import (
+    _select_checkpoint,
+    prepare_checkpoint,
+)
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
@@ -190,6 +194,107 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     )
                     cache.unlock(req.lock)
                     cache.sanity_check()
+
+    def test_selective_boundary_priority(self):
+        grid = SnapshotGrid(64)
+        for prefix, end, total, branch, expected in (
+            (77824, 86016, 106013, None, 81920),
+            (77824, 81920, 106013, None, 81920),
+            (81920, 86016, 106013, None, 86016),
+            (77825, 86017, 106013, None, 86017),
+            (77824, 86016, 106013, 80000, 80000),
+            (77824, 86016, 86016, None, 86016),
+            (87040, 103424, 106013, None, 102400),
+        ):
+            with self.subTest(prefix=prefix, end=end, total=total, branch=branch):
+                req = SimpleNamespace(
+                    prefix_len=prefix,
+                    extend_end=end,
+                    origin_input_ids=range(total),
+                    full_untruncated_fill_ids=range(total),
+                    kv=SimpleNamespace(mamba_next_track_idx=0),
+                    shares_history=False,
+                    bidir_prefix_len=-1,
+                    mamba_branching_seqlen=branch,
+                )
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=64,
+                    hybrid_cache_checkpoint_policy="selective",
+                ):
+                    row = _select_checkpoint(req, tree_page=64, snapshots=grid)
+                    self.assertEqual(row.depth, expected)
+                    self.assertEqual(
+                        encode_track_seqlen(row, req, snapshots=grid),
+                        expected if expected == end else expected + 1,
+                    )
+
+    def test_selective_first_fork_and_short_rewrite(self):
+        for chunk, expected_first in ((4096, 98304), (8192, 94208), (16384, 81920)):
+            with self.subTest(chunk=chunk):
+                self._check_selective_fork(chunk, expected_first)
+
+    def _check_selective_fork(self, chunk, expected_first):
+        prompt = list(range(106013))
+        cfg = CacheConfig(
+            page_size=1,
+            components=(ComponentType.FULL, ComponentType.MAMBA),
+            enable_mamba_extra_buffer=True,
+            num_layers=2,
+            full_attention_layer_ids=(1,),
+            head_dim=8,
+            kv_size=len(prompt) + 5120,
+            max_context_len=len(prompt),
+            mamba_cache_size=32,
+            hybrid_cache_checkpoints_level=2,
+            hybrid_cache_checkpoint_policy="selective",
+        )
+        with patch(
+            "sglang.test.kits.unified_radix_cache.fixtures.get_device",
+            return_value="cpu",
+        ):
+            cache, allocator, pool = build_fixture(
+                cfg, mamba_cache_chunk_size=64, tree_core_backend="python"
+            )
+        short = _running_req(cache, allocator, pool, 5120, prompt[:5120])
+        cache.checkpoint(short, up_to=5120)
+        cache.unlock(short.lock)
+        req = _running_req(cache, allocator, pool, 0, prompt)
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            _mamba_cache_chunk_size=64,
+            hybrid_cache_checkpoint_policy="selective",
+        ):
+            for prefix in range(5120, len(prompt), chunk):
+                req.prefix_len = prefix
+                req.extend_end = min(prefix + chunk, len(prompt))
+                row = prepare_checkpoint(
+                    req,
+                    tree_page=1,
+                    snapshots=SnapshotGrid(64),
+                    pool=pool,
+                    allocator=allocator,
+                )
+                if chunk == 4096 and prefix < 98304 < req.extend_end:
+                    # An aligned selector would read the final state at 99328.
+                    self.assertEqual(row.depth, 98304)
+                    self.assertEqual(
+                        encode_track_seqlen(row, req, snapshots=SnapshotGrid(64)), 98305
+                    )
+                cache.checkpoint(req, up_to=req.extend_end)
+
+        cache.unlock(req.lock)
+        for lcp, expected in (
+            (5119, 0),
+            (5206, 5120),
+            (16384, 16384),
+            (85000, 81920),
+            (100006, expected_first),
+            (104000, 102400),
+        ):
+            with self.subTest(lcp=lcp):
+                self.assertEqual(_cached_len(cache, prompt[:lcp] + [-1]), expected)
+        cache.sanity_check()
 
     def test_level3_publishes_running_checkpoint(self):
         cache, allocator, pool = _build(3)

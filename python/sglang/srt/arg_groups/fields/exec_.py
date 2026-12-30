@@ -646,9 +646,11 @@ class ExecMamba(msgspec.Struct):
         Arg(
             help="At level 2, keep the last prompt checkpoint (prefill), the last "
             "decode checkpoint (decode, falling back to the prompt), or both "
-            "(default). The soft cap is two per path for both, one otherwise. "
-            "Disaggregated prefill always checkpoints the prompt.",
-            choices=["both", "prefill", "decode"],
+            "(default). Selective adds sparse prompt checkpoints for Qwen4-35B-A3B "
+            "with extra_buffer and the Python tree. Soft caps per path are 2 for "
+            "both, 20 for selective and 1 otherwise. Disaggregated prefill always "
+            "checkpoints the prompt.",
+            choices=["both", "prefill", "decode", "selective"],
         ),
     ] = "both"
     enable_mamba_cache_stochastic_rounding: A[

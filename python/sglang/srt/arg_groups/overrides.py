@@ -287,6 +287,9 @@ def mamba_path_state_cap_of(cfg: Any) -> int:
         return cfg.mamba_max_states_per_path
     if cfg.hybrid_cache_checkpoints_level >= 3:
         return -1
+    if cfg.hybrid_cache_checkpoint_policy == "selective":
+        # At 256K: 15 older boundaries, three extra recent ones and both ends.
+        return 20
     return 2 if cfg.hybrid_cache_checkpoint_policy == "both" else 1
 
 

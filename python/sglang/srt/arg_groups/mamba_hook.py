@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
@@ -14,8 +14,42 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 
+def _validate_selective_checkpoints(cfg: Any, text: Any) -> None:
+    from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+
+    if not (
+        isinstance(text, Qwen4ExpTextConfig)
+        and text.hidden_size == 2048
+        and text.num_hidden_layers == 40
+        and text.num_experts == 256
+        and text.num_experts_per_tok == 8
+        and text.layers_block_type == (["linear_attention"] * 3 + ["attention"]) * 10
+    ):
+        raise ValueError(
+            "Selective checkpoints require Qwen4-35B-A3B hybrid attention."
+        )
+    if (
+        cfg.hybrid_cache_checkpoints_level != 2
+        or cfg.mamba_radix_cache_strategy != "extra_buffer"
+        or cfg.disable_radix_cache
+        or cfg.disable_mamba_decode_tracking
+        or cfg.disaggregation_mode != "null"
+        or cfg.enable_int8_mamba_checkpoint
+        or cfg.radix_cache_backend is not None
+        or cfg.enable_lmcache
+    ):
+        raise ValueError(
+            "Selective checkpoints require level 2, extra_buffer, decode tracking "
+            "and the built-in radix cache without PD or int8 checkpoints."
+        )
+
+
 def handle_mamba_backend(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.hybrid_cache_checkpoint_policy == "selective":
+        _validate_selective_checkpoints(
+            cfg, model_config_of(server_args).hf_text_config
+        )
     if cfg.mamba_cache_philox_rounds < 0:
         raise ValueError("--mamba-cache-philox-rounds must be non-negative.")
 
