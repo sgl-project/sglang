@@ -23,6 +23,10 @@ class PendingAbortTable:
         self._deadlines.pop(rid, None)
         self._deadlines[rid] = time.monotonic() + self.TTL
 
+    def __contains__(self, rid: str) -> bool:
+        self._prune()
+        return rid in self._deadlines
+
     def consume(self, rid: str) -> bool:
         self._prune()
         return self._deadlines.pop(rid, None) is not None

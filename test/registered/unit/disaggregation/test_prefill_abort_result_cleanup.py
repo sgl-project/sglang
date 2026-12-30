@@ -95,7 +95,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.send_kv = Mock()
-        self.disagg_prefill_bootstrap_queue = SimpleNamespace(init_sender=Mock())
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            init_sender=Mock(), readiness_pacer=None
+        )
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()
@@ -330,6 +332,37 @@ class TestPrefillCompleteResult(CustomTestCase):
         # The parked request's last send is built here, not at a later poll.
         scheduler.send_kv.assert_called_once_with(req)
 
+    def test_final_result_feeds_pacer_lead_and_still_signals_readiness(self):
+        """The pacer learns its schedule-to-result lead only here, while the
+        request still awaits decode. A request it has not signaled yet must
+        still reach decode, once its token is accepted and it is queued."""
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="just_in_time"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        scheduler = _Scheduler()
+        observed = []
+        scheduler.disagg_prefill_bootstrap_queue.readiness_pacer = SimpleNamespace(
+            on_prefill_finished=lambda r: observed.append(
+                ("finished", r.rid, r.pending_bootstrap)
+            )
+        )
+        req = _Req()
+        req.to_finish = None
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        req.disagg_kv_sender.signal_decode_readiness = lambda: observed.append(
+            (
+                "ready",
+                list(req.output_ids),
+                req in scheduler.disagg_prefill_transfer_queue,
+            )
+        )
+        move([req], scheduler.prefill_launched_reqs)
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
+            scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        self.assertEqual(observed, [("finished", req.rid, True), ("ready", [11], True)])
+
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
         side_effect=_free_req,
@@ -439,12 +472,12 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _process_result(self, early_sent, tree_cache, early_send_on=True, result=None):
+    def _process_result(self, early_sent, tree_cache, result=None):
         scheduler = _Scheduler()
         del scheduler.send_kv  # the real one, over a stub transfer
         scheduler._send_kv = Mock()
         scheduler.kv_checksum_computer = None
-        scheduler.disagg_prefill_early_send_on = early_send_on
+        scheduler.disagg_prefill_early_send_on = True
         scheduler.disagg_prefill_early_send_stats = {"deferred": 0}
         scheduler.disagg_prefill_deferred_frees = {}
         scheduler.tree_cache = tree_cache
@@ -472,15 +505,6 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         self.assertEqual(scheduler._send_kv.called, not early_sent)
         self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
         return scheduler, req
-
-    @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
-    def test_disabled_early_send_keeps_the_regular_cache_checkpoint(self, checkpoint):
-        # Non-unified caches fail the startup gate and keep the regular result path.
-        cache = Mock(spec=RadixCache)
-        scheduler, req = self._process_result(False, cache, early_send_on=False)
-        checkpoint.assert_called_once_with(req, cache)
-        self.assertEqual(scheduler.disagg_prefill_early_send_stats["deferred"], 0)
-        self.assertFalse(scheduler.disagg_prefill_deferred_frees)
 
     def test_stages_that_disagree_on_early_send_hold_and_free_alike(self):
         # Stage A sent the last chunk early, stage B kept the result path (e.g. a

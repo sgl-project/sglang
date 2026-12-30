@@ -2,8 +2,7 @@
 
 Issue #29465 Task 4 tightened the 13 types in `_REQ_TYPES_WITH_OPAQUE_FIELDS` to
 precise msgspec-native annotations and deleted the registry. This test proves
-each type now encodes natively over the msgpack IPC path (no `PickleWrapper`
-frame) by asserting `msgpack_decode(msgpack_encode(x)) == x`, and guards the
+each type now encodes natively over the msgpack IPC path by asserting `msgpack_decode(msgpack_encode(x)) == x`, and guards the
 type-specific decisions (the `ExpertWeightPointer` narrowing, the
 `CheckWeightsReqOutput` struct mirrors, and the internal-state sanitization).
 """
@@ -11,6 +10,7 @@ type-specific decisions (the `ExpertWeightPointer` narrowing, the
 import dataclasses
 import unittest
 from array import array
+from unittest.mock import patch
 
 import msgspec
 
@@ -174,6 +174,45 @@ NARROWED_BACKUP_KEYS = ("name", "shape", "numel", "dtype", "element_size")
 
 
 class TestMsgpackIpcRoundtrip(CustomTestCase):
+    def test_legacy_frames_are_rejected_before_deserialization(self):
+        legacy = ["PickleWrapper", b"unused"]
+        with patch("pickle.loads", side_effect=AssertionError):
+            for frame in (legacy, ["ElasticControlOutput", None, None, 0, legacy]):
+                with (
+                    self.subTest(frame=frame),
+                    self.assertRaises(msgspec.ValidationError),
+                ):
+                    msgpack_decode(msgspec.msgpack.encode(frame))
+
+    def test_control_reply_and_topology_are_typed(self):
+        handshake = io_struct.WorkerPortHandshake([8001, 8002], 2, 1)
+        self.assertEqual(_double_hop(handshake), handshake)
+        reply = io_struct.ElasticControlOutput(
+            sender_dp_rank=3, payload=SetInternalStateReqOutput(updated=True)
+        )
+        self.assertEqual(_double_hop(reply), reply)
+        with self.assertRaises(msgspec.ValidationError):
+            _round_trip(
+                io_struct.ElasticControlOutput(
+                    sender_dp_rank=3, payload=SetInternalStateReq(server_args={})
+                )
+            )
+
+    def test_custom_columns_preserve_nested_values(self):
+        columns = {"scores": [[(1, 0.5)], None], "counts": [1, 0]}
+        with (
+            patch.object(io_struct, "_USE_PICKLE_IPC", False),
+            patch("pickle.dumps", side_effect=AssertionError),
+        ):
+            output = _batch_output(
+                BatchStrOutput,
+                customized_info=io_struct.encode_customized_info(columns),
+            )
+            received = _double_hop(output)
+            self.assertEqual(
+                io_struct.decode_customized_info(received.customized_info), columns
+            )
+
     def test_registry_is_empty(self):
         # `getattr(..., ())` is deliberate: the acceptance criterion for Task 4 is
         # that the symbol is *deleted*, so this asserts its absence rather than
@@ -187,11 +226,7 @@ class TestMsgpackIpcRoundtrip(CustomTestCase):
         for name, instance in REGISTRY_TYPE_INSTANCES.items():
             with self.subTest(type=name):
                 encoded = msgpack_encode(instance)
-                # Natively encoded structs are never wrapped: a PickleWrapper
-                # frame would decode back to a PickleWrapper, not the type.
-                self.assertNotIsInstance(
-                    msgpack_decode(encoded), io_struct.PickleWrapper
-                )
+                self.assertIs(type(msgpack_decode(encoded)), type(instance))
                 self.assertEqual(_round_trip(instance), instance)
                 self.assertEqual(_double_hop(instance), instance)
 
