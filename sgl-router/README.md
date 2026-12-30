@@ -447,6 +447,10 @@ unset fields inherit the CLI flags. See
   [request body size](REFERENCE.md#request-body-size).
 - **Engine API key**: `--worker-api-key` for engines launched with `--api-key`;
   see [engines with `--api-key`](REFERENCE.md#engines-with---api-key).
+- **Engine admin API key**: `--worker-admin-api-key` for HTTP `/abort_request`
+  calls to engines launched with `--admin-api-key`; falls back to the caller's
+  `Authorization` header when unset. May be sent to any registered worker on abort;
+  see [engines with `--api-key`](REFERENCE.md#engines-with---api-key).
 - **Worker management API key**: `--worker-management-api-key` enables and
   authenticates `POST`, `PUT`, and `DELETE` under `/workers`; it is independent
   from the engine API key.

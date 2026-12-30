@@ -486,6 +486,15 @@ model, KV-event publisher, HTTP/2 support and DP size. An engine launched with
 `/server_info`, `/model_info`, and `/health_generate` pass the caller's
 `Authorization` header instead, so callers still need the engine key.
 
+When engines are also launched with `--admin-api-key`, pass that key as
+`--worker-admin-api-key` (one key across the fleet, including prefill and
+decode) so router-initiated HTTP `/abort_request` calls authenticate on client
+disconnect or timeout instead of returning `401`. Without it, `/abort_request`
+forwards the caller's `Authorization` header. The key applies only to
+`/abort_request` (other admin-optional routes such as `/flush_cache` still
+require the caller to send the admin key) and may be sent to any registered
+worker on abort, so anyone permitted to register workers must be trusted with it.
+
 ### Fleet-wide sampling contract
 
 `--override-sampling-params` fixes the sampling configuration for every client

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use axum::http::{header::AUTHORIZATION, HeaderMap};
+use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Url};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ impl AbortOnDrop {
     pub(super) fn new(
         client: &Client,
         worker: &Url,
+        admin_auth: Option<&HeaderValue>,
         headers: &HeaderMap,
         rid: Option<&str>,
     ) -> Self {
@@ -22,7 +23,7 @@ impl AbortOnDrop {
                 .post(worker.join("/abort_request").expect("validated worker URL"))
                 .json(&serde_json::json!({"rid": rid, "abort_all": false}))
                 .timeout(Duration::from_secs(5));
-            if let Some(auth) = headers.get(AUTHORIZATION) {
+            if let Some(auth) = admin_auth.or_else(|| headers.get(AUTHORIZATION)) {
                 request = request.header(AUTHORIZATION, auth);
             }
             request
@@ -43,6 +44,33 @@ impl Drop for AbortOnDrop {
                     tracing::warn!(%error, "engine abort failed");
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abort_prefers_worker_admin_auth_and_falls_back_to_caller() {
+        let client = Client::new();
+        let worker = Url::parse("http://worker.example").unwrap();
+        let admin = HeaderValue::from_static("Bearer admin");
+        let caller = HeaderValue::from_static("Bearer caller");
+        for (key, incoming, expected) in [
+            (Some(&admin), Some(&caller), Some(&admin)),
+            (Some(&admin), None, Some(&admin)),
+            (None, Some(&caller), Some(&caller)),
+            (None, None, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = incoming {
+                headers.insert(AUTHORIZATION, value.clone());
+            }
+            let mut abort = AbortOnDrop::new(&client, &worker, key, &headers, Some("rid"));
+            let request = abort.0.take().unwrap().build().unwrap();
+            assert!(request.headers().get_all(AUTHORIZATION).iter().eq(expected));
         }
     }
 }

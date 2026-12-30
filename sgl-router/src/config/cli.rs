@@ -158,6 +158,12 @@ pub struct ServerArgs {
     #[arg(long)]
     pub worker_api_key: Option<String>,
 
+    /// Engine `--admin-api-key` for HTTP `/abort_request` calls.
+    /// If unset, the router forwards the caller's Authorization header.
+    /// May be sent to any registered worker on abort; only trusted principals should register workers.
+    #[arg(long)]
+    pub worker_admin_api_key: Option<String>,
+
     /// API key required by Worker management mutation endpoints.
     #[arg(long)]
     pub worker_management_api_key: Option<String>,
@@ -764,6 +770,12 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-api-key"))
             .transpose()?;
+        let worker_admin_auth = self
+            .server
+            .worker_admin_api_key
+            .as_deref()
+            .map(|key| bearer(key, "--worker-admin-api-key"))
+            .transpose()?;
         let worker_management_auth = self
             .server
             .worker_management_api_key
@@ -779,6 +791,7 @@ impl Cli {
                 shutdown_drain_secs: self.server.shutdown_drain_secs,
                 termination_grace_secs: self.server.termination_grace_secs,
                 worker_auth,
+                worker_admin_auth,
                 worker_management_auth,
             },
             observability: ObservabilityConfig {
@@ -1369,6 +1382,7 @@ fn join_selector(terms: &[String]) -> Option<String> {
 
 /// `Bearer <key>`, marked sensitive so it stays out of `Debug` output.
 fn bearer(key: &str, option: &str) -> Result<HeaderValue> {
+    anyhow::ensure!(!key.trim().is_empty(), "{option} must not be empty");
     let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
         .with_context(|| format!("{option} is not a valid HTTP header value"))?;
     value.set_sensitive(true);
@@ -1666,6 +1680,25 @@ mod tests {
             "got: {err}"
         );
         legacy_cfg_of("--policy cache_aware --route-by-uncached-tokens").unwrap();
+    }
+
+    #[test]
+    fn worker_admin_api_key_is_independent_and_non_empty() {
+        let c = cfg_of("--worker-management-api-key management").unwrap();
+        assert!(c.server.worker_admin_auth.is_none());
+
+        let c = cfg_of("--worker-api-key worker").unwrap();
+        assert!(c.server.worker_admin_auth.is_none());
+
+        let c = cfg_of("--worker-admin-api-key admin").unwrap();
+        assert!(c.server.worker_auth.is_none());
+        assert!(c.server.worker_management_auth.is_none());
+        let auth = c.server.worker_admin_auth.unwrap();
+        assert_eq!(auth, "Bearer admin");
+        assert!(auth.is_sensitive());
+
+        assert!(into_config_owned(with_model(&["--worker-admin-api-key", ""])).is_err());
+        assert!(into_config_owned(with_model(&["--worker-admin-api-key", "   "])).is_err());
     }
 
     #[test]
