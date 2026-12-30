@@ -28,7 +28,6 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
-    prepare_magi2_lora_adapter,
     validate_magi2_non_expert_lora_layers,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
@@ -108,11 +107,6 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     def validate_lora_layers(self, layer_names: list[str]) -> None:
         validate_magi2_non_expert_lora_layers(layer_names)
         super().validate_lora_layers(layer_names)
-
-    def prepare_lora_adapter(
-        self, adapter: dict[str, torch.Tensor]
-    ) -> dict[str, torch.Tensor]:
-        return prepare_magi2_lora_adapter(self, adapter)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """The rope projection is memoized per coords tensor."""

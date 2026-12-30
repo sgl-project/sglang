@@ -37,6 +37,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
+    get_offload_cpu_view,
     write_dense_weight,
 )
 from sglang.multimodal_gen.runtime.utils.precision import get_mixed_precision_state
@@ -592,20 +593,13 @@ class BaseLayerWithLoRA(nn.Module):
 
     def _materialized_weight_src(self) -> tuple[torch.Tensor, torch.device]:
         """Layerwise CPU view, or the live GPU weight if it is not a (1,) placeholder."""
-        packed = getattr(self.base_layer, "_packed_weight_cpu", None)
-        if packed is None or packed.numel() <= 1:
-            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
-                _refresh_packed_from_manager,
-            )
-
-            _refresh_packed_from_manager(self.base_layer)
-            packed = getattr(self.base_layer, "_packed_weight_cpu", None)
         weight = self.base_layer.weight.data
         if weight.numel() <= 1:
-            if packed is None or packed.numel() <= 1:
+            packed = get_offload_cpu_view(self.base_layer)
+            if packed is None:
                 raise RuntimeError(
                     "layerwise LoRA saw a (1,) placeholder with no CPU view; "
-                    "convert_to_lora_layers must bind _packed_weight_cpu first."
+                    "convert_to_lora_layers must bind offload views first."
                 )
             return packed, torch.device("cpu")
         return weight, weight.device

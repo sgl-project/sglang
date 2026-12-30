@@ -120,22 +120,23 @@ def _layer_lora_shape_mismatch(
 def _score_adapter_for_stage(
     adapter: dict[str, torch.Tensor],
     lora_layers: dict[str, BaseLayerWithLoRA],
-) -> tuple[int, list[str]]:
-    matched = 0
+) -> tuple[set[str], list[str]]:
+    matched: set[str] = set()
     mismatches: list[str] = []
     for name, layer in lora_layers.items():
         a_key = name + ".lora_A"
         b_key = name + ".lora_B"
         if a_key not in adapter or b_key not in adapter:
             continue
-        matched += 1
         err = _layer_lora_shape_mismatch(
             layer,
             adapter[a_key],
             adapter[b_key],
             adapter.get(name + ".lora_output_offset"),
         )
-        if err is not None:
+        if err is None:
+            matched.add(name)
+        else:
             mismatches.append(f"{name} ({err})")
     return matched, mismatches
 
@@ -146,7 +147,7 @@ def resolve_magi2_lora_target_modules(
     target: str,
     candidate_modules: list[tuple[str, dict[str, BaseLayerWithLoRA]]],
 ) -> list[tuple[str, dict[str, BaseLayerWithLoRA]]]:
-    """Validate shapes and resolve the compatible MAGI-2 stage before installing LoRA."""
+    """Validate shapes and resolve compatible MAGI-2 stage(s) before installing LoRA."""
     scored = [
         (module_name, layers, *_score_adapter_for_stage(adapter, layers))
         for module_name, layers in candidate_modules
@@ -161,14 +162,12 @@ def resolve_magi2_lora_target_modules(
             )
         return [(module_name, layers)]
 
+    all_matched: set[str] = set().union(*(matched for _, _, matched, _ in scored))
     compatible = [
         (module_name, layers, matched)
         for module_name, layers, matched, mismatches in scored
-        if matched > 0 and not mismatches
+        if matched and not mismatches
     ]
-    if len(compatible) == 1:
-        module_name, layers, _ = compatible[0]
-        return [(module_name, layers)]
     if not compatible:
         reasons = [
             f"{module_name}: {'; '.join(mismatches[:2])}"
@@ -182,19 +181,47 @@ def resolve_magi2_lora_target_modules(
             )
         return candidate_modules
 
-    best_count = max(matched for _, _, matched in compatible)
-    best = [
-        (module_name, layers)
-        for module_name, layers, matched in compatible
-        if matched == best_count
-    ]
-    if len(best) == 1:
-        return best
-    stage_names = ", ".join(name for name, _ in best)
+    covered: set[str] = set().union(*(matched for _, _, matched in compatible))
+    uncovered = sorted(all_matched - covered)
+    if uncovered:
+        examples = ", ".join(uncovered[:4])
+        raise ValueError(
+            f"LoRA adapter {nickname!r} mixes pairs targeting different MAGI-2 stages "
+            f"with conflicting shapes (uncovered pair(s): {examples}); split per stage "
+            "or specify target='transformer' or target='transformer_2'."
+        )
+
+    if len(compatible) == 1:
+        module_name, layers, _ = compatible[0]
+        return [(module_name, layers)]
+
+    overlap = sorted(
+        pair
+        for pair in all_matched
+        if sum(pair in matched for _, _, matched in compatible) > 1
+    )
+    if not overlap:
+        return [(module_name, layers) for module_name, layers, _ in compatible]
+
+    stage_names = ", ".join(name for name, _, _ in compatible)
+    examples = ", ".join(overlap[:4])
     raise ValueError(
         f"LoRA adapter {nickname!r} matches multiple MAGI-2 stages ({stage_names}) "
-        f"for target {target!r}; specify target='transformer' or target='transformer_2'."
+        f"on overlapping layer(s) ({examples}) for target {target!r}; specify "
+        "target='transformer' or target='transformer_2'."
     )
+
+
+def _slice_tp_column_sections(
+    tensor_3d: torch.Tensor,
+    tp_size: int,
+    tp_rank: int,
+    parts: tuple[int, ...],
+) -> torch.Tensor:
+    shards = tensor_3d.split([tp_size * p for p in parts], dim=1)
+    return torch.cat(
+        [shard.chunk(tp_size, dim=1)[tp_rank] for shard in shards], dim=1
+    ).contiguous()
 
 
 def _resolve_modality_runs(
@@ -402,11 +429,8 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
                     f"(or local {num_mod * local_out}), got {B.shape[0]}"
                 )
             b_3d = B.view(num_mod, tp_size * local_out, B.shape[-1])
-            shards = b_3d.split([tp_size * p for p in parts], dim=1)
-            local = torch.cat(
-                [shard.chunk(tp_size, dim=1)[tp_rank] for shard in shards], dim=1
-            )
-            return local.reshape(num_mod * local_out, B.shape[-1]).contiguous()
+            local = _slice_tp_column_sections(b_3d, tp_size, tp_rank, parts)
+            return local.reshape(num_mod * local_out, B.shape[-1])
         if B.dim() == 3:
             if B.shape[0] != num_mod:
                 raise ValueError(
@@ -420,10 +444,7 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
                     f"Expected 3-D LoRA B output rows {expected} "
                     f"(or local {local_out}), got {B.shape[1]}"
                 )
-            shards = B.split([tp_size * p for p in parts], dim=1)
-            return torch.cat(
-                [shard.chunk(tp_size, dim=1)[tp_rank] for shard in shards], dim=1
-            ).contiguous()
+            return _slice_tp_column_sections(B, tp_size, tp_rank, parts)
         raise ValueError(
             f"Magi2ModalityLinear LoRA B must be 2-D or 3-D, got {tuple(B.shape)}"
         )

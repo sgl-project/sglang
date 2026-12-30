@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read and update live weights backed by layerwise storage."""
 
+import weakref
+
 import torch
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
@@ -12,6 +14,27 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin impo
 )
 
 
+def _resolve_offload_root(layer: torch.nn.Module) -> torch.nn.Module | None:
+    root = vars(layer).get("_offload_root")
+    if isinstance(root, weakref.ReferenceType):
+        return root()
+    if root is not None:
+        return root
+    # Legacy tests may assign an nn.Module directly onto layer._offload_root.
+    return getattr(layer, "_offload_root", None)
+
+
+def _offload_binding(layer: torch.nn.Module) -> tuple[list[object], str] | None:
+    root = _resolve_offload_root(layer)
+    prefix = vars(layer).get("_offload_param_prefix")
+    if root is None or prefix is None:
+        return None
+    managers = getattr(root, "layerwise_offload_managers", None)
+    if not managers:
+        return None
+    return list(managers), prefix
+
+
 def refresh_layerwise_targets(module: torch.nn.Module) -> None:
     """Repoint every manager at live Parameters after LoRA wrap."""
     if not is_layerwise_offloaded_module(module):
@@ -21,38 +44,39 @@ def refresh_layerwise_targets(module: torch.nn.Module) -> None:
 
 
 def bind_layerwise_lora_views(module: torch.nn.Module) -> int:
-    """Bind wrapped LoRA base layers to their offload manager CPU views."""
+    """Bind wrapped LoRA base layers to their offload manager without retaining stores."""
     if not is_layerwise_offloaded_module(module):
         return 0
     from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 
-    cpu_weights: dict[str, torch.Tensor] = {}
-    for manager in module.layerwise_offload_managers:
-        if not manager.enabled:
-            continue
-        for name, tensor in manager.iter_cpu_weights():
-            cpu_weights[name] = tensor
-    if not cpu_weights:
+    enabled_managers = [
+        manager for manager in module.layerwise_offload_managers if manager.enabled
+    ]
+    if not enabled_managers:
         return 0
 
+    root_ref = weakref.ref(module)
     bound = 0
     for name, sub in module.named_modules():
         if not isinstance(sub, BaseLayerWithLoRA):
             continue
         for prefix in (f"{name}.base_layer", name):
-            weight = cpu_weights.get(f"{prefix}.weight")
-            if weight is not None:
+            weight_name = f"{prefix}.weight"
+            if any(manager.has_cpu_weight(weight_name) for manager in enabled_managers):
                 base = sub.base_layer
-                base._offload_root = module
+                # Store a weakref so nn.Module.__setattr__ does not register the parent
+                # DiT as a child module, and resolve CPU views on demand so repacking
+                # layers can free the old pinned host buffers immediately.
+                base._offload_root = root_ref
                 base._offload_param_prefix = prefix
-                base._packed_weight_cpu = weight.detach()
+                vars(base).pop("_packed_weight_cpu", None)
                 bound += 1
                 break
     return bound
 
 
 def unbind_layerwise_lora_views(module: torch.nn.Module) -> None:
-    """Clear offload CPU views from wrapped LoRA base layers after offload removal."""
+    """Clear offload bindings from wrapped LoRA base layers after offload removal."""
     from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 
     for sub in module.modules():
@@ -60,44 +84,43 @@ def unbind_layerwise_lora_views(module: torch.nn.Module) -> None:
             continue
         base = sub.base_layer
         for attr in ("_offload_root", "_offload_param_prefix", "_packed_weight_cpu"):
-            if attr in vars(base):
-                delattr(base, attr)
+            vars(base).pop(attr, None)
+
+
+def get_offload_cpu_view(layer: torch.nn.Module) -> torch.Tensor | None:
+    """Return the current manager CPU weight view, or a standalone fallback view."""
+    binding = _offload_binding(layer)
+    if binding is not None:
+        managers, prefix = binding
+        name = f"{prefix}.weight"
+        for manager in managers:
+            if not getattr(manager, "enabled", False):
+                continue
+            getter = getattr(manager, "get_cpu_weight", None)
+            if not callable(getter):
+                continue
+            tensor = getter(name)
+            if tensor is not None and not is_offload_placeholder(tensor):
+                return tensor.detach()
+    packed = vars(layer).get("_packed_weight_cpu")
+    if packed is not None and not is_offload_placeholder(packed):
+        return packed
+    return None
 
 
 def has_offload_cpu_view(layer: torch.nn.Module) -> bool:
     """True when ``layer`` has a materialized CPU view backing an offloaded weight."""
-    packed = vars(layer).get("_packed_weight_cpu")
-    if packed is None or is_offload_placeholder(packed):
-        _refresh_packed_from_manager(layer)
-        packed = vars(layer).get("_packed_weight_cpu")
-    return packed is not None and not is_offload_placeholder(packed)
-
-
-def _refresh_packed_from_manager(layer: torch.nn.Module) -> None:
-    """Re-bind ``_packed_weight_cpu`` after the manager store is replaced."""
-    root = getattr(layer, "_offload_root", None)
-    prefix = getattr(layer, "_offload_param_prefix", None)
-    if root is None or prefix is None:
-        return
-    name = f"{prefix}.weight"
-    for manager in getattr(root, "layerwise_offload_managers", None) or []:
-        getter = getattr(manager, "get_cpu_weight", None)
-        if not callable(getter):
-            continue
-        tensor = getter(name)
-        if tensor is not None:
-            layer._packed_weight_cpu = tensor.detach()
-            return
+    return get_offload_cpu_view(layer) is not None
 
 
 def _release_stale_gpu_layer(layer: torch.nn.Module) -> None:
     """Release a stale GPU copy so the next prefetch reloads from CPU."""
-    root = getattr(layer, "_offload_root", None)
-    prefix = getattr(layer, "_offload_param_prefix", None)
-    if root is None or prefix is None:
+    binding = _offload_binding(layer)
+    if binding is None:
         return
+    managers, prefix = binding
     name = f"{prefix}.weight"
-    for manager in getattr(root, "layerwise_offload_managers", None) or []:
+    for manager in managers:
         match = getattr(manager, "_match_layer_idx", None)
         if not callable(match):
             continue
@@ -124,13 +147,10 @@ def write_offload_params(
     layer: torch.nn.Module, tensors: dict[str, torch.Tensor]
 ) -> bool:
     """Write weights into layerwise CPU buffers, not GPU placeholders."""
-    root = getattr(layer, "_offload_root", None)
-    prefix = getattr(layer, "_offload_param_prefix", None)
-    if root is None or prefix is None:
+    binding = _offload_binding(layer)
+    if binding is None:
         return False
-    managers = getattr(root, "layerwise_offload_managers", None)
-    if not managers:
-        return False
+    managers, prefix = binding
     named = {f"{prefix}.{key}": value for key, value in tensors.items()}
     owned: dict[str, object] = {}
     for manager in managers:
@@ -156,7 +176,6 @@ def write_offload_params(
         raise RuntimeError(
             f"layerwise LoRA writeback missed {missing} (prefix={prefix})"
         )
-    _refresh_packed_from_manager(layer)
     return True
 
 
@@ -168,15 +187,14 @@ def write_dense_weight(layer: torch.nn.Module, weight: torch.Tensor) -> None:
     if write_offload_params(layer, {"weight": weight}):
         _release_stale_gpu_layer(layer)
         return
-    packed_view = getattr(layer, "_packed_weight_cpu", None)
+    packed_view = vars(layer).get("_packed_weight_cpu")
     if copy_into_packed_view(packed_view, weight):
         _release_stale_gpu_layer(layer)
         return
     if is_offload_placeholder(dest):
         raise RuntimeError(
             "layerwise LoRA writeback has no manager CPU view for a (1,) "
-            "placeholder; convert_to_lora_layers must bind the offload root "
-            "and _packed_weight_cpu first."
+            "placeholder; convert_to_lora_layers must bind offload views first."
         )
     packed = weight.detach().to(device=dest.device, dtype=dest.dtype)
     if dest.data.is_inference() or dest.dtype != packed.dtype:

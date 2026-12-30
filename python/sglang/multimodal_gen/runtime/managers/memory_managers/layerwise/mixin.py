@@ -690,7 +690,14 @@ class LayerwiseOffloadableModuleMixin:
                         manager.remove_forward_hooks()
                         manager.enabled = False
                     for name, host_tensor in manager.iter_cpu_weights():
-                        parameter = parameters.get(name)
+                        parameter = next(
+                            (
+                                parameters[alias]
+                                for alias in offload_param_name_aliases(name)
+                                if alias in parameters
+                            ),
+                            None,
+                        )
                         if parameter is None:
                             raise RuntimeError(
                                 f"layerwise parameter {name!r} disappeared"
