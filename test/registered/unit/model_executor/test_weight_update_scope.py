@@ -185,6 +185,108 @@ class TestWeightUpdateScope(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "outside any model scope"):
             get_moe_runner_backend()
 
+    def test_ipc_mid_restore_failure_repacks_without_requantizing(self):
+        from sglang.srt.layers.quantization import fp8 as fp8_mod
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.layers.quantization.fp8_utils import Mxfp8DenseGemmBackend
+
+        with (
+            mock.patch.object(
+                fp8_utils,
+                "resolve_mxfp8_dense_gemm_backend",
+                return_value=Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32,
+            ),
+            mock.patch.object(fp8_mod, "_is_fp8_fnuz", False),
+        ):
+            qm = fp8_mod.Fp8LinearMethod(
+                fp8_mod.Fp8Config(is_checkpoint_fp8_serialized=False, use_mxfp8=True)
+            )
+            w = (
+                torch.arange(32 * 64, dtype=torch.int64)
+                .remainder(127)
+                .to(torch.uint8)
+                .view(32, 64)
+                .view(torch.float8_e4m3fn)
+            )
+            s = torch.full((32, 2), 127, dtype=torch.uint8)
+
+            def _layer():
+                m = torch.nn.Module()
+                m.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+                m.weight.is_shuffled = True
+                m.weight_scale_inv = torch.nn.Parameter(s.clone(), requires_grad=False)
+                m.aiter_bpreshuffled = True
+                m.mxfp8_aiter_preshuffled = True
+                return m
+
+            def _run(fail_repack: bool):
+                m0, m1 = _layer(), _layer()
+                model = torch.nn.Module()
+                model._weights_invalid_error = None
+                real_unshuffle = fp8_mod.unshuffle_aiter_fp8_weight
+                calls = 0
+
+                def _unshuffle_fail_second(tensor):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        raise RuntimeError("OOM")
+                    return real_unshuffle(tensor)
+
+                worker = SimpleNamespace(
+                    get_model_loader=lambda: lambda *_a, **_k: None,
+                    get_post_hook=lambda: lambda: None,
+                    update_weights_from_ipc=lambda _h: worker.get_model_loader()([]),
+                )
+                _, updater = self._updater(is_draft_worker=False)
+                ctx = (
+                    mock.patch.object(
+                        fp8_mod,
+                        "shuffle_aiter_fp8_weight",
+                        side_effect=RuntimeError("repack oom"),
+                    )
+                    if fail_repack
+                    else mock.patch.object(
+                        qm,
+                        "_quantize_mxfp8_weights",
+                        side_effect=AssertionError("requant"),
+                    )
+                )
+                with (
+                    mock.patch.object(
+                        fp8_mod,
+                        "unshuffle_aiter_fp8_weight",
+                        side_effect=_unshuffle_fail_second,
+                    ),
+                    ctx,
+                    self.assertRaisesRegex(RuntimeError, "OOM"),
+                ):
+                    updater._update_ipc_with_staged_scales(
+                        worker,
+                        SimpleNamespace(zmq_handles=[]),
+                        model,
+                        [(m0, qm), (m1, qm)],
+                    )
+                return m0, m1, model
+
+            m0, m1, model = _run(fail_repack=False)
+            self.assertIsNone(model._weights_invalid_error)
+            self.assertTrue(m0.aiter_bpreshuffled and m1.aiter_bpreshuffled)
+            self.assertTrue(m0.mxfp8_aiter_preshuffled and m0.weight.is_shuffled)
+            self.assertTrue(m1.mxfp8_aiter_preshuffled and m1.weight.is_shuffled)
+            self.assertIsNone(getattr(m0, "_restored_aiter_bpreshuffle", None))
+            self.assertIsNone(getattr(m1, "_restored_aiter_bpreshuffle", None))
+            self.assertTrue(
+                torch.equal(m0.weight.data.view(torch.uint8), w.view(torch.uint8))
+            )
+            self.assertTrue(torch.equal(m0.weight_scale_inv.data, s))
+            self.assertTrue(
+                torch.equal(m1.weight.data.view(torch.uint8), w.view(torch.uint8))
+            )
+
+            _, _, bad = _run(fail_repack=True)
+            self.assertIn("repack oom", bad._weights_invalid_error)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,10 @@ class QuantizeMethodBase(ABC):
         """
         return
 
+    def repack_after_failed_restore(self, layer: nn.Module) -> None:
+        """Undo `restore_weights_before_loading` when reloading fails before weights change."""
+        return
+
 
 class LinearMethodBase(QuantizeMethodBase):
     """Base class for different (maybe quantized) linear methods."""

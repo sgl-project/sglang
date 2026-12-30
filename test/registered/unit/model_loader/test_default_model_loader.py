@@ -929,5 +929,94 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             DefaultModelLoader(target_cfg)
 
 
+class TestShardedStateReloadRollback(CustomTestCase):
+    def test_reload_restamps_fp8_linear_and_skips_moe(self):
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.layers.quantization import fp8 as fp8_mod
+        from sglang.srt.layers.quantization.fp8_utils import Mxfp8DenseGemmBackend
+
+        mx_cfg = fp8_mod.Fp8Config(is_checkpoint_fp8_serialized=True, use_mxfp8=True)
+        with (
+            patch(
+                "sglang.srt.layers.quantization.fp8.resolve_mxfp8_dense_gemm_backend",
+                return_value=Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32,
+            ),
+            patch.object(
+                fp8_mod, "get_moe_runner_backend", return_value=MoeRunnerBackend.TRITON
+            ),
+        ):
+            lin_qm = fp8_mod.Fp8LinearMethod(mx_cfg)
+            moe_qm = fp8_mod.Fp8MoEMethod(mx_cfg)
+        moe_qm.process_weights_after_loading = Mock(side_effect=AssertionError("boom"))
+
+        w = (
+            torch.arange(32 * 64, dtype=torch.int64)
+            .remainder(127)
+            .to(torch.uint8)
+            .view(32, 64)
+            .view(torch.float8_e4m3fn)
+        )
+        lin = torch.nn.Module()
+        lin.quant_method = lin_qm
+        lin.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+        lin.weight.is_shuffled = True
+        lin.aiter_bpreshuffled = True
+        lin.mxfp8_aiter_preshuffled = True
+        moe = torch.nn.Module()
+        moe.quant_method = moe_qm
+        model = torch.nn.Module()
+        model.lin, model.moe = lin, moe
+        model._sharded_padded_weights = {}
+
+        loader = loader_mod.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = os.path.join(tmp, "model-rank-0-part-0.safetensors")
+            safetensors.torch.save_file({"lin.weight": w}, shard)
+            with patch.object(fp8_mod, "_is_fp8_fnuz", False):
+                lin_qm.restore_weights_before_loading(lin)
+            self.assertFalse(lin.aiter_bpreshuffled)
+            self.assertFalse(lin.weight.is_shuffled)
+            seen = []
+
+            def _check_post(m):
+                seen.append(
+                    (
+                        m.lin.aiter_bpreshuffled,
+                        m.lin.mxfp8_aiter_preshuffled,
+                        m.lin.weight.is_shuffled,
+                    )
+                )
+
+            with (
+                patch.object(loader, "_prepare_weights", return_value=tmp),
+                patch.object(loader_mod, "post_load_weights", side_effect=_check_post),
+                patch.object(loader_mod, "_checkpoint_shard_rank", return_value=0),
+            ):
+                loader.reload_weights(
+                    model,
+                    SimpleNamespace(model_path=tmp, revision=None, is_lm_only=False),
+                )
+            self.assertEqual(seen, [(True, True, True)])
+            self.assertTrue(
+                torch.equal(lin.weight.data.view(torch.uint8), w.view(torch.uint8))
+            )
+            moe_qm.process_weights_after_loading.assert_not_called()
+
+            with patch.object(fp8_mod, "_is_fp8_fnuz", False):
+                lin_qm.restore_weights_before_loading(lin)
+            with (
+                patch.object(loader, "_prepare_weights", return_value=tmp),
+                patch.object(loader_mod, "post_load_weights", side_effect=_check_post),
+                patch.object(loader_mod, "_checkpoint_shard_rank", return_value=9),
+                self.assertRaises(ValueError),
+            ):
+                loader.reload_weights(
+                    model,
+                    SimpleNamespace(model_path=tmp, revision=None, is_lm_only=False),
+                )
+            self.assertFalse(lin.aiter_bpreshuffled)
+            self.assertFalse(lin.weight.is_shuffled)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ from typing import (
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ShardedStateLoader,
@@ -585,6 +586,7 @@ class WeightUpdater:
                 (m, qm)
                 for m, qm in _modules_with_quant_method(model)
                 if getattr(qm, "_stages_deepgemm_scales", lambda: False)()
+                or getattr(qm, "_needs_restore_before_loading", lambda _m: False)(m)
             ]:
                 with _partial_weight_update_scope():
                     loaded = self._update_ipc_with_staged_scales(
@@ -613,14 +615,25 @@ class WeightUpdater:
         def _fail(exc):
             from sglang.srt.layers.quantization import fp8_utils
 
-            for m, _ in reversed(staged):
+            repack_err = None
+            for m, qm in reversed(staged):
                 fp8_utils.revert_deepgemm_ue8m0_scales(m)
+                if loaded:
+                    if hasattr(m, "_restored_aiter_bpreshuffle"):
+                        m._restored_aiter_bpreshuffle = None
+                elif isinstance(qm, QuantizeMethodBase):
+                    try:
+                        with device_loading_context(m, dev):
+                            qm.repack_after_failed_restore(m)
+                    except Exception as r_exc:
+                        repack_err = repack_err or r_exc
             staged.clear()
-            if loaded:
+            if loaded or repack_err is not None:
+                err = exc if loaded else repack_err
                 # Live weight bytes may already be overwritten; fail closed until reload.
                 model._weights_invalid_error = (
                     f"Model weights are inconsistent after failed IPC update "
-                    f"(tp_rank={self.tp_rank}): {exc}. Reload weights before serving."
+                    f"(tp_rank={self.tp_rank}): {err}. Reload weights before serving."
                 )
 
         def _restore():

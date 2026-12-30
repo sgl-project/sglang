@@ -289,6 +289,26 @@ def view_aiter_fused_rms_transposed_fp8_scale(scale: torch.Tensor) -> torch.Tens
     return torch.as_strided(scale, scale.shape, (1, scale.shape[0]))
 
 
+def shuffle_aiter_fp8_weight(weight: torch.Tensor) -> torch.Tensor:
+    if weight.element_size() != 1:
+        raise ValueError("AITER FP8 shuffle requires a one-byte element type")
+
+    shape = weight.shape
+    n, k = shape[-2:]
+    if n % 16 != 0 or k % 32 != 0:
+        raise ValueError(
+            "AITER (16, 16) FP8 layout requires N % 16 == 0 and K % 32 == 0, "
+            f"got shape {tuple(shape)}"
+        )
+
+    return (
+        weight.reshape(-1, n // 16, 16, k // 32, 2, 16)
+        .permute(0, 1, 3, 4, 2, 5)
+        .contiguous()
+        .reshape(shape)
+    )
+
+
 def unshuffle_aiter_fp8_weight(weight: torch.Tensor) -> torch.Tensor:
     """Undo AITER ``shuffle_weight(..., layout=(16, 16))`` for FP8 weights."""
     if weight.element_size() != 1:
@@ -555,6 +575,9 @@ class Mxfp8DenseGemmBackend(Enum):
     GFX95_MXFP8_NATIVE = "gfx95_mxfp8_native"
     # gfx950 aiter MXFP8 GEMM: plain fp8 weight + compact 32x32 ue8m0 block scale bytes
     GFX95_MXFP8_AITER = "gfx95_mxfp8_aiter"
+    # Weight scales: [N, K // 32].
+    GFX95_MXFP8_AITER_1X32 = "gfx95_mxfp8_aiter_1x32"
+    GFX95_MXFP8_AITER_1X32_AUTO = "gfx95_mxfp8_aiter_1x32_auto"
     # Intel XPU: torch scaled_mm BlockWise1x32 on plain fp8 weight + [N, K // 32] ue8m0 bytes
     XPU_SCALED_MM = "xpu_scaled_mm"
     UNSUPPORTED = "unsupported"
@@ -586,11 +609,22 @@ class Mxfp8DenseGemmBackend(Enum):
     def is_gfx95_mxfp8_aiter(self) -> bool:
         return self == Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER
 
+    def is_gfx95_mxfp8_aiter_1x32(self) -> bool:
+        return self in (
+            Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32,
+            Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32_AUTO,
+        )
+
+    def is_gfx95_mxfp8_aiter_1x32_auto(self) -> bool:
+        return self == Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32_AUTO
+
     def is_gfx95(self) -> bool:
         return self in (
             Mxfp8DenseGemmBackend.GFX95_DOT_SCALED,
             Mxfp8DenseGemmBackend.GFX95_MXFP8_NATIVE,
             Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER,
+            Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32,
+            Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32_AUTO,
         )
 
     def is_xpu_scaled_mm(self) -> bool:
@@ -1174,6 +1208,33 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
         return Mxfp8DenseGemmBackend.XPU_SCALED_MM
 
     if _is_hip and _is_gfx95_supported:
+        if backend.is_aiter():
+            if _deterministic_inference_enabled():
+                raise ValueError(
+                    "--fp8-gemm-backend aiter is not batch-invariant for MXFP8 "
+                    "dense linears, so it cannot be used with "
+                    "--enable-deterministic-inference. "
+                    "Use --fp8-gemm-backend auto or triton."
+                )
+            try:
+                from aiter import gemm_a8w8_blockscale  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError(
+                    "MXFP8 dense GEMM requested via --fp8-gemm-backend=aiter, "
+                    "but aiter.gemm_a8w8_blockscale is unavailable."
+                ) from exc
+            return Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32
+        if (
+            backend.is_auto()
+            and envs.SGLANG_USE_AITER.get()
+            and not _deterministic_inference_enabled()
+        ):
+            from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+                aiter_has_preshuffled_mxfp8,
+            )
+
+            if aiter_has_preshuffled_mxfp8("1x32"):
+                return Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32_AUTO
         return Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
 
     if _is_xpu:
@@ -1346,6 +1407,12 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
         return halops_w8a8_mxfp8_linear_with_fallback
     elif backend.is_xpu_scaled_mm():
         return xpu_mxfp8_scaled_mm_linear
+    elif backend.is_gfx95_mxfp8_aiter_1x32():
+        from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+            aiter_mxfp8_blockscaled_linear,
+        )
+
+        return aiter_mxfp8_blockscaled_linear
     elif backend.is_unsupported():
         return _unsupported_mxfp8_linear
 

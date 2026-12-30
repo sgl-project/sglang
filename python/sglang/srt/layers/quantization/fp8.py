@@ -92,6 +92,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
+    shuffle_aiter_fp8_weight,
     stage_deepgemm_ue8m0_scale,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
@@ -1519,7 +1520,40 @@ class Fp8LinearMethod(LinearMethodBase):
         scale_param.data = packed_scales
         layer.cpu_fp8_packed = True
 
+    def _needs_restore_before_loading(self, layer: Module) -> bool:
+        if _is_fp8_fnuz:
+            return False
+        not_gfx1250 = (
+            self.w8a8_block_fp8_linear is not aiter_mxfp8_gfx1250_block_fp8_linear
+        )
+        return bool(
+            (
+                self.use_mxfp8
+                and self.mxfp8_dense_backend is not None
+                and self.mxfp8_dense_backend.is_gfx95_mxfp8_aiter_1x32()
+            )
+            or (getattr(layer, "aiter_bpreshuffled", False) and not_gfx1250)
+            or (
+                getattr(layer, "_restored_aiter_bpreshuffle", None) is not None
+                and not_gfx1250
+            )
+        )
+
     def restore_weights_before_loading(self, layer: Module) -> None:
+        if (
+            not _is_fp8_fnuz
+            and getattr(layer, "aiter_bpreshuffled", False)
+            and self.w8a8_block_fp8_linear is not aiter_mxfp8_gfx1250_block_fp8_linear
+        ):
+            restored_mxfp8 = bool(getattr(layer, "mxfp8_aiter_preshuffled", False))
+            unshuffled = unshuffle_aiter_fp8_weight(layer.weight.data)
+            layer.weight.data.copy_(unshuffled)
+            layer._restored_aiter_bpreshuffle = restored_mxfp8
+            layer.aiter_bpreshuffled = False
+            layer.mxfp8_aiter_preshuffled = False
+            layer.weight.is_shuffled = False
+            return
+
         if not _is_cpu or not layer.cpu_fp8_packed:
             return
 
@@ -1574,6 +1608,28 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
         self.use_per_token_if_dynamic = is_rowwise
 
+    def repack_after_failed_restore(self, layer: Module) -> None:
+        if (
+            restored_mxfp8 := getattr(layer, "_restored_aiter_bpreshuffle", None)
+        ) is None:
+            return
+        layer.weight.data.copy_(shuffle_aiter_fp8_weight(layer.weight.data))
+        layer.aiter_bpreshuffled = True
+        layer.mxfp8_aiter_preshuffled = restored_mxfp8
+        layer.weight.is_shuffled = True
+        layer._restored_aiter_bpreshuffle = None
+
+    def restore_sharded_layout_after_reload(self, layer: Module) -> None:
+        if (
+            restored_mxfp8 := getattr(layer, "_restored_aiter_bpreshuffle", None)
+        ) is not None:
+            layer.aiter_bpreshuffled = True
+            layer.mxfp8_aiter_preshuffled = restored_mxfp8
+            layer.weight.is_shuffled = True
+            layer._restored_aiter_bpreshuffle = None
+        if getattr(layer, "aiter_bpreshuffled", False):
+            self._maybe_prepare_dense_mxscale(layer)
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
@@ -1606,6 +1662,7 @@ class Fp8LinearMethod(LinearMethodBase):
             layer.weight.data = weight
             self._pack_cpu_linear(layer, weight_scale, [])
             layer.input_scale.data = layer.input_scale.max()
+            layer._restored_aiter_bpreshuffle = None
             return
         else:
             layer.weight = Parameter(layer.weight.data, requires_grad=False)
@@ -1738,6 +1795,7 @@ class Fp8LinearMethod(LinearMethodBase):
                     layer.weight.data.t().contiguous(), requires_grad=False
                 )
                 _amx_process_weight_after_loading(layer, ["weight"])
+                layer._restored_aiter_bpreshuffle = None
                 return
 
         # _is_xpu first: other platforms (and tests that build the method with __new__) never read the XPU flag.
@@ -1750,6 +1808,7 @@ class Fp8LinearMethod(LinearMethodBase):
             prepare_fp8_layer_for_marlin(layer, not self.block_quant)
             # Activations not quantized for marlin.
             del layer.input_scale
+        layer._restored_aiter_bpreshuffle = None
 
     def apply(
         self,
@@ -1771,7 +1830,14 @@ class Fp8LinearMethod(LinearMethodBase):
         if _is_xpu and self.use_xpu_w8a16 and layer.xpu_fp8_w8a16:
             return apply_xpu_fp8_w8a16_linear(layer, x, bias, self.block_quant)
 
-        if _is_hip and self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95():
+        if _is_hip and (
+            (self.block_fp8_as_mxfp8 and self.mxfp8_dense_backend.is_gfx95())
+            or (
+                self.use_mxfp8
+                and self.mxfp8_dense_backend is not None
+                and self.mxfp8_dense_backend.is_gfx95_mxfp8_aiter_1x32()
+            )
+        ):
             return fp8_hip.apply_dense(self, layer, x, bias)
 
         mxfp8_view = self.use_mxfp8 or (

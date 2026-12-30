@@ -1,10 +1,9 @@
-"""gfx950 dense routes of Fp8LinearMethod for 32x32-block fp8 checkpoints served as
-MXFP8 (block_fp8_as_mxfp8): the Triton dot_scaled kernel, the native scaled-MFMA
-kernels on a lane-ordered weight, or aiter's MXFP8 GEMM on the plain one. The aiter route
-hands its large-M (prefill) calls to the FlyDSL kernel of mxfp8_flydsl_gfx95 on the same
-weight when FlyDSL is installed. The fused gfx950 producers hand these
-routes their operand as an Fp8GridActivation (bf16 already on the fp8 grid) or an
-Mxfp8Activation."""
+"""gfx950 dense MXFP8 routes for converted 32x32 block FP8 and native 1x32.
+
+32x32 supports dot_scaled, lane-ordered scaled MFMA, and AITER GEMM. In-tree
+FlyDSL prefill is 32x32-only and requires plain weights.
+Native 1x32 uses dot_scaled or AITER GEMM with plain or (16, 16)-preshuffled weights.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +13,10 @@ from typing import Optional
 
 import torch
 
-from sglang.kernels.ops.gemm.mxfp8_amd_gfx95 import bf16_dequant_blockscaled_linear
+from sglang.kernels.ops.gemm.mxfp8_amd_gfx95 import (
+    bf16_dequant_blockscaled_linear,
+    dot_scaled_mxfp8_blockscaled_linear,
+)
 from sglang.kernels.ops.gemm.mxfp8_native_amd_gfx95 import (
     native_route_supports,
     prepare_mxfp8_native_weight,
@@ -30,10 +32,18 @@ from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
 from sglang.srt.layers.utils import copy_or_rebind_param
 
 logger = logging.getLogger(__name__)
+_MXFP8_AITER_1X32_LOGGED: set[tuple[int, int, str]] = set()
 
 # Fewer rows (decode, short prefill chunks) stay on aiter: otherwise run in-tree FlyDSL
 # kernel.
 _FLYDSL_MXFP8_MIN_M = 2048
+
+
+def _log_mxfp8_aiter_1x32_route_once(n: int, k: int, route: str) -> None:
+    key = (n, k, route)
+    if key not in _MXFP8_AITER_1X32_LOGGED:
+        _MXFP8_AITER_1X32_LOGGED.add(key)
+        logger.info("mxfp8_aiter_1x32_auto: shape=(%d, %d) route=%s", n, k, route)
 
 
 def process_dense_weights(method, layer: torch.nn.Module, scale_u8) -> None:
@@ -43,6 +53,44 @@ def process_dense_weights(method, layer: torch.nn.Module, scale_u8) -> None:
         # dot_scaled reads canonical [N, K // 32] e8m0 bytes; block scales stay for direct readers
         if scale_u8 is not None:
             copy_or_rebind_param(layer, "weight_scale_inv_mx", scale_u8.contiguous())
+        return
+    if backend.is_gfx95_mxfp8_aiter_1x32():
+        from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+            aiter_mxfp8_1x32_shape_tuned,
+            aiter_preshuffle_supported,
+        )
+
+        n, k = layer.weight.shape
+        keep_plain = getattr(layer, "keep_plain_weight_layout", False)
+        is_float16 = getattr(layer, "orig_dtype", None) == torch.float16
+        if keep_plain or is_float16:
+            layer.mxfp8_aiter_use_dot_scaled = True
+            layer.mxfp8_aiter_preshuffled = False
+            layer.aiter_bpreshuffled = False
+            return
+        use_preshuffle = aiter_preshuffle_supported(n, k, "1x32")
+        if backend.is_gfx95_mxfp8_aiter_1x32_auto():
+            use_preshuffle = use_preshuffle and aiter_mxfp8_1x32_shape_tuned(n, k)
+            layer.mxfp8_aiter_use_dot_scaled = not use_preshuffle
+            if layer.mxfp8_aiter_use_dot_scaled:
+                layer.mxfp8_aiter_preshuffled = False
+                layer.aiter_bpreshuffled = False
+                _log_mxfp8_aiter_1x32_route_once(n, k, "dot_scaled")
+                return
+        else:
+            layer.mxfp8_aiter_use_dot_scaled = False
+        if use_preshuffle and not getattr(layer.weight, "is_shuffled", False):
+            from aiter.ops.shuffle import shuffle_weight
+
+            # The [N, K/32] scales stay row-major.
+            copy_or_rebind_param(
+                layer, "weight", shuffle_weight(layer.weight.data, (16, 16))
+            )
+            layer.weight.is_shuffled = True
+        layer.mxfp8_aiter_preshuffled = use_preshuffle
+        layer.aiter_bpreshuffled = use_preshuffle
+        if backend.is_gfx95_mxfp8_aiter_1x32_auto():
+            _log_mxfp8_aiter_1x32_route_once(n, k, "aiter_preshuffled")
         return
     if backend.is_gfx95_mxfp8_aiter():
         # the weight stays [N, K]; aiter reads the block scales compact, one row per 32 output rows
@@ -62,7 +110,7 @@ def process_dense_weights(method, layer: torch.nn.Module, scale_u8) -> None:
         )
 
         n, k = layer.weight.shape
-        layer.mxfp8_aiter_preshuffled = aiter_preshuffle_supported(n, k)
+        layer.mxfp8_aiter_preshuffled = aiter_preshuffle_supported(n, k, "32x32")
         if layer.mxfp8_aiter_preshuffled:
             # same bytes in aiter's (16, 16) tile order; the scales stay compact row-major
             copy_or_rebind_param(
@@ -103,6 +151,31 @@ def apply_dense(
     """Fp8LinearMethod.apply on a gfx950 route. x is a bf16 tensor, an (fp8, scale)
     tuple from a fused quant kernel, or one of the wrappers the fused producers emit."""
     backend = method.mxfp8_dense_backend
+    if backend.is_gfx95_mxfp8_aiter_1x32():
+        input_scale = None
+        if isinstance(x, Mxfp8Activation):
+            x, input_scale = x.q, x.scale
+        elif isinstance(x, Fp8GridActivation):
+            x = x.x
+        elif isinstance(x, tuple):
+            x, input_scale = x
+        if layer.mxfp8_aiter_use_dot_scaled:
+            return dot_scaled_mxfp8_blockscaled_linear(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale_inv,
+                input_scale=input_scale,
+                bias=bias,
+                output_dtype=getattr(layer, "orig_dtype", None),
+            )
+        return method.w8a8_mxfp8_linear(
+            input=x,
+            weight=layer.weight,
+            weight_scale_ue8m0=layer.weight_scale_inv,
+            input_scale=input_scale,
+            bias=bias,
+            weight_preshuffled=layer.mxfp8_aiter_preshuffled,
+        )
     mxfp8_ready = layer.block_fp8_mxfp8_ready
     native_route = mxfp8_ready and backend.is_gfx95_mxfp8_native()
     aiter_route = mxfp8_ready and backend.is_gfx95_mxfp8_aiter()

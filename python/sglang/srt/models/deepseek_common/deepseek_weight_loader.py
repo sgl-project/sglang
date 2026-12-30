@@ -48,6 +48,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     inverse_transform_scale_ue8m0,
     normalize_e4m3fn_to_e4m3fnuz,
     quant_weight_ue8m0,
+    unshuffle_aiter_fp8_weight,
 )
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
@@ -848,6 +849,8 @@ class DeepseekV2WeightLoaderMixin:
                 )
             else:
                 w = self_attn.kv_b_proj.weight
+                if getattr(self_attn.kv_b_proj, "aiter_bpreshuffled", False):
+                    w = unshuffle_aiter_fp8_weight(w)
 
             # NOTE(HandH1998): Since `bmm_fp8` only supports per-tensor scale, we have to requantize `self_attn.kv_b_proj`.
             # This may affect the accuracy of fp8 model.

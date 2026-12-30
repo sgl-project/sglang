@@ -109,7 +109,10 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.batch_invariant_quant import (
     use_flashinfer_bi_quantizers,
 )
-from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+from sglang.srt.layers.quantization.fp8_utils import (
+    block_quant_dequant,
+    unshuffle_aiter_fp8_weight,
+)
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -332,6 +335,8 @@ def _get_k3_dense_weight(module: nn.Module) -> torch.Tensor:
     weight = module.weight.data
     if not hasattr(module, "weight_scale_inv"):
         return weight
+    if getattr(module, "aiter_bpreshuffled", False):
+        weight = unshuffle_aiter_fp8_weight(weight)
     scale = module.weight_scale_inv.data
     if scale.dtype == torch.uint8:
         # MXFP8 UE8M0 exponents, still in checkpoint layout: the model's

@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -568,6 +569,7 @@ class TestModelOptFp8ShardConfig(CustomTestCase):
                 with (
                     self.subTest(quantization=quantization, backend=backend),
                     get_flags().moe.override(runner_backend=backend),
+                    mock.patch.object(loader, "model_quant_config", return_value=None),
                 ):
                     model_config = SimpleNamespace(
                         quantization=quantization, dtype=torch.bfloat16
@@ -652,14 +654,10 @@ class TestShardConfig(unittest.TestCase):
                     f"changing {field} must change the cache subfolder name",
                 )
 
-    def test_w4afp8_flashinfer_layout_changes_cache_key(self):
-        # FlashInfer W4AFP8 reorders and interleaves the weights and scales after
-        # loading; the structural signature only sees the pre-load shapes, so
-        # a native cache must not be reused.
-        from sglang.srt.configs.load_config import LoadConfig
+    @contextmanager
+    def _patch_collect_env(self, loader, runner_backend, qcfg=None):
         from sglang.srt.layers.moe.utils import MoeA2ABackend
 
-        loader = PreshardedModelLoader(LoadConfig())
         parallel = SimpleNamespace(
             tp_size=8,
             moe_ep_size=1,
@@ -676,39 +674,43 @@ class TestShardConfig(unittest.TestCase):
                 init_expert_location="trivial",
             ),
         )
+        with (
+            mock.patch(
+                "sglang.srt.model_loader.loader.get_parallel", return_value=parallel
+            ),
+            mock.patch("sglang.srt.model_loader.loader.get_exec", return_value=exec_),
+            mock.patch(
+                "sglang.srt.layers.dp_attention.get_moe_cp_size", return_value=1
+            ),
+            mock.patch(
+                "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                return_value=runner_backend,
+            ),
+            mock.patch(
+                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.NONE,
+            ),
+            mock.patch.object(loader, "model_quant_config", return_value=qcfg),
+            mock.patch.object(
+                PreshardedModelLoader,
+                "_compute_structural_signature",
+                return_value="sig",
+            ),
+        ):
+            yield
+
+    def test_w4afp8_flashinfer_layout_changes_cache_key(self):
+        # Matching shapes cannot distinguish native and FlashInfer weight layouts.
+        from sglang.srt.configs.load_config import LoadConfig
+
+        loader = PreshardedModelLoader(LoadConfig())
         configs = {}
         for quantization in ("w4afp8", "fp8"):
             for backend in (
                 MoeRunnerBackend.CUTLASS,
                 MoeRunnerBackend.FLASHINFER_CUTLASS,
             ):
-                with (
-                    mock.patch(
-                        "sglang.srt.model_loader.loader.get_parallel",
-                        return_value=parallel,
-                    ),
-                    mock.patch(
-                        "sglang.srt.model_loader.loader.get_exec",
-                        return_value=exec_,
-                    ),
-                    mock.patch(
-                        "sglang.srt.layers.dp_attention.get_moe_cp_size",
-                        return_value=1,
-                    ),
-                    mock.patch(
-                        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-                        return_value=backend,
-                    ),
-                    mock.patch(
-                        "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
-                        return_value=MoeA2ABackend.NONE,
-                    ),
-                    mock.patch.object(
-                        PreshardedModelLoader,
-                        "_compute_structural_signature",
-                        return_value="sig",
-                    ),
-                ):
+                with self._patch_collect_env(loader, backend):
                     model_config = SimpleNamespace(
                         quantization=quantization, dtype=torch.bfloat16
                     )
@@ -728,6 +730,95 @@ class TestShardConfig(unittest.TestCase):
             configs["fp8", MoeRunnerBackend.CUTLASS],
             configs["fp8", MoeRunnerBackend.FLASHINFER_CUTLASS],
         )
+
+    def test_mxfp8_dense_layout_changes_cache_key(self):
+        from sglang.kernels.ops.gemm import mxfp8_aiter_gfx95
+        from sglang.srt.configs.load_config import LoadConfig
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.fp8_utils import Mxfp8DenseGemmBackend
+        from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+        from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+
+        loader = PreshardedModelLoader(LoadConfig(load_format="presharded"))
+        mx = Fp8Config(is_checkpoint_fp8_serialized=True, use_mxfp8=True)
+        blk = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+        mistral = Mistral5MxConfig(["model.layers.0.mlp.down_proj"])
+        modelopt = ModelOptMixedPrecisionConfig(
+            kv_cache_quant_algo=None,
+            exclude_modules=[],
+            packed_modules_mapping={},
+            quantized_layers={"l.proj": {"quant_algo": "MXFP8"}},
+            fp8_config=blk,
+            nvfp4_config=None,
+            nvfp4a16_config=None,
+            mxfp8_config=mx,
+            fp8_block_config=blk,
+        )
+        quark = QuarkConfig(
+            quant_config={"packed_modules_mapping": {}, "layer_quant_config": {}},
+            excluded_fp8_config=mx,
+        )
+
+        def _collect(
+            quant, qcfg, backend, has_1x32, tuned_nk, env_preshuf, block_convert=False
+        ):
+            mc = SimpleNamespace(quantization=quant, dtype=torch.bfloat16)
+            with (
+                self._patch_collect_env(loader, MoeRunnerBackend.TRITON, qcfg),
+                mock.patch("sglang.srt.utils.is_hip", return_value=True),
+                mock.patch("sglang.srt.utils.is_gfx95_supported", return_value=True),
+                mock.patch.object(
+                    fp8_utils, "resolve_mxfp8_dense_gemm_backend", return_value=backend
+                ),
+                mock.patch.object(
+                    mxfp8_aiter_gfx95,
+                    "aiter_has_preshuffled_mxfp8",
+                    return_value=has_1x32,
+                ),
+                mock.patch.object(
+                    mxfp8_aiter_gfx95,
+                    "aiter_mxfp8_1x32_tuned_nk",
+                    return_value=frozenset(tuned_nk),
+                ),
+                envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.override(env_preshuf),
+                envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.override(block_convert),
+            ):
+                return loader._collect_shard_config(mc)
+
+        auto = Mxfp8DenseGemmBackend.GFX95_MXFP8_AITER_1X32_AUTO
+        dot = Mxfp8DenseGemmBackend.GFX95_DOT_SCALED
+        on = _collect("fp8", mx, auto, True, {(64, 64)}, None)
+        no_k = _collect("fp8", mx, auto, False, {(64, 64)}, None)
+        other_nk = _collect("fp8", mx, auto, True, {(128, 64)}, None)
+        off = _collect("fp8", mx, auto, True, {(64, 64)}, False)
+        dot_cfg = _collect("fp8", mx, dot, True, {(64, 64)}, None)
+        non_mx = _collect("fp8", blk, auto, True, {(64, 64)}, None)
+        converted = _collect("quark", quark, auto, True, {(64, 64)}, None, True)
+        self.assertTrue(on["mxfp8_dense_layout"]["preshuffle"])
+        self.assertFalse(no_k["mxfp8_dense_layout"]["preshuffle"])
+        self.assertFalse(off["mxfp8_dense_layout"]["preshuffle"])
+        self.assertNotIn("tuned_nk_sha1", no_k["mxfp8_dense_layout"])
+        self.assertNotIn("tuned_nk_sha1", dot_cfg["mxfp8_dense_layout"])
+        self.assertNotEqual(
+            on["mxfp8_dense_layout"]["tuned_nk_sha1"],
+            other_nk["mxfp8_dense_layout"]["tuned_nk_sha1"],
+        )
+        self.assertNotIn("mxfp8_dense_layout", non_mx)
+        self.assertTrue(converted["block_convert_dense"])
+        self.assertNotIn("mxfp8_dense_layout", converted)
+        for q, qc in (
+            ("mistral5_mx", mistral),
+            ("modelopt_mixed", modelopt),
+            ("quark", quark),
+        ):
+            self.assertIn(
+                "mxfp8_dense_layout", _collect(q, qc, auto, True, {(64, 64)}, None)
+            )
 
     def test_shard_config_matches_equality_and_missing(self):
         # Match must require exact stored equality; missing/mismatched
