@@ -10,7 +10,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=10, suite="extra-a-test-npu")
+register_npu_ci(est_time=10, suite="extra-b-test-1-npu-a3")
 
 try:  # pragma: no cover - import guard for CPU-only hosts
     import torch_npu  # noqa: F401
@@ -280,7 +280,7 @@ class TestRingCommitInjectLayout(unittest.TestCase):
             [-1, 0, 5, 63, 64, 65, 127, 128], dtype=torch.int32, device=device
         )
         commit = torch.tensor(
-            [0, 1, 2, 3, 4, 4, 1, 3], dtype=torch.int32, device=device
+            [2, 1, 2, 3, 4, 4, 1, 3], dtype=torch.int32, device=device
         )
         inputs = dict(
             req_pool_indices=torch.arange(bs, dtype=torch.int64, device=device),
@@ -370,6 +370,7 @@ class TestRingCommitInjectLayout(unittest.TestCase):
         commit_lens.copy_(commit_lens.flip(0))
         torch.npu.synchronize()
         graph.replay()
+        torch.npu.synchronize()
         with flag.override(False):
             ref = run()
         torch.testing.assert_close(got, ref, atol=0, rtol=0)
