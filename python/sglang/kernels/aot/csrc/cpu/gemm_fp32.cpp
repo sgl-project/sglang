@@ -29,6 +29,8 @@ constexpr int64_t kAmxMinKPerSplit = 512;
 constexpr int64_t kAmxMinKForSplit = 2560;
 // Below this M * N * k_splits work size, run Split-K stage-2 reduction on the main thread.
 constexpr int64_t kSplitKReduceThreshold = 16384;
+// Below this num_tokens * num_experts * hidden_dim work size, run fused_moe_router_cpu single-threaded.
+constexpr int64_t kRouterParallelThreshold = 131072;
 
 // Tile sizes for AVX-512 FP32 paths (AMX path uses block_size_m() x BLOCK_N).
 constexpr int64_t BLOCK_M = 4;
@@ -545,6 +547,86 @@ void linear_bf16_fp32_kernel_impl(
   });
 }
 
+template <typename scalar_t>
+void fused_moe_router_kernel_impl(
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ topk_ids,
+    const scalar_t* __restrict__ hidden_states,
+    const float* __restrict__ router_weight,
+    const float* __restrict__ correction_bias,
+    int64_t num_tokens,
+    int64_t hidden_dim,
+    int64_t num_experts,
+    int64_t topk,
+    float moe_softcapping) {
+  using elem_t = std::pair<float, int32_t>;
+  const bool use_softcap = moe_softcapping != 0.0f;
+  const bool use_correction_bias = correction_bias != nullptr;
+
+  constexpr int64_t kMaxExperts = 64;
+  constexpr int64_t kTokenBlock = 16;
+  TORCH_CHECK(
+      num_experts <= kMaxExperts && topk <= kMaxExperts,
+      "fused_moe_router_cpu: num_experts/topk exceed stack capacity");
+
+  const int64_t threshold = div_up(kRouterParallelThreshold, num_experts * hidden_dim);
+
+  parallel_for(num_tokens, threshold, [&](int64_t begin, int64_t end) {
+    alignas(64) float logits_blk[kTokenBlock * kMaxExperts];
+    alignas(64) elem_t queue[kMaxExperts];
+
+    for (int64_t t = begin; t < end; t += kTokenBlock) {
+      const int64_t blk = std::min(kTokenBlock, end - t);
+      tinygemm_nt_tile<scalar_t, false>(
+          /*    A */ hidden_states + t * hidden_dim,
+          /*    B */ router_weight,
+          /*    C */ logits_blk,
+          /* bias */ nullptr,
+          /*    M */ blk,
+          /*    N */ num_experts,
+          /*    K */ hidden_dim,
+          /*  lda */ hidden_dim,
+          /*  ldb */ hidden_dim,
+          /*  ldc */ num_experts);
+
+      for (int64_t m = 0; m < blk; ++m) {
+        const int64_t token = t + m;
+        float* logits = logits_blk + m * num_experts;
+        float max_logit = -std::numeric_limits<float>::infinity();
+
+        for (int64_t expert = 0; expert < num_experts; ++expert) {
+          float logit = logits[expert];
+          if (use_softcap) {
+            logit = std::tanh(logit / moe_softcapping) * moe_softcapping;
+          }
+          if (use_correction_bias) {
+            logit += correction_bias[expert];
+          }
+          logits[expert] = logit;
+          queue[expert] = {logit, static_cast<int32_t>(expert)};
+          max_logit = std::max(max_logit, logit);
+        }
+
+        float inv_sum_exp = 0.0f;
+        for (int64_t expert = 0; expert < num_experts; ++expert) {
+          inv_sum_exp += std::exp(logits[expert] - max_logit);
+        }
+        inv_sum_exp = 1.0f / inv_sum_exp;
+
+        std::partial_sort(queue, queue + topk, queue + num_experts, [](const elem_t& x, const elem_t& y) -> bool {
+          return x.first > y.first;
+        });
+
+        for (int64_t k = 0; k < topk; ++k) {
+          const int32_t expert = queue[k].second;
+          topk_ids[token * topk + k] = expert;
+          topk_weights[token * topk + k] = std::exp(logits[expert] - max_logit) * inv_sum_exp;
+        }
+      }
+    }
+  });
+}
+
 }  // anonymous namespace
 
 // mat1 : [*, K] bfloat16 / float16
@@ -622,4 +704,52 @@ at::Tensor linear_bf16_fp32_cpu(at::Tensor& mat1, at::Tensor& mat2, const std::o
   });
 
   return out.view(input_sizes);
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_moe_router_cpu(
+    double moe_softcapping,
+    at::Tensor& hidden_states,
+    at::Tensor& gating_output,
+    int64_t topk,
+    bool renormalize,
+    const std::optional<at::Tensor>& correction_bias) {
+  TORCH_CHECK(!renormalize, "fused_moe_router_cpu: renormalize is not supported");
+  CHECK_INPUT(hidden_states);
+  CHECK_INPUT(gating_output);
+  CHECK_DIM(2, hidden_states);
+  CHECK_DIM(2, gating_output);
+  TORCH_CHECK(gating_output.scalar_type() == at::kFloat, "fused_moe_router_cpu: gating_output must be float32");
+
+  const auto st = hidden_states.scalar_type();
+  const int64_t num_tokens = hidden_states.size(0);
+  const int64_t hidden_dim = hidden_states.size(1);
+  const int64_t num_experts = gating_output.size(0);
+  TORCH_CHECK(gating_output.size(1) == hidden_dim, "fused_moe_router_cpu: hidden dimension mismatch");
+  TORCH_CHECK(topk > 0 && topk <= num_experts, "fused_moe_router_cpu: topk must satisfy 0 < topk <= num_experts");
+
+  if (correction_bias.has_value()) {
+    CHECK_INPUT_SHAPE_DTYPE<false>(correction_bias.value(), {num_experts}, at::kFloat);
+  }
+  const float* correction_bias_ptr = conditional_data_ptr<float>(correction_bias);
+
+  at::Tensor topk_weights = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kFloat));
+  at::Tensor topk_ids = at::empty({num_tokens, topk}, hidden_states.options().dtype(at::kInt));
+  if (num_tokens == 0) {
+    return std::make_tuple(topk_weights, topk_ids);
+  }
+
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_moe_router_cpu", [&] {
+    fused_moe_router_kernel_impl<scalar_t>(
+        topk_weights.data_ptr<float>(),
+        topk_ids.data_ptr<int32_t>(),
+        hidden_states.const_data_ptr<scalar_t>(),
+        gating_output.const_data_ptr<float>(),
+        correction_bias_ptr,
+        num_tokens,
+        hidden_dim,
+        num_experts,
+        topk,
+        static_cast<float>(moe_softcapping));
+  });
+  return std::make_tuple(topk_weights, topk_ids);
 }
