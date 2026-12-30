@@ -1,7 +1,16 @@
 import asyncio
 import concurrent.futures
+import contextlib
+import importlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import threading
+import time
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -761,6 +770,923 @@ class TestMooncakeTransferShutdown(CustomTestCase):
             self.assertEqual(deregistration, [(embedding.data_ptr(), True)])
 
         asyncio.run(run())
+
+
+class _HarnessMMEncoder(MMEncoder):
+    def __init__(self, **kwargs):
+        self.abandoned_req_ids = set()
+        self.__dict__.update(kwargs)
+
+
+class _SubprocWorkerAdapter:
+    """Real OS subprocess wrapper matching multiprocessing.Process stop API."""
+
+    def __init__(self, popen: subprocess.Popen):
+        self._popen = popen
+        self.pid = popen.pid
+
+    def is_alive(self) -> bool:
+        return self._popen.poll() is None
+
+    def terminate(self) -> None:
+        self._popen.terminate()
+
+    def kill(self) -> None:
+        self._popen.kill()
+
+    def join(self, timeout: float | None = None) -> None:
+        try:
+            self._popen.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+    @property
+    def exitcode(self) -> int | None:
+        return self._popen.poll()
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+@patch.dict(os.environ, {}, clear=False)
+def _install_fast_donor_worker_module(tmpdir: str):
+    mod_name = f"_tmp_enc_donor_{os.getpid()}_{int(time.time() * 1e6)}"
+    mod_path = os.path.join(tmpdir, f"{mod_name}.py")
+    with open(mod_path, "w", encoding="utf-8") as f:
+        f.write(
+            "import json, os, signal, threading, time\n"
+            "def donor_worker(cfg, parent_pid, ready_conn):\n"
+            "    if os.getppid() != parent_pid:\n"
+            "        ready_conn.close()\n"
+            "        return\n"
+            "    stop_ev = threading.Event()\n"
+            "    sigterm_ts = []\n"
+            "    def _on_term(_s, _f):\n"
+            "        sigterm_ts.append(time.time())\n"
+            "        stop_ev.set()\n"
+            "    signal.signal(signal.SIGTERM, _on_term)\n"
+            "    ready_conn.send({\n"
+            "        'ok': True,\n"
+            "        'segment_name': f'test-donor:{os.getpid()}',\n"
+            "        'segment_bytes': cfg.segment_bytes,\n"
+            "        'pid': os.getpid(),\n"
+            "        'cuda_visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES', ''),\n"
+            "    })\n"
+            "    ready_conn.close()\n"
+            "    stop_ev.wait(timeout=30.0)\n"
+            "    marker = os.environ.get('_TEST_ENCODER_DONOR_MARKER')\n"
+            "    if marker:\n"
+            "        with open(marker, 'w', encoding='utf-8') as mf:\n"
+            "            json.dump({\n"
+            "                'donor_pid': os.getpid(),\n"
+            "                'donor_sigterm_ts': sigterm_ts[0] if sigterm_ts else time.time(),\n"
+            "            }, mf)\n"
+        )
+    sys.path.insert(0, tmpdir)
+    mod = importlib.import_module(mod_name)
+    py_path = os.pathsep.join(
+        [p for p in (tmpdir, os.environ.get("PYTHONPATH", "")) if p]
+    )
+    return mod, mod_name, py_path
+
+
+class TestEncoderGlobalCacheWiring(CustomTestCase):
+    def _make_fake_store(self):
+        return SimpleNamespace(
+            register_buffer=lambda _t: None,
+            unregister_buffer=lambda _t: True,
+            export_client_config=lambda: {
+                "master_server_address": "10.0.0.1:50051",
+                "protocol": "rdma",
+            },
+            close=lambda: True,
+        )
+
+    def test_init_global_cache_cli_env_precedence_extra_config_and_no_pull_pipeline(
+        self,
+    ):
+        from sglang.srt.mem_cache.embedding_cache_controller import (
+            EmbeddingCacheController,
+        )
+        from sglang.srt.mem_cache.embedding_store import EmbeddingStoreFactory
+        from sglang.srt.runtime_context import get_context
+
+        self.assertNotIn("sglang.srt.disaggregation.encoder.pull_pipeline", sys.modules)
+
+        created_calls = []
+        fake_store = self._make_fake_store()
+
+        def _create_backend(name, **kwargs):
+            created_calls.append((name, kwargs))
+            return fake_store
+
+        # 1) CLI-only + extra_config per-GPU ib_device + zero_global_segment=False
+        cli_args = SimpleNamespace(
+            tp_size=1,
+            enable_mm_global_cache=True,
+            mm_global_cache_backend="mooncake",
+            mm_global_cache_mooncake_master="10.0.1.10:50051",
+            mm_global_cache_backend_extra_config=json.dumps(
+                {
+                    "protocol": "rdma",
+                    "metadata_server": "http://10.0.1.10:8080/metadata",
+                    "ib_device": {"0": "mlx5_0", "1": "mlx5_1"},
+                    "tenant_id": "enc_cli",
+                }
+            ),
+            disaggregation_ib_device="mlx5_fallback",
+            host="10.0.1.25",
+        )
+        enc = _HarnessMMEncoder(
+            server_args=cli_args,
+            rank=0,
+            gpu_id=1,
+            tp_size=1,
+            _embedding_dims={Modality.IMAGE: 16},
+            _embedding_dtype=torch.bfloat16,
+        )
+        override = get_context().override_server_args(
+            enable_mm_global_cache=True,
+            mm_global_cache_backend="mooncake",
+        )
+        override.install()
+        try:
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "SGLANG_MM_GLOBAL_CACHE_MOONCAKE_MASTER": "10.0.9.9:50051",
+                        "SGLANG_MM_GLOBAL_CACHE_BACKEND_EXTRA_CONFIG": '{"protocol": "tcp"}',
+                        "MOONCAKE_MASTER": "10.0.8.8:50051",
+                    },
+                    clear=False,
+                ),
+                patch.object(
+                    EmbeddingStoreFactory,
+                    "create_backend",
+                    side_effect=_create_backend,
+                ),
+            ):
+                enc._init_global_cache(cli_args)
+                self.assertIsInstance(enc.mm_global_cache, EmbeddingCacheController)
+                self.assertEqual(
+                    enc.export_mooncake_store_config(),
+                    {
+                        "master_server_address": "10.0.0.1:50051",
+                        "protocol": "rdma",
+                    },
+                )
+        finally:
+            enc.close()
+            override.restore()
+
+        self.assertIsNone(enc.mm_global_cache)
+        self.assertEqual(len(created_calls), 1)
+        name, kw = created_calls[0]
+        self.assertEqual(name, "mooncake")
+        scfg = kw["storage_config"]
+        self.assertEqual(scfg["master_server_address"], "10.0.1.10:50051")
+        self.assertEqual(scfg["protocol"], "rdma")
+        self.assertEqual(scfg["metadata_server"], "http://10.0.1.10:8080/metadata")
+        self.assertEqual(scfg["device_name"], "mlx5_1")
+        self.assertEqual(scfg["tenant_id"], "enc_cli")
+        self.assertEqual(scfg["local_hostname"], "10.0.1.25")
+        self.assertEqual(scfg["global_segment_size"], 0)
+        self.assertNotIn("sglang.srt.disaggregation.encoder.pull_pipeline", sys.modules)
+
+        # 2) Env-only configuration (CLI master/extra unset, fallback to disaggregation_ib_device disabled on tcp)
+        created_calls.clear()
+        env_args = SimpleNamespace(
+            tp_size=1,
+            enable_mm_global_cache=True,
+            mm_global_cache_backend="mooncake",
+            mm_global_cache_mooncake_master=None,
+            mm_global_cache_backend_extra_config=None,
+            disaggregation_ib_device="mlx5_0",
+            host="0.0.0.0",
+        )
+        enc_env = _HarnessMMEncoder(
+            server_args=env_args,
+            rank=0,
+            gpu_id=0,
+            tp_size=1,
+            _embedding_dims={Modality.IMAGE: 16},
+            _embedding_dtype=torch.float16,
+        )
+        override2 = get_context().override_server_args(
+            enable_mm_global_cache=True,
+            mm_global_cache_backend="mooncake",
+        )
+        override2.install()
+        try:
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "SGLANG_MM_GLOBAL_CACHE_MOONCAKE_MASTER": "10.0.2.20:50051",
+                        "SGLANG_MM_GLOBAL_CACHE_BACKEND_EXTRA_CONFIG": json.dumps(
+                            {"protocol": "tcp", "tenant_id": "env_t"}
+                        ),
+                        "MOONCAKE_MASTER": "10.0.8.8:50051",
+                    },
+                    clear=False,
+                ),
+                patch.object(
+                    EmbeddingStoreFactory,
+                    "create_backend",
+                    side_effect=_create_backend,
+                ),
+            ):
+                enc_env._init_global_cache(env_args)
+                self.assertIsNotNone(enc_env.mm_global_cache)
+        finally:
+            enc_env.close()
+            override2.restore()
+
+        self.assertEqual(len(created_calls), 1)
+        scfg_env = created_calls[0][1]["storage_config"]
+        self.assertEqual(scfg_env["master_server_address"], "10.0.2.20:50051")
+        self.assertEqual(scfg_env["protocol"], "tcp")
+        self.assertEqual(scfg_env["device_name"], "")
+        self.assertEqual(scfg_env["tenant_id"], "env_t")
+        self.assertNotIn("local_hostname", scfg_env)
+
+    def test_init_global_cache_tp_gt_1_and_warned_legacy_fallback(self):
+        from sglang.srt.mem_cache.embedding_cache_controller import (
+            EmbeddingCacheController,
+        )
+        from sglang.srt.mem_cache.embedding_store import EmbeddingStoreFactory
+        from sglang.srt.runtime_context import get_context
+
+        created_calls = []
+        fake_store = self._make_fake_store()
+        fake_tp_group = SimpleNamespace(cpu_group="dummy_cpu_pg")
+
+        sa_tp2 = SimpleNamespace(
+            tp_size=2,
+            enable_mm_global_cache=True,
+            mm_global_cache_backend="mooncake",
+            mm_global_cache_mooncake_master="10.0.3.30:50051",
+            mm_global_cache_backend_extra_config=None,
+            disaggregation_ib_device="mlx5_2",
+            host="0.0.0.0",
+        )
+
+        override = get_context().override_server_args(
+            enable_mm_global_cache=True,
+            mm_global_cache_backend="mooncake",
+            tp_size=2,
+        )
+        override.install()
+        try:
+            with (
+                patch.object(
+                    encoder_server,
+                    "get_parallel",
+                    return_value=SimpleNamespace(tp_size=2, tp_group=fake_tp_group),
+                ),
+                patch.object(
+                    torch.distributed,
+                    "get_process_group_ranks",
+                    return_value=[0, 1],
+                ),
+                patch.object(
+                    encoder_server,
+                    "create_custom_parallel_group",
+                    return_value="custom_gloo_group",
+                ),
+                patch.object(
+                    EmbeddingStoreFactory,
+                    "create_backend",
+                    side_effect=lambda name, **kw: (
+                        created_calls.append((name, kw)) or fake_store
+                    ),
+                ),
+            ):
+                enc_r0 = _HarnessMMEncoder(
+                    server_args=sa_tp2,
+                    rank=0,
+                    gpu_id=0,
+                    tp_size=2,
+                    _embedding_dims={Modality.IMAGE: 16},
+                    _embedding_dtype=torch.bfloat16,
+                )
+                enc_r1 = _HarnessMMEncoder(
+                    server_args=sa_tp2,
+                    rank=1,
+                    gpu_id=1,
+                    tp_size=2,
+                    _embedding_dims={Modality.IMAGE: 16},
+                    _embedding_dtype=torch.bfloat16,
+                )
+                try:
+                    enc_r0._init_global_cache(sa_tp2)
+                    enc_r1._init_global_cache(sa_tp2)
+                    self.assertEqual(enc_r0.global_cache_tp_group, "custom_gloo_group")
+                    self.assertEqual(enc_r1.global_cache_tp_group, "custom_gloo_group")
+                    self.assertIsInstance(
+                        enc_r0.mm_global_cache, EmbeddingCacheController
+                    )
+                    self.assertIsNone(enc_r1.mm_global_cache)
+                    self.assertEqual(len(created_calls), 1)
+                finally:
+                    enc_r0.close()
+                    enc_r1.close()
+
+            # Warned legacy fallback on standalone encoder when only MOONCAKE_MASTER is set
+            created_calls.clear()
+            sa_legacy = SimpleNamespace(
+                tp_size=1,
+                encoder_only=True,
+                enable_mm_global_cache=True,
+                mm_global_cache_backend="mooncake",
+                mm_global_cache_mooncake_master=None,
+                mm_global_cache_dram_size=None,
+                mm_global_cache_backend_extra_config=None,
+                enable_hierarchical_cache=False,
+                hicache_storage_backend=None,
+                enable_unified_cache_external_linker=False,
+                unified_cache_external_linker_backend=None,
+                disaggregation_ib_device="mlx5_0",
+                host="0.0.0.0",
+            )
+            enc_leg = _HarnessMMEncoder(
+                server_args=sa_legacy,
+                rank=0,
+                gpu_id=0,
+                tp_size=1,
+                _embedding_dims={Modality.IMAGE: 16},
+                _embedding_dtype=torch.bfloat16,
+            )
+            try:
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "SGLANG_MM_GLOBAL_CACHE_MOONCAKE_MASTER": "",
+                            "SGLANG_MM_GLOBAL_CACHE_DRAM_SIZE": "",
+                            "SGLANG_MM_GLOBAL_CACHE_BACKEND_EXTRA_CONFIG": "",
+                            "SGLANG_HICACHE_MOONCAKE_CONFIG_PATH": "",
+                            "MOONCAKE_MASTER": "10.0.4.40:50051",
+                            "MOONCAKE_PROTOCOL": "rdma",
+                        },
+                        clear=False,
+                    ),
+                    patch.object(
+                        EmbeddingStoreFactory,
+                        "create_backend",
+                        side_effect=lambda name, **kw: (
+                            created_calls.append((name, kw)) or fake_store
+                        ),
+                    ),
+                    warnings.catch_warnings(record=True) as caught,
+                ):
+                    warnings.simplefilter("always")
+                    os.environ.pop("SGLANG_HICACHE_MOONCAKE_CONFIG_PATH", None)
+                    enc_leg._init_global_cache(sa_legacy)
+                dep_warnings = [
+                    w for w in caught if issubclass(w.category, DeprecationWarning)
+                ]
+                self.assertEqual(len(dep_warnings), 1)
+                self.assertEqual(len(created_calls), 1)
+                legacy_cfg = created_calls[0][1]["storage_config"]
+                self.assertEqual(legacy_cfg.master_server_address, "10.0.4.40:50051")
+                self.assertEqual(legacy_cfg.device_name, "mlx5_0")
+            finally:
+                enc_leg.close()
+        finally:
+            override.restore()
+
+
+class TestEncoderAndDonorShutdownOrdering(CustomTestCase):
+    def _spawn_test_worker(
+        self, *, ignore_sigterm: bool, status_path: str, donor_pid_env: str
+    ):
+        code = (
+            "import json, os, signal, time\n"
+            f"status_path = {status_path!r}\n"
+            f"donor_pid = int({donor_pid_env!r})\n"
+            "def _alive(p):\n"
+            "    try:\n"
+            "        os.kill(p, 0)\n"
+            "        return True\n"
+            "    except OSError:\n"
+            "        return False\n"
+            "if " + repr(ignore_sigterm) + ":\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "else:\n"
+            "    def _on_term(_s, _f):\n"
+            "        time.sleep(0.04)\n"
+            "        with open(status_path, 'w', encoding='utf-8') as f:\n"
+            "            json.dump({'exit_ts': time.time(), 'donor_alive': _alive(donor_pid)}, f)\n"
+            "        raise SystemExit(0)\n"
+            "    signal.signal(signal.SIGTERM, _on_term)\n"
+            "with open(status_path + '.ready', 'w', encoding='utf-8') as f:\n"
+            "    f.write('ready')\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n"
+        )
+        popen = subprocess.Popen([sys.executable, "-u", "-c", code])
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if os.path.isfile(status_path + ".ready"):
+                break
+            time.sleep(0.01)
+        return _SubprocWorkerAdapter(popen)
+
+    def test_single_instance_http_and_grpc_shutdown_quiesces_cache_before_donor_teardown(
+        self,
+    ):
+        from sglang.srt.disaggregation.encoder import grpc_server as encoder_grpc
+        from sglang.srt.disaggregation.encoder import http_server as encoder_http
+        from sglang.srt.disaggregation.encoder.runtime import (
+            EncoderRuntime,
+            EncoderScheduler,
+        )
+        from sglang.srt.mem_cache.embedding_cache_controller import (
+            EmbeddingCacheController,
+        )
+        from sglang.srt.mem_cache.storage.mooncake_store import segment_donor as sd_mod
+        from sglang.srt.mem_cache.storage.mooncake_store.segment_donor import (
+            maybe_launch_mm_dram_donor,
+            maybe_launch_mm_dram_donor_async,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker_mod, worker_mod_name, py_path = _install_fast_donor_worker_module(
+                tmpdir
+            )
+            try:
+                donor_marker = os.path.join(tmpdir, "donor_single.json")
+                tp_status = os.path.join(tmpdir, "tp_follower.json")
+                io_started = threading.Event()
+                cache_closed_state = {}
+                donor_handle_box = []
+
+                class _SlowPutStore:
+                    def register_buffer(self, _t: torch.Tensor) -> None:
+                        return None
+
+                    def unregister_buffer(self, _t: torch.Tensor) -> bool:
+                        return True
+
+                    def batch_put_from_multi_buffers(
+                        self, keys, _ptrs, _sizes, *, skip_exist_check=False
+                    ):
+                        io_started.set()
+                        time.sleep(0.08)
+                        return [True] * len(keys)
+
+                    def close(self) -> bool:
+                        donor_h = donor_handle_box[0]
+                        cache_closed_state["donor_alive_at_cache_close"] = (
+                            donor_h.is_alive() and _pid_is_alive(donor_h.pid)
+                        )
+                        cache_closed_state["cache_close_ts"] = time.time()
+                        return True
+
+                ctrl = EmbeddingCacheController(
+                    tp_rank=0,
+                    tp_size=1,
+                    embedding_store=_SlowPutStore(),
+                    max_pool_size_gb=0.002,
+                    hidden_dims={Modality.IMAGE: 16},
+                    all_rank_get=False,
+                    dtype=torch.float32,
+                )
+                pool = ctrl.vision_pool
+                runs = pool.allocator.allocate(2, pool.page_size)
+                from sglang.srt.mem_cache.embedding_cache_controller import (
+                    EmbeddingCacheEntry,
+                    EntryState,
+                )
+
+                ctrl.entries["h_put"] = EmbeddingCacheEntry(
+                    hash="h_put",
+                    modality=Modality.IMAGE,
+                    num_tokens=2,
+                    dim=16,
+                    page_runs=runs,
+                    state=EntryState.READY,
+                )
+                enc = _HarnessMMEncoder(
+                    mm_global_cache=ctrl,
+                    _embedding_store=ctrl.embedding_store,
+                )
+                sched = EncoderScheduler(encoder=enc, send_sockets=[], max_batch_size=1)
+                follower_holder = []
+
+                orig_maybe_donor = maybe_launch_mm_dram_donor
+                orig_maybe_donor_async = maybe_launch_mm_dram_donor_async
+
+                @contextlib.contextmanager
+                def _capturing_donor(s_args):
+                    with orig_maybe_donor(
+                        s_args, worker_target=worker_mod.donor_worker
+                    ) as h:
+                        donor_handle_box.append(h)
+                        yield h
+
+                def _run_single_http():
+                    sa = ServerArgs(
+                        model_path="dummy",
+                        encoder_only=True,
+                        mm_global_cache_mooncake_master="10.0.0.1:50051",
+                        mm_global_cache_dram_size="16mb",
+                        mm_global_cache_backend_extra_config='{"protocol": "tcp"}',
+                    )
+
+                    def _launch_local(_sa):
+                        donor_h = donor_handle_box[0]
+                        tp_worker = self._spawn_test_worker(
+                            ignore_sigterm=False,
+                            status_path=tp_status,
+                            donor_pid_env=str(donor_h.pid),
+                        )
+                        follower_holder.append(tp_worker)
+                        return EncoderRuntime(
+                            encoder=enc,
+                            scheduler=sched,
+                            send_sockets=[],
+                            zmq_context=None,
+                            tp_processes=[tp_worker],
+                            stop_grace_timeout=1.0,
+                            stop_kill_timeout=1.0,
+                        )
+
+                    def _fake_uvicorn_run(app_obj, **_kw):
+                        async def _drive_lifespan():
+                            async with encoder_http._lifespan(app_obj):
+                                ctrl.insert_batch(["h_put"], Modality.IMAGE)
+                                self.assertTrue(io_started.wait(timeout=2.0))
+
+                        asyncio.run(_drive_lifespan())
+
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "_TEST_ENCODER_DONOR_MARKER": donor_marker,
+                                "PYTHONPATH": py_path,
+                            },
+                            clear=False,
+                        ),
+                        patch.object(
+                            sd_mod,
+                            "maybe_launch_mm_dram_donor",
+                            _capturing_donor,
+                        ),
+                        patch.object(
+                            encoder_http, "configure_logger", lambda *_a, **_k: None
+                        ),
+                        patch.object(encoder_http, "publish", lambda *_a, **_k: None),
+                        patch.object(
+                            encoder_http,
+                            "get_parallel",
+                            return_value=SimpleNamespace(dp_size=1, num_dp_ranks=1),
+                        ),
+                        patch.object(
+                            encoder_http,
+                            "get_observability",
+                            return_value=SimpleNamespace(enable_metrics=False),
+                        ),
+                        patch.object(
+                            encoder_http,
+                            "get_disagg",
+                            return_value=SimpleNamespace(encoder_register_urls=None),
+                        ),
+                        patch.object(
+                            encoder_http,
+                            "get_serving",
+                            return_value=SimpleNamespace(host="127.0.0.1", port=30001),
+                        ),
+                        patch.object(
+                            encoder_http,
+                            "launch_local_runtime",
+                            side_effect=_launch_local,
+                        ),
+                        patch.object(
+                            encoder_http.uvicorn, "run", side_effect=_fake_uvicorn_run
+                        ),
+                    ):
+                        encoder_http.launch_server(sa)
+
+                _run_single_http()
+
+                self.assertEqual(len(donor_handle_box), 1)
+                self.assertFalse(donor_handle_box[0].is_alive())
+                self.assertFalse(follower_holder[0].is_alive())
+                self.assertTrue(cache_closed_state.get("donor_alive_at_cache_close"))
+                self.assertTrue(ctrl._destroyed)
+                self.assertIsNone(enc.mm_global_cache)
+                with open(tp_status, encoding="utf-8") as f:
+                    tp_info = json.load(f)
+                with open(donor_marker, encoding="utf-8") as f:
+                    donor_info = json.load(f)
+                self.assertTrue(tp_info["donor_alive"])
+                self.assertLessEqual(tp_info["exit_ts"], donor_info["donor_sigterm_ts"])
+                self.assertLessEqual(
+                    cache_closed_state["cache_close_ts"],
+                    donor_info["donor_sigterm_ts"],
+                )
+
+                # Also verify gRPC encoder shutdown closes MMEncoder.mm_global_cache before donor exit.
+                grpc_donor_marker = os.path.join(tmpdir, "donor_grpc.json")
+                grpc_donor_box = []
+                grpc_cache_closed_while_donor_alive = []
+
+                class _GrpcStore:
+                    def register_buffer(self, _t: torch.Tensor) -> None:
+                        return None
+
+                    def unregister_buffer(self, _t: torch.Tensor) -> bool:
+                        return True
+
+                    def close(self) -> bool:
+                        dh = grpc_donor_box[0]
+                        grpc_cache_closed_while_donor_alive.append(
+                            dh.is_alive() and _pid_is_alive(dh.pid)
+                        )
+                        return True
+
+                grpc_ctrl = EmbeddingCacheController(
+                    tp_rank=0,
+                    tp_size=1,
+                    embedding_store=_GrpcStore(),
+                    max_pool_size_gb=0.002,
+                    hidden_dims={Modality.IMAGE: 16},
+                    all_rank_get=False,
+                    dtype=torch.float32,
+                )
+                grpc_enc = _HarnessMMEncoder(
+                    mm_global_cache=grpc_ctrl,
+                    _embedding_store=grpc_ctrl.embedding_store,
+                )
+                fake_grpc_server = SimpleNamespace(
+                    add_insecure_port=lambda _addr: 30002,
+                    start=AsyncMock(),
+                    wait_for_termination=AsyncMock(side_effect=KeyboardInterrupt()),
+                    stop=AsyncMock(),
+                )
+                sa_grpc = ServerArgs(
+                    model_path="dummy",
+                    encoder_only=True,
+                    grpc_mode=True,
+                    mm_global_cache_mooncake_master="10.0.0.1:50051",
+                    mm_global_cache_dram_size="16mb",
+                    mm_global_cache_backend_extra_config='{"protocol": "tcp"}',
+                )
+
+                @contextlib.asynccontextmanager
+                async def _capturing_donor_async(s_args):
+                    async with orig_maybe_donor_async(
+                        s_args, worker_target=worker_mod.donor_worker
+                    ) as h:
+                        grpc_donor_box.append(h)
+                        yield h
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "_TEST_ENCODER_DONOR_MARKER": grpc_donor_marker,
+                            "PYTHONPATH": py_path,
+                        },
+                        clear=False,
+                    ),
+                    patch.object(
+                        sd_mod,
+                        "maybe_launch_mm_dram_donor_async",
+                        _capturing_donor_async,
+                    ),
+                    patch.object(encoder_grpc, "publish", lambda *_a, **_k: None),
+                    patch.object(
+                        encoder_grpc.PortArgs,
+                        "init_new",
+                        return_value=SimpleNamespace(nccl_port=29501),
+                    ),
+                    patch.object(
+                        encoder_grpc,
+                        "get_parallel",
+                        return_value=SimpleNamespace(dist_init_addr=None, tp_size=1),
+                    ),
+                    patch.object(
+                        encoder_grpc,
+                        "get_serving",
+                        return_value=SimpleNamespace(host="127.0.0.1", port=30002),
+                    ),
+                    patch.object(
+                        encoder_grpc,
+                        "MMEncoder",
+                        side_effect=lambda *_a, **_k: grpc_enc,
+                    ),
+                    patch.object(
+                        encoder_grpc.grpc.aio, "server", return_value=fake_grpc_server
+                    ),
+                    patch.object(
+                        encoder_grpc.health_pb2_grpc,
+                        "add_HealthServicer_to_server",
+                        lambda *_a, **_k: None,
+                    ),
+                    patch.object(
+                        encoder_grpc,
+                        "add_SGLangEncoderServicer_to_server",
+                        lambda *_a, **_k: None,
+                    ),
+                    patch.object(
+                        encoder_grpc.reflection,
+                        "enable_server_reflection",
+                        lambda *_a, **_k: None,
+                    ),
+                ):
+                    asyncio.run(encoder_grpc.serve_grpc_encoder(sa_grpc))
+
+                self.assertEqual(grpc_cache_closed_while_donor_alive, [True])
+                self.assertTrue(grpc_ctrl._destroyed)
+                self.assertIsNone(grpc_enc.mm_global_cache)
+                self.assertFalse(grpc_donor_box[0].is_alive())
+            finally:
+                sys.modules.pop(worker_mod_name, None)
+                if tmpdir in sys.path:
+                    sys.path.remove(tmpdir)
+
+    def test_dp_shutdown_graceful_and_forced_kill_escalation_before_donor_teardown(
+        self,
+    ):
+        from sglang.srt.disaggregation.encoder import http_server as encoder_http
+        from sglang.srt.mem_cache.storage.mooncake_store import segment_donor as sd_mod
+        from sglang.srt.mem_cache.storage.mooncake_store.segment_donor import (
+            maybe_launch_mm_dram_donor,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        orig_maybe_donor = maybe_launch_mm_dram_donor
+
+        for mode_label, ignore_sigterm in (
+            ("graceful_sigterm", False),
+            ("wedged_sigkill_escalation", True),
+        ):
+            with self.subTest(dp_shutdown_mode=mode_label):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    worker_mod, worker_mod_name, py_path = (
+                        _install_fast_donor_worker_module(tmpdir)
+                    )
+                    try:
+                        donor_marker = os.path.join(tmpdir, "donor_dp.json")
+                        w0_status = os.path.join(tmpdir, "w0.json")
+                        w1_status = os.path.join(tmpdir, "w1.json")
+                        donor_box = []
+                        workers_box = []
+                        reaped_while_donor_alive = []
+
+                        sa = ServerArgs(
+                            model_path="dummy",
+                            encoder_only=True,
+                            dp_size=2,
+                            mm_global_cache_mooncake_master="10.0.0.1:50051",
+                            mm_global_cache_dram_size="16mb",
+                            mm_global_cache_backend_extra_config='{"protocol": "tcp"}',
+                        )
+
+                        @contextlib.contextmanager
+                        def _capturing_dp_donor(s_args):
+                            with orig_maybe_donor(
+                                s_args, worker_target=worker_mod.donor_worker
+                            ) as h:
+                                donor_box.append(h)
+                                yield h
+
+                        def _launch_dp(_sa):
+                            donor_h = donor_box[0]
+                            w0 = self._spawn_test_worker(
+                                ignore_sigterm=False,
+                                status_path=w0_status,
+                                donor_pid_env=str(donor_h.pid),
+                            )
+                            w1 = self._spawn_test_worker(
+                                ignore_sigterm=ignore_sigterm,
+                                status_path=w1_status,
+                                donor_pid_env=str(donor_h.pid),
+                            )
+                            workers_box.extend([w0, w1])
+                            return DPDispatcher(
+                                dp_size=2,
+                                dispatch_sockets=[],
+                                release_sockets=[],
+                                result_socket=None,
+                                worker_processes=[w0, w1],
+                                stop_grace_timeout=0.15,
+                                stop_kill_timeout=2.0,
+                            )
+
+                        def _fake_uvicorn_run(app_obj, **_kw):
+                            async def _drive_dp_lifespan():
+                                with patch.object(
+                                    DPDispatcher,
+                                    "_result_listener",
+                                    AsyncMock(return_value=None),
+                                ):
+                                    async with encoder_http._lifespan(app_obj):
+                                        self.assertTrue(
+                                            all(w.is_alive() for w in workers_box)
+                                        )
+                                dh = donor_box[0]
+                                reaped_while_donor_alive.append(
+                                    (
+                                        all(not w.is_alive() for w in workers_box),
+                                        dh.is_alive() and _pid_is_alive(dh.pid),
+                                        time.time(),
+                                    )
+                                )
+
+                            asyncio.run(_drive_dp_lifespan())
+
+                        with (
+                            patch.dict(
+                                os.environ,
+                                {
+                                    "_TEST_ENCODER_DONOR_MARKER": donor_marker,
+                                    "PYTHONPATH": py_path,
+                                },
+                                clear=False,
+                            ),
+                            patch.object(
+                                sd_mod,
+                                "maybe_launch_mm_dram_donor",
+                                _capturing_dp_donor,
+                            ),
+                            patch.object(
+                                encoder_http,
+                                "configure_logger",
+                                lambda *_a, **_k: None,
+                            ),
+                            patch.object(
+                                encoder_http, "publish", lambda *_a, **_k: None
+                            ),
+                            patch.object(
+                                encoder_http,
+                                "get_parallel",
+                                return_value=SimpleNamespace(dp_size=2, num_dp_ranks=2),
+                            ),
+                            patch.object(
+                                encoder_http,
+                                "get_observability",
+                                return_value=SimpleNamespace(enable_metrics=False),
+                            ),
+                            patch.object(
+                                encoder_http,
+                                "get_disagg",
+                                return_value=SimpleNamespace(
+                                    encoder_register_urls=None
+                                ),
+                            ),
+                            patch.object(
+                                encoder_http,
+                                "get_serving",
+                                return_value=SimpleNamespace(
+                                    host="127.0.0.1", port=30003
+                                ),
+                            ),
+                            patch.object(
+                                encoder_http,
+                                "launch_dp_runtime",
+                                side_effect=_launch_dp,
+                            ),
+                            patch.object(
+                                encoder_http.uvicorn,
+                                "run",
+                                side_effect=_fake_uvicorn_run,
+                            ),
+                        ):
+                            encoder_http.launch_server(sa)
+
+                        self.assertEqual(len(reaped_while_donor_alive), 1)
+                        all_workers_dead, donor_still_alive, reaped_ts = (
+                            reaped_while_donor_alive[0]
+                        )
+                        self.assertTrue(all_workers_dead)
+                        self.assertTrue(donor_still_alive)
+                        self.assertFalse(donor_box[0].is_alive())
+                        with open(w0_status, encoding="utf-8") as f:
+                            w0_info = json.load(f)
+                        with open(donor_marker, encoding="utf-8") as f:
+                            donor_info = json.load(f)
+                        self.assertTrue(w0_info["donor_alive"])
+                        self.assertLessEqual(reaped_ts, donor_info["donor_sigterm_ts"])
+                        if ignore_sigterm:
+                            self.assertNotEqual(workers_box[1].exitcode, 0)
+                        else:
+                            self.assertEqual(workers_box[1].exitcode, 0)
+                    finally:
+                        sys.modules.pop(worker_mod_name, None)
+                        if tmpdir in sys.path:
+                            sys.path.remove(tmpdir)
 
 
 if __name__ == "__main__":

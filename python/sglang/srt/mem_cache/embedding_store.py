@@ -26,7 +26,12 @@ class EmbeddingStore(abc.ABC):
 
     @abc.abstractmethod
     def batch_put(
-        self, hashes: List[str], ptrs: List[int], sizes: List[int]
+        self,
+        hashes: List[str],
+        ptrs: List[int],
+        sizes: List[int],
+        *,
+        skip_exist_check: bool = False,
     ) -> List[bool]:
         raise NotImplementedError
 
@@ -45,6 +50,8 @@ class EmbeddingStore(abc.ABC):
         hashes: List[str],
         ptrs: List[List[int]],
         sizes: List[List[int]],
+        *,
+        skip_exist_check: bool = False,
     ) -> List[bool]:
         raise NotImplementedError
 
@@ -54,6 +61,12 @@ class EmbeddingStore(abc.ABC):
 
     def register_buffer(self, tensor: torch.Tensor) -> None:
         pass
+
+    def unregister_buffer(self, tensor: torch.Tensor) -> bool:
+        return True
+
+    def close(self) -> bool:
+        return True
 
     def get_key(self, mm_hash: str) -> str:
         return f"emb_{mm_hash}"
