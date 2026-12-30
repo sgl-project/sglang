@@ -283,6 +283,7 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
+    from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
 else:
     pass
 
@@ -1876,26 +1877,6 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
         return final_hidden_states
 
-    def _deepep_visual_topk_kwargs(self, input_ids, forward_batch):
-        if (
-            _is_npu
-            and self.moe_a2a_backend.is_ascend_ops()
-            and self.gate.e_score_correction_bias_vl is not None
-            and input_ids is not None
-            and (
-                forward_batch is None
-                or forward_batch.forward_mode.is_extend_without_speculative()
-            )
-        ):
-            return {
-                "image_inputs": (
-                    input_ids,
-                    self.config.image_token_id,
-                    self.gate.e_score_correction_bias_vl,
-                )
-            }
-        return {}
-
     def forward_deepep(
         self,
         hidden_states: torch.Tensor,
@@ -1933,7 +1914,11 @@ class DeepseekV2MoE(nn.Module):
             topk_kwargs = (
                 {"input_ids": input_ids_global}
                 if self.is_hash
-                else self._deepep_visual_topk_kwargs(input_ids_global, forward_batch)
+                else (
+                    npu_topk.visual_topk_kwargs(self, input_ids_global, forward_batch)
+                    if _is_npu
+                    else {}
+                )
             )
             topk_output = self.topk(
                 hidden_states,

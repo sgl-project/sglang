@@ -27,6 +27,18 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+def visual_topk_kwargs(moe, input_ids, forward_batch):
+    if not moe.moe_a2a_backend.is_ascend_ops() or input_ids is None:
+        return {}
+    bias = moe.gate.e_score_correction_bias_vl
+    if bias is None or (
+        forward_batch is not None
+        and not forward_batch.forward_mode.is_extend_without_speculative()
+    ):
+        return {}
+    return {"image_inputs": (input_ids, moe.config.image_token_id, bias)}
+
+
 def fused_topk_npu(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
