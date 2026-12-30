@@ -12,7 +12,7 @@ from sglang.test import field_writes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=16, suite="base-a-test-cpu")
 
 _SRT_DIR = Path(schedule_batch.__file__).resolve().parents[1]
 
@@ -79,8 +79,6 @@ class TestReqKvLengthMethods(CustomTestCase):
             ("commit_decode", (2,), dict(kv_committed_len=10)),
             ("commit_finished", (9,), dict(kv_committed_len=9)),
             ("commit_finished", (12,), dict(kv_committed_len=10)),
-            ("truncate_committed", (7,), dict(kv_committed_len=7)),
-            ("truncate_committed", (9,), {}),
             (
                 "truncate",
                 (5,),

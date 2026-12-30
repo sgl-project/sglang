@@ -2,11 +2,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.custom_logit_processor import (
-    ROW_PREFIX_KEY,
+    UNCOMMITTED_OUTPUT_IDS_KEY,
     CustomLogitProcessor,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -26,7 +27,7 @@ from sglang.test.sampling_test_utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 VOCAB_SIZE = 16
 
@@ -119,11 +120,13 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         grammar_mask = SimpleNamespace(
             apply=lambda t: t.masked_fill_(banned, float("-inf"))
         )
-        info = _sampling_info(bs)
-        info.penalties = _step(bs)
         generator = torch.Generator().manual_seed(0)
         logit_bias = torch.randn(bs, VOCAB_SIZE, generator=generator)
-        info.logit_bias = dense_logit_bias_rows(logit_bias)
+        info = msgspec.structs.replace(
+            _sampling_info(bs),
+            penalties=_step(bs),
+            logit_bias=dense_logit_bias_rows(logit_bias),
+        )
         logits = (torch.randn(bs * width, VOCAB_SIZE, generator=generator) * 4).to(
             torch.bfloat16
         )
@@ -137,23 +140,31 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         expected.view(bs, width, VOCAB_SIZE).add_(logit_bias[:, None, :])
 
         class _Record(CustomLogitProcessor):
-            supports_row_prefix = True
+            supports_uncommitted_output_ids = True
 
             def __call__(self, logits, custom_params):
                 seen.append((logits.clone(), custom_params))
                 return logits
 
         seen = []
-        info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
+        info = msgspec.structs.replace(
+            info,
+            facts=SamplingFacts(
+                all_greedy=True,
+                any_greedy=True,
+                grammar=True,
+                custom_logit_processor=True,
+            ),
+            custom_params=[{"req": 0}, {"req": 1}],
+            custom_logit_processors=[
+                ProcessorRows(
+                    processor=_Record(), rows_host=[1], rows=torch.tensor([1])
+                )
+            ],
         )
-        info.custom_params = [{"req": 0}, {"req": 1}]
-        info.custom_logit_processors = [
-            ProcessorRows(processor=_Record(), rows_host=[1], rows=torch.tensor([1]))
-        ]
         batch = SimpleNamespace(
             device="cpu",
-            reqs=None,
+            reqs=[object() for _ in range(bs)],
             sampling_info=info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
@@ -168,7 +179,10 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         self.assertTrue(torch.equal(seen[0][0], expected[width:]))
         self.assertEqual(
             seen[0][1],
-            [{"req": 1, ROW_PREFIX_KEY: prefix} for prefix in ([], [6], [6, 5])],
+            [
+                {"req": 1, UNCOMMITTED_OUTPUT_IDS_KEY: prefix}
+                for prefix in ([], [6], [6, 5])
+            ],
         )
 
 
