@@ -8,6 +8,10 @@ class DiffusionRuntimeError(RuntimeError):
     """The inference runtime failed and the generator must be recreated."""
 
 
+class FatalDistributedForward(SystemExit):
+    """Escape request-level recovery when ranks can no longer run in lockstep."""
+
+
 # Non-OOM device errors after which the device context or the caching allocator
 # cannot be trusted, matched in the lowercased message: driver checks and
 # allocator asserts surface as plain RuntimeErrors, and worker errors reach the

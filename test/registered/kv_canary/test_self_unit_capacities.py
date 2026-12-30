@@ -1,14 +1,13 @@
 from __future__ import annotations
 
+import dataclasses
 import unittest
 
+import msgspec
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
-from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -63,36 +62,53 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     per_forward_write_req_capacity=requests,
                     per_forward_write_entry_capacity=entries,
                 )
-                verify = VerifyPlan.allocate(verify_capacity=3 * slots, device=device)
-                write = WritePlan.allocate(write_req_capacity=requests, device=device)
-                expected = ExpectedInputs.allocate(capacity=entries, device=device)
-                plan = PlanInput.allocate(bs_capacity=requests, device=device)
-                group_tensors = (
-                    verify.verify_slot_indices,
-                    verify.verify_expected_tokens,
-                    verify.verify_expected_positions,
-                    verify.verify_prev_slot_indices,
-                    verify.verify_num_valid,
-                    verify.enable,
-                    write.write_offsets,
-                    write.write_seed_slot_indices,
-                    write.write_num_valid_reqs,
-                )
-                shared_tensors = (
-                    expected.tokens,
-                    expected.positions,
-                    plan.req_pool_indices,
-                    plan.prefix_lens,
-                    plan.extend_seq_lens,
-                    plan.req_to_verify_expected_tokens_valid_lens,
-                )
-                actual_bytes = groups * sum(t.nbytes for t in group_tensors) + sum(
-                    t.nbytes for t in shared_tensors
-                )
-                self.assertEqual(
-                    capacities.per_forward_workspace_bytes(num_buffer_groups=groups),
-                    actual_bytes,
-                )
+                for exact, oracle, info in (
+                    (False, False, False),
+                    (True, False, False),
+                    (False, True, False),
+                    (False, False, True),
+                    (True, True, True),
+                ):
+                    options = dict(
+                        num_bands=groups,
+                        history_capacity=slots if exact else 0,
+                        enable_write_input_assert=oracle,
+                        enable_info=info,
+                    )
+                    work = ForwardWorkspace.allocate(
+                        **options,
+                        verify_capacity=3 * slots,
+                        write_req_capacity=requests,
+                        write_entry_capacity=entries,
+                        device=device,
+                    )
+                    self.assertEqual(work.expected_inputs is not None, oracle)
+                    self.assertEqual(work.last_written_rows is not None, info)
+                    self.assertEqual(work.history.numel(), slots if exact else 0)
+                    self.assertEqual(
+                        capacities.per_forward_workspace_bytes(**options), _nbytes(work)
+                    )
+
+
+def _nbytes(value, seen=None) -> int:
+    """The bytes of every tensor ``value`` holds, through structs and tuples."""
+    if seen is None:
+        seen = set()
+    if isinstance(value, torch.Tensor):
+        storage = value.untyped_storage()
+        if storage.data_ptr() in seen:
+            return 0
+        seen.add(storage.data_ptr())
+        return storage.nbytes()
+    if isinstance(value, (list, tuple)):
+        return sum(_nbytes(item, seen) for item in value)
+    if dataclasses.is_dataclass(value):
+        fields = [field.name for field in dataclasses.fields(value)]
+    elif isinstance(value, msgspec.Struct):
+        fields = value.__struct_fields__
+    else:
+        return 0
+    return sum(_nbytes(getattr(value, name), seen) for name in fields)
 
 
 if __name__ == "__main__":

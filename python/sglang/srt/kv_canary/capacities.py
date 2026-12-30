@@ -3,10 +3,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
@@ -28,7 +25,7 @@ class CanaryLaunchCapacities:
             and the verify kernel skips the step; host logs a warn (no install-time raise).
         per_forward_write_req_capacity: WritePlan row capacity for per-forward writes, also used
             to size the static PlanInput buffers (= max batch size under cuda graph).
-        per_forward_write_entry_capacity: Capacity for the expected_input_* placeholder tensors,
+        per_forward_write_entry_capacity: Capacity for saved input tokens, positions and physical write rows,
             one entry per token written in a single forward.
     """
 
@@ -121,13 +118,19 @@ class CanaryLaunchCapacities:
             per_forward_write_entry_capacity=write_entry_capacity,
         )
 
-    def per_forward_workspace_bytes(self, *, num_buffer_groups: int) -> int:
-        return (
-            num_buffer_groups
-            * (
-                VerifyPlan.allocation_bytes(self.per_forward_verify_capacity)
-                + WritePlan.allocation_bytes(self.per_forward_write_req_capacity)
-            )
-            + ExpectedInputs.allocation_bytes(self.per_forward_write_entry_capacity)
-            + PlanInput.allocation_bytes(self.per_forward_write_req_capacity)
+    def per_forward_workspace_bytes(
+        self,
+        *,
+        num_bands: int,
+        history_capacity: int = 0,
+        enable_write_input_assert: bool = False,
+        enable_info: bool = False,
+    ) -> int:
+        return ForwardWorkspace.allocation_bytes(
+            history_capacity=history_capacity,
+            enable_write_input_assert=enable_write_input_assert,
+            enable_info=enable_info,
+            num_bands=num_bands,
+            write_req_capacity=self.per_forward_write_req_capacity,
+            write_entry_capacity=self.per_forward_write_entry_capacity,
         )

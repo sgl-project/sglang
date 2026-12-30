@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
 
@@ -77,21 +76,12 @@ class CanaryDeviceState:
         enable_chain_position_assert: int32 [1] device flag gating the write kernel's chain-step
             write_position assert. allocate() defaults to 1; CanaryManager zeros it during
             __init__ for the warmup window and mark_init_finished() flips it back to 1.
-        req_to_verify_expected_tokens: Optional int32 device tensor shape
-            ``[req_to_token_alloc_size, req_to_token_row_width]``. Mirrors ReqToTokenPool layout;
-            ``pool[req_idx, p]`` = source-of-truth token at logical position ``p`` for the
-            req in slot ``req_idx``. Allocated only when
-            ``CanaryConfig.enable_verify_token_assert`` is True. The plan-side entries
-            kernel gathers from this pool (via ``kv_token_id_vs_position_offset`` per buffer
-            group) into ``VerifyPlan.verify_expected_tokens``; the verify kernel then
-            compares against each canary slot's stored token.
     """
 
     violation_log: ViolationLog
     kernel_run_counters: torch.Tensor
     slot_run_counters: torch.Tensor
     enable_chain_position_assert: torch.Tensor
-    req_to_verify_expected_tokens: Optional[torch.Tensor]
 
     @classmethod
     def allocate(
@@ -100,8 +90,6 @@ class CanaryDeviceState:
         config: CanaryConfig,
         device: torch.device,
         num_tags: int,
-        req_to_token_alloc_size: Optional[int] = None,
-        req_to_token_row_width: Optional[int] = None,
     ) -> CanaryDeviceState:
         if num_tags <= 0:
             raise ValueError(
@@ -113,23 +101,9 @@ class CanaryDeviceState:
         kernel_run_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
         slot_run_counters = torch.zeros(num_tags, dtype=torch.int64, device=device)
         enable_chain_position_assert = torch.ones(1, dtype=torch.int32, device=device)
-        if config.enable_verify_token_assert:
-            if req_to_token_alloc_size is None or req_to_token_row_width is None:
-                raise ValueError(
-                    "kv-canary: CanaryDeviceState.allocate requires req_to_token_alloc_size "
-                    "and req_to_token_row_width when CanaryConfig.enable_verify_token_assert is on"
-                )
-            req_to_verify_expected_tokens = torch.empty(
-                (req_to_token_alloc_size, req_to_token_row_width),
-                dtype=torch.int32,
-                device=device,
-            )
-        else:
-            req_to_verify_expected_tokens = None
         return cls(
             violation_log=violation_log,
             kernel_run_counters=kernel_run_counters,
             slot_run_counters=slot_run_counters,
             enable_chain_position_assert=enable_chain_position_assert,
-            req_to_verify_expected_tokens=req_to_verify_expected_tokens,
         )

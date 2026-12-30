@@ -99,6 +99,9 @@ def _format_violation(
         tag_label = f"unknown({int(kernel_kind)})"
         canary_kind = tag_label
     bits_int = int(fail_reason_bits)
+    if bits_int & FailReason.VERIFY_PAGE_MISMATCH:
+        tag_label = "MLA_PAGE_GATHER"
+        canary_kind = "per_forward_mla_page_gather"
     reasons = [_reason_label(bit) for bit in FailReason if bits_int & int(bit)]
     is_write = bool(bits_int & int(_WRITE_BITS))
     u64_mask = (1 << 64) - 1
@@ -131,7 +134,14 @@ def _format_violation(
     )
 
     has_token_check = bool(bits_int & int(_TOKEN_BITS))
-    if is_write:
+    # Address failures use the auxiliary word for slot IDs, never a chain hash.
+    if bits_int & FailReason.VERIFY_PAGE_MISMATCH:
+        body = [f"  address: token slot={slot_idx} page-derived slot={expected_aux}"]
+    elif bits_int & FailReason.VERIFY_ROW_UNBOUND:
+        body = [f"  address: current slot={slot_idx} predecessor slot={expected_aux}"]
+    elif bits_int & FailReason.WRITE_ROW_UNBOUND:
+        body = ["  address: write destination or predecessor unavailable"]
+    elif is_write:
         running_prev_hash = int(stored_chain_hash) & u64_mask
         body = [
             (

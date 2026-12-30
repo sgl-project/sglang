@@ -66,7 +66,7 @@ class SimplePhaseChecker:
 
     def enable_assert(self) -> None:
         """Reset phase to initial_phase, then enable the device-side assert."""
-        self._reset_to_idle()
+        self.reset_to_idle()
         self._enable_assert_device.fill_(1)
         _host_debug("[SimplePhaseChecker.enable_assert] assert ENABLED")
 
@@ -93,10 +93,11 @@ class SimplePhaseChecker:
             CALLER_TAG=caller_tag,
         )
 
-    def _reset_to_idle(self) -> None:
+    def reset_to_idle(self) -> None:
+        """Reset phase back to initial_phase without changing assertion mode."""
         self._phase.fill_(self._initial_phase)
         _host_debug(
-            f"[SimplePhaseChecker._reset_to_idle] phase reset to {self._initial_phase}"
+            f"[SimplePhaseChecker.reset_to_idle] phase reset to {self._initial_phase}"
         )
 
     def _resolve_caller_tag(self, caller_name: str) -> int:

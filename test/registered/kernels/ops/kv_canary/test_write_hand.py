@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary import write as write_module
 from sglang.kernels.ops.kv_canary.consts import splitmix64, splitmix64_mix3
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows
 from sglang.kernels.ops.kv_canary.verify import (
     CANARY_SLOT_BYTES,
     CanaryLaunchTag,
@@ -32,6 +33,7 @@ from sglang.test.kernels.kv_canary._canary_helpers import (
     make_real_kv_source,
     make_real_kv_sources,
     make_verify_plan,
+    make_verify_plan_pair,
     make_write_plan,
     make_write_plan_pair,
     read_slot_fields,
@@ -39,7 +41,9 @@ from sglang.test.kernels.kv_canary._canary_helpers import (
     to_signed_int64,
 )
 from sglang.test.kernels.kv_canary._differential import (
+    _run_both_verify,
     _run_both_write,
+    run_verify_diff,
     run_write_diff,
 )
 from sglang.test.kernels.kv_canary._fixtures import (
@@ -88,6 +92,7 @@ def _run_write(
     ) = None,
     real_kv_hash_mode: consts.RealKvHashMode = consts.RealKvHashMode.NONE,
     assert_equal: bool = True,
+    seal: bool = False,
 ) -> tuple[FakeViolationLog, FakeViolationLog]:
     """Shared scaffold: build write plan + pseudo tensors and call ``run_write_diff``.
 
@@ -145,6 +150,7 @@ def _run_write(
         expected_input_positions=expected_input_positions,
         real_kv_hash_mode=real_kv_hash_mode,
         assert_equal=assert_equal,
+        seal=seal,
         **extra_kwargs,
     )
 
@@ -261,7 +267,7 @@ class TestSeedSlot:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=cuda_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=verify_log.ring,
                 violation_write_index=verify_log.write_index,
                 slot_run_counter=verify_log.slot_run_counter,
@@ -421,7 +427,7 @@ class TestChain:
         cuda_buf = self.buf_pair[0]
         sources_cuda = make_real_kv_sources(
             count=2,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             num_slots=16,
             device=_DEVICE,
@@ -556,7 +562,7 @@ class TestMockMode:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=cuda_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=verify_log.ring,
                 violation_write_index=verify_log.write_index,
                 slot_run_counter=verify_log.slot_run_counter,
@@ -861,7 +867,7 @@ class TestRealKvHash:
         fold_fn: Callable[[bytes], int],
         expected_hash: int,
     ) -> None:
-        # Step 1: build one RealKvSource with read_bytes=16 and a fixed byte pattern at slot 0.
+        # Step 1: build one RealKvSource with read_bytes_per_segment=16 and a fixed byte pattern at slot 0.
         _PATTERN = bytes(
             [
                 0x01,
@@ -888,7 +894,7 @@ class TestRealKvHash:
 
         source_cuda = make_real_kv_source(
             num_slots=16,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             device=_DEVICE,
@@ -897,8 +903,8 @@ class TestRealKvHash:
         source_ref = RealKvSource(
             tensor=source_cuda.tensor.clone(),
             page_size=source_cuda.page_size,
-            num_bytes_per_token=source_cuda.num_bytes_per_token,
-            read_bytes=source_cuda.read_bytes,
+            token_stride_bytes=source_cuda.token_stride_bytes,
+            read_bytes_per_segment=source_cuda.read_bytes_per_segment,
         )
 
         # Step 3: run write kernel on slot 0 with the given mode.
@@ -923,7 +929,7 @@ class TestRealKvHash:
         """page=16: writing two slots inside same page yields independent real_kv_hash per slot."""
         sources_cuda = make_real_kv_sources(
             count=1,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=16,
             num_slots=16,
             device=_DEVICE,
@@ -953,10 +959,85 @@ class TestRealKvHash:
         assert slot7[3] == to_signed_int64(_hand_fold_all(pattern_slot7))
         assert slot3[3] != slot7[3]
 
+    @pytest.mark.parametrize(
+        "mode, fold",
+        [
+            (consts.RealKvHashMode.ALL, _hand_fold_all),
+            (consts.RealKvHashMode.PARTIAL, _hand_fold_partial),
+        ],
+    )
+    def test_fingerprint_is_independent_of_layout(self, mode, fold) -> None:
+        """The same token bytes in NHD, HND and vectorized K must hash identically."""
+        # Two pages, four slots per page, three heads of two 16-byte chunks.
+        nhd = (
+            (torch.arange(2 * 4 * 3 * 32, device=_DEVICE) % 251)
+            .byte()
+            .view(2, 4, 3, 32)
+        )
+        hnd = nhd.transpose(1, 2).contiguous()
+        vectorized = hnd.view(2, 3, 4, 2, 16).transpose(2, 3).contiguous()
+        slots = [3, 4, 6]
+        expected = [
+            to_signed_int64(fold(bytes(nhd.view(8, 96)[slot].tolist())))
+            for slot in slots
+        ]
+        for layout, segments, stride in [
+            (nhd, 1, 96),
+            (hnd, 3, 32),
+            (vectorized, 6, 16),
+        ]:
+            source = RealKvSource(
+                tensor=layout.view(2, -1),
+                page_size=4,
+                token_stride_bytes=stride,
+                read_bytes_per_segment=stride,
+                num_segments=segments,
+                segment_stride_bytes=4 * stride,
+            )
+            pair = _make_default_buf_pair()
+            _run_write(
+                buf_pair=pair,
+                input_ids=[11, 12, 13],
+                positions=[0, 1, 2],
+                out_cache_loc=slots,
+                real_kv_sources_pair=((source,), clone_real_kv_sources((source,))),
+                real_kv_hash_mode=mode,
+            )
+            hashes = pair[0].view(torch.int64)[slots, consts.CANARY_FIELD_REAL_KV_HASH]
+            assert hashes.tolist() == expected, layout.shape
+
+    def test_a_slot_folds_its_bytes_of_each_segment_in_order(self) -> None:
+        """With 4 slots, 2 heads and 16 bytes per head,
+        token 1 of a page sits at bytes [16, 32) and [80, 96) of it. Its
+        fingerprint folds exactly those bytes, head 0 first."""
+        (source,) = make_real_kv_sources(
+            count=1,
+            page_size=4,
+            num_slots=8,
+            num_segments=2,
+            device=_DEVICE,
+            fill_strategy="random_bytes",
+        )
+        assert source.segment_stride_bytes == 64
+
+        _run_write(
+            buf_pair=self.buf_pair,
+            input_ids=[42],
+            positions=[0],
+            # Token 1 of page 1.
+            out_cache_loc=[5],
+            real_kv_sources_pair=((source,), clone_real_kv_sources((source,))),
+            real_kv_hash_mode=consts.RealKvHashMode.ALL,
+        )
+
+        page = bytes(source.tensor[1].tolist())
+        _, _, _, stored = read_slot_fields(canary_buf=self.buf_pair[0], slot_idx=5)
+        assert stored == to_signed_int64(_hand_fold_all(page[16:32] + page[80:96]))
+
     def test_multi_source_real_kv_fold_order_matters(self) -> None:
         """Two sources folded in reverse order yields a different real_kv_hash (fold is ordered)."""
         sources_a = make_real_kv_sources(
-            count=2, num_bytes_per_token=16, num_slots=8, device=_DEVICE
+            count=2, token_stride_bytes=16, num_slots=8, device=_DEVICE
         )
         sources_b = tuple(reversed(sources_a))
 
@@ -972,7 +1053,7 @@ class TestRealKvHash:
             launch_canary_write_kernel(
                 context=VerifyOrWriteContext(
                     canary_buf=buf,
-                    kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                    kernel_kind=CanaryLaunchTag.HEAD_FULL,
                     violation_ring=log.ring,
                     violation_write_index=log.write_index,
                     slot_run_counter=log.slot_run_counter,
@@ -1118,7 +1199,7 @@ class TestMisc:
         log = FakeViolationLog.allocate(capacity=2, device=_DEVICE)
         context = VerifyOrWriteContext(
             canary_buf=canary_buf,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             violation_ring=log.ring,
             violation_write_index=log.write_index,
             slot_run_counter=log.slot_run_counter,
@@ -1129,7 +1210,9 @@ class TestMisc:
         )
         module = _RecordingWriteModule()
 
-        with patch.object(write_module, "_jit_canary_write_module", lambda: module):
+        with patch.object(
+            write_module, "_jit_canary_write_module", lambda seal: module
+        ):
             launch_canary_write_kernel(
                 context=context,
                 plan=plan,
@@ -1204,6 +1287,287 @@ class TestPseudoMode:
             expected_input_positions=_int32_tensor([99, 99, 99]),
         )
         assert int(cuda_log.write_index[0].item()) == 0
+
+
+# One layer at page size 4: a 96-byte (page, token)-major entry keeps its label at
+# byte 48, a 320-byte (page, layer)-major page keeps its label rows from byte 192.
+_PLACEMENT_PAGE_SIZE = 4
+_PLACEMENT_NUM_PAGES = 6
+_PLACEMENTS = ("flat", "token_major", "paged_token_major", "layer_major")
+# Byte offsets in each arena of the labels of slots 3, 4 and 6.
+_LABEL_OFFSETS = {
+    "flat": (96, 128, 192),
+    "token_major": (336, 432, 624),
+    "paged_token_major": (336, 448, 640),
+    "layer_major": (288, 512, 576),
+}
+
+
+class TestSealPass:
+    """The head stamps a new row's identity; the tail seals it: it checks the
+    row still carries that identity, then stores only its fingerprint. Both
+    share one label row per slot."""
+
+    _IDS, _POS, _LOC = [11, 12, 13], [0, 1, 2], [3, 5, 9]
+
+    def _write(self, buf_pair, *, sources=None, seal=False):
+        return _run_write(
+            buf_pair=buf_pair,
+            input_ids=self._IDS,
+            positions=self._POS,
+            out_cache_loc=self._LOC,
+            real_kv_sources_pair=(
+                None if sources is None else (sources, clone_real_kv_sources(sources))
+            ),
+            real_kv_hash_mode=(
+                consts.RealKvHashMode.NONE
+                if sources is None
+                else consts.RealKvHashMode.ALL
+            ),
+            seal=seal,
+        )
+
+    def test_prefix_reuses_one_scratch_row_across_tiles(self) -> None:
+        # Fake PD rebuilds the prefix chain through the padding row. The last
+        # identity must survive, with no fingerprint from an earlier use.
+        pair = _make_default_buf_pair()
+        for buf in pair:
+            buf[0].fill_(0xFF)
+        n = 300
+        _run_write(
+            buf_pair=pair,
+            input_ids=list(range(100, 100 + n)),
+            positions=list(range(n)),
+            out_cache_loc=[consts.TOKEN_TO_KV_SLOT_PADDING] * n,
+        )
+        row = pair[0].view(torch.int64)[0]
+        assert int(row[consts.CANARY_FIELD_TOKEN]) == 100 + n - 1
+        assert int(row[consts.CANARY_FIELD_POSITION]) == n - 1
+        assert int(row[consts.CANARY_FIELD_REAL_KV_HASH]) == 0
+
+    def test_a_stamp_and_its_seal_leave_the_label_one_write_leaves(self) -> None:
+        sources = make_real_kv_sources(count=2, device=_DEVICE)
+        two_passes = _make_default_buf_pair()
+        self._write(two_passes)
+        cuda_log, _ = self._write(two_passes, sources=sources, seal=True)
+        assert int(cuda_log.write_index.item()) == 0
+        one_pass = _make_default_buf_pair()
+        self._write(one_pass, sources=sources)
+        assert torch.equal(two_passes[0], one_pass[0])
+
+    def test_a_seal_reports_a_row_overwritten_since_its_stamp(self) -> None:
+        """Another chain's head landing on a stamped row between the passes."""
+        buf_pair = _make_default_buf_pair()
+        self._write(buf_pair)
+        for buf in buf_pair:
+            buf.view(torch.int64)[5, consts.CANARY_FIELD_TOKEN] = 99
+        cuda_log, _ = self._write(
+            buf_pair, sources=make_real_kv_sources(count=1, device=_DEVICE), seal=True
+        )
+        assert int(cuda_log.write_index.item()) == 1
+        row = cuda_log.ring[0].tolist()
+        assert row[consts.VIOLATION_FIELD_SLOT_IDX] == 5
+        assert_only_bits_set(
+            row[consts.VIOLATION_FIELD_FAIL_REASON_BITS],
+            int(consts.FailReason.VERIFY_TOKEN_MISMATCH),
+        )
+
+    def test_the_head_checks_identity_not_an_unsealed_fingerprint(self) -> None:
+        buf_pair = _make_default_buf_pair()
+        self._write(buf_pair)
+        sources = make_real_kv_sources(count=1, device=_DEVICE)
+        plan_pair = make_verify_plan_pair(
+            slot_indices=self._LOC,
+            positions=self._POS,
+            prev_slot_indices=[-1, 3, 5],
+            device=_DEVICE,
+        )
+
+        def violations(check_fingerprint: bool) -> int:
+            cuda_log, _ = run_verify_diff(
+                buf_pair=buf_pair,
+                plan_pair=plan_pair,
+                real_kv_sources_pair=(sources, clone_real_kv_sources(sources)),
+                real_kv_hash_mode=consts.RealKvHashMode.ALL,
+                check_fingerprint=check_fingerprint,
+            )
+            return int(cuda_log.write_index.item())
+
+        assert violations(check_fingerprint=True) == len(self._LOC)
+        assert violations(check_fingerprint=False) == 0
+        for buf in buf_pair:
+            buf.view(torch.int64)[9, consts.CANARY_FIELD_POSITION] = 7
+        assert violations(check_fingerprint=False) == 1
+
+
+def _arena(placement: str) -> torch.Tensor:
+    num_slots = _PLACEMENT_NUM_PAGES * _PLACEMENT_PAGE_SIZE
+    shape = {
+        "flat": (num_slots, CANARY_SLOT_BYTES),
+        "token_major": (num_slots, 96),
+        "paged_token_major": (_PLACEMENT_NUM_PAGES, 400),
+        "layer_major": (_PLACEMENT_NUM_PAGES, 320),
+    }[placement]
+    return torch.zeros(shape, dtype=torch.uint8, device=_DEVICE)
+
+
+def _label_view(placement: str, arena: torch.Tensor) -> torch.Tensor:
+    if placement == "flat":
+        return arena
+    if placement == "token_major":
+        # Four trailing bytes belong to the entry. Only the label is int64 data.
+        return arena[:, 48:84]
+    if placement == "paged_token_major":
+        # Each 400-byte page holds four 96-byte entries and 16 trailing bytes.
+        entries = arena[:, :384].view(_PLACEMENT_NUM_PAGES, _PLACEMENT_PAGE_SIZE, 96)
+        return entries[:, :, 48 : 48 + CANARY_SLOT_BYTES]
+    return arena[:, 192:320].view(
+        _PLACEMENT_NUM_PAGES, _PLACEMENT_PAGE_SIZE, CANARY_SLOT_BYTES
+    )
+
+
+class TestLabelPlacement:
+    """A slot's label is found at its address in every placement of the label
+    rows: flat, a column of token entries, or a region of each page."""
+
+    @pytest.mark.parametrize(
+        "shape, strides",
+        [
+            pytest.param((4, 32), (16, 1), id="flat-rows"),
+            pytest.param((2, 2, 32), (64, 16, 1), id="within-page"),
+            pytest.param((2, 2, 32), (48, 32, 1), id="across-pages"),
+        ],
+    )
+    def test_rejects_overlapping_labels(self, shape, strides) -> None:
+        """Each slot must own all 32 bytes, including at a page boundary."""
+        arena = torch.zeros(128, dtype=torch.uint8, device=_DEVICE)
+        with pytest.raises(ValueError, match="overlap"):
+            as_label_rows(arena.as_strided(shape, strides))
+
+    @pytest.mark.parametrize(
+        "offset, strides", [(1, (64, 32, 1)), (0, (72, 36, 1)), (0, (68, 32, 1))]
+    )
+    def test_rejects_unaligned_label_fields(self, offset, strides):
+        arena = torch.empty(160, dtype=torch.uint8, device=_DEVICE)
+        with pytest.raises(ValueError, match="8-byte aligned"):
+            as_label_rows(arena.as_strided((2, 2, 32), strides, offset))
+
+    def _write_chain(
+        self, placement: str, sources: tuple[RealKvSource, ...] = ()
+    ) -> torch.Tensor:
+        arena = _arena(placement)
+        ref_arena = arena.clone()
+        cuda_log, ref_log = make_log_pair(device=_DEVICE)
+        plan_cuda, plan_ref = make_write_plan_pair(
+            write_offsets=[0, 3],
+            seed_slot_indices=[-1],
+            num_valid_reqs=1,
+            device=_DEVICE,
+        )
+        dummy_tokens, dummy_positions = dummy_pseudo_tensors(3)
+        _run_both_write(
+            cuda_canary_buf=_label_view(placement, arena),
+            ref_canary_buf=_label_view(placement, ref_arena),
+            plan_cuda=plan_cuda,
+            plan_ref=plan_ref,
+            input_ids=_int32_tensor([11, 12, 13]),
+            positions=_int32_tensor([0, 1, 2]),
+            out_cache_loc=_int32_tensor([3, 4, 6]),
+            enable_write_verify_inputs=False,
+            expected_input_tokens=dummy_tokens,
+            expected_input_positions=dummy_positions,
+            cuda_log=cuda_log,
+            ref_log=ref_log,
+            real_kv_sources_cuda=sources,
+            real_kv_sources_ref=sources,
+            real_kv_hash_mode=consts.RealKvHashMode.ALL
+            if sources
+            else consts.RealKvHashMode.NONE,
+        )
+        assert torch.equal(arena, ref_arena), "a byte outside the labels diverged"
+        return arena
+
+    def _verify(
+        self,
+        placement: str,
+        arena: torch.Tensor,
+        sources: tuple[RealKvSource, ...] = (),
+    ) -> FakeViolationLog:
+        cuda_log, ref_log = make_log_pair(device=_DEVICE)
+        plan_cuda, plan_ref = make_verify_plan_pair(
+            slot_indices=[3, 4, 6],
+            positions=[0, 1, 2],
+            prev_slot_indices=[-1, 3, 4],
+            device=_DEVICE,
+        )
+        _run_both_verify(
+            cuda_canary_buf=_label_view(placement, arena),
+            ref_canary_buf=_label_view(placement, arena.clone()),
+            plan_cuda=plan_cuda,
+            plan_ref=plan_ref,
+            cuda_log=cuda_log,
+            ref_log=ref_log,
+            real_kv_sources_cuda=sources,
+            real_kv_sources_ref=sources,
+            real_kv_hash_mode=consts.RealKvHashMode.ALL
+            if sources
+            else consts.RealKvHashMode.NONE,
+        )
+        return cuda_log
+
+    def test_paged_labels_with_segmented_kv(self) -> None:
+        """Label pages step by 320 bytes, KV pages by 160, and heads by 80."""
+        pages = torch.arange(2 * 160, device=_DEVICE).to(torch.uint8).view(2, 160)
+        sources = (
+            RealKvSource(
+                tensor=pages[:, :144],
+                page_size=4,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+                num_segments=2,
+                segment_stride_bytes=80,
+            ),
+        )
+        arena = self._write_chain("layer_major", sources)
+        # Slot 6 is token 2 of page 1. Its label starts at byte 576.
+        page = bytes(pages[1].tolist())
+        expected = _hand_fold_all(page[32:48] + page[112:128])
+        label = arena.view(-1)[576:608].view(torch.int64)
+        assert int(label[consts.CANARY_FIELD_REAL_KV_HASH]) == to_signed_int64(expected)
+        assert int(self._verify("layer_major", arena, sources).write_index[0]) == 0
+
+        pages[1, 112] ^= 1
+        log = self._verify("layer_major", arena, sources)
+        assert int(log.write_index[0]) == 1
+        assert int(log.ring[0, consts.VIOLATION_FIELD_SLOT_IDX]) == 6
+        assert_only_bits_set(
+            int(log.ring[0, consts.VIOLATION_FIELD_FAIL_REASON_BITS]),
+            consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH,
+        )
+
+    @pytest.mark.parametrize("placement", _PLACEMENTS)
+    def test_write_lands_at_the_label_address_only(self, placement: str) -> None:
+        arena = self._write_chain(placement)
+        rows = as_label_rows(_label_view(placement, arena))
+        assert rows.view(torch.int64).shape[-1] == CANARY_SLOT_BYTES // 8
+        arena_bytes = arena.view(-1)
+        written = torch.zeros_like(arena_bytes, dtype=torch.bool)
+        offsets = _LABEL_OFFSETS[placement]
+        for offset, token, position in zip(offsets, (11, 12, 13), (0, 1, 2)):
+            fields = arena_bytes[offset : offset + 16].view(torch.int64).tolist()
+            assert fields == [token, position]
+            written[offset : offset + CANARY_SLOT_BYTES] = True
+        assert not arena_bytes[~written].any(), "a write landed outside the labels"
+        assert int(self._verify(placement, arena).write_index[0]) == 0
+
+    @pytest.mark.parametrize("placement", _PLACEMENTS)
+    def test_a_corrupted_label_is_found_in_its_placement(self, placement: str) -> None:
+        arena = self._write_chain(placement)
+        # The token of slot 4 changes the chain hash slot 6 must carry.
+        arena.view(-1)[_LABEL_OFFSETS[placement][1]] ^= 1
+        log = self._verify(placement, arena)
+        assert int(log.write_index[0]) == 1
+        assert int(log.ring[0, consts.VIOLATION_FIELD_SLOT_IDX]) == 6
 
 
 if __name__ == "__main__":

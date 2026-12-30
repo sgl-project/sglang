@@ -11,7 +11,7 @@ import json
 import os
 from dataclasses import dataclass
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     component_base_name,
     is_dit_component_name,
     is_image_encoder_component_name,

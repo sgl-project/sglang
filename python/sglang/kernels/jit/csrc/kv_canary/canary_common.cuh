@@ -9,13 +9,16 @@ namespace sglang {
 
 namespace canary {
 
-// Device-side handle for one real-KV source.
+// Device-side handle for one real-KV source; RealKvSource in kv_canary/verify.py states the layout.
 struct RealKvSourceHandle {
-  const uint8_t* tensor;     // raw uint8 byte pointer to the source tensor
-  int32_t row_stride_bytes;  // tensor.stride(0) in bytes (may exceed page_size * num_bytes_per_token)
+  const uint8_t* tensor;      // raw uint8 byte pointer to the source tensor
+  int64_t page_stride_bytes;  // tensor.stride(0) in bytes: one row per page
+  // The five source parameters arrive as int32. Widen before multiplying offsets.
+  int32_t segment_stride_bytes;  // between a slot's segments within its row
   int32_t page_size;
-  int32_t num_bytes_per_token;
-  int32_t read_bytes;
+  int32_t token_stride_bytes;  // between consecutive slots of one segment
+  int32_t read_bytes_per_segment;
+  int32_t num_segments;
 };
 
 SGL_DEVICE uint64_t splitmix64(uint64_t x) {
@@ -31,34 +34,23 @@ SGL_DEVICE uint64_t splitmix64_mix3(uint64_t a, uint64_t b, uint64_t c) {
   return h;
 }
 
-// Read 16 aligned bytes from a source as two uint64 little-endian words, following the RealKvSource access
-// invariant. The invariant (from kv_canary/verify.py docstring) is:
-//
-//     tensor[slot_idx // page_size,
-//            (slot_idx % page_size) * num_bytes_per_token + byte_offset]
-//
-// row_stride_bytes is the dim-0 stride of the underlying tensor in bytes (which may exceed
-// page_size * num_bytes_per_token; the remaining bytes are skipped).
-SGL_DEVICE void real_kv_load_uint4(
-    const RealKvSourceHandle& src, int64_t slot_idx, int64_t byte_offset, uint64_t& word_lo, uint64_t& word_hi) {
-  const int64_t row = slot_idx / src.page_size;
-  const int64_t col_within_page = slot_idx % src.page_size;
-  const int64_t col = col_within_page * src.num_bytes_per_token + byte_offset;
-  const int64_t flat_index = row * static_cast<int64_t>(src.row_stride_bytes) + col;
-  const uint4 vec = *reinterpret_cast<const uint4*>(src.tensor + flat_index);
-  word_lo = static_cast<uint64_t>(vec.x) | (static_cast<uint64_t>(vec.y) << 32);
-  word_hi = static_cast<uint64_t>(vec.z) | (static_cast<uint64_t>(vec.w) << 32);
-}
-
+// Folds slot_idx's bytes in one source, 16 aligned bytes at a time as two little-endian words:
+// read_bytes_per_segment of each of its segments in order, or the first 16 bytes of its first segment in partial
+// mode. Matches _compute_real_kv_hash_scalar in kv_canary/verify_ref.py.
 SGL_DEVICE uint64_t real_kv_fold_one_source(const RealKvSourceHandle& src, int64_t slot_idx, RealKvHashMode mode) {
-  const int64_t effective_read_bytes = (mode == RealKvHashMode::kPartial) ? static_cast<int64_t>(16) : src.read_bytes;
+  const bool partial = mode == RealKvHashMode::kPartial;
+  const int32_t num_segments = partial ? 1 : src.num_segments;
+  const int64_t read_bytes = partial ? static_cast<int64_t>(16) : src.read_bytes_per_segment;
+  const uint8_t* slot_bytes = src.tensor + (slot_idx / src.page_size) * src.page_stride_bytes +
+                              (slot_idx % src.page_size) * static_cast<int64_t>(src.token_stride_bytes);
   uint64_t acc = 0ULL;
-  for (int64_t byte_offset = 0; byte_offset < effective_read_bytes; byte_offset += 16) {
-    uint64_t word_lo;
-    uint64_t word_hi;
-    real_kv_load_uint4(src, slot_idx, byte_offset, word_lo, word_hi);
-    acc = splitmix64(acc ^ word_lo);
-    acc = splitmix64(acc ^ word_hi);
+  for (int32_t segment = 0; segment < num_segments; ++segment) {
+    const uint8_t* segment_bytes = slot_bytes + static_cast<int64_t>(segment) * src.segment_stride_bytes;
+    for (int64_t byte_offset = 0; byte_offset < read_bytes; byte_offset += 16) {
+      const uint4 vec = *reinterpret_cast<const uint4*>(segment_bytes + byte_offset);
+      acc = splitmix64(acc ^ (static_cast<uint64_t>(vec.x) | (static_cast<uint64_t>(vec.y) << 32)));
+      acc = splitmix64(acc ^ (static_cast<uint64_t>(vec.z) | (static_cast<uint64_t>(vec.w) << 32)));
+    }
   }
   return acc;
 }
@@ -113,24 +105,39 @@ SGL_DEVICE void record_violation(const ViolationSink& sink, const ViolationRow& 
   }
 }
 
-SGL_DEVICE int64_t canary_load_field(const uint8_t* buf, int64_t slot_idx, int64_t slot_stride_bytes, int field) {
-  const int64_t* p = reinterpret_cast<const int64_t*>(buf + slot_idx * slot_stride_bytes);
-  return p[field];
+// Each label has the same fields. In token-major storage the stride includes
+// the rest of the token entry. Packed pages use a single stride across slots.
+struct LabelRows {
+  uint8_t* base;
+  int64_t page_size;
+  int64_t page_stride_bytes;
+  int64_t token_stride_bytes;
+  bool paged;
+};
+
+SGL_DEVICE int64_t* label_row(const LabelRows& rows, int64_t slot_idx) {
+  const int64_t offset = rows.paged ? (slot_idx / rows.page_size) * rows.page_stride_bytes +
+                                          (slot_idx % rows.page_size) * rows.token_stride_bytes
+                                    : slot_idx * rows.token_stride_bytes;
+  return reinterpret_cast<int64_t*>(rows.base + offset);
 }
 
-SGL_DEVICE void
-canary_store_field(uint8_t* buf, int64_t slot_idx, int64_t slot_stride_bytes, int field, int64_t value) {
-  int64_t* p = reinterpret_cast<int64_t*>(buf + slot_idx * slot_stride_bytes);
-  p[field] = value;
+SGL_DEVICE int64_t canary_load_field(const LabelRows& rows, int64_t slot_idx, int field) {
+  return label_row(rows, slot_idx)[field];
 }
 
-SGL_DEVICE uint64_t compute_slot_hash(const uint8_t* canary_buf, int64_t slot_stride_bytes, int64_t source_slot_idx) {
+SGL_DEVICE void canary_store_field(const LabelRows& rows, int64_t slot_idx, int field, int64_t value) {
+  label_row(rows, slot_idx)[field] = value;
+}
+
+SGL_DEVICE uint64_t compute_slot_hash(const LabelRows& rows, int64_t source_slot_idx) {
   if (source_slot_idx < 0) {
     return splitmix64(kCanaryChainAnchor);
   }
-  const int64_t token = canary_load_field(canary_buf, source_slot_idx, slot_stride_bytes, kCanaryFieldToken);
-  const int64_t position = canary_load_field(canary_buf, source_slot_idx, slot_stride_bytes, kCanaryFieldPosition);
-  const int64_t prev_hash = canary_load_field(canary_buf, source_slot_idx, slot_stride_bytes, kCanaryFieldPrevHash);
+  const int64_t* row = label_row(rows, source_slot_idx);
+  const int64_t token = row[kCanaryFieldToken];
+  const int64_t position = row[kCanaryFieldPosition];
+  const int64_t prev_hash = row[kCanaryFieldPrevHash];
   return splitmix64_mix3(
       static_cast<uint64_t>(prev_hash), static_cast<uint64_t>(token), static_cast<uint64_t>(position));
 }
