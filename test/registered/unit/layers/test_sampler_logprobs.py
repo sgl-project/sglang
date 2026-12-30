@@ -10,7 +10,8 @@ from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
 from sglang.srt.layers.sampler import Sampler
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.layers.sampling_renorm import request_top_p_renorm
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -453,6 +454,22 @@ class TestSamplerLogprobs(unittest.TestCase):
                     atol=1e-5,
                 )
                 self.assertIsNone(out.sampling_mask_output.support_logprobs)
+
+    def test_captured_top_p_one_row_keeps_the_tail_the_kernel_drops(self):
+        def renorm_without_the_last_token(probs, top_ps):
+            return probs * torch.tensor([1.0, 1.0, 0.0])
+
+        info = mock.Mock(
+            spec=SamplingBatchInfo,
+            sampling_mask_batch_indices=torch.arange(2),
+            request_filtered_rows=None,
+        )
+        probs = torch.tensor([[0.6, 0.3, 0.1]] * 2)
+        filtered = request_top_p_renorm(
+            probs, torch.tensor([0.9, 1.0]), info, renorm_without_the_last_token
+        )
+        self.assertEqual(filtered[0, 2], 0)
+        self.assertTrue(torch.equal(filtered[1], probs[1]))
 
 
 if __name__ == "__main__":
