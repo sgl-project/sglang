@@ -20,6 +20,7 @@ from sglang.kernels.ops.kv_canary.verify import (
 from sglang.kernels.ops.kv_canary.write import (
     launch_canary_write_kernel,
 )
+from sglang.srt.utils import get_device, get_device_module
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.kv_canary._canary_helpers import (
     FakeViolationLog,
@@ -55,7 +56,7 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
-_DEVICE = torch.device("cuda")
+_DEVICE = torch.device(get_device())
 
 
 def _int32_tensor(values: list[int]) -> torch.Tensor:
@@ -273,7 +274,7 @@ class TestSeedSlot:
             plan=verify_plan,
             check_verify_expected_token=True,
         )
-        torch.cuda.synchronize()
+        get_device_module().synchronize()
         assert int(verify_log.write_index[0].item()) == 0
 
     def test_seed_slot_resume_5_step_hardcoded(self) -> None:
@@ -568,7 +569,7 @@ class TestMockMode:
             plan=verify_plan,
             check_verify_expected_token=True,
         )
-        torch.cuda.synchronize()
+        get_device_module().synchronize()
         assert int(verify_log.write_index[0].item()) == 0
 
     @pytest.mark.parametrize("bit_to_trigger", ["MOCK_TOKEN", "MOCK_POSITION"])
@@ -955,8 +956,9 @@ class TestRealKvHash:
 
     def test_multi_source_real_kv_fold_order_matters(self) -> None:
         """Two sources folded in reverse order yields a different real_kv_hash (fold is ordered)."""
+        # One row per canary slot, as in serving; the XPU op rejects a pool smaller than the canary buffer.
         sources_a = make_real_kv_sources(
-            count=2, num_bytes_per_token=16, num_slots=8, device=_DEVICE
+            count=2, num_bytes_per_token=16, num_slots=16, device=_DEVICE
         )
         sources_b = tuple(reversed(sources_a))
 
@@ -989,7 +991,7 @@ class TestRealKvHash:
                 expected_input_tokens=None,
                 expected_input_positions=None,
             )
-            torch.cuda.synchronize()
+            get_device_module().synchronize()
             return read_slot_fields(canary_buf=buf, slot_idx=2)
 
         fields_a = _run_with(sources_a)
@@ -1101,6 +1103,10 @@ class TestMisc:
         assert int(cuda_log.write_index[0].item()) == 0
         assert int(ref_log.write_index[0].item()) == 0
 
+    @pytest.mark.skipif(
+        _DEVICE.type != "cuda",
+        reason="patches the CUDA JIT module, which other devices never load",
+    )
     def test_disabled_assert_inputs_passes_none_to_cuda(self) -> None:
         """Disabled input assertions pass None instead of dummy tensors."""
         canary_buf = torch.zeros(
