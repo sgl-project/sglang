@@ -11,9 +11,10 @@ use dynamo_parsers::{
     try_tool_call_parse_aggregate_finalize,
 };
 use dynamo_protocols::types::{
-    ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk, ChatCompletionRequestMessage,
-    ChatCompletionTool, ChatCompletionToolChoiceOption, CreateChatCompletionStreamResponse,
-    FinishReason, FunctionCallStream, FunctionObject, FunctionType,
+    ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
+    ChatCompletionRequestMessage, ChatCompletionTool, ChatCompletionToolChoiceOption,
+    CreateChatCompletionStreamResponse, FinishReason, FunctionCallStream, FunctionObject,
+    FunctionType,
 };
 use futures::{Stream, StreamExt};
 use serde_json::Value;
@@ -212,6 +213,115 @@ fn tool_values(tools: Option<&[ToolDefinition]>) -> Vec<Value> {
         .collect()
 }
 
+// Split a mixed delta without repeating the role, logprobs or terminal metadata.
+fn take_delta(
+    template: &Annotated<CreateChatCompletionStreamResponse>,
+    previous: &[ChatChoiceStream],
+    choice: &mut ChatChoiceStream,
+) -> Annotated<CreateChatCompletionStreamResponse> {
+    let mut frame = template.clone();
+    let data = frame.data.as_mut().unwrap();
+    data.usage = None;
+    data.choices.extend_from_slice(previous);
+    data.choices.push(ChatChoiceStream {
+        index: choice.index,
+        token_ids: choice.token_ids.take(),
+        logprobs: choice.logprobs.take(),
+        delta: std::mem::replace(&mut choice.delta, super::chat_delta(None, None, None, None)),
+        finish_reason: None,
+    });
+    frame
+}
+
+// Dynamo reads `;` between Llama objects only while they share a buffer. Once
+// it emits the first object, the next one needs its own opening marker.
+#[derive(Default)]
+struct LlamaFraming {
+    active: bool,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    after_call: bool,
+}
+
+impl LlamaFraming {
+    fn frame(&mut self, text: &mut String) -> Option<String> {
+        const OPEN: &str = "<|python_tag|>";
+        let mut pos = 0;
+        while pos < text.len() {
+            if !self.active {
+                pos += text[pos..].find(OPEN)? + OPEN.len();
+                self.active = true;
+                continue;
+            }
+            let byte = text.as_bytes()[pos];
+            if self.quoted {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.quoted = false;
+                }
+            } else if self.after_call {
+                if byte == b';' {
+                    text.replace_range(pos..=pos, OPEN);
+                    pos += OPEN.len();
+                    self.after_call = false;
+                    continue;
+                }
+                if !byte.is_ascii_whitespace() {
+                    self.active = false;
+                    self.after_call = false;
+                    if pos > 0 {
+                        return Some(text.split_off(pos));
+                    }
+                    continue;
+                }
+            } else {
+                match byte {
+                    b'"' => self.quoted = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' if self.depth > 0 => {
+                        self.depth -= 1;
+                        self.after_call = self.depth == 0;
+                    }
+                    _ => {}
+                }
+            }
+            pos += 1;
+        }
+        None
+    }
+}
+
+fn frame_llama(stream: ChunkStream) -> ChunkStream {
+    Box::pin(async_stream::stream! {
+        let mut states = HashMap::<u32, LlamaFraming>::new();
+        let mut stream = stream;
+        while let Some(mut item) = stream.next().await {
+            if let Some(data) = item.data.as_mut() {
+                let mut choices = std::mem::take(&mut data.choices);
+                let mut sent = 0;
+                for index in 0..choices.len() {
+                    let (previous, rest) = choices.split_at_mut(index);
+                    let choice = &mut rest[0];
+                    let state = states.entry(choice.index).or_default();
+                    while let Some(ChatCompletionMessageContent::Text(text)) = &mut choice.delta.content {
+                        let Some(tail) = state.frame(text) else { break };
+                        yield take_delta(&item, &previous[sent..], choice);
+                        sent = index;
+                        choice.delta.content = Some(ChatCompletionMessageContent::Text(tail));
+                    }
+                }
+                choices.drain(..sent);
+                item.data.as_mut().unwrap().choices = choices;
+            }
+            yield item;
+        }
+    })
+}
+
 /// Parse tool calls out of OpenAI stream chunks: SGLang's port for the names
 /// `models/` lists, else Dynamo's jail.
 pub fn tool_call_stream<S>(
@@ -227,6 +337,12 @@ where
     let tool_values = tool_values(tools.as_deref());
     let Some(_) = tool_detector(parser, &tool_values) else {
         let parser = dynamo_tool_parser_name(parser).to_owned();
+        let stream: ChunkStream = Box::pin(stream);
+        let stream = if parser == "llama3_json" {
+            frame_llama(stream)
+        } else {
+            stream
+        };
         return Box::pin(apply_tool_calling_jail(
             Some(parser),
             tool_choice,
@@ -241,7 +357,15 @@ where
         let mut called = HashSet::new();
         futures::pin_mut!(stream);
         while let Some(mut item) = stream.next().await {
-            for choice in item.data.iter_mut().flat_map(|chunk| chunk.choices.iter_mut()) {
+            let Some(response) = item.data.as_mut() else {
+                yield item;
+                continue;
+            };
+            let mut choices = std::mem::take(&mut response.choices);
+            let mut sent = 0;
+            for index in 0..choices.len() {
+                let (previous, rest) = choices.split_at_mut(index);
+                let choice = &mut rest[0];
                 let detector = detectors
                     .entry(choice.index)
                     .or_insert_with(|| tool_detector(&parser, &tool_values).expect("checked"));
@@ -249,31 +373,45 @@ where
                     Some(ChatCompletionMessageContent::Text(text)) => text,
                     _ => String::new(),
                 };
-                let (normal, calls) = detector.parse_stream(&text, choice.finish_reason.is_some());
-                choice.delta.content =
-                    (!normal.is_empty()).then_some(ChatCompletionMessageContent::Text(normal));
-                if !calls.is_empty() {
-                    called.insert(choice.index);
-                    // Python streams an id and name only for a non-empty name.
-                    let calls = calls.into_iter().map(|call| {
-                        let named = !call.name.is_empty();
-                        ChatCompletionMessageToolCallChunk {
-                            index: call.tool_index as u32,
-                            id: named.then(tool_call_id),
-                            r#type: Some(FunctionType::Function),
-                            function: Some(FunctionCallStream {
-                                name: named.then_some(call.name),
-                                arguments: Some(call.parameters),
-                            }),
-                            custom: None,
+                let mut segments = detector
+                    .parse_stream(&text, choice.finish_reason.is_some())
+                    .into_iter()
+                    .peekable();
+                while let Some((normal, calls)) = segments.next() {
+                    choice.delta.content = (!normal.is_empty())
+                        .then_some(ChatCompletionMessageContent::Text(normal));
+                    if !calls.is_empty() {
+                        if choice.delta.content.is_some() {
+                            yield take_delta(&item, &previous[sent..], choice);
+                            sent = index;
                         }
-                    });
-                    choice.delta.tool_calls = Some(calls.collect());
+                        called.insert(choice.index);
+                        let calls = calls.into_iter().map(|call| {
+                            let named = !call.name.is_empty();
+                            ChatCompletionMessageToolCallChunk {
+                                index: call.tool_index as u32,
+                                id: named.then(tool_call_id),
+                                r#type: Some(FunctionType::Function),
+                                function: Some(FunctionCallStream {
+                                    name: named.then_some(call.name),
+                                    arguments: Some(call.parameters),
+                                }),
+                                custom: None,
+                            }
+                        });
+                        choice.delta.tool_calls = Some(calls.collect());
+                    }
+                    if segments.peek().is_some() {
+                        yield take_delta(&item, &previous[sent..], choice);
+                        sent = index;
+                    }
                 }
                 if choice.finish_reason == Some(FinishReason::Stop) && called.contains(&choice.index) {
                     choice.finish_reason = Some(FinishReason::ToolCalls);
                 }
             }
+            choices.drain(..sent);
+            item.data.as_mut().unwrap().choices = choices;
             yield item;
         }
     })

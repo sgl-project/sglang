@@ -104,7 +104,8 @@ impl Qwen3CoderDetector {
     }
 
     /// `parse_streaming_increment`.
-    fn parse_streaming_increment(&mut self, new_text: &str) -> Parsed {
+    fn parse_streaming_increment(&mut self, new_text: &str) -> Vec<Parsed> {
+        let mut segments = Vec::new();
         self.buffer.push_str(new_text);
         let mut calls = Vec::new();
         let mut normal = String::new();
@@ -199,12 +200,16 @@ impl Qwen3CoderDetector {
                 None => slice.len(),
             };
             if !self.is_inside_tool_call {
+                if !calls.is_empty() {
+                    segments.push((std::mem::take(&mut normal), std::mem::take(&mut calls)));
+                }
                 normal.push_str(&slice[..consumed]);
             }
             pos += consumed;
         }
         self.buffer.drain(..pos);
-        (normal, calls)
+        segments.push((normal, calls));
+        segments
     }
 }
 
@@ -221,11 +226,10 @@ impl ToolDetector for Qwen3CoderDetector {
     }
 
     /// The base `finish` flushes nothing.
-    fn parse_stream(&mut self, text: &str, _flush: bool) -> Parsed {
+    fn parse_stream(&mut self, text: &str, _flush: bool) -> Vec<Parsed> {
         self.parse_streaming_increment(text)
     }
 }
-
 /// `tool_call_parameter_regex`'s matches:
 /// `<parameter=(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)`.
 fn parameter_matches(text: &str) -> Vec<&str> {
