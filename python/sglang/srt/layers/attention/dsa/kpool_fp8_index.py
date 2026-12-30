@@ -2039,15 +2039,18 @@ def _kpool_layernorm_write_sm103_kernel(
 ):
     # Each CTA owns all four rows of a logical group, including a partial
     # group, and publishes the normalized keys directly to the tail ring.
+    # Y selects one request. Its six keys map to two or three
+    # four-slot groups, at most two of which can close.
     p = tl.program_id(0)
-    start = tl.load(write_start)
-    first = tl.load(tail_start)
-    req_base = tl.load(req_ids) * 10
+    batch = tl.program_id(1)
+    start = tl.load(write_start + batch)
+    first = tl.load(tail_start + batch)
+    req_base = tl.load(req_ids + batch) * 10
     if HAS_EFFECTIVE_N:
-        count = tl.load(effective_n).to(tl.int32)
+        count = tl.load(effective_n + batch).to(tl.int32)
     else:
         count = 6
-    if tl.load(out_cache_loc) == 0:
+    if tl.load(out_cache_loc + 6 * batch) == 0:
         return
     base = first + p * 4
     if base >= start + 6:
@@ -2060,7 +2063,7 @@ def _kpool_layernorm_write_sm103_kernel(
     write = fresh & (logical < start + 6)
     # At most three old ring rows are live. The six new ones are disjoint
     # from them modulo ten. Future lanes read a valid key and never store.
-    src = tl.minimum(tl.maximum(logical - start, 0), 5)
+    src = 6 * batch + tl.minimum(tl.maximum(logical - start, 0), 5)
     ring = (req_base + logical % 10) * 128
     kp = tl.where(fresh, key + src * KEY_STRIDE, tail_k + ring)
     sp = tl.where(fresh, score + src * SCORE_STRIDE, tail_score + ring)
@@ -2077,7 +2080,7 @@ def _kpool_layernorm_write_sm103_kernel(
 
     if p >= (start % 4 + count) // 4:
         return
-    loc = tl.load(write_loc + p)
+    loc = tl.load(write_loc + 2 * batch + p)
     keys = _kpool_four_slots(tl.where(fresh[:, None], normed, k))
     scores = _kpool_four_slots(s.to(tl.float32) + bias)
     m = tl.full((128,), -float("inf"), tl.float32)
@@ -2137,6 +2140,7 @@ def _kpool_norm_layout_supported(key, score, tail_k, tail_score, norm):
     )
 
 
+_TP4_BATCH_LN = os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
 _H26_KPOOL_PAR = os.environ.get("SGLANG_OPT_DSA_KPOOL_WRITE_PER_POOL", "0").strip() not in ("", "0")
 # SGLANG_OPT_DSA_TOPK_PADDED_PAGE_TABLE=1: the paged k-pool top-k (verify / draft extend) also emits the padded
 # sparse-MLA page table + lengths, so the backend skips pad_trtllm_nope_sparse_page_table.
@@ -2202,7 +2206,7 @@ def kpool_write_tail_and_maybe_compress(
         if (
             par
             and _is_cuda
-            and bs == 1
+            and (bs == 1 or (_TP4_BATCH_LN and 2 <= bs <= 5))
             and num_draft_tokens == 6
             and pool.index_kpool == 4
             and pool.tail_extra_slots == 6
@@ -2222,7 +2226,7 @@ def kpool_write_tail_and_maybe_compress(
             and torch.cuda.get_device_capability(key.device) == (10, 3)
             and _kpool_norm_layout_supported(key, score, tail_k, tail_score, deferred_k_norm)
         ):
-            _kpool_layernorm_write_sm103_kernel[(3,)](
+            _kpool_layernorm_write_sm103_kernel[(3, bs)](
                 key,
                 score,
                 tail_k,

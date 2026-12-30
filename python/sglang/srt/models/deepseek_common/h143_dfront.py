@@ -29,6 +29,10 @@ ENABLED = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT", "0").strip() not i
 _CFG = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT_CONFIG", "")  # "ncta_a,g,trig_a,trig_b,poll_ns,clu"
 
 
+# 1 = replace M1 as well, 2 = only process M2-M4. Keep M1 independent.
+_MMA = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_FRONT_MMA", "0")
+
+
 def _cfg():
     vals = [128, 8, 1, 0, 0, 1]
     if _CFG:
@@ -93,7 +97,7 @@ def _static_ok(attn, decoder) -> bool:
         return False
 
 
-def _kv_target(attn, forward_batch):
+def _kv_target(attn, forward_batch, rows=1):
     """(pool row buffer [N, 1, 512] uint8, out_cache_loc) where the stock write is MLATokenToKVPool's plain path:
     .to(e4m3) + set_mla_kv_buffer_dcp_sharded_triton at DCP size 1 (row loc, reserved slot 0 skipped); else None."""
     try:
@@ -123,7 +127,7 @@ def _kv_target(attn, forward_batch):
         if getattr(pool, "requires_physical_write_loc", False) and not forward_batch.out_cache_loc_is_physical:
             return None
         loc = forward_batch.out_cache_loc
-        if loc is None or loc.numel() != 1 or loc.dtype not in (torch.int64, torch.int32) or not loc.is_contiguous():
+        if loc is None or loc.numel() != rows or loc.dtype not in (torch.int64, torch.int32) or not loc.is_contiguous():
             return None
         return buf, loc
     except Exception as e:  # noqa
@@ -131,11 +135,49 @@ def _kv_target(attn, forward_batch):
         return None
 
 
+class _MmaState:
+    def __init__(self, attn, decoder):
+        from sglang.srt.models.deepseek_common.h143_mma import Front
+
+        self.df = Front(
+            decoder.input_layernorm.weight.data,
+            attn.fused_qkv_a_proj_with_mqa.weight.data,
+            attn.q_a_layernorm.weight.data,
+            attn.kv_a_layernorm.weight.data,
+            attn.q_b_proj.weight.data,
+            attn.w_kc,
+            float(decoder.input_layernorm.variance_epsilon),
+            float(attn.q_a_layernorm.variance_epsilon),
+            float(attn.kv_a_layernorm.variance_epsilon),
+            early_b=bool(_cfg()[3]),
+        )
+        self.nh = 16
+        dev = attn.w_kc.device
+        self.qout = torch.empty(4, 16, 512, dtype=torch.uint8, device=dev)
+        self.qnope = torch.empty(4, 16, 256, dtype=torch.bfloat16, device=dev)
+        self.kvn = torch.empty(4, 1, 512, dtype=torch.bfloat16, device=dev)
+
+
+def _mma_eligible(attn, decoder, x, buf):
+    if attn.num_local_heads != 16 or not x.is_cuda or x.data_ptr() % 16 or buf.data_ptr() % 16:
+        return False
+    if torch.cuda.get_device_capability(x.device) != (10, 3):
+        return False
+    for norm, width in ((decoder.input_layernorm, 4096), (attn.q_a_layernorm, 1536),
+                        (attn.kv_a_layernorm, 512)):
+        w = norm.weight
+        if (w is None or w.shape != (width,) or w.device != x.device
+                or w.dtype != torch.bfloat16 or w.data_ptr() % 16):
+            return False
+    return True
+
+
 def decide(decoder, hidden_states, forward_batch, prev_topk_indices) -> bool:
     """Called by the decoder layer before its attention boundary; sets attn._h143_on."""
     attn = decoder.self_attn
     attn._h143_on = False
     attn._h143_byp = False
+    attn._h143_mma = False
     if not ENABLED or not getattr(decoder, "is_nextn", False):
         return False
     ok = getattr(attn, "_h143_static", None)
@@ -151,7 +193,7 @@ def decide(decoder, hidden_states, forward_batch, prev_topk_indices) -> bool:
     fm = forward_batch.forward_mode
     if not fm.is_decode_or_idle() or not get_is_capture_mode():
         return False
-    if hidden_states.dim() != 2 or hidden_states.shape != (1, 4096) or hidden_states.dtype != torch.bfloat16:
+    if hidden_states.dim() != 2 or hidden_states.shape[1] != 4096 or hidden_states.dtype != torch.bfloat16:
         return False
     if not hidden_states.is_contiguous():
         return False
@@ -170,7 +212,23 @@ def decide(decoder, hidden_states, forward_batch, prev_topk_indices) -> bool:
     except Exception as e:  # noqa
         logger.warning("H143 DFRONT runtime check failed: %s", e)
         return False
-    if _kv_target(attn, forward_batch) is None:
+    rows = hidden_states.shape[0]
+    use_mma = _MMA == "1" or (_MMA == "2" and rows > 1)
+    if rows != 1 and not (use_mma and 2 <= rows <= 4):
+        return False
+    target = _kv_target(attn, forward_batch, rows)
+    if target is None:
+        return False
+    if use_mma and _mma_eligible(attn, decoder, hidden_states, target[0]):
+        if getattr(attn, "_h143_mma_state", None) is None:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            attn._h143_mma_state = _MmaState(attn, decoder)
+            logger.info("H143 MMA draft attention enabled for SM103 TP4, first batch %d", rows)
+        _install_norm_bypass(decoder)
+        attn._h143_mma = attn._h143_on = True
+        return True
+    if rows != 1:
         return False
     st = getattr(attn, "_h143_state", None)
     if st is None:
@@ -203,8 +261,10 @@ def _install_norm_bypass(decoder):
 
 def front_a(attn, hidden_states) -> torch.Tensor:
     """prepare_qkv_latent replacement: the raw layer input in, the [1, 2048] latent out (FA)."""
-    st = attn._h143_state
     byp = bool(getattr(attn, "_h143_byp", False))
+    if attn._h143_mma:
+        return attn._h143_mma_state.df.front_a(hidden_states, byp)
+    st = attn._h143_state
     if st.byp_seen is None or st.byp_seen != byp:
         st.byp_seen = byp
         logger.info("H143 DFRONT: input norm %s", "folded into FA" if byp else "stock (FA takes the normed input)")
@@ -217,6 +277,18 @@ def qprep(attn, latent, forward_batch, prev_topk_indices):
     (q_nope, q_pe, k_pe, k_nope, q_nope_out_alt, topk_indices, latent_cache)."""
     from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
+    if attn._h143_mma:
+        st = attn._h143_mma_state
+        m = latent.shape[0]
+        buf, loc = _kv_target(attn, forward_batch, m)
+        st.df.qprep(st.qout, buf, loc, st.qnope, st.kvn)
+        q_nope, q_pe = st.qnope[:m].split([256, 0], dim=-1)
+        cache = latent[:, 1536:]
+        k_pe = cache[:, 512:].unsqueeze(1)
+        attn._kv_cache_saved_early = True
+        topk = maybe_capture_indexer_topk(attn.layer_id, prev_topk_indices)
+        return (q_nope, q_pe, k_pe, st.kvn[:m],
+                st.qout[:m].view(torch.float8_e4m3fn), topk, cache)
     st = attn._h143_state
     buf, loc = _kv_target(attn, forward_batch)
     st.df.qprep(st.qout, buf, loc, 512, qnope_out=st.qnope, kvn_out=st.kvn)

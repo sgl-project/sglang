@@ -40,6 +40,9 @@ SHARED_DRAFT_PREFIX = _on("SGLANG_OPT_DSA_DRAFT_SHARED_PREFIX")
 DIAG = _on("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_DIAG")
 STAGES = os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_STAGES", "decode,verify,extend").split(",")
 PAGE_CTAS = int(os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_PAGE_CTAS", "592"))
+# One request, one backend, GLM KPool 4 and MTP5. Zero keeps the general kernel.
+B1_STAGE = _on("SGLANG_OPT_DSA_B1_STAGE")
+BATCH_STAGE = _on("SGLANG_OPT_DSA_BATCH_STAGE")
 
 MODE_DECODE, MODE_VERIFY, MODE_EXTEND = 0, 1, 2
 _MODE_NAME = {MODE_DECODE: "decode", MODE_VERIFY: "verify", MODE_EXTEND: "extend"}
@@ -49,7 +52,7 @@ _G = [
     "mode", "bs", "nb", "next_n", "rows", "max_len", "topk", "kpool", "pps", "ips", "num_sms", "split_main",
     "split_pool", "seq_add", "seq_ptr", "seq_is64", "seq_stride", "req_ptr", "req_is64", "req_stride", "r2t_ptr",
     "r2t_s0", "r2t_s1", "acc_ptr", "acc_is64", "acc_stride", "kp_on", "kp_max_closed", "kp_has_per_q",
-    "kp_rpt_cols", "page_ctas",
+    "kp_rpt_cols", "page_ctas", "b1_stage",
 ]
 _D = [
     "cache", "cu", "pt1", "pt1_s0", "rpt", "rpt_s0", "dsa", "dsa_cu", "sexp", "sched", "ctx", "ctx_s0", "ctx_s1",
@@ -302,7 +305,7 @@ def _metadata_dsts(backend, md, mode: int, bs: int, n: int) -> Tuple[Optional[st
             if t.dtype != torch.int32 or not t.is_contiguous() or t.shape != sched.shape:
                 return "pooled schedule layout", {}
             d["psched"] = (t, t.numel())
-    if mode in (MODE_DECODE, MODE_VERIFY) and md.pooled_real_page_table is not None:
+    if md.pooled_real_page_table is not None:
         t = md.pooled_real_page_table
         if t.dtype != torch.int32 or t.stride(1) != 1 or t.shape[0] < rows:
             return "pooled real page table layout", {}
@@ -443,7 +446,7 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
         r2t_s0=b0.req_to_token.stride(0), r2t_s1=b0.req_to_token.stride(1), kp_on=int(plan0 is not None),
         kp_max_closed=plan0.write_loc.shape[1] if plan0 is not None else 0,
         kp_has_per_q=int(plan0 is not None and plan0.pool_seqlens_per_q is not None), kp_rpt_cols=rpt_cols,
-        page_ctas=PAGE_CTAS,
+        page_ctas=PAGE_CTAS, b1_stage=int(B1_STAGE) | (int(BATCH_STAGE) << 1),
     )
     g["seq_ptr"], g["seq_is64"], g["seq_stride"] = _int_vec(seq_lens)
     g["req_ptr"], g["req_is64"], g["req_stride"] = _int_vec(req_pool_indices)

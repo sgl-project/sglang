@@ -1147,6 +1147,9 @@ class DeepseekV2MoE(nn.Module):
             and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get()
             and self._prepare_nextn_bf16_tp4()
         )
+        self._nextn_max_rows = (
+            4 if os.environ.get("SGLANG_OPT_NEXTN_TP4_BATCH") == "1" else 1
+        )
 
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
@@ -1208,7 +1211,7 @@ class DeepseekV2MoE(nn.Module):
         from sglang.kernels.ops.moe.nextn_bf16 import prepare_nextn_bf16
 
         prepare_nextn_bf16()
-        logger.info("Prepared GLM-5.3-Flash TP4 BF16 single-row draft MoE")
+        logger.info("Prepared GLM-5.3-Flash TP4 BF16 draft MoE")
         return True
 
     def _nextn_bf16_forward(self, x, allocator):
@@ -1239,7 +1242,10 @@ class DeepseekV2MoE(nn.Module):
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
         )
-        logger.info_once("Running NextN TP4 BF16 MoE with deferred terminal reduction")
+        logger.info_once(
+            "Running NextN TP4 BF16 MoE with deferred terminal reduction, "
+            f"rows={x.shape[0]}"
+        )
         rows, weights, indices, shared = op(x, logits)
         raw = FlashInferTrtllmDeferredFinalizeOutput(
             gemm2_out=rows,
@@ -1250,7 +1256,7 @@ class DeepseekV2MoE(nn.Module):
         return MoeDeferredFinalize.from_flashinfer(
             raw,
             gated_shared_output=shared,
-            m=1,
+            m=x.shape[0],
             reduce=sum_post_experts_output,
         )
 
@@ -1320,7 +1326,9 @@ class DeepseekV2MoE(nn.Module):
             self._nextn_bf16_tp4
             and not (skip_shared_experts or return_moe_output or leave_output_sum)
             and isinstance(hidden_states, torch.Tensor)
-            and hidden_states.shape == (1, 4096)
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 4096
+            and 1 <= hidden_states.shape[0] <= self._nextn_max_rows
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_cuda
             and hidden_states.is_contiguous()

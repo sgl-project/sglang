@@ -93,7 +93,7 @@ struct Params {
   uint64_t seed;
 };
 
-// Finalize one short request in the last arriving sampler cluster. The
+// Finalize one short request per warp in the last arriving sampler CTA. The
 // counters are device-global; no cluster waits for another to be resident.
 struct ChainFinish {
   const int64_t* draft;
@@ -102,8 +102,8 @@ struct ChainFinish {
   const int64_t* sibling;
   const int64_t* force_length;
   const int64_t* seq_len;
-  int32_t* out32;  // predict[n], accept_index[n], length, bonus, correct
-  int64_t* out64;  // ids[n], last, track, select, new_seq_len
+  int32_t* out32;  // predict[rows], accept_index[rows], length[bs], bonus[bs], correct[bs]
+  int64_t* out64;  // ids[rows], last[bs], track[bs], select[bs], new_seq_len[bs]
   int32_t interval;
 };
 
@@ -111,16 +111,22 @@ template <bool kArgmax>
 SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
   using namespace device;
   const int n = static_cast<int>(p.num_draft);
-  const int lane = static_cast<int>(threadIdx.x);
+  const int lane = threadIdx.x % 32;
+  const int b = threadIdx.x / 32;
+  const int rows = gridDim.y;
+  const int bs = rows / n;
+  const int base = b * n;
+  const int row = base + lane;
   constexpr auto mask = warp::kFullMask;
   // One lane per row. Read the samples only after acquiring the counter.
   const bool valid = lane < n;
-  const int sample = valid ? reinterpret_cast<volatile int32_t*>(p.tokens)[lane] : 0;
-  const int argmax = kArgmax && valid ? reinterpret_cast<volatile int32_t*>(p.argmax)[lane] : 0;
-  const int draft = valid ? static_cast<int>(t.draft[lane]) : 0;
-  const int idx = valid ? static_cast<int>(t.index[lane]) : -1;
-  const int next = valid ? static_cast<int>(t.next[lane]) : -1;
-  const int sib = valid ? static_cast<int>(t.sibling[lane]) : -1;
+  const int sample = valid ? reinterpret_cast<volatile int32_t*>(p.tokens)[row] : 0;
+  const int argmax = kArgmax && valid ? reinterpret_cast<volatile int32_t*>(p.argmax)[row] : 0;
+  const int draft = valid ? static_cast<int>(t.draft[row]) : 0;
+  // Only retrieve_index is global. Keep the warp shuffle indices local.
+  const int idx = valid ? static_cast<int>(t.index[row]) - base : -1;
+  const int next = valid ? static_cast<int>(t.next[row]) : -1;
+  const int sib = valid ? static_cast<int>(t.sibling[row]) : -1;
   const int first = __shfl_sync(mask, idx, 0);
   const int successor = __shfl_down_sync(mask, draft, 1);
   int pred, accepted, length;
@@ -168,43 +174,45 @@ SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
   }
   const int last = __shfl_sync(mask, accepted, length - 1);
   const int bonus = __shfl_sync(mask, pred, last);
-  const int seq_len = static_cast<int>(t.seq_len[0]);
+  const int seq_len = static_cast<int>(t.seq_len[b]);
   const int post = seq_len + length;
   const int interval = t.interval;
   const int position = interval > 0 ? (post / interval) * interval - seq_len - 1 : -1;
   const int track = __shfl_sync(mask, accepted, max(position, 0));
   if (valid) {
-    t.out32[lane] = pred;
-    t.out32[n + lane] = accepted;
-    t.out64[lane] = pred;
+    t.out32[row] = pred;
+    t.out32[rows + row] = accepted < 0 ? -1 : base + accepted;
+    t.out64[row] = pred;
   }
   if (lane == 0) {
-    t.out32[2 * n] = length;
-    t.out64[n + 3] = post;
-    t.out32[2 * n + 1] = bonus;
-    t.out32[2 * n + 2] = length - 1;
-    t.out64[n] = last;
-    t.out64[n + 1] = position >= 0 ? track : -1;
-    t.out64[n + 2] = length - 1;
+    t.out32[2 * rows + b] = length;
+    t.out64[rows + 3 * bs + b] = post;
+    t.out32[2 * rows + bs + b] = bonus;
+    t.out32[2 * rows + 2 * bs + b] = length - 1;
+    t.out64[rows + b] = last;
+    t.out64[rows + bs + b] = position >= 0 ? track : -1;
+    t.out64[rows + 2 * bs + b] = base + length - 1;
   }
 }
 
 template <bool kArgmax>
 SGL_DEVICE void arrive_and_finish(const Params& p, const ChainFinish& finish) {
   using namespace device;
-  bool last = false;
+  __shared__ int finish_batch;
   if (threadIdx.x == 0) {
     // Release this row's token, acquire all preceding rows through the RMW chain.
-    // The subsequent warp sync makes these rows visible to the whole warp.
+    // The CTA barrier hands all rows to the finishing warps. The last CTA
+    // needs no extra storage across launches or per-request atomic counters.
     cuda::atomic_ref<unsigned long long, cuda::thread_scope_device> counter(p.state[kArrive]);
-    last = counter.fetch_add(1ull, cuda::memory_order_acq_rel) == gridDim.y - 1;
+    const bool last = counter.fetch_add(1ull, cuda::memory_order_acq_rel) == gridDim.y - 1;
+    finish_batch = last;
     if (last) {
       counter.store(0, cuda::memory_order_relaxed);
       atomicAdd(&p.state[kStep], 1ull);
     }
   }
-  __syncwarp();
-  if (__shfl_sync(warp::kFullMask, static_cast<int>(last), 0)) finish_chain<kArgmax>(p, finish);
+  __syncthreads();
+  if (finish_batch && threadIdx.x / 32 * p.num_draft < gridDim.y) finish_chain<kArgmax>(p, finish);
 }
 
 /// What every CTA of a row pushes to every other in round 0.
@@ -903,7 +911,7 @@ __global__ void __launch_bounds__(kThreads / 2, 1) logical_sampler(const Params 
     if (!accepted) atomicAdd(&p.state[kCapped], 1ull);
   }
   if constexpr (kFinish) {
-    if (warp_id == 0 && rank == 0) arrive_and_finish<kArgmax>(p, finish);
+    if (rank == 0) arrive_and_finish<kArgmax>(p, finish);
   } else if (tid == 0 && rank == 0) {
     __threadfence();
     if (atomicAdd(&p.state[kArrive], 1ull) == gridDim.y - 1) {
@@ -1038,16 +1046,20 @@ void verify_topp_chain_finish(
   device.set_options<kDLCUDA>();
   SymbolicSize rows{"rows"}, vocab{"vocab"}, stride{"stride"};
   TensorMatcher({rows, vocab}).with_strides({stride, 1}).with_dtype<float>().with_device(device).verify(logits);
-  const int64_t n = rows.unwrap();
-  CHECK_HOST(n >= 2 && n <= 8 && interval >= 0 && interval <= INT32_MAX) << "Unsupported chain";
-  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(candidates);
-  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_index);
-  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_token);
-  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_sibling);
-  TensorMatcher({1}).with_dtype<int64_t>().with_device(device).verify(seq_lens);
+  SymbolicSize batch{"batch"};
+  TensorMatcher({batch}).with_dtype<int64_t>().with_device(device).verify(seq_lens);
+  const int64_t bs = batch.unwrap();
+  CHECK_HOST(bs > 0 && bs <= kThreads / 64) << "Need one warp per request";
+  const int64_t n = rows.unwrap() / bs;
+  CHECK_HOST(rows.unwrap() == n * bs && n >= 2 && n <= 8 && interval >= 0 && interval <= INT32_MAX)
+      << "Unsupported chain";
+  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(candidates);
+  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_index);
+  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_token);
+  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_sibling);
   if constexpr (kArgmax) TensorMatcher({1}).with_dtype<int64_t>().with_device(device).verify(simulate);
-  TensorMatcher({2 * n + 3}).with_dtype<int32_t>().with_device(device).verify(out32);
-  TensorMatcher({n + 4}).with_dtype<int64_t>().with_device(device).verify(out64);
+  TensorMatcher({bs * (2 * n + 3)}).with_dtype<int32_t>().with_device(device).verify(out32);
+  TensorMatcher({bs * (n + 4)}).with_dtype<int64_t>().with_device(device).verify(out64);
   ChainFinish t{
       static_cast<const int64_t*>(candidates.data_ptr()),
       static_cast<const int64_t*>(retrieve_index.data_ptr()),

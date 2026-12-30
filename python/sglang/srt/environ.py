@@ -1579,6 +1579,7 @@ class Envs:
     SGLANG_OPT_KDA_FOLD_SM103_VARIANT = EnvInt(4)
     # Fold + dense conv rollback in one Triton grid for single-request GLM TP4.
     SGLANG_OPT_KDA_FUSE_CONV_COMMIT = EnvBool(False)
+    SGLANG_OPT_KDA_CONV_COMMIT_MAX_BATCH = EnvInt(1)
     SGLANG_OPT_KDA_COMMIT_BLOCK_V = EnvInt(8)
     # Opt-in SM103 dual-half parallel fused EH RMSNorm (H=4096 BF16, PDL off).
     SGLANG_OPT_EH_NORM_SM103 = EnvBool(False)
@@ -1925,12 +1926,16 @@ class Envs:
     SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
     SGLANG_OPT_SPEC_CHAIN_TOPP_WARP = EnvBool(False)
     SGLANG_OPT_SPEC_CHAIN_TOPP_FINISH = EnvBool(False)
+    SGLANG_OPT_SPEC_CHAIN_TOPP_MAX_BATCH = EnvInt(1)
     SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK = EnvBool(False)
     SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE = EnvBool(False)
     SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
     SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
     # SM103 TP4 greedy draft. Zero disables the fused exchange, else CTA count.
     SGLANG_OPT_TP4_DRAFT_TOP1 = EnvInt(0)
+    # Optional GB300 draft head. Both zero leaves projection and caching unchanged.
+    SGLANG_OPT_TP4_DRAFT_PACK_WARPS = EnvInt(0)
+    SGLANG_OPT_TP4_DRAFT_L2_MIB = EnvInt(0)
     SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
     # H77 (port of #56648 + #53004 onto the base's argmax exchange): the draft-extend
     # CUDA graph runs under draft_argmax_only (vocab-shard partials + one-shot AR

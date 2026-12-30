@@ -4085,7 +4085,37 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
+# Optional FIFO policy for disaggregated speculative decode. Count scheduler
+# decisions locally on each tensor-parallel rank. Independent host clocks
+# could disagree about the number of slots.
+_PD_SOFT_LIMIT = int(os.environ.get("SGLANG_OPT_PD_DECODE_SOFT_LIMIT", "0") or 0)
+_PD_WAIT_STEPS = int(os.environ.get("SGLANG_OPT_PD_DECODE_WAIT_STEPS", "0") or 0)
+_PD_OPEN_STEPS = int(os.environ.get("SGLANG_OPT_PD_DECODE_OPEN_STEPS", "0") or 0)
+_PD_LIMIT_ENABLED = _PD_SOFT_LIMIT > 0 and 0 < _PD_WAIT_STEPS <= _PD_OPEN_STEPS
+
+
+def _pd_admission_capacity(
+    running: int, waiting: int, hard_limit: int, deferred_steps: int
+) -> tuple[int, int]:
+    """Prefer small batches, opening one more slot before full admission.
+
+    Keep FIFO order and never preempt an active request. A continuously
+    backlogged queue gets full capacity after OPEN_STEPS decisions. Stay
+    open while the backlog exceeds the hard limit. Both deadlines refer
+    to one backlog, so the bounds do not add together.
+    """
+    total = running + waiting
+    if not waiting or total <= min(_PD_SOFT_LIMIT, hard_limit):
+        return hard_limit, 0
+    if deferred_steps >= _PD_OPEN_STEPS:
+        return hard_limit, _PD_OPEN_STEPS if total > hard_limit else 0
+    slots = min(hard_limit, _PD_SOFT_LIMIT + int(deferred_steps >= _PD_WAIT_STEPS))
+    return slots, 0 if total <= slots else deferred_steps + 1
+
+
 class SchedulerDisaggregationDecodeMixin:
+    _pd_deferred_steps = 0
+
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
         """A normal scheduler loop for decode worker in disaggregation mode."""
@@ -4424,6 +4454,8 @@ class SchedulerDisaggregationDecodeMixin:
                 self._add_request_to_queue(req)
 
         if len(self.waiting_queue) == 0:
+            if _PD_LIMIT_ENABLED:
+                self._pd_deferred_steps = 0
             return None
 
         if self.enable_priority_scheduling:
@@ -4440,6 +4472,18 @@ class SchedulerDisaggregationDecodeMixin:
         curr_batch_size = running_batch.batch_size()
 
         batch_size = min(self.req_to_token_pool.size, self.max_running_requests)
+        if (
+            _PD_LIMIT_ENABLED
+            and not host_restore
+            and not self.enable_priority_scheduling
+            and get_parallel().pp_size == 1
+        ):
+            batch_size, self._pd_deferred_steps = _pd_admission_capacity(
+                curr_batch_size,
+                len(self.waiting_queue),
+                batch_size,
+                self._pd_deferred_steps,
+            )
 
         num_not_used_batch = batch_size - curr_batch_size
 

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 single-token BF16 NextN MoE. Emit deferred rows for the TP4 fused all-reduce."""
+"""SM103 BF16 NextN MoE. Emit deferred rows for the TP4 fused all-reduce."""
 
 from __future__ import annotations
+
+import os
 
 import torch
 
@@ -35,6 +37,9 @@ def _verify_layout() -> None:
 @cache_once
 def prepare_nextn_bf16():
     _verify_layout()
+    flags = ["--use_fast_math"]
+    if os.environ.get("SGLANG_OPT_NEXTN_TP4_M1_SCHEDULE") == "1":
+        flags.append("-DSGL_NEXTN_TP4_M1_SCHEDULE")
     return load_jit(
         "nextn_bf16_deferred",
         cuda_files=["moe/nextn_bf16.cuh"],
@@ -42,7 +47,7 @@ def prepare_nextn_bf16():
             ("route", "NextNBf16Kernel::route"),
             ("run", "NextNBf16Kernel::run"),
         ],
-        extra_cuda_cflags=["--use_fast_math"],
+        extra_cuda_cflags=flags,
         cuda_arch_policy="specific",
     )
 
@@ -61,16 +66,18 @@ class NextNBf16MoE:
         self.scale = float(scale)
 
     def route(self, logits):
-        ids = logits.new_empty((2, 8), dtype=torch.int32)
-        weights = logits.new_empty((1, 8))
+        m = logits.shape[0]
+        ids = logits.new_empty((2 * m, 8), dtype=torch.int32)
+        weights = logits.new_empty((m, 8))
         self.module.route(logits, self.bias, self.scale, ids, weights)
-        return ids[:1], weights
+        return ids[:m], weights
 
     def __call__(self, x, logits):
-        ids = logits.new_empty((2, 8), dtype=torch.int32)
-        weights = logits.new_empty((1, 8))
-        act = x.new_empty((9, 512))
-        out = x.new_empty((9, 4096))
+        m = x.shape[0]
+        ids = logits.new_empty((2 * m, 8), dtype=torch.int32)
+        weights = logits.new_empty((m, 8))
+        act = x.new_empty((9 * m, 512))
+        out = x.new_empty((9 * m, 4096))
         self.module.run(
             x,
             logits,
@@ -82,4 +89,4 @@ class NextNBf16MoE:
             act,
             out,
         )
-        return out[:8], weights, ids[1], out[8:]
+        return out[: 8 * m], weights, ids[m:].view(-1), out[8 * m :]

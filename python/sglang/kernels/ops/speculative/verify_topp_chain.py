@@ -145,18 +145,20 @@ def verify_topp_chain_finish(
     seq_lens: torch.Tensor,
     track_interval: int,
 ):
-    """Fuse one request's sampling, acceptance and commit preparation.
+    """Fuse sampling, acceptance and commit preparation across short chains.
 
     The first seven outputs match EaglePostVerifyGraphs._body. Also return
     the actual per-row draws and raw argmax for differential tests.
     """
     n, vocab = logits.shape
+    bs, width = candidates.shape
+    assert 1 <= bs <= 16 and bs * width == n and 2 <= width <= 8
     raw = simulated_acc_len is not None
     module = _finish_module(items_for(vocab, 1024), raw, is_arch_support_pdl())
     tokens = torch.empty(n, dtype=torch.int32, device=logits.device)
     argmax = torch.empty_like(tokens) if raw else None
-    o = torch.empty(2 * n + 3, dtype=torch.int32, device=logits.device)
-    z = torch.empty(n + 4, dtype=torch.int64, device=logits.device)
+    o = torch.empty(2 * n + 3 * bs, dtype=torch.int32, device=logits.device)
+    z = torch.empty(n + 4 * bs, dtype=torch.int64, device=logits.device)
     module.run(
         logits,
         temperatures,
@@ -176,12 +178,12 @@ def verify_topp_chain_finish(
         int(top_ps is not None),
         seed,
     )
-    predict, indices, length, bonus, correct = o.split([n, n, 1, 1, 1])
-    ids, last, track, select, new_seq = z.split([n, 1, 1, 1, 1])
+    predict, indices, length, bonus, correct = o.split([n, n, bs, bs, bs])
+    ids, last, track, select, new_seq = z.split([n, bs, bs, bs, bs])
     return (
         predict,
         length,
-        indices.view(1, n),
+        indices.view(bs, width),
         new_seq,
         bonus,
         (correct, select, ids),

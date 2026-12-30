@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// GLM-5.3-Flash NextN on SM103. Single-row BF16 expert MLP on one TP4 rank.
+// GLM-5.3-Flash NextN on SM103. Small-batch BF16 expert MLP on one TP4 rank.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -52,6 +52,8 @@ __global__ void route8(
     int* __restrict__ ids,
     float* __restrict__ weights) {
   const int lane = threadIdx.x;
+  const int token = blockIdx.x;
+  const int rows = gridDim.x;
   constexpr int n = E / 32;
   float b[n], score[n];
   unsigned key[n];
@@ -62,7 +64,7 @@ __global__ void route8(
   PDLTriggerSecondary<true>();
 #pragma unroll
   for (int i = 0; i < n; ++i) {
-    score[i] = sigmoid(logits[lane + i * 32]);
+    score[i] = sigmoid(logits[token * E + lane + i * 32]);
     key[i] = order_key(score[i] + b[i]);
   }
   int winner = 0;
@@ -91,9 +93,10 @@ __global__ void route8(
   }
   const float total = sum_warp(s);
   if (lane < K) {
-    ids[lane] = winner;
-    ids[K + lane] = lane;  // identity FC2 row mapping, no graph kernel for arange
-    weights[lane] = __bfloat162float(__float2bfloat16_rn(__fdividef(scale * s, total + 1e-20f)));
+    const int index = token * K + lane;
+    ids[index] = winner;
+    ids[rows * K + index] = index;  // global identity map for deferred finalize
+    weights[index] = __bfloat162float(__float2bfloat16_rn(__fdividef(scale * s, total + 1e-20f)));
   }
 }
 
@@ -131,16 +134,28 @@ SGL_DEVICE void dot64(float (&c)[4], const Frag& w0, const Frag& w1, const Frag&
 
 // Each physical run of 16 rows contains 8 up rows followed by their gates.
 // Split the 64 K blocks across W warps. The one token fills all 8 B columns.
+// Give ptxas a register budget for two resident 16-warp CTAs on SM103.
 template <int W, bool Early>
-__global__ __launch_bounds__(W * 32) void gate_mma(const __grid_constant__ Params p) {
-  const int slot = Early ? (blockIdx.y == 0 ? K : int(blockIdx.y) - 1) : int(blockIdx.y);
+#if defined(SGL_NEXTN_TP4_M1_SCHEDULE)
+__global__ __launch_bounds__(W * 32, 2)
+#else
+__global__ __launch_bounds__(W * 32)
+#endif
+void gate_mma(const __grid_constant__ Params p) {
+  // All dense slots come first. Their projection is independent of the
+  // router and they can share cached weights. In both intermediate buffers,
+  // rows [0, 8*M) are routed token-major and [8*M, 9*M) are shared.
+  const int rows = gridDim.y / Slots;
+  const int y = blockIdx.y;
+  const int slot = Early ? (y < rows ? rows * K + y : y - rows) : y;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int group = lane >> 2;
   const int k = (lane & 3) * 16;
   const int phys = blockIdx.x * 16 + group;
   const int row = (blockIdx.x >> 1) * 16 + group * 2 + (blockIdx.x & 1);
-  const bool shared = slot == K;
+  const bool shared = slot >= rows * K;
+  const int token = shared ? slot - rows * K : slot / K;
   // When Early=true the dense slot launches first. The common x is
   // independent of route8, which waits on the earlier gate projection.
   if (!(Early && shared)) {
@@ -154,7 +169,7 @@ __global__ __launch_bounds__(W * 32) void gate_mma(const __grid_constant__ Param
   float c[4] = {};
 #pragma unroll 4
   for (int i = warp; i < H / 64; i += W) {
-    dot64(c, load16(up + i * stride), load16(gate + i * stride), load16(p.x + i * 64 + k));
+    dot64(c, load16(up + i * stride), load16(gate + i * stride), load16(p.x + token * H + i * 64 + k));
   }
   if (Early && shared) {
     // Down must see the route IDs before starting its W2 prefetch.
@@ -182,11 +197,17 @@ __global__ __launch_bounds__(W * 32) void gate_mma(const __grid_constant__ Param
   }
 }
 
-// Four groups per CTA. Each group emits the 16 logical rows corresponding
+#if defined(SGL_NEXTN_TP4_M1_SCHEDULE)
+constexpr int DownGroups = 1;
+#else
+constexpr int DownGroups = 4;
+#endif
+
+// Each group emits the 16 logical rows corresponding
 // to 16 physically contiguous rows. Two cooperating warps can split the K loop.
 template <int S>
-__global__ __launch_bounds__(128 * S) void down_rows_mma(const __grid_constant__ Params p) {
-  constexpr int groups = 4;
+__global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __grid_constant__ Params p) {
+  constexpr int groups = DownGroups;
   const int slot = blockIdx.y;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -197,7 +218,7 @@ __global__ __launch_bounds__(128 * S) void down_rows_mma(const __grid_constant__
   const int k = (lane & 3) * 16;
   const int phys = block * 16 + group;
   const int r = (block >> 1) * 32 + group * 4 + (block & 1) * 2;
-  const bool shared = slot == K;
+  const bool shared = slot >= (gridDim.y / Slots) * K;
   const int expert = shared ? 0 : p.ids[slot];
   const auto* w = shared ? p.shared2 + r * I + k : p.w2 + expert * (H * I) + phys * 64 + k;
   const int stride = shared ? 64 : H * 64;
@@ -241,11 +262,13 @@ struct NextNBf16Kernel {
     using namespace host;
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
-    TensorMatcher({1, 288}).with_dtype<float>().with_device(device).verify(logits);
+    CHECK_HOST(logits.ndim() == 2 && logits.size(0) >= 1 && logits.size(0) <= 8);
+    const int rows = logits.size(0);
+    TensorMatcher({rows, 288}).with_dtype<float>().with_device(device).verify(logits);
     TensorMatcher({288}).with_dtype<float>().with_device(device).verify(bias);
-    TensorMatcher({2, 8}).with_dtype<int32_t>().with_device(device).verify(ids);
-    TensorMatcher({1, 8}).with_dtype<float>().with_device(device).verify(weights);
-    LaunchKernel(1, 32, device.unwrap())
+    TensorMatcher({2 * rows, 8}).with_dtype<int32_t>().with_device(device).verify(ids);
+    TensorMatcher({rows, 8}).with_dtype<float>().with_device(device).verify(weights);
+    LaunchKernel(rows, 32, device.unwrap())
         .config({.use_pdl = true})(
             device::nextn_bf16::route8,
             static_cast<const float*>(logits.data_ptr()),
@@ -272,13 +295,17 @@ struct NextNBf16Kernel {
     using namespace device::nextn_bf16;
     auto dev = SymbolicDevice{};
     dev.set_options<kDLGPU>();
-    TensorMatcher({1, H}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(x);
+    CHECK_HOST(x.ndim() == 2 && x.size(0) >= 1 && x.size(0) <= 8);
+    const int rows = x.size(0);
+    CHECK_HOST(logits.ndim() == 2 && logits.size(0) == rows);
+    const unsigned slots = rows * Slots;
+    TensorMatcher({rows, H}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(x);
     TensorMatcher({E, 64, 2 * I, 64}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(w13);
     TensorMatcher({E, 8, H, 64}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(w2);
     TensorMatcher({2 * I, H}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(shared13);
     TensorMatcher({H, I}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(shared2);
-    TensorMatcher({Slots, I}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(act);
-    TensorMatcher({Slots, H}).with_dtype<bf16_t>().with_device(dev).verify(out);
+    TensorMatcher({rows * Slots, I}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(act);
+    TensorMatcher({rows * Slots, H}).with_dtype<bf16_t>().with_device(dev).verify(out);
     CHECK_HOST(ids.device().device_id == x.device().device_id);
     route(logits, bias, scale, ids, weights);
     const auto p = Params{
@@ -291,8 +318,9 @@ struct NextNBf16Kernel {
 
         static_cast<bf16_t*>(act.data_ptr()),
         static_cast<bf16_t*>(out.data_ptr())};
-    LaunchKernel(dim3{I / 8, Slots}, 512, dev.unwrap()).config({.use_pdl = true})(gate_mma<16, true>, p);
-    LaunchKernel(dim3{H / 64, Slots}, 256, dev.unwrap()).config({.use_pdl = true})(down_rows_mma<2>, p);
+    LaunchKernel(dim3{I / 8, slots}, 512, dev.unwrap()).config({.use_pdl = true})(gate_mma<16, true>, p);
+    LaunchKernel(dim3{H / (16 * DownGroups), slots}, 64 * DownGroups, dev.unwrap())
+        .config({.use_pdl = true})(down_rows_mma<2>, p);
   }
 };
 

@@ -2157,6 +2157,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
             if _h146.ENABLED:
                 _h146.prepare_model(self)
+            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
+                from sglang.srt.models.deepseek_common import glm_batch_norm
+                glm_batch_norm.prepare_model(self)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:
@@ -2173,6 +2176,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
             if _h146.ENABLED:
                 _h146.prepare_model(self)
+            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
+                from sglang.srt.models.deepseek_common import glm_batch_norm
+                glm_batch_norm.prepare_model(self)
 
     def _prewarm_mhc_prefill_buckets(self) -> None:
         """Compile the mHC pre-norm kernels for every token-count bucket at load.

@@ -99,6 +99,7 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
 #     (not to wq_b on the main stream),
 #   - the paged-MQA / top-k metadata (pooled page table, DeepGEMM schedule) is built on the head-gate
 #     stream, off the q chain (draft extend builds it per call).
+_TP4_BATCH_LN = os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
 _H26_LAYER_NORM_WRITE = os.environ.get("SGLANG_OPT_KPOOL_VERIFY_LN_SM103", "0") == "1"
 _TP4_GATE_PRELAUNCH = os.environ.get("SGLANG_OPT_DSA_TP4_KPOOL_PRELAUNCH", "0") == "1"
 _H26_DSA_SCHED = os.environ.get("SGLANG_OPT_DSA_INDEXER_STREAM_SCHED", "0").strip() not in ("", "0")
@@ -367,11 +368,14 @@ class IndexerKPool(MultiPlatformOp):
 
         # Load during initialization. The one-request path needs neither a q6
         # JIT nor a second per-layer DeepGEMM scheduler or length-clamp kernel.
+        self._glm_batch = None
+        self._glm_batch_logged = set()
+        use_batch = os.environ.get("SGLANG_OPT_GLM_VERIFY_BATCH_SM103", "0") == "1"
         self._glm_b1 = None
         self._glm_b1_seen = False
         b1_mode = os.environ.get("SGLANG_OPT_GLM_VERIFY_B1_SM103", "")
         if (
-            b1_mode in ("dynamic", "striped")
+            (b1_mode in ("dynamic", "striped") or use_batch)
             and not _H87_NEXTN
             and self.h26_meta_stream is not None
             and self.n_heads == 32
@@ -387,11 +391,16 @@ class IndexerKPool(MultiPlatformOp):
                 try:
                     from sgl_nvidia_mega.glm5_next.sm103.attention import paged_logits_h109
 
-                    opts = ("-DSGL_GLM_VERIFY_STRIPED=1",) if b1_mode == "striped" else ()
-                    paged_logits_h109.load_kernel(torch.cuda.current_device(), 6, 64, opts)
-                    self._glm_b1 = (paged_logits_h109, opts)
+                    if b1_mode in ("dynamic", "striped"):
+                        opts = ("-DSGL_GLM_VERIFY_STRIPED=1",) if b1_mode == "striped" else ()
+                        paged_logits_h109.load_kernel(torch.cuda.current_device(), 6, 64, opts)
+                        self._glm_b1 = (paged_logits_h109, opts)
+                    if use_batch:
+                        opts = ("-DSGL_GLM_VERIFY_STRIPED=1", "-DSGL_GLM_VERIFY_BATCH=2")
+                        paged_logits_h109.load_kernel(torch.cuda.current_device(), 6, 64, opts)
+                        self._glm_batch = (paged_logits_h109, opts)
                 except Exception as e:  # JIT unavailable before graph capture
-                    logger.warning("GLM TP4 B1 paged MQA unavailable, using DeepGEMM: %r", e)
+                    logger.warning("GLM TP4 paged MQA unavailable, using DeepGEMM: %r", e)
 
         if is_cuda():
             self.sm_count = deep_gemm.get_num_sms()
@@ -1259,6 +1268,20 @@ class IndexerKPool(MultiPlatformOp):
             dec=dec,
             page_table_1=page_table_1,
             topk_offsets=topk_offsets,
+            # Both forward modes repeat one physical page table over
+            # six consecutive queries. Keep per-query lengths for top-k.
+            batch_verify=(
+                self._glm_batch is not None
+                and (
+                    forward_batch.forward_mode.is_target_verify()
+                    or forward_batch.forward_mode.is_draft_extend_v2()
+                )
+                and seqlens_32.shape[0] in (12, 18, 24, 30)
+                and metadata.attn_metadata.kpool_write_plan is not None
+                and metadata.attn_metadata.kpool_write_plan.num_draft_tokens == 6
+                and metadata.attn_metadata.kpool_write_plan.req.numel() * 6 == seqlens_32.shape[0]
+                and metadata.attn_metadata.kpool_write_plan.pool_seqlens_per_q is not None
+            ),
             b1_verify=(
                 self._glm_b1 is not None
                 and (
@@ -1555,6 +1578,25 @@ class IndexerKPool(MultiPlatformOp):
         nn = pre.get("nn")
         q6 = _h87_q6_module() if nn is not None and _H87_NEXTN >= 2 else None
         logits = None
+        if pre.get("batch_verify") and n_real == num_q_padded and q_fp8.is_contiguous():
+            module, opts = self._glm_batch
+            batch = n_real // 6
+            try:
+                logits = module.paged_logits_batch(
+                    q_fp8.view(batch, 6, *q_fp8.shape[1:]),
+                    kv_cache_fp8,
+                    weights,
+                    pool_seqlens,
+                    pool_block_tables,
+                    pool_max_seq_len,
+                    opts,
+                )
+            except ValueError:
+                # Unsupported layouts retain the standard DeepGEMM path.
+                logits = None
+            if logits is not None and batch not in self._glm_batch_logged and torch.cuda.is_current_stream_capturing():
+                logger.info("GLM TP4 paged MQA captured with %d requests, six rows each", batch)
+                self._glm_batch_logged.add(batch)
         if pre.get("b1_verify") and num_q_padded == 6:
             logits = self._glm_b1_logits(
                 q_fp8, kv_cache_fp8, weights, pool_seqlens, pool_block_tables, pool_max_seq_len
@@ -2320,7 +2362,10 @@ class IndexerKPool(MultiPlatformOp):
                     pre["gate_score"] = y[:, self.head_dim :]
                 else:
                     key, _ = self.wk(x)
-                if _H26_LAYER_NORM_WRITE and not _h130.KPOOL and key.shape == (6, 128):
+                if not _h130.KPOOL and (
+                    (_H26_LAYER_NORM_WRITE and key.shape == (6, 128))
+                    or (_TP4_BATCH_LN and key.shape == (12, 128))
+                ):
                     pre["deferred_k_norm"] = self.k_norm
                     pre["key"] = key
                 else:
@@ -2470,9 +2515,20 @@ class IndexerKPool(MultiPlatformOp):
         with torch.cuda.stream(kstream):
             if kstream is alt:
                 key, _ = self.wk(x)
-                key = self.k_norm(key)
+                delayed = None
+                if (
+                    _TP4_BATCH_LN
+                    and not _h130.KPOOL
+                    and num_draft_tokens == 6
+                    and 2 <= plan.req.shape[0] <= 5
+                    and key.dtype == torch.bfloat16
+                ):
+                    delayed = self.k_norm
+                else:
+                    key = self.k_norm(key)
             else:
                 key = pre_x["key"]
+                delayed = pre_x.get("deferred_k_norm")
             if not (_h130.KPOOL and pre_x is not None and pre_x.get("h130_kg_on_k")):
                 # (with KG the gate score comes from the k stream itself: the gate stream holds no work)
                 kstream.wait_stream(gate)
@@ -2492,11 +2548,7 @@ class IndexerKPool(MultiPlatformOp):
                 out_cache_loc=forward_batch.out_cache_loc[:num_write_tokens],
                 num_draft_tokens=num_draft_tokens,
                 round_scale=self.scale_fmt is not None,
-                deferred_k_norm=(
-                    pre_x.get("deferred_k_norm")
-                    if kstream is not alt and pre_x is not None
-                    else None
-                ),
+                deferred_k_norm=delayed,
                 effective_n_per_batch=plan.effective_n_per_batch,
             )
 

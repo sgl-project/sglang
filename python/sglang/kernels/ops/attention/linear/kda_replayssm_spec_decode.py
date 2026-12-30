@@ -54,7 +54,7 @@ def _copy_kda_conv_tile(
     NUM_SLOTS: tl.constexpr,
     NUM_STEPS: tl.constexpr,
 ):
-    # B=1. Match the scatter's int32 index conversions and bounds checks.
+    # Match the scatter's int32 index conversions and bounds checks.
     slot = tl.load(slots).to(tl.int32).to(tl.int64)
     step = tl.load(steps).to(tl.int32).to(tl.int64)
     if (step >= 0) & (step < NUM_STEPS) & (slot >= 0) & (slot < NUM_SLOTS):
@@ -111,7 +111,9 @@ def kda_replayssm_exact_fold_kernel(
     stride_conv_dst_layer: tl.constexpr = 0,
     stride_conv_dst_slot: tl.constexpr = 0,
     stride_conv_src_layer: tl.constexpr = 0,
+    stride_conv_src_row: tl.constexpr = 0,
     stride_conv_src_step: tl.constexpr = 0,
+    stride_conv_last: tl.constexpr = 0,
     CONV_SLOTS: tl.constexpr = 0,
     CONV_STEPS: tl.constexpr = 0,
     H88_PDL: tl.constexpr = False,
@@ -132,16 +134,22 @@ def kda_replayssm_exact_fold_kernel(
     i_hv = i_hvl % HV
     if CONV_STEPS > 0:
         tl.static_assert(HV == 16)
-        # One extra CTA per head. Conv rollback uses positional scratch row 0,
-        # independent of both the request ring and the SSM fold's early exits.
+        # One extra CTA per head. Scratch is indexed by the batch position,
+        # independently of the state slot and request ring. Keep conv rollback
+        # independent of the SSM fold's early exits, even on padding rows.
         if i_v == tl.cdiv(V, BV):
             dst = conv_dst + i_layer * stride_conv_dst_layer + i_hv * 1152
-            src = conv_src + i_layer * stride_conv_src_layer + i_hv * 1152
+            src = (
+                conv_src
+                + i_layer * stride_conv_src_layer
+                + i_n.to(tl.int64) * stride_conv_src_row
+                + i_hv * 1152
+            )
             _copy_kda_conv_tile(
                 dst,
                 src,
-                ssm_state_indices,
-                conv_last_steps,
+                ssm_state_indices + i_n * stride_indices,
+                conv_last_steps + i_n * stride_conv_last,
                 stride_conv_dst_slot,
                 stride_conv_src_step,
                 CONV_SLOTS,
@@ -152,8 +160,8 @@ def kda_replayssm_exact_fold_kernel(
                 _copy_kda_conv_tile(
                     dst,
                     src,
-                    mamba_track_indices,
-                    mamba_steps_to_track,
+                    mamba_track_indices + i_n * stride_track,
+                    mamba_steps_to_track + i_n * stride_steps,
                     stride_conv_dst_slot,
                     stride_conv_src_step,
                     CONV_SLOTS,
@@ -415,7 +423,9 @@ def commit_kda_replayssm_spec_all_layers(
             stride_conv_dst_layer=dst.stride(0),
             stride_conv_dst_slot=dst.stride(1),
             stride_conv_src_layer=src.stride(0),
+            stride_conv_src_row=src.stride(1) if B > 1 else 0,
             stride_conv_src_step=src.stride(2),
+            stride_conv_last=last_steps.stride(0) if B > 1 else 0,
             CONV_SLOTS=dst.shape[1],
             CONV_STEPS=src.shape[2],
         )
@@ -478,13 +488,14 @@ def commit_kda_replayssm_spec_all_layers(
 def _tp4_conv_commit(
     state, slots, last_steps, track_slots, track_steps, src_indices_raw
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Dense single-request KDA scratch. Preserve the optional CUDA fold."""
+    """Dense positional KDA scratch. Preserve the optional CUDA fold."""
     if (
         not envs.SGLANG_OPT_KDA_FUSE_CONV_COMMIT.get()
         or envs.SGLANG_OPT_KDA_FOLD_SM103.get()
         or src_indices_raw is not None
         or last_steps is None
-        or slots.shape != (1,)
+        or slots.ndim != 1
+        or not 1 <= slots.numel() <= envs.SGLANG_OPT_KDA_CONV_COMMIT_MAX_BATCH.get()
         or len(state.conv) != 1
         or len(state.intermediate_conv_window) != 1
     ):
@@ -501,14 +512,14 @@ def _tp4_conv_commit(
         and src.shape[0] == dst.shape[0] == h.shape[0]
         and src.shape[3:] == dst.shape[2:] == (3, 6144)
         and src.stride()[-2:] == dst.stride()[-2:] == (6144, 1)
-        and src.shape[1] > 0
+        and src.shape[1] >= slots.numel()
         and src.shape[2] > 0
         and torch.cuda.get_device_capability(h.device) == (10, 3)
     ):
         return None
     for index in (slots, last_steps, track_slots, track_steps):
         if index is not None and (
-            index.shape != (1,)
+            index.shape != slots.shape
             or index.device != h.device
             or index.dtype not in (torch.int32, torch.int64)
         ):

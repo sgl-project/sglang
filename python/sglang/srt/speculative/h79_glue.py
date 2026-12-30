@@ -287,7 +287,7 @@ def prelude(dsts, srcs, int_dsts, int_values, pending: PendingGather, gather_dst
     return True
 
 
-def _h44_args(dsts, srcs, int_dsts, int_values):
+def _h44_args(dsts, srcs, int_dsts, int_values, *, max_field=8192):
     """The launch arguments ``h44_glue.small_copy_with_ints`` would use, or None where it would
     decline (same rules, copied)."""
     supported = (
@@ -309,7 +309,7 @@ def _h44_args(dsts, srcs, int_dsts, int_values):
             or src.device != device
             or dst.shape != src.shape
             or dst.ndim not in (1, 2)
-            or dst.numel() > 8192
+            or dst.numel() > max_field
             or dst.requires_grad
             or src.requires_grad
             or src.is_neg()

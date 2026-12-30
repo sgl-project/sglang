@@ -288,6 +288,25 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.init_token_map()
         self.init_lm_head()
         self.target_embed_and_head_shared = True
+        cache_mib = envs.SGLANG_OPT_TP4_DRAFT_L2_MIB.get()
+        warps = envs.SGLANG_OPT_TP4_DRAFT_PACK_WARPS.get()
+        if (
+            (warps or cache_mib)
+            and self.draft_argmax_exchange
+            and get_parallel().pp_group.world_size == 1
+            and get_parallel().tp_group.world_size == 4
+        ):
+            from sglang.srt.kernel_plugins.nvidia.glm5_next_binding import (
+                bind_tp4_draft_head,
+            )
+
+            bind_tp4_draft_head(
+                self.draft_runner.model,
+                self.target_worker.model_runner.model,
+                get_parallel().tp_group,
+                cache_mib,
+                warps,
+            )
 
     def alloc_memory_pool(
         self,

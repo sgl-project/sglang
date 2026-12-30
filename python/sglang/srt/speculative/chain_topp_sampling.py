@@ -128,7 +128,9 @@ class ChainCommit:
             verify_topp_chain_finish,
         )
 
-        n, v = logits.shape
+        rows, v = logits.shape
+        n = verify_input.draft_token_num
+        bs = seq_lens.numel()
         tree = (
             candidates,
             verify_input.retrieve_index,
@@ -138,12 +140,15 @@ class ChainCommit:
         if (
             envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK.get()
             or not 2 <= n <= 8
-            or verify_input.draft_token_num != n
+            or not 1 <= bs <= min(16, envs.SGLANG_OPT_SPEC_CHAIN_TOPP_MAX_BATCH.get())
+            or rows != n * bs
+            or temperatures.shape != (bs, 1)
+            or (top_ps is not None and top_ps.shape != (bs,))
             or THREADS != 1024
             or items_for(v) > 19
             or not current_arch().is_sm(10, 3)
-            or any(t.shape != (1, n) for t in tree)
-            or seq_lens.shape != (1,)
+            or any(t.shape != (bs, n) for t in tree)
+            or seq_lens.shape != (bs,)
             or (simulated_acc_len is not None and simulated_acc_len.shape != (1,))
             or any(
                 t.dtype != torch.int64
@@ -174,8 +179,9 @@ class ChainCommit:
         )
         self.outputs = out[3], out[4], out[6], out[5]
         _log_once(
-            "finish",
-            "Fused chain top-p, EAGLE acceptance and commit preparation on (%d rows).",
+            f"finish_{bs}_{n}",
+            "Fused chain top-p, EAGLE acceptance and commit preparation for %d requests of %d rows.",
+            bs,
             n,
         )
         return out[:3]
