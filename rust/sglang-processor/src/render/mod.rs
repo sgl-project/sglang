@@ -28,7 +28,7 @@ pub use self::media::{
 };
 pub(crate) use self::models::deepseek_v4_thinking;
 #[cfg(feature = "tokenizer")]
-pub(crate) use self::models::kimi_k3_chunks;
+pub use self::models::kimi_k3_chunks;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
 use self::models::{
     GLM53_IMAGE_TOKEN, MINIMAX_M3_IMAGE_TOKEN, ModelReasoningHooks, QWEN38_DEVELOPER_ERROR,
@@ -78,6 +78,17 @@ pub(crate) enum PromptChunking {
     #[default]
     None,
     KimiK3,
+}
+
+/// Forwarding eligibility scope for a loaded [`ChatFormatter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatForwardingScope {
+    /// Never forward router-rendered `input_ids`.
+    Never,
+    /// Forward only ordinary text chats admitted by the guarded Jinja checks.
+    Guarded,
+    /// Verified model renderer: forward every text chat the shared preparation accepts.
+    AllText,
 }
 
 /// Rendering mode for a `ChatFormatter::HuggingFace` formatter.
@@ -155,6 +166,8 @@ pub enum ChatFormatter {
         /// Private context key, chosen not to collide with template variables.
         message_context: String,
         response_template_parser: bool,
+        /// MiniMax-M3.1 (template has no `thinking_mode` switch).
+        minimax_m31: bool,
     },
     /// Qwen3.8's Jinja template, which `render_request` renders as SGLang does.
     Qwen38 {
@@ -445,6 +458,19 @@ impl ChatFormatter {
         Ok((prepared.prompt, prepared.continuation))
     }
 
+    /// Validate and render a chat request with caller-selected validation
+    /// options without encoding it with the formatter's own tokenizer.
+    pub fn render_request_with(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
+    ) -> Result<(RenderedPrompt, String), TemplateError> {
+        Self::validate_chat_request(request, Some(default_kwargs), options)?;
+        let prepared = self.render_chat_request(request, default_kwargs, ChatInput::Chat, false)?;
+        Ok((prepared.prompt, prepared.continuation))
+    }
+
     fn render_chat_request(
         &self,
         request: &Value,
@@ -597,6 +623,16 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Result<MediaPrompt, TemplateError> {
+        self.render_request_with_media_with(&request, default_kwargs, ChatPrepareOptions::default())
+    }
+
+    /// [`Self::render_request_with_media`] with caller-selected validation options.
+    pub fn render_request_with_media_with(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
+    ) -> Result<MediaPrompt, TemplateError> {
         if !matches!(
             self,
             ChatFormatter::Glm53 {
@@ -608,9 +644,13 @@ impl ChatFormatter {
                 "this formatter's media".into(),
             )));
         }
-        reject_input_ids_for_render(&request)?;
-        let messages = Self::validate_chat_fields(&request, Some(default_kwargs))?;
-        self::models::validate_tools_only(&request, messages, false)?;
+        reject_input_ids_for_render(request)?;
+        let messages = Self::validate_chat_fields(request, Some(default_kwargs))?;
+        self::models::validate_tools_only(
+            request,
+            messages,
+            options.allow_unverified_schema_regex,
+        )?;
         let mut media = Vec::new();
         let (prompt, prefix) = match self {
             ChatFormatter::Glm53 {
@@ -621,7 +661,7 @@ impl ChatFormatter {
             } => render_glm53(
                 formatter,
                 message_context,
-                &request,
+                request,
                 default_kwargs,
                 Some(&mut media),
                 ChatInput::Chat,
@@ -635,7 +675,7 @@ impl ChatFormatter {
                 formatter,
                 *content_parts,
                 message_context,
-                &request,
+                request,
                 default_kwargs,
                 Some(&mut media),
                 ChatInput::Chat,
@@ -874,6 +914,119 @@ impl ChatFormatter {
         self.stop_strs().is_none()
     }
 
+    /// Whether this formatter is a native-only Dynamo fallback without a verified
+    /// SGLang raw-request renderer (e.g. DeepSeek-V3.2 / Inkling / Kimi-K2.5).
+    pub fn is_unverified_native(&self) -> bool {
+        matches!(
+            self,
+            Self::HuggingFace {
+                mode: HuggingFaceMode::CompatJinja | HuggingFaceMode::EncodingSpec,
+                ..
+            } | Self::KimiK25 { .. }
+        )
+    }
+
+    /// Whether this formatter owns and invokes its own checkpoint tokenizer.
+    pub fn owns_tokenizer(&self) -> bool {
+        matches!(self, Self::DeepSeekV4(Some(_)) | Self::DeepSeekV41(Some(_)))
+    }
+
+    /// Whether this formatter is MiniMax-M3.1 (always-adaptive thinking, no
+    /// `thinking_mode` switch in the selected template).
+    pub fn is_minimax_m31(&self) -> bool {
+        matches!(
+            self,
+            Self::MiniMaxM3 {
+                minimax_m31: true,
+                ..
+            }
+        )
+    }
+
+    /// Forwarding eligibility scope for router-rendered `input_ids`.
+    /// Exhaustively matches every variant so new formatters must opt in.
+    pub fn forwarding_scope(&self) -> ChatForwardingScope {
+        match self {
+            Self::HuggingFace {
+                mode: HuggingFaceMode::CompatJinja | HuggingFaceMode::EncodingSpec,
+                ..
+            }
+            | Self::KimiK25 { .. }
+            | Self::Beam { .. }
+            | Self::Legacy(_)
+            | Self::DeepSeekV4(None)
+            | Self::DeepSeekV41(None) => ChatForwardingScope::Never,
+            Self::HuggingFace {
+                mode: HuggingFaceMode::Strict(_),
+                ..
+            } => ChatForwardingScope::Guarded,
+            Self::DeepSeekV4(Some(_))
+            | Self::DeepSeekV41(Some(_))
+            | Self::Glm53 { .. }
+            | Self::KimiK3
+            | Self::KimiK31
+            | Self::MiniMaxM3 { .. }
+            | Self::Qwen38 { .. }
+            | Self::Step3p5 { .. } => ChatForwardingScope::AllText,
+        }
+    }
+
+    /// Whether this formatter's prompt encoding is compatible with a worker's
+    /// configured reasoning and tool-call parsers.
+    ///
+    /// Fail-closed: only parsers verified not to mutate request rendering or
+    /// inspect rendered prompt text are admitted; unknown parsers return
+    /// `false` so hosts safely forward raw `messages` to workers.
+    pub fn compatible_with_parsers(
+        &self,
+        reasoning_parser: Option<&str>,
+        tool_call_parser: Option<&str>,
+        has_prompt_affixes: bool,
+    ) -> bool {
+        if self.is_unverified_native()
+            || matches!(self, Self::DeepSeekV4(None) | Self::DeepSeekV41(None))
+        {
+            return false;
+        }
+        if !has_prompt_affixes && !self.owns_tokenizer() {
+            return false;
+        }
+        let is_kimi_k3 = matches!(self, Self::KimiK3 | Self::KimiK31);
+        let is_native_family = is_kimi_k3 || self.owns_tokenizer();
+        let reasoning = reasoning_parser.map(str::to_ascii_lowercase);
+        if matches!(self, Self::Legacy(_)) && reasoning.is_some() {
+            return false;
+        }
+        let reasoning_ok = match reasoning.as_deref() {
+            None => true,
+            Some("deepseek-v4") => matches!(self, Self::DeepSeekV4(Some(_))),
+            Some("deepseek-v41") => matches!(self, Self::DeepSeekV41(Some(_))),
+            Some("kimi_k3") => is_kimi_k3,
+            Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
+            Some(
+                "deepseek-r1" | "deepseek-v3" | "glm45" | "qwen3" | "qwen3-thinking" | "step3"
+                | "step3p5" | "step5",
+            ) => !is_native_family,
+            Some(_) => false,
+        };
+        if !reasoning_ok {
+            return false;
+        }
+        let tool_parser = tool_call_parser.map(str::to_ascii_lowercase);
+        match tool_parser.as_deref() {
+            None => true,
+            Some("deepseekv4") => matches!(self, Self::DeepSeekV4(Some(_))),
+            Some("deepseekv41") => matches!(self, Self::DeepSeekV41(Some(_))),
+            Some("kimi_k3") => is_kimi_k3,
+            Some("minimax-m3") => matches!(self, Self::MiniMaxM3 { .. }),
+            Some(
+                "qwen" | "qwen3_coder" | "deepseekv3" | "deepseekv31" | "glm" | "glm47" | "hermes"
+                | "llama3" | "mistral" | "pythonic" | "step3" | "step3p5" | "step5" | "minimax-m2",
+            ) => !is_native_family,
+            Some(_) => false,
+        }
+    }
+
     /// Render and encode the request through one set of SGLang prompt rules.
     #[cfg(feature = "tokenizer")]
     pub fn encode_chat_request(
@@ -974,22 +1127,36 @@ impl ChatFormatter {
         request: Value,
         default_kwargs: &HashMap<String, Value>,
     ) -> Option<Result<EncodedPrompt, TemplateError>> {
+        self.encode_multimodal_request_with(&request, default_kwargs, ChatPrepareOptions::default())
+    }
+
+    /// [`Self::encode_multimodal_request`] with caller-selected validation options.
+    pub fn encode_multimodal_request_with(
+        &self,
+        request: &Value,
+        default_kwargs: &HashMap<String, Value>,
+        options: ChatPrepareOptions,
+    ) -> Option<Result<EncodedPrompt, TemplateError>> {
         let (v41, tokenizer) = match self {
             ChatFormatter::DeepSeekV4(tokenizer) => (false, tokenizer.as_ref()?),
             ChatFormatter::DeepSeekV41(tokenizer) => (true, tokenizer.as_ref()?),
             _ => return None,
         };
-        if let Err(error) = reject_input_ids_for_render(&request) {
+        if let Err(error) = reject_input_ids_for_render(request) {
             return Some(Err(error));
         }
-        let messages = match Self::validate_chat_fields(&request, Some(default_kwargs)) {
+        let messages = match Self::validate_chat_fields(request, Some(default_kwargs)) {
             Ok(messages) => messages,
             Err(error) => return Some(Err(error)),
         };
-        if let Err(error) = self::models::validate_tools_only(&request, messages, false) {
+        if let Err(error) = self::models::validate_tools_only(
+            request,
+            messages,
+            options.allow_unverified_schema_regex,
+        ) {
             return Some(Err(TemplateError::from(error)));
         }
-        let encoded = render_deepseek_v4(v41, ChatInput::Chat, &request, default_kwargs).and_then(
+        let encoded = render_deepseek_v4(v41, ChatInput::Chat, request, default_kwargs).and_then(
             |(prompt, images)| {
                 Ok(EncodedPrompt {
                     ids: tokenizer.encode(&prompt)?,
@@ -1751,5 +1918,85 @@ mod tests {
                 "{name}: expected thinking content parts decline"
             );
         }
+    }
+
+    #[test]
+    fn router_host_contract_scope_and_parser_compatibility() {
+        use super::ChatForwardingScope;
+
+        let jinja = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}"
+        }))
+        .unwrap();
+        assert_eq!(jinja.forwarding_scope(), ChatForwardingScope::Guarded);
+        assert!(jinja.compatible_with_parsers(Some("qwen3"), Some("qwen"), true));
+        assert!(jinja.compatible_with_parsers(Some("glm45"), Some("glm"), true));
+        assert!(jinja.compatible_with_parsers(Some("step5"), Some("step5"), true));
+        assert!(!jinja.compatible_with_parsers(None, Some("qwen25"), true));
+        assert!(!jinja.compatible_with_parsers(None, Some("glm45"), true));
+        assert!(!jinja.compatible_with_parsers(None, None, false));
+        assert!(!jinja.compatible_with_parsers(Some("hunyuan"), None, true));
+        assert!(!jinja.compatible_with_parsers(Some("future_custom_reasoning_parser"), None, true));
+        assert!(!jinja.compatible_with_parsers(None, Some("deepseekv4"), true));
+        assert!(!jinja.compatible_with_parsers(None, Some("future_custom_tool_parser"), true));
+
+        let legacy = super::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
+        assert_eq!(legacy.forwarding_scope(), ChatForwardingScope::Never);
+        assert!(legacy.compatible_with_parsers(None, None, true));
+        assert!(!legacy.compatible_with_parsers(Some("qwen3"), None, true));
+
+        let m3 = ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": "{% if thinking_mode %}<mm:think>{% endif %}{{ messages[0].content }}"}),
+            Some("minimax_m3_vl"),
+        )
+        .unwrap();
+        let m31 = ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": "<mm:think>{{ messages[0].content }}"}),
+            Some("minimax_m3_vl"),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                m3.forwarding_scope(),
+                m3.is_minimax_m31(),
+                m31.is_minimax_m31()
+            ),
+            (ChatForwardingScope::AllText, false, true)
+        );
+        assert!(m3.compatible_with_parsers(Some("minimax-m3"), Some("minimax-m3"), true));
+        assert!(m31.compatible_with_parsers(Some("minimax-m3"), Some("minimax-m3"), true));
+        assert!(!jinja.compatible_with_parsers(Some("minimax-m3"), None, true));
+        assert!(!jinja.compatible_with_parsers(None, Some("minimax-m3"), true));
+
+        assert_eq!(
+            ChatFormatter::KimiK3.forwarding_scope(),
+            ChatForwardingScope::AllText
+        );
+        assert!(ChatFormatter::KimiK31.compatible_with_parsers(
+            Some("kimi_k3"),
+            Some("KIMI_K3"),
+            true
+        ));
+        assert!(!ChatFormatter::KimiK31.compatible_with_parsers(
+            Some("kimi_k3"),
+            Some("KIMI_K3"),
+            false
+        ));
+        assert!(!ChatFormatter::KimiK3.compatible_with_parsers(Some("qwen3"), None, true));
+
+        assert_eq!(
+            ChatFormatter::DeepSeekV4(None).forwarding_scope(),
+            ChatForwardingScope::Never
+        );
+        assert!(!ChatFormatter::DeepSeekV4(None).compatible_with_parsers(None, None, true));
+        let ds_tok = json!({
+            "added_tokens": [],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {"[UNK]": 0}},
+        })
+        .to_string();
+        let dsv4 = ChatFormatter::deepseek_v4(false, Some(&ds_tok)).unwrap();
+        assert!(dsv4.compatible_with_parsers(Some("deepseek-v4"), Some("deepseekv4"), false));
+        assert!(!dsv4.compatible_with_parsers(Some("qwen3"), None, true));
     }
 }

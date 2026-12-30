@@ -1081,7 +1081,9 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
     ) -> Optional[MediaSnapshot]:
         expected = parse_content_hash(content_hash)
         try:
-            snapshot = snapshot_media(source)
+            snapshot = snapshot_media(
+                source, apply_exif_orientation=bool(self.apply_exif_orientation)
+            )
         except (*CLIENT_MEDIA_EXCEPTIONS, OSError, TypeError, ValueError) as exc:
             if expected is not None:
                 raise ValueError(f"Error while loading image data: {exc}") from exc
