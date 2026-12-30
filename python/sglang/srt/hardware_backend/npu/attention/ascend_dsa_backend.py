@@ -11,7 +11,13 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnMultiStepDraftBackend,
     ForwardMetadata,
 )
+from sglang.srt.hardware_backend.npu.attention.hif8_sparse_mla import HiF8SparseMLA
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_cumulative_query_lens,
+    dsa_token_shard_key_lens,
+    get_dsa_token_shard_plan,
+)
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
     KPoolWritePlan,
@@ -19,12 +25,30 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
     init_kpool_write_plan_capture,
     update_kpool_write_plan,
 )
+from sglang.srt.layers.cp.base import get_cp_strategy
+from sglang.srt.layers.cp.interleave import is_interleave_extend
+from sglang.srt.layers.cp.interleave_kpool import materialize_compression_inputs
+from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+@dataclass(frozen=True)
+class AscendDSACPReadMetadata:
+    """Vendor query view; full-request KPool metadata remains unchanged.
+
+    Like GPU local_query_inputs, this view only changes reads. Interleaved
+    queries are one-query segments for the Ascend request-level indexer ABI.
+    """
+
+    pool_query_ends: torch.Tensor
+    pool_key_lens: torch.Tensor
+    pool_tail_lens: torch.Tensor
+    pool_page_table: torch.Tensor
 
 
 @dataclass
@@ -55,6 +79,10 @@ class AscendDSAForwardMetadata(ForwardMetadata):
     # Inputs for compress_write_npu
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    # None outside PCP; padding is excluded from pooled-indexer queries.
+    cp_query_num_tokens: Optional[int] = None
+    hif8: Optional[HiF8SparseMLA] = None
+    cp_read_metadata: Optional[AscendDSACPReadMetadata] = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +125,14 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         self.needs_cpu_seq_lens = True
         hf_config = model_runner.model_config.hf_config
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
+        self.use_hif8 = getattr(model_runner, "kv_cache_dtype_str", None) == "hif8"
+        if self.use_hif8:
+            if self.dcp_size > 1 or self.attn_cp_size > 1:
+                raise ValueError("HiF8 DSA does not support PCP or DCP")
+            if self.enable_sparsity_driven_kv_offload:
+                raise ValueError("HiF8 DSA requires the native KV pool")
+            if model_runner.server_args.indexer_kv_cache_dtype is not None:
+                raise ValueError("HiF8 DSA uses the FP8 KPool indexer")
 
         if self.dsa_index_kpool > 1:
             assert self.page_size % self.dsa_index_kpool == 0, (
@@ -107,6 +143,72 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             # Allocator pages own a whole index page; attention still reads
             # 128-token physical KV pages. Metadata inherits this value.
             self.page_size //= self.dsa_index_kpool
+
+        if self.use_hif8 and self.is_draft_worker:
+            self._hif8_draft_stream = torch.npu.Stream(device=self.device)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        super().init_forward_metadata_in_graph(forward_batch)
+        if not (self.use_hif8 and self.is_draft_worker):
+            return
+        if not forward_batch.forward_mode.is_decode():
+            return
+        seed = getattr(forward_batch.spec_info, "dsa_topk_indices", None)
+        metadata = self.forward_metadata
+        if (
+            seed is None
+            or metadata.hif8 is None
+            or seed.shape
+            != (metadata.cache_lens_int32.numel(), HiF8SparseMLA.FUSED_TOPK_WIDTH)
+            or seed.dtype != torch.int32
+            or not seed.is_contiguous()
+        ):
+            return
+        metadata.hif8.prepare_draft(
+            self._hif8_draft_stream,
+            seed,
+            metadata.pool_query_ends,
+            metadata.cache_lens_int32,
+            metadata.real_page_table.shape[1] * self.page_size,
+            self.kv_lora_rank,
+        )
+
+    def _new_hif8_state(self, batch, heads, capacity):
+        from sgl_kernel_npu.operators import attention
+
+        return HiF8SparseMLA(attention, self.device, batch, heads, capacity)
+
+    def _forward_hif8_sparse(self, q, cache, indices, layer, forward_batch, is_prefill):
+        if q.shape[0] == 0:
+            return q
+        metadata = self.forward_metadata
+        shard = get_dsa_token_shard_plan(forward_batch) if is_prefill else None
+        if shard is not None:
+            query_ends = dsa_token_shard_cumulative_query_lens(
+                forward_batch, shard, q.device
+            )
+            kv_lens = dsa_token_shard_key_lens(forward_batch, shard, q.device)
+            max_q = q.shape[0]
+        else:
+            query_ends = metadata.pool_query_ends
+            kv_lens = metadata.cache_lens_int32
+            max_q = q.shape[0] if is_prefill else q.shape[0] // kv_lens.numel()
+        if metadata.hif8 is None:
+            # Eager prefill can redistribute query heads across TP ranks.
+            metadata.hif8 = self._new_hif8_state(
+                kv_lens.numel(), q.shape[1], q.shape[0]
+            )
+        return metadata.hif8.forward(
+            layer,
+            q,
+            cache,
+            self._pad_topk_indices(indices, q.shape[0]),
+            metadata.real_page_table,
+            query_ends,
+            kv_lens,
+            max_q,
+            fixed_width=not is_prefill,
+        )
 
     def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
         return AscendDSAForwardMetadata(page_size=self.page_size)
@@ -124,6 +226,16 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # DSA derives effective lengths from the raw graph inputs after the base
         # update. Keep a separate buffer for each backend and capture bucket.
         metadata.seq_lens = seq_lens.clone()
+        if self.use_hif8:
+            width = (
+                self.speculative_num_draft_tokens
+                if forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
+                else 1
+            )
+            capacity = max(
+                bs * width, out_cache_loc.shape[0] if out_cache_loc is not None else 0
+            )
+            metadata.hif8 = self._new_hif8_state(bs, self.tp_q_head_num, capacity)
         return metadata
 
     def _query_lens_device(self, forward_batch: ForwardBatch) -> torch.Tensor:
@@ -163,7 +275,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             return cache_seqlens + self.speculative_step_id + 1
         return cache_seqlens
 
-    def _max_kv_len(self, forward_batch: ForwardBatch) -> int:
+    def _batch_max_kv_len(self, forward_batch: ForwardBatch) -> int:
         """Return the effective maximum KV length from the existing CPU mirror."""
         max_seq_len = int(
             forward_batch.seq_lens_cpu[: forward_batch.batch_size].max().item()
@@ -183,13 +295,13 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         assert isinstance(metadata, AscendDSAForwardMetadata)
         cache_lens = self._cache_lens_device(forward_batch)  #
         query_lens = self._query_lens_device(forward_batch)
-        max_kv_len = self._max_kv_len(forward_batch)
+        batch_max_kv_len = self._batch_max_kv_len(forward_batch)
         batch = forward_batch.batch_size
         device = cache_lens.device
 
         # prepare page table
         token_table = self.req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:batch], : max(1, max_kv_len)
+            forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
         ]
         page_table = (token_table[:, :: self.page_size] // self.page_size).to(
             torch.int32
@@ -200,7 +312,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         if capture:
             max_num_pages = max(
                 page_table.shape[1],
-                self.req_to_token_pool.req_to_token.shape[1] // self.page_size,
+                self.max_kv_len // self.page_size,
             )
             metadata.real_page_table = torch.zeros(
                 (batch, max_num_pages), dtype=torch.int32, device=device
@@ -251,17 +363,68 @@ class AscendDSAAttnBackend(AscendAttnBackend):
                 metadata.kpool_write_plan = plan.kpool_write_plan
                 self._mtp_update_metadata(forward_batch)
 
+        if is_interleave_extend(forward_batch):
+            self.prepare_dsa_cp_metadata(forward_batch)
+
+    def prepare_dsa_cp_metadata(self, forward_batch: ForwardBatch) -> None:
+        if self.dsa_index_kpool <= 1 or not is_interleave_extend(forward_batch):
+            return super().prepare_dsa_cp_metadata(forward_batch)
+
+        metadata = self.forward_metadata
+        if metadata.cp_query_num_tokens is not None:
+            return
+        strategy = get_cp_strategy()
+        total = sum(forward_batch.extend_seq_lens_cpu)
+        device = forward_batch.positions.device
+        local_idx = strategy.local_q_indices(total, forward_batch)
+        batch_ids = torch.repeat_interleave(
+            torch.arange(forward_batch.batch_size, device=device),
+            forward_batch.extend_seq_lens[: forward_batch.batch_size],
+            output_size=total,
+        ).index_select(0, local_idx)
+        positions = forward_batch.positions.index_select(0, local_idx)
+        causal_lens = positions.to(torch.int32) + 1
+        metadata.cp_query_num_tokens = local_idx.numel()
+
+        # A request-level causal indexer assumes consecutive query positions.
+        # Interleave queries have gaps: represent each as a one-query request
+        # whose KV endpoint is its original position, including any prefix.
+        ratio = self.dsa_index_kpool
+        metadata.cp_read_metadata = AscendDSACPReadMetadata(
+            pool_query_ends=torch.arange(
+                1, local_idx.numel() + 1, dtype=torch.int64, device=device
+            ),
+            pool_key_lens=(causal_lens // ratio).to(torch.int64),
+            pool_tail_lens=(causal_lens % ratio).to(torch.int64),
+            pool_page_table=metadata.pool_page_table.index_select(0, batch_ids),
+        )
+
+        # Sparse attention consumes padded local Q rows, whereas compression
+        # keeps the original request-level page table and global positions.
+        cp_metadata = forward_batch.attn_cp_metadata
+        padded_batch_ids = pad_local_rows(batch_ids, cp_metadata, dim=0)
+        metadata.block_tables = metadata.block_tables.index_select(0, padded_batch_ids)
+        local_positions = pad_local_rows(positions, cp_metadata, dim=0)
+        metadata.actual_seq_lengths_q = torch.arange(
+            1, local_positions.numel() + 1, dtype=torch.int32, device=device
+        )
+        metadata.actual_seq_lengths_kv = pad_local_rows(
+            causal_lens, cp_metadata, dim=0
+        ).clamp(min=1)
+        forward_batch.dsa_cp_local_positions = local_positions
+        forward_batch.dsa_cp_metadata_prepared = True
+
     def _replay_dsa_metadata(self, forward_batch: ForwardBatch):
         """Refresh captured metadata in place without replacing its buffers."""
         metadata = self.forward_metadata
         cache_lens = self._cache_lens_device(forward_batch)
         query_lens = self._query_lens_device(forward_batch)
-        max_kv_len = self._max_kv_len(forward_batch)
+        batch_max_kv_len = self._batch_max_kv_len(forward_batch)
         batch = forward_batch.batch_size
 
         # prepare page table
         token_table = self.req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:batch], : max(1, max_kv_len)
+            forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
         ]
         page_table = (token_table[:, :: self.page_size] // self.page_size).to(
             torch.int32
@@ -322,6 +485,11 @@ class AscendDSAAttnBackend(AscendAttnBackend):
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
+        if is_interleave_extend(forward_batch):
+            raise NotImplementedError(
+                "Ascend KPool prefill CP currently requires eager prefill; "
+                "set --disable-prefill-cuda-graph."
+            )
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         if in_capture:
             self._initialize_dsa_metadata(forward_batch, capture=True)
@@ -343,6 +511,13 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
     backend_cls = AscendDSAAttnBackend
 
 
+def _index_k_scale_cache(pool, layer_id: int):
+    """Return per-row scales for FP8/INT8 caches."""
+    if pool.indexer_quant:
+        return pool.get_index_k_scale_buffer(layer_id)
+    return None
+
+
 def _get_topk_npu(
     layer_id: int,
     query: torch.Tensor,
@@ -359,6 +534,20 @@ def _get_topk_npu(
     )
 
     metadata = metadata.attn_metadata
+    read_metadata = metadata.cp_read_metadata or metadata
+    output_rows = query.shape[0]
+    if metadata.cp_query_num_tokens is not None:
+        # CP padding must never participate in index selection or tail packing.
+        query = query[: metadata.cp_query_num_tokens]
+        weights = weights[: metadata.cp_query_num_tokens]
+        positions = positions[: metadata.cp_query_num_tokens]
+    if query.shape[0] == 0:
+        return torch.full(
+            (output_rows, index_topk + index_kpool - 1),
+            -1,
+            dtype=torch.int32,
+            device=query.device,
+        )
     (
         query_safe,
         weights_safe,
@@ -369,19 +558,72 @@ def _get_topk_npu(
     ) = prepare_pool_key_indexer_inputs(
         query,
         weights,
-        metadata.pool_query_ends,
-        metadata.pool_key_lens,
-        metadata.pool_tail_lens,
-        metadata.pool_page_table,
+        read_metadata.pool_query_ends,
+        read_metadata.pool_key_lens,
+        read_metadata.pool_tail_lens,
+        read_metadata.pool_page_table,
     )
 
     pool = get_token_to_kv_pool()
     kv = pool.layer_router.read(layer_id)
     pool, layer_id = kv.view, kv.view_layer_id
+    from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_MXFP4,
+        QUANT_MODE_MXFP8,
+        QUANT_MODE_TOKEN_FP8,
+        QUANT_MODE_TOKEN_INT8,
+    )
+
+    # Drive the recipe off the pool's resolved quant mode. Relying on the
+    # _quantize_npu_indexer_activation default (added for the v2 path) would
+    # silently re-quantize this legacy pool_key_indexer path with MXFP8.
+    pool_quant_mode = getattr(pool, "indexer_quant_mode", None)
+    if pool_quant_mode in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+        raise NotImplementedError(
+            "The kpool-compressed DSA indexer (pool_key_indexer) does not "
+            "support the v2 MX quantized-indexer recipes (mxfp8 / fp4_e2m1). "
+            "Use a token-wise recipe (--indexer-kv-cache-dtype=fp8_e4m3 or "
+            "int8) or disable the quantized indexer."
+        )
+
+    quant_mode = -1  # unquant BF16
+    weights_dtype = torch.bfloat16
+    if pool_quant_mode == QUANT_MODE_TOKEN_INT8:
+        quant_mode = 2  # INT8 quant
+        weights_dtype = torch.float16
+    elif pool_quant_mode == QUANT_MODE_TOKEN_FP8:
+        quant_mode = 0  # FP8 per-token-head quant
+
+    indexer_kwargs = {}
+    if quant_mode != -1:
+        from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
+            _quantize_npu_indexer_activation,
+        )
+
+        query_safe, query_descale = _quantize_npu_indexer_activation(
+            query_safe,
+            pool.indexer_hadamard_128,
+            pool.index_k_store_dtype,
+            pool.index_k_scale_dtype,
+            kpool_query=True,
+            quant_mode=pool_quant_mode,
+        )
+        if quant_mode == 0:
+            # PoolKeyIndexer expects one FP8 Q descale per token and head [T, H].
+            query_descale = query_descale.squeeze(-1)
+        elif quant_mode == 2:
+            # PI requires positive descales, including padding rows.
+            query_descale = torch.where(
+                query_descale > 0, query_descale, torch.ones_like(query_descale)
+            )
+        indexer_kwargs = dict(
+            q_descale=query_descale,
+            k_descale=pool.get_index_k_scale_buffer(layer_id),
+        )
     indices, _ = pool_key_indexer(
         query=query_safe,
         pool_key=pool.get_index_k_buffer(layer_id),
-        weights=weights_safe,
+        weights=weights_safe.to(weights_dtype),
         pool_tail_k=tail_lens_safe,
         actual_seq_q=query_ends_safe,
         actual_seq_k=pool_lens_safe,
@@ -391,16 +633,22 @@ def _get_topk_npu(
         topk=index_topk,
         pool_size=index_kpool,
         mask_mode=3,
-        quant_mode=-1,
+        quant_mode=quant_mode,
         return_value=False,
+        **indexer_kwargs,
     )
-    return pack_pool_key_indexer_indices(
+    result = pack_pool_key_indexer_indices(
         indices=indices[: query.shape[0]],
         positions=positions,
-        query_ends=metadata.pool_query_ends,
+        query_ends=read_metadata.pool_query_ends,
         topk=index_topk,
         pool_size=index_kpool,
     )
+    if result.shape[0] < output_rows:
+        result = torch.nn.functional.pad(
+            result, (0, 0, 0, output_rows - result.shape[0]), value=-1
+        )
+    return result
 
 
 def _compress_write_npu(
@@ -435,6 +683,11 @@ def _compress_write_npu(
             index_kpool=index_kpool,
         )
     elif mode.is_extend_without_speculative():
+        # Adjacent compression groups span CP ranks. All ranks materialize
+        # the same ordered inputs and update replicated cache/tail state.
+        key, gate_score, _ = materialize_compression_inputs(
+            key, gate_score, positions, forward_batch
+        )
         _compress_write_extend_npu(
             key=key,
             gate_score=gate_score,
@@ -479,6 +732,7 @@ def _compress_write_mtp_npu(
         out_cache_loc=forward_batch.out_cache_loc,
         num_draft_tokens=plan.num_draft_tokens,
         effective_n_per_batch=plan.effective_n_per_batch,
+        scale_cache=_index_k_scale_cache(pool, layer_id),
     )
 
 
@@ -514,6 +768,7 @@ def _compress_write_decode_npu(
         out_cache_loc=forward_batch.out_cache_loc,
         pool_size=index_kpool,
         slots_per_page=pool.index_page_size,
+        scale_cache=_index_k_scale_cache(pool, layer_id),
     )
 
 
@@ -536,7 +791,7 @@ def _compress_write_extend_npu(
     plan = metadata.attn_metadata.kpool_extend_plan
     assert plan is not None, "NPU DSA extend requires kpool_extend_plan"
 
-    # NPU index cache uses BF16, so tail updates cannot reuse the GPU FP8 path.
+    # Tail rings stay BF16 in quantized mode
     writes, tails = plan.writes, plan.tails
     if not writes.is_empty:
         kpool_assemble_softmax_rotate_write_cache(
@@ -551,6 +806,7 @@ def _compress_write_extend_npu(
             tail_logical_base=writes.tail_logical_base,
             ape=compress_ape,
             loc=writes.write_loc,
+            scale_cache=_index_k_scale_cache(pool, layer_id),
         )
     if not tails.is_empty:
         scatter_kpool_tail_updates(

@@ -1,4 +1,4 @@
-"""A per-request ring of draft KV rows for an all-sliding-window DFLASH draft.
+"""A per-request ring of draft KV rows for an all-sliding-window DFLASH-family draft.
 
 The draft reads only the last ``window_left + 1`` positions, and a position's
 draft KV depends on its own target hidden state alone, so each request keeps
@@ -28,6 +28,7 @@ its request's whole row block in ring order instead: decode learns the floor
 its rows are relative to only from that transfer.
 """
 
+import logging
 from contextlib import nullcontext
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -36,28 +37,56 @@ import torch
 
 from sglang.kernels.ops.speculative.dflash_ring_locs import dflash_ring_block_locs
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
-from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    get_schedule,
+    get_spec,
+)
 
-DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa4")
+logger = logging.getLogger(__name__)
+
+DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
+
+
+def dflash_dcp_mla_draft_backend() -> str:
+    """The draft backend of a DFLASH MLA draft under DCP; on gfx950, triton's
+    rank-local MLA window verify."""
+    return "triton" if get_platform().is_gfx95 else "cutedsl_mla"
+
+
+def dflash_draft_reads_rows_by_position(
+    draft_backend: Optional[str], dcp_size: int
+) -> bool:
+    """Whether an MLA draft on ``draft_backend`` reads its ``req_to_token`` rows by
+    absolute position, as the MLA-only backends do."""
+    return draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS or (
+        dcp_size > 1 and draft_backend == dflash_dcp_mla_draft_backend()
+    )
 
 
 def draft_kv_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: Optional[str],
+    page_size: Optional[int] = None,
     disaggregation_mode: str = "null",
     disaggregation_transfer_backend: str = "mooncake",
     disaggregation_decode_host_receive_threshold: float = 1.0,
     enable_unified_memory: bool = False,
     dcp_size: int = 1,
     attn_cp_size: int = 1,
+    enable_cp_tp_group_sharing: bool = False,
     enable_dp_attention: bool = False,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
 ) -> Optional[str]:
     """Why a ring cannot serve this draft, or None. Loads the draft config only
     once the launch flags allow a ring."""
-    if disaggregation_mode != "null" and disaggregation_transfer_backend != "mooncake":
+    if disaggregation_mode != "null" and disaggregation_transfer_backend not in (
+        "mooncake",
+        "nixl",
+    ):
         return (
             f"the {disaggregation_transfer_backend} PD transfer backend does not "
             "send the ring"
@@ -70,13 +99,16 @@ def draft_kv_ring_unsupported_reason(
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,
             draft_backend=draft_backend,
+            page_size=page_size,
+            disaggregation_mode=disaggregation_mode,
             dcp_size=dcp_size,
             attn_cp_size=attn_cp_size,
+            enable_cp_tp_group_sharing=enable_cp_tp_group_sharing,
             enable_dp_attention=enable_dp_attention,
             draft_window_size=draft_window_size,
             is_cuda=is_cuda,
         )
-    if draft_backend not in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+    if not dflash_draft_reads_rows_by_position(draft_backend, dcp_size):
         return f"draft backend {draft_backend!r} has no window index path"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps the compact draft table"
@@ -105,16 +137,31 @@ def _mha_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: str,
+    page_size: Optional[int],
+    disaggregation_mode: str,
     dcp_size: int,
     attn_cp_size: int,
+    enable_cp_tp_group_sharing: bool,
     enable_dp_attention: bool,
     draft_window_size: Optional[int],
     is_cuda: bool,
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
-    if dcp_size > 1 or attn_cp_size > 1:
+    if draft_backend == "trtllm_mha" and page_size is not None and page_size > 128:
+        return f"trtllm_mha splits {page_size}-token pages into 64-token kernel pages"
+    if dcp_size > 1:
         return "an MHA draft's ring has no context-parallel layout"
+    # Under CP-TP group sharing the draft runs plain TP over the CP group
+    # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
+    # TP rank r, so its ring rows hold the head shard a TP decode's ring holds.
+    if attn_cp_size > 1 and not (
+        enable_cp_tp_group_sharing and disaggregation_mode == "prefill"
+    ):
+        return (
+            "an MHA draft's ring has no context-parallel layout outside a "
+            "CP-TP group-sharing PD prefill"
+        )
     if enable_dp_attention:
         return "an MHA draft's ring is not supported with DP attention"
     if draft_window_size is not None:
@@ -147,6 +194,16 @@ def draft_kv_ring_rows_per_req(
     row so the block never lands on a key the window still reads."""
     span = window_left + 1 + block_size
     return -(-span // dcp_size) + 1
+
+
+def draft_kv_ring_holds_whole_heads(pool, draft_model_config) -> bool:
+    """Whether each rank's draft KV rows hold every KV head of the draft, as with
+    a single-KV-head draft at any TP size. Such rows are the same on every rank,
+    so PD can send them between different attention TP sizes unsliced."""
+    head_num = getattr(pool, "head_num", None)
+    return head_num is not None and head_num == int(
+        draft_model_config.get_total_num_kv_heads()
+    )
 
 
 def draft_kv_ring_paged_rows_per_req(
@@ -198,6 +255,60 @@ def draft_kv_ring_pool_rows_from_config(
     )
 
 
+def draft_kv_ring_overhead_bytes(
+    draft_runner,
+    *,
+    draft_parallel_layout=None,
+    req_to_token_rows: int,
+) -> int:
+    """Fixed bytes of a per-request draft KV ring charged against the target KV budget."""
+    if draft_runner is None or not get_spec().speculative_dflash_draft_kv_ring:
+        return 0
+    from sglang.srt.mem_cache.kv_cache_configurator.sizing_helpers import (
+        draft_loc_space_scale,
+    )
+    from sglang.srt.speculative.dflash_utils import dflash_draft_cell_size_per_token
+
+    attn_tp_size = (
+        draft_parallel_layout.attn_tp_size
+        if draft_parallel_layout is not None
+        else get_parallel().attn_tp_size
+    )
+    draft_model_config = draft_runner.model_config
+    draft_num_layers = int(draft_runner.layer_info.num_effective_layers)
+    cell_size = dflash_draft_cell_size_per_token(
+        draft_model_config=draft_model_config,
+        draft_num_layers=draft_num_layers,
+        draft_kv_cache_dtype=draft_runner.kv_cache_dtype,
+        tp_size=attn_tp_size,
+    )
+    if cell_size <= 0:
+        return 0
+    loc_scale = (
+        draft_loc_space_scale(
+            hf_config=draft_model_config.hf_config,
+            use_mla_backend=True,
+            dcp_size=get_parallel().attn_dcp_size,
+        )
+        if draft_runner.use_mla_backend
+        else 1
+    )
+    page_size = get_schedule().page_size * loc_scale
+    rows = draft_kv_ring_pool_rows_from_config(
+        draft_model_config.hf_config,
+        req_to_token_rows=req_to_token_rows,
+        page_size=page_size,
+    )
+    # The pool adds one padding page.
+    ring_bytes = (rows + page_size) * cell_size
+    logger.info(
+        "Draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+        rows,
+        ring_bytes / (1 << 30),
+    )
+    return ring_bytes
+
+
 class DFlashDraftKVRing:
     def __init__(
         self,
@@ -210,8 +321,11 @@ class DFlashDraftKVRing:
         dcp_rank: int,
         pool,
         page_size: Optional[int] = None,
+        whole_heads: bool = False,
     ):
         self.rows_per_req = rows_per_req
+        # Every rank's rows hold all the draft's KV heads (draft_kv_ring_holds_whole_heads).
+        self.whole_heads = whole_heads
         self.dcp_size = dcp_size
         self.window_left = window_left
         self.dcp_rank = dcp_rank
@@ -256,20 +370,25 @@ class DFlashDraftKVRing:
     ) -> torch.Tensor:
         """Ring locs of a draft block: ``block_size`` positions per request, in
         one launch (bitwise equal to ``locs`` on the repeated indices)."""
-        if self.paged:
-            positions = (
-                positions.reshape(-1, block_size)
-                - self.min_pos[req_pool_indices].to(positions.dtype)[:, None]
-            ).reshape(-1)
-        locs = dflash_ring_block_locs(
+        return dflash_ring_block_locs(
             req_pool_indices,
             positions,
             block_size=block_size,
             rows_per_req=self.rows_per_req,
             dcp_size=self.dcp_size,
+            min_pos=self.min_pos if self.paged else None,
+            # The kernel's sink is one row.
+            sink_add=self.sink_rows - 1,
         )
-        # The kernel's sink is one row.
-        return locs + (self.sink_rows - 1) if self.paged else locs
+
+    def prepare_block_kwargs(self, ring_locs_out: torch.Tensor) -> dict:
+        return dict(
+            ring_locs_out=ring_locs_out,
+            ring_rows_per_req=self.rows_per_req,
+            ring_dcp_size=self.dcp_size,
+            ring_min_pos=self.min_pos if self.paged else None,
+            ring_sink_add=self.sink_rows - 1,
+        )
 
     def warm_block_locs(self, max_bs: int, block_size: int) -> None:
         device = self.min_pos.device
@@ -368,3 +487,41 @@ class DFlashDraftKVRing:
             [self.min_pos.nbytes],
             [self.min_pos.element_size()],
         )
+
+
+def build_draft_kv_ring(
+    *,
+    pool,
+    draft_hf_config,
+    req_to_token_rows: int,
+    block_size: int,
+    device: torch.device,
+) -> DFlashDraftKVRing:
+    """The ring over a draft runner's ``pool``, its block locs warmed for every
+    batch size; ``block_size`` is the draft block the worker writes per step."""
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+    )
+
+    parallel = get_parallel()
+    ring = DFlashDraftKVRing(
+        rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
+        dcp_size=parallel.attn_dcp_size,
+        req_to_token_rows=req_to_token_rows,
+        device=device,
+        window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
+        dcp_rank=parallel.attn_dcp_rank,
+        pool=pool,
+        page_size=pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None,
+    )
+    ring.warm_block_locs(req_to_token_rows, block_size)
+    if parallel.tp_rank == 0:
+        logger.info(
+            "DFLASH draft KV ring: %d rows per request per rank (%d positions), "
+            "%d req_to_token rows, draft pool %d rows.",
+            ring.rows_per_req,
+            ring.span,
+            req_to_token_rows,
+            pool.size,
+        )
+    return ring

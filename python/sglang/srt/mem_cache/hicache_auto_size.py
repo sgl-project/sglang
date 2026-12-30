@@ -7,8 +7,14 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.device_pool_info import (
+    IndexKeyBufferInfo,
+    MambaStateBufferInfo,
+)
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
     MHATokenToKVPool,
     MiniMaxSparseKVPool,
     MLATokenToKVPool,
@@ -23,11 +29,12 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_class_from_storage,
     get_allocator_type,
 )
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.runtime_context import get_context, get_memory, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
+    from sglang.srt.mem_cache.hicache_draft_plan import HiCacheDraftPlan
 
 logger = logging.getLogger(__name__)
 
@@ -90,10 +97,28 @@ def _draft_bytes(target, draft) -> int:
     return total
 
 
+def _state_pool_bytes(state_pool, *, mamba_dtype: str = "auto") -> int:
+    total = _leaf_bytes(state_pool)
+    if mamba_dtype == "int8":
+        infos = state_pool.get_device_pool_infos()
+        if (
+            len(infos) == 1
+            and infos[0].pool_name == PoolName.MAMBA
+            and isinstance(infos[0].buffer_info, MambaStateBufferInfo)
+        ):
+            total = round(
+                total * MambaPoolHost.int8_host_size_ratio(infos[0].buffer_info)
+            )
+    return total
+
+
 def _estimate_hicache_bytes(
-    params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
+    params: CacheInitParams,
+    draft_plan: HiCacheDraftPlan | None,
+    *,
+    mamba_dtype: str = "auto",
 ) -> int:
-    """Device bytes whose host mirrors scale with the HiCache ratio."""
+    """Host bytes at ratio 1.0 that scale with the HiCache ratio."""
     # Every token KV view the pool routes to, and the recurrent state beside it.
     pool = params.token_to_kv_pool_allocator.get_kvcache()
     if not (isinstance(pool, _SIZEABLE_POOLS) or _sub_pool_views(pool)):
@@ -102,8 +127,20 @@ def _estimate_hicache_bytes(
             "set --hicache-ratio or --hicache-size explicitly."
         )
     total = _pool_bytes(pool)
+    # Index-key sidecars the hybrid pool owns beside its KV (SDSA, QSA) mirror
+    # one host slot per KV slot, and the views above do not count them.
+    if isinstance(pool, HybridLinearKVPool):
+        total += sum(
+            buffer.nbytes
+            for info in pool.get_device_pool_infos()
+            if isinstance(info.buffer_info, IndexKeyBufferInfo)
+            for buffer in info.buffer_info.buffers
+        )
     if params.req_to_token_pool.holds_state_slots:
-        total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
+        total += _state_pool_bytes(
+            params.token_to_kv_pool_allocator.state.pool,
+            mamba_dtype=mamba_dtype,
+        )
     drafts = params.mtp_draft_device_pools
     if draft_plan is not None and draft_plan.mode == "sidecar":
         drafts = draft_plan.device_pools
@@ -118,16 +155,28 @@ def auto_size_hicache(
 
     Resolution nulls the fraction for an explicit --hicache-ratio/--hicache-size.
     """
-    fraction = get_memory().hicache_host_memory_fraction
-    if not enabled or fraction is None:
+    if not enabled:
         yield
         return
-    requested = get_memory().hicache_ratio
-    device_bytes = _estimate_hicache_bytes(params, draft_plan)
+    memory = get_memory()
+    fraction = memory.hicache_host_memory_fraction
     kvcache_device = getattr(
         params.token_to_kv_pool_allocator.get_kvcache(), "device", None
     )
     allocator = get_allocator_class_from_storage(get_allocator_type())
+    if fraction is None:
+        budget = host_memory_budget_plain_hugetlb(allocator, kvcache_device)
+        # Every local rank samples before any rank pins, or a rank sampling late
+        # sees its siblings' pools as used and fails the preflight.
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier(group=get_parallel().world_group.cpu_group)
+        with host_memory_budget_scope(budget):
+            yield
+        return
+    requested = memory.hicache_ratio
+    device_bytes = _estimate_hicache_bytes(
+        params, draft_plan, mamba_dtype=memory.hicache_mamba_dtype
+    )
     plain_budget, hugetlb_budget = host_memory_budget_plain_hugetlb(
         allocator, kvcache_device, auto_size=True
     )

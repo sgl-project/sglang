@@ -88,7 +88,7 @@ def _cgroup_headroom(
         else:
             continue
         if ".." in relative.parts:
-            raise ValueError(f"Cannot resolve cgroup {controller} path: {membership}")
+            raise RuntimeError(f"Cannot resolve cgroup {controller} path: {membership}")
         directory = mount / relative
         if not directory.is_dir():
             continue

@@ -56,6 +56,8 @@ from cutlass.cutlass_dsl import (
 )
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 
 class MaskedSchedulerParams:
     def __init__(
@@ -874,7 +876,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         )
         # (bN, bK, RestN, RestK, RestL)
         gSFB_nkl = cute.local_tile(
-            mSFB_nkl, cute.slice_(self.mma_tiler, (0, None, None)), (None, None, None)
+            mSFB_nkl,
+            cute.slice_(self.mma_tiler_sfb, (0, None, None)),
+            (None, None, None),
         )
         # (bM, bN, RestM, RestN, RestL)
         gC_mnl = cute.local_tile(
@@ -1775,15 +1779,31 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
 
 class _RoutedSwapGemm:
-    def __init__(self, experts: int, n: int, k: int, sm_version: str):
+    def __init__(
+        self,
+        experts: int,
+        n: int,
+        k: int,
+        sm_version: str,
+        token_tile: int = 128,
+        max_active_clusters: int | None = None,
+    ):
+        if token_tile not in (32, 128):
+            raise ValueError("token_tile must be 32 or 128")
         self.experts, self.n, self.k = experts, n, k
         self.gemm = Sm100BlockScaledPersistentDenseGemmKernel(
             sf_vec_size=16,
-            mma_tiler_mn=(128, 128),
+            mma_tiler_mn=(128, token_tile),
             cluster_shape_mn=(1, 1),
             sm_version=sm_version,
         )
-        self.max_active_clusters = utils.HardwareInfo().get_max_active_clusters(1)
+        self.max_active_clusters = (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            if max_active_clusters is None
+            else max_active_clusters
+        )
 
     @cute.jit
     def __call__(
@@ -1833,9 +1853,24 @@ class _RoutedSwapGemm:
         )
 
 
+@functools.lru_cache(maxsize=None)
+def _get_grouped_nvfp4_aot_cache():
+    return get_jit_cache(
+        "inkling2_cute_grouped_nvfp4",
+        source_paths=(__file__,),
+        enable_tvm_ffi=True,
+    )
+
+
 @functools.cache
-def _compile(experts: int, n: int, k: int):
-    major, minor = torch.cuda.get_device_capability()
+def _compile(experts: int, n: int, k: int, token_tile: int = 128):
+    device = torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(device)
+    max_active_clusters = torch.cuda.get_device_properties(device).multi_processor_count
+    aot_cache = _get_grouped_nvfp4_aot_cache()
+    disk_key = (experts, n, k, token_tile, major, minor, max_active_clusters)
+    if disk_key in aot_cache:
+        return aot_cache[disk_key]
     rows, scale_rows, out_rows = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
     blocks = cute.sym_int64()
 
@@ -1847,8 +1882,15 @@ def _compile(experts: int, n: int, k: int):
             assumed_align=align,
         )
 
-    return cute.compile(
-        _RoutedSwapGemm(experts, n, k, f"sm_{major}{minor}"),
+    compiled = cute.compile(
+        _RoutedSwapGemm(
+            experts,
+            n,
+            k,
+            f"sm_{major}{minor}",
+            token_tile,
+            max_active_clusters=max_active_clusters,
+        ),
         fake(cutlass.Uint8, (experts, n, k // 2)),
         fake(cutlass.Uint8, (experts * ((n + 127) // 128 * 128) * (k // 16),)),
         fake(cutlass.Uint8, (rows, k // 2)),
@@ -1860,19 +1902,46 @@ def _compile(experts: int, n: int, k: int):
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
+    aot_cache[disk_key] = compiled
+    return compiled
 
 
 def routed_swap_matmul(
-    values, x_scales, weight, scales, counts, offsets, schedule, out
+    values,
+    x_scales,
+    weight,
+    scales,
+    counts,
+    offsets,
+    schedule,
+    out,
+    *,
+    max_expert_rows=None,
 ):
     """out[r] = values[r] @ weight[e].T for the routed rows r of each local expert
     e (offsets[e] <= r < offsets[e] + counts[e]); values/x_scales are what the routed
-    quantize kernels write, scales what swizzle_weight_scales returns, schedule is route_metadata's 128-row block
-    schedule. Other rows of out are left unset."""
+    quantize kernels write, scales what swizzle_blockscale returns, schedule is route_metadata's 128-row block
+    schedule. Other rows of out are left unset.
+
+    max_expert_rows, when supplied, must be an upper bound on counts[e] for
+    every local expert e. This precondition is not checked on the device;
+    understating the bound can leave output rows unset or use incorrect scales.
+    A bound equal to the input token count is valid only if each token routes to
+    distinct expert IDs. With duplicate IDs, include every occurrence in the
+    bound or leave it as None to use the general 128-row tile.
+    """
     experts, n, packed = weight.shape
     k = packed * 2
     scale_rows = (values.shape[0] + 127 * experts + 127) // 128 * 128
-    _compile(experts, n, k)(
+    # The model's distinct top-k experts bound each expert's rows by its input
+    # token count. At <=32 rows each active expert has one 128-row schedule block;
+    # a smaller compute tile consumes the same first scale block. No GPU scalar
+    # reads are needed, including during CUDA graph capture. Larger/unknown
+    # groups retain the original schedule and compute tile.
+    token_tile = (
+        32 if max_expert_rows is not None and 0 < max_expert_rows <= 32 else 128
+    )
+    _compile(experts, n, k, token_tile)(
         weight,
         scales.view(torch.uint8).view(-1),
         values,

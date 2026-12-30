@@ -3,7 +3,7 @@ import unittest
 
 from sglang.test.ascend.test_ascend_utils import (
     DEEPSEEK_R1_0528_W8A8_WEIGHTS_PATH,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -37,7 +37,8 @@ class TestNpuHierarchicalCacheMla(CustomTestCase):
                 "--disable-radix-cache",
                 "--chunked-prefill-size",
                 "512",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--quantization",
                 "modelslim",
                 "--attention-backend",
@@ -53,7 +54,8 @@ class TestNpuHierarchicalCacheMla(CustomTestCase):
                 16,
                 "--chunked-prefill-size",
                 "512",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--quantization",
                 "modelslim",
                 "--attention-backend",
@@ -74,7 +76,7 @@ class TestNpuHierarchicalCacheMla(CustomTestCase):
                     "ascend",
                 ]
             )
-            res = run_bench_serving(
+            res = run_bench_server_traffic(
                 model=model,
                 dataset_name="generated-shared-prefix",
                 num_prompts=128,

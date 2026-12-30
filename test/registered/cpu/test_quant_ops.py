@@ -31,7 +31,7 @@ from sglang.srt.utils import cpu_has_amx_support
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="stage-a-test-cpu-intel")
+register_cpu_ci(est_time=10, suite="extra-test-cpu-intel")
 
 # e4m3 has 3 mantissa bits, so rounding error is up to 1/16 of the value.
 FP8_RTOL = 0.0625
@@ -189,9 +189,13 @@ class TestCPUFp8QuantOps(CustomTestCase):
         self.assertEqual(layer.bias.dtype, torch.float32)
         out = scheme.apply_weights(layer, x, layer.bias)
 
-        unpacked = torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu(
-            x, weight, weight_scale, bias.float(), x.dtype, False
+        register_fake_ops(tp_size=1)
+        compiled_mm = torch.compile(
+            torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu,
+            backend="eager",
+            fullgraph=True,
         )
+        unpacked = compiled_mm(x, weight, weight_scale, bias.float(), x.dtype, False)
         torch.testing.assert_close(out, unpacked)
         ref = x.float() @ (weight.float() * weight_scale).t() + bias.float()
         torch.testing.assert_close(out.float(), ref, atol=0.1, rtol=0.05)

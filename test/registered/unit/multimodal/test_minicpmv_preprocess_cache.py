@@ -43,7 +43,9 @@ class TestMiniCPMVPreprocessCache(CustomTestCase):
         processor.image_processor = MiniCPMV4_6ImageProcessor()
         processor.processor_fingerprint = "minicpmv-test"
         processor.trust_mm_content_hashes = False
-        processor.mm_preprocess_cache = MultimodalPreprocessCache(cache_bytes)
+        processor.mm_preprocess_cache = MultimodalPreprocessCache(
+            cache_bytes, admission="all"
+        )
         processor.mm_processor_executor = None
         processor.io_executor = ThreadPoolExecutor(max_workers=2)
         return processor
