@@ -18,6 +18,7 @@ from sglang.srt.layers.logprob_processor import (
     compute_row_log_normalizer,
     get_token_ids_logprobs_chunk,
 )
+from sglang.srt.managers.req_types import TokenIdRows
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
@@ -518,7 +519,7 @@ class TestFastInputLogprobs(CustomTestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "sync detection needs CUDA")
     def test_token_ids_index_does_not_synchronize(self):
-        """Indexing by a Python token-id list must not synchronize the CUDA stream."""
+        """Token IDs stage asynchronously and per-position requests share a host copy."""
         if not is_pin_memory_available("cuda"):
             self.skipTest("without pinned memory the copy stays pageable")
         if (
@@ -528,8 +529,10 @@ class TestFastInputLogprobs(CustomTestCase):
             self.skipTest("sync debug mode does not flag a pageable H2D copy here")
 
         torch.manual_seed(0)
-        logits = torch.randn(5, VOCAB, device="cuda")
+        logits = torch.randn(9, VOCAB, device="cuda")
         truth = torch.log_softmax(logits, dim=-1)
+        left_ids, right_ids = [[3, 0, 3], []], [[2], [6, 2]]
+        requests = [[0, 3], None, TokenIdRows(left_ids), [1], TokenIdRows(right_ids)]
         for label, rows, normalizer in (
             ("fast path", logits, compute_row_log_normalizer(logits)),
             ("log-probabilities", truth, None),
@@ -542,8 +545,8 @@ class TestFastInputLogprobs(CustomTestCase):
                     idxs.clear()
                     get_token_ids_logprobs_chunk(
                         rows,
-                        [[0, 3], None, [1]],
-                        [2, 1, 2],
+                        requests,
+                        [2, 1, 2, 2, 2],
                         vals,
                         idxs,
                         log_normalizer=normalizer,
@@ -553,15 +556,28 @@ class TestFastInputLogprobs(CustomTestCase):
                 # Warm up: the first pinned-pool allocation can synchronize.
                 read()
                 self.assertIsNone(_sync_error(read))
-                (first,), none, (last,) = vals
+                (first,), none, (left,), (last,), (right,) = vals
                 torch.testing.assert_close(
                     first, truth[0:2, [0, 3]].cpu(), rtol=1e-5, atol=1e-5
                 )
                 self.assertEqual(none, [])
                 torch.testing.assert_close(
-                    last, truth[3:5, [1]].cpu(), rtol=1e-5, atol=1e-5
+                    last, truth[5:7, [1]].cpu(), rtol=1e-5, atol=1e-5
                 )
-                self.assertEqual(idxs, [[[0, 3]] * 2, [], [[1]] * 2])
+                self.assertEqual(
+                    left.values.untyped_storage().data_ptr(),
+                    right.values.untyped_storage().data_ptr(),
+                )
+                for span, start, ids in ((left, 3, left_ids), (right, 7, right_ids)):
+                    expected = [
+                        truth[start + i, row].tolist() for i, row in enumerate(ids)
+                    ]
+                    torch.testing.assert_close(
+                        span.tolist(), expected, rtol=1e-5, atol=1e-5
+                    )
+                self.assertEqual(
+                    idxs, [[[0, 3]] * 2, [], left_ids, [[1]] * 2, right_ids]
+                )
 
 
 if __name__ == "__main__":
