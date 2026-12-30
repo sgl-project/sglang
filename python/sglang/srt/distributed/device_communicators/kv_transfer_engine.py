@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 
 class TransferIntent(str, Enum):
@@ -25,6 +25,8 @@ class KVTransferEngine(ABC):
 
     session_id: str
     ib_device: Optional[str]
+    # Classic Mooncake only. A refresh updates a cached descriptor, not liveness.
+    refresh_session: Optional[Callable[[str], int]] = None
 
     @abstractmethod
     def register(self, ptr: int, length: int) -> None: ...
@@ -35,6 +37,13 @@ class KVTransferEngine(ABC):
     @abstractmethod
     def batch_register(self, ptrs: List[int], lengths: List[int]) -> None:
         """Register every region, raising RuntimeError if the engine rejects one."""
+
+    def try_register(self, ptr: int, length: int) -> bool:
+        """Register one region; False if it overlaps a registered one, so the
+        caller can retry with another allocation. Engines that cannot tell an
+        overlap apart raise on it like any other failure."""
+        self.batch_register([ptr], [length])
+        return True
 
     @abstractmethod
     def batch_deregister(self, ptrs: List[int]) -> int: ...
@@ -66,15 +75,6 @@ class KVTransferEngine(ABC):
         return self.batch_transfer_sync(
             session_id, [buffer], [peer_buffer_address], [length], intent
         )
-
-    @property
-    def supports_session_refresh(self) -> bool:
-        """Whether `refresh_session` is supported by this engine."""
-        return False
-
-    def refresh_session(self, peer_session_id: str) -> int:
-        """Refresh one cached peer without unregistering local memory."""
-        raise NotImplementedError
 
     @abstractmethod
     def send_probe(self, peer_session_id: str) -> int:

@@ -17,7 +17,10 @@ try:
 
     _import_error = None
 except ImportError as e:
-    _import_error = e
+    # Keep only the message. The exception's traceback holds every frame of the
+    # import chain, so a lazy import from a model's load_weights would keep that
+    # frame's weights alive for the life of the process.
+    _import_error = str(e)
 
 _disabled = False
 

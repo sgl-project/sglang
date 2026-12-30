@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -16,10 +16,8 @@ from sglang.srt.runtime_context import (
     get_memory,
 )
 from sglang.srt.utils.common import run_with_deadline
+from sglang.srt.utils.device import get_device_module, is_npu
 from sglang.srt.utils.network import NetworkAddress, get_free_port, get_local_ip_auto
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +131,13 @@ class MooncakeTransferEngine(KVTransferEngine):
             ) from e
 
         self.engine = TransferEngine()
+        # The classic binding also exposes the method under its TENT shim,
+        # where it returns ERR_NOT_IMPLEMENTED. Match isTransferEngineEnvEnabled.
+        if hasattr(self.engine, "refresh_session") and all(
+            os.environ.get(key) in (None, "0", "false", "off", "no")
+            for key in ("MC_USE_TENT", "MC_USE_TEV1")
+        ):
+            self.refresh_session = self.engine.refresh_session
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -200,6 +205,18 @@ class MooncakeTransferEngine(KVTransferEngine):
                 "see the Mooncake log above for the cause"
             )
 
+    def try_register(self, ptr: int, length: int) -> bool:
+        """Register one region; False if it overlaps a registered one, so the
+        caller can retry with another allocation. Any other failure raises."""
+        ret_value = self.engine.batch_register_memory([ptr], [length])
+        if ret_value == _ERR_ADDRESS_OVERLAPPED:
+            return False
+        if ret_value != 0:
+            raise RuntimeError(
+                f"Mooncake failed to register [{ptr:#x}, +{length}) (ret={ret_value})"
+            )
+        return True
+
     def batch_deregister(self, ptrs: List[int]) -> int:
         """Batch deregister multiple memory regions."""
         try:
@@ -218,7 +235,8 @@ class MooncakeTransferEngine(KVTransferEngine):
         device_name: Optional[str],
     ) -> None:
         """Initialize the mooncake instance."""
-        if envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.get():
+        use_ascend_transfer = envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.get()
+        if use_ascend_transfer:
             npu_phy_id = envs.ASCEND_NPU_PHY_ID.get()
             suffix = self.gpu_id if npu_phy_id == -1 else npu_phy_id
             hostname += f":{get_free_port()}:npu_{suffix}"
@@ -228,13 +246,19 @@ class MooncakeTransferEngine(KVTransferEngine):
             # Default is "rdma"; set MOONCAKE_PROTOCOL=efa on AWS EFA hardware.
             protocol = envs.MOONCAKE_PROTOCOL.get()
 
-        ret_value = run_with_deadline(
-            lambda: self.engine.initialize(
+        def initialize_engine():
+            # Ascend Direct reads the device context of the deadline thread.
+            if use_ascend_transfer and is_npu():
+                get_device_module().set_device(self.gpu_id)
+            return self.engine.initialize(
                 hostname,
                 "P2PHANDSHAKE",
                 protocol,
                 device_name if device_name is not None else "",
-            ),
+            )
+
+        ret_value = run_with_deadline(
+            initialize_engine,
             timeout_s=envs.SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT.get(),
             what=f"Mooncake TransferEngine.initialize({hostname!r}, {protocol!r}, {device_name!r})",
         )
@@ -305,14 +329,6 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def get_session_id(self):
         return self.session_id
-
-    @property
-    def supports_session_refresh(self) -> bool:
-        return hasattr(self.engine, "refresh_session")
-
-    def refresh_session(self, peer_session_id: str) -> int:
-        """Refresh one cached peer without unregistering local memory."""
-        return self.engine.refresh_session(peer_session_id)
 
     def send_probe(self, peer_session_id: str) -> int:
         return self.engine.send_probe(peer_session_id)
