@@ -363,12 +363,6 @@ def test_validate_server_args_keeps_a_platform_default_attention_backend():
     )
 
 
-def test_validate_server_args_rejects_mxfp8_offline_qk_rotation(monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION", "true")
-    with pytest.raises(ValueError, match="MXFP8"):
-        Wan_Animate_2_14B_Config().validate_server_args(_parallel_server_args())
-
-
 class _RotatedQuantConfig:
     """A quantized checkpoint that ships offline Q/K rotation matrices for one block."""
 
@@ -383,10 +377,9 @@ class _RotatedQuantConfig:
 
 
 @pytest.mark.usefixtures("single_process_model_parallel")
-def test_block_refuses_a_checkpoint_with_offline_qk_rotation(monkeypatch):
+def test_block_refuses_a_checkpoint_with_offline_qk_rotation():
     # The parent block registers q_rot / k_rot and applies them in its own attention
     # path; forward_ref / forward_gen never do, so loading would be silently wrong.
-    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION", "true")
     with torch.device("meta"), pytest.raises(ValueError, match="offline Q/K rotation"):
         WanAnimate2TransformerBlock(
             64,

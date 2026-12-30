@@ -186,6 +186,7 @@ return {
     "gb200",
     "h200",
     "h100",
+    "a100",
     "xeon",
     "mi300x",
     "mi355x",
@@ -205,8 +206,9 @@ return {
     "b70",
   ],
   hardware: [
+    { id: "a100", label: "A100", vram: "80GB", vendor: "ampere" },
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
-    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "consumer" },
+    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx6000ada", label: "RTX 6000 Ada", vram: "48GB", vendor: "consumer" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
@@ -220,7 +222,6 @@ return {
     { id: "rtx3060", label: "RTX 3060", vram: "12GB", vendor: "consumer" },
     { id: "b70", label: "Arc Pro B70", vram: "32GB", vendor: "intel" },
   ],
-  groupHardware: false,
 
   matchDims: [],
 
@@ -622,15 +623,25 @@ return {
         // T2VA 124f 36.0 vs 38.7 s); FSDP stays available as a placement.
         { id: "b200-resident-4", hw: "b200", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
         { id: "b200-fsdp-4", hw: "b200", nodes: 1, gpus_per_node: 4, placement: "fsdp", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
+        { id: "b200-resident-2", hw: "b200", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "b200-resident-1", hw: "b200", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "b300-resident-8", hw: "b300", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 1, ulysses_degree: 8, ring_degree: 1, encoder: "auto", default: true },
         { id: "b300-fsdp-8", hw: "b300", nodes: 1, gpus_per_node: 8, placement: "fsdp", tp_size: 1, ulysses_degree: 8, ring_degree: 1, encoder: "auto" },
         { id: "gb300-resident-4", hw: "gb300", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto", default: true },
         { id: "gb200-resident-4", hw: "gb200", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto", default: true, unverified: true },
+        { id: "h200-resident-8", hw: "h200", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 1, ulysses_degree: 8, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "h200-resident-4", hw: "h200", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto", default: true },
         { id: "h200-fsdp-4", hw: "h200", nodes: 1, gpus_per_node: 4, placement: "fsdp", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
+        { id: "h200-resident-2", hw: "h200", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "h200-resident-1", hw: "h200", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "h200-cross-node-16", hw: "h200", nodes: 2, gpus_per_node: 8, placement: "resident", tp_size: 1, ulysses_degree: 8, ring_degree: 2, encoder: "replicate" },
+        { id: "h100-resident-8", hw: "h100", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 2, ulysses_degree: 4, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "h100-resident-4", hw: "h100", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 2, ulysses_degree: 2, ring_degree: 1, encoder: "auto", default: true },
         { id: "h100-fsdp-4", hw: "h100", nodes: 1, gpus_per_node: 4, placement: "fsdp", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
+        { id: "h100-resident-2", hw: "h100", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "a100-resident-8", hw: "a100", nodes: 1, gpus_per_node: 8, placement: "resident", tp_size: 2, ulysses_degree: 4, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "a100-resident-4", hw: "a100", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 2, ulysses_degree: 2, ring_degree: 1, encoder: "auto", default: true, verifiedWhen: (s) => s.weights === "fl2va" },
+        { id: "a100-resident-2", hw: "a100", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", verifiedWhen: (s) => s.weights === "fl2va" },
         { id: "mi300x-resident-1", hw: "mi300x", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto" },
         { id: "mi300x-resident-2", hw: "mi300x", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 1, ulysses_degree: 2, ring_degree: 1, encoder: "auto" },
         { id: "mi300x-resident-4", hw: "mi300x", nodes: 1, gpus_per_node: 4, placement: "resident", tp_size: 1, ulysses_degree: 4, ring_degree: 1, encoder: "auto" },
@@ -763,7 +774,9 @@ return {
         && entry.tp_size === topology.tp_size
         && entry.ulysses_degree === topology.ulysses_degree
         && entry.ring_degree === topology.ring_degree);
-      const topologyVerified = !!recipe && !recipe.unverified && errors.length === 0;
+      const topologyVerified = !!recipe && !recipe.unverified
+        && (!recipe.verifiedWhen || recipe.verifiedWhen(s))
+        && errors.length === 0;
       const encoderVerified = s.encoder === "auto"
         || s.encoder === recipe?.encoder
         || (s.nodes > 1 && s.encoder === "replicate");
@@ -814,7 +827,9 @@ return {
       let automaticAttention = "FlashAttention (auto)";
       if (["mi300x", "mi355x"].includes(s.hw)) {
         automaticAttention = "AITER (auto)";
-      } else if (topology.ring_degree === 1 && ["b200", "b300", "gb200", "gb300"].includes(s.hw)) {
+      } else if (topology.ring_degree === 1 && ["b200", "gb200"].includes(s.hw)) {
+        automaticAttention = "FlashInfer cute-dsl (main) / cuDNN / FA (auto)";
+      } else if (topology.ring_degree === 1 && ["b300", "gb300"].includes(s.hw)) {
         automaticAttention = "Dynamic cuDNN / FA (auto)";
       } else if (topology.ring_degree === 1 && ["rtx5090", "rtx4090"].includes(s.hw)) {
         automaticAttention = "Torch SDPA (auto)";
@@ -889,51 +904,61 @@ return {
       target: "curl",
       label: "FL2VA first frame URI",
       default: "file:///data/minimax-h3/first-frame.png",
+      showWhen: (s) => s.mode === "i2va" || s.mode === "fl2va",
     },
     LAST_FRAME: {
       target: "curl",
       label: "FL2VA last frame URI",
       default: "file:///data/minimax-h3/last-frame.png",
+      showWhen: (s) => s.mode === "l2va" || s.mode === "fl2va",
     },
     INPUT_VIDEO: {
       target: "curl",
       label: "First video URI",
       default: "file:///data/minimax-h3/video-1.mp4",
+      showWhen: (s) => ["v2v", "video_audio", "mixed_ref"].includes(s.mode),
     },
     INPUT_VIDEO_START_SECONDS: {
       target: "curl",
       label: "First video start (seconds)",
       default: "0",
+      showWhen: (s) => ["v2v", "video_audio", "mixed_ref"].includes(s.mode),
     },
     SECOND_INPUT_VIDEO: {
       target: "curl",
       label: "Second video URI (mixed ref)",
       default: "file:///data/minimax-h3/video-2.mp4",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
     SECOND_INPUT_VIDEO_START_SECONDS: {
       target: "curl",
       label: "Second video start (seconds)",
       default: "0",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
     REFERENCE_IMAGE: {
       target: "curl",
       label: "First reference image URI",
       default: "file:///data/minimax-h3/reference-1.png",
+      showWhen: (s) => ["ref_image", "ref_image_audio", "mixed_ref"].includes(s.mode),
     },
     SECOND_REFERENCE_IMAGE: {
       target: "curl",
       label: "Second reference image URI",
       default: "file:///data/minimax-h3/reference-2.png",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
     REFERENCE_AUDIO: {
       target: "curl",
       label: "First reference audio URI",
       default: "file:///data/minimax-h3/reference-1.mp3",
+      showWhen: (s) => ["ref_image_audio", "audio_only", "mixed_ref"].includes(s.mode),
     },
     SECOND_REFERENCE_AUDIO: {
       target: "curl",
       label: "Second reference audio URI",
       default: "file:///data/minimax-h3/reference-2.mp3",
+      showWhen: (s) => s.mode === "mixed_ref",
     },
   },
 
@@ -1067,15 +1092,16 @@ return {
 
   // Publish Docker only after the platform's H3 image/command has been validated.
   runModes: (s) =>
-    ["mi300x", "mi355x", "gb200", "gb300", "xeon"].includes(s.hw)
+    ["mi300x", "mi355x", "gb200", "gb300", "dgx-spark", "xeon"].includes(s.hw)
       ? ["python"]
       : ["docker", "python"],
 
   dockerImages: {
-    b200: "lmsysorg/sglang-nightly:dev",
-    b300: "lmsysorg/sglang-nightly:dev",
-    h200: "lmsysorg/sglang-nightly:dev",
-    h100: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang:v1.0.1",
+    b300: "lmsysorg/sglang:v1.0.1",
+    h200: "lmsysorg/sglang:v1.0.1",
+    h100: "lmsysorg/sglang:v1.0.1",
+    a100: "lmsysorg/sglang:v1.0.1",
     b70: "lmsysorg/sglang:v1.0.0-xpu",
   },
 

@@ -13,6 +13,7 @@ import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.hy_v4 import HYV4VLVisionConfig
+from sglang.srt.configs.hy_v4_dfly import flatten_dfly_config_groups
 from sglang.srt.configs.hy_v4_vl_processing import HYV4VLProcessor
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
@@ -20,6 +21,8 @@ from sglang.srt.multimodal.customized_mm_processor_utils import (
 
 SPARSE_ATTENTION = "deepseek_sparse_attention"
 SLIDING_ATTENTION = "sliding_attention"
+# Per-request ring slots (>= compress_ratio + max verify width) for open IndexPool tails.
+INDEXPOOL_RING_SIZE = 32
 _SPARSE_ALIASES = {
     "sparse",
     "sparse_attention",
@@ -100,6 +103,9 @@ def _normalize_quantization_config(quant: Optional[dict]) -> Optional[dict]:
     if not quant:
         return quant
     quant = dict(quant)
+    groups = quant.get("config_groups")
+    if isinstance(groups, dict):
+        quant["config_groups"] = flatten_dfly_config_groups(groups)
     ignored = quant.get("modules_to_not_convert")
     if ignored:
         normalized = []
@@ -448,6 +454,11 @@ class HYV4FlashConfig(PretrainedConfig):
         quant = getattr(self.text_config, "quantization_config", None)
         if quant is not None:
             kwargs["quantization_config"] = quant
+        elif kwargs.get("quantization_config") is not None:
+            kwargs["quantization_config"] = _normalize_quantization_config(
+                kwargs["quantization_config"]
+            )
+            self.text_config.quantization_config = kwargs["quantization_config"]
         super().__init__(**kwargs)
         for key in _TOP_LEVEL_TEXT_KEYS:
             if hasattr(self.text_config, key):
@@ -477,4 +488,9 @@ class HYV4FlashConfig(PretrainedConfig):
         return self.text_config
 
 
-__all__ = ["HYV4FlashConfig", "HYV4FlashDFlyConfig", "HYV4FlashTextConfig"]
+__all__ = [
+    "HYV4FlashConfig",
+    "HYV4FlashDFlyConfig",
+    "HYV4FlashTextConfig",
+    "INDEXPOOL_RING_SIZE",
+]
