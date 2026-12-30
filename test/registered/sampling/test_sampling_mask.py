@@ -371,8 +371,8 @@ class TestSamplingMaskCapture(CustomTestCase):
 
         self.assertIsNotNone(capture)
         self.assertEqual(capture.batch_rows.cpu().tolist(), requested_rows)
-        self.assertEqual(tuple(capture.weights.shape), (len(requested_rows), 5))
-        self.assertEqual(tuple(capture.token_ids.shape), (len(requested_rows), 5))
+        self.assertEqual(tuple(capture.weights.shape), (len(requested_rows), 2))
+        self.assertEqual(tuple(capture.token_ids.shape), (len(requested_rows), 2))
 
         output = self._materialize(sampled, capture, requested_rows)
         for batch_row in requested_rows:

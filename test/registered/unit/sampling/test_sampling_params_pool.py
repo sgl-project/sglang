@@ -1,4 +1,3 @@
-import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,7 +7,7 @@ import torch
 from sglang.srt.sampling.logit_bias import LogitBiasEntries, apply_logit_bias
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool, SamplingRows
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -19,6 +18,7 @@ NUM_ROWS = 8
 VOCAB_SIZE = 8
 DEVICE = "cpu"
 POOL = "sglang.srt.sampling.sampling_params_pool"
+INFO = "sglang.srt.sampling.sampling_batch_info"
 
 
 def _make_pool():
@@ -47,24 +47,30 @@ def _req(
             sampling_seed=seed,
             watermark=watermark,
             logit_bias=logit_bias,
+            custom_params=None,
         ),
         filler_seed=filler_seed,
         penalty_index=penalty_index,
         logit_bias_entries=(
             None if logit_bias is None else LogitBiasEntries.parse(logit_bias)
         ),
+        grammar=None,
+        custom_logit_processor=None,
+        return_sampling_mask=False,
+        return_sampling_logprobs=False,
     )
 
 
-def _gather(pool, slots) -> SamplingRows:
+def _gather(pool, slots) -> SamplingBatchInfo:
     indices = torch.tensor(slots, dtype=torch.int64)
-    return pool.gather(indices, indices)
+    return pool.gather([_req(s) for s in slots], indices, indices)
 
 
 def _exec(deterministic=False, watermark_algorithm=None):
     return SimpleNamespace(
         deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
         features=SimpleNamespace(
+            enable_custom_logit_processor=False,
             enable_watermark=watermark_algorithm is not None,
             watermark_algorithm=watermark_algorithm,
             watermark_key="0xfedcba9876543210",
@@ -83,7 +89,7 @@ class _PoolTestCase(CustomTestCase):
         super().setUp()
         self.exec_ns = _exec()
         self.spec_ns = SimpleNamespace(speculative_algorithm=None)
-        for module in (POOL, "sglang.srt.sampling.watermarking.runtime"):
+        for module in (POOL, INFO, "sglang.srt.sampling.watermarking.runtime"):
             exec_patch = patch(f"{module}.get_exec", lambda: self.exec_ns)
             exec_patch.start()
             self.addCleanup(exec_patch.stop)
@@ -195,13 +201,6 @@ class TestSamplerParams(_PoolTestCase):
         self.assertFalse(rest.facts.need_min_p)
         self.assertFalse(rest.facts.any_greedy)
         self.assertEqual(rest.facts.max_top_k, 20)
-
-    def test_rows_fields_are_sampling_batch_info_fields(self):
-        """set_launch_state sets the rows by name and copy_for_forward copies only
-        dataclass fields, so a SamplingRows field SamplingBatchInfo does not
-        declare would not reach the forward."""
-        fields = {f.name for f in dataclasses.fields(SamplingBatchInfo)}
-        self.assertLessEqual(set(SamplingRows._fields), fields)
 
 
 class TestSeeds(_PoolTestCase):
@@ -315,10 +314,10 @@ class TestSlotLifecycle(_PoolTestCase):
 BIAS_VOCAB_SIZE = 16
 
 
-def _applied_bias(rows: SamplingRows) -> torch.Tensor:
+def _applied_bias(info: SamplingBatchInfo) -> torch.Tensor:
     """The gathered logit_bias added to zero logits, one row per batch row."""
-    logits = torch.zeros(len(rows.top_ks), BIAS_VOCAB_SIZE)
-    apply_logit_bias(logits, SimpleNamespace(logit_bias=rows.logit_bias))
+    logits = torch.zeros(len(info.top_ks), BIAS_VOCAB_SIZE)
+    apply_logit_bias(logits, info)
     return logits
 
 
