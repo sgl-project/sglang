@@ -846,9 +846,11 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
 
     def test_factory_replaces_the_local_keys(self):
         defaults = _defaults()
-        custom_keys = lambda view: torch.zeros(
-            view.values.shape[0], dtype=torch.int64, device=view.values.device
-        )
+
+        def custom_keys(view):
+            return torch.zeros(
+                view.values.shape[0], dtype=torch.int64, device=view.values.device
+            )
 
         def factory(stock):
             return spec.SpeculativeRuntimeHooks(local_keys=custom_keys)
