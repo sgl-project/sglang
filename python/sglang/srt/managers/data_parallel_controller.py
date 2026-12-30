@@ -28,7 +28,10 @@ import psutil
 import setproctitle
 import zmq
 
-from sglang.srt.disaggregation.late_dp_placement import LatePlacementBroker
+from sglang.srt.disaggregation.late_dp_placement import (
+    LatePlacementBroker,
+    late_placement_enabled,
+)
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -111,6 +114,9 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    # At admission as TOTAL_REQUESTS; the final rank is picked when the KV is ready
+    # (disaggregation/late_dp_placement.py).
+    KV_READY = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -202,11 +208,13 @@ class DataParallelController:
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.KV_READY: self.total_requests_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.KV_READY,
         )
 
         parallel = get_parallel()
@@ -297,7 +305,7 @@ class DataParallelController:
     def maybe_init_late_placement(self, port_args: PortArgs) -> None:
         """Decode only: place each request at prefill readiness, see
         disaggregation/late_dp_placement.py."""
-        if not get_disagg().disaggregation_decode_late_dp_placement:
+        if not late_placement_enabled():
             return
         if get_parallel().node_rank != 0:
             return

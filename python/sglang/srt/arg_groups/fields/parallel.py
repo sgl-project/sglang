@@ -110,13 +110,19 @@ class Parallel(msgspec.Struct):
     load_balance_method: A[
         str,
         Arg(
-            help="The load balancing strategy for data parallelism.",
+            help="The load balancing strategy for data parallelism. kv_ready, on a "
+            "PD decode server with DP attention, picks a request's DP rank when its "
+            "KV is ready instead of at admission: the least-loaded rank with KV room, "
+            "overriding the rank a router picks. It needs a just_in_time, "
+            "prefill_start or prefill_complete decode allocation policy and the "
+            "mooncake transfer backend.",
             choices=[
                 "auto",
                 "round_robin",
                 "follow_bootstrap_room",
                 "total_requests",
                 "total_tokens",
+                "kv_ready",
             ],
         ),
     ] = "auto"

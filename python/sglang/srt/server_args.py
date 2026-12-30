@@ -928,7 +928,7 @@ class PortArgs:
     instance_id: str = ""
 
     # zmq address for decode DP ranks to hand requests back to the DP controller
-    # (--disaggregation-decode-late-dp-placement; DP attention TCP mode only).
+    # (--load-balance-method kv_ready; DP attention TCP mode only).
     decode_placement_ipc_name: str = ""
 
     @staticmethod
@@ -1075,7 +1075,7 @@ class PortArgs:
                     wait_port_available(metrics_port, "metrics_port")
                     if server_args.nnodes > 1:
                         wait_port_available(load_collector_port, "load_collector_port")
-                    if cfg.disaggregation_decode_late_dp_placement:
+                    if cfg.load_balance_method == "kv_ready":
                         wait_port_available(
                             decode_placement_port, "decode_placement_port"
                         )

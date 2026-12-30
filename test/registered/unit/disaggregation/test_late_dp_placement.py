@@ -1,4 +1,4 @@
-"""Decode late DP placement (--disaggregation-decode-late-dp-placement): the controller's
+"""Decode late DP placement (--load-balance-method kv_ready): the controller's
 placement book, the decode rank's readiness hand-back, and the deployment gate. The
 transport path (no second BOOTSTRAP, Success to the placed rank, late failures) is in
 test_prefill_complete_integration.py; the controller routing in
@@ -599,10 +599,9 @@ class TestDeploymentGate(CustomTestCase):
             disaggregation_mode="decode",
             disaggregation_decode_allocation_policy="just_in_time",
             disaggregation_transfer_backend="mooncake",
-            disaggregation_decode_late_dp_placement=True,
             tp_size=8,
             attn_dp_size=8,
-            load_balance_method="total_requests",
+            load_balance_method="kv_ready",
         )
         kwargs.update(overrides)
         args = ServerArgs(**kwargs)
@@ -613,7 +612,7 @@ class TestDeploymentGate(CustomTestCase):
         for policy in ("just_in_time", "prefill_start", "prefill_complete"):
             with self.subTest(policy=policy):
                 args = self._validate(disaggregation_decode_allocation_policy=policy)
-                self.assertTrue(args.disaggregation_decode_late_dp_placement)
+                self.assertEqual(args.load_balance_method, "kv_ready")
 
     def test_rejects_an_unsupported_deployment_at_startup(self):
         for override in (
@@ -621,21 +620,20 @@ class TestDeploymentGate(CustomTestCase):
             dict(disaggregation_decode_enable_radix_cache=True),
             dict(disaggregation_transfer_backend="nixl"),
             dict(attn_dp_size=1),
-            dict(load_balance_method="auto"),
-            dict(load_balance_method="round_robin"),
+            dict(disaggregation_mode="prefill"),
             dict(elastic_ep_backend="mooncake"),
         ):
             with self.subTest(**override):
                 with self.assertRaisesRegex(
-                    ValueError, "--disaggregation-decode-late-dp-placement needs"
+                    ValueError, "--load-balance-method kv_ready needs"
                 ):
                     self._validate(**override)
 
-    def test_flag_off_builds_nothing(self):
+    def test_other_load_balance_method_builds_nothing(self):
         with patch.object(
             late_dp_placement,
-            "get_disagg",
-            return_value=SimpleNamespace(disaggregation_decode_late_dp_placement=False),
+            "get_parallel",
+            return_value=SimpleNamespace(load_balance_method="total_requests"),
         ):
             self.assertIsNone(maybe_create_decode_late_placement("tcp://127.0.0.1:1"))
 

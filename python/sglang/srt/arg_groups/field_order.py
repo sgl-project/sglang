@@ -646,6 +646,5 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_admission_max_wait_ms",
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
-    "disaggregation_decode_late_dp_placement",
 )
 # fmt: on

@@ -117,7 +117,7 @@ class TestJustInTimeMidPrefillDpAttentionPrefill(
 
 
 class TestJustInTimeDecodeLateDpPlacement(single_gpu._PrefillCompleteServer):
-    """Decode on two attention DP ranks with --disaggregation-decode-late-dp-placement:
+    """Decode on two attention DP ranks with --load-balance-method kv_ready:
     the rank that admits a request hands it back to the DP controller at readiness,
     and the controller places it on a rank, which reserves at once. A retracted
     request rebootstraps on the rank that holds it."""
@@ -130,8 +130,7 @@ class TestJustInTimeDecodeLateDpPlacement(single_gpu._PrefillCompleteServer):
         "--attn-dp-size",
         "2",
         "--load-balance-method",
-        "total_requests",
-        "--disaggregation-decode-late-dp-placement",
+        "kv_ready",
     ]
 
     _cases = single_gpu.TestPrefillCompleteAllocation

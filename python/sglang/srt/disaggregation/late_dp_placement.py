@@ -1,4 +1,4 @@
-"""Decode DP-rank placement at prefill readiness (``--disaggregation-decode-late-dp-placement``).
+"""Decode DP-rank placement at prefill readiness (``--load-balance-method kv_ready``).
 
 DP-attention decode ranks step in lockstep, so the rank with the most running
 requests sets every rank's step. A rank picked at admission (by the router's
@@ -43,7 +43,7 @@ from sglang.srt.managers.io_struct import (
     encode_time_stats,
     sock_send,
 )
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_zmq_socket
 
 if TYPE_CHECKING:
@@ -77,6 +77,10 @@ def _kv_free_tokens(load: LoadSnapshot) -> Optional[int]:
     committed = load.num_used_tokens + load.num_prealloc_ready_tokens
     headroom = int(_KV_HEADROOM_FRAC * load.max_total_num_tokens)
     return load.max_total_num_tokens - headroom - committed
+
+
+def late_placement_enabled() -> bool:
+    return get_parallel().load_balance_method == "kv_ready"
 
 
 def _room_ttl_s() -> float:
@@ -237,7 +241,7 @@ class DecodeLatePlacement:
 
 
 def maybe_create_decode_late_placement(address: str) -> Optional[DecodeLatePlacement]:
-    if not get_disagg().disaggregation_decode_late_dp_placement:
+    if not late_placement_enabled():
         return None
     parallel = get_parallel()
     return DecodeLatePlacement(
