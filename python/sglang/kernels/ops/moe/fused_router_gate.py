@@ -13,8 +13,8 @@
 # ==============================================================================
 """Fused FP32-weight MoE router gate GEMM + biased sigmoid (grouped) top-k.
 
-Targets SM90+ small-M decode batches (``1 <= M <= 64``) where ``MoEGate.weight``
-is FP32 and ``hidden_states`` is BF16. Replaces the unfused
+Targets NVIDIA SM9x/SM10x/SM12x small-M decode batches (``1 <= M <= 64``) where
+``MoEGate.weight`` is FP32 and ``hidden_states`` is BF16. Replaces the unfused
 ``hidden_states.float() -> F.linear -> biased_grouped_topk`` chain with a
 16-way split-K TF32x3 GEMM (reading BF16 activations directly without
 materializing an FP32 copy while preserving FP32 accuracy) followed by a fused
@@ -23,33 +23,32 @@ split-K reduction + biased sigmoid top-k.
 
 from __future__ import annotations
 
-import functools
 from typing import Tuple
 
 import torch
 import triton
 import triton.language as tl
 
-_MAX_TOKENS = 64
+from sglang.kernels.arch import current_arch
+
+FUSED_FP32_ROUTER_MAX_TOKENS = 64
+_SUPPORTED_SM_MAJORS = frozenset({9, 10, 12})
 _SPLIT_K = 16
 _BLOCK_E = 32
 _BLOCK_K = 64
 _RENORM_EPS = tl.constexpr(1e-20)
 
 
-@functools.lru_cache(maxsize=None)
-def _is_sm90_plus(device_index: int) -> bool:
-    return torch.version.hip is None and torch.cuda.get_device_capability(
-        device_index
-    ) >= (9, 0)
+def is_supported_fused_fp32_router_gate_arch() -> bool:
+    cuda = current_arch().cuda
+    return cuda is not None and cuda.major in _SUPPORTED_SM_MAJORS
 
 
 def _is_pow2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
-def can_use_fused_fp32_router_gate(
-    hidden_states: torch.Tensor,
+def supports_fused_fp32_router_gate_config(
     weight: torch.Tensor,
     correction_bias: torch.Tensor,
     *,
@@ -57,37 +56,16 @@ def can_use_fused_fp32_router_gate(
     num_expert_group: int = 1,
     topk_group: int = 1,
 ) -> bool:
-    """Return True if the SM90+ fused FP32 router gate covers this call."""
+    """Return True if static arch, dtypes, and router geometry are supported."""
     if (
-        not hidden_states.is_cuda
-        or hidden_states.dtype != torch.bfloat16
-        or hidden_states.ndim != 2
-        or hidden_states.stride(1) != 1
-        or not (0 < hidden_states.shape[0] <= _MAX_TOKENS)
-        or not _is_sm90_plus(hidden_states.device.index)
-    ):
-        return False
-    if (
-        not weight.is_cuda
-        or weight.device != hidden_states.device
+        not is_supported_fused_fp32_router_gate_arch()
         or weight.dtype != torch.float32
-        or weight.ndim != 2
-        or not weight.is_contiguous()
-    ):
-        return False
-    if (
-        not correction_bias.is_cuda
-        or correction_bias.device != hidden_states.device
-        or correction_bias.ndim != 1
-        or not correction_bias.is_contiguous()
         or correction_bias.dtype not in (torch.float32, torch.bfloat16)
     ):
         return False
     num_experts, hidden_size = weight.shape
     if (
-        hidden_states.shape[1] != hidden_size
-        or correction_bias.shape[0] != num_experts
-        or not (32 <= num_experts <= 512 and num_experts % _BLOCK_E == 0)
+        not (32 <= num_experts <= 512 and num_experts % _BLOCK_E == 0)
         or hidden_size < _SPLIT_K * _BLOCK_K
         or hidden_size % (_SPLIT_K * _BLOCK_K) != 0
         or not _is_pow2(top_k)
@@ -105,6 +83,29 @@ def can_use_fused_fp32_router_gate(
         and num_experts // num_expert_group >= 2
         and 1 <= topk_group < num_expert_group
         and topk_group * (num_experts // num_expert_group) >= top_k
+    )
+
+
+def can_use_fused_fp32_router_gate(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    correction_bias: torch.Tensor,
+    *,
+    top_k: int,
+    num_expert_group: int = 1,
+    topk_group: int = 1,
+) -> bool:
+    """Return True if the fused FP32 router gate covers this call."""
+    return (
+        hidden_states.dtype == torch.bfloat16
+        and 0 < hidden_states.shape[0] <= FUSED_FP32_ROUTER_MAX_TOKENS
+        and supports_fused_fp32_router_gate_config(
+            weight,
+            correction_bias,
+            top_k=top_k,
+            num_expert_group=num_expert_group,
+            topk_group=topk_group,
+        )
     )
 
 
@@ -253,14 +254,6 @@ def fused_fp32_router_gate(
     topk_group: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute FP32-weight router GEMM and biased sigmoid (grouped) top-k."""
-    assert can_use_fused_fp32_router_gate(
-        hidden_states,
-        weight,
-        correction_bias,
-        top_k=top_k,
-        num_expert_group=num_expert_group,
-        topk_group=topk_group,
-    ), "Inputs do not satisfy fused_fp32_router_gate preconditions"
     m = hidden_states.shape[0]
     num_experts, hidden_size = weight.shape
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)

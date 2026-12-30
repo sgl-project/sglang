@@ -9,6 +9,7 @@ import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
 from sglang.kernels.ops.moe.fused_router_gate import (
     can_use_fused_fp32_router_gate,
     fused_fp32_router_gate,
+    is_supported_fused_fp32_router_gate_arch,
 )
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat, biased_grouped_topk_impl
@@ -19,10 +20,8 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 _SM90_SKIP = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.version.hip is not None
-    or torch.cuda.get_device_capability() < (9, 0),
-    reason="fused_fp32_router_gate requires NVIDIA CUDA SM90+",
+    not is_supported_fused_fp32_router_gate_arch(),
+    reason="fused_fp32_router_gate requires NVIDIA CUDA SM9x/SM10x/SM12x",
 )
 
 
@@ -215,6 +214,7 @@ def test_deepseek_v2_try_fused_fp32_gate_topk_forward_context(monkeypatch):
     )
     monkeypatch.setattr(topk, "routing_inputs", lambda: (None, None))
     stub = SimpleNamespace(is_hash=False, gate=SimpleNamespace(weight=w), topk=topk)
+    stub._fused_fp32_gate_cfg = DeepseekV2MoE._init_fused_fp32_gate_cfg(stub)
     with forward_context(
         ForwardContext(attn_backend=None, moe_dp_real_rows=lambda: None)
     ):

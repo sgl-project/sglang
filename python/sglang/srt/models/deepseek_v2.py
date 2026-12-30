@@ -46,8 +46,9 @@ from sglang.kernels.ops.activation.silu_and_mul_clamp import (
 )
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.moe.fused_router_gate import (
-    can_use_fused_fp32_router_gate,
+    FUSED_FP32_ROUTER_MAX_TOKENS,
     fused_fp32_router_gate,
+    supports_fused_fp32_router_gate_config,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
@@ -1184,6 +1185,8 @@ class DeepseekV2MoE(nn.Module):
 
             bind_gluon_moe_backend(self, GlmMxfp4GluonMoeBackend())
 
+        self._fused_fp32_gate_cfg = self._init_fused_fp32_gate_cfg()
+
     def get_moe_weights(self):
         # EPLB only rebalances physical routed experts. Fused shared expert
         # slots live after each rank's routed slots and must stay stable.
@@ -1587,14 +1590,10 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
-    def _try_fused_fp32_gate_topk(
-        self, hidden_states: torch.Tensor
-    ) -> Optional[TopKOutput]:
+    def _init_fused_fp32_gate_cfg(self) -> Optional[Tuple[int, int, float]]:
         if (
-            self.gate.weight.dtype != torch.float32
-            or not _is_cuda
+            not _is_cuda
             or self.is_hash
-            or torch.compiler.is_compiling()
             or get_exec().deterministic.enable_deterministic_inference
             or is_batch_invariant_mode_enabled()
             or not isinstance(self.topk, TopK)
@@ -1615,14 +1614,9 @@ class DeepseekV2MoE(nn.Module):
             or not can_postprocess_precomputed_topk(tc)
         ):
             return None
-        if has_forward_context():
-            get_dp_real_rows = get_forward_context().moe_dp_real_rows
-            if get_dp_real_rows is not None and get_dp_real_rows() is not None:
-                return None
         num_group = tc.num_expert_group if tc.use_grouped_topk else 1
         topk_group = tc.topk_group if tc.use_grouped_topk else 1
-        if not can_use_fused_fp32_router_gate(
-            hidden_states,
+        if not supports_fused_fp32_router_gate_config(
             self.gate.weight,
             tc.correction_bias,
             top_k=tc.top_k,
@@ -1630,15 +1624,34 @@ class DeepseekV2MoE(nn.Module):
             topk_group=topk_group,
         ):
             return None
-        num_token_non_padded, dispatch_info = self.topk.routing_inputs()
-        if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm == "fake":
-            return None
         scale = (
             float(tc.routed_scaling_factor)
             if tc.apply_routed_scaling_factor_on_output
             and tc.routed_scaling_factor is not None
             else 1.0
         )
+        return (num_group, topk_group, scale)
+
+    def _try_fused_fp32_gate_topk(
+        self, hidden_states: torch.Tensor
+    ) -> Optional[TopKOutput]:
+        cfg = self._fused_fp32_gate_cfg
+        if (
+            cfg is None
+            or hidden_states.dtype != torch.bfloat16
+            or not (0 < hidden_states.shape[0] <= FUSED_FP32_ROUTER_MAX_TOKENS)
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        if has_forward_context():
+            get_dp_real_rows = get_forward_context().moe_dp_real_rows
+            if get_dp_real_rows is not None and get_dp_real_rows() is not None:
+                return None
+        num_token_non_padded, dispatch_info = self.topk.routing_inputs()
+        if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm == "fake":
+            return None
+        num_group, topk_group, scale = cfg
+        tc = self.topk.topk_config
         topk_weights, topk_ids = fused_fp32_router_gate(
             hidden_states,
             self.gate.weight,
@@ -3849,9 +3862,9 @@ class DeepseekV2Model(nn.Module):
                     gemm_output_zero_allocator,
                     llama_4_scaling,
                     prev_topk_indices=index_topk_share.topk_indices,
-                    captured_last_layer_outputs=(
-                        aux_hidden_states if i in self.layers_to_capture else None
-                    ),
+                    captured_last_layer_outputs=aux_hidden_states
+                    if i in self.layers_to_capture
+                    else None,
                     next_full_attention_layer_id=self.next_full_attention_layer_id.get(
                         i
                     ),
