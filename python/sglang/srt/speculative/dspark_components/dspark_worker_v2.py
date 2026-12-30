@@ -1207,7 +1207,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         logits_output = batch_output.logits_output
         next_token_ids = batch_output.next_token_ids
         self._tp_sync.sync_sampled(
-            SpecTpSyncSite.DSPARK_TARGET, next_token_ids, logits_output
+            SpecTpSyncSite.DSPARK_TARGET, batch, next_token_ids, logits_output
         )
         new_seq_lens = batch.seq_lens
         batch_output.new_seq_lens = new_seq_lens

@@ -11,6 +11,7 @@ from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 logger = logging.getLogger(__name__)
 
@@ -159,21 +160,30 @@ class SpecTpSync:
     def sync_sampled(
         self,
         site: SpecTpSyncSite,
+        batch: ScheduleBatch,
         next_token_ids: torch.Tensor,
         logits_output: LogitsProcessorOutput,
     ) -> None:
         """Rank 0's sampled tokens, their logprobs and their sampling masks. A PP
         stage returns part of the rows from each TP rank, so every rank needs all
-        of them."""
+        of them. The scheduler keeps no sampled output of an unfinished prompt
+        chunk, so a batch that holds only that chunk syncs just its token."""
         if not self.enabled(site):
             return
         self.sync(site, next_token_ids)
+        if all(req is batch.chunked_req for req in batch.reqs):
+            return
         if logits_output.next_token_logprobs is not None:
             self.sync(site, logits_output.next_token_logprobs)
-        if logits_output.sampling_mask_output is not None:
-            logits_output.sampling_mask_output.map_device_tensors(
-                lambda values: self.sync(site, values)
-            )
+        mask = logits_output.sampling_mask_output
+        if mask is None:
+            return
+        # The sampler already reduced ``statuses`` over the group.
+        self.sync(site, mask.selected_logprobs)
+        if mask.support_logprobs is not None:
+            self.sync(site, mask.token_ids)
+            self.sync(site, mask.lengths)
+            self.sync(site, mask.support_logprobs)
 
     def available_memory_gb(self, site: SpecTpSyncSite, device, gpu_id, *, group):
         """Free GPU memory, reduced to the group minimum when ``site`` is on."""
