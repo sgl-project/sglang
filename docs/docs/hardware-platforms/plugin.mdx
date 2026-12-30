@@ -994,7 +994,7 @@ from sglang.srt.disaggregation.registry import (
 
 
 def register():
-    register_transfer_backend("my-transfer", load_backend)
+    register_transfer_backend("my-transfer", load_backend, transport_id=128)
 
 
 def load_backend():
@@ -1015,6 +1015,12 @@ Keep native imports in the loader and initialize device resources in the
 manager. The manager, sender, and receiver follow the interfaces in
 `sglang.srt.disaggregation.common.conn` and share SGLang's `KVArgs`.
 The manager owns the transport.
+
+Plugins that subclass `CommonKVManager` must register a stable integer
+`transport_id` from 128 through 255 for the control message header. Use the
+same ID on prefill and decode. Each loaded backend needs a distinct ID.
+SGLang reserves 0 through 127 for built-in transports. Plugins implementing
+`BaseKVManager` with their own protocol can omit `transport_id`.
 
 The embedded Rust server handles bootstrap for subclasses of
 `CommonKVBootstrapServer`. For a separate bootstrap service, implement

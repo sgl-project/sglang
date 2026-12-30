@@ -46,7 +46,6 @@ from sglang.srt.disaggregation.common.bootstrap import (
 )
 from sglang.srt.disaggregation.common.header import (
     MsgType,
-    TransportId,
     WireCodec,
     has_wire_header,
     peek_msg_type,
@@ -83,6 +82,7 @@ from sglang.srt.disaggregation.common.negotiation import (
 from sglang.srt.disaggregation.common.utils import AuxDataCodec, TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.disaggregation.registry import get_transport_id
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
@@ -445,7 +445,7 @@ class CommonKVManager(BaseKVManager):
             envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
         )
         self.wire_codec = WireCodec(
-            transport=TransportId[self.transfer_backend.upper()],
+            transport=get_transport_id(self.transfer_backend),
             versions=self.supported_versions,
             bodies=self.wire_bodies,
         )
