@@ -105,10 +105,13 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
     # Probed last: it imports FlashInfer modules and sets a process
     # environment default.
     flashinfer_gdn_prefill_available: Callable[[], bool]
+    kda_prefill_backend: Optional[str] = None
+    is_gfx1250: bool = False
 
     @classmethod
     def probe(cls) -> LinearAttnPlatformFacts:
-        from sglang.srt.utils import is_cuda, is_npu
+        from sglang.srt.platforms import current_platform
+        from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_npu, is_sail
 
         def flashinfer_gdn_prefill_available() -> bool:
             from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
@@ -117,7 +120,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
 
             return is_flashinfer_gdn_prefill_available()
 
-        cuda = is_cuda()
+        cuda = is_cuda() and not is_sail()
         return cls(
             is_cuda=cuda,
             is_npu=is_npu(),
@@ -126,6 +129,8 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
             ),
             cuda_version=torch.version.cuda,
             flashinfer_gdn_prefill_available=flashinfer_gdn_prefill_available,
+            kda_prefill_backend=current_platform.get_default_kda_prefill_backend(),
+            is_gfx1250=is_gfx1250_supported(),
         )
 
 
@@ -203,9 +208,19 @@ def _gdn_verify_backend(
     platform: LinearAttnPlatformFacts,
 ) -> LinearAttnKernelBackend:
     """Resolve verify to a FlashInfer kernel that can run, else Triton."""
-    # An explicit triton holds even with FlashInfer decode: SM90 FlashInfer
-    # verify needs an fp32 SSM state.
-    if verify.is_triton() or verify.is_intel_xpu() or verify.is_aiter():
+    if verify.is_aiter() and platform.is_gfx1250:
+        rank0_log(
+            "aiter builds its GDN target-verify kernels for gfx942 and gfx950 only. "
+            "Using Triton for verify."
+        )
+        return LinearAttnKernelBackend.TRITON
+    # An explicit choice holds even with FlashInfer decode.
+    if (
+        verify.is_triton()
+        or verify.is_intel_xpu()
+        or verify.is_intel_amx()
+        or verify.is_aiter()
+    ):
         return verify
     if (decode.is_flashinfer() or prefill.is_flashinfer()) and (
         flashinfer_gdn_verify_supported(_cuda_capability(platform))
@@ -220,13 +235,13 @@ def _gdn_verify_backend(
 
 def _verify_backend(launch: LinearAttnLaunch) -> LinearAttnKernelBackend:
     """Unset follows decode for backends with their own verify kernel
-    (flashinfer, Intel XPU), else triton."""
+    (flashinfer, Intel XPU, Intel AMX), else triton."""
     verify = launch.verify_backend
     if verify is None:
         decode = LinearAttnKernelBackend(launch.decode_backend or launch.backend)
         verify = (
             decode.value
-            if decode.is_flashinfer() or decode.is_intel_xpu()
+            if decode.is_flashinfer() or decode.is_intel_xpu() or decode.is_intel_amx()
             else "triton"
         )
     return LinearAttnKernelBackend(verify)
@@ -300,11 +315,13 @@ def _kda_prefill_default(
     model: LinearAttnModelFacts,
     platform: LinearAttnPlatformFacts,
 ) -> Optional[str]:
-    """FlashInfer for safe-gate KDA prefill on SM100/SM103/SM107."""
+    """Platform prefill capability, else FlashInfer on validated CUDA devices."""
+    if launch.backend != "triton" or model.kda_gate_lower_bound is None:
+        return None
+    if platform.kda_prefill_backend is not None:
+        return platform.kda_prefill_backend
     if (
-        model.kda_gate_lower_bound is not None
-        and launch.backend == "triton"
-        and not launch.deterministic_inference
+        not launch.deterministic_inference
         and not launch.two_batch_overlap
         and not launch.full_prefill_cuda_graph
         and platform.is_cuda

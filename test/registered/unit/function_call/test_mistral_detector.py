@@ -2,9 +2,9 @@
 
 import json
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
 from sglang.srt.function_call.mistral_detector import MistralDetector
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.function_call_fixtures import weather_and_search_tools
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2, "base-a-test-cpu")
@@ -22,43 +22,7 @@ class _Vocab:
 
 class TestMistralDetector(CustomTestCase):
     def setUp(self):
-        self.tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="get_weather",
-                    description="Get weather information",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "city": {"type": "string", "description": "City name"},
-                            "unit": {
-                                "type": "string",
-                                "enum": ["celsius", "fahrenheit"],
-                            },
-                        },
-                        "required": ["city"],
-                    },
-                ),
-            ),
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    description="Search the web",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query",
-                            },
-                        },
-                        "required": ["query"],
-                    },
-                ),
-            ),
-        ]
+        self.tools = weather_and_search_tools()
         self.detector = MistralDetector()
 
     # ==================== has_tool_call Tests ====================

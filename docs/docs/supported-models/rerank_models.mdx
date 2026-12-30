@@ -42,13 +42,13 @@ Some models may require `--trust-remote-code`.
       <td><strong>Qwen3-Reranker (decoder-only yes/no)</strong></td>
       <td><code>Qwen/Qwen3-Reranker-8B</code></td>
       <td><code>examples/chat_template/qwen3_reranker.jinja</code> for older revisions; current checkpoints ship their own</td>
-      <td>Decoder-only reranker using next-token logprob scoring for labels (yes/no). The checkpoint's own chat template is used when it is a reranker prompt. Launch <strong>without</strong> <code>--is-embedding</code>.</td>
+      <td>Decoder-only reranker using next-token logprob scoring for labels (yes/no). The checkpoint's own chat template is used when it is a reranker prompt. Launch <strong>without</strong> <code>{"--is-embedding"}</code>.</td>
     </tr>
     <tr>
       <td><strong>Qwen3-VL-Reranker (multimodal yes/no)</strong></td>
       <td><code>Qwen/Qwen3-VL-Reranker-2B</code></td>
       <td><code>examples/chat_template/qwen3_vl_reranker.jinja</code></td>
-      <td>Multimodal decoder-only reranker supporting text, images, and videos. Uses yes/no logprob scoring. Launch <strong>without</strong> <code>--is-embedding</code>.</td>
+      <td>Multimodal decoder-only reranker supporting text, images, and videos. Uses yes/no logprob scoring. Launch <strong>without</strong> <code>{"--is-embedding"}</code>.</td>
     </tr>
   </tbody>
 </table>
@@ -65,7 +65,7 @@ ROCm is not supported: its default AITER prefill path uses causal attention, and
 Launch on an NVIDIA GPU with enough memory for the BF16 checkpoint:
 
 ```bash
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/Nemotron-3.5-Rerank-8B-BF16 \
   --context-length 32768
 ```
@@ -107,7 +107,7 @@ The response is sorted by descending raw score. Scores are not probabilities and
 ### Launch Command
 
 ```shell
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path BAAI/bge-reranker-v2-m3 \
   --host 0.0.0.0 \
   --disable-radix-cache \
@@ -158,7 +158,7 @@ for item in response_json:
 ### Launch Command
 
 ```shell
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-Reranker-0.6B \
   --trust-remote-code \
   --disable-radix-cache \
@@ -243,7 +243,7 @@ Example (with `top_n: 2`):
 
 ### Common Pitfalls
 
-- **HTTP 400 `"This model does not appear to be an embedding model by default. Please add `--is-embedding`..."`.** The checkpoint's chat template is not a reranker prompt, so the server does not recognize the model as a decoder-only reranker. Add `--chat-template examples/chat_template/qwen3_reranker.jinja`: `--chat-template` is needed only when the checkpoint's template is not a reranker prompt. Do NOT add `--is-embedding`.
+- **HTTP 400 ``"This model does not appear to be an embedding model by default. Please add `--is-embedding`..."``.** The checkpoint's chat template is not a reranker prompt, so the server does not recognize the model as a decoder-only reranker. Add `--chat-template examples/chat_template/qwen3_reranker.jinja`: `--chat-template` is needed only when the checkpoint's template is not a reranker prompt. Do NOT add `--is-embedding`.
 - If you launch Qwen3-Reranker with `--is-embedding`, `/v1/rerank` cannot compute yes/no logprob scores. Relaunch **without** `--is-embedding`.
 - If you see a validation error like "score should be a valid number" and the backend returned a list, upgrade to a version that coerces `embedding[0]` into `score` for rerank responses.
 
@@ -254,7 +254,7 @@ Qwen3-VL-Reranker extends the Qwen3-Reranker to support multimodal content, allo
 ### Launch Command
 
 ```shell
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path Qwen/Qwen3-VL-Reranker-2B \
   --trust-remote-code \
   --disable-radix-cache \
@@ -380,9 +380,9 @@ for item in results:
 ### Request Parameters (Multimodal)
 
 - `query` (required): Can be a string (text-only) or a list of content parts:
-  - `&#123;"type": "text", "text": "..."&#125;` for text
-  - `&#123;"type": "image_url", "image_url": &#123;"url": "..."&#125;&#125;` for images
-  - `&#123;"type": "video_url", "video_url": &#123;"url": "..."&#125;&#125;` for videos
+  - `{"type": "text", "text": "..."}` for text
+  - `{"type": "image_url", "image_url": {"url": "..."}}` for images
+  - `{"type": "video_url", "video_url": {"url": "..."}}` for videos
 - `documents` (required): List where each document can be a string or list of content parts (same format as query)
 - `instruct` (optional): Instruction text for the reranker
 - `top_n` (optional): Maximum number of documents to return

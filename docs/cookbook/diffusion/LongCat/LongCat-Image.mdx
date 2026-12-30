@@ -5,11 +5,11 @@ metatags:
     description: "Deploy LongCat-Image with SGLang Diffusion and its native in-process Qwen2.5-VL prompt rewriter."
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["prompt rewriting", "Qwen2.5-VL"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "prompt rewriting", "Qwen2.5-VL"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>prompt rewriting</span><span>Qwen2.5-VL</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/LongCat/longcat-image.jsx';
@@ -33,6 +33,10 @@ in process with the native SGLang runtime before text encoding and denoising.
 The native pipeline keeps prompt rewriting and diffusion behind one OpenAI-compatible
 image endpoint. Rewriting is enabled by default for stronger prompt expansion, but
 each request can disable it when lower latency matters more than the rewritten prompt.
+
+For image editing, use `meituan-longcat/LongCat-Image-Edit` or
+`meituan-longcat/LongCat-Image-Edit-Turbo` instead of the text-to-image
+checkpoint in this recipe.
 
 ## 3. Serve the model
 

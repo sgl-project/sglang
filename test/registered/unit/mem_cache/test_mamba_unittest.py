@@ -70,6 +70,22 @@ class TestMamba(unittest.TestCase):
             "layer_id=1 not in full attention layers:", str(context.exception)
         )
 
+    def test_hybrid_linear_kv_pool_v_head_dim(self):
+        pool = HybridLinearKVPool(
+            size=16,
+            dtype=torch.bfloat16,
+            page_size=1,
+            head_num=4,
+            head_dim=192,
+            v_head_dim=128,
+            full_attention_layer_ids=[3],
+            device=get_device(),
+            enable_memory_saver=False,
+            mamba_pool=None,
+        )
+        self.assertEqual(pool.full_kv_pool.get_key_buffer(0).shape[-1], 192)
+        self.assertEqual(pool.get_v_head_dim(), 128)
+
     def test_hybrid_linear_kv_pool_npu_layer_ids_match_buffer_groups(self):
         pool = object.__new__(HybridLinearKVPool)
         pool.full_attention_layer_id_mapping = {3: 0, 7: 1}
@@ -471,8 +487,8 @@ class TestMamba(unittest.TestCase):
         pool.mamba_pool.load_cpu_copy(payload, src)
 
     def test_mamba_track_aligned_lens_math(self):
-        """Floor division must swallow the scheduler's `aligned + 1` (_force_track_h),
-        or the PLE side states snapshot one token past the mamba state."""
+        """Floor division must undo the interior snapshot selector's +1 so the
+        PLE side state and Mamba state cover the same tokens."""
         from types import SimpleNamespace
 
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -493,7 +509,7 @@ class TestMamba(unittest.TestCase):
             aligned_for(64, [100 + 64, 100 + 100, 100 + 127], [100, 100, 100]),
             [64, 64, 64],
         )
-        # _force_track_h with chunk > 64: track_seqlens = aligned + 1
+        # An interior snapshot uses aligned + 1 even for chunks larger than 64.
         self.assertEqual(aligned_for(128, [100 + 128 + 1], [100]), [128])
         self.assertEqual(aligned_for(128, [100 + 256 + 1], [100]), [256])
         # branching point inside the chunk, also handed over as +1
@@ -530,7 +546,11 @@ class TestMamba(unittest.TestCase):
             with self.subTest(disable_fused=disable_fused):
                 temporal[:, dst] = 0
                 with (
-                    envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.override(disable_fused),
+                    patch.object(
+                        mamba_pool,
+                        "_conv_fuse_ok",
+                        mamba_pool._conv_fuse_ok and not disable_fused,
+                    ),
                     patch.object(
                         memory_pool_module,
                         "_MAMBA_TEMPORAL_COPY_CHUNK_BYTES",

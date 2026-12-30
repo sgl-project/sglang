@@ -111,13 +111,30 @@ class LoRAConfig:
 # Preserve the parent because the leaf alone names an MLP projection.
 PRESERVED_LORA_TARGET_NAMES = frozenset({"self_attn.gate_proj"})
 
+DSV41_COMPRESSOR_LORA_NAMES = frozenset(
+    {"compressor.wkv", "compressor.wgate", "compressor.wkv_gate"}
+)
+DSV41_MAIN_ATTN_LORA_NAMES = frozenset(
+    f"self_attn.{leaf}" for leaf in ("wq_a", "wkv", "wq_b", "wo_a", "wo_b")
+)
+DSV41_ATTN_LORA_NAMES = DSV41_MAIN_ATTN_LORA_NAMES | DSV41_COMPRESSOR_LORA_NAMES
+
+
+def is_dsv41_lora_config(config) -> bool:
+    return getattr(config, "model_type", None) == "deepseek_v41"
+
 
 def get_normalized_target_modules(
     target_modules: Union[str, Iterable[str]],
+    base_hf_config=None,
 ) -> set[str]:
     """
     Mapping a list of target module name to names of the normalized LoRA weights.
     Handles both base module names (e.g., "gate_proj") and prefixed module names (e.g., "feed_forward.gate_proj").
+
+    On DeepSeek-V4.1, the bare or Miles-qualified attention names refer to
+    the main projections, including wq_b which otherwise denotes the indexer.
+    Name compressor.wkv and compressor.wgate explicitly to target compressed KV.
 
     The attention gate must be named "self_attn.gate_proj"; bare "gate_proj"
     maps only to the MLP/MoE gate_up_proj.
@@ -161,12 +178,25 @@ def get_normalized_target_modules(
     }
 
     result = set()
+    dsv41 = is_dsv41_lora_config(base_hf_config)
     for name in target_modules:
-        qualified_name = ".".join(name.split(".")[-2:])
+        parts = name.split(".")
+        base_name = parts[-1]
+        qualified_name = ".".join(parts[-2:])
+        if dsv41 and qualified_name in DSV41_COMPRESSOR_LORA_NAMES:
+            # C1 has only wkv. C2 can pack the two projections into wkv_gate.
+            result.update((qualified_name, "compressor.wkv_gate"))
+            continue
+        if dsv41 and f"self_attn.{base_name}" in DSV41_MAIN_ATTN_LORA_NAMES:
+            # Only the main attention projections. The indexer and compressor
+            # reuse wq_b and wkv, respectively.
+            if len(parts) > 1 and parts[-2] not in ("attn", "self_attn"):
+                raise ValueError(f"Unsupported DeepSeek-V4.1 LoRA target: {name}")
+            result.add(f"self_attn.{base_name}")
+            continue
         if qualified_name in PRESERVED_LORA_TARGET_NAMES:
             result.add(qualified_name)
             continue
-        base_name = name.split(".")[-1]
         normalized_name = params_mapping.get(base_name, base_name)
         result.add(normalized_name)
     return result

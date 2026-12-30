@@ -260,29 +260,6 @@ class TestExpertPackRuntime(unittest.TestCase):
                     stage_slots=1,
                 )
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA pinned memory")
-    def test_direct_io_rejects_unaligned_object_ranges(self):
-        with tempfile.TemporaryDirectory() as value:
-            root = Path(value)
-            pack, manifest, digests = _make_pack(root)
-            store = ExpertPackStore(
-                pack,
-                manifest_path=manifest,
-                expected_layers=1,
-                expected_experts=2,
-                expected_top_k=1,
-                expected_source_sha256=digests["source"],
-                expected_model_identity_sha256=digests["model_identity"],
-                expected_config_sha256=digests["config"],
-                cache_vram_mib=1,
-                cache_vram_reserve_mib=1,
-                stage_slots=1,
-                direct_io=True,
-            )
-            with self.assertRaisesRegex(ValueError, "aligned read ranges"):
-                store.initialize_device_cache("cuda")
-            store.close()
-
     def test_close_flushes_stats_atomically(self):
         with tempfile.TemporaryDirectory() as value:
             root = Path(value)

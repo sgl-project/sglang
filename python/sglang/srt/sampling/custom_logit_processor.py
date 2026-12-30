@@ -5,7 +5,7 @@ import logging
 from abc import ABC, abstractmethod
 from array import array
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set
 
 import dill
 import meteorjson
@@ -13,6 +13,9 @@ import msgspec
 import torch
 
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
+from sglang.srt.sampling.sampling_params import (
+    UNCOMMITTED_OUTPUT_IDS_KEY as UNCOMMITTED_OUTPUT_IDS_KEY,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -22,17 +25,33 @@ logger = logging.getLogger(__name__)
 
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 
-# custom_params key on each speculative verify row and each overlap decode row: the
-# tokens the queued results have yet to append to req.output_ids, then a verify
-# row's draft path.
-UNCOMMITTED_OUTPUT_IDS_KEY = "__uncommitted_output_ids__"
+# custom_params[UNCOMMITTED_OUTPUT_IDS_KEY] on each speculative verify row and
+# each overlap decode row: the tokens the queued results have yet to append to
+# req.output_ids, then a verify row's draft path.
+# The key is defined in sampling_params, next to the SamplingParams check that
+# keeps clients from sending it, and re-exported here for these callers.
+
+
+def _uncommitted_output_ids(params: Dict[str, Any]) -> Sequence[int]:
+    """The row's uncommitted tokens as the engine set them, or () when absent
+    or not a sequence. Returned uncopied: the page guard only iterates them,
+    every row."""
+    uncommitted = params.get(UNCOMMITTED_OUTPUT_IDS_KEY)
+    if not uncommitted or not isinstance(uncommitted, (list, tuple, array)):
+        return ()
+    return uncommitted
 
 
 def output_ids_with_uncommitted(req: Req, params: Dict[str, Any]) -> array:
-    uncommitted = params.get(UNCOMMITTED_OUTPUT_IDS_KEY)
+    uncommitted = _uncommitted_output_ids(params)
     if not uncommitted:
         return req.output_ids
-    return req.output_ids + array("q", uncommitted)
+    try:
+        return req.output_ids + array("q", uncommitted)
+    except (TypeError, OverflowError):
+        # Only the engine sets this key (SamplingParams.verify rejects it from
+        # clients), so a malformed value must not take down the scheduler.
+        return req.output_ids
 
 
 @lru_cache(maxsize=None)
@@ -90,11 +109,22 @@ class DisallowedTokensLogitsProcessor(CustomLogitProcessor):
         logits: torch.Tensor,
         custom_param_list: Optional[List[Dict[str, Any]]] = None,
     ) -> torch.Tensor:
-        disallowed_token_ids = custom_param_list[0]["token_ids"]
-        assert all(disallowed_token_ids == c["token_ids"] for c in custom_param_list), (
+        # Rows without token_ids (no custom_params, or private keys only) stay unmasked.
+        row_token_ids = [
+            (params or {}).get("token_ids") for params in custom_param_list
+        ]
+        masked_rows = [row for row, ids in enumerate(row_token_ids) if ids is not None]
+        if not masked_rows:
+            return logits
+        disallowed_token_ids = row_token_ids[masked_rows[0]]
+        assert all(row_token_ids[row] == disallowed_token_ids for row in masked_rows), (
             f"{custom_param_list=}"
         )
-        logits[..., disallowed_token_ids] = -float("inf")
+        if len(masked_rows) == len(row_token_ids):
+            logits[..., disallowed_token_ids] = -float("inf")
+        else:
+            rows = torch.tensor(masked_rows, device=logits.device)
+            logits[rows[:, None], disallowed_token_ids] = -float("inf")
         return logits
 
 
@@ -402,7 +432,7 @@ def _page_guard_action(
         return None
     return _page_guard(
         req,
-        params.get(UNCOMMITTED_OUTPUT_IDS_KEY, ()),
+        _uncommitted_output_ids(params),
         page_token_id=page_token_id,
         max_page_tokens=max_page_tokens,
         eos_id=eos_id,

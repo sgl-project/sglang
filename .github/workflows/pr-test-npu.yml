@@ -74,14 +74,17 @@ jobs:
         if: steps.run-mode.outputs.run_all_tests != 'true'
         with:
           filters: |
-            # Everything under python/sglang except multimodal_gen/ and kernels/ops/diffusion/.
+            # Everything under python/sglang except multimodal_gen/, kernels/ops/diffusion/,
+            # and cli/_commands/ (generated from the Cookbook; only a CPU test reads it).
             # Exclusions have to be extglobs inside a single pattern: paths-filter ORs the
             # patterns of a filter (predicate-quantifier defaults to "some"), so a standalone
             # "!some/path/**" entry matches every file outside that path and makes the whole
             # filter unconditionally true.
             main_package:
               - "python/sglang/!(*.md)"
-              - "python/sglang/!(multimodal_gen|kernels)/**/!(*.md)"
+              - "python/sglang/!(multimodal_gen|kernels|cli)/**/!(*.md)"
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/kernels/!(*.md)"
               - "python/sglang/kernels/!(ops)/**/!(*.md)"
               - "python/sglang/kernels/ops/!(*.md)"
@@ -181,7 +184,7 @@ jobs:
             --index-strategy unsafe-best-match
           uv pip install -e "python[dev_npu]" --index-strategy unsafe-best-match
 
-      - name: Run NPU unit tests
+      - name: "Run test: NPU unit tests"
         timeout-minutes: 10
         run: |
           cd test
@@ -236,7 +239,7 @@ jobs:
           uv pip install -e "python[dev_npu]" --index-strategy unsafe-best-match
           pip install coverage==7.8.*
 
-      - name: Run test with coverage
+      - name: "Run test: NPU coverage"
         timeout-minutes: 40
         run: |
           # Hosted runners cannot write the shared disk, so stage locally;

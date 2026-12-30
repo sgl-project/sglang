@@ -11,7 +11,6 @@ from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
-import meteorjson
 import pybase64
 from fastapi import Request
 from PIL import Image
@@ -599,7 +598,7 @@ def _check_legend(question_id: str, view: QuestionView) -> None:
     try:
         # The same encoder and options as the real response.
         ORJSONResponse(content=response.model_dump())
-    except meteorjson.JSONEncodeError as e:
+    except (TypeError, ValueError) as e:
         raise ValueError(f"a level cannot be returned in the legend: {e}") from e
 
 
