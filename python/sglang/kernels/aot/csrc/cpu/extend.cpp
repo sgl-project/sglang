@@ -793,28 +793,23 @@ inline void up_project_block(
   }
 }
 
-// Not inlined: in the task loop GCC leaves the running-sum update unfused, where it emits an FMA in
-// `extend_attention_kernel_impl`, and the outputs would differ from extend_attention_cpu's in the last bit.
+// Bytes of one thread's scratch in `mla_extend_attention_kernel_impl`, for `rows` query rows.
 template <typename scalar_t, int BLOCK_M, int BLOCK_N>
-__attribute__((noinline)) void softmax_row(
-    float* s_i,
-    scalar_t* s_delta,
-    float* v_prime,
-    float* s_prime,
-    float* m_prime,
-    int m_size,
-    int n_size,
-    int padded_n_size,
-    int head_size_v,
-    float sm_scale,
-    int row) {
-  flash_attn_softmax<scalar_t, BLOCK_M, BLOCK_N>::apply(
-      s_i, s_delta, v_prime, s_prime, m_prime, m_size, n_size, padded_n_size, head_size_v, sm_scale, row);
+inline int64_t mla_extend_buffer_bytes(int rows, int head_size, int head_size_v, int kv_lora_rank) {
+  static_assert(BLOCK_M <= BLOCK_N, "Make sure BLOCK_M <= BLOCK_N to prevent buffer overflows during causal masking");
+  const int64_t bytes = sizeof(float) * (/* s_i      */ BLOCK_M * BLOCK_N +
+                                         /* v_prime  */ int64_t(rows) * head_size_v +
+                                         /* s_prime, m_prime */ 2 * rows +
+                                         /* c_tmp    */ block_size_m() * block_size_n()) +
+                        sizeof(scalar_t) * (/* s_delta  */ BLOCK_M * BLOCK_N +
+                                            /* k_packed, k_row  */ 2 * BLOCK_N * head_size +
+                                            /* v_packed, v_row  */ 2 * BLOCK_N * head_size_v +
+                                            /* a_tmp    */ block_size_m() * kv_lora_rank);
+  return cpu::align_up_bytes(bytes, cpu::kWorkspaceAlign);
 }
 
-// Thread t runs the tasks [cuts[t], cuts[t + 1]) of [batches, num_heads, num_groups];
-// every query block meets the key blocks in the order and with the arithmetic of `extend_attention_kernel_impl`,
-// so the outputs equal extend_attention_cpu's on per-head K and V.
+// Thread t runs the tasks [cuts[t], cuts[t + 1]) of [batches, num_heads, num_groups]: a group of query blocks
+// attends one head's keys, which are up-projected block by block and shared by the group.
 template <typename scalar_t, typename index_t, int BLOCK_M, int BLOCK_N>
 void mla_extend_attention_kernel_impl(
     scalar_t* __restrict__ o_extend,
@@ -827,7 +822,6 @@ void mla_extend_attention_kernel_impl(
     const int64_t* __restrict__ seq_lens,
     const index_t* __restrict__ extend_seq_lens,
     const index_t* __restrict__ extend_start_loc,
-    char* __restrict__ buffer,
     const int* __restrict__ cuts,
     int num_threads,
     int batches,
@@ -847,11 +841,14 @@ void mla_extend_attention_kernel_impl(
     float sm_scale,
     int max_num_reqs,
     int max_context_len,
-    int max_len_extend,
-    int64_t buffer_size_per_thread) {
+    int max_len_extend) {
   const int head_size = qk_nope_head_dim + qk_rope_head_dim;
-  const int MB = div_up(max_len_extend, BLOCK_M);
-  const int MBG = div_up(MB, num_groups);
+  const int MBG = div_up(div_up(max_len_extend, BLOCK_M), num_groups);
+
+  cpu::Workspace ws;
+  const int64_t buffer_size_per_thread =
+      mla_extend_buffer_bytes<scalar_t, BLOCK_M, BLOCK_N>(MBG * BLOCK_M, head_size, head_size_v, kv_lora_rank);
+  char* buffer = ws.alloc<char>(num_threads * buffer_size_per_thread);
 
   at::parallel_for(0, num_threads, 0, [&](int64_t t_begin, int64_t t_end) {
     char* scratch = buffer + at::get_thread_num() * buffer_size_per_thread;
@@ -874,10 +871,6 @@ void mla_extend_attention_kernel_impl(
     scalar_t* v_row = reinterpret_cast<scalar_t*>(carve(BLOCK_N * head_size_v * sizeof(scalar_t)));
     scalar_t* a_tmp = reinterpret_cast<scalar_t*>(carve(block_size_m() * kv_lora_rank * sizeof(scalar_t)));
 
-    // the rows of v_packed past n_size meet zero weights: keep them finite
-    fill_stub(v_packed, 0.f, BLOCK_N * head_size_v);
-    fill_stub(s_delta, 0.f, BLOCK_M * BLOCK_N);
-
     for (int64_t t = t_begin; t < t_end; ++t) {
       int bs{0}, head_id{0}, group{0};
       data_index_init(cuts[t], bs, batches, head_id, num_heads, group, num_groups);
@@ -891,105 +884,94 @@ void mla_extend_attention_kernel_impl(
         TORCH_CHECK(seq_len <= max_context_len, "seq_len out of scope!");
         TORCH_CHECK(req_pool_id < max_num_reqs, "req_pool_id out of scope!");
 
-        const int mb_begin = group * MBG;
-        const int mb_end = std::min(mb_begin + MBG, div_up(seq_len_extend, BLOCK_M));
-        if (mb_begin < mb_end) {
+        const int m_begin = group * MBG * BLOCK_M;
+        const int m_end = std::min(m_begin + MBG * BLOCK_M, seq_len_extend);
+        if (m_begin < m_end) {
           const index_t* ind = req_to_token + int64_t(req_pool_id) * max_context_len;
-          const scalar_t* w_kc_h = w_kc + head_id * w_kc_strideH;
-          const scalar_t* w_vc_h = w_vc + head_id * w_vc_strideH;
-          const int rows = std::min(seq_len_extend, mb_end * BLOCK_M) - mb_begin * BLOCK_M;
-          fill_stub(v_prime, 0.f, rows * head_size_v);
-          fill_stub(s_prime, 0.f, rows);
-          fill_stub(m_prime, -std::numeric_limits<scalar_t>::infinity(), rows);
+          fill_stub(m_prime, -std::numeric_limits<float>::infinity(), m_end - m_begin);
 
-          auto load_block = [&](const index_t* block_ind, int n_size) {
+          const int kv_end = seq_len_prefix + m_end;
+          for (int n = 0; n < kv_end; n += BLOCK_N) {
+            const int kv_block_len = std::min(BLOCK_N, kv_end - n);
             up_project_block<scalar_t, index_t>(
                 k_row,
                 v_row,
                 a_tmp,
                 c_tmp,
                 kv_buffer,
-                block_ind,
-                w_kc_h,
-                w_vc_h,
-                n_size,
+                ind + n,
+                w_kc + head_id * w_kc_strideH,
+                w_vc + head_id * w_vc_strideH,
+                kv_block_len,
                 kv_lora_rank,
                 qk_nope_head_dim,
                 qk_rope_head_dim,
                 head_size_v,
                 kv_strideN);
-            pack_vnni<scalar_t>(k_packed, k_row, n_size, head_size, head_size, BLOCK_N);
-            pack_vnni2<scalar_t>(v_packed, v_row, n_size, head_size_v, head_size_v, head_size_v);
-          };
+            pack_vnni<scalar_t>(k_packed, k_row, kv_block_len, head_size, head_size, BLOCK_N);
+            pack_vnni2<scalar_t>(v_packed, v_row, kv_block_len, head_size_v, head_size_v, head_size_v);
+            // Zero-pad tail V rows to 16-alignment.
+            const int packed_rows = div_up(kv_block_len, 2);
+            fill_stub(
+                v_packed + packed_rows * head_size_v * 2,
+                0.f,
+                (div_up(kv_block_len, 16) * 8 - packed_rows) * head_size_v * 2);
 
-          // query block mb against the keys [n, n + n_size) of the loaded block
-          auto attend = [&](int mb, int n, int n_size, bool causal) {
-            const int m = mb * BLOCK_M;
-            const int m_size = std::min(BLOCK_M, seq_len_extend - m);
-            const int padded_n_size = div_up(n_size, TILE_K) * TILE_K;
-            const int r0 = m - mb_begin * BLOCK_M;
-            const scalar_t* q_ptr = q_extend + (seq_extend_start_loc + m) * q_strideM + head_id * q_strideH;
-            at::native::cpublas::brgemm(
-                m_size, n_size, head_size, q_strideM, BLOCK_N, BLOCK_N, false, q_ptr, k_packed, s_i);
-            // as in extend_attention_kernel_impl: mask [last_col + 1, n_size) of
-            // each row, the whole row when its query precedes the block
-            if (causal && n + n_size - 1 > m) {
+            for (int m = m_begin; m < m_end; m += BLOCK_M) {
+              const int m_size = std::min(BLOCK_M, m_end - m);
+              const int n_size = std::min(kv_block_len, seq_len_prefix + m + m_size - n);
+              if (n_size <= 0) {
+                continue;
+              }
+              const int padded_n_size = div_up(n_size, 16) * 16;
+              const int r = m - m_begin;
+
+              // s_i <- Q @ K
+              at::native::cpublas::brgemm(
+                  /* M     */ m_size,
+                  /* N     */ padded_n_size,
+                  /* K     */ head_size,
+                  /* lda   */ q_strideM,
+                  /* ldb   */ BLOCK_N,
+                  /* ldc   */ BLOCK_N,
+                  /* add_C */ false,
+                  /* A     */ q_extend + (seq_extend_start_loc + m) * q_strideM + head_id * q_strideH,
+                  /* B     */ k_packed,
+                  /* C     */ s_i);
+
               for (int row = 0; row < m_size; ++row) {
-                const int last_col = std::max(m + row - n, -1);
-                fill_stub(
-                    s_i + row * BLOCK_N + last_col + 1, -std::numeric_limits<float>::infinity(), n_size - last_col - 1);
+                flash_attn_softmax<scalar_t, BLOCK_M, BLOCK_N>::apply(
+                    s_i,
+                    s_delta,
+                    v_prime + r * head_size_v,
+                    s_prime + r,
+                    m_prime + r,
+                    m_size,
+                    /* valid_n */ std::clamp(seq_len_prefix + m + row - n + 1, 0, n_size),
+                    padded_n_size,
+                    head_size_v,
+                    sm_scale,
+                    row,
+                    /* is_first */ n == 0);
               }
-            }
-            for (int row = 0; row < m_size; ++row) {
-              softmax_row<scalar_t, BLOCK_M, BLOCK_N>(
-                  s_i,
-                  s_delta,
-                  v_prime + r0 * head_size_v,
-                  s_prime + r0,
-                  m_prime + r0,
-                  m_size,
-                  n_size,
-                  padded_n_size,
-                  head_size_v,
-                  sm_scale,
-                  row);
-            }
-            at::native::cpublas::brgemm(
-                m_size,
-                head_size_v,
-                padded_n_size,
-                BLOCK_N,
-                head_size_v,
-                head_size_v,
-                true,
-                s_delta,
-                v_packed,
-                v_prime + r0 * head_size_v);
-          };
 
-          // stage 1: the prefix
-          for (int n = 0; n < seq_len_prefix; n += BLOCK_N) {
-            const int n_size = std::min(BLOCK_N, seq_len_prefix - n);
-            load_block(ind + n, n_size);
-            for (int mb = mb_begin; mb < mb_end; ++mb) {
-              attend(mb, n, n_size, false);
-            }
-          }
-          // stage 2: the new tokens; query block mb attends the keys
-          // [0, min(seq_len_extend, (mb + 1) * BLOCK_M))
-          const int keys = std::min(seq_len_extend, mb_end * BLOCK_M);
-          for (int n = 0; n < keys; n += BLOCK_N) {
-            load_block(ind + seq_len_prefix + n, std::min(BLOCK_N, keys - n));
-            for (int mb = mb_begin; mb < mb_end; ++mb) {
-              const int mb_keys = std::min(seq_len_extend, (mb + 1) * BLOCK_M);
-              if (n < mb_keys) {
-                attend(mb, n, std::min(BLOCK_N, mb_keys - n), true);
-              }
+              // V' <- s_delta @ V + V'
+              at::native::cpublas::brgemm(
+                  /* M     */ m_size,
+                  /* N     */ head_size_v,
+                  /* K     */ padded_n_size,
+                  /* lda   */ BLOCK_N,
+                  /* ldb   */ head_size_v,
+                  /* ldc   */ head_size_v,
+                  /* add_C */ n > 0,
+                  /* A     */ s_delta,
+                  /* B     */ v_packed,
+                  /* C     */ v_prime + r * head_size_v);
             }
           }
 
-          scalar_t* out_ptr = o_extend + (seq_extend_start_loc + mb_begin * BLOCK_M) * o_strideM + head_id * o_strideH;
-          for (int row = 0; row < rows; ++row) {
+          scalar_t* out_ptr = o_extend + (seq_extend_start_loc + m_begin) * o_strideM + head_id * o_strideH;
+          for (int row = 0; row < m_end - m_begin; ++row) {
             copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, 1 / s_prime[row], head_size_v);
           }
         }
@@ -1091,27 +1073,6 @@ inline int mla_plan_tasks(
     }
   }
   return best_g;
-}
-
-template <typename scalar_t, int BLOCK_M, int BLOCK_N>
-inline int64_t resize_mla_extend_buffer(
-    at::Tensor& buffer, int num_threads, int MBG, int head_size, int head_size_v, int kv_lora_rank) {
-  static_assert(BLOCK_M <= BLOCK_N, "Make sure BLOCK_M <= BLOCK_N to prevent buffer overflows during causal masking");
-  constexpr int64_t elem_size = sizeof(scalar_t);
-  const int64_t size_per_thread =
-      /* s_i      */ BLOCK_M * BLOCK_N * sizeof(float) +
-      /* v_prime  */ int64_t(MBG) * BLOCK_M * head_size_v * sizeof(float) +
-      /* s_prime  */ MBG * BLOCK_M * sizeof(float) +
-      /* m_prime  */ MBG * BLOCK_M * sizeof(float) +
-      /* c_tmp    */ block_size_m() * block_size_n() * sizeof(float) +
-      /* s_delta  */ BLOCK_M * BLOCK_N * elem_size +
-      /* k_packed */ BLOCK_N * head_size * elem_size +
-      /* v_packed */ BLOCK_N * head_size_v * elem_size +
-      /* k_row    */ BLOCK_N * head_size * elem_size +
-      /* v_row    */ BLOCK_N * head_size_v * elem_size +
-      /* a_tmp    */ block_size_m() * kv_lora_rank * elem_size;
-  buffer.resize_({num_threads, size_per_thread});
-  return size_per_thread;
 }
 
 }  // anonymous namespace
@@ -1386,55 +1347,50 @@ void extend_attention_cpu(
 
 #undef LAUNCH_EXTEND_ATTENTION_KERNEL
 
-#define LAUNCH_MLA_EXTEND_ATTENTION_KERNEL(BLOCK_M, BLOCK_N)                                \
-  do {                                                                                      \
-    const int MB = div_up(int(max_len_extend), BLOCK_M);                                    \
-    std::vector<int> cuts;                                                                  \
-    const int num_groups = mla_plan_tasks<index_t>(                                         \
-        seq_lens.data_ptr<int64_t>(),                                                       \
-        extend_seq_lens.data_ptr<index_t>(),                                                \
-        num_seqs,                                                                           \
-        num_heads,                                                                          \
-        MB,                                                                                 \
-        BLOCK_M,                                                                            \
-        num_threads,                                                                        \
-        cuts);                                                                              \
-    const int64_t sz = resize_mla_extend_buffer<scalar_t, BLOCK_M, BLOCK_N>(                \
-        buffer, num_threads, div_up(MB, num_groups), head_size, head_size_v, kv_lora_rank); \
-                                                                                            \
-    mla_extend_attention_kernel_impl<scalar_t, index_t, BLOCK_M, BLOCK_N>(                  \
-        o_extend.data_ptr<scalar_t>(),                                                      \
-        q_extend.data_ptr<scalar_t>(),                                                      \
-        kv_buffer.data_ptr<scalar_t>(),                                                     \
-        w_kc.data_ptr<scalar_t>(),                                                          \
-        w_vc.data_ptr<scalar_t>(),                                                          \
-        req_to_token.data_ptr<index_t>(),                                                   \
-        req_pool_indices.data_ptr<int64_t>(),                                               \
-        seq_lens.data_ptr<int64_t>(),                                                       \
-        extend_seq_lens.data_ptr<index_t>(),                                                \
-        extend_start_loc.data_ptr<index_t>(),                                               \
-        static_cast<char*>(buffer.data_ptr()),                                              \
-        cuts.data(),                                                                        \
-        num_threads,                                                                        \
-        num_seqs,                                                                           \
-        num_heads,                                                                          \
-        num_groups,                                                                         \
-        kv_lora_rank,                                                                       \
-        qk_nope_head_dim,                                                                   \
-        qk_rope_head_dim,                                                                   \
-        head_size_v,                                                                        \
-        q_extend.stride(0),                                                                 \
-        q_extend.stride(1),                                                                 \
-        o_extend.stride(0),                                                                 \
-        o_extend.stride(1),                                                                 \
-        kv_buffer.stride(0),                                                                \
-        w_kc.stride(0),                                                                     \
-        w_vc.stride(0),                                                                     \
-        sm_scale,                                                                           \
-        max_num_reqs,                                                                       \
-        max_context_len,                                                                    \
-        max_len_extend,                                                                     \
-        sz);                                                                                \
+#define LAUNCH_MLA_EXTEND_ATTENTION_KERNEL(BLOCK_M, BLOCK_N)               \
+  do {                                                                     \
+    const int MB = div_up(int(max_len_extend), BLOCK_M);                   \
+    std::vector<int> cuts;                                                 \
+    const int num_groups = mla_plan_tasks<index_t>(                        \
+        seq_lens.data_ptr<int64_t>(),                                      \
+        extend_seq_lens.data_ptr<index_t>(),                               \
+        num_seqs,                                                          \
+        num_heads,                                                         \
+        MB,                                                                \
+        BLOCK_M,                                                           \
+        num_threads,                                                       \
+        cuts);                                                             \
+    mla_extend_attention_kernel_impl<scalar_t, index_t, BLOCK_M, BLOCK_N>( \
+        o_extend.data_ptr<scalar_t>(),                                     \
+        q_extend.data_ptr<scalar_t>(),                                     \
+        kv_buffer.data_ptr<scalar_t>(),                                    \
+        w_kc.data_ptr<scalar_t>(),                                         \
+        w_vc.data_ptr<scalar_t>(),                                         \
+        req_to_token.data_ptr<index_t>(),                                  \
+        req_pool_indices.data_ptr<int64_t>(),                              \
+        seq_lens.data_ptr<int64_t>(),                                      \
+        extend_seq_lens.data_ptr<index_t>(),                               \
+        extend_start_loc.data_ptr<index_t>(),                              \
+        cuts.data(),                                                       \
+        num_threads,                                                       \
+        num_seqs,                                                          \
+        num_heads,                                                         \
+        num_groups,                                                        \
+        kv_lora_rank,                                                      \
+        qk_nope_head_dim,                                                  \
+        qk_rope_head_dim,                                                  \
+        head_size_v,                                                       \
+        q_extend.stride(0),                                                \
+        q_extend.stride(1),                                                \
+        o_extend.stride(0),                                                \
+        o_extend.stride(1),                                                \
+        kv_buffer.stride(0),                                               \
+        w_kc.stride(0),                                                    \
+        w_vc.stride(0),                                                    \
+        sm_scale,                                                          \
+        max_num_reqs,                                                      \
+        max_context_len,                                                   \
+        max_len_extend);                                                   \
   } while (0)
 
 // MLA extend attention per head over the latent cache: causal, bfloat16, one latent KV head, head dims that are
@@ -1531,8 +1487,6 @@ void mla_extend_attention_cpu(
   TORCH_CHECK(kv_lora_rank % 32 == 0, "invalid kv_lora_rank ", kv_lora_rank);
 
   const int num_threads = at::get_num_threads();
-  auto buffer = at::empty({}, q_extend.options().dtype(at::kChar));
-
   using scalar_t = at::BFloat16;
   AT_DISPATCH_INDEX_TYPES(index_dtype, "mla_extend_attention_indices", [&] {
     if (max_len_extend <= 256) {

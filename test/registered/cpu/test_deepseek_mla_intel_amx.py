@@ -100,21 +100,19 @@ class TestDeepseekMLAIntelAMX(CustomTestCase):
 
         per_head, latent = AttnForwardMethod.MHA, AttnForwardMethod.MLA
 
-        def form(attn, prefix_len=528, mode=ForwardMode.EXTEND):
+        def form(attn, prefix_len=4096, extend_len=256, mode=ForwardMode.EXTEND):
             batch = NS(
                 forward_mode=mode,
                 extend_prefix_lens_cpu=[prefix_len],
-                extend_seq_lens_cpu=[32],
+                extend_seq_lens_cpu=[extend_len],
             )
             return attention_backend_handler.handle_attention_intel_amx(attn, batch)
 
         attn = self._build_attention()
-        # 32 new tokens on 528 cached keys: 32 * 528 pairs with those and
-        # 32 * 33 / 2 = 528 among the new ones, exactly 33 per cached key.
-        self.assertEqual(
-            form(attn), per_head, "33 pairs per key, with mla_extend_attention_cpu"
-        )
-        self.assertEqual(form(attn, prefix_len=529), latent, "under 33 pairs per key")
+        # A pair costs 1,088 multiply-adds latent and 320 per head, and up-projecting
+        # a key 131,072: about 171 pairs per key break even.
+        self.assertEqual(form(attn), per_head, "249 pairs per key")
+        self.assertEqual(form(attn, extend_len=128), latent, "126 pairs per key")
 
         # The same batch stays latent in each of these cases.
         for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
@@ -148,7 +146,7 @@ class TestDeepseekMLAIntelAMX(CustomTestCase):
 
         torch.manual_seed(0)
         attn = self._build_attention()
-        prefix_lens, extend_lens = [200, 77], [40, 100]
+        prefix_lens, extend_lens = [300, 77], [280, 400]
         seq_lens = [p + t for p, t in zip(prefix_lens, extend_lens)]
         pool = MLATokenToKVPool(
             size=sum(seq_lens) + 64,

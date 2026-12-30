@@ -262,11 +262,6 @@ def handle_attention_intel_xpu(attn, forward_batch):
     return _handle_attention_backend(attn, forward_batch, "intel_xpu")
 
 
-# Each cached key is packed once per 32-row query block in the latent form,
-# up-projected once in the per-head form; per head pays off past 32 pairs per key.
-_INTEL_AMX_MHA_MIN_PAIRS_PER_CACHED_KEY = 33
-
-
 @lru_cache(maxsize=1)
 def _has_mla_extend_attention_cpu() -> bool:
     return hasattr(torch.ops.sgl_kernel, "mla_extend_attention_cpu")
@@ -291,11 +286,14 @@ def _intel_amx_use_mha(attn, forward_batch) -> bool:
     # (kv_lora_rank against qk_nope_head_dim); equal sizes keep the latent form.
     if attn.kv_lora_rank == attn.qk_nope_head_dim:
         return False
-    pairs = sum(
-        t * p + t * (t + 1) // 2
-        for p, t in zip(prefix_lens, forward_batch.extend_seq_lens_cpu)
-    )
-    return pairs >= _INTEL_AMX_MHA_MIN_PAIRS_PER_CACHED_KEY * sum_prefix_lens
+    # Multiply-adds of one head: the per-head form up-projects every key once and then
+    # needs fewer for each (query, key) pair.
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    num_keys = sum_prefix_lens + sum(extend_lens)
+    num_pairs = sum(t * p + t * (t + 1) // 2 for p, t in zip(prefix_lens, extend_lens))
+    up_projection = attn.kv_lora_rank * (attn.qk_nope_head_dim + attn.v_head_dim)
+    saved_per_pair = 2 * attn.kv_lora_rank - attn.qk_nope_head_dim - attn.v_head_dim
+    return num_pairs * saved_per_pair >= num_keys * up_projection
 
 
 def handle_attention_intel_amx(attn, forward_batch):
