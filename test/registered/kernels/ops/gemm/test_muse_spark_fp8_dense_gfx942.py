@@ -77,6 +77,8 @@ class TestMuseSparkFp8DenseGfx942(CustomTestCase):
         weight = self.weights[(4608, 8192)]
         below, _ = self._rows(fg.GFX942_MIN_ROWS - 1, 8192)
         self.assertFalse(fg.fp8_prefill_gemm_applies(below, weight))
+        # The TP8 O projection stays BF16 up to 95 rows, where FP8 does not pay.
+        self.assertEqual(fg.min_rows(8192, 1024), 96)
         # The gfx950-tuned small-batch launches stay off.
         rows, _ = self._rows(64, 8192)
         self.assertFalse(fp8_gemm_applies(rows, weight))

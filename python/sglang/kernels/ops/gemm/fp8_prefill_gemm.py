@@ -29,10 +29,12 @@ from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 # [8192, 8192] from any SP shard width (-3..-38 % at 256..2048 rows, -24..-39 % above).
 MIN_ROWS = 2048
 _MIN_ROWS = {(18432, 8192): 129, (8192, 8192): 129}
-# gfx942: every width from here runs on hipBLASLt's row-wise FP8 GEMM. On MI300X (cold weights, graph replay) it takes
-# 0.52-0.82x of the BF16 GEMM's time at 32-4096 rows of the TP4 shapes, the row quantization included; the CK a8w8
-# kernel is slower than BF16 at 64-256 rows of most of them.
+# gfx942: every width from here runs on hipBLASLt's row-wise FP8 GEMM. On MI300X (cold weights, input written just
+# before, graph replay) it takes 0.50-0.93x of the BF16 GEMM's time at 17-4096 rows of the TP4 shapes, the row
+# quantization included; the CK a8w8 kernel is slower than BF16 at 64-256 rows of most of them.
 GFX942_MIN_ROWS = 17
+# The TP8 O projection is up to 14 % slower than BF16 at 32-64 rows and even at 17-24 and 72.
+_GFX942_MIN_ROWS = {(8192, 1024): 96}
 # K -> (rows per program, warps) for the row quantization; tuned on MI355X at 32768 rows (bench_prefill_fp8_dense.py
 # --tune-quant): 29 / 68 / 135 us for K 2048 / 4096 / 8192, 5.9-6.9 TB/s.
 _ROW_QUANT_CONFIGS = {2048: (1, 2), 4096: (1, 2), 8192: (1, 4)}
@@ -143,7 +145,7 @@ def quantize_head_rows_fp8(x: torch.Tensor):
 def min_rows(n: int, k: int) -> int:
     """Rows from which an [N, K] weight's GEMM runs on the FP8 copy."""
     if is_gfx942_supported():
-        return GFX942_MIN_ROWS
+        return _GFX942_MIN_ROWS.get((n, k), GFX942_MIN_ROWS)
     return _MIN_ROWS.get((n, k), MIN_ROWS)
 
 
