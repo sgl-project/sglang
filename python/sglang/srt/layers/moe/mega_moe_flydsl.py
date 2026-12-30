@@ -21,6 +21,11 @@ from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
 )
+from sglang.srt.layers.moe.mega_moe_dsv4_router import (
+    dsv4_mega_route,
+    mega_prequant_inputs,
+    mega_takes_prequant,
+)
 from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -188,6 +193,11 @@ def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
     # route_for: a small capacity that covers max_tokens, else the large route when
     # it is built, else staged.
     return max_tokens <= mega.small_m_mtpr or mega.large_m_available
+
+
+def _use_dsv4_mega_router() -> bool:
+    # gfx1250 dispatch has no pad-id sentinel and its own quant
+    return not _is_gfx1250 and envs.SGLANG_HIP_DSV4_MEGA_MOE_ROUTER.get()
 
 
 def _ep_rank_world():
@@ -453,6 +463,14 @@ def forward_mega_moe(
     else:
         plan = _mega_call_plan(moe, num_tokens, forward_batch)
         fused_route = _takes_fused_route(plan[0], plan[2])
+    shared_in = (
+        _shared_expert_input(moe, plan[0], hidden_states) if fused_route else None
+    )
+    if shared_in is not None:
+        # aiter returns routed + shared.
+        return _run_mega_routed(
+            moe, hidden_states, forward_batch, input_ids_global, plan, shared_in
+        )
     overlap = _should_overlap_shared_and_routed(
         moe, num_tokens, fused_route=fused_route
     )
@@ -497,6 +515,49 @@ def _should_overlap_shared_and_routed(
     )
 
 
+def _shared_expert_input(moe: DeepseekV2MoE, mega, hidden_states: torch.Tensor):
+    """The shared expert of these rows as aiter's ``forward(shared_in=)`` takes it,
+    or None when the layer runs it beside the routed call.
+
+    aiter computes it inside a fused-route kernel where it can and otherwise calls
+    back into the dense launches; either way the call returns routed + shared.
+    """
+    if "shared_in" not in _forward_params(type(mega)) or not hidden_states.shape[0]:
+        return None
+    # The FFN norm's fp8 + ue8m0 of these rows, which the dense gate_up reads too.
+    operand = getattr(hidden_states, "_hip_mxfp8_operand", None)
+    if operand is None or not _shared_expert_fits_shared_in(moe):
+        return None
+    from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+
+    gate_up, down = moe.shared_experts.gate_up_proj, moe.shared_experts.down_proj
+    return SharedExpertInput(
+        x_fp8=operand.q,
+        x_scale=operand.scale,
+        gate_up=gate_up.weight,
+        gate_up_scale=gate_up.weight_scale_mx_e8m0,
+        down=down.weight,
+        down_scale=down.weight_scale_mx_e8m0,
+        dense=lambda: moe._forward_shared_experts(hidden_states),
+    )
+
+
+def _shared_expert_fits_shared_in(moe: DeepseekV2MoE) -> bool:
+    """What aiter's shared_in cannot check of the layer: an unfused shared expert
+    on (16, 16)-preshuffled MXFP8 weights without bias, and a routed scale folded
+    into the top-k weights, since nothing may scale routed + shared afterwards."""
+    mlp = moe.shared_experts
+    return (
+        mlp is not None
+        and moe.num_fused_shared_experts == 0
+        and moe.routed_scaling_factor_fused_in_topk
+        and all(
+            getattr(proj, "mxfp8_aiter_preshuffled", False) and proj.bias is None
+            for proj in (mlp.gate_up_proj, mlp.down_proj)
+        )
+    )
+
+
 def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
     """This call's instance, its MTPR and the route-bound kwargs of its forward."""
     hidden_size = moe.config.hidden_size
@@ -524,13 +585,37 @@ def _run_mega_routed(
     forward_batch: ForwardBatch | None,
     input_ids_global: torch.Tensor | None,
     plan: tuple | None = None,
+    shared_in=None,
 ) -> torch.Tensor:
-    """``plan`` is the caller's _mega_call_plan of these rows, when it made one."""
+    """``plan`` is the caller's _mega_call_plan of these rows, when it made one;
+    with ``shared_in`` (_shared_expert_input) the output is routed + shared."""
     num_tokens = hidden_states.shape[0]
     hidden_size = moe.config.hidden_size
     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
     experts = moe.experts.num_experts
-    if num_tokens:
+    route = None
+    if num_tokens and _use_dsv4_mega_router():
+        if plan is None:
+            plan = _mega_call_plan(moe, num_tokens, forward_batch)
+        route_mega, route_mtpr, route_kwargs = plan
+        # the quant feeds forward_prequant only, which takes neither the route bound
+        # nor the shared expert
+        route = dsv4_mega_route(
+            moe,
+            hidden_states,
+            input_ids_global,
+            quantize=(
+                route_mtpr == _decode_mtpr()
+                and not route_kwargs
+                and shared_in is None
+                and mega_takes_prequant(route_mega)
+            ),
+        )
+    if route is not None:
+        x_in = hidden_states
+        topk_ids = route.topk_ids
+        topk_weights = route.topk_weights
+    elif num_tokens:
         use_vision_topk = (
             not moe.is_hash
             and moe.gate.e_score_correction_bias_vl is not None
@@ -634,9 +719,27 @@ def _run_mega_routed(
         )
         _swap_layer_weights(mega, moe.experts)
         _select_layer_slot(mega, _layer_slot(moe))
-        output = mega.forward(
-            x_in, topk_weights, topk_ids, slice_output=False, **forward_kwargs
-        )[:num_tokens]
+        # forward_prequant takes neither the route bound nor the shared expert
+        prequant = (
+            mega_prequant_inputs(mega, route, num_tokens)
+            if route is not None and not forward_kwargs and shared_in is None
+            else None
+        )
+        if prequant is not None:
+            output = mega.forward_prequant(
+                *prequant, topk_weights, topk_ids, slice_output=False
+            )[:num_tokens]
+        else:
+            if shared_in is not None:
+                forward_kwargs = dict(forward_kwargs, shared_in=shared_in)
+            output = mega.forward(
+                x_in,
+                topk_weights,
+                topk_ids,
+                # The large-input route takes shared_in only into a sliced output.
+                slice_output=shared_in is not None,
+                **forward_kwargs,
+            )[:num_tokens]
 
     if not moe.routed_scaling_factor_fused_in_topk:
         output.mul_(moe.routed_scaling_factor)

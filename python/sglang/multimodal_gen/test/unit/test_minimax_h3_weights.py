@@ -1,7 +1,7 @@
 import torch
 from safetensors.torch import save_file
 
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     minimax_h3_safetensors_from_comfy_export,
 )
 
