@@ -94,9 +94,17 @@ class BaseReasoningFormatDetector:
         force_nonempty_content: bool = False,
         tool_start_at_line_start: bool = False,
         eos_implies_content: bool = True,
+        extra_think_end_tokens: Optional[List[str]] = None,
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
+        # Most formats close reasoning with exactly one token spelling. A few
+        # (e.g. K2 Horizon) accept any effort's end token regardless of the
+        # effort-selected opener, so keep the canonical token first and any
+        # additional accepted spellings in think_end_tokens.
+        self.think_end_tokens = tuple(
+            dict.fromkeys([think_end_token, *(extra_think_end_tokens or ())])
+        )
         self.think_excluded_tokens = think_excluded_tokens
         self.tool_start_token = tool_start_token
         # Only a tool_start_token that begins a line interrupts reasoning, so
@@ -130,10 +138,13 @@ class BaseReasoningFormatDetector:
             if self.think_start_token
             else -1
         )
-        last_end = (
-            self.previous_content.rfind(self.think_end_token)
-            if self.think_end_token
-            else -1
+        last_end = max(
+            (
+                self.previous_content.rfind(token)
+                for token in self.think_end_tokens
+                if token
+            ),
+            default=-1,
         )
         if last_start != -1 and last_start > last_end:
             self._in_reasoning = True
@@ -150,6 +161,22 @@ class BaseReasoningFormatDetector:
 
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
+
+    def _find_think_end_token(self, text: str) -> tuple[int, str]:
+        """Earliest accepted reasoning-end marker and the token that matched."""
+        end_idx = -1
+        end_token = self.think_end_token
+        for token in self.think_end_tokens:
+            idx = text.find(token)
+            if idx == -1:
+                continue
+            if (
+                end_idx == -1
+                or idx < end_idx
+                or (idx == end_idx and len(token) > len(end_token))
+            ):
+                end_idx, end_token = idx, token
+        return end_idx, end_token
 
     def get_think_end_lookahead_id(
         self, tokenizer: PreTrainedTokenizerBase
@@ -244,8 +271,10 @@ class BaseReasoningFormatDetector:
         while processed_text.startswith(think_start_text):
             processed_text = processed_text[len(think_start_text) :]
 
-        end_idx = processed_text.find(self.think_end_token)
-        if self._in_reasoning or self.think_end_token not in self.previous_content:
+        end_idx, end_token = self._find_think_end_token(processed_text)
+        if self._in_reasoning or not any(
+            token in self.previous_content for token in self.think_end_tokens
+        ):
             # Check for tool_start_token interruption. A marker before the think end
             # still ends the block: streaming and the grammar cannot see that end yet.
             tool_idx = self._find_tool_start(processed_text)
@@ -270,9 +299,8 @@ class BaseReasoningFormatDetector:
 
         # Extract reasoning content
         if end_idx != -1:
-            splits = processed_text.split(self.think_end_token, maxsplit=1)
-            reasoning_text = splits[0]
-            normal_text = splits[1]
+            reasoning_text = processed_text[:end_idx]
+            normal_text = processed_text[end_idx + len(end_token) :]
 
             return StreamingParseResult(
                 normal_text=normal_text, reasoning_text=reasoning_text
@@ -306,7 +334,7 @@ class BaseReasoningFormatDetector:
         think_start_text = self.think_start_token + self.think_start_self_label
 
         # If the current text is a prefix of the think token, keep buffering
-        tokens_to_check = [think_start_text, self.think_end_token]
+        tokens_to_check = [think_start_text, *self.think_end_tokens]
         if self.tool_start_token:
             tokens_to_check.append(self.tool_start_token)
         if any(
@@ -324,7 +352,11 @@ class BaseReasoningFormatDetector:
             self._eos_content_eligible = False
             self._in_reasoning = True
 
-        end_idx = current_text.find(self.think_end_token) if self._in_reasoning else -1
+        end_idx, end_token = (
+            self._find_think_end_token(current_text)
+            if self._in_reasoning
+            else (-1, self.think_end_token)
+        )
         tool_idx = (
             self._find_tool_start(current_text, self._streamed_reasoning_tail)
             if self._in_reasoning
@@ -338,7 +370,7 @@ class BaseReasoningFormatDetector:
 
             self._buffer = ""
             self._in_reasoning = False
-            normal_text = current_text[end_idx + len(self.think_end_token) :]
+            normal_text = current_text[end_idx + len(end_token) :]
 
             return StreamingParseResult(
                 normal_text=normal_text, reasoning_text=reasoning_text
@@ -358,7 +390,7 @@ class BaseReasoningFormatDetector:
                 )
             if self.stream_reasoning:
                 # Minus any trailing slice that could be a token split across chunks.
-                holdback_tokens = [self.think_end_token]
+                holdback_tokens = list(self.think_end_tokens)
                 if self.tool_start_token:
                     holdback_tokens.append(self.tool_start_token)
                 if not self.stripped_think_start:
@@ -931,7 +963,9 @@ class K2V3Detector(BaseReasoningFormatDetector):
 
     K2 Horizon's template prefills the opening token, so generated text starts
     inside reasoning and this parser is always forced on. ``reasoning_effort``
-    selects the matching IFM token pair.
+    selects the matching IFM token pair for the opener, while reasoning may be
+    closed by any effort's end tag: the model often emits ``</ifm|think>`` even
+    at low and medium effort.
     """
 
     _EFFORT_TOKENS = {
@@ -975,9 +1009,13 @@ class K2V3Detector(BaseReasoningFormatDetector):
             previous_content=previous_content,
             reasoning_default="always",
             force_nonempty_content=force_nonempty_content,
+            extra_think_end_tokens=[
+                tokens[1] for tokens in self._EFFORT_TOKENS.values()
+            ],
         )
-        # Catalog only: scheduler-side request validation encodes these, but
-        # the active matcher must use just the delimiter selected above.
+        # Catalog of the request-selectable terminators validated by the
+        # scheduler. The active matcher accepts all of them because the model
+        # may close low/medium reasoning with the high-effort tag.
         self.request_selectable_think_end_tokens = tuple(
             tokens[1] for tokens in self._EFFORT_TOKENS.values()
         )
