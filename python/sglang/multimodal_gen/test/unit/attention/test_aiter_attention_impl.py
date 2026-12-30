@@ -45,7 +45,7 @@ def test_rejects_kv_heads_that_do_not_divide_the_query_heads():
     not (torch.version.hip and torch.cuda.is_available()), reason="needs a ROCm GPU"
 )
 def test_fp8_gqa_fallback_skips_quantization():
-    """GQA must keep the BF16 result without quantizing Q, K or V."""
+    """GQA must produce the same BF16 output without advancing the FP8 quantizer."""
     impl = _build(4, 2)
     from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
 
@@ -62,8 +62,8 @@ def test_fp8_gqa_fallback_skips_quantization():
         ) as quantize,
     ):
         out = impl.forward(q, k, v)
-    quantize.assert_not_called()
     assert torch.equal(out, expected)
+    quantize.assert_not_called()
 
 
 @pytest.mark.parametrize("racy", [True, False])
