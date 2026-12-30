@@ -393,9 +393,7 @@ def get_key_served_interval(key: int, all_keys: Sequence[int]) -> Tuple[int, int
     return low, high
 
 
-def get_interval_validation_points(
-    key: int, all_keys: Sequence[int]
-) -> List[int]:
+def get_interval_validation_points(key: int, all_keys: Sequence[int]) -> List[int]:
     """Return probe batch sizes covering ``key`` and its served interval bounds.
 
     Always places ``key`` first, followed by distinct upper and lower endpoints of

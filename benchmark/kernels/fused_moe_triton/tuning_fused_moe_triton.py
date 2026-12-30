@@ -491,9 +491,7 @@ class BenchmarkWorker:
 
             assert best_config is not None
             extra_probes = [
-                m
-                for m in (validation_batch_sizes or [])
-                if m != num_tokens
+                m for m in (validation_batch_sizes or []) if m != num_tokens
             ]
             if extra_probes and validate_top_k > 0:
                 scored_candidates.sort(key=lambda item: item[0])
