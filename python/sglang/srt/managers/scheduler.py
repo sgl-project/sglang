@@ -298,8 +298,8 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 )
 from sglang.srt.managers.scheduler_components.dp_attn import (
     DRAIN_STATE_NO_LISTENER,
-    DPExtensionWord,
     MLP_SYNC_CARRIES_DRAIN_STATE,
+    DPExtensionWord,
     SchedulerDPAttnAdapter,
     should_skip_scheduler_all_gather,
 )
