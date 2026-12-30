@@ -277,8 +277,10 @@ class LTX2AVDecodingStage(DecodingStage):
                     should_cast_vae = not vae_autocast_enabled
                     if not vae_autocast_enabled:
                         latents = latents.to(vae_dtype)
-                    quality = getattr(
-                        getattr(batch, "sampling_params", None), "quality", "lossless"
+                    quality = (
+                        "lossless"
+                        if batch.sampling_params is None
+                        else batch.sampling_params.quality
                     )
                     with (
                         temporary_module_dtype(

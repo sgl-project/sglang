@@ -75,7 +75,7 @@ if _HAS_TRITON:
         scale_ptr,
         shift_ptr,
         out_ptr,
-        thw,
+        spatial_t,
         n_pixels,
         EPS: tl.constexpr,
         C: tl.constexpr,
@@ -98,7 +98,7 @@ if _HAS_TRITON:
         y = x * inv_rms[:, None]
 
         if HAS_ADALN:
-            b_idx = p_offs // thw
+            b_idx = p_offs // spatial_t
             sc_offs = (zero64 + b_idx[:, None]) * C + c_offs[None, :]
             sc = tl.load(scale_ptr + sc_offs, mask=mask, other=0.0).to(tl.float32)
             sh = tl.load(shift_ptr + sc_offs, mask=mask, other=0.0).to(tl.float32)

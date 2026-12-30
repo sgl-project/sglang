@@ -821,7 +821,14 @@ class LTXVideoUpsampler3d(nn.Module):
             ) // self.upscale_factor
             residual = residual.repeat(1, repeats, 1, 1, 1)
             residual = residual[:, :, trim_start:]
-            if not torch.is_grad_enabled() and hidden_states.dtype == residual.dtype:
+            is_dense = hidden_states.is_contiguous() or hidden_states.is_contiguous(
+                memory_format=torch.channels_last_3d
+            )
+            if (
+                not torch.is_grad_enabled()
+                and is_dense
+                and hidden_states.dtype == residual.dtype
+            ):
                 hidden_states = hidden_states.add_(residual)
             else:
                 hidden_states = hidden_states + residual
