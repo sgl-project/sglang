@@ -40,7 +40,7 @@ from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.environ import envs
+from sglang.srt.environ import envs, k31_dflash_runtime_enabled
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_can_run_graph,
     megakernel_tensor_graph_variants,
@@ -74,6 +74,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.layers.moe.utils import is_moe_input_scattered_across_dp_ranks
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
@@ -81,6 +82,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_decode_registry,
     same_tensor_view,
 )
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
@@ -130,8 +132,13 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
-from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_flags,
+    get_parallel,
+    get_platform,
+    get_spec,
+)
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -277,8 +284,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     _restage_skip = False
     _staged_inputs = None
-    # Unlimited-OCR v2 decode input/output relay; None for every other model.
-    uocr_graph_io: Optional[UOCRDecodeGraphIO] = None
 
     _draft_glue_logged = 0
     _batched_small_copy = False
@@ -401,10 +406,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.capture_forward_mode = ForwardMode.DLLM_EXTEND
 
         self.dllm_attention = self.attn_backend.dllm_attention
+        cuda_graph_config = get_exec().graph.cuda_graph_config
+        decode_graph_backend = (
+            cuda_graph_config.decode.backend
+            if cuda_graph_config is not None
+            else Backend.FULL
+        )
         self.attention_graph_variants: Optional[AttentionGraphVariants] = (
             self.dllm_attention.graph_variants(self.captured_req_width)
             if self.dllm_attention is not None and self.is_dllm
-            else create_attention_graph_variants(model_runner.model_config.hf_config)
+            else create_attention_graph_variants(
+                model_runner.model_config.hf_config,
+                capture_forward_mode=self.capture_forward_mode,
+                decode_graph_backend=decode_graph_backend,
+            )
             or create_dsv41_candidate_graph_variants(
                 model_runner, self.capture_forward_mode, self.captured_req_width
             )
@@ -635,21 +650,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     padding_policy=PaddingPolicy.ZERO,
                 )
             )
-        self.maybe_init_uocr_graph_io(model_runner)
 
         # Captures the per-replay attention-metadata prep into a small CUDA
         # graph; see metadata_glue_graph.py for the correctness contract.
-        # Force-off for DFlash-family spec: verify installs host-fed fast
-        # plans (sync-free begin_forward that recomputes plan inputs on the
+        # Force-off for DFlash-family and Clover spec: verify installs host-fed
+        # fast plans (sync-free begin_forward that recomputes plan inputs on the
         # host every replay), and capturing one freezes the capture-time
         # plan — drafts go stale and accept length collapses to ~1.
         enable_metadata_glue = envs.SGLANG_ENABLE_METADATA_GLUE_GRAPH.get()
-        if enable_metadata_glue and model_runner.spec_algorithm.is_dflash_family():
+        if enable_metadata_glue and (
+            model_runner.spec_algorithm.is_dflash_family()
+            or model_runner.spec_algorithm.is_clover()
+        ):
             logger.warning(
                 "SGLANG_ENABLE_METADATA_GLUE_GRAPH is incompatible with "
-                "DFlash-family speculative decoding (host-fed fast verify "
-                "plans must re-run on the host every replay); disabling the "
-                "metadata glue graph."
+                "DFlash-family and Clover speculative decoding (host-fed fast "
+                "verify plans must re-run on the host every replay); disabling "
+                "the metadata glue graph."
             )
             enable_metadata_glue = False
         self._metadata_glue = (
@@ -658,7 +675,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)
         self._restage_skip = envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS.get()
-        self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
+        self._batched_small_copy = k31_dflash_runtime_enabled()
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.
@@ -713,8 +730,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """Rows reserved for the largest shared logits output."""
         return max_num_tokens
 
+    def _prepare_capture_forward(
+        self, attn_backend, forward_batch, *, capture_hooks=()
+    ) -> None:
+        """Save inputs before hooks or metadata builders can change them.
+
+        Metadata prep resolves the final rows before recording the read marker.
+        The outermost model.forward then runs HEAD and TAIL on those rows.
+        """
+        if (canary := self.model_runner.canary_manager) is not None:
+            canary.snapshot(forward_batch)
+        for hook in capture_hooks:
+            hook(self, forward_batch)
+        self._run_in_graph_metadata_prep(attn_backend, forward_batch)
+
     def _run_in_graph_metadata_prep(self, attn_backend, forward_batch) -> None:
         attn_backend.init_forward_metadata_in_graph(forward_batch)
+        if (canary := self.model_runner.canary_manager) is not None:
+            canary.resolve(forward_batch, attn_backend)
         self._record_in_graph_metadata_prep_done()
 
     def _record_in_graph_metadata_prep_done(self):
@@ -737,7 +770,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             event.record()
 
     def _resolve_shared_read_ends(self, attn_backend, forward_mode) -> SharedReadEnds:
+        canary = self.model_runner.canary_manager
+        if canary is not None and canary.reads_shared_tables_after_forward:
+            # A canary read follows the replay outside the graph: publish no
+            # event, so the scheduler waits for the whole forward.
+            return SharedReadEnds.UNKNOWN
         declared = attn_backend.shared_read_ends(forward_mode)
+        if declared is SharedReadEnds.PRE_REPLAY and canary is not None:
+            # The KV canary resolves inside the graph, ahead of its marker.
+            declared = SharedReadEnds.IN_REPLAY
         if (
             declared is SharedReadEnds.IN_REPLAY
             and self.in_graph_metadata_prep_done is None
@@ -808,6 +849,37 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # choice. Under MLP TP gather the bucket follows the largest DP batch,
         # so padding differs per rank and only the sampling decides there.
         return not is_ragged and not self.require_mlp_tp_gather and bs != raw_bs
+
+    @staticmethod
+    def _bucket_can_be_padded(bs: int, buckets: list[int]) -> bool:
+        # _pad_to_bucket rounds raw_bs up, so the bucket after bs - 1 is never padded.
+        return bs > 1 and bs - 1 not in buckets
+
+    def _capture_pads_rows(self, bs: int) -> bool:
+        # Dropping the count saves the two padded-row fills of the ROCm MoE routing;
+        # measured on MI300X only, so every other target keeps the count.
+        if not get_platform().is_gfx942:
+            return True
+        # Gathered buffers, DP-local MoE shards, TBO halves and ragged verify size
+        # their rows per step; only the replicated layout is decided by the bucket.
+        if (
+            self.ragged_verify_mode
+            or self.require_mlp_sync
+            or self.enable_two_batch_overlap
+            or is_moe_input_scattered_across_dp_ranks()
+        ):
+            return True
+        return self._bucket_can_be_padded(bs, self.capture_bs)
+
+    def _capture_num_token_non_padded(
+        self, *, bs: int, count_buffer: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        # Maintained only under expert parallelism; None elsewhere so routing
+        # does not mask every row against a never-filled zero count.
+        if not enable_num_token_non_padded():
+            return None
+        # A bucket no replay pads: masking the padded rows would write nothing.
+        return count_buffer if self._capture_pads_rows(bs) else None
 
     def _capture_graph_size(self, *, bs: int, num_tokens: int) -> int:
         return num_tokens if self.ragged_verify_mode else bs
@@ -943,23 +1015,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "DP CUDA graph replay requires raw per-rank request counts"
             )
         return max(request_counts)
-
-    def maybe_init_uocr_graph_io(self, model_runner: ModelRunner) -> None:
-        """Relay Unlimited-OCR v2 decode tokens through the captured graphs."""
-        greedy_graph = model_runner.uocr_greedy_graph
-        if greedy_graph is None:
-            return
-        self.uocr_graph_io = UOCRDecodeGraphIO.maybe_create(
-            attn_backend=self.attn_backend,
-            greedy_graph=greedy_graph,
-            num_rows=model_runner.req_to_token_pool.req_to_token.shape[0],
-            device=model_runner.device,
-        )
-        # Runs right after the greedy argmax, which writes the ids it relays; a
-        # recapture's I/O replaces the previous runner's.
-        greedy_graph.bind_relay_tail(
-            self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
-        )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
@@ -1280,10 +1335,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             spec_info=spec_info,
             ragged_verify_layout=capture_ragged_verify_layout,
             capture_hidden_mode=self.capture_hidden_mode,
-            # Maintained only under expert parallelism; None elsewhere so routing
-            # does not mask every row against a never-filled zero count.
-            num_token_non_padded=(
-                buffers.num_token_non_padded if enable_num_token_non_padded() else None
+            num_token_non_padded=self._capture_num_token_non_padded(
+                bs=bs, count_buffer=buffers.num_token_non_padded
             ),
             dp_real_rows_gpu=self.dp_real_rows,
             attn_tp_sequence_sharded=attn_tp_sharded,
@@ -1511,8 +1564,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._init_capture_attn_metadata(attn_backend, forward_batch)
 
             def run_once():
-                if self.uocr_graph_io is not None:
-                    self.uocr_graph_io.record_prologue(forward_batch)
                 # Debug replay retains this callback beyond the capture scope.
                 with forward_context(
                     ForwardContext(attn_backend=attn_backend),
@@ -1520,11 +1571,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 ):
                     if forward_batch.lora_ids is not None:
                         self.model_runner.lora_manager.reset_routing_cache()
-                    for capture_hook in self.model_runner.capture_head_hooks:
-                        capture_hook(self, forward_batch)
-                    # Backends may gather live pool mappings into their static
-                    # metadata here; these nodes run before any model KV reads.
-                    self._run_in_graph_metadata_prep(attn_backend, forward_batch)
+                    self._prepare_capture_forward(
+                        attn_backend,
+                        forward_batch,
+                        capture_hooks=self.model_runner.capture_head_hooks,
+                    )
 
                     forward_batch.dp_local_start_pos = (
                         forward_batch.dp_local_num_tokens
@@ -2185,37 +2236,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             output = self._process_output_after_replay(output, forward_batch)
 
         if isinstance(output, LogitsProcessorOutput):
-            if self.is_dllm:
-                next_token_logits = None
-                full_logits = (
-                    output.full_logits[: self.raw_num_token]
-                    if output.full_logits is not None
-                    else None
-                )
-            else:
-                full_logits = None
-                next_token_logits = (
-                    output.next_token_logits[: self.raw_num_token]
-                    if output.next_token_logits is not None
-                    else None
-                )
-
-            # Preserve extension fields produced by the eager output processor.
-            return dataclasses.replace(
-                output,
-                next_token_logits=next_token_logits,
-                full_logits=full_logits,
-                hidden_states=(
-                    output.hidden_states[: self.raw_num_token]
-                    if output.hidden_states is not None
-                    else None
-                ),
-                last_hidden_states=(
-                    output.last_hidden_states[: self.raw_num_token]
-                    if output.last_hidden_states is not None
-                    else None
-                ),
-            )
+            return output.trim_to_batch(self.raw_num_token, is_dllm=self.is_dllm)
         else:
             assert isinstance(output, PPProxyTensors)
             # Slice in token rows, not request rows: under speculative verify
@@ -2284,6 +2305,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 draft_token=None,
                 positions=None,
                 draft_token_num=self.captured_req_width,
+                draft_context_window_size=(
+                    getattr(self.model_runner.model, "draft_context_window_size", None)
+                    if self.model_runner.is_draft_worker
+                    else None
+                ),
                 custom_mask=(
                     None
                     if (self.model_runner.is_draft_worker or not build_custom_mask)
@@ -2295,6 +2321,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     else CaptureHiddenMode.FULL
                 ),
                 ragged_verify_layout=ragged_verify_layout,
+            )
+
+        elif self.model_runner.spec_algorithm.is_clover():
+            from sglang.srt.speculative.clover_info import CloverVerifyInput
+
+            spec_info = CloverVerifyInput(
+                draft_token=None,
+                positions=None,
+                draft_token_num=self.captured_req_width,
             )
 
         elif self.model_runner.spec_algorithm.is_ngram():
