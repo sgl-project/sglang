@@ -20,7 +20,7 @@ For all methods and hardware platforms, see the [official SGLang installation gu
 
 <Tab title="Python (source)">
 
-For the day-zero source build, check out the [Qwen4 support PR](https://github.com/sgl-project/sglang/pull/55182).
+For eight NVIDIA H20 GPUs, use the [tested H20 source revision](#h20-96gb). For the day-zero source build, check out the [Qwen4 support PR](https://github.com/sgl-project/sglang/pull/55182).
 
 ```bash Command
 git clone https://github.com/sgl-project/sglang.git
@@ -92,7 +92,7 @@ Set `SGLANG_PYTHON_DIR` to `sglang/python` and `KERNEL_PYTHON_DIR` to `sgl-kerne
 
 </Accordion>
 
-Pick your hardware, checkpoint precision, and strategy to generate a single-node launch command. NVIDIA, AMD, and Zhenwu PPU recipes cover the BF16 and FP8 checkpoints (on PPU, FP8 is available on M890 only), and NVFP4 recipes cover data-center Blackwell, DGX Spark, and the RTX cards. **NVFP4 (NVIDIA)** selects NVIDIA's ModelOpt export `nvidia/Qwen4-35B-A3B-NVFP4` on the same NVFP4 recipes; see [Two NVFP4 checkpoints](#two-nvfp4-checkpoints). **Ascend NPU** is Python-only (no Day-0 image) and offers **MTP**. **Strategy** selects speculative decoding: **None**, **MTP** (the in-checkpoint multi-token-prediction head), or **DFlash2** (block-diffusion draft `RadixArk/Qwen4-35B-A3B-Dflash2`). With **NVFP4**, the [RTX PRO 6000 recipes](#nvfp4-on-rtx-pro-6000) keep all weights on the GPU, and the [desktop RTX 5090 recipes](#nvfp4-on-rtx-5090) keep all experts on the GPU while offloading only the PLE table to host RAM.
+Pick your hardware, checkpoint precision, and strategy to generate a single-node launch command. NVIDIA, AMD, and Zhenwu PPU recipes cover the BF16 and FP8 checkpoints (this guide covers BF16 only on H20 and offers PPU FP8 only on M890), and NVFP4 recipes cover data-center Blackwell, DGX Spark, and the RTX cards. **NVFP4 (NVIDIA)** selects NVIDIA's ModelOpt export `nvidia/Qwen4-35B-A3B-NVFP4` on the same NVFP4 recipes; see [Two NVFP4 checkpoints](#two-nvfp4-checkpoints). **Ascend NPU** is Python-only (no Day-0 image) and offers **MTP**. **Strategy** selects speculative decoding: **None**, **MTP** (the in-checkpoint multi-token-prediction head), or **DFlash2** (block-diffusion draft `RadixArk/Qwen4-35B-A3B-Dflash2`). With **NVFP4**, the [RTX PRO 6000 recipes](#nvfp4-on-rtx-pro-6000) keep all weights on the GPU, and the [desktop RTX 5090 recipes](#nvfp4-on-rtx-5090) keep all experts on the GPU while offloading only the PLE table to host RAM.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/Qwen/qwen4.jsx";
@@ -158,7 +158,7 @@ The approximate checkpoint weight sizes, including the PLE embedding table, are 
 
 **License:** Apache 2.0.
 
-**Supported platforms:** NVIDIA H200, B200, B300, and GB300; AMD MI350X and MI355X; Zhenwu PPU M890 and 810E; Huawei Ascend 950PR/DT (A5) and A3 Series (in progress); and the local devices DGX Spark, RTX PRO 6000, and RTX 5090.
+**Supported platforms:** NVIDIA H20 (96 GB, BF16 only), H200, B200, B300, and GB300; AMD MI350X and MI355X; Zhenwu PPU M890 and 810E; Huawei Ascend 950PR/DT (A5) and A3 Series (in progress); and the local devices DGX Spark, RTX PRO 6000, and RTX 5090.
 
 **Recommended generation:** follow the sampling defaults in the checkpoint's `generation_config.json`; leave sampling unset in requests to inherit them.
 
@@ -292,6 +292,67 @@ The command keeps 32 of 256 routed experts per layer on the GPU. The backing sto
 ### 2.9 Two NVFP4 checkpoints
 
 `RadixArk/Qwen4-35B-A3B-NVFP4` and `nvidia/Qwen4-35B-A3B-NVFP4` are both ModelOpt `MIXED_PRECISION` exports with the same layout: the routed experts are NVFP4 (W4A4, group size 16), the n-gram PLE table is FP8 E4M3, and everything else, including the MTP head and the vision tower, stays BF16. Neither export quantizes the KV cache. SGLang resolves both to `modelopt_mixed`, so do not pass `--quantization`. The two exports carry the same tensors and differ only in their calibrated scales, so the **NVFP4 (NVIDIA)** option uses the same flags as **NVFP4** on every platform.
+
+<a id="h20-96gb" />
+
+### 2.10 BF16 on eight NVIDIA H20 GPUs (96 GB each)
+
+Select **H20**, **BF16**, and either **None** or **MTP** in the deployment panel. Both recipes use a single node with TP8, attention DP8, and EP8. MTP uses the checkpoint's NEXTN head with three steps, top-k 1, and four draft tokens. Both strategies use BF16 weights and an FP8 QSA indexer.
+
+Use a fresh Python 3.12 environment with a CUDA toolkit for JIT compilation. The runs used [SGLang at `773269d1`](https://github.com/sgl-project/sglang/commit/773269d110f6188cfb9456217be01f280e2ebe64), PyTorch 2.15.0+cu132, Transformers 5.19.0, TileLang 0.1.12, FlashInfer 0.7.8, and NVIDIA driver 580.126.09. After installation, use the Python command from the panel. Set the bind host to `127.0.0.1` for local testing. In the API examples below, use the served model name `Qwen4-35B-A3B`. These measurements cover neither the Docker image nor other H20 variants.
+
+```bash
+git clone https://github.com/sgl-project/sglang.git
+cd sglang
+git checkout --detach 773269d110f6188cfb9456217be01f280e2ebe64
+python -m pip install -e python
+python -c 'import sglang; print(sglang.__file__)'
+```
+
+Keep the default pinned-memory PLE offload. The BF16 PLE embedding table alone occupies about 38 GiB in the checkpoint, so allow additional host RAM for loading and serving.
+
+Both servers cap the context at 262,144 tokens. The 32,768-token prefill budget gives each attention rank 4,096 tokens. Each rank allocated 1,120,000 KV tokens and 220 Mamba slots with 64-token pages. Both runs used the Python radix tree backend with DP speculative prefill coordination disabled.
+
+**Serving throughput.** Run this on an isolated server because the benchmark clears the cache after warmup. Start a fresh server for each strategy. Each row covers 64 independent requests at temperature 0 with EOS ignored. Each request has 1,024 input and 128 output tokens (65,536 input and 8,192 output tokens per run). Throughput is aggregate output across the node. TTFT measures time to first token and TPOT measures time per subsequent token.
+
+```bash
+for c in 1 8 32; do
+  python -m sglang.benchmark.server_traffic \
+    --backend sglang --host 127.0.0.1 --port 30000 \
+    --model Qwen4-35B-A3B --tokenizer Qwen/Qwen4-35B-A3B \
+    --dataset-name random-ids --tokenize-prompt \
+    --random-input-len 1024 --random-output-len 128 --random-range-ratio 1 \
+    --num-prompts 64 --seed 42 --max-concurrency "$c" \
+    --warmup-requests 4 --flush-cache --disable-tqdm \
+    --output-file "c${c}.jsonl"
+done
+```
+
+<table>
+  <thead>
+    <tr><th>Strategy</th><th>Concurrency cap</th><th>Output tokens/s</th><th>P50 TTFT (ms)</th><th>P50 TPOT (ms)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>None</td><td>1</td><td>106.49</td><td>150.41</td><td>7.79</td></tr>
+    <tr><td>None</td><td>8</td><td>752.10</td><td>296.78</td><td>8.15</td></tr>
+    <tr><td>None</td><td>32</td><td>1418.57</td><td>1712.78</td><td>8.88</td></tr>
+    <tr><td>MTP</td><td>1</td><td>240.89</td><td>165.66</td><td>2.69</td></tr>
+    <tr><td>MTP</td><td>8</td><td>795.49</td><td>172.72</td><td>7.63</td></tr>
+    <tr><td>MTP</td><td>32</td><td>1881.85</td><td>542.60</td><td>12.49</td></tr>
+  </tbody>
+</table>
+
+At a concurrency cap of 32, MTP increased throughput by 33% and reduced median TTFT, but median TPOT rose from 8.88 to 12.49 ms. At concurrency 1, MTP increased median TTFT. The benchmark reported mean acceptance lengths of 3.47, 3.33, and 3.29 at caps of 1, 8, and 32. The `random-ids` dataset uses consecutive token IDs from random offsets, which may favor speculation. These single runs do not predict performance on natural language traffic.
+
+The highest per-GPU memory samples during the benchmarks were 60.2 GiB without MTP and 67.3 GiB with MTP (`nvidia-smi`, roughly every five seconds). Sampling can miss short peaks. MTP allocates additional draft KV and intermediate verification state even with the same target cache capacity.
+
+**GSM8K.** Each strategy ran the full [GSM8K test split](https://github.com/openai/grade-school-math/blob/master/grade_school_math/data/test.jsonl) once after a cache flush. We used 32 workers sending one question per request to `/v1/messages`, with thinking disabled, temperature 0, and `max_tokens=1536`. For each zero-shot user message, strip the question and append a newline followed by this instruction.
+
+```text
+Solve the problem. Show the calculation briefly. End with a line containing #### followed by only the final numeric answer.
+```
+
+We required `end_turn` and compared the final number with the reference using decimal arithmetic. With a final line matching `####` followed by the number, None scored **1,260/1,319 (95.53%)** and MTP scored **1,264/1,319 (95.83%)**. Allowing a trailing numeric answer without the marker gave 1,272/1,319 (96.44%) and 1,274/1,319 (96.59%), respectively. One response without MTP hit the output limit and counted as incorrect. MTP had no truncations. Neither run had request errors. The small difference in one pass does not establish an accuracy improvement.
 
 ## 3. Advanced Usage
 
