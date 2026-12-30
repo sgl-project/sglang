@@ -6,7 +6,9 @@ MXFP4 bytes itself and computes in float64. The tile table's gpt-oss-120b entrie
 compared with triton_kernels' default tiles.
 """
 
+import contextlib
 import importlib.util
+import itertools
 import unittest
 from unittest import mock
 
@@ -16,11 +18,23 @@ from sglang.kernels.arch import current_arch
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
-from sglang.srt.layers.quantization.quark.schemes import QuarkW4A8MXFp4MoE
+from sglang.srt.layers.quantization.quark.schemes import (
+    QuarkW4A8MXFp4MoE,
+    quark_w4a4_mxfp4_moe,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=100, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=120, stage="base-b", runner_config="1-gpu-small-amd")
+
+# Probed here, not through _fused_swiglu_oai, so that breaking it fails the test.
+try:
+    from triton_kernels.matmul import FnSpecs, FusedActivation  # noqa: F401
+    from triton_kernels.swiglu import swiglu_fn  # noqa: F401
+
+    _has_fused_swiglu = True
+except ImportError:
+    _has_fused_swiglu = False
 
 EXPERTS, HIDDEN, TOP_K = 8, 2880, 4
 ALPHA, LIMIT = 1.702, 7.0
@@ -116,13 +130,23 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
     def test_matches_a_float64_reference_with_biases(self):
         # gpt-oss-120b's share of an expert at TP1, TP2 and TP4 (720 is not whole
         # MX blocks: the scheme pads it to 736).
-        for intermediate in (2880, 1440, 720):
-            scheme, layer, weights = self._layer(intermediate)
+        # Each with the activation fused into the gate-up GEMM and as separate kernels.
+        paths = (True, False) if _has_fused_swiglu else (False,)
+        for intermediate, fused in itertools.product((2880, 1440, 720), paths):
+            with contextlib.ExitStack() as patches:
+                if not fused:
+                    patches.enter_context(
+                        mock.patch.object(
+                            quark_w4a4_mxfp4_moe, "_fused_swiglu_oai", return_value=None
+                        )
+                    )
+                scheme, layer, weights = self._layer(intermediate)
             self.assertTrue(layer._derived_weight_cache_error)
-            if importlib.util.find_spec("triton_kernels.swiglu"):
-                self.assertIsNotNone(scheme._w4a16._w4a16_fused_act)
+            self.assertEqual(scheme._w4a16._w4a16_fused_act is not None, fused)
             for tokens in (1, 33, 600):
-                with self.subTest(intermediate=intermediate, tokens=tokens):
+                with self.subTest(
+                    intermediate=intermediate, fused=fused, tokens=tokens
+                ):
                     g = torch.Generator(device="cuda").manual_seed(tokens)
                     x = torch.randn(tokens, HIDDEN, device="cuda", generator=g)
                     x = (5 * x).to(torch.bfloat16)  # gate and up reach the clamp

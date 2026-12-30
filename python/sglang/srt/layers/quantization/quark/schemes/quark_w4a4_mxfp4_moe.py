@@ -419,10 +419,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self.with_bias = False
         # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
         self._w4a16_experts = None
-        # Per-expert GEMM biases of the W4A16 path (gpt-oss has them), else None.
-        self._w13_bias = self._w2_bias = None
         # The same, for a clamped SwiGLU-OAI layer the kernel above does not cover.
         self._w4a16_fused_act = None
+        # Per-expert GEMM biases of the W4A16 path (gpt-oss has them), else None.
+        self._w13_bias = self._w2_bias = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1619,6 +1619,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
                 if self._w13_bias is not None:
                     self._w13_bias = _interleave_gate_up(self._w13_bias)
+                    del layer.w13_weight_bias
             else:
                 logger.warning_once(
                     "triton_kernels has no swiglu module; the W4A16 MoE runs the clamped "
