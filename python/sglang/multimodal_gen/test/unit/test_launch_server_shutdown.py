@@ -24,6 +24,9 @@ def _startup_worker(spec):
         if outcome == "exit":
             os._exit(23)
         if outcome == "pipeline_import":
+            # spawn closes the pipe first when the worker exits
+            spec.pipe_writer.close()
+            time.sleep(0.1)
             os._exit(ls.PIPELINE_IMPORT_FAILED_EXIT_CODE)
         if outcome == "error":
             spec.pipe_writer.send({"status": "error", "error": "bad checkpoint"})

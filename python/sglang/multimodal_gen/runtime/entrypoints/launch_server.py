@@ -119,6 +119,14 @@ def _kill_alive_processes(processes, timeout_s: float) -> None:
     _join_processes_with_deadline(alive, timeout_s)
 
 
+def _raise_if_pipeline_import_failed(process: mp.Process) -> None:
+    if process.exitcode == PIPELINE_IMPORT_FAILED_EXIT_CODE:
+        raise WorkerPipelineImportError(
+            f"{process.name} could not import the model's pipeline. "
+            "Check the worker logs."
+        )
+
+
 def _watch_sdma_workers(processes: list[mp.Process]) -> None:
     # A failed non-output rank cannot rely on the scheduler to broadcast shutdown.
     pending = {p.sentinel: p for p in processes}
@@ -241,14 +249,8 @@ def _start_scheduler_processes(
                     if handle in sentinels:
                         process = sentinels[handle]
                         process.join()
-                        if (
-                            defer_pipeline_import
-                            and process.exitcode == PIPELINE_IMPORT_FAILED_EXIT_CODE
-                        ):
-                            raise WorkerPipelineImportError(
-                                f"{process.name} could not import the model's "
-                                "pipeline. Check the worker logs."
-                            )
+                        if defer_pipeline_import:
+                            _raise_if_pipeline_import_failed(process)
                         raise RuntimeError(
                             f"{process.name} exited during initialization "
                             f"(exit code {process.exitcode}). Check the worker logs."
@@ -258,6 +260,10 @@ def _start_scheduler_processes(
                     try:
                         data = reader.recv()
                     except EOFError as error:
+                        if defer_pipeline_import:
+                            # An exiting worker closes its pipe before its sentinel.
+                            process.join(_WORKER_JOIN_TIMEOUT_S)
+                            _raise_if_pipeline_import_failed(process)
                         raise RuntimeError(
                             f"{process.name} closed its startup pipe before ready. "
                             "Check the worker logs."
