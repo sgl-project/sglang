@@ -1612,6 +1612,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
+    def _max_prealloc_per_step(self) -> int:
+        """Maximum device preallocations admitted in one step (0 = unlimited)."""
+        return 0
+
+    def _try_preallocate_batch(
+        self,
+        *,
+        queue: List[DecodeRequest],
+        indices_to_remove: set[int],
+        rids_to_check: Optional[set[str]],
+        max_prealloc_per_step: int,
+        scan: _ReceiveScan,
+    ) -> Optional[List[DecodeRequest]]:
+        """Optional batched preallocation fast path; return None for per-request loop."""
+        return None
+
     def move_preallocated(
         self,
         dst: ReqList,
@@ -1680,6 +1696,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
+        max_prealloc_per_step = self._max_prealloc_per_step()
+        batched_preallocated = self._try_preallocate_batch(
+            queue=queue,
+            indices_to_remove=indices_to_remove,
+            rids_to_check=rids_to_check,
+            max_prealloc_per_step=max_prealloc_per_step,
+            scan=scan,
+        )
+        if batched_preallocated is not None:
+            preallocated_reqs.extend(batched_preallocated)
+            scan.device_count += len(batched_preallocated)
+            queue = []
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
@@ -1689,6 +1717,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             if not decode_req.waiting_for_input:
                 continue
+
+            if max_prealloc_per_step > 0 and scan.device_count >= max_prealloc_per_step:
+                break
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
                 break
@@ -2717,6 +2748,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             draft_worker=self.scheduler.spec_worker,
         )
 
+    def _spec_uses_metadata_tensors(self) -> bool:
+        """Whether speculative decoding consumes topk/hidden-state metadata."""
+        return not self.spec_algorithm.is_none()
+
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
@@ -2726,6 +2761,88 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.req.expected_kv_checksum = (
                 digest if self._kv_checksum_comparable(signature) else 0
             )
+        req = decode_req.req
+        mb = self.metadata_buffers
+        if (
+            isinstance(mb, MetadataBuffers)
+            and not _is_fake_transfer(req)
+            and not decode_req.is_rebootstrap
+            and not req.return_logprob
+            and not req.return_sampling_mask
+            and not self._spec_uses_metadata_tensors()
+            and self._on_disagg_decode_commit is None
+        ):
+            # Fast path: read only the scalars needed from the pinned CPU
+            # metadata row before the slot is released, avoiding 10x .clone()
+            # on unused logprob / speculative / hidden-state buffers.
+            actual_room = int(mb.bootstrap_room[idx, 0].item())
+            expected_room = req.bootstrap_room if req.bootstrap_room is not None else 0
+            if actual_room == 0:
+                logger.error(
+                    f"Metadata unexpectedly not ready after readiness gate: "
+                    f"request {req.rid}, bootstrap_room={expected_room}, "
+                    f"metadata_buffer_index={idx}"
+                )
+                prepare_abort(
+                    req,
+                    "Metadata unexpectedly not ready after readiness gate "
+                    "(bootstrap_room=0)",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
+            if actual_room != expected_room:
+                error_msg = (
+                    f"Context corruption detected: Request {req.rid} "
+                    f"(bootstrap_room={expected_room}) received metadata from "
+                    f"bootstrap_room={actual_room}. "
+                    f"Metadata buffer index: {idx}. "
+                    f"This indicates metadata buffer index collision."
+                )
+                logger.error(error_msg)
+                prepare_abort(
+                    req,
+                    "Metadata corruption detected - bootstrap_room mismatch",
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                return
+
+            self._commit_hicache_local_restore_to_req(decode_req)
+            committed_output_id = int(mb.output_ids[idx, 0].item())
+            customized_info = mb.get_customized_info(idx)
+            if customized_info is not None:
+                if req.customized_info is None:
+                    req.customized_info = {}
+                for key, values in customized_info.items():
+                    req.customized_info.setdefault(key, []).extend(values)
+            self.scheduler.batch_result_processor.commit_handoff_token(
+                req,
+                committed_output_id,
+                logprob_token_id=None,
+                logprob=None,
+                top_logprobs_val=None,
+                top_logprobs_idx=None,
+                sampling_mask_idx=None,
+                sampling_mask_logprobs=None,
+            )
+            ct = mb.cached_tokens[idx, :7].tolist()
+            req.cached_tokens = ct[0]
+            req.already_computed = ct[0]
+            req.cached_tokens_device = ct[1]
+            req.cached_tokens_host = ct[2]
+            req.cached_tokens_storage = ct[3]
+            req.mm_image_tokens = ct[4]
+            req.mm_audio_tokens = ct[5]
+            req.mm_video_tokens = ct[6]
+            req.mm_token_counts_ready = True
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            req.time_stats.set_wait_queue_entry_time()
+            return
+
         (
             output_id,
             cached_tokens,
