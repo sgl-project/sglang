@@ -14,10 +14,7 @@ from typing import Optional
 
 import torch
 
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
-    Dsv4NpuRoPE,
-    shared_half_split_table,
-)
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.utils.common import e8m0_to_float
@@ -299,7 +296,9 @@ def _setup_qkv_lora(layer, state: Dsv41ModelState) -> None:
     state.qkv_w = (qkv_w.detach().contiguous(), qkv_scale)
     state.qb_w = (qb_w.detach().contiguous(), qb_scale)
     state.index_q_dim = index_q_dim
-    state.cos_sin = shared_half_split_table(layer.rope_kwargs, qkv_w.device)
+    state.cos_sin = Dsv4NpuRoPE.for_freqs(
+        layer.freqs_cis, getattr(layer, "rotary_emb", None)
+    ).ensure_half_split()
     state.use_qkv_lora = True
     logger.info(
         "v41f_qkv_lora enabled: layer=%s fused_qkv=%s index_q_dim=%s",

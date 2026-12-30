@@ -177,6 +177,11 @@ def test_528b_commit_matches_per_layer_writer_on_replay():
             key[0].zero_()
             key[:, 32:64].mul_(1e-6)
 
+    from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+
+    for table_freqs in tables:
+        Dsv4NpuRoPE.for_freqs(table_freqs).ensure_half_split()
+
     def write_both():
         for i in range(3):
             ref.set_swa_key_buffer_radix_fused_norm_rope(

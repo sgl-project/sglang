@@ -84,6 +84,7 @@ from sglang.srt.models.dspark import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_device,
     get_parallel,
     get_platform,
 )
@@ -130,6 +131,28 @@ class DSparkAttention(MqaAttentionBase):
         self.window_size = int(
             getattr(config, "sliding_window", None) or config.window_size
         )
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+            from sglang.srt.layers.rotary_embedding import get_rope_wrapper
+
+            # compress_ratio == 0 and rope_original_seq_len == 0 match the
+            # target's SWA layers; get_rope_wrapper's cache returns the same
+            # shared rotary_emb so target and draft share the NPU RoPE tables.
+            self.rotary_emb = get_rope_wrapper(
+                head_size=self.rope_head_dim,
+                rotary_dim=self.rope_head_dim,
+                max_position=config.max_position_embeddings,
+                base=self.rope_base,
+                rope_scaling=None,
+                is_neox_style=False,
+                device=get_device().device,
+            )
+            rope = Dsv4NpuRoPE.for_freqs(self.freqs_cis, self.rotary_emb)
+            rope.ensure_tables(torch.float32)
+            rope.ensure_tables(torch.bfloat16)
+            if is_npu_arch35() and self.is_dsv41:
+                rope.ensure_half_split()
 
         self.attn = RadixAttention(
             self.n_local_heads,

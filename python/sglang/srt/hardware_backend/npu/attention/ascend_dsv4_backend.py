@@ -1633,7 +1633,7 @@ class LowRatioCompressAscendBackendMixin:
             compressor.norm.weight,
             compressor.norm.eps,
             positions,
-            table.ensure_half_split(),
+            table.ensure_half_split(allow_build=False),
             slots,
             store_args[0],
         )

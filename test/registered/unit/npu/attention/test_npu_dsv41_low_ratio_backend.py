@@ -3230,7 +3230,7 @@ class TestFusedCompressTailModeGate(CustomTestCase):
         kv = torch.zeros(n, 512, dtype=torch.bfloat16)
         batch = SimpleNamespace(forward_mode=_Mode(mode_name))
         fused = MagicMock(return_value="LATENT")
-        table = SimpleNamespace(ensure_half_split=lambda: "COSSIN")
+        table = SimpleNamespace(ensure_half_split=lambda **kwargs: "COSSIN")
         rope = ModuleType("sglang.srt.hardware_backend.npu.dsv4.dsv4_rope")
         rope.Dsv4NpuRoPE = SimpleNamespace(
             for_freqs=staticmethod(lambda *args, **kwargs: table)

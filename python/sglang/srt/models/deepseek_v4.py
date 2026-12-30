@@ -63,6 +63,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     rope_cos_sin,
 )
 from sglang.srt.hardware_backend.npu.utils import (
+    is_npu_arch35,
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
@@ -1233,8 +1234,6 @@ class MqaAttentionBase(nn.Module):
         freqs_cis = precompute_freqs_cis(**self.rope_kwargs)
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
         self.freqs_cis: torch.Tensor
-        if _is_npu:
-            Dsv4NpuRoPE.for_freqs(freqs_cis, rope_kwargs=self.rope_kwargs)
 
         # _normalize_q_lora is this base's and on HIP reads the state init_mqa_layer
         # resolves, so every subclass needs it, DSparkAttention included. It runs last
@@ -1510,14 +1509,17 @@ class MQALayer(MqaAttentionBase):
         )
 
         if _is_npu:
-            rope = Dsv4NpuRoPE.for_freqs(
-                self.freqs_cis, getattr(self, "rotary_emb", None)
-            )
+            rope = Dsv4NpuRoPE.for_freqs(self.freqs_cis, self.rotary_emb)
             # fp32 tables feed the compressor gather; bf16 tables make the
             # activation-dtype gathers cast-free. Bit-identical values:
             # rounding the table once equals rounding each gathered element.
             rope.ensure_tables(torch.float32)
             rope.ensure_tables(torch.bfloat16)
+            if is_npu_arch35() and self.is_dsv41:
+                # Built here so fused SWA / compress-tail writers never build
+                # a table inside a captured decode graph. Non-arch35 paths do
+                # not use the half-split layout and skip the extra memory.
+                rope.ensure_half_split()
             # npu_rms_norm has no weight-free overload; the per-head q norm
             # reads this cached ones vector instead of paying a per-call
             # alloc + fill.

@@ -1231,7 +1231,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 kv.new_zeros(()),
                 kv,
             )
-        table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split()
+        table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split(allow_build=False)
         swa_store_norm_rope(
             kv,
             kv_weight,
@@ -1333,7 +1333,9 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 packed_rope_tables[index] if packed_rope_tables is not None else None
             )
             if table is None:
-                table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split()
+                table = Dsv4NpuRoPE.for_freqs(freqs_cis).ensure_half_split(
+                    allow_build=False
+                )
             cache = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
             swa_store_norm_rope(
                 torch.where(dead[:, None], kv.new_zeros(()), kv),
