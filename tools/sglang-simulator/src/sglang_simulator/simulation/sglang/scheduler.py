@@ -4,7 +4,7 @@ import json
 import time
 from copy import copy
 from dataclasses import asdict
-from functools import partial
+from functools import partial, wraps
 from typing import Any
 
 from sglang_simulator.compat import validate_simulator_server_args
@@ -386,6 +386,9 @@ class C_SchedulerHook(BaseHook):
         original_init = target.__init__
         original_recv_requests = getattr(target, "recv_requests", None)
         original_process_batch_result = target.process_batch_result
+        original_process_disagg_prefill_transfer_queue = getattr(
+            target, "process_disagg_prefill_transfer_queue", None
+        )
         original_pp_launch_batch = getattr(target, "_pp_launch_batch", None)
         original_pp_prepare_tensor_dict = getattr(
             target, "_pp_prepare_tensor_dict", None
@@ -759,6 +762,20 @@ class C_SchedulerHook(BaseHook):
 
         target.__init__ = wrapped_init
         target.process_batch_result = process_timed_result
+        if original_process_disagg_prefill_transfer_queue is not None:
+
+            @wraps(original_process_disagg_prefill_transfer_queue)
+            def wrapped_process_disagg_prefill_transfer_queue(self, *args, **kwargs):
+                done_reqs = original_process_disagg_prefill_transfer_queue(
+                    self, *args, **kwargs
+                )
+                if done_reqs:
+                    _flush_buffer_mode_writes(self)
+                return done_reqs
+
+            target.process_disagg_prefill_transfer_queue = (
+                wrapped_process_disagg_prefill_transfer_queue
+            )
         if original_pp_launch_batch is not None:
             target._pp_launch_batch = wrapped_pp_launch_batch
         if original_pp_prepare_tensor_dict is not None:
@@ -789,8 +806,31 @@ class C_SchedulerHook(BaseHook):
             C_SchedulerHook.REQ_DISPATCHER.add(recv_reqs)
             return C_SchedulerHook.REQ_DISPATCHER.dispatch()
 
+        def _has_inflight_results(scheduler) -> bool:
+            return bool(
+                getattr(scheduler, "result_queue", ())
+                or getattr(scheduler, "inflight_steps", ())
+            )
+
+        def _has_active_pipeline_or_prefill_state(scheduler) -> bool:
+            bootstrap_q = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+            return (
+                any(mb is not None for mb in getattr(scheduler, "mbs", ()))
+                or any(
+                    not rmb.is_empty() for rmb in getattr(scheduler, "running_mbs", ())
+                )
+                or _has_inflight_results(scheduler)
+                or getattr(scheduler, "chunked_req", None) is not None
+                or bool(getattr(scheduler, "chunked_reqs", None))
+                or bool(bootstrap_q is not None and getattr(bootstrap_q, "queue", None))
+                or bool(getattr(scheduler, "disagg_prefill_transfer_queue", None))
+                or bool(getattr(scheduler, "disagg_prefill_inflight_queue", None))
+            )
+
         def waits_without_batch(scheduler, running_batch) -> bool:
             """No batch runs, but a request waits to be scheduled or for its KV."""
+            if _has_inflight_results(scheduler):
+                return False
             decode_queues = (
                 scheduler.disagg_decode_prealloc_queue,
                 scheduler.disagg_decode_transfer_queue,
@@ -822,9 +862,7 @@ class C_SchedulerHook(BaseHook):
             return (
                 new_batch is None
                 and len(running_batch.reqs) == 0
-                and all(mb is None for mb in getattr(scheduler, "mbs", ()))
-                and all(rmb.is_empty() for rmb in getattr(scheduler, "running_mbs", ()))
-                and not getattr(scheduler, "result_queue", ())
+                and not _has_active_pipeline_or_prefill_state(scheduler)
                 and not _has_pending_hicache_writes(scheduler)
             )
 
@@ -848,13 +886,9 @@ class C_SchedulerHook(BaseHook):
                 StateManager.set_current_inference_dur(advance)
             else:
                 # Idle stage, there are some requests pendding in the future queue.
-                has_inflight_pp_mb = any(
-                    mb is not None for mb in getattr(scheduler, "mbs", ())
-                )
                 if (
                     C_SchedulerHook.REQ_DISPATCHER.has_next()
-                    and not getattr(scheduler, "result_queue", ())
-                    and not has_inflight_pp_mb
+                    and not _has_active_pipeline_or_prefill_state(scheduler)
                     and len(running_batch.reqs) == 0
                 ):
                     next_created_time = (

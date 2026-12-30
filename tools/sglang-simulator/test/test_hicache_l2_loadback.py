@@ -613,6 +613,9 @@ def test_profile_metrics_use_visible_l2_load_latency(
                 result.copy_done.synchronize()
             batch.reqs[0].output_ids.append(1)
 
+        def process_disagg_prefill_transfer_queue(self):
+            return list(getattr(self, "_done_disagg_reqs", ()))
+
         def _prefetch_kvcache(self, *args, **kwargs):
             return getattr(self, "_prefetch_ret", True)
 
@@ -787,6 +790,39 @@ def test_profile_metrics_use_visible_l2_load_latency(
         sched.mbs = [None, None]
         sched.get_new_batch_prefill()
         assert l3_clock_calls[-1][1]["sync_from_pp_zero"] is False
+
+        # Disaggregated prefill retires requests in process_disagg_prefill_transfer_queue;
+        # flush buffer_only staged writes only when transferred requests retire.
+        pp_local_flushes.clear()
+        sched._done_disagg_reqs = []
+        assert sched.process_disagg_prefill_transfer_queue() == []
+        assert pp_local_flushes == []
+        sched._done_disagg_reqs = ["pd_done_0"]
+        assert sched.process_disagg_prefill_transfer_queue() == ["pd_done_0"]
+        assert pp_local_flushes == ["buf_flush"]
+
+        # In-flight overlap steps (inflight_steps) or pending disagg prefill transfers
+        # must prevent both premature OFFLINE idle jumps and 5ms waits_without_batch steps.
+        StateManager.set_global_clock(0.1)
+        C_SchedulerHook.REQ_DISPATCHER.future_queue = [(5.0, 0, object())]
+        try:
+            sched.inflight_steps = [object()]
+            sched.waiting_queue = [object()]
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(0.1)
+            sched.waiting_queue = []
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(0.1)
+            sched.inflight_steps = []
+            sched.disagg_prefill_transfer_queue = [object()]
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(0.1)
+            sched.disagg_prefill_transfer_queue = []
+            sched.get_new_batch_prefill()
+            assert StateManager.get_global_clock() == pytest.approx(5.0 + 1e-6)
+        finally:
+            C_SchedulerHook.REQ_DISPATCHER.future_queue.clear()
+            StateManager.set_global_clock(0.0)
 
         # Non-zero PP stages sync from PP0 only after all microbatches and
         # pending buffer/cache writes have drained on that stage.
