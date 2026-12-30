@@ -437,6 +437,8 @@ class AnthropicCountTokensRequest(BaseModel):
     # Claude 4.7 / SDK-compatibility fields; betas is accepted but ignored.
     output_config: Optional[AnthropicOutputConfig] = None
     betas: Optional[list[str]] = None
+    # Declared only to be refused: ignoring it would count the new messages alone.
+    thread: Optional[dict[str, Any]] = None
 
 
 class AnthropicCountTokensResponse(BaseModel):

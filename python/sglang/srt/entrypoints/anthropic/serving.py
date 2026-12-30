@@ -2362,6 +2362,14 @@ class AnthropicServing:
         Converts the request to a ChatCompletionRequest, applies the chat
         template via the OpenAI handler to tokenize, and returns the count.
         """
+        if request.thread is not None:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message="Token counting does not take thread. Count the full "
+                "conversation, with system and tools.",
+            )
+
         try:
             # Build a minimal AnthropicMessagesRequest so we can reuse conversion
             messages_request = AnthropicMessagesRequest(

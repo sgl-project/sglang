@@ -299,6 +299,10 @@ Without the flag no history is kept, and a request carrying `thread` gets the
 - A response `id` can be continued once. A failed or dropped turn does not use it up.
 - Every `continue` must repeat the `create` request's `model`, `tool_choice`, `thinking`, `output_config`
   and `anthropic-beta` values.
+- Only the SGLang Python server's own `/v1/messages` handles threads. Do not use them through sgl-router:
+  it converts Messages requests to chat completions and does not forward `thread`, so a `continue` would
+  lose the earlier conversation.
+- `/v1/messages/count_tokens` rejects `thread`; count the full conversation.
 - The budget counts request and reply JSON bytes; parsed objects use somewhat more memory.
 - Not supported with prefill-decode disaggregation, more than one tokenizer worker, or the Rust server.
 

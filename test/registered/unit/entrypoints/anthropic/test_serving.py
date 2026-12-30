@@ -1950,17 +1950,19 @@ class _ThreadChat(_FakeOpenAIServingChat):
         "function": {"name": "f", "arguments": '{"a": 1}'},
     }
 
-    def __init__(self, finish_reason="tool_calls"):
+    def __init__(self, finish_reason="tool_calls", arguments='{"a": 1}'):
+        call = {**self.CALL, "function": {"name": "f", "arguments": arguments}}
         super().__init__(
             [
                 _chunk({"role": "assistant", "reasoning_content": "think"}),
                 _chunk({"content": "text"}),
-                _tool_chunk(index=0, **self.CALL),
+                _tool_chunk(index=0, **call),
                 _chunk({}, finish_reason=finish_reason),
                 "data: [DONE]\n\n",
             ]
         )
         self.finish_reason = finish_reason
+        self.failure = None
         self.tokenizer_manager.create_abort_task = lambda request: None
         self.prompts = []
 
@@ -1972,6 +1974,8 @@ class _ThreadChat(_FakeOpenAIServingChat):
         return SimpleNamespace(rid="r"), chat_request
 
     async def _chat_completion_response(self, adapted, processed, raw_request):
+        if self.failure:
+            raise self.failure
         message = {
             "role": "assistant",
             "reasoning_content": "think",
@@ -2085,6 +2089,35 @@ class TestMessageThreads(unittest.TestCase):
                     thread={"type": "create"},
                 )
                 self.assertEqual(self._continue(serving, created), self.LOST)
+
+    def test_a_failed_turn_leaves_the_thread_continuable(self):
+        chat = _ThreadChat()
+        serving = AnthropicServing(chat, thread_cache_mb=1)
+        _, created = self._send(
+            serving, messages=[self.FIRST], thread={"type": "create"}
+        )
+        for failure in (_OVERLOADED, RuntimeError("engine")):
+            chat.failure = failure
+            self.assertGreaterEqual(self._continue(serving, created)[0], 500)
+        chat.failure = None
+        self.assertEqual(self._continue(serving, created)[0], 200)
+
+    def test_a_streamed_tool_call_with_broken_input_is_not_stored(self):
+        chat = _ThreadChat(arguments='{"a": ')
+        serving = AnthropicServing(chat, thread_cache_mb=1)
+        _, created = self._send(
+            serving, messages=[self.FIRST], stream=True, thread={"type": "create"}
+        )
+        self.assertEqual(self._continue(serving, created), self.LOST)
+
+    def test_count_tokens_refuses_thread(self):
+        request = AnthropicCountTokensRequest(
+            model="test-model", messages=[self.RESULT], thread={"type": "continue"}
+        )
+        serving = AnthropicServing(_ThreadChat(), thread_cache_mb=1)
+        response = asyncio.run(serving.handle_count_tokens(request, object()))
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("thread", json.loads(response.body)["error"]["message"])
 
     def test_no_history_is_kept_unless_enabled(self):
         serving = AnthropicServing(_ThreadChat())

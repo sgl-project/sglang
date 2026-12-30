@@ -158,19 +158,20 @@ class AnthropicThreads:
             if held is not None:
                 held.in_flight = False
 
+        streaming = False
         try:
             response = await serve(full, raw_request)
-        except BaseException:
-            release()
-            raise
-        if isinstance(response, StreamingResponse):
-            response.body_iterator = _record_stream(
-                response.body_iterator, remember, release
-            )
-        elif response.status_code == 200:
-            remember(loads_json(response.body))
-        else:
-            release()
+            if isinstance(response, StreamingResponse):
+                streaming = True
+                response.body_iterator = _record_stream(
+                    response.body_iterator, remember, release
+                )
+            elif response.status_code == 200:
+                remember(loads_json(response.body))
+        finally:
+            # A stream releases the thread itself, when it ends.
+            if not streaming:
+                release()
         return response
 
     def _remember(
