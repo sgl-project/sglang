@@ -2338,6 +2338,11 @@ class ModelRunner:
         ):
             placement.on_forward_end(forward_batch)
 
+        # Target verification must compact captures before the slots become visible.
+        defer_capture = (
+            get_parallel().pp_size == 1
+            and forward_batch.forward_mode.is_target_verify()
+        )
         if (
             not self.is_draft_worker
             and (experts_capturer := get_global_experts_capturer()) is not None
@@ -2346,6 +2351,7 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
+                defer_copy_to_cpu=defer_capture,
             )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:
@@ -2353,6 +2359,7 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
+                defer_copy_to_cpu=defer_capture,
             )
 
         output.kv_weight_version_record = KvWeightVersionRecord.maybe_capture(

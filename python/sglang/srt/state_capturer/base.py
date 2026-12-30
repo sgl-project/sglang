@@ -226,6 +226,8 @@ class BaseTopkCapturer:
         forward_batch: ForwardBatch,
         can_run_graph: bool,
         cuda_graph_batch: Optional[int],
+        *,
+        defer_copy_to_cpu: bool = False,
     ) -> Optional[TopkCaptureOutput]:
         """If no_copy_to_cpu is True, return a TopkCaptureOutput holding GPU tensors so
         the overlap thread can do non-blocking D2H + finalize itself. Otherwise sync
@@ -244,7 +246,7 @@ class BaseTopkCapturer:
         else:
             # Kernel batches may be padded; only real request tokens are stored.
             slice_gpu = slice_gpu[: out_cache_loc.shape[0]]
-        if self.no_copy_to_cpu:
+        if self.no_copy_to_cpu or defer_copy_to_cpu:
             # Clone before the next overlapping forward reuses these buffers.
             return TopkCaptureOutput(
                 out_cache_loc=out_cache_loc.clone(),
