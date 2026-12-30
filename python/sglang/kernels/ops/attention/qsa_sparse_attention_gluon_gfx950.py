@@ -3,7 +3,7 @@
 #   tokenspeed_kernel_amd/ops/gfx950/attention/qsa/sparse_attention.py
 #   (built from lightseekorg commit 60509dc6a9b4945090c5b6097d72e03140a5866c).
 # Changes: imports upstream Triton instead of the tokenspeed_triton vendor build,
-# and replaces gl.cumsum, which upstream Gluon lacks, with an associative scan.
+# and maps positions to KV slots in the kernel instead of compacting a slot list.
 #
 # Copyright (c) 2026 LightSeek Foundation
 #
@@ -25,15 +25,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""QSA sparse attention over per-row selected KV-cache slots for GFX950.
+"""QSA sparse attention over per-row selected token positions for GFX950.
 
 A one-wave workgroup owns one query row, up to 16 query heads of one KV head's
-GQA group (the MFMA M dimension) and a share of the row's selected slots. The
-row's valid slots are first compacted in LDS, so invalid columns cost no
-gathers whatever their order. Each 16-slot tile is gathered one tile ahead of
-the compute as whole cache rows into registers, then passes through LDS into
-the MFMA operand layouts (K as is, V transposed). Small batches split the
-compacted slots over workgroups and merge the partial softmax states in a
+GQA group (the MFMA M dimension) and a share of the row's selected positions.
+Each 16-token tile needs three dependent reads: positions, KV slots, K/V rows.
+They run three, two and one tiles ahead of the compute, so no read waits for
+another one. A tile then passes through LDS into the MFMA operand layouts (K as
+is, V transposed). Small batches split the positions over workgroups and merge
+the partial softmax states in a
 companion kernel. See the "gfx950 QSA sparse attention" section of
 ``ops/README.md``.
 """
@@ -45,8 +45,6 @@ import triton
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from sglang.kernels.jit.utils.gluon_gfx950.triton_compat import cumsum
-
 # Triton before 3.9 only has the private _reinterpret.
 if not hasattr(gl.shared_memory_descriptor, "reinterpret"):
     gl.shared_memory_descriptor.reinterpret = gl.shared_memory_descriptor._reinterpret
@@ -57,18 +55,18 @@ __all__ = ["launch_gluon_qsa_sparse_attention_gfx950"]
 
 _LOG2E = 1.4426950408889634
 _GFX950_CU_COUNT = 256
-# Selected slots per tile.
+# Selected tokens per tile.
 _BLOCK_N = 16
 # Split target: four workgroups per CU. VGPRs keep eight of these one-wave
-# workgroups (about 17 KB of LDS each) resident, but splitting further
-# measured slower: the merge and each split's slot compaction cost more than
-# the extra gathers in flight gain.
+# workgroups resident, but splitting further
+# measured slower: the merge costs more than the extra gathers in
+# flight gain. (Measured with the earlier slot compaction.)
 _RESIDENT_WORKGROUPS = 4 * _GFX950_CU_COUNT
 _MAX_SPLITS = 32
 
 
 def _attention_metadata(grid, kernel, args):
-    # Capacity bound without reading slots: every selected slot is valid.
+    # Upper bound: every selected position is valid.
     rows = args["q"].shape[0]
     heads = args["q"].shape[1]
     kv_heads = args["k_cache"].shape[1]
@@ -83,7 +81,7 @@ def _attention_metadata(grid, kernel, args):
         "flops16": 2 * rows * heads * width * (head_dim + value_dim),
         "bytes": rows
         * (
-            width * 4
+            width * 8
             + kv_heads * width * (head_dim + value_dim) * kv_bytes
             + heads * head_dim * 2
             + out_bytes
@@ -102,29 +100,31 @@ def _merge_metadata(grid, kernel, args):
 
 
 @gluon.jit
-def _compacted_slot(
-    head_smem,
-    tail_smem,
-    position,
-    num_head_valid,
-    WIDTH_HEAD: gl.constexpr,
-    WIDTH_TAIL: gl.constexpr,
+def _load_positions(
+    row_positions,
+    row_length,
+    tile,
+    last,
+    layout: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    WIDTH: gl.constexpr,
 ):
-    # Compacted slot list: the head's valid slots, then the tail's.
-    slot = head_smem.gather(gl.minimum(position, WIDTH_HEAD - 1), 0)
-    if WIDTH_TAIL > 0:
-        tail = tail_smem.gather(
-            gl.minimum(gl.maximum(position - num_head_valid, 0), WIDTH_TAIL - 1), 0
-        )
-        slot = gl.where(position < num_head_valid, slot, tail)
-    return slot
+    # Token positions of one tile; -1 where there is nothing to attend to.
+    column = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=layout)
+    in_split = (tile < last) & (column < WIDTH)
+    position = cdna4.buffer_load(row_positions, column, mask=in_split, other=-1)
+    return gl.where(position < row_length, position, -1)
+
+
+@gluon.jit
+def _load_slots(row_slots, position):
+    return cdna4.buffer_load(row_slots, position, mask=position >= 0, other=-1)
 
 
 @gluon.jit
 def _gather_rows(
     cache_words,
     slots,
-    head_words,
     row_words,
     layout: gl.constexpr,
     DIM_WORDS: gl.constexpr,
@@ -135,58 +135,28 @@ def _gather_rows(
     # 64-bit addressing: per-layer caches exceed the 2 GiB reach of buffer
     # loads.
     d = gl.arange(0, DIM_WORDS, layout=gl.SliceLayout(0, layout))
-    return gl.load(
-        cache_words + head_words + slots.to(gl.int64)[:, None] * row_words + d[None, :]
-    )
+    return gl.load(cache_words + slots.to(gl.int64)[:, None] * row_words + d[None, :])
 
 
 @gluon.jit
 def _load_tile(
-    slots_smem,
-    tail_smem,
-    num_head_valid,
     k_words,
     v_words,
-    tile,
-    num_valid,
-    active,
-    k_head,
-    v_head,
+    slots,
     k_row_words,
     v_row_words,
     k_load: gl.constexpr,
     v_load: gl.constexpr,
-    s_layout: gl.constexpr,
     K_WORDS: gl.constexpr,
     V_WORDS: gl.constexpr,
-    BLOCK_N: gl.constexpr,
-    WIDTH_HEAD: gl.constexpr,
-    WIDTH_TAIL: gl.constexpr,
 ):
-    # Slot ids come from LDS: a global load here would wait for the in-order
-    # gathers still in flight.
-    k_n = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, k_load))
-    v_n = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=gl.SliceLayout(1, v_load))
-    s_n = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=s_layout)
-    # Lanes past the row's valid slots read slot 1, the finite masked-read
-    # target, so the gathers need no predication.
-    k_slots = gl.where(
-        (k_n < num_valid) & active,
-        _compacted_slot(
-            slots_smem, tail_smem, k_n, num_head_valid, WIDTH_HEAD, WIDTH_TAIL
-        ),
-        1,
-    )
-    v_slots = gl.where(
-        (v_n < num_valid) & active,
-        _compacted_slot(
-            slots_smem, tail_smem, v_n, num_head_valid, WIDTH_HEAD, WIDTH_TAIL
-        ),
-        1,
-    )
-    keys = _gather_rows(k_words, k_slots, k_head, k_row_words, k_load, K_WORDS)
-    values = _gather_rows(v_words, v_slots, v_head, v_row_words, v_load, V_WORDS)
-    return keys, values, s_n < num_valid
+    # Lanes without a token read slot 1, which always holds finite values, so
+    # the gathers need no predication.
+    k_slots = gl.where(slots >= 0, slots, 1)
+    v_slots = gl.convert_layout(k_slots, gl.SliceLayout(1, v_load))
+    keys = _gather_rows(k_words, k_slots, k_row_words, k_load, K_WORDS)
+    values = _gather_rows(v_words, v_slots, v_row_words, v_load, V_WORDS)
+    return keys, values
 
 
 @gluon.jit
@@ -267,7 +237,10 @@ def gluon_qsa_sparse_attention_gfx950(
     q,
     k_cache,
     v_cache,
-    selected_slots,
+    positions,
+    slot_table,
+    table_rows,
+    row_lengths,
     output,
     partial_out,
     partial_lse,
@@ -281,7 +254,8 @@ def gluon_qsa_sparse_attention_gfx950(
     stride_k_h,
     stride_v_n,
     stride_v_h,
-    stride_s_n,
+    stride_p_n,
+    stride_t_n,
     stride_o_n,
     stride_o_h,
     GROUP: gl.constexpr,
@@ -289,8 +263,6 @@ def gluon_qsa_sparse_attention_gfx950(
     HEAD_DIM: gl.constexpr,
     VALUE_DIM: gl.constexpr,
     WIDTH: gl.constexpr,
-    WIDTH_HEAD: gl.constexpr,
-    WIDTH_TAIL: gl.constexpr,
     BLOCK_N: gl.constexpr,
     SPLIT: gl.constexpr,
     num_warps: gl.constexpr,
@@ -318,10 +290,8 @@ def gluon_qsa_sparse_attention_gfx950(
     V_WORDS: gl.constexpr = VALUE_DIM * KV_BITS // 32
     k_load: gl.constexpr = _word_load_layout(HEAD_DIM, KV_BITS)
     v_load: gl.constexpr = _word_load_layout(VALUE_DIM, KV_BITS)
-    head_layout: gl.constexpr = gl.BlockedLayout([4], [64], [1], [0])
-    tail_layout: gl.constexpr = gl.BlockedLayout([1], [64], [1], [0])
+    slot_layout: gl.constexpr = gl.SliceLayout(1, k_load)
     s_layout: gl.constexpr = gl.SliceLayout(0, qk_mma)
-    slots_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
 
     work = gl.program_id(0)
     split = work % num_splits
@@ -332,42 +302,10 @@ def gluon_qsa_sparse_attention_gfx950(
     # First query head of this workgroup's block of the GQA group.
     group_start = head_block * BLOCK_M
 
-    # Compact the row's valid (positive) slots to the front, in LDS. The row
-    # is read as a power-of-two head plus a short tail (2048 + 3 for QSA),
-    # each compacted in its own list; invalid entries fill the positions
-    # after the valid ones, so each scatter writes a permutation of its list.
-    slot_row = selected_slots + row.to(gl.int64) * stride_s_n
-    head_cols = gl.arange(0, WIDTH_HEAD, layout=head_layout)
-    head = cdna4.buffer_load(slot_row, head_cols)
-    head_valid = (head > 0).to(gl.int32)
-    head_before = cumsum(head_valid, 0) - head_valid
-    num_head_valid = gl.sum(head_valid, axis=0)
-    num_valid = num_head_valid
-    slots_smem = gl.allocate_shared_memory(gl.int32, [WIDTH_HEAD], slots_layout)
-    tail_smem = slots_smem
-    if WIDTH_TAIL > 0:
-        tail_smem = gl.allocate_shared_memory(gl.int32, [WIDTH_TAIL], slots_layout)
-        tail_cols = gl.arange(0, WIDTH_TAIL, layout=tail_layout)
-        tail = cdna4.buffer_load(
-            slot_row,
-            WIDTH_HEAD + tail_cols,
-            mask=WIDTH_HEAD + tail_cols < WIDTH,
-            other=-1,
-        )
-        tail_valid = (tail > 0).to(gl.int32)
-        tail_before = cumsum(tail_valid, 0) - tail_valid
-        num_tail_valid = gl.sum(tail_valid, axis=0)
-        num_valid = num_head_valid + num_tail_valid
-        tail_pos = gl.where(
-            tail_valid > 0, tail_before, num_tail_valid + tail_cols - tail_before
-        )
-        tail_smem.scatter(tail, tail_pos, 0)
-    head_pos = gl.where(
-        head_valid > 0, head_before, num_head_valid + head_cols - head_before
-    )
-    slots_smem.scatter(head, head_pos, 0)
-
-    num_tiles = gl.cdiv(num_valid, BLOCK_N)
+    row_positions = positions + row.to(gl.int64) * stride_p_n
+    row_slots = slot_table + gl.load(table_rows + row).to(gl.int64) * stride_t_n
+    row_length = gl.load(row_lengths + row).to(gl.int32)
+    num_tiles: gl.constexpr = (WIDTH + BLOCK_N - 1) // BLOCK_N
     per_split = gl.cdiv(num_tiles, num_splits)
     first = split * per_split
     last = gl.minimum(first + per_split, num_tiles)
@@ -395,8 +333,8 @@ def gluon_qsa_sparse_attention_gfx950(
     ELEMS_PER_WORD: gl.constexpr = 32 // KV_BITS
     k_words = k_cache.to(gl.pointer_type(gl.int32))
     v_words = v_cache.to(gl.pointer_type(gl.int32))
-    k_head = kv_head * (stride_k_h // ELEMS_PER_WORD)
-    v_head = kv_head * (stride_v_h // ELEMS_PER_WORD)
+    k_words += kv_head * (stride_k_h // ELEMS_PER_WORD)
+    v_words += kv_head * (stride_v_h // ELEMS_PER_WORD)
     k_row_words = stride_k_n // ELEMS_PER_WORD
     v_row_words = stride_v_n // ELEMS_PER_WORD
     m_i = gl.full([BLOCK_M], float("-inf"), gl.float32, gl.SliceLayout(1, qk_mma))
@@ -404,58 +342,52 @@ def gluon_qsa_sparse_attention_gfx950(
     acc = gl.zeros([BLOCK_M, VALUE_DIM], gl.float32, pv_mma)
     qk_scale = scale_log2 * k_scale
 
-    # Gathers run one tile ahead. Loads complete in order, so the wait for
-    # tile i leaves tile i + 1 in flight.
-    k_cur, v_cur, s_cur = _load_tile(
-        slots_smem,
-        tail_smem,
-        num_head_valid,
+    # Loads complete in issue order. Each round issues the positions, then the
+    # slots, then the gathers, so a wait for positions or slots never includes
+    # the gathers of the same round.
+    pos_0 = _load_positions(
+        row_positions, row_length, first, last, slot_layout, BLOCK_N, WIDTH
+    )
+    pos_1 = _load_positions(
+        row_positions, row_length, first + 1, last, slot_layout, BLOCK_N, WIDTH
+    )
+    pos_2 = _load_positions(
+        row_positions, row_length, first + 2, last, slot_layout, BLOCK_N, WIDTH
+    )
+    slot_0 = _load_slots(row_slots, pos_0)
+    slot_1 = _load_slots(row_slots, pos_1)
+    k_0, v_0 = _load_tile(
         k_words,
         v_words,
-        first,
-        num_valid,
-        first < last,
-        k_head,
-        v_head,
+        slot_0,
         k_row_words,
         v_row_words,
         k_load,
         v_load,
-        s_layout,
         K_WORDS,
         V_WORDS,
-        BLOCK_N,
-        WIDTH_HEAD,
-        WIDTH_TAIL,
     )
     for i in range(first, last):
-        k_nxt, v_nxt, s_nxt = _load_tile(
-            slots_smem,
-            tail_smem,
-            num_head_valid,
+        pos_3 = _load_positions(
+            row_positions, row_length, i + 3, last, slot_layout, BLOCK_N, WIDTH
+        )
+        slot_2 = _load_slots(row_slots, pos_2)
+        k_1, v_1 = _load_tile(
             k_words,
             v_words,
-            i + 1,
-            num_valid,
-            i + 1 < last,
-            k_head,
-            v_head,
+            slot_1,
             k_row_words,
             v_row_words,
             k_load,
             v_load,
-            s_layout,
             K_WORDS,
             V_WORDS,
-            BLOCK_N,
-            WIDTH_HEAD,
-            WIDTH_TAIL,
         )
         m_i, l_i, acc = _attend_tile(
             q_op,
-            k_cur,
-            v_cur,
-            s_cur,
+            k_0,
+            v_0,
+            gl.convert_layout(slot_0, s_layout) >= 0,
             m_i,
             l_i,
             acc,
@@ -473,9 +405,9 @@ def gluon_qsa_sparse_attention_gfx950(
             BLOCK_N,
             IS_FP8,
         )
-        k_cur = k_nxt
-        v_cur = v_nxt
-        s_cur = s_nxt
+        k_0, v_0 = k_1, v_1
+        slot_0, slot_1 = slot_1, slot_2
+        pos_2 = pos_3
 
     l_i = gl.convert_layout(l_i, gl.SliceLayout(1, pv_mma))
     m_i = gl.convert_layout(m_i, gl.SliceLayout(1, pv_mma))
@@ -570,7 +502,10 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    selected_slots: torch.Tensor,
+    positions: torch.Tensor,
+    slot_table: torch.Tensor,
+    table_rows: torch.Tensor,
+    row_lengths: torch.Tensor,
     *,
     scale: float,
     max_seqlen_q: int,
@@ -578,10 +513,11 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     k_scale: float | torch.Tensor | None,
     v_scale: float | torch.Tensor | None,
 ) -> torch.Tensor:
-    """QSA sparse attention on GFX950; see ``qsa_sparse_attention``.
+    """QSA sparse attention on GFX950.
 
-    Every query row attends independently to its own selected slots, so
-    ``max_seqlen_q`` does not change the computation, and the kernels keep no
+    Row ``r`` attends to its ``positions[r]`` in ``[0, row_lengths[r])``; position
+    ``p`` is in KV slot ``slot_table[table_rows[r], p]``. Every row is independent,
+    so ``max_seqlen_q`` does not change the computation, and the kernels keep no
     metadata workspace sized by ``metadata_capacity_rows``.
     """
 
@@ -589,14 +525,18 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     rows, num_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     value_dim = v_cache.shape[-1]
-    width = selected_slots.shape[1]
+    width = positions.shape[1]
     if num_heads % num_kv_heads:
         raise ValueError("QSA query heads must be a multiple of KV heads")
     group = num_heads // num_kv_heads
     if q.stride(-1) != 1 or k_cache.stride(-1) != 1 or v_cache.stride(-1) != 1:
         raise ValueError("QSA Q/K/V head dimensions must be contiguous")
-    if selected_slots.stride(-1) != 1 or selected_slots.dtype != torch.int32:
-        raise ValueError("QSA selected slots must be contiguous int32 rows")
+    for name, tensor in (("positions", positions), ("slot table", slot_table)):
+        if tensor.stride(-1) != 1 or tensor.dtype != torch.int32:
+            raise ValueError(f"QSA {name} must be contiguous int32 rows")
+    for tensor in (table_rows, row_lengths):
+        if tensor.stride(0) != 1 or tensor.shape[0] < rows:
+            raise ValueError("QSA needs one contiguous table row and length per query")
     # K/V rows are gathered as 16-byte words.
     for cache in (k_cache, v_cache):
         row_bytes = [
@@ -630,18 +570,16 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         )
     else:
         partial_out = partial_lse = output
-    # A power-of-two head and a padded tail cover the selected width.
-    width_head = 1 << (width.bit_length() - 1)
-    width_tail = (
-        0 if width == width_head else triton.next_power_of_2(width - width_head)
-    )
     gluon_qsa_sparse_attention_gfx950[
         (rows * num_kv_heads * head_blocks * num_splits,)
     ](
         q,
         k_cache,
         v_cache,
-        selected_slots,
+        positions,
+        slot_table,
+        table_rows,
+        row_lengths,
         output,
         partial_out,
         partial_lse,
@@ -655,7 +593,8 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         k_cache.stride(1),
         v_cache.stride(0),
         v_cache.stride(1),
-        selected_slots.stride(0),
+        positions.stride(0),
+        slot_table.stride(0),
         output.stride(0),
         output.stride(1),
         GROUP=group,
@@ -663,8 +602,6 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         HEAD_DIM=head_dim,
         VALUE_DIM=value_dim,
         WIDTH=width,
-        WIDTH_HEAD=width_head,
-        WIDTH_TAIL=width_tail,
         BLOCK_N=_BLOCK_N,
         SPLIT=use_split,
         num_warps=1,

@@ -22,7 +22,7 @@ _ON_GFX950 = is_hip() and torch.cuda.is_available() and is_gfx95_supported()
 # Qwen3.8-Flash-Next full-attention layer: 24 query heads over 2 KV heads, d=256, and
 # 512 compressed blocks x ratio 4 + 3 selected tokens per row.
 _HEADS, _KV_HEADS, _DIM, _WIDTH = 24, 2, 256, 2051
-_NUM_SLOTS = 16384
+_NUM_SLOTS, _CONTEXT = 16384, 8192
 
 
 def _inputs(rows: int, kv_dtype: torch.dtype, seed: int):
@@ -30,18 +30,35 @@ def _inputs(rows: int, kv_dtype: torch.dtype, seed: int):
     q = torch.randn(rows, _HEADS, _DIM, generator=gen, device="cuda")
     k = torch.randn(_NUM_SLOTS, _KV_HEADS, _DIM, generator=gen, device="cuda")
     v = torch.randn(_NUM_SLOTS, _KV_HEADS, _DIM, generator=gen, device="cuda")
-    # Slot 0 is the KV pool's padding slot: selections start at 1 and pad with -1.
-    slots = torch.randint(
-        1, _NUM_SLOTS, (rows, _WIDTH), generator=gen, device="cuda", dtype=torch.int32
+    # Slot 0 is the KV pool's padding slot, so no token maps to it.
+    table = torch.randint(
+        1, _NUM_SLOTS, (3, _CONTEXT), generator=gen, device="cuda", dtype=torch.int32
     )
-    lengths = torch.randint(1, _WIDTH + 1, (rows,), generator=gen, device="cuda")
-    lengths[0] = 0
-    padding = torch.arange(_WIDTH, device="cuda")[None, :] >= lengths[:, None]
-    slots.masked_fill_(padding, -1)
-    return q.to(torch.bfloat16), k.to(kv_dtype), v.to(kv_dtype), slots
+    table_rows = torch.arange(rows, device="cuda") % 3
+    positions = torch.randint(
+        0, _CONTEXT, (rows, _WIDTH), generator=gen, device="cuda", dtype=torch.int32
+    )
+    # Holes between valid positions, and positions past the end of short rows.
+    positions[1::2, ::3] = -1
+    lengths = torch.randint(
+        1, _CONTEXT + 1, (rows,), generator=gen, device="cuda", dtype=torch.int32
+    )
+    lengths[0], lengths[1] = 0, _CONTEXT
+    return (
+        q.to(torch.bfloat16),
+        k.to(kv_dtype),
+        v.to(kv_dtype),
+        (positions, table, table_rows, lengths),
+    )
 
 
-def _launch(q, k, v, slots, max_seqlen_q):
+def _slots(positions, table, table_rows, lengths):
+    valid = (positions >= 0) & (positions < lengths[:, None])
+    slots = table[table_rows[:, None], positions.clamp(min=0).long()]
+    return torch.where(valid, slots, -1)
+
+
+def _launch(q, k, v, selection, max_seqlen_q):
     from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
         launch_gluon_qsa_sparse_attention_gfx950,
     )
@@ -50,7 +67,7 @@ def _launch(q, k, v, slots, max_seqlen_q):
         q,
         k,
         v,
-        slots,
+        *selection,
         scale=_DIM**-0.5,
         max_seqlen_q=max_seqlen_q,
         metadata_capacity_rows=None,
@@ -62,9 +79,9 @@ def _launch(q, k, v, slots, max_seqlen_q):
 @unittest.skipUnless(_ON_GFX950, "gfx950 GPU required")
 class TestQSASparseAttentionGfx950(CustomTestCase):
     def _assert_matches_reference(self, rows, kv_dtype, max_seqlen_q, seed):
-        q, k, v, slots = _inputs(rows, kv_dtype, seed)
-        out = _launch(q, k, v, slots, max_seqlen_q)
-        ref = qsa_sparse_attention_reference(q, k, v, slots, _DIM**-0.5)
+        q, k, v, selection = _inputs(rows, kv_dtype, seed)
+        out = _launch(q, k, v, selection, max_seqlen_q)
+        ref = qsa_sparse_attention_reference(q, k, v, _slots(*selection), _DIM**-0.5)
         self.assertEqual(out.shape, ref.shape)
         self.assertTrue(torch.all(out[0] == 0), "a row with no selection must be 0")
         error = (out.float() - ref.float()).abs().max() / ref.float().abs().max()
@@ -82,10 +99,12 @@ class TestQSASparseAttentionGfx950(CustomTestCase):
 
     def test_batch_invariant_mode_keeps_a_row_bit_identical_in_any_batch(self):
         # Otherwise a small batch splits each row over more workgroups.
-        q, k, v, slots = _inputs(rows=1024, kv_dtype=torch.bfloat16, seed=2)
+        q, k, v, selection = _inputs(rows=1024, kv_dtype=torch.bfloat16, seed=2)
+        positions, table, table_rows, lengths = selection
+        first = (positions[:8], table, table_rows[:8], lengths[:8])
         with set_batch_invariant_mode():
-            large = _launch(q, k, v, slots, max_seqlen_q=1)
-            small = _launch(q[:8], k, v, slots[:8], max_seqlen_q=1)
+            large = _launch(q, k, v, selection, max_seqlen_q=1)
+            small = _launch(q[:8], k, v, first, max_seqlen_q=1)
         self.assertTrue(torch.equal(small, large[:8]))
 
 

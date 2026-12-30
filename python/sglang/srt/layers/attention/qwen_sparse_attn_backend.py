@@ -2119,12 +2119,15 @@ class QwenSparseAttnBackend(AttentionBackend):
                 has_prefix or k_buffer.dtype == torch.bfloat16
             ):
                 metadata = self._resolve_metadata(forward_batch)
-                slots = self._logical_to_physical(topk_indices, metadata)
+                sequence_ids = metadata.token_to_batch_idx
                 output = gfx950_attention(
                     q.contiguous(),
                     k_buffer,
                     v_buffer,
-                    slots,
+                    topk_indices,
+                    metadata.token_slot_table,
+                    sequence_ids,
+                    metadata.sequence_lengths.index_select(0, sequence_ids),
                     scale=layer.scaling,
                     max_seqlen_q=0,
                     metadata_capacity_rows=None,
@@ -2900,12 +2903,17 @@ class QwenSparseAttnBackend(AttentionBackend):
         if gfx950_attention is not None and _gfx950_attention_supported(
             q, k_buffer, v_buffer
         ):
-            slots = self._logical_to_physical(topk_indices, metadata)
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
             output = gfx950_attention(
                 q.contiguous(),
                 k_buffer,
                 v_buffer,
-                slots,
+                topk_indices,
+                self.req_to_token_pool.req_to_token,
+                row_requests,
+                metadata.sequence_lengths,
                 scale=layer.scaling,
                 max_seqlen_q=1,
                 metadata_capacity_rows=None,
