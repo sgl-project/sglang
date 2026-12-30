@@ -1,11 +1,11 @@
 import itertools
 
-import sgl_kernel
 import torch
 import triton
 import triton.testing
 
 from sglang.kernels.jit.benchmark.utils import run_benchmark_no_cudagraph
+from sglang.kernels.ops.sampling.renorm import top_k_renorm_prob, top_p_renorm_prob
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.utils import is_in_ci
 
@@ -95,7 +95,7 @@ def calculate_diff_top_k_renorm(batch_size, vocab_size, k):
     top_k_tensor = torch.full((batch_size,), k, device=device, dtype=torch.int32)
 
     torch_output = torch_top_k_renorm_probs(probs, top_k_tensor)
-    sglang_output = sgl_kernel.top_k_renorm_prob(probs, top_k_tensor)
+    sglang_output = top_k_renorm_prob(probs, top_k_tensor)
 
     torch.testing.assert_close(torch_output, sglang_output, rtol=1e-3, atol=1e-3)
 
@@ -111,7 +111,7 @@ def calculate_diff_top_p_renorm(batch_size, vocab_size, p):
     top_p_tensor = torch.full((batch_size,), p, device=device, dtype=torch.float32)
 
     torch_output = torch_top_p_renorm_probs(probs, top_p_tensor)
-    sglang_output = sgl_kernel.top_p_renorm_prob(probs, top_p_tensor)
+    sglang_output = top_p_renorm_prob(probs, top_p_tensor)
 
     torch.testing.assert_close(torch_output, sglang_output, rtol=1e-3, atol=1e-3)
 
@@ -138,7 +138,7 @@ configs_p = list(itertools.product(batch_size_range, vocab_size_range, p_range))
         x_vals=configs_k,
         line_arg="provider",
         line_vals=["torch", "sglang"],
-        line_names=["Torch Reference", "SGL Kernel"],
+        line_names=["Torch Reference", "FlashInfer"],
         styles=[("red", "-"), ("green", "-")],
         ylabel="us",
         plot_name="top-k-renorm-probs-performance",
@@ -160,7 +160,7 @@ def benchmark_top_k_renorm(batch_size, vocab_size, k, provider):
     if provider == "torch":
         fn = lambda: torch_top_k_renorm_probs(probs.clone(), top_k_tensor)
     elif provider == "sglang":
-        fn = lambda: sgl_kernel.top_k_renorm_prob(probs.clone(), top_k_tensor)
+        fn = lambda: top_k_renorm_prob(probs.clone(), top_k_tensor)
 
     return run_benchmark_no_cudagraph(fn)
 
@@ -171,7 +171,7 @@ def benchmark_top_k_renorm(batch_size, vocab_size, k, provider):
         x_vals=configs_p,
         line_arg="provider",
         line_vals=["torch", "sglang"],
-        line_names=["Torch Reference", "SGL Kernel"],
+        line_names=["Torch Reference", "FlashInfer"],
         styles=[("red", "-"), ("blue", "-")],
         ylabel="us",
         plot_name="top-p-renorm-probs-performance",
@@ -189,7 +189,7 @@ def benchmark_top_p_renorm(batch_size, vocab_size, p, provider):
     if provider == "torch":
         fn = lambda: torch_top_p_renorm_probs(probs.clone(), top_p_tensor)
     elif provider == "sglang":
-        fn = lambda: sgl_kernel.top_p_renorm_prob(probs.clone(), top_p_tensor)
+        fn = lambda: top_p_renorm_prob(probs.clone(), top_p_tensor)
 
     return run_benchmark_no_cudagraph(fn)
 

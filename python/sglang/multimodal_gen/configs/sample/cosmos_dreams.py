@@ -75,6 +75,14 @@ class CosmosDreamsSamplingParams(Cosmos3SamplingParams):
     canvas_from_image: bool = False
 
     @classmethod
+    def request_extra_types(cls) -> tuple[type, ...]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.dreams import (
+            CosmosDreamsGeometry,
+        )
+
+        return (CosmosDreamsGeometry,)
+
+    @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
         return super().video_request_extra_fields() | frozenset(
             {"format_prompt_as_json", "domain_names", "frustum_geometry"}

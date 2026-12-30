@@ -171,6 +171,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
+from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     PrefillAttentionBreaks,
     captured_mha_companion_layers,
@@ -525,6 +526,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         qwen_bcg = self.prefill_backend_name == Backend.BREAKABLE and is_qwen4_exp(
             model_runner.model_config.hf_config
         )
+        # Keep mixed vision batches eager in both the DP vote and local replay.
+        mistral5_bcg = (
+            self._is_breakable_backend
+            and model_runner.model_config.hf_config.model_type == "mistral_large_5"
+        )
+        self._text_only_bcg = qwen_bcg or mistral5_bcg
         self._qwen_bcg_hc_sidechannel = qwen_bcg and not model_runner.is_draft_worker
         self._qwen_bcg_mtp_draft = qwen_bcg and model_runner.is_draft_worker
         self.prefer_eager_mixed_prefill = (
@@ -913,6 +920,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._rank_barrier_shapes: frozenset[int] = frozenset()
         # Replays need the unscattered scope only when eager extends scatter.
         self._input_scattered_configured = input_scattered_configured()
+        if (
+            mistral5_bcg
+            and is_cuda()
+            and not model_runner.is_draft_worker
+            and hasattr(torch, "_foreach_copy_")
+        ):
+            # Large replay batches bypass the small-field copy path. Load the
+            # CUDA foreach module before serving, even if warmup used one row.
+            src, dst = torch.zeros((2, 8), dtype=torch.int64, device=self.device)
+            torch._foreach_copy_([dst], [src])
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
         self.capture()
@@ -1652,9 +1669,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             batch_size, num_tokens, prefix_lens, contains_mm_inputs
         ):
             return False
-        if contains_mm_inputs and (
-            self._qwen_bcg_hc_sidechannel or self._qwen_bcg_mtp_draft
-        ):
+        if contains_mm_inputs and self._text_only_bcg:
             return False
         # Full replay bypasses forward_extend's Python image-mask guard.
         # Keep FA4 multimodal prefill eager until its full-graph path is
@@ -2081,8 +2096,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._attention_breaks = {}
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
+        pool = getattr(self.model_runner, "token_to_kv_pool", None)
+        kv_view_ctx = (
+            pool.backed_prefix_view(pool.page_size)
+            if pool is not None and getattr(pool, "post_capture_active", False)
+            else nullcontext()
+        )
         try:
-            with freeze_gc(get_exec().graph.enable_cudagraph_gc):
+            with kv_view_ctx, freeze_gc(get_exec().graph.enable_cudagraph_gc):
                 with graph_capture(
                     stream=get_or_create_global_graph_capture_stream()
                 ) as graph_capture_context:
@@ -2810,12 +2831,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 num_tokens=static_num_tokens,
                 raw_num_tokens=raw_num_tokens,
             ):
-                return self.model_runner.model.forward(
+                output = self.model_runner.model.forward(
                     tail_batch.input_ids,
                     tail_batch.positions,
                     tail_batch,
                     **model_kwargs,
                 )
+                return pack_mm_input_embeds(output=output, batch=tail_batch)
         finally:
             self.layer_model.forward = original_layer_forward
 
@@ -2871,6 +2893,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             input_top_logprobs_val=output.input_top_logprobs_val,
             input_top_logprobs_idx=output.input_top_logprobs_idx,
             input_top_logprobs_weights=output.input_top_logprobs_weights,
+            input_logprob_columns=output.input_logprob_columns,
             input_token_ids_logprobs_val=output.input_token_ids_logprobs_val,
             input_token_ids_logprobs_idx=output.input_token_ids_logprobs_idx,
             input_logprobs_copy_done=output.input_logprobs_copy_done,
@@ -2962,6 +2985,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     shape_key,
                     **kwargs,
                 )
+                return self._finalize_execute_output(output)
             else:
                 output = self._execute_tc_piecewise(
                     static_forward_batch,
@@ -2969,4 +2993,5 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
+            output = pack_mm_input_embeds(output=output, batch=static_forward_batch)
             return self._finalize_execute_output(output)

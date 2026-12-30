@@ -267,8 +267,7 @@ def handle_gpu_memory_settings(server_args: Any):
     # Symmetric-memory preallocation
     # ------------------------------------------------------------------
 
-    if cfg.enable_symm_mem and not envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.is_set():
-        envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set(4)
+    if cfg.enable_symm_mem and envs.SGLANG_SYMM_MEM_PREALLOC_GB_SIZE.set_if_unset(4):
         logger.warning(
             "Symmetric memory is enabled, setting symmetric memory prealloc size to 4GB as default."
             "Use environment variable SGLANG_SYMM_MEM_PREALLOC_GB_SIZE to change the prealloc size."
@@ -368,7 +367,7 @@ def handle_mem_fraction_static(server_args: Any):
                 gpu_mem=gpu_mem,
             )
             # The KV sizer leaves the request table to non-static memory, where it would
-            # eat the encoder reserve. Speculative modes declare their 48 rows later.
+            # eat the encoder reserve. Speculative modes declare a bounded row cap later.
             if hy4_vl and cfg.speculative_algorithm is None:
                 mem_fraction_static -= (
                     _req_to_token_table_mb(cfg, model_config.context_len) / gpu_mem

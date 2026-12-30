@@ -41,8 +41,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_component_precision
-from sglang.multimodal_gen.runtime.vla.praxis_policy import PolicyLayout, PraxisPolicy
-from sglang.multimodal_gen.runtime.vla.praxis_sampler import CfgParallel
+from sglang.multimodal_gen.runtime.vla.praxis.policy import PolicyLayout, PraxisPolicy
+from sglang.multimodal_gen.runtime.vla.praxis.sampler import CfgParallel
 
 logger = init_logger(__name__)
 
