@@ -974,6 +974,7 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_weights_files,
                     enable_gds=enable_gds,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    load_group=self.load_config.load_group,
                 )
                 if row_fp8_precision in ("fp8", "nvfp4"):
                     weights_iterator = expand_row_scale_weights(
