@@ -24,14 +24,14 @@ class ExternalCorpusManager:
     """Manages external SAM corpus lifecycle for a single scheduler.
 
     Args:
-        draft_worker: the NGRAMWorker instance (must have add_external_corpus,
+        spec_worker: the NGRAMWorker instance (must have add_external_corpus,
             remove_external_corpus, list_external_corpora methods).
         send_response: callable(output, recv_req) to send deferred responses
             back to the tokenizer manager.
     """
 
-    def __init__(self, draft_worker, send_response: Callable):
-        self._worker = draft_worker
+    def __init__(self, spec_worker, send_response: Callable):
+        self._worker = spec_worker
         self._send_response = send_response
         self._pending_load: Optional[
             Tuple[AddExternalCorpusReqInput, threading.Thread]

@@ -225,12 +225,17 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     return result
 
 
-def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
+def build_model_info_fields(
+    model_config, server_args, mm_processor=None
+) -> Dict[str, Any]:
     """The `/model_info` fields that describe the loaded model: its
     modalities, `model_type`, `architectures` and, when the model has an
     embedding spec, its resolved embedding plan.
 
     Shared by the HTTP server and the Rust frontend's launch configuration.
+    Only the multimodal processor knows whether the model takes video, so
+    `has_video_understanding` is reported only where the caller holds one;
+    a client reads an absent field as "no claim", never as "no video".
     """
     from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
@@ -242,6 +247,10 @@ def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
         "architectures": getattr(model_config.hf_config, "architectures", None),
         # "hf_config": model_config.hf_config.to_dict(),
     }
+    if not model_config.is_multimodal:
+        result["has_video_understanding"] = False
+    elif mm_processor is not None:
+        result["has_video_understanding"] = mm_processor.supports_video_input()
     embedding_model_spec = getattr(model_config, "embedding_model_spec", None)
     if embedding_model_spec is not None:
         result["embedding"] = resolved_embedding_plan(

@@ -31,6 +31,7 @@ class DiffusionGemmaSGLangProcessor(SGLangBaseProcessor):
 
     generic_image_preprocess_cache = True
     models = [DiffusionGemmaForBlockDiffusion]
+    video_input_support = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)

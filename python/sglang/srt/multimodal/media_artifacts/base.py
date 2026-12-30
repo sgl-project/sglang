@@ -153,6 +153,8 @@ class MediaArtifactInput:
     retain: bool = False
     # optional fast CPU BLAKE3 digest for in-batch ViT dedup when all caches are off
     uncached_identity: Optional[bytes] = None
+    # true only when artifact_key commits to a server-verified content_digest
+    artifact_key_binds_content: bool = False
     # per-item request options included in artifact_key (e.g. max_long_side_pixel)
     preprocess_kwargs: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     # True when GPU JPEG decode fell back to CPU PIL for this miss
@@ -341,7 +343,9 @@ class _MediaArtifactCacheCore:
             raise NotImplementedError(
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
-        return snapshot_media(source)
+        return snapshot_media(
+            source, apply_exif_orientation=self.apply_exif_orientation
+        )
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
@@ -1166,6 +1170,7 @@ class _MediaArtifactCacheCore:
             if snapshot_needed:
                 snapshot, media = await worker_result(future, load_futures)
                 content_digest = snapshot.content_digest
+                artifact_key_binds_content = not can_skip_snapshot
                 artifact_key = (
                     self._uncached_image_artifact_key(source, modality)
                     if can_skip_snapshot
@@ -1184,6 +1189,7 @@ class _MediaArtifactCacheCore:
                 media, uncached_identity = await worker_result(future, load_futures)
                 content_digest = ""
                 artifact_key = uncached_key
+                artifact_key_binds_content = False
             entries.append(
                 MediaArtifactInput(
                     content_digest=content_digest,
@@ -1191,6 +1197,7 @@ class _MediaArtifactCacheCore:
                     modality=modality,
                     media=media,
                     uncached_identity=uncached_identity,
+                    artifact_key_binds_content=artifact_key_binds_content,
                 )
             )
 
@@ -1240,6 +1247,7 @@ class _MediaArtifactCacheCore:
                         modality,
                         media,
                         retain=claim.retain,
+                        artifact_key_binds_content=True,
                         preprocess_kwargs=claim.preprocess_kwargs,
                         decode_fallback=self._decoded_on_fallback_backend(
                             claim.snapshot, media, modality
@@ -1329,6 +1337,7 @@ class _MediaArtifactCacheCore:
                         modality=modality,
                         media=media,
                         retain=claim.retain,
+                        artifact_key_binds_content=True,
                         preprocess_kwargs=claim.preprocess_kwargs,
                         decode_fallback=self._decoded_on_fallback_backend(
                             claim.snapshot, media, modality
