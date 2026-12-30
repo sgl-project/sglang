@@ -1944,6 +1944,7 @@ def test_magi2_two_stage_lora_resolves_compatible_stage(tmp_path):
         model_path=str(tmp_path),
         pipeline_config=pipeline_cfg,
         num_gpus=1,
+        attention_backend="fa",
         lora_merge_mode="auto",
     )
     pipeline = _InlineMagi2Pipeline(
