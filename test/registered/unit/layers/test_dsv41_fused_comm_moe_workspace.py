@@ -1,5 +1,5 @@
 """The symmetric-memory workspace of DeepSeek-V4.1-Flash's fused-communication MoE (srt/layers/communication), on 4 GPUs: a rank
-that cannot allocate it makes every rank raise at start-up, with the reason, and none waits for it in the rendezvous.
+that cannot allocate it or compile the kernels makes every rank raise at start-up, with the reason, and none waits for it.
 
 Usage::
 
@@ -31,7 +31,8 @@ def _rank():
     return rank
 
 
-def test_workspace_failure_on_one_rank_fails_every_rank(monkeypatch):
+@pytest.mark.parametrize("step", ["allocate", "compile"])
+def test_workspace_failure_on_one_rank_fails_every_rank(monkeypatch, step):
     import torch.distributed._symmetric_memory as symm_mem
 
     from sglang.kernels.ops.communication import dsv41_fused_comm_moe as kernels
@@ -41,10 +42,13 @@ def test_workspace_failure_on_one_rank_fails_every_rank(monkeypatch):
     if rank == 2:
 
         def fail(*args, **kwargs):
-            raise RuntimeError("no multicast")
+            raise RuntimeError("injected")
 
-        monkeypatch.setattr(symm_mem, "empty", fail)
-    with pytest.raises(RuntimeError, match="choose another --moe-a2a-backend") as err:
+        monkeypatch.setattr(
+            *((symm_mem, "empty") if step == "allocate" else (kernels, "build")), fail
+        )
+    what = "could not be allocated" if step == "allocate" else "could not be compiled"
+    with pytest.raises(RuntimeError, match=what) as err:
         Workspace(
             dist.group.WORLD,
             rank,
