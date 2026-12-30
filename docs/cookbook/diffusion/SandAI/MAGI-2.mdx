@@ -520,17 +520,24 @@ Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](htt
 <table>
   <thead><tr><th>GPU</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
   <tbody>
-    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>33m 31s</td><td>28.45</td><td>90.63 PSS</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>27.75</td><td>12.14 PSS</td></tr>
     <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
     <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>12m 11s</td><td>29.90</td><td>45.08 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 30s</td><td>69.51</td><td>50.35 PSS</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 29s</td><td>68.22</td><td>50.96 PSS</td></tr>
     <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D4</td><td>S6 joint</td><td>13m 36s</td><td>90.69</td><td>90.82 PSS</td></tr>
     <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>8m 11s</td><td>90.51</td><td>49.98 PSS</td></tr>
     <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>FA</td><td>Off</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
   </tbody>
 </table>
 
-VRAM uses NVML. Host RAM is peak process memory (PSS apportions shared pages, RSS counts them in full). The 5090 NVFP4 runs used a 59.2 GiB host with local NVMe and different cgroup limits (16 GiB for FA, 42 GiB for S7). PSS includes shared mappings and can exceed the cgroup charge. INT4 runs used cached weights. The INT4 FA timings come from an earlier prefetch build. Allow extra RAM for the file cache or expect slower reads.
+VRAM uses NVML. Host RAM shows peak process memory. PSS apportions shared pages and RSS counts them in full. Both include file mappings, so these peaks do not establish minimum system RAM.
+
+**GPTQ INT4 with FA.** Both GPUs completed all 16 steps with a 32 GiB cgroup memory limit and swap disabled. Neither test used a PC with 32 GB of physical RAM.
+
+- **RTX 5090** read 4.27 TiB from local NVMe on a 64 GB host (59.2 GiB visible to Linux). The cgroup peaked at 12.77 GiB.
+- **RTX PRO 6000** ran on a 499 GiB host with 271 GiB of weights already cached. The cgroup peaked at 7.41 GiB. PSS includes mapped pages charged to other cgroups.
+
+The RTX 5090 NVFP4 runs used the same 64 GB host with cgroup limits of 16 GiB for FA and 42 GiB for S7.
 
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
 
@@ -846,14 +853,14 @@ The [GPTQ example](#gptq-int4-experts) targets 5 seconds at 720p with audio and 
     <tr><td>1 × H200</td><td>1403.61 s</td><td>62.67 / 65.37</td></tr>
     <tr><td>2 × H200</td><td>≈ 12 min</td><td>52.04 / 61.29</td></tr>
     <tr><td>4 × H200</td><td>160.71 s</td><td>104.05 / 111.09</td></tr>
-    <tr><td>1 × RTX 5090, head prefetch</td><td>2010.51 s</td><td>23.70 / 28.45</td></tr>
-    <tr><td>1 × RTX PRO 6000, layer prefetch</td><td>1289.85 s</td><td>66.17 / 69.51</td></tr>
+    <tr><td>1 × RTX 5090, head prefetch</td><td>1950.28 s</td><td>21.87 / 27.75</td></tr>
+    <tr><td>1 × RTX PRO 6000, layer prefetch</td><td>1289.10 s</td><td>64.86 / 68.22</td></tr>
     <tr><td>2 × RTX 5090</td><td>≈ 21 min</td><td>19.14 / 26.24</td></tr>
     <tr><td>4 × RTX 5090</td><td>≈ 14 min</td><td>14.24 / 21.54</td></tr>
   </tbody>
 </table>
 
-The [single-GPU RTX runs](#single-gpu-options) used cached checkpoint files with conditioning caching disabled. The estimates add 14 mean step times to a two-step request. Only the dual-H200 run used automatic placement.
+The [single-GPU RTX runs](#single-gpu-options) used FlashAttention with conditioning caching disabled. The estimates add 14 mean step times to a two-step request. Only the dual-H200 run used automatic placement.
 
 <a id="sol-mi355x-results" />
 
