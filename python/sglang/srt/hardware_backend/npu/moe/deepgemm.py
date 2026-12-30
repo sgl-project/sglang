@@ -153,7 +153,6 @@ class DeepGemmMegaMoE:
         _validate_runtime_config(config, parallel)
         self.ops = inference
         self.group = parallel.tp_group.device_group
-        self.cpu_group = parallel.tp_group.cpu_group
         self.swiglu_limit = config.swiglu_limit
         self.capacity = capacity
         self.geometry = dict(
@@ -256,7 +255,7 @@ class DeepGemmMegaMoE:
             return output
 
         run_tile = partial(self._run_tile, buffer)
-        return _run_prefill_tiles(x, state, max_rows, self.cpu_group, run_tile)
+        return _run_prefill_tiles(x, state, max_rows, self.group, run_tile)
 
     def _run_tile(self, buffer, x, ids, weights, out):
         _stage_tile(buffer, x, ids, weights)
@@ -274,22 +273,23 @@ class DeepGemmMegaMoE:
         )
 
 
-def _run_prefill_tiles(x, state, max_rows, cpu_group, run_tile):
+def _run_prefill_tiles(x, state, max_rows, device_group, run_tile):
     """Every EP rank serves the longest peer, even after exhausting its own rows."""
     if torch.npu.is_current_stream_capturing():
         raise RuntimeError(
             f"DeepGEMM graph needs {max_rows} rows per rank, but the workspace "
             f"holds {state.buffer_capacity}. Use smaller graph buckets."
         )
-    if cpu_group is None:
-        raise RuntimeError("Tiled MegaMoE requires a TP CPU group")
+    if device_group is None:
+        raise RuntimeError("Tiled MegaMoE requires a TP device group")
     output = x.new_empty(x.shape)
     stream = torch.npu.current_stream(x.device)
     capacity = state.buffer_capacity
     for start in range(0, max_rows, capacity):
         tile = slice(start, start + capacity)
         run_tile(x[tile], state.topk_ids[tile], state.topk_weights[tile], output[tile])
-        # The local stream can complete while peers still read this workspace.
+        # Finish local reads, then rendezvous on the same HCCL group as the
+        # workspace. Even ranks with no rows must wait before reusing it.
         stream.synchronize()
-        dist.barrier(group=cpu_group)
+        dist.barrier(group=device_group)
     return output
