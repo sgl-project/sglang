@@ -131,6 +131,63 @@ class TestMhcPostPreNormGfx950(CustomTestCase):
                 for got_value, want in zip(got, _two_boundaries(new), strict=True):
                     self.assertTrue(torch.equal(got_value, want))
 
+    def test_prefill_2l_matches_the_chain(self):
+        """Two-launch register-resident hc_fn prefill (M=2048..16384) matches AITER."""
+        self.assertTrue(
+            kernel.prefill_2l_supported(
+                hc_mult=HC, hidden_size=HIDDEN, dtype=torch.bfloat16
+            )
+        )
+        for rows in (2048, 4097):
+            with self.subTest(rows=rows):
+                hc_fn, ops = _operands(rows, seed=rows)
+                ops.hc_fn_prefill_2l = kernel.pack_hc_fn_prefill_2l(hc_fn)
+                want_streams = mhc.hc_post(
+                    ops.x, ops.residual, ops.h_post, ops.h_res, HC
+                )
+                *want_read, norm_fused = mhc.hc_pre(
+                    want_streams,
+                    hc_fn,
+                    ops.hc_scale,
+                    ops.hc_base,
+                    HC,
+                    out_norm_weight=ops.out_norm_weight,
+                    **SETTINGS,
+                )
+                self.assertTrue(norm_fused)
+                layer_input, streams, *coefficients = _boundary(ops)
+                self.assertTrue(torch.equal(streams, want_streams))
+                want_input, *want_coefficients = want_read
+                torch.testing.assert_close(
+                    layer_input, want_input, atol=2e-2, rtol=2e-2
+                )
+                torch.testing.assert_close(
+                    coefficients, want_coefficients, atol=1e-3, rtol=1e-3
+                )
+
+    def test_lamport_ar_kernels_build_without_spill(self):
+        """Fused TP8 Lamport AR + mHC kernels compile on gfx950 with zero spills."""
+        import ctypes
+
+        from sglang.kernels.jit.utils.hipcc import check_hip, hip_lib
+        from sglang.kernels.ops.layernorm.mhc_post_pre_norm_gfx950 import (
+            lamport_ar,
+        )
+
+        ks = lamport_ar._kernels()
+        self.assertIsNotNone(ks)
+        for name, k in ks.items():
+            spill = ctypes.c_int()
+            check_hip(
+                hip_lib().hipFuncGetAttribute(ctypes.byref(spill), 3, k.fn),
+                "hipFuncGetAttribute",
+            )
+            self.assertEqual(spill.value, 0, f"{name} spilled {spill.value} bytes")
+        hc_fn, _ = _operands(1, seed=1)
+        packed = lamport_ar.pack_hc_fn_lamport(hc_fn)
+        self.assertEqual(tuple(packed.shape), (256, 3, 64, 8))
+        self.assertEqual(packed.dtype, torch.bfloat16)
+
 
 if __name__ == "__main__":
     unittest.main()
