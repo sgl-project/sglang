@@ -184,6 +184,25 @@ class TestGLM52BF16SamplingMask(CustomTestCase):
                     filters=(k, p) if exact else None,
                 )
 
+    def test_unfiltered_request_returns_both_logprobs(self):
+        """At temperature 1 an unfiltered draw's two logprobs are the same value."""
+        body = self._generate(
+            {"top_k": _TOP_K_DISABLED},
+            return_logprob=False,
+            return_sampling_mask=False,
+        )
+        meta = body["meta_info"]
+        self.assertNotIn("output_sampling_mask_logprobs", meta)
+        self.assertEqual(len(body["output_ids"]), 4)
+        for token, sampled_logprob, (logprob, token_id, _) in zip(
+            body["output_ids"],
+            meta["output_token_sampling_logprobs"],
+            meta["output_token_logprobs"],
+            strict=True,
+        ):
+            self.assertEqual(token_id, token)
+            self.assertAlmostEqual(sampled_logprob, logprob, delta=1e-4)
+
     def test_mixed_batch_flags(self):
         bodies = self._generate(
             {"top_k": 10},
