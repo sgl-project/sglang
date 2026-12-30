@@ -27,34 +27,6 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
-def _visual_mask(rows, input_ids, image_token_id):
-    from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-        _is_npu_stream_capturing,
-        _mask_cache_for_current_forward,
-        get_image_mask,
-    )
-    from sglang.srt.model_executor.runner_utils.prefill_graph import (
-        is_in_prefill_graph_scope,
-    )
-
-    mask = get_image_mask(rows, input_ids, image_token_id)
-    # Replay can change image positions and batch composition. Only eager
-    # prefill can skip the second gate, with one decision per forward.
-    if (
-        torch.compiler.is_compiling()
-        or is_in_prefill_graph_scope()
-        or _is_npu_stream_capturing(input_ids.device)
-    ):
-        return mask
-    cache = _mask_cache_for_current_forward()
-    if cache is None:
-        return mask
-    key = ("visual", mask)
-    if key not in cache:
-        cache[key] = mask if mask.any().item() else None
-    return cache[key]
-
-
 def fused_topk_npu(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -92,8 +64,14 @@ def fused_topk_npu(
         )
         image_mask = None
         if image_inputs is not None:
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                get_visual_routing_mask,
+            )
+
             input_ids, image_token_id, image_bias = image_inputs
-            image_mask = _visual_mask(logits.shape[0], input_ids, image_token_id)
+            image_mask = get_visual_routing_mask(
+                logits.shape[0], input_ids, image_token_id
+            )
         if image_mask is not None:
             # CANN accepts one bias vector per call, not one per token.
             image_weights, image_ids, _ = moe_gating_top_k(

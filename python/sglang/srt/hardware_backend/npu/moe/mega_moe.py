@@ -662,6 +662,32 @@ def _is_npu_stream_capturing(device: torch.device) -> bool:
     return device.type == "npu" and torch.npu.is_current_stream_capturing()
 
 
+def get_visual_routing_mask(
+    rows: int, input_ids: torch.Tensor, image_token_id: int
+) -> Optional[torch.Tensor]:
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+
+    cache = _mask_cache_for_current_forward()
+    # Replay can change image positions. Only eager CANN routing may skip a gate.
+    if (
+        cache is None
+        or _MASK_CACHE_CAPTURING
+        or torch.compiler.is_compiling()
+        or is_in_prefill_graph_scope()
+    ):
+        return get_image_mask(rows, input_ids, image_token_id)
+
+    key = ("visual", rows, input_ids, image_token_id)
+    if key not in cache:
+        mask = input_ids[:rows] == image_token_id
+        # Cache an empty view for text-only batches to avoid syncing every layer.
+        cache[key] = mask if mask.any().item() else mask[:0]
+    mask = cache[key]
+    return mask if mask.numel() else None
+
+
 def _get_static_active_mask(
     mask_rows: int, active_rows: int, device: torch.device
 ) -> torch.Tensor:
