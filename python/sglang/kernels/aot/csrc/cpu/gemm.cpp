@@ -177,8 +177,8 @@ struct tinygemm_kernel_nn<at::BFloat16, out_t, has_bias, BLOCK_M, BLOCK_N> {
     constexpr int ROWS = BLOCK_M;
     constexpr int COLS = BLOCK_N / 16;
 
-    // prefetch distance
-    constexpr int PREFETCH_SIZE_K = 0;
+    // prefetch distance (in K2 steps = 2 BF16 elements)
+    constexpr int PREFETCH_SIZE_K = 16;
 
     __m512bh va;
     __m512bh vb[COLS];
@@ -200,23 +200,45 @@ struct tinygemm_kernel_nn<at::BFloat16, out_t, has_bias, BLOCK_M, BLOCK_N> {
     const float* a_ptr = reinterpret_cast<const float*>(A);
     const float* b_ptr = reinterpret_cast<const float*>(B);
 
-    auto compute = [&](auto i, int64_t k) {
-      constexpr int row = i / COLS;
-      constexpr int col = i % COLS;
+    auto compute_acc = [&](__m512* acc, int64_t k) {
+      auto step = [&](auto i) {
+        constexpr int row = i / COLS;
+        constexpr int col = i % COLS;
 
-      if constexpr (col == 0) {
-        va = (__m512bh)(_mm512_set1_ps(a_ptr[row * lda2 + k]));
-      }
-      if constexpr (row == 0) {
-        vb[col] = (__m512bh)(_mm512_loadu_si512(b_ptr + k * ldb2 + col * 16));
-        if constexpr (PREFETCH_SIZE_K > 0) {
-          _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2 + col * 16, _MM_HINT_T0);
+        if constexpr (col == 0) {
+          va = (__m512bh)(_mm512_set1_ps(a_ptr[row * lda2 + k]));
         }
-      }
-      vc[i] = _mm512_dpbf16_ps(vc[i], va, vb[col]);
+        if constexpr (row == 0) {
+          vb[col] = (__m512bh)(_mm512_loadu_si512(b_ptr + k * ldb2 + col * 16));
+          if constexpr (PREFETCH_SIZE_K > 0) {
+            _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2 + col * 16, _MM_HINT_T0);
+          }
+        }
+        acc[i] = _mm512_dpbf16_ps(acc[i], va, vb[col]);
+      };
+      Unroll<ROWS * COLS>{}(step);
     };
-    for (int64_t k = 0; k < K2; ++k) {
-      Unroll<ROWS * COLS>{}(compute, k);
+
+    if constexpr (ROWS <= 2) {
+      // 2-way K unroll with independent accumulators to hide vdpbf16ps latency for M = 1, 2.
+      __m512 vc2[ROWS * COLS];
+      auto zero_vc2 = [&](auto i) { vc2[i] = _mm512_setzero_ps(); };
+      Unroll<ROWS * COLS>{}(zero_vc2);
+
+      int64_t k = 0;
+      for (; k + 1 < K2; k += 2) {
+        compute_acc(vc, k);
+        compute_acc(vc2, k + 1);
+      }
+      if (k < K2) {
+        compute_acc(vc, k);
+      }
+      auto merge_vc2 = [&](auto i) { vc[i] = _mm512_add_ps(vc[i], vc2[i]); };
+      Unroll<ROWS * COLS>{}(merge_vc2);
+    } else {
+      for (int64_t k = 0; k < K2; ++k) {
+        compute_acc(vc, k);
+      }
     }
 
     auto storec = [&](auto i) {
@@ -250,6 +272,34 @@ struct tinygemm_kernel_nn_remainder<at::BFloat16, out_t, has_bias, BLOCK_M> {
       int64_t lda,
       int64_t ldb,
       int64_t ldc) {
+    // Fast dot-product path when N == 1 and B is contiguous along K (ldb == 1): 32 BF16/iter.
+    if (N == 1 && ldb == 1) {
+      __m512 vacc[BLOCK_M];
+      auto zero = [&](auto row) { vacc[row] = _mm512_setzero_ps(); };
+      Unroll<BLOCK_M>{}(zero);
+      int64_t k = 0;
+      for (; k <= K - 32; k += 32) {
+        __m512bh vb = (__m512bh)_mm512_loadu_si512(B + k);
+        auto step = [&](auto row) {
+          __m512bh va = (__m512bh)_mm512_loadu_si512(A + row * lda + k);
+          vacc[row] = _mm512_dpbf16_ps(vacc[row], va, vb);
+        };
+        Unroll<BLOCK_M>{}(step);
+      }
+      auto finish = [&](auto row) {
+        float sum = _mm512_reduce_add_ps(vacc[row]);
+        for (int64_t kk = k; kk < K; ++kk) {
+          sum += static_cast<float>(A[row * lda + kk]) * static_cast<float>(B[kk]);
+        }
+        if constexpr (has_bias) {
+          sum += bias[0];
+        }
+        C[row * ldc] = static_cast<out_t>(sum);
+      };
+      Unroll<BLOCK_M>{}(finish);
+      return;
+    }
+
     const __mmask16 mask = static_cast<__mmask16>((1U << N) - 1);
     __m512 vc[BLOCK_M];
 
@@ -451,6 +501,10 @@ inline int64_t choose_splitk_splits(at::ScalarType dtype, int64_t M, int64_t N, 
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
   constexpr int64_t kMinKPerSplit = 4 * TILE_K;  // 128 elements
+  // Skip Split-K (and OpenMP via parallel_2d(1, 1)) for tiny weights where fork/join dominates.
+  if (M <= 4 && N * K <= 32768) {
+    return 1;
+  }
   const int64_t num_threads = at::get_num_threads();
   const int64_t mn_tasks = div_up(M, BLOCK_M) * div_up(N, BLOCK_N);
   if (num_threads <= 1 || mn_tasks >= num_threads || K < 2 * kMinKPerSplit) {
@@ -629,80 +683,114 @@ void weight_packed_linear_splitk_kernel_impl(
 
   const bool use_brgemm = can_use_brgemm<scalar_t>(M);
   const bool has_unaligned_tail = use_brgemm && (N % TILE_N != 0);
+  const bool pad_tail_for_brgemm = has_unaligned_tail && M >= 256;
+  const int64_t tail_nb_start = (NB - 1) * BLOCK_N;
+  const int64_t tail_n = N - tail_nb_start;
+  const int64_t tail_pad_n = div_up(tail_n, int64_t(TILE_N)) * TILE_N;
 
   cpu::Workspace ws;
-  float* partials = ws.alloc<float>(MB * NB * k_splits * tile_stride);
+  const size_t off_partials = ws.reserve<float>(MB * NB * k_splits * tile_stride);
+  const size_t off_btail = pad_tail_for_brgemm ? ws.reserve<scalar_t>(tail_pad_n * K) : 0;
+  ws.allocate();
+  float* partials = ws.ptr<float>(off_partials);
+  scalar_t* B_tail_pad = pad_tail_for_brgemm ? ws.ptr<scalar_t>(off_btail) : nullptr;
+  if (pad_tail_for_brgemm) {
+    pad_vnni2_tail_block<scalar_t>(B_tail_pad, mat2 + tail_nb_start * K, tail_n, tail_pad_n, K);
+  }
 
-  parallel_for(MB * NB * k_splits, [&](int64_t begin, int64_t end) {
-    int64_t mb{0}, nb{0}, ks{0};
-    data_index_init(begin, mb, MB, nb, NB, ks, k_splits);
-
-    for (int64_t i = begin; i < end; ++i) {
-      UNUSED(i);
-      int64_t mb_start = mb * BLOCK_M;
-      int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-      int64_t nb_start = nb * BLOCK_N;
-      int64_t nb_size = std::min(N - nb_start, BLOCK_N);
-
-      int64_t kc0 = ks * kq + std::min(ks, kr);
-      int64_t k_start = kc0 * TILE_K;
-      int64_t k_size = (kq + (ks < kr ? 1 : 0)) * TILE_K;
-
-      float* partial_ptr = partials + ((mb * NB + nb) * k_splits + ks) * tile_stride;
-      const scalar_t* A_ptr = mat1 + mb_start * mat1_strideM + k_start;
-      const scalar_t* B_ptr = mat2 + nb_start * K + k_start * nb_size;
-
-      if (use_brgemm && !(has_unaligned_tail && nb == NB - 1)) {
-        at::native::cpublas::brgemm(
-            mb_size, nb_size, k_size, mat1_strideM, nb_size, BLOCK_N, /* add_C */ false, A_ptr, B_ptr, partial_ptr);
-      } else {
-        tinygemm_kernel<scalar_t, float, false>(
-            /*    A */ A_ptr,
-            /*    B */ B_ptr,
-            /*    C */ partial_ptr,
-            /* Ctmp */ nullptr,
-            /* bias */ nullptr,
-            /*    M */ mb_size,
-            /*    N */ nb_size,
-            /*    K */ k_size,
-            /*  lda */ mat1_strideM,
-            /*  ldb */ nb_size,
-            /*  ldc */ BLOCK_N,
-            /*  brg */ false);
-      }
-
-      data_index_step(mb, MB, nb, NB, ks, k_splits);
-    }
-
-    if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
-    }
-  });
-
-  // Reduce k_splits partials on main thread for small outputs to avoid a second OpenMP barrier.
-  const int64_t reduce_threshold = (M * N * k_splits < 65536) ? (MB * NB + 1) : 2;
+  // Fuse Split-K compute and reduction into a single OpenMP parallel region with one barrier.
+  const int64_t reduce_threshold = (M * N * k_splits < 16384) ? (MB * NB + 1) : 2;
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    parallel_for(MB * NB, reduce_threshold, [&](int64_t begin, int64_t end) {
-      int64_t mb{0}, nb{0};
-      data_index_init(begin, mb, MB, nb, NB);
-      for (int64_t i = begin; i < end; ++i) {
-        UNUSED(i);
-        int64_t mb_start = mb * BLOCK_M;
-        int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-        int64_t nb_start = nb * BLOCK_N;
-        int64_t nb_size = std::min(N - nb_start, BLOCK_N);
-        reduce_splitk_tile<out_t, has_bias>(
-            out + mb_start * out_strideM + nb_start,
-            partials + (mb * NB + nb) * k_splits * tile_stride,
-            has_bias ? bias + nb_start : nullptr,
-            mb_size,
-            nb_size,
-            k_splits,
-            tile_m,
-            out_strideM);
-        data_index_step(mb, MB, nb, NB);
-      }
-    });
+    parallel_for_2stage(
+        MB * NB * k_splits,
+        MB * NB,
+        reduce_threshold,
+        [&](int64_t begin, int64_t end) {
+          int64_t mb{0}, nb{0}, ks{0};
+          data_index_init(begin, mb, MB, nb, NB, ks, k_splits);
+
+          for (int64_t i = begin; i < end; ++i) {
+            UNUSED(i);
+            int64_t mb_start = mb * BLOCK_M;
+            int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+            int64_t nb_start = nb * BLOCK_N;
+            int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+
+            int64_t kc0 = ks * kq + std::min(ks, kr);
+            int64_t k_start = kc0 * TILE_K;
+            int64_t k_size = (kq + (ks < kr ? 1 : 0)) * TILE_K;
+
+            float* partial_ptr = partials + ((mb * NB + nb) * k_splits + ks) * tile_stride;
+            const scalar_t* A_ptr = mat1 + mb_start * mat1_strideM + k_start;
+
+            if (pad_tail_for_brgemm && nb == NB - 1) {
+              at::native::cpublas::brgemm(
+                  mb_size,
+                  tail_pad_n,
+                  k_size,
+                  mat1_strideM,
+                  tail_pad_n,
+                  BLOCK_N,
+                  /* add_C */ false,
+                  A_ptr,
+                  B_tail_pad + k_start * tail_pad_n,
+                  partial_ptr);
+            } else if (use_brgemm && !(has_unaligned_tail && nb == NB - 1)) {
+              at::native::cpublas::brgemm(
+                  mb_size,
+                  nb_size,
+                  k_size,
+                  mat1_strideM,
+                  nb_size,
+                  BLOCK_N,
+                  /* add_C */ false,
+                  A_ptr,
+                  mat2 + nb_start * K + k_start * nb_size,
+                  partial_ptr);
+            } else {
+              tinygemm_kernel<scalar_t, float, false>(
+                  /*    A */ A_ptr,
+                  /*    B */ mat2 + nb_start * K + k_start * nb_size,
+                  /*    C */ partial_ptr,
+                  /* Ctmp */ nullptr,
+                  /* bias */ nullptr,
+                  /*    M */ mb_size,
+                  /*    N */ nb_size,
+                  /*    K */ k_size,
+                  /*  lda */ mat1_strideM,
+                  /*  ldb */ nb_size,
+                  /*  ldc */ BLOCK_N,
+                  /*  brg */ false);
+            }
+
+            data_index_step(mb, MB, nb, NB, ks, k_splits);
+          }
+
+          if (use_brgemm) {
+            at::native::cpublas::brgemm_release();
+          }
+        },
+        [&](int64_t begin, int64_t end) {
+          int64_t mb{0}, nb{0};
+          data_index_init(begin, mb, MB, nb, NB);
+          for (int64_t i = begin; i < end; ++i) {
+            UNUSED(i);
+            int64_t mb_start = mb * BLOCK_M;
+            int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+            int64_t nb_start = nb * BLOCK_N;
+            int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+            reduce_splitk_tile<out_t, has_bias>(
+                out + mb_start * out_strideM + nb_start,
+                partials + (mb * NB + nb) * k_splits * tile_stride,
+                has_bias ? bias + nb_start : nullptr,
+                mb_size,
+                nb_size,
+                k_splits,
+                tile_m,
+                out_strideM);
+            data_index_step(mb, MB, nb, NB);
+          }
+        });
   });
 }
 
