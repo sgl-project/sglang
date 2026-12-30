@@ -49,10 +49,9 @@ pub(crate) enum CoreError {
     #[error("{0}")]
     Overloaded(String),
 
-    /// Turned away near capacity rather than at it: MM family admission keeps
-    /// the MM queue's top slots for media already in progress. HTTP answers
-    /// 429 where `Overloaded` answers 503, so a router does not count it
-    /// toward ejecting the engine.
+    /// MM family admission, or a full MM queue when `SGLANG_MM_QUEUE_FULL_SHED`
+    /// is on. HTTP answers 429 where `Overloaded` answers 503, so a router
+    /// does not count expected backpressure toward ejecting the engine.
     #[error("{0}")]
     Shed(String),
 

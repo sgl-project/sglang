@@ -20,6 +20,7 @@ from typing import Dict, Optional, Tuple
 from transformers import PretrainedConfig, Qwen3Config
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
+from sglang.srt.configs.bailing_hybrid import BailingMoeV3VLConfig
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v41 import (
     DeepseekV41Config,
@@ -30,6 +31,7 @@ from sglang.srt.configs.dspine import (
     normalize_dspine_config,
     resolve_dspine_block_size,
 )
+from sglang.srt.configs.jina_ocr import is_jina_ocr_config
 from sglang.srt.configs.model_config_parser_registry import (
     ModelConfigParserBase,
     get_model_config_parser,
@@ -70,9 +72,34 @@ def _set_architectures(config, arch_name):
     config.update({"architectures": [arch_name]})
 
 
+# A .gguf holds only the text weights (llama.cpp writes a vision tower to a
+# separate mmproj file), so a multimodal sidecar config serves its text model.
+_GGUF_TEXT_ARCHITECTURES = {
+    "Gemma4ForConditionalGeneration": "Gemma4ForCausalLM",
+    "Qwen3_5ForConditionalGeneration": "Qwen3_5ForCausalLM",
+    "Qwen3_5MoeForConditionalGeneration": "Qwen3_5MoeForCausalLM",
+}
+
+
+def _gguf_text_config(config: PretrainedConfig) -> PretrainedConfig:
+    architectures = config.architectures or []
+    if len(architectures) != 1 or architectures[0] not in _GGUF_TEXT_ARCHITECTURES:
+        return config
+    text_config = copy.deepcopy(config.get_text_config())
+    # Gemma4 stops on [1, 106] in the outer config, while its text config has 1.
+    eos_token_id = getattr(config, "eos_token_id", None)
+    if eos_token_id is not None:
+        text_config.eos_token_id = eos_token_id
+    _set_architectures(text_config, _GGUF_TEXT_ARCHITECTURES[architectures[0]])
+    return text_config
+
+
 def _apply_deepseek_ocr_overrides(config, model):
     _override_v_head_dim_if_zero(config)
-    _set_architectures(config, "DeepseekOCRForCausalLM")
+    arch = (
+        "JinaOCRForCausalLM" if is_jina_ocr_config(config) else "DeepseekOCRForCausalLM"
+    )
+    _set_architectures(config, arch)
     config._name_or_path = model
 
 
@@ -489,6 +516,9 @@ def get_config(
         _set_architectures(config, "Qwen3_5ForCausalLM")
         POINTER_ADAPTER_BASES[(model, revision)] = (meta["base"], meta["base_revision"])
 
+    if gguf_has_sidecar_config:
+        config = _gguf_text_config(config)
+
     if model_override_args:
         if isinstance(config, DeepseekV41Config):
             model_override_args = normalize_deepseek_v41_config(model_override_args)
@@ -509,6 +539,9 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
+
+        if isinstance(config, BailingMoeV3VLConfig):
+            config.normalize_rope_after_override(model_override_args)
 
     if config.architectures == ["DSpineDraftModel"]:
         size = resolve_dspine_block_size(config.block_size, config.dflash_config)

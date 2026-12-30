@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_lora
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.lora.lora_merge_cache import (
@@ -34,7 +35,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.request_adapters import (
 )
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
 from sglang.multimodal_gen.runtime.post_training.weights_updater import WeightsUpdater
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_lora
 from sglang.srt.layers import amx_utils
 from sglang.srt.utils import cpu_has_amx_support
 
@@ -90,8 +90,15 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
     registry = CollectorRegistry()
     worker = GPUWorker.__new__(GPUWorker)
     worker.pipeline = pipeline
+    worker.server_args = SimpleNamespace()
     worker.metrics = DiffusionMetrics(role="monolithic", replica="0", registry=registry)
-    with patch(_RANK_PATCH, return_value=0):
+    with (
+        patch(_RANK_PATCH, return_value=0),
+        patch(
+            "sglang.multimodal_gen.runtime.managers.gpu_worker"
+            ".get_global_component_residency_manager"
+        ) as residency_manager,
+    ):
         worker.set_lora(
             ["adapter", "second"],
             [None, None],
@@ -99,6 +106,8 @@ def test_worker_metrics_count_individual_adapters_in_multi_lora():
             strength=[0.5, 0.5],
             merge_mode="merge",
         )
+    # the merge snapshots device weights against the worker's host pin budget
+    residency_manager.assert_called_once_with(pipeline, worker.server_args)
     assert (
         registry.get_sample_value(
             "sglang:diffusion_lora_active_adapters",
@@ -710,6 +719,74 @@ def test_lora_alpha_override_updates_cached_adapter_scale():
     assert layer.lora_alpha == 8
 
 
+def test_dynamic_lora_switch_same_path_different_alpha_reapplies_scale(
+    file_lora_pipeline, tmp_path
+):
+    """Switching between cached nicknames sharing a path must apply the target nickname's alpha."""
+    adapter_path = str(tmp_path / "shared.safetensors")
+    save_file(
+        {
+            "linear.lora_A.weight": torch.eye(8),
+            "linear.lora_B.weight": torch.eye(8),
+        },
+        adapter_path,
+    )
+    base = torch.nn.Linear(8, 8, bias=False)
+    with torch.no_grad():
+        base.weight.zero_()
+    layer = wrap_with_lora_layer(base)
+    pipeline = file_lora_pipeline
+    pipeline.lora_layers = {"linear": layer}
+    pipeline.lora_adapters.clear()
+    pipeline.loaded_adapter_paths.clear()
+    pipeline.loaded_adapter_alphas.clear()
+
+    x = torch.ones(1, 8)
+    with torch.compiler.set_stance("force_eager"), torch.no_grad():
+        pipeline.set_lora(
+            "adapter_a",
+            adapter_path,
+            target="transformer",
+            strength=1.0,
+            lora_alpha=8,
+            merge_mode="dynamic",
+        )
+        torch.testing.assert_close(layer(x), x, rtol=0, atol=0)
+
+        pipeline.set_lora(
+            "adapter_b",
+            adapter_path,
+            target="transformer",
+            strength=1.0,
+            lora_alpha=16,
+            merge_mode="dynamic",
+        )
+        torch.testing.assert_close(layer(x), 2.0 * x, rtol=0, atol=0)
+
+        # Switching back to cached adapter_a at strength=0.5 must restore alpha=8 (scale 0.5, not 1.0).
+        pipeline.set_lora(
+            "adapter_a",
+            adapter_path,
+            target="transformer",
+            strength=0.5,
+            merge_mode="dynamic",
+        )
+        assert layer.lora_alpha == 8
+        torch.testing.assert_close(layer(x), 0.5 * x, rtol=0, atol=0)
+
+        # Updating only strength on the already-installed adapter_a still uses in-place reactivation.
+        installed_a = layer.lora_A
+        pipeline.set_lora(
+            "adapter_a",
+            None,
+            target="transformer",
+            strength=0.25,
+            merge_mode="dynamic",
+        )
+        assert layer.lora_A is installed_a
+        torch.testing.assert_close(layer(x), 0.25 * x, rtol=0, atol=0)
+
+
 def _rank0_download_fails(rank, init_method):
     with patch.object(group_coordinator, "current_platform", CpuPlatform()):
         parallel_state.init_distributed_environment(
@@ -778,11 +855,11 @@ def test_lora_tree_url_selects_one_pinned_weight(tmp_path):
     )
 
     download_target = (
-        "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.maybe_download_model"
+        "sglang.multimodal_gen.runtime.loader.weights.hub.maybe_download_model"
     )
     with (
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+            "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
             return_value=model_info,
         ),
         patch(download_target, return_value=str(tmp_path)) as download,
@@ -814,11 +891,11 @@ def test_lora_exact_file_url_needs_no_weight_name(tmp_path):
     )
 
     download_target = (
-        "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.maybe_download_model"
+        "sglang.multimodal_gen.runtime.loader.weights.hub.maybe_download_model"
     )
     with (
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+            "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
             return_value=model_info,
         ),
         patch(download_target, return_value=str(tmp_path)) as download,
