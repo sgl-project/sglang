@@ -23,6 +23,11 @@ from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4_moe
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    _export_static_state,
+    _import_static_state,
+)
+from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -308,6 +313,12 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             self.kernel_module, "w4a16_experts_gfx942", wraps=entry
         )
 
+    # Every row alone: in the norm of a batch, a lost row of a low weight is noise.
+    def assert_rows_match(self, got, want):
+        error = (got.double() - want.double()).norm(dim=1)
+        limit = 0.01 * want.double().norm(dim=1) + 1e-4  # the floor is for a zero row
+        self.assertTrue(bool((error <= limit).all()), "a row is off")
+
     def assert_matches_triton_kernels(
         self, *, scheme, layer, batch, from_kernel, min_same=0.99
     ):
@@ -316,6 +327,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             stock = _run(scheme, layer, **batch)
         finally:
             scheme._w4a16_experts = kernel
+        self.assert_rows_match(from_kernel, stock)
         got, want = from_kernel.double(), stock.double()
         # The two paths add the same products in another order: 1.2e-4, 0.26% here.
         # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
@@ -383,6 +395,82 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                         from_kernel=from_kernel,
                         min_same=0.96,
                     )
+
+    def test_a_row_with_one_low_weight_local_expert_is_not_lost(self):
+        # Expert parallelism can leave a row one local expert of a low weight.
+        for intermediate in (self.COVERED_INTERMEDIATE, *self.OTHER_INTERMEDIATES):
+            weights = _random_weights(
+                seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+            )
+            scheme, layer = self._covered(weights=weights)
+            batch = self._batch(64)
+            batch["topk_ids"][-1] = torch.tensor([0, -1, -1, -1])
+            batch["topk_weights"][-1] = 1 / 256
+            with self.subTest(intermediate=intermediate):
+                with self._kernel_calls() as kernel:
+                    from_kernel = _run(scheme, layer, **batch)
+                    self.assertEqual(kernel.call_count, 1)
+                self.assert_matches_triton_kernels(
+                    scheme=scheme,
+                    layer=layer,
+                    batch=batch,
+                    from_kernel=from_kernel,
+                    min_same=0.96,
+                )
+                # The check that passed above fails when that row's output is lost.
+                lost = from_kernel.clone()
+                lost[-1] = 0
+                with self.assertRaisesRegex(AssertionError, "a row is off"):
+                    self.assert_rows_match(lost, from_kernel)
+
+    def test_the_sigmoid_table_survives_a_weights_resume_without_a_backup(self):
+        # Such a resume keeps the addresses and loses the bytes; the scheduler restores
+        # the model's named buffers alone. The weights here stay, only the table is lost.
+        for intermediate in (self.COVERED_INTERMEDIATE, *self.OTHER_INTERMEDIATES):
+            with self.subTest(intermediate=intermediate):
+                weights = _random_weights(
+                    seed=3, hidden=self.COVERED_HIDDEN, intermediate=intermediate
+                )
+                first = self._covered(weights=weights)
+                second = self._covered(weights=weights)
+                model = torch.nn.ModuleList([first[1], second[1]])
+                batch = self._batch(8)
+                want = _run(*first, **batch).clone()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = _run(*first, **batch)
+
+                table = first[0]._w4a16_experts.sigmoid
+                address = table.data_ptr()
+                state = _export_static_state(model)
+                table.zero_()
+                self.assertFalse(torch.equal(_run(*first, **batch), want))
+                _import_static_state(model, state)
+
+                self.assertEqual(table.data_ptr(), address)
+                later = self._covered(weights=weights)  # prepared after the resume
+                for scheme, layer in (first, second, later):
+                    self.assertTrue(torch.equal(_run(scheme, layer, **batch), want))
+                replayed.zero_()
+                graph.replay()
+                self.assertTrue(torch.equal(replayed, want))
+
+    def test_a_weight_checker_reset_leaves_the_sigmoid_table(self):
+        # A reset randomizes the model's buffers, and no weight load refills the table.
+        scheme, layer = self._covered()
+        table = scheme._w4a16_experts.sigmoid.view(torch.int32)  # it holds NaNs
+        want = table.clone()
+        parallel = SimpleNamespace(
+            tp_rank=0, tp_size=1, dp_rank=0, attn_dp_size=1, pp_rank=0, pp_size=1
+        )
+        module = "sglang.srt.model_executor.weight_checker"
+        with (
+            mock.patch(f"{module}.get_parallel", return_value=parallel),
+            mock.patch(f"{module}.assert_weight_cache_inactive"),
+        ):
+            checker = WeightChecker(get_model=lambda: layer)
+            checker.handle("reset_tensors", role="target")
+        self.assertTrue(torch.equal(table, want))
 
     def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
         # No router does this; the two paths must still agree on what it means.

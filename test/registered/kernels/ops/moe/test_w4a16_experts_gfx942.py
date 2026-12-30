@@ -300,6 +300,14 @@ def _reference(*, experts, x, ids, weights):
     return out.to(torch.bfloat16)
 
 
+# Every row alone: in the norm of a batch, a lost row of a low routing weight is noise.
+# The largest relative error of a row is 1.8e-3 over 96 random batches a width.
+def _assert_rows_match(got, want):
+    error = (got.double() - want.double()).norm(dim=1)
+    limit = 0.01 * want.double().norm(dim=1) + 1e-4  # the floor is for a zero row
+    assert bool((error <= limit).all()), "a row is off"
+
+
 def _assert_block_matches(*, experts, x, ids, weights):
     got = w4a16_experts_gfx942(
         layer=experts.layer, x=x, topk_ids=ids, topk_weights=weights
@@ -310,6 +318,7 @@ def _assert_block_matches(*, experts, x, ids, weights):
     routed = ((ids >= 0) & (weights != 0)).any(dim=1)
     # A row with no routed pair is exactly zero, not merely small.
     assert bool((got[~routed] == 0).all())
+    _assert_rows_match(got[routed], want[routed])
     if bool(routed.any()):
         g64, w64 = got[routed].double(), want[routed].double()
         # The two products differ by f32 reassociation, which can flip a BF16 rounding
@@ -345,6 +354,23 @@ def test_block_matches_a_float64_reference(experts, rows, pattern, unrouted):
     elif unrouted == "repeat":  # no router does this; both weights must count
         ids[::2, 2] = ids[::2, 0]
     _assert_block_matches(experts=experts, x=x, ids=ids, weights=weights)
+
+
+def test_a_row_with_one_low_weight_local_expert_is_not_lost(experts):
+    # Expert parallelism can leave a row one local expert of a low weight.
+    rows = 64
+    ids, weights = _route(rows, "rand", seed=rows)
+    ids[-1] = torch.tensor([0, -1, -1, -1])
+    weights[-1] = 1 / 256
+    g = torch.Generator().manual_seed(600)
+    x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
+    _assert_block_matches(experts=experts, x=x, ids=ids, weights=weights)
+    # The check that passed above fails when that row's output is lost.
+    want = _reference(experts=experts, x=x, ids=ids, weights=weights)
+    lost = want.clone()
+    lost[-1] = 0
+    with pytest.raises(AssertionError, match="a row is off"):
+        _assert_rows_match(lost, want)
 
 
 # The entry's four launches over buffers that start as NaN, the table as -1;

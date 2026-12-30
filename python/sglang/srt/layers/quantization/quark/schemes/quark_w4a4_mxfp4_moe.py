@@ -1539,6 +1539,12 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows
         )
+        if self._w4a16_experts is not None:
+            # The table can be allocated in the memory saver's weights region: as a
+            # buffer it is restored in place when the weights resume without a backup.
+            layer.register_buffer(
+                "w4a16_sigmoid_table", self._w4a16_experts.sigmoid, persistent=False
+            )
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)

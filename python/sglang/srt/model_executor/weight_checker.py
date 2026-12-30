@@ -71,6 +71,8 @@ _NON_PERSISTENT_BUFFER_PATTERNS = (
     "expert_mask_gpu",
     # MRotaryEmbedding's int64 rotary-lane -> position-axis map
     "axis_map",
+    # f32 sigmoid of every BF16 value, for moe.w4a16_experts_gfx942
+    "w4a16_sigmoid_table",
 )
 
 
