@@ -2,6 +2,7 @@ import json
 import unittest
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -47,25 +48,30 @@ class TestGlm47SchemaTypes(CustomTestCase):
     def test_repeated_key_keeps_first_value_and_next_argument(self):
         """Both modes emit each key once, even if a repeat omits its value."""
         tools = [Tool(type="function", function=Function(name="inspect"))]
-        text = (
-            "<tool_call>inspect"
+        arguments = (
             "<arg_key>city</arg_key><arg_value>London</arg_value>"
             "<arg_key> city </arg_key><arg_value>Tokyo</arg_value>"
             "<arg_key>city</arg_key>"
-            "<arg_key>unit</arg_key><arg_value>C</arg_value></tool_call>"
+            "<arg_key>unit</arg_key><arg_value>C</arg_value>"
         )
-        detector = Glm47MoeDetector()
-        buffered = detector.detect_and_parse(text, tools).calls[0].parameters
-        streamed = "".join(
-            call.parameters
-            for char in text
-            for call in detector.parse_streaming_increment(char, tools).calls
-        )
-        for arguments in (buffered, streamed):
-            self.assertEqual(
-                json.loads(arguments, object_pairs_hook=list),
-                [("city", "London"), ("unit", "C")],
-            )
+        for cls, sep in ((Glm47MoeDetector, ""), (Glm4MoeDetector, "\n")):
+            for raw, expected in (
+                (arguments, [("city", "London"), ("unit", "C")]),
+                ("<arg_key>city</arg_key>", []),
+            ):
+                text = f"<tool_call>inspect{sep}{raw}</tool_call>"
+                detector = cls()
+                buffered = detector.detect_and_parse(text, tools).calls[0].parameters
+                streamed = "".join(
+                    call.parameters
+                    for char in text
+                    for call in detector.parse_streaming_increment(char, tools).calls
+                )
+                for mode, payload in (("buffered", buffered), ("streamed", streamed)):
+                    with self.subTest(parser=cls.__name__, raw=raw, mode=mode):
+                        self.assertEqual(
+                            json.loads(payload, object_pairs_hook=list), expected
+                        )
 
     def test_function_name_followed_by_newline(self):
         """The non-streaming path strips the function name like streaming.

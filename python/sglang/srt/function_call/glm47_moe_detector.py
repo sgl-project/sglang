@@ -1,7 +1,6 @@
 import json
 import logging
 import re
-from enum import Enum
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -15,6 +14,13 @@ from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
     _GetInfoFunc,
+)
+from sglang.srt.function_call.glm_xml import (
+    ARG_PAIR_RE,
+    ARG_VALUE_END_TAG,
+    KEY_START_STATES,
+    StreamState,
+    unique_argument_pairs,
 )
 from sglang.srt.function_call.utils import safe_literal_eval
 
@@ -36,18 +42,6 @@ def _glm47_native_structural_tag_available() -> bool:
         return False
 
 
-class StreamState(str, Enum):
-    """State machine states for XML to JSON streaming conversion."""
-
-    INIT = "INIT"
-    BETWEEN = "BETWEEN"
-    IN_KEY = "IN_KEY"
-    WAITING_VALUE = "WAITING_VALUE"
-    IN_VALUE = "IN_VALUE"
-    SKIP_VALUE = "SKIP_VALUE"
-
-
-_KEY_START_STATES = (StreamState.INIT, StreamState.BETWEEN, StreamState.WAITING_VALUE)
 _UNSET = object()
 
 
@@ -325,10 +319,7 @@ class Glm47MoeDetector(BaseFormatDetector):
         self.func_detail_regex = re.compile(
             r"\A<tool_call>(.*?)(<arg_key>.*?)?</tool_call>", re.DOTALL
         )
-        self.func_arg_regex = re.compile(
-            r"<arg_key>(.*?)</arg_key>(?:\\n|\s)*<arg_value>(.*?)</arg_value>",
-            re.DOTALL,
-        )
+        self.func_arg_regex = ARG_PAIR_RE
         self.current_tool_id = -1
         self.current_tool_name_sent = False
         self._streamed_raw_length = 0
@@ -401,7 +392,7 @@ class Glm47MoeDetector(BaseFormatDetector):
                 func_args = func_detail.group(2) if func_detail.group(2) else ""
                 arguments = {}
                 if func_args:
-                    pairs = self._unique_argument_pairs(func_args)
+                    pairs = unique_argument_pairs(func_args)
                     # Parse arguments using shared method
                     arguments = self._parse_argument_pairs(pairs, func_name, tools)
 
@@ -447,9 +438,8 @@ class Glm47MoeDetector(BaseFormatDetector):
         for char in raw_increment:
             self._xml_tag_buffer += char
 
-            if (
-                self._stream_state in _KEY_START_STATES
-                and self._xml_tag_buffer.endswith("<arg_key>")
+            if self._stream_state in KEY_START_STATES and self._xml_tag_buffer.endswith(
+                "<arg_key>"
             ):
                 if self._stream_state == StreamState.INIT:
                     json_output += "{"
@@ -482,8 +472,8 @@ class Glm47MoeDetector(BaseFormatDetector):
                     )
 
             elif self._stream_state == StreamState.IN_VALUE:
-                if self._xml_tag_buffer.endswith("</arg_value>"):
-                    final_value = self._xml_tag_buffer[:-12]
+                if self._xml_tag_buffer.endswith(ARG_VALUE_END_TAG):
+                    final_value = self._xml_tag_buffer[: -len(ARG_VALUE_END_TAG)]
                     self._current_value += final_value
 
                     value_type = self._cached_value_type or "string"
@@ -514,10 +504,9 @@ class Glm47MoeDetector(BaseFormatDetector):
                     self._value_started = False
                     self._cached_value_type = None
                 else:
-                    closing_tag = "</arg_value>"
                     is_potential_closing = len(self._xml_tag_buffer) <= len(
-                        closing_tag
-                    ) and closing_tag.startswith(self._xml_tag_buffer)
+                        ARG_VALUE_END_TAG
+                    ) and ARG_VALUE_END_TAG.startswith(self._xml_tag_buffer)
 
                     if not is_potential_closing:
                         content = self._xml_tag_buffer
@@ -546,12 +535,13 @@ class Glm47MoeDetector(BaseFormatDetector):
                                 self._xml_tag_buffer = ""
 
             elif self._stream_state == StreamState.SKIP_VALUE:
-                closing_tag = "</arg_value>"
-                if self._xml_tag_buffer.endswith(closing_tag):
+                if self._xml_tag_buffer.endswith(ARG_VALUE_END_TAG):
                     self._xml_tag_buffer = ""
                     self._stream_state = StreamState.BETWEEN
                 else:
-                    self._xml_tag_buffer = self._xml_tag_buffer[-len(closing_tag) :]
+                    self._xml_tag_buffer = self._xml_tag_buffer[
+                        -len(ARG_VALUE_END_TAG) :
+                    ]
 
         return json_output
 
@@ -708,7 +698,7 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         if self._buffer_arguments:
             arguments = self._parse_argument_pairs(
-                self._unique_argument_pairs(func_args_raw), func_name, tools
+                unique_argument_pairs(func_args_raw), func_name, tools
             )
             serialized = json.dumps(arguments, ensure_ascii=False)
             calls.append(
@@ -734,7 +724,7 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         if func_args_raw:
             try:
-                pairs = self._unique_argument_pairs(func_args_raw)
+                pairs = unique_argument_pairs(func_args_raw)
                 if pairs:
                     arguments = self._parse_argument_pairs(pairs, func_name, tools)
                     self.prev_tool_call_arr[self.current_tool_id]["arguments"] = (
@@ -882,18 +872,6 @@ class Glm47MoeDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text=current_text)
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
-
-    def _unique_argument_pairs(self, raw: str) -> List[Tuple[str, str]]:
-        # Streaming cannot retract an earlier value. Keep the first one here too,
-        # before any duplicate discriminator can affect sibling type resolution.
-        pairs = self.func_arg_regex.findall(raw)
-        first = {}
-        for key, value in pairs:
-            # A missing value lets the regex span through the next key.
-            if "</arg_key>" in key:
-                key = key.rsplit("<arg_key>", 1)[-1]
-            first.setdefault(key.strip(), value)
-        return list(first.items())
 
     def _parse_argument_pairs(
         self, pairs: List[Tuple[str, str]], func_name: str, tools: List[Tool]
