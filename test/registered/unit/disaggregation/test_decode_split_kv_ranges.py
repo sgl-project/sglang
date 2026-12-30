@@ -49,6 +49,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import match_kv_cache, release_kv_cache
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -250,10 +251,13 @@ class _SplitKVFixtureMixin:
             enable_hisparse=False,
             tp_worker=SimpleNamespace(is_hybrid_swa=False),
         )
-        pq._uses_swa_tail_prealloc = lambda: False
-        pq._budgets_count_from_zero = lambda: False
-        pq._window_tails = lambda fill_len: {}
-        pq._required_alloc_tokens = lambda fill_len, prefix_len: fill_len - prefix_len
+        pq.preallocator = DecodePreallocator(
+            pq.req_to_token_pool,
+            pq.token_to_kv_pool_allocator,
+            reserve=0,
+            tree_cache=pq.tree_cache,
+            bind_window_tails=False,
+        )
         return pq
 
 
@@ -431,10 +435,13 @@ class TestDisjointKVRangeSplitting(_SplitKVFixtureMixin, CustomTestCase):
             enable_hisparse=False,
             tp_worker=SimpleNamespace(is_hybrid_swa=False),
         )
-        pq._uses_swa_tail_prealloc = lambda: False
-        pq._budgets_count_from_zero = lambda: False
-        pq._window_tails = lambda fill_len: {}
-        pq._required_alloc_tokens = lambda fill_len, prefix_len: fill_len - prefix_len
+        pq.preallocator = DecodePreallocator(
+            pq.req_to_token_pool,
+            pq.token_to_kv_pool_allocator,
+            reserve=0,
+            tree_cache=pq.tree_cache,
+            bind_window_tails=False,
+        )
 
         req = self._make_req(rid="dcp-prealloc", length=512)
         with (
@@ -1026,16 +1033,14 @@ class TestFailedReadIsolation(_SplitKVFixtureMixin, CustomTestCase):
         pq.gloo_group = object()
         pq._publish_destination = MagicMock()
         pq._publish_stream = MagicMock()
+        pq._device_module = MagicMock()
         holding_storage = SimpleNamespace(
             end_receive_hold=MagicMock(), move_epoch=lambda: 0
         )
         pq._storage = lambda: holding_storage
-        with (
-            patch(
-                "sglang.srt.disaggregation.decode.all_reduce_flags",
-                side_effect=lambda flags, group, op: flags,
-            ),
-            patch("torch.cuda.current_stream", return_value=MagicMock()),
+        with patch(
+            "sglang.srt.disaggregation.decode.all_reduce_flags",
+            side_effect=lambda flags, group, op: flags,
         ):
             pq.publish_pending_destinations()
         pq._publish_destination.assert_not_called()

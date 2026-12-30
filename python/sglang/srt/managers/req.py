@@ -77,7 +77,7 @@ from sglang.srt.mem_cache.common import (
     match_kv_cache,
     restore_from_cpu,
 )
-from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
+    from sglang.srt.session.streaming_session import SessionCut
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,7 @@ class ReqLogprob:
     # float32 [rows, k] weights of an input candidate selector's candidates:
     # one row per non-null entry of input_top_logprobs_val.
     input_top_logprobs_weights: Optional[np.ndarray] = None
+    input_logprob_columns: Optional[dict[str, np.ndarray]] = None
     input_token_ids_logprobs_val: Optional[List[List[float]]] = None
     input_token_ids_logprobs_idx: Optional[List[List[int]]] = None
     output_token_logprobs_val: Optional[list] = None
@@ -192,6 +194,14 @@ class ReqKvInfo:
     # sub-pool)) are freed; every window keeps its own cursor, by sub-pool name.
     window_evict_floor: int = 0  # [0, here) never window-evicted (prefill-aware SWA)
     window_evicted_seqlens: dict[str, int] = dataclasses.field(default_factory=dict)
+    # Window rows the request still owns below a window's cursor: the window
+    # behind each interior resume point of an unpublished span.
+    # Per sub-pool, ascending disjoint
+    # half-open [start, end) row positions; they go to the tree with the point
+    # or back to the allocator (`UnifiedRadixCache`), never by the cursor.
+    retained_windows: dict[str, list[tuple[int, int]]] = dataclasses.field(
+        default_factory=dict
+    )
 
     # Host-side KV backup the request holds across a retraction (unified cache).
     retraction_backup: Optional[RetractionBackup] = None
@@ -231,6 +241,13 @@ class ReqKvInfo:
         return self.req_pool_idx is not None
 
     @property
+    def can_reuse_row(self) -> bool:
+        """Attention eviction may leave an empty tail with live recurrent state."""
+        return self.kv_allocated_len > 0 or (
+            self.holds_mamba and not self.mamba_needs_clear
+        )
+
+    @property
     def holds_mamba(self) -> bool:
         return self.mamba_pool_idx is not None
 
@@ -256,9 +273,38 @@ class ReqKvInfo:
         for sub_pool, cursor in self.window_evicted_seqlens.items():
             self.window_evicted_seqlens[sub_pool] = min(cursor, length)
 
+    def retained_window_ranges(self, sub_pool: str) -> list[tuple[int, int]]:
+        return list(self.retained_windows.get(sub_pool, ()))
+
+    def add_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        """Hold [start, end); a range abutting a held one joins it."""
+        ranges = self.retained_windows.setdefault(sub_pool, [])
+        assert all(e <= start or end <= s for s, e in ranges), (
+            f"retained window [{start}, {end}) overlaps {ranges}"
+        )
+        for i, (s, e) in enumerate(ranges):
+            if e == start:
+                start = s
+                ranges.pop(i)
+                break
+        for i, (s, e) in enumerate(ranges):
+            if s == end:
+                end = e
+                ranges.pop(i)
+                break
+        ranges.append((start, end))
+        ranges.sort()
+
+    def drop_retained_window(self, sub_pool: str, start: int, end: int) -> None:
+        self.retained_windows[sub_pool].remove((start, end))
+
     def mark_kv_released(self) -> None:
+        assert not any(self.retained_windows.values()), (
+            f"releasing a row that still owns retained windows {self.retained_windows}"
+        )
         self.kv_allocated_len = 0
         self.window_evicted_seqlens.clear()
+        self.retained_windows.clear()
 
     def set_row_len(self, end: int) -> None:
         """The row holds exactly [0, end), all of it committed."""
@@ -294,14 +340,25 @@ class ReqKvInfo:
         capped at what the row holds."""
         self.kv_committed_len = min(end, self.kv_allocated_len)
 
-    def truncate_committed(self, end: int) -> None:
-        """Committed drops to end if it is past it; nothing else changes."""
-        self.kv_committed_len = min(self.kv_committed_len, end)
+    def for_admission(self) -> ReqKvInfo:
+        """An independent length and window view. Slot ids stay read-only."""
+        return dataclasses.replace(
+            self,
+            window_evicted_seqlens=self.window_evicted_seqlens.copy(),
+            mamba_ping_pong_empty=(
+                None
+                if self.mamba_ping_pong_empty is None
+                else self.mamba_ping_pong_empty.copy()
+            ),
+        )
 
     def truncate(self, end: int) -> None:
         """The row keeps at most [0, end): every length past end drops to it."""
         self.kv_allocated_len = min(self.kv_allocated_len, end)
         self.kv_committed_len = min(self.kv_committed_len, end)
+        assert all(e <= end for r in self.retained_windows.values() for _, e in r), (
+            f"truncating to {end} below retained windows {self.retained_windows}"
+        )
         self.clamp_evicted_seqlens(end)
 
     def protect_prefix(self, length: int) -> None:
@@ -555,6 +612,7 @@ class Req(ReqDllmMixin):
         self.prefix_len: int = 0
         # TODO(ispobock): rename to last_device_node
         self.last_node: Any = None
+        self.session_cut: Optional[SessionCut] = None
         self.last_host_node: Any = None
         self.best_match_node: Any = None
         # Per-component host hit lengths split off from host_hit_length:
@@ -653,6 +711,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_val: Optional[List[torch.Tensor]] = None
         self.temp_input_top_logprobs_idx: Optional[List[int]] = None
         self.temp_input_top_logprobs_weights: Optional[List] = None
+        self.temp_input_logprob_columns: Optional[dict[str, list]] = None
         self.temp_input_token_ids_logprobs_val: Optional[List[float]] = None
         self.temp_input_token_ids_logprobs_idx: Optional[List[int]] = None
 
@@ -801,6 +860,9 @@ class Req(ReqDllmMixin):
 
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
+        # Monotonic seconds, agreed by the attention group, of the first pass that ranked it
+        # under the shortest-prefill-first age caps; None until then.
+        self.prefill_queue_clock: Optional[float] = None
 
     def get_mm_token_counts(self) -> Tuple[int, int, int]:
         """Return per-modality prompt counts, scanning media at most once."""
@@ -855,6 +917,12 @@ class Req(ReqDllmMixin):
 
     def reprefill_action(self) -> RetractionAction:
         if self.eviction_request is not None:
+            return RetractionAction.ABORT
+        from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+
+        if ring_swa_requested():
+            # The ring keeps only the window, so a re-prefill would have to
+            # rebuild it; abort instead of resuming with stale KV.
             return RetractionAction.ABORT
         # Only prompt tokens have embedding rows for replay.
         if self.input_embeds is None:
@@ -1173,6 +1241,7 @@ class Req(ReqDllmMixin):
         tree_cache: Optional[BasePrefixCache] = None,
         *,
         match_mode: PrefixMatchMode = PrefixMatchMode.PREFILL,
+        match_scope: MatchScope | None = None,
     ):
         self._save_grammar_for_retry()
 
@@ -1221,6 +1290,7 @@ class Req(ReqDllmMixin):
                 token_ids_to_match,
                 max_prefix_len=key_limit,
                 match_mode=match_mode,
+                match_scope=match_scope,
             )
             # Starting a new round also resets hints a ranking probe can leave intact.
             self.mamba_branching_seqlen = result.mamba_branching_seqlen
@@ -1778,6 +1848,7 @@ class Req(ReqDllmMixin):
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
+        self.session_cut = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.external_hit_end = None
@@ -1786,10 +1857,13 @@ class Req(ReqDllmMixin):
         self.extend_end = None
         self.is_retracted = True
         self.retracted_stain = True
+        # A retracted request's age caps count from its return, not its first stay.
+        self.prefill_queue_clock = None
         self.input_token_logprobs = None
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None
         self.temp_input_top_logprobs_weights = None
+        self.temp_input_logprob_columns = None
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
@@ -1910,6 +1984,7 @@ class Req(ReqDllmMixin):
             )
         self.bidir_prefix_len = -1
         self.return_logprob = False
+        self.return_sampling_mask = False
         self.logprob_start_len = -1
         # Positions in, and the layout of, the prompt that the one token replaced.
         if self.eviction_request is not None:

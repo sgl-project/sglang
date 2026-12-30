@@ -28,6 +28,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.distributed.parallel_state import (
     get_self_pp_group,
     patch_pipeline_parallel_group,
@@ -58,7 +59,7 @@ from sglang.srt.utils import (
     is_xpu,
     next_power_of_2,
 )
-from sglang.srt.utils.async_probe import maybe_detect_oob
+from sglang.srt.utils.async_probe import maybe_assert_async, maybe_detect_oob
 from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
@@ -347,6 +348,57 @@ def scatter_draft_probs_to_target_vocab(
     # index_copy_ accepts the 1-D vocabulary map directly.
     out.index_copy_(-1, hot_token_id, draft_probs.to(torch.float32))
     return out
+
+
+def draft_probs_need_vocab_scatter(
+    hot_token_id: Optional[torch.Tensor],
+    target_vocab_size: int,
+) -> bool:
+    if hot_token_id is None:
+        return False
+    return (
+        # An identity-prefix map still needs expansion to the target width.
+        hot_token_id.numel() != target_vocab_size
+        or not torch.equal(
+            hot_token_id,
+            torch.arange(target_vocab_size, device=hot_token_id.device),
+        )
+    )
+
+
+def build_verify_draft_probs(
+    draft_probs_list: Optional[List[torch.Tensor]],
+    draft_tokens: torch.Tensor,
+    *,
+    hot_token_id: Optional[torch.Tensor],
+    target_vocab_size: int,
+    need_vocab_scatter: bool,
+) -> Optional[torch.Tensor]:
+    """Stack per-step q and align it with chain slots for verification.
+
+    Row i holds the distribution for chain slot i + 1; the verify kernel reads
+    row ``step - 1`` for slot ``step``. None means the proposal distribution
+    was not collected: rejection sampling is off, or the batch is all-greedy.
+    """
+    if draft_probs_list is None:
+        return None
+    draft_probs = torch.stack(draft_probs_list, dim=1)
+    if not need_vocab_scatter:
+        return draft_probs
+    draft_probs = scatter_draft_probs_to_target_vocab(
+        draft_probs, hot_token_id, target_vocab_size
+    )
+    # Every proposed token must have q > 0. Zero-mass rows are graph filler:
+    # capture warms up on zeroed q, and replay zeroes padded rows.
+    if envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+        proposed_q = draft_probs.gather(-1, draft_tokens.to(torch.int64).unsqueeze(-1))
+        has_mass = draft_probs.sum(-1, keepdim=True) > 0
+        maybe_assert_async(
+            ((proposed_q > 0) | ~has_mass).all(),
+            "draft_forward: q == 0 on a proposed draft token; draft_probs rows "
+            "are misaligned with the chain slots or the d2t scatter is wrong",
+        )
+    return draft_probs
 
 
 # Simulate acceptance length for benchmarking purposes
@@ -904,6 +956,17 @@ def _draft_without_cp(tp_context):
         yield
 
 
+@contextmanager
+def draft_scope(
+    layout: DraftParallelLayout,
+    *,
+    isolate_pp: bool = False,
+):
+    pp_ctx = draft_pp_context() if isolate_pp else contextlib.nullcontext()
+    with pp_ctx, draft_tp_context(layout), draft_model_scope():
+        yield
+
+
 def spec_stage_span(name: str):
     """Profiler span for a coarse speculative-decoding draft stage (``draft`` /
     ``draft_extend``). The target verify forward is covered by the ``step[VERIFY ...]``
@@ -1026,20 +1089,22 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
 
     Clear the extend mask so only the post-verify commit writes a checkpoint.
     """
-    if not get_exec().mamba.enable_mamba_extra_buffer:
+    mamba = get_exec().mamba
+    if not mamba.enable_mamba_extra_buffer:
         return
     # An idle DP rank can run verify with only padding rows and no plan.
-    if not batch.token_to_kv_pool_allocator.state.tracks_decode_state or not batch.reqs:
+    if (
+        not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+        or not batch.reqs
+        or not mamba.enable_mamba_decode_tracking
+    ):
         batch.state_track_metadata = EMPTY_TRACKING
         return
     plan = batch.decode_tracking
     assert plan is not None and len(plan.positions) == len(batch.reqs), (
         "verify requires a tracking plan for the launched rows"
     )
-    if (
-        _VERIFY_TRACK_INDICES is not None
-        and not get_exec().mamba.enable_mamba_extra_buffer_lazy
-    ):
+    if _VERIFY_TRACK_INDICES is not None and not mamba.enable_mamba_extra_buffer_lazy:
         indices = _VERIFY_TRACK_INDICES.resolve(batch)
     else:
         indices = resolve_verify_track_indices(batch, plan.positions)
@@ -1401,7 +1466,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     """eagle/ngram share a stateless free function; dflash keeps stateful
     prep on its draft input -- the dispatcher routes.
     """
-    if batch.spec_algorithm.uses_block_verify():
+    if batch.spec_algorithm.uses_block_verify() or batch.spec_algorithm.is_clover():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():
         from sglang.srt.speculative.uno_info import UnoDraftInput

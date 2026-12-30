@@ -18,6 +18,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -405,9 +406,11 @@ class ParallelLMHeadWithLoRA(BaseLayerWithLoRA):
 
     def forward(self, hidden_states: torch.Tensor):
         def base_fn():
-            return F.linear(
-                hidden_states, self.weight, bias=getattr(self.base_layer, "bias", None)
-            )
+            bias = getattr(self.base_layer, "bias", None)
+            quant_method = getattr(self.base_layer, "quant_method", None)
+            if should_apply_lm_head_quant_method(self.base_layer, quant_method):
+                return quant_method.apply(self.base_layer, hidden_states, bias)
+            return F.linear(hidden_states, self.weight, bias=bias)
 
         if self.lora_active:
             return self.lora_backend.forward_with_base(
@@ -1179,6 +1182,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             from sglang.srt.layers.quantization.modelopt_quant import (
                 ModelOptNvFp4FusedMoEMethod,
             )
+            from sglang.srt.lora.lora_moe_runner_marlin import (
+                check_lora_fits_marlin_width,
+            )
 
             assert isinstance(
                 base_layer.quant_method,
@@ -1188,6 +1194,11 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
                 f"get_marlin_quant_info, got {type(base_layer.quant_method).__name__}"
             )
             self._quant_info = base_layer.quant_method.get_marlin_quant_info(base_layer)
+            check_lora_fits_marlin_width(
+                self._quant_info,
+                intermediate_size=self.intermediate_size_per_partition,
+                is_gated=base_layer.moe_runner_config.is_gated,
+            )
         elif runner_backend.is_triton():
             assert base_layer.quant_method is not None, "Quant method must be set"
             self._quant_info = base_layer.quant_method.get_triton_quant_info(base_layer)
@@ -1397,15 +1408,10 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         if target_module != "down_proj_moe":
             return A
         if isinstance(A, dict):
-            return {
-                eid: self._slice_moe_a(w, tp_rank, target_module)
-                for eid, w in A.items()
-            }
-        return self._slice_moe_a(A, tp_rank, target_module)
+            return {eid: self._slice_moe_a(w, tp_rank) for eid, w in A.items()}
+        return self._slice_moe_a(A, tp_rank)
 
-    def _slice_moe_a(
-        self, A: torch.Tensor, tp_rank: int, target_module: str
-    ) -> torch.Tensor:
+    def _slice_moe_a(self, A: torch.Tensor, tp_rank: int) -> torch.Tensor:
         shard_size = self.intermediate_size_per_partition
         start = tp_rank * shard_size
         end = start + shard_size

@@ -1434,7 +1434,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         request,
                         final_res["text"],
                     ),
-                    tokenizer,
                     output_logprobs=output_logprobs,
                     require_reasoning=require_reasoning,
                     output_ids=final_res.get("output_ids"),
@@ -1661,7 +1660,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         self,
         request: ResponsesRequest,
         final_output: Any,
-        tokenizer: Any,
         output_logprobs: Optional[list] = None,
         *,
         require_reasoning: bool,
@@ -1682,6 +1680,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             seg_fn = getattr(encoding_output, "parse_responses_segments", None)
             if not required_json and seg_fn is not None:
@@ -3179,7 +3178,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 sampling_params,
                 result_generator,
                 model_name,
-                tokenizer,
                 request_metadata,
                 created_time,
                 require_reasoning=require_reasoning,
@@ -3221,7 +3219,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         sampling_params: Any,
         result_generator: AsyncIterator[Any],
         model_name: str,
-        tokenizer: Any,
         request_metadata: RequestResponseMetadata,
         created_time: Optional[int] = None,
         *,
@@ -3293,6 +3290,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             if encoding_output is not None
             else None
@@ -4590,7 +4588,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             self._settle_response_template_stop(
                 text, state.finish_reason, turn_request, text
             ),
-            tokenizer,
             output_logprobs=None,
             require_reasoning=processed_messages.require_reasoning,
             output_ids=final_res.get("output_ids"),
