@@ -98,7 +98,6 @@ configure_environment() {
     # Keep in sync with the python-version matrix in _pr-test-rust-ext-build.yml.
     CI_PYTHON_VER="3.12"
 
-    REUSE_IMAGE=0
     if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ] && ephemeral_image_matches; then
         REUSE_IMAGE=1
     else
@@ -1210,6 +1209,7 @@ main() {
     if [ "${SGLANG_CI_EPHEMERAL:-0}" = 1 ]; then
         source "${SCRIPT_DIR}/ci_install_ephemeral.sh"
     fi
+    REUSE_IMAGE=0
     detect_host
     configure_environment "$@"
     if [ "$REUSE_IMAGE" = 1 ]; then
