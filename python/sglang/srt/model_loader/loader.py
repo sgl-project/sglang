@@ -2117,6 +2117,10 @@ class ShardedStateLoader(BaseModelLoader):
         self._load_sharded_state_files(
             model, model_config, local_model_path, model._sharded_padded_weights
         )
+        for module in model.modules():
+            # Muse Spark expert placement: the shards put every expert back into its first slot.
+            if getattr(module, "slot_experts", None) is not None:
+                module.slot_experts = None
 
     @staticmethod
     def _copy_padded_shard(

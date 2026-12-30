@@ -463,6 +463,10 @@ _GFX942_EXPERT_PLACEMENT = (
     envs.SGLANG_ROCM_MUSE_GFX942_EXPERT_PLACEMENT.get()
     and envs.SGLANG_ROCM_MUSE_PREFILL_SP.get()
 )
+_PLACEMENT_WEIGHT_ERROR = (
+    "SGLANG_ROCM_MUSE_GFX942_EXPERT_PLACEMENT moves experts out of checkpoint order, so direct weight "
+    "updates and weight export are not supported. Other weight updates are."
+)
 # Decode: the attention output's norm-gate can run inside tlx.ops.paged_attention_decode's reduce.
 _TLX_PAGED_DECODE_NORM_GATE = envs.SGLANG_USE_TLX_PAGED_DECODE.get()
 if _TLX_PAGED_DECODE_NORM_GATE:
@@ -1177,6 +1181,8 @@ class MuseSpark1xMoE(nn.Module):
         self.register_buffer("expert_load_verify", None, persistent=False)
         # gfx942 placement: the finalize counts this rank's experts in every batch outside SP prefill.
         self.counts_local_load = False
+        # gfx942 placement: the checkpoint id of the expert in each slot (all ranks); None in checkpoint order.
+        self.slot_experts: list[int] | None = None
         # [num_experts, hidden] contiguous copy of the FP32 router weight for router_gemm_tlx, made after loading.
         self.register_buffer("router_weight_ek", None, persistent=False)
         self.pre_expert_proj = (
@@ -2441,10 +2447,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             return False  # BF16 experts of an excluded layer
         if suffix == "_input_scale":
             return True
-        if loaded_weight.shape[0] == self.config.num_local_experts:
-            parallel = get_parallel()
-            local = loaded_weight.shape[0] // parallel.moe_ep_size
-            loaded_weight = loaded_weight.narrow(0, parallel.moe_ep_rank * local, local)
+        loaded_weight = self._local_expert_stack(name, loaded_weight)
         key = (prefix, proj)
         pieces = self._nvfp4_pending.setdefault(key, {})
         pieces["weight" if suffix is None else suffix.lstrip("_")] = (
@@ -2509,17 +2512,36 @@ class MuseSparkTextForCausalLM(nn.Module):
             weight.data[expert].copy_(q_weight)
             scale.data[expert].copy_(q_scale.to(scale.dtype))
 
+    def _slot_experts(self, name: str) -> list[int] | None:
+        """``MuseSpark1xMoE.slot_experts`` of the layer that checkpoint weight ``name`` belongs to."""
+        match = re.search(r"\.layers\.(\d+)\.mlp\.", name)
+        if match is None:
+            return None
+        return getattr(self.model.layers[int(match.group(1))].mlp, "slot_experts", None)
+
+    def _local_expert_stack(
+        self, name: str, loaded_weight: torch.Tensor
+    ) -> torch.Tensor:
+        """This rank's experts of a per-expert stack, in slot order. A stack already cut to one rank is kept."""
+        order = self._slot_experts(name)
+        if loaded_weight.shape[0] != self.config.num_local_experts:
+            if order is not None:
+                raise RuntimeError(
+                    f"{name} holds {loaded_weight.shape[0]} experts. The expert placement moved experts "
+                    "between ranks, so an update needs the stack of all experts."
+                )
+            return loaded_weight
+        parallel = get_parallel()
+        local = loaded_weight.shape[0] // parallel.moe_ep_size
+        start = parallel.moe_ep_rank * local
+        if order is None:
+            return loaded_weight.narrow(0, start, local)
+        return loaded_weight[order[start : start + local]]
+
     def _copy_expert_stack(
         self, param: torch.Tensor, loaded_weight: torch.Tensor, name: str
     ) -> None:
-        if param.shape == loaded_weight.shape:
-            param.data.copy_(loaded_weight)
-            return
-        parallel = get_parallel()
-        if loaded_weight.shape[0] == self.config.num_local_experts:
-            local = loaded_weight.shape[0] // parallel.moe_ep_size
-            start = parallel.moe_ep_rank * local
-            loaded_weight = loaded_weight.narrow(0, start, local)
+        loaded_weight = self._local_expert_stack(name, loaded_weight)
         if param.shape != loaded_weight.shape:
             raise RuntimeError(
                 f"Expert weight shape mismatch for {name}: "
@@ -2547,9 +2569,11 @@ class MuseSparkTextForCausalLM(nn.Module):
         parallel = get_parallel()
         local_count = self.config.num_local_experts // parallel.moe_ep_size
         start = parallel.moe_ep_rank * local_count
-        if not start <= expert_id < start + local_count:
+        order = self._slot_experts(name)
+        slot = expert_id if order is None else order.index(expert_id)
+        if not start <= slot < start + local_count:
             return True
-        local_id = expert_id - start
+        local_id = slot - start
         is_w13 = projection in ("gate_proj", "up_proj")
         param_name = f"{prefix}.{'w13' if is_w13 else 'w2'}_{suffix}"
         param = params.get(param_name)
@@ -2660,6 +2684,10 @@ class MuseSparkTextForCausalLM(nn.Module):
                 )
             if "router.weight" in name and param.shape != loaded_weight.shape:
                 loaded_weight = loaded_weight.t().contiguous()
+            if name.endswith((".mlp.router.weight", ".mlp.expert_bias")):
+                order = self._slot_experts(name)
+                if order is not None:
+                    loaded_weight = loaded_weight[..., order]
             if ".experts.w" in name:
                 self._copy_expert_stack(param, loaded_weight, name)
             else:
@@ -2768,6 +2796,9 @@ class MuseSparkTextForCausalLM(nn.Module):
                 moe.counts_local_load = True
             if placed:
                 self.expert_placement = ExpertPlacement(placed, local_rows=True)
+                # Neither path goes through load_weights, which knows where the experts are.
+                self._direct_weight_update_error = _PLACEMENT_WEIGHT_ERROR
+                self._weight_export_error = _PLACEMENT_WEIGHT_ERROR
                 logger.info(
                     "Muse MXFP4 experts: gfx942 expert placement on (%d layers)",
                     len(placed),

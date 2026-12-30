@@ -2259,6 +2259,14 @@ class ModelRunner:
         # reset after its previous request's last forward.
         self._reset_new_request_rows()
 
+        placement = (
+            None
+            if self.is_draft_worker
+            else getattr(self.model, "expert_placement", None)
+        )
+        if placement is not None:
+            placement.on_forward_start()
+
         # Try msprob debugger
         if self.msprobe_debugger is not None:
             rank_id = self.gpu_id if get_parallel().dp_size > 1 else None
@@ -2311,10 +2319,7 @@ class ModelRunner:
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
-        if (
-            not self.is_draft_worker
-            and (placement := getattr(self.model, "expert_placement", None)) is not None
-        ):
+        if placement is not None:
             placement.on_forward_end(forward_batch)
 
         if (

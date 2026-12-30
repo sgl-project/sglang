@@ -28,6 +28,8 @@ outside SP prefill (decode, verify, short prefill) adds its routed rows to ``exp
 kernel, each rank its own experts, and after ``MIN_VERIFY_ROWS`` of them comes the joint re-placement, whether or not
 an SP prefill ran. The prefill counts follow their experts from the first placement to the second. The padding rows of
 a captured graph are counted too, so batches smaller than their graph weigh the padding token's experts higher.
+Counting starts with the first served forward. ``MuseSpark1xMoE.slot_experts`` keeps the checkpoint id of the expert
+in every slot, which the weight loader needs to write an online update to the slots the experts moved to.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     VERIFY_SP_MIN_ROWS,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import triton_load_watch
 
 logger = logging.getLogger(__name__)
 
@@ -250,8 +253,21 @@ class ExpertPlacement:
         # verify_blocks: the prefill rows per slot, kept here once the layers stop counting them
         self._prefill = [m.expert_load for m in self.moes]
 
+    def on_forward_start(self) -> None:
+        """gfx942: right before the first served forward, drop the dummy rows counted so far (graph capture, the
+        post-capture probes, a re-capture after a weight reload). That forward's own rows count."""
+        if (
+            self.local_rows
+            and not self.started
+            and triton_load_watch.is_serving_started()
+        ):
+            self.started = True
+            self._zero_counts()
+
     def on_forward_end(self, forward_batch: ForwardBatch) -> None:
         if self.done:
+            return
+        if self.local_rows and not self.started:
             return
         if not self.started:
             # Graph capture and the server warmup ran the counters on dummy rows.
@@ -427,6 +443,8 @@ class ExpertPlacement:
                 _renumber_router(moe, src)
                 if self.local_rows:
                     prefill.copy_(prefill[torch.tensor(src, device=prefill.device)])
+                    order = moe.slot_experts or range(len(src))
+                    moe.slot_experts = [order[s] for s in src]
         if self.local_rows:
             self.verify_rows = self.verify_steps = 0
             for moe in self.moes:
