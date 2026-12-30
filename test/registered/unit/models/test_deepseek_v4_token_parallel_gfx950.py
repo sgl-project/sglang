@@ -436,6 +436,11 @@ class TestLocalExpertsPlacement(unittest.TestCase):
             shared_expert_fusion=True,
             mega_mhc_prefill=True,
             moe_quant_once=False,
+            dspark_spec=False,
+            dspark_switch=False,
+            unified_kv=False,
+            bf16_kv_source=False,
+            gluon_runner=False,
         )
         launch.update(changes)
         tp_size = WORLD
@@ -462,11 +467,22 @@ class TestLocalExpertsPlacement(unittest.TestCase):
         moe.get_moe_a2a_backend = lambda: SimpleNamespace(
             is_none=lambda: launch["a2a_none"]
         )
+        moe_utils = ModuleType("sglang.srt.layers.moe.utils")
+        moe_utils.get_moe_runner_backend = lambda: SimpleNamespace(
+            is_gluon=lambda: launch["gluon_runner"]
+        )
+        kv_gate = ModuleType("sglang.srt.layers.attention.dsv4.unified_kv_gate")
+        kv_gate.is_unified_kv_triton = lambda: launch["unified_kv"]
+        memory_pool = ModuleType("sglang.srt.mem_cache.deepseek_v4_memory_pool")
+        memory_pool.is_dspark_spec = lambda: launch["dspark_spec"]
         utils = ModuleType("sglang.srt.utils")
         utils.is_hip = utils.is_gfx95_supported = lambda: launch["gfx950"]
         modules = {
             "sglang.srt.runtime_context": runtime_context,
             "sglang.srt.layers.moe": moe,
+            "sglang.srt.layers.moe.utils": moe_utils,
+            "sglang.srt.layers.attention.dsv4.unified_kv_gate": kv_gate,
+            "sglang.srt.mem_cache.deepseek_v4_memory_pool": memory_pool,
             "sglang.srt.utils": utils,
         }
         config = SimpleNamespace(
@@ -476,8 +492,12 @@ class TestLocalExpertsPlacement(unittest.TestCase):
             mock.patch.dict(sys.modules, modules),
             envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.override(launch["prefill"]),
             envs.SGLANG_DSV4_TOKEN_PARALLEL_LOCAL_MOE_LAYERS.override(num_local),
+            envs.SGLANG_DSV4_TOKEN_PARALLEL_DSPARK.override(launch["dspark_switch"]),
             envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(launch["mega_mhc_prefill"]),
             envs.SGLANG_OPT_MOE_QUANT_ONCE.override(launch["moe_quant_once"]),
+            envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.override(
+                launch["bf16_kv_source"]
+            ),
         ):
             return tp.keeps_local_experts(config, layer_id)
 
@@ -488,6 +508,8 @@ class TestLocalExpertsPlacement(unittest.TestCase):
         self.assertTrue(self._keeps(5, num_local=6))
         self.assertFalse(self._keeps(6, num_local=6))
         self.assertFalse(self._keeps(0, num_local=0))
+        # DSpark capture is fine once its own switch is on
+        self.assertTrue(self._keeps(0, dspark_spec=True, dspark_switch=True))
 
     def test_no_copy_for_a_launch_that_always_falls_back(self):
         refusals = [
@@ -503,6 +525,10 @@ class TestLocalExpertsPlacement(unittest.TestCase):
             dict(shared_expert_fusion=False),
             dict(mega_mhc_prefill=False),
             dict(moe_quant_once=True),
+            dict(dspark_spec=True),
+            dict(unified_kv=True),
+            dict(bf16_kv_source=True),
+            dict(gluon_runner=True),
         ]
         for refusal in refusals:
             with self.subTest(refusal=refusal):

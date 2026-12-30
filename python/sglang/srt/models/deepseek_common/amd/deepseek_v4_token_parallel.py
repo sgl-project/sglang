@@ -578,39 +578,73 @@ def local_experts_refusal(config) -> Optional[str]:
     is built: a copy costs a layer's experts per rank, so none is built for a launch
     whose every prefill would fall back."""
     from sglang.srt.environ import envs
-    from sglang.srt.layers.moe import get_moe_a2a_backend
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import is_dspark_spec
     from sglang.srt.runtime_context import get_exec, get_parallel
-    from sglang.srt.utils import is_gfx95_supported, is_hip
 
     if not envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
         return "needs SGLANG_DSV4_TOKEN_PARALLEL_PREFILL=1"
+    reason = _layout_refusal(config.model_type)
+    if reason is not None:
+        return reason
+    par = get_parallel()
+    # Under expert parallelism a rank's module holds only its slice of the experts.
+    if par.moe_tp_size < 2 or par.moe_ep_size != 1:
+        return "needs tensor-parallel experts (no expert parallelism)"
+    if par.pp_group.world_size != 1:
+        return "pipeline parallel"
+    exec_config = get_exec()
+    if not exec_config.features.enable_decoder_swa_bounded_replay:
+        return "needs decoder SWA bounded replay (--enable-decoder-swa-bounded-replay)"
+    if not exec_config.moe.enforce_shared_experts_fusion:
+        return "shared expert not fused (--enforce-shared-experts-fusion)"
+    return _launch_refusal(
+        captures_dspark=is_dspark_spec(),
+        dspark_enabled=envs.SGLANG_DSV4_TOKEN_PARALLEL_DSPARK.get(),
+    )
+
+
+def _layout_refusal(model_type: str) -> Optional[str]:
+    """The hardware and parallel layout token-parallel prefill needs; one list for
+    the static check of a built model and for the decision to build local experts."""
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.utils import is_gfx95_supported, is_hip
+
     if not (is_hip() and is_gfx95_supported()):
         return "needs ROCm gfx950"
-    if config.model_type not in _MODEL_TYPES:
-        return f"model_type {config.model_type}"
+    if model_type not in _MODEL_TYPES:
+        return f"model_type {model_type}"
     par = get_parallel()
+    if par.tp_size < 2:
+        return "tp 1"
     if (
         par.attn_tp_size != par.tp_size
         or par.attn_dp_size != 1
         or par.attn_cp_size != 1
     ):
         return "DP / CP attention"
-    # Under expert parallelism a rank's module holds only its slice of the experts.
-    if par.moe_tp_size < 2 or par.moe_ep_size != 1:
-        return "needs tensor-parallel experts (no expert parallelism)"
-    if par.pp_group.world_size != 1:
-        return "pipeline parallel"
     if not get_moe_a2a_backend().is_none():
         return "a2a MoE"
-    exec_config = get_exec()
-    if not exec_config.features.enable_decoder_swa_bounded_replay:
-        return "needs decoder SWA bounded replay (--enable-decoder-swa-bounded-replay)"
-    if not exec_config.moe.enforce_shared_experts_fusion:
-        return "shared expert not fused (--enforce-shared-experts-fusion)"
+    return None
+
+
+def _launch_refusal(*, captures_dspark: bool, dspark_enabled: bool) -> Optional[str]:
+    """Switches fixed at launch under which every prefill falls back; one list for
+    the forward check and for the decision to build local experts."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
+    from sglang.srt.layers.moe.utils import get_moe_runner_backend
+
+    if captures_dspark and not dspark_enabled:
+        return "DSpark capture without SGLANG_DSV4_TOKEN_PARALLEL_DSPARK"
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return "needs Mega-mHC prefill (SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1)"
+    if is_unified_kv_triton() or envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
+        return "unified / bf16-source KV store"
     if envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
         return "SGLANG_OPT_MOE_QUANT_ONCE (the MoE takes a pre-quantized bf16 input)"
+    if get_moe_runner_backend().is_gluon():
+        return "Gluon MoE runner"
     return None
 
 
@@ -629,25 +663,9 @@ def _static_ineligible(model) -> Optional[str]:
 
 
 def _static_check(model) -> Optional[str]:
-    from sglang.srt.layers.moe import get_moe_a2a_backend
-    from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.utils import is_gfx95_supported, is_hip
-
-    if not (is_hip() and is_gfx95_supported()):
-        return "needs ROCm gfx950"
-    if model.config.model_type not in _MODEL_TYPES:
-        return f"model_type {model.config.model_type}"
-    par = get_parallel()
-    if par.tp_size < 2:
-        return "tp 1"
-    if (
-        par.attn_tp_size != par.tp_size
-        or par.attn_dp_size != 1
-        or par.attn_cp_size != 1
-    ):
-        return "DP / CP attention"
-    if not get_moe_a2a_backend().is_none():
-        return "a2a MoE"
+    reason = _layout_refusal(model.config.model_type)
+    if reason is not None:
+        return reason
     if not model.hc_pre_from_prev_sublayer:
         return "needs the hc_pre_from_prev layer loop"
     if model.late_layer_start is None or not model.tail_writes_source_kv:
@@ -698,9 +716,7 @@ def _dynamic_ineligible(
     capture_dspark,
     config: TokenParallelConfig,
 ) -> Optional[str]:
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
-    from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
     from sglang.srt.layers.cp.utils import is_cp_active
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -729,26 +745,19 @@ def _dynamic_ineligible(
         return "no eager decoder SWA tail"
     if tail.pad_rows or tail.cp_metadata is not None:
         return "CP tail"
-    if capture_dspark and not config.dspark:
-        return "DSpark capture without SGLANG_DSV4_TOKEN_PARALLEL_DSPARK"
     if _hip.fused_boundary_this_step(forward_batch):
         return "fused HIP boundary step (needs SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1)"
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
-        return "needs Mega-mHC prefill"
-    if is_unified_kv_triton() or envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE.get():
-        return "unified / bf16-source KV store"
-    if envs.SGLANG_OPT_MOE_QUANT_ONCE.get():
-        return "SGLANG_OPT_MOE_QUANT_ONCE (the MoE takes a pre-quantized bf16 input)"
+    reason = _launch_refusal(
+        captures_dspark=capture_dspark, dspark_enabled=config.dspark
+    )
+    if reason is not None:
+        return reason
     if forward_batch.extend_seq_lens_cpu is None or forward_batch.seq_lens_cpu is None:
         return "no CPU lengths"
     if forward_batch.encoder_swa_replay:
         return "encoder SWA replay"
     if forward_batch.contains_image_inputs():
         return "image inputs (vision top-k)"
-    from sglang.srt.layers.moe.utils import get_moe_runner_backend
-
-    if get_moe_runner_backend().is_gluon():
-        return "Gluon MoE runner"
     from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
         DeepseekV4HipRadixBackend,
     )
