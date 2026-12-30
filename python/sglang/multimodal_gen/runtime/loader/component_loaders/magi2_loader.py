@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import math
 import os
@@ -58,6 +57,7 @@ from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors im
     checkpoint_metadata_check,
     open_for_read,
     page_cache_is_hot,
+    pread_into,
     read_safetensors_header,
     round_up,
 )
@@ -712,19 +712,7 @@ def _pread_exact(
     path: str | None = None,
     is_direct: bool = False,
 ) -> None:
-    got = 0
-    while got < min_bytes:
-        try:
-            n = os.preadv(fd, [view[got:req_bytes]], offset + got)
-        except OSError as exc:
-            if not is_direct or exc.errno != errno.EINVAL or path is None:
-                raise
-            break
-        if n <= 0:
-            raise OSError(f"short read at byte {offset + got}: got {got} < {min_bytes}")
-        got += n
-        if is_direct and got % DIRECT_IO_ALIGN:
-            break
+    got = pread_into(fd, view[:req_bytes], offset, min_bytes, is_direct=is_direct)
     if got < min_bytes:
         # O_DIRECT EINVAL or an unaligned short read. Finish via buffered I/O.
         if path is None:

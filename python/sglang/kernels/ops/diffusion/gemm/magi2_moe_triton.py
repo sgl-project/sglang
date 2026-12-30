@@ -2159,6 +2159,7 @@ def magi2_moe_bf16_ranked(
     t_local=0,
     id_offset=0,
     gptq_heads=0,
+    prefetched=False,
 ):
     """Routed experts for ids that ``magi2_route_tokens(..., with_ranks=True)``
     already histogrammed: one scan gives the block offsets and one scatter writes
@@ -2242,7 +2243,11 @@ def magi2_moe_bf16_ranked(
     small = []
     if base:
         # Leave room for prefetched experts on memory-constrained SM120 cards.
-        streaming = gptq_heads in (4, 8) and cuda_device_capability(a.device) == (12, 0)
+        streaming = (
+            prefetched
+            and gptq_heads in (4, 8)
+            and cuda_device_capability(a.device) == (12, 0)
+        )
         scratch_bytes = (512 << 20) if streaming else (2 << 30)
         chunk = scratch_bytes // (w13.size(1) * eff_bm) * eff_bm
         # On Hopper the grouped down GEMM already matches cuBLAS at every count.

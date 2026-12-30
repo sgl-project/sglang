@@ -20,16 +20,19 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.distributed import get_replica_group
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
     DIRECT_IO_ALIGN,
     open_for_read,
     page_cache_is_hot,
+    pread_into,
     round_up,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows,
 )
+from sglang.multimodal_gen.runtime.utils.device_errors import FatalDistributedForward
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -550,7 +553,14 @@ def acquire_experts(experts):
         return None, None, None
     if take_head is not None:
         return None, None, functools.partial(take_head, experts)
-    ready, packed = pending.pop((experts, 0)).result()
+    upload = pending.pop((experts, 0))
+    try:
+        ready, packed = upload.result()
+    except Exception as exc:
+        # Peers have gathered their tokens and may already be waiting in scatter.
+        if dist.is_initialized() and get_replica_group().world_size > 1:
+            raise FatalDistributedForward("MAGI-2 expert upload failed") from exc
+        raise
     torch.cuda.current_stream().wait_event(ready)
     return packed, submit, None
 
@@ -609,26 +619,36 @@ class ExpertPrefetch:
                     size = min(self._chunk, gpu.nbytes - offset)
                     buf = self._staging[i]
                     host = buf[:size]
-                    if file is None:
-                        part = cpu.view(torch.uint8).view(-1)[
-                            start + offset : start + offset + size
-                        ]
-                        np.copyto(host.numpy(), part.numpy(), casting="no")
-                    elif file in self._direct:
+                    if file in self._direct:
                         pos = start + offset
                         pad = pos % DIRECT_IO_ALIGN
                         shift = -buf.data_ptr() % DIRECT_IO_ALIGN
                         aligned = buf[
                             shift : shift + round_up(pad + size, DIRECT_IO_ALIGN)
                         ]
-                        n = os.preadv(file.fileno(), [aligned.numpy()], pos - pad)
+                        n = pread_into(
+                            file.fileno(),
+                            memoryview(aligned.numpy()),
+                            pos - pad,
+                            pad + size,
+                            is_direct=True,
+                        )
                         if n < pad + size:
-                            raise OSError(f"Short direct read at byte {pos}")
-                        host = aligned[pad : pad + size]
-                    elif file.readinto(host.numpy()) != size:
+                            # Use the original mapping even if the path was replaced.
+                            if os.fstat(file.fileno()).st_size < pos + size:
+                                raise OSError(f"Truncated expert shard at byte {pos}")
+                            del self._expert_files[cpu]
+                            file = None
+                        else:
+                            host = aligned[pad : pad + size]
+                    elif file is not None and file.readinto(host.numpy()) != size:
                         raise OSError(
                             f"Short read in {file.name} at byte {start + offset}"
                         )
+                    if file is None:
+                        begin = head * gpu.nbytes + offset
+                        part = cpu.view(torch.uint8).view(-1)[begin : begin + size]
+                        np.copyto(host.numpy(), part.numpy(), casting="no")
                     target[offset : offset + size].copy_(host, non_blocking=True)
                     self._inflight[i].record(stream)
             return stream.record_event(), dst
@@ -1255,6 +1275,7 @@ class Magi2MultiHeadExperts(nn.Module):
                 exact_small=exact_small,
                 id_offset=0 if (head_major or not is_rocm) else first,
                 gptq_heads=heads if self._gptq_int4 is not None else 0,
+                prefetched=packed is not None,
             )
             if (
                 head_out.data_ptr() != out_head.data_ptr()
