@@ -253,7 +253,8 @@ def run_mega_gate(
         out=out,
     )
     if out is not None and not in_buffer:
-        # AscendOps still needs the views for dispatch. IDs are already physical.
+        # Direct slots change storage only. When Top-K leaves weights normalized,
+        # the provider binds shared_routed_post_scale in configure_layer().
         return MegaGateRouting(
             weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
         )

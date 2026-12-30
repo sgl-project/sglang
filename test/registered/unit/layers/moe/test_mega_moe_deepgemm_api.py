@@ -397,6 +397,27 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             torch.tensor([[0.5 * scale] * 2] * 3 + [[0.0, 0.0]]),
                         )
 
+    def test_npu_direct_slots_preserve_routed_scaling(self):
+        hidden = torch.ones((2, 256), dtype=torch.bfloat16)
+        slots = (torch.empty(2, 2, dtype=torch.int64), torch.empty(2, 2))
+        provider = SimpleNamespace(route_slots=lambda draft, rows: slots)
+        for fused in (False, True):
+            moe = self._mega_gate_moe(fused)
+            moe.experts.dispatcher = SimpleNamespace(fused_experts=provider)
+            moe.experts.is_draft = False
+            with (
+                self._mega_gate_env(),
+                patch.object(mega_gate_runtime, "is_npu", return_value=True),
+                patch.object(moe.topk, "routing_inputs", return_value=(None, None)),
+            ):
+                routing = mega_gate_runtime.run_mega_gate(moe, hidden, None)
+            self.assertEqual(routing.topk_weights.data_ptr(), slots[1].data_ptr())
+            # The provider binds the remaining scale at layer setup. Direct
+            # writes must not request CUDA in-buffer scaling a second time.
+            expected = 2.0 if fused else 1.0
+            torch.testing.assert_close(slots[1].sum(1), torch.full((2,), expected))
+            self.assertEqual(routing.routed_scaling_factor, 2.0 / expected)
+
     def test_mega_gate_row_masks_rebuilt_inside_graph_capture(self):
         # The decoder replay tail captures after eager warm-ups in the same forward.
         bound = torch.tensor([3], dtype=torch.int32)
