@@ -429,7 +429,7 @@ def test_qwen38_fp8_indexer(runtime_context):
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     if not is_npu_arch35():
-        pytest.skip("FP8 QSA requires Ascend A5")
+        pytest.skip("FP8 QSA requires an A5 NPU")
 
     from sglang.srt.hardware_backend.npu.attention.qsa import (
         NPUQSAIndexerMetadata,

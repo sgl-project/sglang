@@ -103,16 +103,14 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
             if not is_npu_arch35():
-                raise ValueError(
-                    "--qsa-indexer-dtype fp8_e4m3 requires Ascend A5 on NPU"
-                )
+                raise ValueError("--qsa-indexer-dtype fp8_e4m3 requires an A5 NPU")
         elif not (
             platform.is_cuda
             and (platform.is_sm90 or platform.is_sm100 or platform.is_sm120)
         ):
             raise ValueError(
                 "--qsa-indexer-dtype fp8_e4m3 requires a CUDA SM90/SM100/SM120 GPU "
-                "or Ascend A5"
+                "or an A5 NPU"
             )
         if profile is None:
             raise ValueError(

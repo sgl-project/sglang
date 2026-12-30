@@ -352,7 +352,7 @@ class Model(msgspec.Struct):
             help=(
                 "Storage dtype of the compressed QSA indexer cache and index query "
                 '(Qwen4-Exp). "fp8_e4m3" stores them as plain e4m3 and scores blocks '
-                "with FP8 on CUDA SM90+ or Ascend A5. The main KV cache "
+                "with FP8 on CUDA SM90+ or A5 NPUs. The main KV cache "
                 "is unaffected."
             ),
             choices=["auto", "bfloat16", "fp8_e4m3"],
