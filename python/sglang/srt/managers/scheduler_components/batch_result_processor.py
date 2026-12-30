@@ -293,8 +293,8 @@ class SchedulerBatchResultProcessor:
     decode_offload_manager: Optional[DecodeKVCacheOffloadManager]
     metrics_collector: SchedulerMetricsCollector
     metrics_reporter: SchedulerMetricsReporter
-    draft_worker: BaseTpWorker
-    model_worker: BaseTpWorker
+    tp_worker: BaseTpWorker
+    spec_worker: Optional[BaseSpecWorker]
     logprob_result_processor: SchedulerLogprobResultProcessor
     output_streamer: SchedulerOutputStreamer
     beam_coordinator: BeamCoordinator
@@ -1155,11 +1155,12 @@ class SchedulerBatchResultProcessor:
         result.num_cap_tokens = sum(cap_lens) if cap_lens else 0
 
         # Feed the adaptive controller now that accept_lens is on CPU,
-        # instead of doing a synchronous GPU→CPU copy in the worker hot path.
+        # instead of doing a synchronous GPU->CPU copy in the worker hot path.
         # BaseSpecWorker provides a no-op default for non-adaptive workers.
-        self.model_worker.on_verify_complete_cpu(
-            result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
-        )
+        if self.spec_worker is not None:
+            self.spec_worker.on_verify_complete_cpu(
+                result.num_correct_drafts_per_req_cpu, batch_size=len(batch.reqs)
+            )
 
         for i, req in enumerate(batch.reqs):
             if not still_in_batch_rows[i]:
@@ -1856,9 +1857,9 @@ class SchedulerBatchResultProcessor:
         if status == SamplingMaskStatus.OVERFLOW:
             return FINISH_ABORT(
                 "Sampling support exceeds --sampling-mask-max-tokens="
-                f"{get_exec().features.sampling_mask_max_tokens}, commonly because "
-                "of cutoff ties. Lower top_k to leave more headroom or increase "
-                "the server limit.",
+                f"{get_exec().features.sampling_mask_max_tokens}. Lower top_p or "
+                "top_k to narrow the support, or increase the server limit. "
+                "Finite top_k can still overflow on cutoff ties.",
                 HTTPStatus.BAD_REQUEST,
                 "BadRequestError",
             )
@@ -1882,9 +1883,7 @@ class SchedulerBatchResultProcessor:
 
     def _prepare_kv_cache_release(self, req: Req) -> None:
         # Only workers that keep KV outside the pool (MLX) define the hook.
-        prepare_release = getattr(
-            self.model_worker, "prepare_for_kv_cache_release", None
-        )
+        prepare_release = getattr(self.tp_worker, "prepare_for_kv_cache_release", None)
         if callable(prepare_release):
             prepare_release(req)
 
@@ -1951,8 +1950,8 @@ class SchedulerBatchResultProcessor:
         if finished:
             # isinstance narrowing: create_worker may also return plain
             # TpModelWorker-based drafts, which carry no spec-worker hooks.
-            if isinstance(self.draft_worker, BaseSpecWorker):
-                self.draft_worker.note_request_finished(
+            if isinstance(self.spec_worker, BaseSpecWorker):
+                self.spec_worker.note_request_finished(
                     rid=req.rid,
                     natural_stop=isinstance(req.finished_reason, FINISH_MATCHED_TOKEN),
                 )

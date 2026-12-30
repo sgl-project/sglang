@@ -17,6 +17,7 @@ from sglang.srt.function_call.kimik3_format import (
     RESPONSE_OPEN,
     THINK_CLOSE,
     THINK_OPEN,
+    TOOLS_CLOSE,
     TOOLS_OPEN,
     partial_suffix_len,
     strip_partial_marker_suffix,
@@ -606,7 +607,35 @@ class Step5Detector(BaseReasoningFormatDetector):
         return super()._parse_streaming_increment_impl(new_text)
 
 
-class Qwen3Detector(BaseReasoningFormatDetector):
+class _ThinkToolCallDetector(BaseReasoningFormatDetector):
+    """In these formats a tool call ends thinking for the rest of this turn."""
+
+    _tool_start_tail = ""
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        # A first opener after the tool boundary belongs to the call. It
+        # cannot retroactively turn the answer before the call into reasoning.
+        if not self._in_reasoning:
+            opener = text.find(self.think_start_token)
+            if opener > 0 and 0 <= self._find_tool_start(text) < opener:
+                return StreamingParseResult(normal_text=text)
+        return super()._detect_and_parse_impl(text)
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # A template-opened block has no generated <think>. Once the call
+        # starts, a literal opener in an argument must stay in the call.
+        if self.tool_start_token and not self.stripped_think_start:
+            # The base buffer can already have emitted a partial tool marker
+            # alongside the end of reasoning. Keep a bounded lookbehind.
+            pending = self._tool_start_tail + new_text
+            self._tool_start_tail = pending[1 - len(self.tool_start_token) :]
+            tool = self._find_tool_start(pending)
+            if tool != -1 and self.think_start_token not in pending[:tool]:
+                self.stripped_think_start = True
+        return super()._parse_streaming_increment_impl(new_text)
+
+
+class Qwen3Detector(_ThinkToolCallDetector):
     """
     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
     Assumes reasoning format:
@@ -972,6 +1001,15 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._streamed_reasoning: list[str] = []
         self.replayed_reasoning_chars = 0
         self._discard_delayed_think_close = False
+        # Matches every channel marker stripped by `strip_partial_marker_suffix`.
+        self._holdback_markers = [
+            self.think_end_token,
+            self.tool_start_token,
+            TOOLS_CLOSE,
+            RESPONSE_OPEN,
+            RESPONSE_CLOSE,
+            MESSAGE_CLOSE,
+        ]
 
     def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
         return ((TOOLS_OPEN, False), (RESPONSE_OPEN, True))
@@ -1123,15 +1161,11 @@ class KimiK3Detector(BaseReasoningFormatDetector):
 
             if not self.stream_reasoning:
                 return StreamingParseResult()
-            markers = [
-                self.think_end_token,
-                self.tool_start_token,
-                RESPONSE_OPEN,
-                RESPONSE_CLOSE,
-                MESSAGE_CLOSE,
-            ]
-            if not self.stripped_think_start:
-                markers.append(self.think_start_token)
+            markers = (
+                self._holdback_markers
+                if self.stripped_think_start
+                else [*self._holdback_markers, self.think_start_token]
+            )
             holdback = partial_suffix_len(buf, markers)
             emit = buf[: len(buf) - holdback] if holdback else buf
             emit = strip_partial_marker_suffix(emit)
@@ -1142,24 +1176,30 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=self._drain_content())
 
     def finish(self) -> StreamingParseResult:
+        if not self._tools_passthrough:
+            self._buffer = strip_partial_marker_suffix(self._buffer)
         streamed_chars = sum(map(len, self._streamed_reasoning))
         self._streamed_reasoning.clear()
-        if not self._force_nonempty_content:
-            return super().finish()
         text, self._stream_text = self._stream_text, ""
-        if self._in_reasoning and self._is_skipped_think_answer(text):
+        if (
+            self._force_nonempty_content
+            and self._in_reasoning
+            and self._is_skipped_think_answer(text)
+        ):
             # _in_reasoning means no channel decision happened mid-stream, so the
             # answer went out as reasoning; without this gate the re-emit duplicates
             # answers already streamed as content (RESPONSE_OPEN / force_reasoning=False).
             self._buffer = ""
             self.replayed_reasoning_chars = streamed_chars
             return StreamingParseResult(normal_text=self._clean_content(text))
-        if self._in_reasoning and not self.stream_reasoning and self._buffer:
-            # super().finish() would emit this buffer as content under
-            # force_nonempty_content — the leak the flag exists to prevent.
-            buffer, self._buffer = self._buffer, ""
+        buffer, self._buffer = self._buffer, ""
+        if not buffer:
+            return StreamingParseResult()
+        if self._in_reasoning:
+            if not self.stripped_think_start:
+                buffer = self._strip_leading_think_start(buffer)
             return StreamingParseResult(reasoning_text=buffer)
-        return StreamingParseResult()
+        return StreamingParseResult(normal_text=buffer)
 
     def _drain_content(self) -> str:
         buf = self._buffer
@@ -1196,10 +1236,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             self._tools_passthrough = True
             return head + tail
 
-        markers = [RESPONSE_OPEN, RESPONSE_CLOSE, MESSAGE_CLOSE, TOOLS_OPEN]
-        if self._discard_delayed_think_close:
-            markers.append(self.think_end_token)
-        holdback = partial_suffix_len(buf, markers)
+        holdback = partial_suffix_len(buf, self._holdback_markers)
         emit = buf[: len(buf) - holdback] if holdback else buf
         self._buffer = buf[len(emit) :]
         for marker in (RESPONSE_OPEN, RESPONSE_CLOSE, MESSAGE_CLOSE):
@@ -1209,7 +1246,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         return emit
 
 
-class Glm45Detector(BaseReasoningFormatDetector):
+class Glm45Detector(_ThinkToolCallDetector):
     """
     Detector for GLM-4.5 models.
     Assumes reasoning format:
@@ -1237,6 +1274,7 @@ class Glm45Detector(BaseReasoningFormatDetector):
             "<eop>",
             "<|user|>",
             "<|endoftext|>",
+            "<|observation|>",
         ]
         super().__init__(
             "<think>",
@@ -1402,7 +1440,7 @@ class MiniMaxAppendThinkDetector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=self.think_start_token + text)
 
 
-class Nemotron3Detector(BaseReasoningFormatDetector):
+class Nemotron3Detector(_ThinkToolCallDetector):
     """
     Detector for Nemotron3 model.
     Uses the same reasoning format as DeepSeek-R1: (<think>)*(.*)</think>
