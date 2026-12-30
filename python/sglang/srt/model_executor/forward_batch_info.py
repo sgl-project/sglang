@@ -35,6 +35,7 @@ from math import lcm
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     ClassVar,
     Dict,
     List,
@@ -690,6 +691,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # True for synthetic capture batches; init_new snapshots real request ranges.
     # Running decode rows do not complete a prefill.
     contains_last_prefill_chunk: bool = True
+    on_kv_source_ready: Optional[Callable[[int], None]] = None
     # Per-request completion of an extend (including resumed/retracted prompts).
     # None for decode and synthetic capture batches. Running decode requests in
     # a mixed batch also end at a prediction boundary.
@@ -1232,6 +1234,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
             rids=[req.rid for req in batch.reqs],
+            on_kv_source_ready=batch.on_kv_source_ready,
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
                 batch.reqs[0].kv.kv_committed_len if len(batch.reqs) == 1 else None

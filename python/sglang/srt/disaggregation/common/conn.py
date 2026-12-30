@@ -3404,6 +3404,8 @@ class CommonKVSender(BaseKVSender):
         num_kv_tokens: Optional[int] = None,
         indices_event: Optional[object] = None,
         send_aux: bool = True,
+        *,
+        kv_entries: Optional[frozenset[int]] = None,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
@@ -3428,6 +3430,8 @@ class CommonKVSender(BaseKVSender):
         extra_kwargs = (
             {"speculative_zero_prefix": True} if self._speculative_zero_prefix else {}
         )
+        if kv_entries is not None:
+            extra_kwargs["kv_entries"] = kv_entries
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,

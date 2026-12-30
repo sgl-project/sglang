@@ -68,6 +68,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
+    SourcePageRuns,
     TransferKVChunk,
     bind_thread_to_device,
     contiguous_runs,
@@ -1539,6 +1540,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        kv_entries: frozenset[int] | None = None,
+        source_page_runs: SourcePageRuns | None = None,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -1555,6 +1558,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Scattered pages yield one run per page, so list grouping causes GC churn.
         def units_for(index_slice: slice) -> tuple:
             def to_units(src_indices, dst_indices) -> npt.NDArray[np.uint64]:
+                if (
+                    source_page_runs is not None
+                    and self.max_transfer_batch_indices <= 0
+                ):
+                    # Source layers reuse the page map, but peers can have distinct destinations.
+                    key = (
+                        src_indices.dtype,
+                        src_indices.tobytes(),
+                        dst_indices.dtype,
+                        dst_indices.tobytes(),
+                    )
+                    units = source_page_runs.get(key)
+                    if units is None:
+                        units = contiguous_units(src_indices, dst_indices)
+                        source_page_runs[key] = units
+                    return units
                 runs = contiguous_runs(src_indices, dst_indices)
                 return np.stack(runs, axis=1).astype(np.uint64)
 
@@ -1606,6 +1625,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         if layers_params is None:
             return -1
+        if kv_entries is not None:
+            layers_params = [p for p in layers_params if p[0] in kv_entries]
+            if not layers_params:
+                return 0
         # A negative page id would wrap to a huge uint64 offset.
         for dst_indices in (dst_data_indices, dst_device_data_indices):
             if (
@@ -1841,6 +1864,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_indices: npt.NDArray[np.int32],
         executor: concurrent.futures.ThreadPoolExecutor,
         dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        kv_entries: frozenset[int] | None = None,
+        source_page_runs: SourcePageRuns | None = None,
     ):
         layout = peer.layout
         num_dst_kv_entries = len(peer.keys.kv)
@@ -1906,6 +1931,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_device_entries=dst_device_entries,
                 src_keys=self._local_keys.kv[:num_target],
                 dst_keys=peer.keys.kv,
+                kv_entries=kv_entries,
+                source_page_runs=source_page_runs,
             )
         if ret != 0 or not draft_copies:
             return ret
@@ -3699,6 +3726,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 reqs_to_be_processed = list(
                     self.transfer_infos.get(kv_chunk.room, {}).items()
                 )
+                # A cancelled room may be reused while a source waits on its producer.
+                if (
+                    kv_chunk.kv_entries is not None
+                    and (self._send_records or {}).get(kv_chunk.room)
+                    is not kv_chunk.send_record
+                ):
+                    reqs_to_be_processed = []
                 polls = []
                 dst_ranks_infos = []
                 # When staging transfer is not yet ready (watermark/allocation pending),
@@ -3789,6 +3823,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or skip_kv
                         ):
                             ret = 0
+                        elif kv_chunk.kv_entries is not None:
+                            ret = 0
+                            if kv_chunk.kv_entries:
+                                ret = self.send_kvcache(
+                                    peer,
+                                    kv_chunk.prefill_kv_indices,
+                                    chunked_dst_kv_indice,
+                                    executor,
+                                    kv_entries=kv_chunk.kv_entries,
+                                    source_page_runs=kv_chunk.source_page_runs,
+                                )
                         elif is_dcp_transfer:
                             pack_buffer = (
                                 self._dcp_pack_buffers[worker_index]
@@ -4331,6 +4376,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         indices_event: Optional[object] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
         speculative_zero_prefix: bool = False,
+        kv_entries: frozenset[int] | None = None,
+        source_page_runs: SourcePageRuns | None = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
         # Only a non-last PP stage can leave the last chunk's aux to another stage.
@@ -4364,6 +4411,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             wait_event=wait_event,
             indices_event=indices_event,
             speculative_zero_prefix=speculative_zero_prefix,
+            kv_entries=kv_entries,
+            source_page_runs=source_page_runs,
         )
         if self._hold_until_transfer_info(kv_chunk):
             return
@@ -4377,6 +4426,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         kv_chunk.send_record = self.send_record(bootstrap_room)
         self._queue_transfer_chunk(kv_chunk)
         self.note_send_enqueued(bootstrap_room)
+        return True
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
         if self.enable_room_queue_sharding:
@@ -4581,6 +4631,55 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+    _remaining_kv_entries: frozenset[int] | None = None
+    _source_page_runs: SourcePageRuns | None = None
+
+    def can_send_sources(self, pages: torch.Tensor) -> bool:
+        if (
+            self.curr_idx
+            or not len(pages)
+            or len(pages) != self.num_kv_indices
+            or self.kv_mgr.request_status.get(self.bootstrap_room)
+            != KVPoll.WaitingForInput
+        ):
+            return False
+        peers = tuple(self.kv_mgr.transfer_infos.get(self.bootstrap_room, {}).items())
+        return bool(peers) and all(
+            not peer.requires_dcp_relayout
+            and peer.layout.attn_tp_size == self.kv_mgr.attn_tp_size
+            and info.dst_device_kv_indices is None
+            for peer, info in peers
+        )
+
+    def send_source(
+        self,
+        pages: torch.Tensor,
+        indices_event: torch.cuda.Event,
+        wait_event: torch.cuda.Event,
+        entries: frozenset[int],
+    ) -> None:
+        # A source owns buffers across all pages. Only the normal last send advances
+        # the page cursor and publishes state and completion on this room's queue.
+        remaining = self._remaining_kv_entries
+        if remaining is None:
+            remaining = frozenset(range(len(self.kv_mgr.kv_args.kv_data_ptrs)))
+            # Only the room's transfer worker reads and fills this request-local map.
+            self._source_page_runs = {}
+        selected = remaining & entries
+        if selected and self.kv_mgr.add_transfer_request(
+            self.bootstrap_room,
+            pages,
+            slice(0, len(pages)),
+            is_last_chunk=False,
+            wait_event=wait_event,
+            indices_event=indices_event,
+            trace_ctx=self.trace_ctx.copy_for_thread(),
+            kv_entries=selected,
+            source_page_runs=self._source_page_runs,
+        ):
+            self._remaining_kv_entries = remaining - selected
+            if self._transfer_start_time is None:
+                self._transfer_start_time = time.perf_counter()
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
@@ -4597,6 +4696,7 @@ class MooncakeKVSender(CommonKVSender):
             num_kv_tokens=num_kv_tokens,
             indices_event=indices_event,
             send_aux=send_aux,
+            kv_entries=self._remaining_kv_entries,
         )
 
 

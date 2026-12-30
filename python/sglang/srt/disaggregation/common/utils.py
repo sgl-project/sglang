@@ -13,6 +13,8 @@ from sglang.srt.observability.trace import (
     TraceReqContext,
 )
 
+SourcePageRuns = dict[tuple[np.dtype, bytes, np.dtype, bytes], npt.NDArray[np.uint64]]
+
 
 @dataclasses.dataclass
 class TransferKVChunk:
@@ -41,6 +43,9 @@ class TransferKVChunk:
     # Built before transfer info arrived assuming decode_prefix_len == 0;
     # dropped if decode later reports a non-zero cached prefix.
     speculative_zero_prefix: bool = False
+    # None selects every registered KV buffer. An empty set leaves only state and aux.
+    kv_entries: Optional[frozenset[int]] = None
+    source_page_runs: Optional[SourcePageRuns] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:

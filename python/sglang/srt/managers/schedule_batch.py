@@ -41,7 +41,7 @@ import sys
 from array import array
 from functools import lru_cache
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -437,6 +437,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     chunked_req: Optional[Req] = None
     chunked_req_next_prompt_token: Optional[int] = None
     contains_last_prefill_chunk: bool = True
+    on_kv_source_ready: Optional[Callable[[int], None]] = None
     # Carries an external-linker load verdict around the PP ring.
     pp_linker_load: bool = False
 

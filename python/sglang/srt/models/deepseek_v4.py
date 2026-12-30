@@ -4055,6 +4055,8 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 hidden_states, positions, forward_batch, quantized
             )
             hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        if forward_batch.on_kv_source_ready is not None:
+            forward_batch.on_kv_source_ready(self.layer_id)
         hidden_states = self.ffn_boundary.prepare(
             hidden_states, forward_batch, read_context=call
         )
@@ -4616,6 +4618,9 @@ class DeepseekV4Model(nn.Module):
                             positions=positions,
                             forward_batch=forward_batch,
                         )
+                        # A replayed tail bypasses the decoder layer's Python hook.
+                        if forward_batch.on_kv_source_ready is not None:
+                            forward_batch.on_kv_source_ready(i)
                 # Decode reaches back at most SWA_WINDOW positions.
                 if tail_in_graph:
                     # Eager break: re-run at replay so the backend swaps onto the

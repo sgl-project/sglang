@@ -116,8 +116,9 @@ from sglang.srt.mem_cache.common import (
     release_kv_cache,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.observability.scheduler_stage_metrics import (
@@ -129,13 +130,14 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
+    get_exec,
     get_memory,
     get_parallel,
     get_schedule,
     get_spec,
 )
 from sglang.srt.sampling.watermarking.runtime import pd_watermark_policy
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cuda, is_npu
 from sglang.srt.utils.device import async_d2h
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
 
@@ -528,7 +530,43 @@ def _send_page_indices(
     return async_d2h(pages), pages
 
 
-def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> None:
+def _source_send_hook(
+    batch: ScheduleBatch, source_entries: dict[int, frozenset[int]]
+) -> Callable[[int], None] | None:
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVSender
+
+    sends = []
+    for req in batch.reqs:
+        sender = req.disagg_kv_sender
+        indices = req.disagg_send_prefetch
+        if (
+            isinstance(sender, MooncakeKVSender)
+            and indices is not None
+            and not req.pending_bootstrap
+            and req.prefix_len == indices.start == indices.decode_prefix_len == 0
+            and req.extend_end == indices.end
+            and sender.can_send_sources(indices.pages)
+        ):
+            sends.append((sender, indices.pages, indices.event))
+    if not sends:
+        return None
+    pending = source_entries.copy()
+
+    def on_ready(layer_id: int) -> None:
+        entries = pending.pop(layer_id, None)
+        if not entries or torch.cuda.is_current_stream_capturing():
+            return
+        ready = torch.cuda.Event()
+        ready.record()
+        for sender, pages, copied in sends:
+            sender.send_source(pages, copied, ready, entries)
+
+    return on_ready
+
+
+def _prefetch_last_send_indices(
+    scheduler: Scheduler, batch: ScheduleBatch, source_entries=None
+) -> None:
     """Queue the host copies of the indices each request's last send takes
     before the forward that ends its input launches. Queued at the send, after
     the next forward's launch, they wait behind that forward's work on the
@@ -556,6 +594,8 @@ def _prefetch_last_send_indices(scheduler: Scheduler, batch: ScheduleBatch) -> N
         req.disagg_send_prefetch = _SendPrefetch(
             start, end, req.disagg_decode_prefix_len, pages, ledger, state, event
         )
+    if source_entries:
+        batch.on_kv_source_ready = _source_send_hook(batch, source_entries)
 
 
 def _drop_send_prefetch(req: Req) -> None:
@@ -731,9 +771,13 @@ class PrefillBootstrapQueue:
                     "supported by Mooncake."
                 )
         self.kv_manager = self._init_kv_manager()
-        kv_storage_of(
+        storage = kv_storage_of(
             self.scheduler.req_to_token_pool, self.scheduler.token_to_kv_pool_allocator
-        ).set_network_waiter(_send_waiter(self.scheduler))
+        )
+        storage.set_network_waiter(_send_waiter(self.scheduler))
+        self.scheduler.disagg_prefill_kv_source_entries = self._kv_source_entries(
+            storage
+        )
         self.kv_checksum_signature = 0
         if get_disagg().disaggregation_enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
@@ -743,6 +787,42 @@ class PrefillBootstrapQueue:
             )
         else:
             self.scheduler.kv_checksum_computer = None
+
+    def _kv_source_entries(self, storage) -> dict[int, frozenset[int]]:
+        pool = self.token_to_kv_pool
+        if not (
+            envs.SGLANG_DISAGGREGATION_ENABLE_DSV41_EARLY_KV.get()
+            and self.transfer_backend == TransferBackend.MOONCAKE
+            and is_cuda()
+            and isinstance(pool, DeepSeekV4TokenToKVPool)
+            and pool.kv_source_layers
+            and isinstance(storage, StaticKVStorage)
+            and self.scheduler.disable_radix_cache
+            and self.pp_size == self.kv_manager.attn_cp_size == 1
+            and self.kv_manager.kv_shard_size == 1
+            and not self.kv_manager.enable_staging
+            and self.draft_token_to_kv_pool is None
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not defers_decode_allocation()
+        ):
+            return {}
+
+        # Match registered buffers to their writers. The wire is grouped by ratio,
+        # not decoder layer, and index-K has its own stride per full page.
+        owners = {
+            buf.data_ptr(): layer
+            for region in pool.get_device_pool_infos()
+            if region.indices_from_pool == PoolName.KV
+            for layer, buf in zip(
+                region.layer_ids, region.buffer_info.buffers, strict=True
+            )
+        }
+        entries = {}
+        for i, ptr in enumerate(self.kv_manager.kv_args.kv_data_ptrs):
+            layer = owners.get(ptr)
+            if layer in pool.kv_source_layers:
+                entries.setdefault(layer, set()).add(i)
+        return {layer: frozenset(group) for layer, group in entries.items()}
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
@@ -1165,6 +1245,7 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_on: bool = False
     # Counters are created only when the PP prefill loop enables early send.
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
+    disagg_prefill_kv_source_entries: dict[int, frozenset[int]] | None = None
     # Set when --disaggregation-enable-kv-checksum is on.
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
@@ -1458,6 +1539,8 @@ class SchedulerDisaggregationPrefillMixin:
             if batch:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
+                elif sources := self.disagg_prefill_kv_source_entries:
+                    _prefetch_last_send_indices(self, batch, sources)
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
             else:
@@ -1631,7 +1714,9 @@ class SchedulerDisaggregationPrefillMixin:
                 if batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
-                    _prefetch_last_send_indices(self, batch)
+                    _prefetch_last_send_indices(
+                        self, batch, self.disagg_prefill_kv_source_entries
+                    )
                     batch_result = self.run_batch(batch)
                     if self._war_barrier_is_coarse():
                         # Defer a whole-forward barrier past result processing: it and
