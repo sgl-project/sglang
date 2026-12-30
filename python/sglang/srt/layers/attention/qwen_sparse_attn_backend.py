@@ -372,16 +372,6 @@ def _resolve_gfx950_sparse_attention():
     return launch_gluon_qsa_sparse_attention_gfx950
 
 
-def _gfx950_attention_supported(q, k_buffer, v_buffer) -> bool:
-    return (
-        q.is_cuda
-        and q.dtype == torch.bfloat16
-        and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
-        and k_buffer.dim() == 3
-        and q.shape[1] % k_buffer.shape[1] == 0
-    )
-
-
 class QwenSparseAttnMetadata(msgspec.Struct, frozen=True):
     """Per-forward metadata consumed by core sparse attention."""
 
@@ -2863,26 +2853,27 @@ class QwenSparseAttnBackend(AttentionBackend):
                 batch_invariant=is_batch_invariant_mode_enabled(),
             )
             return output.reshape(q.shape[0], -1)
+        row_req_pool_indices = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
+        )
         gfx950_attention = _resolve_gfx950_sparse_attention()
-        if gfx950_attention is not None and _gfx950_attention_supported(
-            q, k_buffer, v_buffer
+        if (
+            gfx950_attention is not None
+            and kv_scales is None
+            and k_buffer.dtype == torch.float8_e4m3fn
         ):
-            row_requests = metadata.row_req_pool_indices
-            if row_requests is None:
-                row_requests = forward_batch.req_pool_indices
+            logger.info_once("QSA sparse decode runs on the gfx950 Gluon kernel")
             output = gfx950_attention(
                 q.contiguous(),
                 k_buffer,
                 v_buffer,
                 topk_indices,
                 self.req_to_token_pool.req_to_token,
-                row_requests,
+                row_req_pool_indices,
                 metadata.sequence_lengths,
                 scale=layer.scaling,
-                max_seqlen_q=1,
-                metadata_capacity_rows=None,
-                k_scale=1.0,
-                v_scale=1.0,
             )
             return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
@@ -2918,11 +2909,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
-        row_req_pool_indices = (
-            metadata.row_req_pool_indices
-            if metadata.row_req_pool_indices is not None
-            else forward_batch.req_pool_indices
-        )
         if is_hip():
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),

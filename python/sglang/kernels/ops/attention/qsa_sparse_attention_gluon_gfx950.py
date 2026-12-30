@@ -33,9 +33,7 @@ Each 16-token tile needs three dependent reads: positions, KV slots, K/V rows.
 They run three, two and one tiles ahead of the compute, so no read waits for
 another one. A tile then passes through LDS into the MFMA operand layouts (K as
 is, V transposed). Small batches split the positions over workgroups and merge
-the partial softmax states in a
-companion kernel. See the "gfx950 QSA sparse attention" section of
-``ops/README.md``.
+the partial softmax states in a companion kernel.
 """
 
 from __future__ import annotations
@@ -44,6 +42,8 @@ import torch
 import triton
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
+
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 # Triton before 3.9 only has the private _reinterpret.
 if not hasattr(gl.shared_memory_descriptor, "reinterpret"):
@@ -57,10 +57,8 @@ _LOG2E = 1.4426950408889634
 _GFX950_CU_COUNT = 256
 # Selected tokens per tile.
 _BLOCK_N = 16
-# Split target: four workgroups per CU. VGPRs keep eight of these one-wave
-# workgroups resident, but splitting further
-# measured slower: the merge costs more than the extra gathers in
-# flight gain. (Measured with the earlier slot compaction.)
+# Split target: four workgroups per CU. VGPRs hold eight, but more splits measured
+# slower: the merge costs more than the extra gathers in flight gain.
 _RESIDENT_WORKGROUPS = 4 * _GFX950_CU_COUNT
 _MAX_SPLITS = 32
 
@@ -179,7 +177,7 @@ def _attend_tile(
     m_i,
     l_i,
     acc,
-    qk_scale,
+    scale_log2,
     k_smem,
     v_smem,
     qk_mma: gl.constexpr,
@@ -189,16 +187,13 @@ def _attend_tile(
     v_layout: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
-    IS_FP8: gl.constexpr,
 ):
     # LDS holds the tile's slot-major K and V rows. K is read in the MFMA
     # B-operand layout (head_dim contiguous per lane), V transposed.
-    keys = k_smem.permute([1, 0]).load(k_layout)
-    if IS_FP8:
-        keys = keys.to(q_op.dtype)
+    keys = k_smem.permute([1, 0]).load(k_layout).to(q_op.dtype)
     scores = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, qk_mma)
     scores = cdna4.mfma(q_op, keys, scores)
-    scores = gl.where(s_valid[None, :], scores * qk_scale, float("-inf"))
+    scores = gl.where(s_valid[None, :], scores * scale_log2, float("-inf"))
     m_new = gl.maximum(m_i, gl.max(scores, axis=1))
     # Heads without a valid slot so far keep m = -inf; avoid -inf - -inf.
     m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
@@ -207,9 +202,7 @@ def _attend_tile(
     l_i = l_i * alpha + gl.sum(p, axis=1)
     acc = acc * gl.convert_layout(alpha, gl.SliceLayout(1, pv_mma))[:, None]
     p_op = gl.convert_layout(p.to(q_op.dtype), p_layout)
-    v_op = v_smem.load(v_layout)
-    if IS_FP8:
-        v_op = v_op.to(q_op.dtype)
+    v_op = v_smem.load(v_layout).to(q_op.dtype)
     acc = cdna4.mfma(p_op, v_op, acc)
     return m_new, l_i, acc
 
@@ -251,8 +244,6 @@ def gluon_qsa_sparse_attention_gfx950(
     partial_out,
     partial_lse,
     scale_log2,
-    k_scale,
-    v_scale,
     num_splits,
     stride_q_n,
     stride_q_h,
@@ -278,7 +269,6 @@ def gluon_qsa_sparse_attention_gfx950(
     gl.static_assert(num_warps == 1)
     gl.static_assert(BLOCK_N == 16)
     kv_dtype: gl.constexpr = k_cache.dtype.element_ty
-    IS_FP8: gl.constexpr = kv_dtype.primitive_bitwidth == 8
     # One wave per workgroup: no softmax state or LDS buffer crosses waves,
     # so the compiler's LDS barriers cost nothing.
     qk_mma: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -346,7 +336,6 @@ def gluon_qsa_sparse_attention_gfx950(
     m_i = gl.full([BLOCK_M], float("-inf"), gl.float32, gl.SliceLayout(1, qk_mma))
     l_i = gl.zeros([BLOCK_M], gl.float32, gl.SliceLayout(1, qk_mma))
     acc = gl.zeros([BLOCK_M, VALUE_DIM], gl.float32, pv_mma)
-    qk_scale = scale_log2 * k_scale
 
     pos_0 = _load_positions(row_positions, first, slot_layout, BLOCK_N, WIDTH)
     pos_1 = _load_positions(row_positions, first + 1, slot_layout, BLOCK_N, WIDTH)
@@ -399,7 +388,7 @@ def gluon_qsa_sparse_attention_gfx950(
             m_i,
             l_i,
             acc,
-            qk_scale,
+            scale_log2,
             k_smem,
             v_smem,
             qk_mma,
@@ -409,13 +398,12 @@ def gluon_qsa_sparse_attention_gfx950(
             v_layout,
             BLOCK_M,
             BLOCK_N,
-            IS_FP8,
         )
 
     l_i = gl.convert_layout(l_i, gl.SliceLayout(1, pv_mma))
     m_i = gl.convert_layout(m_i, gl.SliceLayout(1, pv_mma))
     # Heads without any valid slot produce zeros.
-    out = acc * (v_scale / gl.where(l_i > 0, l_i, 1.0))[:, None]
+    out = acc * (1.0 / gl.where(l_i > 0, l_i, 1.0))[:, None]
     o_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, pv_mma))
     o_d = gl.arange(0, VALUE_DIM, layout=gl.SliceLayout(0, pv_mma))
     o_heads = kv_head * GROUP + group_start + o_m
@@ -482,14 +470,6 @@ def gluon_qsa_sparse_attention_merge_gfx950(
     )
 
 
-def _scalar_descale(scale: float | torch.Tensor | None, name: str) -> float:
-    if scale is None:
-        return 1.0
-    if isinstance(scale, torch.Tensor):
-        raise TypeError(f"Gluon QSA sparse attention expects a float {name}")
-    return float(scale)
-
-
 def _num_splits(programs: int, width: int) -> int:
     """Splits per (row, KV head, head block) so small batches fill the GPU.
 
@@ -511,20 +491,13 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     row_lengths: torch.Tensor,
     *,
     scale: float,
-    max_seqlen_q: int,
-    metadata_capacity_rows: int | None,
-    k_scale: float | torch.Tensor | None,
-    v_scale: float | torch.Tensor | None,
 ) -> torch.Tensor:
     """QSA sparse attention on GFX950.
 
     Row ``r`` attends to its ``positions[r]`` in ``[0, row_lengths[r])``; position
-    ``p`` is in KV slot ``slot_table[table_rows[r], p]``. Every row is independent,
-    so ``max_seqlen_q`` does not change the computation, and the kernels keep no
-    metadata workspace sized by ``metadata_capacity_rows``.
+    ``p`` is in KV slot ``slot_table[table_rows[r], p]``.
     """
 
-    del max_seqlen_q, metadata_capacity_rows
     rows, num_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     value_dim = v_cache.shape[-1]
@@ -554,8 +527,6 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     # Workgroups own up to 16 query heads of one KV head's GQA group.
     head_blocks = triton.cdiv(group, 16)
     # Batch-invariant mode must not change the reduction with batch size.
-    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
     num_splits = (
         1
         if is_batch_invariant_mode_enabled()
@@ -587,8 +558,6 @@ def launch_gluon_qsa_sparse_attention_gfx950(
         partial_out,
         partial_lse,
         scale * _LOG2E,
-        _scalar_descale(k_scale, "k_scale"),
-        _scalar_descale(v_scale, "v_scale"),
         num_splits,
         q.stride(0),
         q.stride(1),
