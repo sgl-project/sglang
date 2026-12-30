@@ -28,11 +28,12 @@ from sglang.multimodal_gen.configs.models.decoders.ltx_2_5_diffusion_decoder imp
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     timestep_embedding,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils.media_collectives import gather_values
 
 _is_cuda = current_platform.is_cuda()
 
@@ -909,7 +910,7 @@ def _all_gather_tiles(
     world_size = dist.get_world_size(group=group)
     local_meta = [(i, tuple(t.shape)) for i, t in zip(local_indices, local_tiles)]
     meta: list = [None] * world_size
-    dist.all_gather_object(
+    gather_values(
         meta,
         (local_tiles[0].dtype if local_tiles else None, local_meta),
         group=group,

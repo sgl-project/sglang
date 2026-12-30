@@ -1,9 +1,7 @@
 from array import array
 from unittest import mock
 
-from sglang.srt.managers.schedule_batch import (
-    Req,
-)
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )
@@ -394,7 +392,9 @@ class SWAWindowUnderBigramKeyFixtures:
         return full_indices[:need_size]
 
 
-class UnifiedRadixCacheDecoderSwaBoundedReplayHoldBackFixtures:
+class UnifiedRadixCacheDecoderSwaBoundedReplayHoldBackFixtures(
+    UnifiedRadixCacheFixtures
+):
     def _matched_len(self, cache, tokens) -> int:
         req = Req(
             rid="decoder-swa-bounded-replay",
