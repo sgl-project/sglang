@@ -272,13 +272,6 @@ jobs:
           # is deep enough that step timings record host enqueue, not device time.
           docker exec -e SGLANG_IS_IN_CI=true -e SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1 "${CONTAINER_NAME}" bash -c "source /opt/venv/bin/activate && cd /sglang-checkout/python && python3 sglang/multimodal_gen/test/run_suite.py --suite 1-gpu-xpu ${{ github.event_name == 'schedule' && '--continue-on-error' || '' }}"
 
-      - name: Install checkpoint-engine extra (optional; tests skip if unavailable)
-        # Run even if the scheduled diffusion step failed.
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        continue-on-error: true
-        run: |
-          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache ".[checkpoint-engine]"
-
       - name: Run tests
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         # Old stage-a (30) + stage-b (120) = 150; +20% headroom for --enable-retry.
