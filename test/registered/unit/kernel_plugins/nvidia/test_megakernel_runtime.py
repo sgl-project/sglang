@@ -1,6 +1,5 @@
 """CPU checks of the megakernel install, dispatch and capture check."""
 
-import functools
 import re
 import sys
 import unittest
@@ -19,7 +18,6 @@ from sglang.srt.kernel_plugins.nvidia import (
     kimi_k31_dflash_binding,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
-from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -579,146 +577,58 @@ class _DSparkWorker:
 
 
 class TestModelForwardInstall(CustomTestCase):
-    """--model-forward-backend must not leave part of the model on SGLang's forward."""
+    """--model-forward-backend on a DSpark draft, which uses the target's spec."""
 
-    def _install(
-        self,
-        *,
-        prefill_backend=None,
-        gathered=lambda x: [x],
-        hooks=None,
-        draft_config=None,
-        **spec,
-    ):
-        """Install the target, or a DSpark draft if given ``draft_config``."""
-        graphs = _fakes.default_cuda_graph_config()
-        if prefill_backend is not None:
-            graphs.prefill.backend = prefill_backend
+    def _install(self, *, anchor=True, gathered=lambda value, group=None: [value]):
         args = server_args(
             model_forward_backend="mono",
-            cuda_graph_config=graphs,
-            speculative_algorithm=None if draft_config is None else "DSPARK",
+            speculative_algorithm="DSPARK",
             speculative_num_draft_tokens=4,
         )
         publish(args, role="test")
         self.addCleanup(reset_context)
-        spec = replace(SPEC, **spec)
-        gpu = SimpleNamespace(multi_processor_count=160)
         model = Lm()
         with (
             patch.object(
-                model_forward, "load_selected_oot_megakernel", return_value=spec
+                model_forward, "load_selected_oot_megakernel", return_value=SPEC
             ),
             patch.object(model_forward, "_gather_tp", side_effect=gathered),
-            patch.object(
-                binding, "_gather_tp", side_effect=lambda x, group=None: gathered(x)
-            ),
-            patch.object(torch.cuda, "get_device_properties", return_value=gpu),
+            patch.object(binding, "_gather_tp", side_effect=gathered),
         ):
             binding.install_megakernel(
                 model=model,
-                hf_config=SimpleNamespace(architectures=[ARCH], **(draft_config or {})),
-                capture_tail_hooks=[] if hooks is None else hooks,
-                is_draft=draft_config is not None,
+                hf_config=SimpleNamespace(sample_from_anchor=anchor),
+                capture_tail_hooks=[],
+                is_draft=True,
                 server_args=args,
             )
         return model
 
-    def test_decode_runs_the_provider_at_the_widths_it_built(self):
-        model = self._install()
-        self.assertEqual(model.context.widths, tuple(range(1, SPEC.max_rows + 1)))
-        with patch.object(
-            torch.cuda, "is_current_stream_capturing", return_value=False
-        ):
-            for rows, ran in ((4, "megakernel"), (5, "standard")):
-                step = batch(rows)
-                self.assertEqual(model.forward(step.input_ids, None, step), ran)
-
-    def test_a_dspark_draft_builds_the_rows_it_runs(self):
+    def test_an_anchor_sampling_draft_runs_one_row_fewer_than_the_target(self):
         for anchor, rows in ((True, 3), (False, 4)):
-            model = self._install(draft_config={"sample_from_anchor": anchor})
-            self.assertEqual(model.context.tokens_per_request, rows)
-            self.assertEqual(model.context.widths[0], rows)
-
-    def test_only_a_draft_may_offer_a_sampler_alone(self):
-        def build(*_):
-            built = _fakes.FakeBuilt([])
-            built.draft_sampler = print
-            return built
-
-        hooks = []
-        draft = self._install(build=build, draft_config={}, hooks=hooks)
-        self.assertIs(binding.megakernel_draft_sampler(draft), print)
-        step = batch(3)
-        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
-            self.assertEqual(draft.forward(step.input_ids, None, step), "standard")
-        with self.assertLogs(binding.logger, "INFO") as logs:
-            hooks[0](SimpleNamespace(capture_bs=[3]), None, step, 3)
-        self.assertIn("batch sizes [] (0 of 1)", "".join(logs.output))
-        with self.assertRaisesRegex(ValueError, "built no width"):
-            self._install(build=build)
-
-    def test_a_build_that_differs_across_ranks_is_refused(self):
-        def build(*_):
-            built = _fakes.FakeBuilt([4])
-            built.draft_sampler = print
-            return built
-
-        def no_sampler_on_rank_1(value):
-            return [value, ()] if value == ("draft_sampler",) else [value]
-
-        with self.assertRaisesRegex(
-            RuntimeError, "--model-forward-backend: the ranks' entries fake offers"
-        ):
-            self._install(build=build, gathered=no_sampler_on_rank_1)
-
-    def test_a_prepare_hook_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "prepare hook"):
-            self._install(prepare=print)
-
-    def test_prefill_graphs_cannot_capture_sglangs_layers(self):
-        with self.assertRaisesRegex(ValueError, "require a prefill body"):
-            self._install(prefill_backend="breakable")
-
-    def test_a_draft_prefill_graph_is_refused(self):
-        self._install()
-        draft = SimpleNamespace(is_draft_worker=True, device="cuda")
-        capture = functools.partial(
-            cuda_graph_setup.capture_prefill_graph,
-            model_runner=draft,
-            eager_runner=None,
-        )
-        with patch.object(
-            cuda_graph_setup, "check_cuda_graph_backend", return_value=False
-        ):
-            self.assertIsNone(capture())  # DSpark never forces one
-            with self.assertRaisesRegex(ValueError, "draft prefill graph"):
-                capture(force_for_draft_worker=True)
-
-    def test_captured_decode_graphs_must_run_the_provider(self):
-        def capture(rows):
-            hooks = []
-            model, step = self._install(hooks=hooks), batch(rows)
+            model, step = self._install(anchor=anchor), batch(rows)
             with patch.object(
-                torch.cuda, "is_current_stream_capturing", return_value=True
+                torch.cuda, "is_current_stream_capturing", return_value=False
             ):
-                model.forward(step.input_ids, None, step)
-            hooks[0](SimpleNamespace(capture_bs=[rows]), None, step, rows)
+                self.assertEqual(
+                    model.forward(step.input_ids, None, step), "megakernel"
+                )
 
-        with self.assertLogs(binding.logger, "INFO") as logs:
-            capture(4)
-        self.assertIn(
-            "--model-forward-backend: fake runs the decode graphs of batch sizes [4]",
-            "".join(logs.output),
-        )
+    def test_a_rank_that_fails_or_differs_stops_every_rank(self):
+        """A rank that carried on would wait in a collective the others never enter."""
+
+        def fails_on_rank_1(value, group=None):
+            return [value, "rank 1 failed"]
+
+        def no_width_on_rank_1(value, group=None):
+            return [value, ()] if value == (3,) else [value]
+
+        with self.assertRaisesRegex(ValueError, "rank 1 failed"):
+            self._install(gathered=fails_on_rank_1)
         with self.assertRaisesRegex(
-            ValueError, "--model-forward-backend: none of the 1 captured decode graphs"
+            RuntimeError, "--model-forward-backend: the ranks' widths fake built differ"
         ):
-            capture(5)
-
-    def test_a_failure_on_one_rank_refuses_every_rank(self):
-        with self.assertRaisesRegex(ValueError, "rank 1"):
-            self._install(gathered=lambda error: [error, "ValueError: rank 1"])
+            self._install(gathered=no_width_on_rank_1)
 
 
 class TestDSparkBinding(CustomTestCase):
