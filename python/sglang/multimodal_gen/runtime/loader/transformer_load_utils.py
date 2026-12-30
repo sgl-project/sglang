@@ -9,6 +9,7 @@ are handled here behind a small helper/adapter layer.
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from functools import partial
 from types import SimpleNamespace
@@ -23,15 +24,6 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
     MIXED_PRECISION_FORMATS,
     ONLINE_QUANTIZATIONS,
     QuantizationConfig,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
-    ConvRotInt8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
-    KitchenW4A4Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_config import (
-    KitchenW4A8Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
@@ -82,6 +74,13 @@ logger = init_logger(__name__)
 PostLoadHook = Callable[[nn.Module], None]
 
 _MIXED_SAFETENSORS_RE = re.compile(r".*-mixed(?:-\d+-of-\d+)?\.safetensors$")
+
+
+def _is_loaded_quant_config(obj: object, submod: str, cls_name: str) -> bool:
+    if obj is None:
+        return False
+    mod = sys.modules.get(f"sglang.multimodal_gen.runtime.layers.quantization.{submod}")
+    return mod is not None and isinstance(obj, getattr(mod, cls_name))
 
 
 def _get_quant_config_name(config: Optional[QuantizationConfig]) -> Optional[str]:
@@ -194,23 +193,32 @@ class TransformerQuantLoadSpec:
     def is_convrot_int8(self) -> bool:
         configs = quant_sub_configs(self.quant_config)
         return bool(configs) and all(
-            isinstance(config, ConvRotInt8Config) for config in configs
+            _is_loaded_quant_config(
+                c, "configs.convrot_int8_config", "ConvRotInt8Config"
+            )
+            for c in configs
         )
 
     @property
     def is_serialized_convrot_int8(self) -> bool:
         return (
-            isinstance(self.quant_config, ConvRotInt8Config)
+            _is_loaded_quant_config(
+                self.quant_config, "configs.convrot_int8_config", "ConvRotInt8Config"
+            )
             and self.quant_config.is_checkpoint_int8_serialized
         )
 
     @property
     def is_serialized_kitchen_w4a8(self) -> bool:
-        return isinstance(self.quant_config, KitchenW4A8Config)
+        return _is_loaded_quant_config(
+            self.quant_config, "configs.kitchen_w4a8_config", "KitchenW4A8Config"
+        )
 
     @property
     def is_serialized_kitchen_w4a4(self) -> bool:
-        return isinstance(self.quant_config, KitchenW4A4Config)
+        return _is_loaded_quant_config(
+            self.quant_config, "configs.kitchen_w4a4_config", "KitchenW4A4Config"
+        )
 
     @property
     def uses_comfy_layer_markers(self) -> bool:

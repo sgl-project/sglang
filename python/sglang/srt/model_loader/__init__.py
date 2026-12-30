@@ -4,20 +4,30 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 from torch import nn
-
-from sglang.srt.model_loader.loader import BaseModelLoader, get_model_loader
-from sglang.srt.model_loader.utils import (
-    get_architecture_class_name,
-    get_model_architecture,
-)
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
     from sglang.srt.configs.load_config import LoadConfig
     from sglang.srt.configs.model_config import ModelConfig
+
+_LAZY_EXPORTS = {
+    "BaseModelLoader": "loader",
+    "get_model_loader": "loader",
+    "get_architecture_class_name": "utils",
+    "get_model_architecture": "utils",
+}
+
+
+def __getattr__(name: str):
+    if name not in _LAZY_EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f"{__name__}.{_LAZY_EXPORTS[name]}"), name)
+    globals()[name] = value
+    return value
 
 
 def get_model(
@@ -26,7 +36,10 @@ def get_model(
     load_config: LoadConfig,
     device_config: DeviceConfig,
 ) -> nn.Module:
-    from sglang.srt.model_loader.loader import resolve_model_shared_experts
+    from sglang.srt.model_loader.loader import (
+        get_model_loader,
+        resolve_model_shared_experts,
+    )
     from sglang.srt.runtime_context import get_model as get_model_config
 
     # No runner selects this model's values: bind its layout for the build.

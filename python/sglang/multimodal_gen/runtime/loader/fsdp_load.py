@@ -40,11 +40,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
-    attach_bitsandbytes_4bit_quant_states,
-    build_bitsandbytes_4bit_quant_states,
-    split_bitsandbytes_4bit_state,
-)
 from sglang.multimodal_gen.runtime.loader.checkpoints import (
     rank_local as rank_local_checkpoint,
 )
@@ -476,6 +471,11 @@ def maybe_load_fsdp_model(
         if preprocess_loaded_state_dict is not None:
             weight_iterator = preprocess_loaded_state_dict(weight_iterator)
         if is_bnb_quantized:
+            from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
+                build_bitsandbytes_4bit_quant_states,
+                split_bitsandbytes_4bit_state,
+            )
+
             normal_weights, raw_quant_state = split_bitsandbytes_4bit_state(
                 weight_iterator
             )
@@ -511,6 +511,10 @@ def maybe_load_fsdp_model(
     if host_spill is not None:
         host_spill.log_summary(type(model).__name__)
     if bnb_quant_states:
+        from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
+            attach_bitsandbytes_4bit_quant_states,
+        )
+
         attach_bitsandbytes_4bit_quant_states(
             dict(model.named_parameters()), bnb_quant_states
         )

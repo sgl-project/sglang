@@ -45,7 +45,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # yapf: enable
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
-from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
 from sglang.srt.utils import cpu_has_amx_support, use_intel_amx_backend
 
 logger = init_logger(__name__)
@@ -475,6 +474,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if USE_CPU_AMX:
+            from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
+
             _amx_process_weight_after_loading(layer, ["weight"])
 
     def apply(

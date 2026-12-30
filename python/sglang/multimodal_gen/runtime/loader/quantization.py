@@ -1,6 +1,7 @@
 import json
 import re
 import struct
+import sys
 from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
@@ -18,36 +19,12 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
     QuantizationConfig,
     get_quantization_config,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import ComfyFp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
-    ComfyNvfp4Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
-    ConvRotInt8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
-    KitchenW4A4Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_config import (
-    KitchenW4A8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
-from sglang.srt.layers.quantization.unquant import (
-    UnquantizedEmbeddingMethod as SrtUnquantizedEmbeddingMethod,
-)
-from sglang.srt.layers.quantization.unquant import (
-    UnquantizedLinearMethod as SrtUnquantizedLinearMethod,
-)
-from sglang.srt.layers.vocab_parallel_embedding import (
-    VocabParallelEmbedding as SrtVocabParallelEmbedding,
-)
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
@@ -87,32 +64,39 @@ def process_single_module_weights_after_loading(
         torch.npu.empty_cache()
 
 
+def _loaded_types(*specs: tuple[str, str]) -> tuple[type, ...]:
+    return tuple(
+        c
+        for m, a in specs
+        if (mod := sys.modules.get(m)) and (c := getattr(mod, a, None))
+    )
+
+
 def iter_post_load_modules(model: nn.Module) -> Iterator[tuple[nn.Module, bool]]:
     """Yield supported layers and whether they use an unquantized method."""
+    layer_types = (
+        LinearBase,
+        VocabParallelEmbedding,
+        *_loaded_types(
+            ("sglang.srt.layers.linear", "LinearBase"),
+            ("sglang.srt.layers.vocab_parallel_embedding", "VocabParallelEmbedding"),
+        ),
+    )
+    unquant_types = (
+        UnquantizedLinearMethod,
+        UnquantizedEmbeddingMethod,
+        *_loaded_types(
+            ("sglang.srt.layers.quantization.unquant", "UnquantizedLinearMethod"),
+            ("sglang.srt.layers.quantization.unquant", "UnquantizedEmbeddingMethod"),
+        ),
+    )
     for module in model.modules():
-        if not isinstance(
-            module,
-            (
-                LinearBase,
-                SrtLinearBase,
-                VocabParallelEmbedding,
-                SrtVocabParallelEmbedding,
-            ),
-        ):
+        if not isinstance(module, layer_types):
             continue
         method = module.quant_method
         if method is None:
             continue
-        unquantized = isinstance(
-            method,
-            (
-                UnquantizedLinearMethod,
-                SrtUnquantizedLinearMethod,
-                UnquantizedEmbeddingMethod,
-                SrtUnquantizedEmbeddingMethod,
-            ),
-        )
-        yield module, unquantized
+        yield module, isinstance(method, unquant_types)
 
 
 def process_model_weights_after_loading(
@@ -454,20 +438,50 @@ def resolve_comfy_checkpoint_quantization(
         return None
     formats = sorted({str(marker.get("format")) for marker in layer_markers.values()})
     if formats == ["int8_tensorwise"]:
+        from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
+            ConvRotInt8Config,
+        )
+
         return ConvRotInt8Config(layer_markers=layer_markers)
     if formats == ["asym_w4a8_int8"]:
+        from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_config import (
+            KitchenW4A8Config,
+        )
+
         return KitchenW4A8Config(layer_markers)
     if formats == ["asym_w4a8_int8", "int8_tensorwise"]:
+        from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_config import (
+            KitchenW4A8Config,
+        )
+
         return KitchenW4A8Config(layer_markers)
     if formats == ["convrot_w4a4"]:
+        from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
+            KitchenW4A4Config,
+        )
+
         return KitchenW4A4Config(layer_markers)
     if formats == ["convrot_w4a4", "int8_tensorwise"]:
+        from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
+            KitchenW4A4Config,
+        )
+
         return KitchenW4A4Config(layer_markers)
     if formats == ["float8_e4m3fn"]:
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
+            ComfyFp8Config,
+        )
+
         return ComfyFp8Config(layer_markers)
     if formats in (["nvfp4"], ["int8_tensorwise", "nvfp4"]):
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
+            ComfyNvfp4Config,
+        )
+
         return ComfyNvfp4Config(layer_markers)
     if formats == ["mxfp8"]:
+        from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
+
         return MXFP8Config(
             is_checkpoint_fp8_serialized=True,
             layer_markers=layer_markers,

@@ -9,9 +9,6 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTArc
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
-    ModelOptFp4Config,
-)
 from sglang.multimodal_gen.runtime.loader.quantization import (
     build_nvfp4_config_from_safetensors_list,
     inspect_comfy_quant_markers,
@@ -79,6 +76,10 @@ def resolve_minimax_h3_checkpoint_quantization(
             param_names_mapping,
             reverse_param_names_mapping,
         )
+        from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
+            ModelOptFp4Config,
+        )
+
         if not isinstance(config, ModelOptFp4Config):
             raise ValueError("Could not resolve MiniMax-H3 NVFP4 checkpoint layout")
         config.set_comfy_layer_markers(layer_markers)

@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import gc
 import os
 import re
 from collections.abc import Generator
+from typing import TYPE_CHECKING
 
 import torch
 import transformers
@@ -32,29 +35,8 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import ComfyFp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
-    ComfyNvfp4Config,
-)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
-    ConvRotInt8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
-    KitchenW4A4Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_config import (
-    KitchenW4A8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_config import (
-    QuantoInt8Config,
-    inspect_quanto_int8_checkpoint,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
-from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
-    normalize_quanto_int8_weights,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
@@ -107,14 +89,12 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.srt.layers.linear import LinearBase as SrtLinearBase
-from sglang.srt.layers.quantization.fp8 import Fp8Config as SrtFp8Config
-from sglang.srt.layers.quantization.unquant import (
-    UnquantizedLinearMethod as SrtUnquantizedLinearMethod,
-)
 from sglang.srt.model_loader.checkpoint_quantization import (
     resolve_checkpoint_quant_spec,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.quantization.fp8 import Fp8Config as SrtFp8Config
 
 logger = init_logger(__name__)
 
@@ -219,6 +199,8 @@ def _get_srt_encoder_quant_config(
             f"got {quant_spec.declared_method!r}"
         )
 
+    from sglang.srt.layers.quantization.fp8 import Fp8Config as SrtFp8Config
+
     config = dict(quant_spec.config)
     config["packed_modules_mapping"] = model_cls.packed_modules_mapping
     return SrtFp8Config.from_config(config)
@@ -282,6 +264,8 @@ def _get_encoder_quant_config(
             parameter_name_mapper or (lambda name: name),
             dequantize_prefixes=dequantize_prefixes,
         )
+        from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+
         return GGUFConfig(component_weights_path, tensor_meta)
 
     if (
@@ -293,6 +277,10 @@ def _get_encoder_quant_config(
             component_weights_path
         )
     if quant_config is None and component_weights_path.endswith(".safetensors"):
+        from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_config import (
+            inspect_quanto_int8_checkpoint,
+        )
+
         quant_config = inspect_quanto_int8_checkpoint(
             component_weights_path,
             param_name_mapper=name_mapper,
@@ -470,6 +458,30 @@ def _require_quantized_encoder_layers(
     component_name: str,
     quant_config: QuantizationConfig | None = None,
 ) -> None:
+    from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
+        ComfyFp8Config,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
+        ComfyNvfp4Config,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
+        ConvRotInt8Config,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a4_config import (
+        KitchenW4A4Config,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_config import (
+        KitchenW4A8Config,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_config import (
+        QuantoInt8Config,
+    )
+    from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
+    from sglang.srt.layers.linear import LinearBase as SrtLinearBase
+    from sglang.srt.layers.quantization.unquant import (
+        UnquantizedLinearMethod as SrtUnquantizedLinearMethod,
+    )
+
     linear_types = (LinearBase, SrtLinearBase)
     has_quantized_layers = any(
         isinstance(module, linear_types)
@@ -836,6 +848,24 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                 )
             model.bind_encoder_tp_group(encoder_tp_group)
 
+            if quant_config is not None:
+                from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
+                    ComfyNvfp4Config,
+                )
+                from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
+                    ConvRotInt8Config,
+                )
+                from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_config import (
+                    QuantoInt8Config,
+                )
+                from sglang.multimodal_gen.runtime.layers.quantization.gguf import (
+                    GGUFConfig,
+                )
+            else:
+                ComfyNvfp4Config = ConvRotInt8Config = QuantoInt8Config = (
+                    GGUFConfig
+                ) = ()
+
             if isinstance(quant_config, GGUFConfig):
                 quant_config.retain_tensor_meta(
                     model.should_materialize_checkpoint_weight
@@ -863,6 +893,10 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     to_cpu=True,
                 )
             if isinstance(quant_config, QuantoInt8Config):
+                from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
+                    normalize_quanto_int8_weights,
+                )
+
                 checkpoint_weights = normalize_quanto_int8_weights(checkpoint_weights)
             loaded_weights = model.load_weights(checkpoint_weights)
             self.validate_checkpoint_keys(

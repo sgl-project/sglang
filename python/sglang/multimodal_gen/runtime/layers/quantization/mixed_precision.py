@@ -33,11 +33,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from sglang.srt.layers.quantization.utils import (
-    _FALLBACK_FUSED_SHARDS,
-    _module_path_match,
-    is_layer_skipped,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +60,8 @@ def _glob_matches(
     of its shards. A glob that claims only some shards is refused, since the
     fused layer can take only one format.
     """
+    from sglang.srt.layers.quantization.utils import _FALLBACK_FUSED_SHARDS
+
     if fnmatchcase(prefix, pattern):
         return True
     module_path, _, proj_name = prefix.rpartition(".")
@@ -98,6 +95,11 @@ def _path_matches(
     only the built model has (``attn.to_qkv``), or the checkpoint shards of a
     fused layer (``attn.to_q``, ``attn.to_k``, ``attn.to_v``).
     """
+    from sglang.srt.layers.quantization.utils import (
+        _module_path_match,
+        is_layer_skipped,
+    )
+
     if _module_path_match(pattern, prefix):
         return True
     try:

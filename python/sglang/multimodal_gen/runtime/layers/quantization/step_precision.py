@@ -11,14 +11,12 @@ ModelOpt FP8 methods. Other linears keep their own path on every step.
 
 from __future__ import annotations
 
+import sys
+
 import torch
 import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.layers.linear import LinearBase
-from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8LinearMethod
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt.step_precision import (
-    MODELOPT_FP8_LINEAR_METHODS,
-)
 
 # Set by the denoising stage around each step; one request runs at a time.
 _HIGH_PRECISION = False
@@ -30,19 +28,28 @@ def set_high_precision_linear(enabled: bool) -> None:
 
 
 def _covered(method, layer) -> bool:
-    if type(method) is Fp8LinearMethod:
+    fp8_mod = sys.modules.get("sglang.multimodal_gen.runtime.layers.quantization.fp8")
+    if fp8_mod is not None and type(method) is fp8_mod.Fp8LinearMethod:
         if method.use_marlin or method.use_gfx1250_triton_fp8:
             return False
         return not (
             method.block_quant
             and getattr(layer.weight_scale_inv, "format_ue8m0", False)
         )
-    return isinstance(method, MODELOPT_FP8_LINEAR_METHODS)
+    mo = sys.modules.get(
+        "sglang.multimodal_gen.runtime.layers.quantization.modelopt.step_precision"
+    )
+    return mo is not None and isinstance(method, mo.MODELOPT_FP8_LINEAR_METHODS)
 
 
 def dequantized_weight(method, layer, dtype: torch.dtype) -> torch.Tensor:
     """The [out, in] weight a covered FP8 method's GEMM multiplies by, in ``dtype``."""
-    if isinstance(method, Fp8LinearMethod) and method.block_quant:
+    fp8_mod = sys.modules.get("sglang.multimodal_gen.runtime.layers.quantization.fp8")
+    if (
+        fp8_mod is not None
+        and isinstance(method, fp8_mod.Fp8LinearMethod)
+        and method.block_quant
+    ):
         rows, columns = layer.weight.shape
         block_rows, block_columns = method.quant_config.weight_block_size
         scale = layer.weight_scale_inv.float().repeat_interleave(block_rows, 0)

@@ -7,7 +7,6 @@ from typing import Callable, NamedTuple, Sequence
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.layers.vocab_parallel_embedding import pad_vocab_size
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cpu
 
@@ -272,6 +271,8 @@ def update_vit_mlp_dummy_neurons_config(config):
     AMX_TILE_ALIGN = 32
     mlp_hidden_size = config.vision_config.out_hidden_size
     if _is_cpu:
+        from sglang.srt.layers.vocab_parallel_embedding import pad_vocab_size
+
         tp_size = get_parallel().tp_size
         mlp_hidden_size = pad_vocab_size(mlp_hidden_size, tp_size * AMX_TILE_ALIGN)
     setattr(config.vision_config, "mlp_hidden_size", mlp_hidden_size)

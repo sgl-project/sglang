@@ -13,12 +13,6 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
     get_component_forced_attn_backend,
     get_global_forced_attn_backend,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
-    comfy_legacy_fp8_weights,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
-    ConvRotInt8Config,
-)
 from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
     quant_sub_configs,
@@ -86,6 +80,10 @@ def _checkpoint_weights_iterator(quant_spec, safetensors_list, key_filter):
             key_filter=key_filter,
         )
     if getattr(quant_spec.quant_config, "legacy_runtime_prefixes", None):
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
+            comfy_legacy_fp8_weights,
+        )
+
         return comfy_legacy_fp8_weights(
             safetensors_list, quant_spec.quant_config, key_filter=key_filter
         )
@@ -127,6 +125,10 @@ def _validate_fsdp_quantization(quant_spec: TransformerQuantLoadSpec) -> None:
             "use TP and/or sequence parallelism instead"
         )
     for config in quant_sub_configs(quant_spec.quant_config):
+        from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
+            ConvRotInt8Config,
+        )
+
         if (
             isinstance(config, ConvRotInt8Config)
             and not config.is_checkpoint_int8_serialized
