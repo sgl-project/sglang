@@ -741,10 +741,10 @@ def memcpy(dst, src, dim, offset, sz, offset_src):
 
 def dp_fused_row_moves(tokens: torch.Tensor) -> bool:
     """Whether a DP gather by all-reduce or a DP scatter of ``tokens`` zero-fills
-    its destination and moves the rank's rows in one kernel
-    (SGLANG_DP_FUSED_ROW_MOVES)."""
+    its destination and moves the rank's rows in one kernel: on gfx1250, unless
+    SGLANG_DP_FUSED_ROW_MOVES is off."""
     return (
-        not _is_cpu
+        _is_gfx1250
         and tokens.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and envs.SGLANG_DP_FUSED_ROW_MOVES.get()
     )

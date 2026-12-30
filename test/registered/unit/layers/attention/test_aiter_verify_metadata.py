@@ -231,18 +231,18 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
 
 
 class TestAsmMlaDecodeSkipsTokenKvIndices(CustomTestCase):
-    """The gfx1250 asm MLA decode reads its own page table, so with the token-level
-    index build skipped, eager and graph replay must both leave its fields unset."""
+    """The gfx1250 asm MLA decode reads its own page table, so eager and graph replay
+    must both skip the token-level index build and leave its fields unset."""
 
-    def _metadata(self, *, eager, skip):
+    def _metadata(self, *, eager, asm):
         backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
         backend.device = torch.device("cpu")
         backend.use_mla = True
         backend.use_sliding_window_kv_pool = False
         backend.decode_uses_page_table = False
         backend.dcp_world_size = 1
-        backend.gfx1250_mla_asm_decode = True
-        backend.asm_mla_skip_token_kv_indices = skip
+        backend.gfx1250_mla_asm_decode = asm
+        backend._use_mla_decode_persist_metadata = lambda: False
         backend._uses_aiter_triton_mla_decode = lambda *_args: False
         backend._partitions_for_max_seq_len = lambda _max_len: None
         backend._get_kv_indices_scratch = lambda n, device: torch.zeros(
@@ -276,16 +276,16 @@ class TestAsmMlaDecodeSkipsTokenKvIndices(CustomTestCase):
                 backend._apply_cuda_graph_metadata(
                     bs=_BATCH_SIZE, verify_tokens_per_req=None, **batch
                 )
-        self.assertEqual(len(page_table_builds), 1)
+        self.assertEqual(len(page_table_builds), int(asm))
         return backend.forward_metadata
 
     def test_eager_and_graph_agree(self):
         for eager in (True, False):
             with self.subTest(eager=eager):
-                skipped = self._metadata(eager=eager, skip=True)
+                skipped = self._metadata(eager=eager, asm=True)
                 self.assertIsNone(skipped.kv_indptr)
                 self.assertIsNone(skipped.kv_indices)
-                built = self._metadata(eager=eager, skip=False)
+                built = self._metadata(eager=eager, asm=False)
                 self.assertEqual(built.kv_indptr.tolist(), [0, 3, 8])
                 self.assertIsNotNone(built.kv_indices)
 

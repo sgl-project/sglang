@@ -140,6 +140,17 @@ def cp_replicated(forward_mode, rows, seed):
 
 
 class TestFusedDpRowMoves(CustomTestCase):
+    def test_on_by_default_on_gfx1250_only(self):
+        rows = torch.zeros(1, HIDDEN, dtype=torch.bfloat16)
+        for gfx1250 in (True, False):
+            with (
+                self.subTest(gfx1250=gfx1250),
+                patch.object(dp_attention, "_is_gfx1250", gfx1250),
+            ):
+                self.assertEqual(dp_attention.dp_fused_row_moves(rows), gfx1250)
+                with dp_attention.envs.SGLANG_DP_FUSED_ROW_MOVES.override(False):
+                    self.assertFalse(dp_attention.dp_fused_row_moves(rows))
+
     def test_gather_and_residual_scatter(self):
         # Keep the real dispatch and emulate only the device kernel and collective.
         parallel = SimpleNamespace(
@@ -177,8 +188,7 @@ class TestFusedDpRowMoves(CustomTestCase):
                     buf=buffer_dtype,
                     symm_mem=symm_mem,
                 ),
-                dp_attention.envs.SGLANG_DP_FUSED_ROW_MOVES.override(True),
-                patch.object(dp_attention, "_is_cpu", False),
+                patch.object(dp_attention, "_is_gfx1250", True),
                 patch.object(
                     dp_attention, "is_symmetric_memory_enabled", return_value=symm_mem
                 ),
