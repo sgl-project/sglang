@@ -345,9 +345,11 @@ pub fn into_requests(
         ),
         (
             "return_sampling_mask",
-            // Python refuses any list sent with a single prompt, even an empty one.
-            (!is_batch && matches!(return_sampling_mask, Some(OneOrMany::Many(_))))
-                || is_set(return_sampling_mask, batch, |&on| on),
+            // Python refuses a list shorter than the batch, and any list for a single prompt.
+            matches!(
+                &return_sampling_mask,
+                Some(OneOrMany::Many(flags)) if batch.is_none_or(|n| flags.len() < n)
+            ) || is_set(return_sampling_mask, batch, |&on| on),
         ),
     ];
     if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
@@ -1824,7 +1826,8 @@ mod tests {
     /// silently change the answer: `custom_logit_processor` and
     /// `return_sampling_mask` are a 400 when Python reads them as set, and
     /// pass when it reads them as unset (`null`, `false`, `""`, or a batch's
-    /// list of those; a list sent with one prompt is set).
+    /// list of those; a list sent with one prompt is set, and so is a
+    /// `return_sampling_mask` list shorter than the batch).
     #[test]
     fn unported_generate_req_input_fields_are_ignored() {
         for field in [
@@ -1866,6 +1869,10 @@ mod tests {
             (
                 "return_sampling_mask",
                 r#""text": ["a", "b"], "return_sampling_mask": [false, true]"#,
+            ),
+            (
+                "return_sampling_mask",
+                r#""text": ["a", "b"], "return_sampling_mask": [false]"#,
             ),
             (
                 "custom_logit_processor",
