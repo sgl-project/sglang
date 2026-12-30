@@ -1977,7 +1977,7 @@ class TestQwen3CoderDetector(unittest.TestCase):
                 json.loads(expected.parameters),
             )
 
-    def test_only_continued_call_streams_partial_strings(self):
+    def test_normal_and_parallel_calls_stream_partial_strings(self):
         opening = "<tool_call><function=get_current_weather><parameter=location>"
         ending = "</parameter></function></tool_call>"
         for continued in (False, True):
@@ -1988,12 +1988,13 @@ class TestQwen3CoderDetector(unittest.TestCase):
                     opening + "Paris" + ending, self.tools
                 )
             detector.parse_streaming_increment(opening, self.tools)
-            self.assertEqual(
-                detector.parse_streaming_increment("Bos", self.tools).calls, []
-            )
+            first = detector.parse_streaming_increment("Bos", self.tools)
+            partial = "".join(call.parameters for call in first.calls)
+            self.assertEqual(partial, '{"location": "Bos')
             result = detector.parse_streaming_increment("ton" + ending, self.tools)
+            rest = "".join(call.parameters for call in result.calls)
             self.assertEqual(
-                json.loads("".join(call.parameters for call in result.calls)),
+                json.loads(partial + rest),
                 {"location": "Boston"},
             )
 
@@ -5934,6 +5935,278 @@ class TestTopLevelCompositeToolSchema(unittest.TestCase):
         )
         self.assertEqual(name, "acme")
         self.assertEqual(json.loads(arguments), self.expected)
+
+
+class TestQwen3CoderIncrementalStringStreaming(CustomTestCase):
+    """Verify Qwen3CoderDetector streams pure-string parameter values before </parameter>."""
+
+    def setUp(self):
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="write_file",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "lines": {"type": "integer"},
+                            "mixed": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "properties": {"a": {"type": "integer"}},
+                                    },
+                                ]
+                            },
+                        },
+                        "required": ["path", "content"],
+                    },
+                ),
+            )
+        ]
+
+    def _collect_streaming(self, chunks, tools=None):
+        detector = Qwen3CoderDetector()
+        use_tools = self.tools if tools is None else tools
+        normal_parts = []
+        step_args = []
+        assembled = {}
+        for chunk in chunks:
+            res = detector.parse_streaming_increment(chunk, use_tools)
+            normal_parts.append(res.normal_text)
+            chunk_args = []
+            for item in res.calls:
+                entry = assembled.setdefault(
+                    item.tool_index, {"name": None, "args": ""}
+                )
+                if item.name:
+                    entry["name"] = item.name
+                if item.parameters:
+                    entry["args"] += item.parameters
+                    chunk_args.append(item.parameters)
+            step_args.append(chunk_args)
+        return (
+            "".join(normal_parts),
+            [assembled[i] for i in sorted(assembled)],
+            step_args,
+        )
+
+    def test_streams_string_parameter_before_closing_tag(self):
+        chunks = [
+            "<tool_call>\n<function=write_file>\n<parameter=path>\napp.py\n</parameter>\n",
+            "<parameter=content>\n",
+            "def hello():\n",
+            '    return "world\\n"\n',
+            "# 含有中文和 <div class='x'> 标签\n",
+            "# literal <tool_call> and <function=foo> inside code\n",
+            "</parameter>\n</function>\n</tool_call>",
+        ]
+        normal, calls, step_args = self._collect_streaming(chunks)
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "write_file")
+        emitted_before_close = "".join(frag for step in step_args[2:6] for frag in step)
+        self.assertIn('"content": "', emitted_before_close)
+        self.assertIn("def hello():", emitted_before_close)
+        self.assertIn("含有中文", emitted_before_close)
+        self.assertIn("<tool_call>", emitted_before_close)
+
+        parsed = json.loads(calls[0]["args"])
+        expected_content = (
+            "def hello():\n"
+            '    return "world\\n"\n'
+            "# 含有中文和 <div class='x'> 标签\n"
+            "# literal <tool_call> and <function=foo> inside code"
+        )
+        self.assertEqual(parsed, {"path": "app.py", "content": expected_content})
+
+        non_stream = Qwen3CoderDetector().detect_and_parse("".join(chunks), self.tools)
+        self.assertEqual(json.loads(non_stream.calls[0].parameters), parsed)
+
+    def test_edge_cases_char_by_char_match_non_streaming(self):
+        cases = [
+            ("empty", ""),
+            ("single_nl", "\n"),
+            ("double_nl", "\n\n"),
+            ("triple_nl", "\n\n\n"),
+            ("null_lower", "\nnull\n"),
+            ("null_no_nl", "null"),
+            ("null_mixed_case", "\nNuLl\n"),
+            ("null_prefix_word", "\nnull_value\n"),
+            ("null_double_trailing_nl", "null\n\n"),
+            ("partial_markers", "\n</p and <param and </func and <\n"),
+            ("trailing_nl_before_lt", "\na\n<div\n"),
+            ("unicode_and_escapes", '\n你好\t"quoted"\\path\r\nend\n'),
+        ]
+        for label, raw in cases:
+            text = (
+                f"<tool_call>\n<function=write_file>\n"
+                f"<parameter=content>{raw}</parameter>\n"
+                f"</function>\n</tool_call>"
+            )
+            non_stream = Qwen3CoderDetector().detect_and_parse(text, self.tools)
+            expected = json.loads(non_stream.calls[0].parameters)
+            for chunk_size in (1, 2, 5, len(text)):
+                chunks = [
+                    text[i : i + chunk_size] for i in range(0, len(text), chunk_size)
+                ]
+                with self.subTest(case=label, chunk_size=chunk_size):
+                    _, calls, _ = self._collect_streaming(chunks)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(json.loads(calls[0]["args"]), expected)
+
+    def test_nullable_string_streams_while_mixed_union_buffers(self):
+        nullable_chunks = [
+            "<tool_call>\n<function=write_file>\n<parameter=note>\n",
+            "hello streaming ",
+            "nullable string\n",
+            "</parameter>\n</function>\n</tool_call>",
+        ]
+        _, calls, step_args = self._collect_streaming(nullable_chunks)
+        self.assertTrue(
+            any("hello streaming " in frag for frag in step_args[1]),
+            f"Expected nullable string to stream before close, got {step_args}",
+        )
+        self.assertEqual(
+            json.loads(calls[0]["args"]), {"note": "hello streaming nullable string"}
+        )
+
+        mixed_chunks = [
+            "<tool_call>\n<function=write_file>\n<parameter=mixed>\n",
+            '{"a": ',
+            "42}\n",
+            "</parameter>\n</function>\n</tool_call>",
+        ]
+        _, calls, step_args = self._collect_streaming(mixed_chunks)
+        self.assertEqual(step_args[1], [])
+        self.assertEqual(step_args[2], [])
+        self.assertEqual(json.loads(calls[0]["args"]), {"mixed": {"a": 42}})
+
+    def test_abnormal_termination_by_next_parameter_or_function_end(self):
+        text = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nmain.py\n"
+            "<parameter=content>\nprint('hi')\n"
+            "<parameter=lines>\n10\n"
+            "</function>\n</tool_call>"
+        )
+        non_stream = Qwen3CoderDetector().detect_and_parse(text, self.tools)
+        expected = json.loads(non_stream.calls[0].parameters)
+        for chunk_size in (1, 3, 7):
+            chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+            with self.subTest(chunk_size=chunk_size):
+                _, calls, _ = self._collect_streaming(chunks)
+                self.assertEqual(json.loads(calls[0]["args"]), expected)
+
+    def test_explicit_type_takes_precedence_over_anyof(self):
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="typed_tool",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "k": {
+                                "type": ["integer", "string"],
+                                "anyOf": [{"type": "string"}, {"type": "null"}],
+                            }
+                        },
+                    },
+                ),
+            )
+        ]
+        text = "<tool_call>\n<function=typed_tool>\n<parameter=k>\n42\n</parameter>\n</function>\n</tool_call>"
+        non_stream = Qwen3CoderDetector().detect_and_parse(text, tools)
+        expected = json.loads(non_stream.calls[0].parameters)
+        self.assertEqual(expected, {"k": 42})
+        _, calls, _ = self._collect_streaming(list(text), tools=tools)
+        self.assertEqual(json.loads(calls[0]["args"]), expected)
+
+    def test_allof_string_constraint_streams_while_untyped_or_ref_allof_buffers(self):
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="constrained_tool",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "bounded": {
+                                "type": "string",
+                                "allOf": [{"maxLength": 32}],
+                            },
+                            "untyped_allof": {"allOf": [{"maxLength": 32}]},
+                            "ref_allof": {
+                                "type": "string",
+                                "allOf": [{"$ref": "#/$defs/x"}],
+                            },
+                        },
+                    },
+                ),
+            )
+        ]
+        bounded_chunks = [
+            "<tool_call>\n<function=constrained_tool>\n<parameter=bounded>\n",
+            "hello ",
+            "world\n</parameter>\n</function>\n</tool_call>",
+        ]
+        _, calls, step_args = self._collect_streaming(bounded_chunks, tools=tools)
+        self.assertTrue(
+            any("hello " in frag for frag in step_args[1]),
+            f"Expected string+allOf constraint to stream before close, got {step_args}",
+        )
+        self.assertEqual(json.loads(calls[0]["args"]), {"bounded": "hello world"})
+
+        for param in ("untyped_allof", "ref_allof"):
+            with self.subTest(param=param):
+                chunks = [
+                    f"<tool_call>\n<function=constrained_tool>\n<parameter={param}>\n",
+                    "hello ",
+                    "world\n</parameter>\n</function>\n</tool_call>",
+                ]
+                _, calls, step_args = self._collect_streaming(chunks, tools=tools)
+                self.assertEqual(step_args[1], [])
+                self.assertEqual(json.loads(calls[0]["args"]), {param: "hello world"})
+
+    def test_truncated_stream_mid_string_does_not_fabricate_close_or_leak_text(self):
+        detector = Qwen3CoderDetector()
+        chunks = [
+            "<tool_call>\n<function=write_file>\n<parameter=content>\n",
+            "hello world\n</par",
+        ]
+        normal = ""
+        args = ""
+        name = None
+        for chunk in chunks:
+            res = detector.parse_streaming_increment(chunk, self.tools)
+            normal += res.normal_text
+            for item in res.calls:
+                if item.name:
+                    name = item.name
+                if item.parameters:
+                    args += item.parameters
+        self.assertEqual(normal, "")
+        self.assertEqual(name, "write_file")
+        self.assertEqual(args, '{"content": "hello world')
+        self.assertEqual(detector.incomplete_tool_call_indices, {0})
+
+        # Closing the first call clears incomplete_tool_call_indices; truncating a
+        # second parallel call marks index 1 incomplete.
+        detector.parse_streaming_increment(
+            "ameter>\n</function>\n</tool_call>", self.tools
+        )
+        self.assertEqual(detector.incomplete_tool_call_indices, set())
+
+        detector.parse_streaming_increment(
+            "<tool_call>\n<function=write_file>\n<parameter=content>\nsecond partial",
+            self.tools,
+        )
+        self.assertEqual(detector.incomplete_tool_call_indices, {1})
 
 
 class TestMuseSparkFunctionCallParser(CustomTestCase):

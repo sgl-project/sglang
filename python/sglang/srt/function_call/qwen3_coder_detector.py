@@ -19,6 +19,108 @@ from sglang.srt.function_call.utils import (
 
 logger = logging.getLogger(__name__)
 
+_STRING_PARAM_TYPES = frozenset({"string", "str", "text", "varchar", "char", "enum"})
+
+
+def _is_pure_string_type(raw_type: Any) -> bool:
+    """Return True iff an explicit JSON Schema ``type`` only allows strings (or null)."""
+    if isinstance(raw_type, str):
+        return raw_type.strip().lower() in _STRING_PARAM_TYPES
+    if isinstance(raw_type, list) and raw_type:
+        has_string = False
+        for item in raw_type:
+            if not isinstance(item, str):
+                return False
+            norm = item.strip().lower()
+            if norm == "null":
+                continue
+            if norm in _STRING_PARAM_TYPES:
+                has_string = True
+            else:
+                return False
+        return has_string
+    return False
+
+
+def _is_pure_string_enum(enum_vals: Any) -> bool:
+    """Return True iff a JSON Schema ``enum`` is a non-empty list of strings (or null)."""
+    if not isinstance(enum_vals, list) or not enum_vals:
+        return False
+    has_string = False
+    for val in enum_vals:
+        if val is None:
+            continue
+        if isinstance(val, str):
+            has_string = True
+        else:
+            return False
+    return has_string
+
+
+def _is_pure_string_schema(schema: Any) -> bool:
+    """Return True iff ``schema`` can only resolve to a string (or nullable string).
+
+    Evaluates explicit ``type`` before ``anyOf``/``oneOf`` to match
+    ``infer_type_from_json_schema`` precedence, and rejects mixed unions
+    (e.g. ``anyOf: [string, object]``), ``$ref``s, and untyped schemas so they
+    keep full-parameter buffering and preserve structured-value decoding.
+    """
+    if not isinstance(schema, dict):
+        return False
+    if any(k in schema for k in ("$ref", "properties", "items")):
+        return False
+    has_string = False
+    if "type" in schema:
+        if not _is_pure_string_type(schema["type"]):
+            return False
+        has_string = True
+    for union_key in ("anyOf", "oneOf"):
+        if union_key in schema:
+            branches = schema[union_key]
+            if not isinstance(branches, list) or not branches:
+                return False
+            union_has_string = False
+            for branch in branches:
+                if not isinstance(branch, dict):
+                    return False
+                if branch.get("type") == "null" and not any(
+                    k in branch
+                    for k in ("anyOf", "oneOf", "allOf", "$ref", "properties", "items")
+                ):
+                    continue
+                if _is_pure_string_schema(branch):
+                    union_has_string = True
+                else:
+                    return False
+            if not union_has_string:
+                return False
+            has_string = True
+    if "allOf" in schema:
+        branches = schema["allOf"]
+        if not isinstance(branches, list) or not branches:
+            return False
+        for branch in branches:
+            if not isinstance(branch, dict):
+                return False
+            if any(
+                k in branch
+                for k in ("$ref", "properties", "items", "allOf", "anyOf", "oneOf")
+            ):
+                return False
+            if "type" in branch:
+                if not _is_pure_string_type(branch["type"]):
+                    return False
+                has_string = True
+            if "enum" in branch:
+                if not _is_pure_string_enum(branch["enum"]):
+                    return False
+                has_string = True
+    if has_string:
+        return True
+    if "enum" in schema:
+        return _is_pure_string_enum(schema["enum"])
+    return False
+
 
 class Qwen3CoderDetector(BaseFormatDetector):
     def __init__(self):
@@ -65,7 +167,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
     @property
     def incomplete_tool_call_indices(self) -> set[int]:
-        if self.continued_tool_call and self.current_func_name is not None:
+        if self.current_func_name is not None and self.current_tool_id >= 0:
             return {self.current_tool_id}
         return set()
 
@@ -104,6 +206,14 @@ class Qwen3CoderDetector(BaseFormatDetector):
         if tag_start != -1 and any(t.startswith(value[tag_start:]) for t in tags):
             end = tag_start
         return end - int(end > start and value[end - 1] == "\n"), 0, False
+
+    def _is_streamable_string_param(self, param_name: str) -> bool:
+        """Whether ``param_name`` can stream JSON string deltas before ``</parameter>``."""
+        if self.current_func_name is None:
+            return False
+        if param_name not in self._properties:
+            return True
+        return _is_pure_string_schema(self._properties[param_name])
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
@@ -397,16 +507,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     )
                     param_name = current_slice[len(self.parameter_prefix) : name_end]
                     if not closed:
-                        if not self.continued_tool_call or self.current_tool_id != 0:
-                            break
-                        schema = self._properties.get(param_name)
-                        # Mixed unions may become objects or arrays.
-                        if (
-                            not isinstance(schema, dict)
-                            or schema.get("type") != "string"
-                            or "oneOf" in schema
-                            or "anyOf" in schema
-                        ):
+                        if not self._is_streamable_string_param(param_name):
                             break
                         if current_slice.startswith("\n", value_start_idx):
                             value_start_idx += 1
@@ -415,6 +516,14 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             current_slice[value_start_idx:end_pos].lower()
                         ):
                             break
+                        if (
+                            param_name not in self._properties
+                            and self._properties != {}
+                        ):
+                            logger.warning(
+                                f"Parsed parameter '{param_name}' is not defined in the tool "
+                                f"parameters for tool '{self.current_func_name}', directly returning the string value."
+                            )
                         prefix = ", " if self.current_tool_param_count else "{"
                         calls.append(
                             ToolCallItem(

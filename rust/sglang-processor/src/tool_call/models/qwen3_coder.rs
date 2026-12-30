@@ -42,6 +42,9 @@ static FUNCTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<function=(.*?)</function>|<function=(.*)$").expect("valid regex")
 });
 
+const STOP_MARKERS: [&str; 3] = [PARAMETER_END, PARAMETER_PREFIX, FUNCTION_END];
+const STRING_PARAM_TYPES: [&str; 6] = ["string", "str", "text", "varchar", "char", "enum"];
+
 pub(super) struct Qwen3CoderDetector {
     tools: Vec<Value>,
     buffer: String,
@@ -50,6 +53,8 @@ pub(super) struct Qwen3CoderDetector {
     json_started: bool,
     is_inside_tool_call: bool,
     current_func_name: Option<String>,
+    current_func_config: Map<String, Value>,
+    string_open: bool,
 }
 
 impl Qwen3CoderDetector {
@@ -62,6 +67,8 @@ impl Qwen3CoderDetector {
             json_started: false,
             is_inside_tool_call: false,
             current_func_name: None,
+            current_func_config: Map::new(),
+            string_open: false,
         }
     }
 
@@ -116,6 +123,32 @@ impl Qwen3CoderDetector {
         };
         while pos < self.buffer.len() {
             let slice = &self.buffer[pos..];
+            if self.string_open {
+                let (end, tag_len, closed) = parameter_boundary(slice, 0);
+                let mut value = &slice[..end];
+                if closed {
+                    value = value.strip_suffix('\n').unwrap_or(value);
+                }
+                let fragment = escape_json_string_inner(value);
+                if !fragment.is_empty() || closed {
+                    calls.push(item(
+                        self.current_tool_id,
+                        "",
+                        if closed {
+                            format!("{fragment}\"")
+                        } else {
+                            fragment
+                        },
+                    ));
+                }
+                pos += end + tag_len;
+                if !closed {
+                    break;
+                }
+                self.string_open = false;
+                self.current_tool_param_count += 1;
+                continue;
+            }
             if slice.starts_with(TOOL_CALL_START) {
                 pos += TOOL_CALL_START.len();
                 self.is_inside_tool_call = true;
@@ -130,6 +163,7 @@ impl Qwen3CoderDetector {
                 self.current_tool_param_count = 0;
                 self.json_started = false;
                 self.current_func_name = Some(name.to_owned());
+                self.current_func_config = arguments_config(&self.tools, Some(name));
                 calls.push(item(self.current_tool_id, name, String::new()));
                 pos += end_angle + 1;
                 continue;
@@ -138,27 +172,47 @@ impl Qwen3CoderDetector {
                 let Some(name_end) = slice.find('>') else {
                     break;
                 };
-                let rest = &slice[name_end + 1..];
-                // The parameter ends at the first of these; only `</parameter>` is consumed.
-                let end = [
-                    (rest.find(PARAMETER_END), PARAMETER_END.len()),
-                    (rest.find(PARAMETER_PREFIX), 0),
-                    (rest.find(FUNCTION_END), 0),
-                ]
-                .into_iter()
-                .filter_map(|(found, len)| Some((found?, len)))
-                .reduce(|best, next| if next.0 < best.0 { next } else { best });
-                let Some((end_pos, end_len)) = end else {
-                    break;
-                };
+                let mut value_start = name_end + 1;
+                let (end_pos, end_len, closed) = parameter_boundary(slice, value_start);
                 let param_name = &slice[PARAMETER_PREFIX.len()..name_end];
+                if !closed {
+                    if self.current_func_name.is_none()
+                        || !is_streamable_string_param(param_name, &self.current_func_config)
+                    {
+                        break;
+                    }
+                    if slice[value_start..].starts_with('\n') {
+                        value_start += 1;
+                    }
+                    let safe = if end_pos > value_start {
+                        &slice[value_start..end_pos]
+                    } else {
+                        ""
+                    };
+                    if safe.len() <= 4 && "null".starts_with(&safe.to_lowercase()) {
+                        break;
+                    }
+                    let prefix = if self.current_tool_param_count > 0 {
+                        ", "
+                    } else {
+                        "{"
+                    };
+                    let key = python_json(&Value::String(param_name.to_owned()), true);
+                    calls.push(item(self.current_tool_id, "", format!("{prefix}{key}: \"")));
+                    self.json_started = true;
+                    self.string_open = true;
+                    pos += value_start;
+                    continue;
+                }
                 if !self.json_started {
                     calls.push(item(self.current_tool_id, "", "{".into()));
                     self.json_started = true;
                 }
-                let config = arguments_config(&self.tools, self.current_func_name.as_deref());
-                let value =
-                    convert_param_value(strip_newline(&rest[..end_pos]), param_name, &config);
+                let value = convert_param_value(
+                    strip_newline(&slice[value_start..end_pos]),
+                    param_name,
+                    &self.current_func_config,
+                );
                 // `json.dumps` of the name escapes non-ASCII; of the value, it does not.
                 let key = python_json(&Value::String(param_name.to_owned()), true);
                 let separator = if self.current_tool_param_count > 0 {
@@ -172,7 +226,7 @@ impl Qwen3CoderDetector {
                     format!("{separator}{key}: {value}"),
                 ));
                 self.current_tool_param_count += 1;
-                pos += name_end + 1 + end_pos + end_len;
+                pos += end_pos + end_len;
                 continue;
             }
             if slice.starts_with(FUNCTION_END) {
@@ -256,6 +310,186 @@ fn parameter_matches(text: &str) -> Vec<&str> {
 fn strip_newline(value: &str) -> &str {
     let value = value.strip_prefix('\n').unwrap_or(value);
     value.strip_suffix('\n').unwrap_or(value)
+}
+
+/// Mirror Python `_parameter_boundary`: return `(safe_end, consumed_tag_len, closed)`.
+/// Byte-safe on UTF-8 because all stop markers and `\n` are pure ASCII.
+fn parameter_boundary(value: &str, start: usize) -> (usize, usize, bool) {
+    let rest = &value[start..];
+    let end = [
+        (rest.find(PARAMETER_END), PARAMETER_END.len()),
+        (rest.find(PARAMETER_PREFIX), 0),
+        (rest.find(FUNCTION_END), 0),
+    ]
+    .into_iter()
+    .filter_map(|(found, len)| Some((start + found?, len)))
+    .reduce(|best, next| if next.0 < best.0 { next } else { best });
+    if let Some((end_pos, consume_len)) = end {
+        return (end_pos, consume_len, true);
+    }
+    let bytes = value.as_bytes();
+    let max_tag = STOP_MARKERS.iter().map(|m| m.len()).max().unwrap_or(0);
+    let search_from = start.max(bytes.len().saturating_sub(max_tag));
+    let mut safe_end = bytes.len();
+    if let Some(rel_lt) = bytes[search_from..].iter().rposition(|&b| b == b'<') {
+        let tag_start = search_from + rel_lt;
+        let tail = &bytes[tag_start..];
+        if STOP_MARKERS.iter().any(|m| m.as_bytes().starts_with(tail)) {
+            safe_end = tag_start;
+        }
+    }
+    if safe_end > start && bytes[safe_end - 1] == b'\n' {
+        safe_end -= 1;
+    }
+    (safe_end, 0, false)
+}
+
+/// Encode `text` as the interior of a JSON string (`ensure_ascii=False`).
+fn escape_json_string_inner(text: &str) -> String {
+    let encoded = python_json(&Value::String(text.to_owned()), false);
+    encoded[1..encoded.len() - 1].to_owned()
+}
+
+fn is_pure_string_type(raw_type: &Value) -> bool {
+    match raw_type {
+        Value::String(t) => STRING_PARAM_TYPES.contains(&py_strip(t).to_lowercase().as_str()),
+        Value::Array(items) if !items.is_empty() => {
+            let mut has_string = false;
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                let norm = py_strip(s).to_lowercase();
+                if norm == "null" {
+                    continue;
+                }
+                if STRING_PARAM_TYPES.contains(&norm.as_str()) {
+                    has_string = true;
+                } else {
+                    return false;
+                }
+            }
+            has_string
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_string_enum(enum_val: &Value) -> bool {
+    let Some(enum_vals) = enum_val.as_array() else {
+        return false;
+    };
+    if enum_vals.is_empty() {
+        return false;
+    }
+    let mut has_string = false;
+    for val in enum_vals {
+        match val {
+            Value::Null => continue,
+            Value::String(_) => has_string = true,
+            _ => return false,
+        }
+    }
+    has_string
+}
+
+/// Return true iff `schema` can only resolve to a string (or nullable string).
+/// Evaluates explicit `type` before `anyOf`/`oneOf` to match `infer_type`
+/// precedence and mirrors `_is_pure_string_schema` in `qwen3_coder_detector.py`.
+fn is_pure_string_schema(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if ["$ref", "properties", "items"]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
+        return false;
+    }
+    let mut has_string = false;
+    if let Some(raw_type) = obj.get("type") {
+        if !is_pure_string_type(raw_type) {
+            return false;
+        }
+        has_string = true;
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(branches_val) = obj.get(union_key) {
+            let Some(branches) = branches_val.as_array() else {
+                return false;
+            };
+            if branches.is_empty() {
+                return false;
+            }
+            let mut union_has_string = false;
+            for branch in branches {
+                let Some(bobj) = branch.as_object() else {
+                    return false;
+                };
+                if bobj.get("type").and_then(Value::as_str) == Some("null")
+                    && !["anyOf", "oneOf", "allOf", "$ref", "properties", "items"]
+                        .iter()
+                        .any(|k| bobj.contains_key(*k))
+                {
+                    continue;
+                }
+                if is_pure_string_schema(branch) {
+                    union_has_string = true;
+                } else {
+                    return false;
+                }
+            }
+            if !union_has_string {
+                return false;
+            }
+            has_string = true;
+        }
+    }
+    if let Some(branches_val) = obj.get("allOf") {
+        let Some(branches) = branches_val.as_array() else {
+            return false;
+        };
+        if branches.is_empty() {
+            return false;
+        }
+        for branch in branches {
+            let Some(bobj) = branch.as_object() else {
+                return false;
+            };
+            if ["$ref", "properties", "items", "allOf", "anyOf", "oneOf"]
+                .iter()
+                .any(|k| bobj.contains_key(*k))
+            {
+                return false;
+            }
+            if let Some(raw_type) = bobj.get("type") {
+                if !is_pure_string_type(raw_type) {
+                    return false;
+                }
+                has_string = true;
+            }
+            if let Some(enum_val) = bobj.get("enum") {
+                if !is_pure_string_enum(enum_val) {
+                    return false;
+                }
+                has_string = true;
+            }
+        }
+    }
+    if has_string {
+        return true;
+    }
+    if let Some(enum_val) = obj.get("enum") {
+        return is_pure_string_enum(enum_val);
+    }
+    false
+}
+
+fn is_streamable_string_param(param_name: &str, config: &Map<String, Value>) -> bool {
+    match config.get(param_name) {
+        None => true,
+        Some(schema) => is_pure_string_schema(schema),
+    }
 }
 
 /// `_get_arguments_config`: the named tool's parameter schemas, or its whole
