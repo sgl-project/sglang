@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .sampling import sample_group
+
 SCALE = tl.constexpr(0.12751743082459868)
 _LN2 = tl.constexpr(0.6931471805599453)
 _RD = tl.constexpr(0.08838834764831845)
@@ -51,7 +53,7 @@ def _reorder_kv64(
     H: tl.constexpr,
     C: tl.constexpr,
     NB: tl.constexpr,
-    PF: tl.constexpr,
+    FRAME_TOKENS: tl.constexpr,
     COUNT: tl.constexpr,
     HN: tl.constexpr,
     ROUTE: tl.constexpr,
@@ -91,9 +93,7 @@ def _reorder_kv64(
     pos = ((tok * H + h) * 3)[:, None] * 128 + d[None, :]
     g = orig // 16
     sstart = g * 16
-    rot = (5 * (sstart // PF) + 3 * ((sstart % PF) // 16) + 7 * h) % 16
-    side = rot // 8
-    chosen = sstart + (side * 8 + (rot + 3 * side) % 8) % tl.minimum(16, C - sstart)
+    chosen = sample_group(sstart, h, C, FRAME_TOKENS)
     use = orig == chosen
     dst = ((h * COUNT + g) * 16 + tok % 16)[:, None] * 256 + d[None, :]
     tl.store(IK + outrow, tok)
@@ -1632,7 +1632,7 @@ class Runner:
             soff,
             cov_b,
             tsize,
-            frame_tokens // 16,
+            frame_tokens,
             bm,
             bn,
             triton.next_power_of_2(cb) if not wide else 1024,
@@ -1891,7 +1891,7 @@ class Runner:
             soff,
             cov_b,
             tsize,
-            pf,
+            frame_tokens,
             bm,
             bn,
             blk,
@@ -2157,7 +2157,7 @@ class Runner:
                     h,
                     c,
                     cb,
-                    pf,
+                    frame_tokens,
                     count,
                     hn,
                     route,

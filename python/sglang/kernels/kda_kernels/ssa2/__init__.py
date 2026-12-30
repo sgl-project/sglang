@@ -72,8 +72,9 @@ def ssa2_prepare(
     """Sort within 512-token windows and plan Q64 x K64 attention.
 
     Accept [T,Y,X,H,3,128] or a block-aligned [N,H,3,128] prefix with
-    frame_tokens=Y*X. F sampling uses the original frame stride in both
-    layouts, including the last partial frame. Blocks are selected by descending
+    optional frame_tokens=Y*X. For each 256-token span, F sampling uses
+    the frame containing its first token. Without frame metadata, rotate
+    over the entire sequence. Blocks are selected by descending
     score with ties resolved by ascending block ID.
     """
     if qkv.ndim == 6 and frame_tokens is None and qkv.is_contiguous():
@@ -89,16 +90,12 @@ def ssa2_prepare(
     ):
         raise ValueError("SSA2 requires aligned contiguous CUDA BF16 packed QKV")
     tokens, heads = qkv.shape[:2]
-    if (
-        type(frame_tokens) is not int
-        or frame_tokens <= 0
-        or frame_tokens % 16
-        or tokens % 64
-        or min(tokens, heads) < 1
-    ):
-        raise ValueError(
-            "SSA2 requires whole 16-token groups per frame and 64-token blocks"
-        )
+    if frame_tokens is None:
+        frame_tokens = tokens
+    if type(frame_tokens) is not int or frame_tokens <= 0:
+        raise ValueError("SSA2 frame_tokens must be positive")
+    if tokens % 64 or min(tokens, heads) < 1:
+        raise ValueError("SSA2 requires nonempty heads and complete 64-token blocks")
     blocks = tokens // 64
     if type(keep) is not int or not 12 <= keep < blocks:
         raise ValueError("SSA2 requires 12 <= keep < number of key blocks")

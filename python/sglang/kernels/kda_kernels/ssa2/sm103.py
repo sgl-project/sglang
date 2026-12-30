@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .sampling import sample_group
+
 SCALE = tl.constexpr(0.12751743082459868)
 _LN2 = tl.constexpr(0.6931471805599453)
 _RD = tl.constexpr(0.08838834764831845)
@@ -29,7 +31,7 @@ def _reorder_kv64(
     C: tl.constexpr,
     NB: tl.constexpr,
     NBP: tl.constexpr,
-    PF: tl.constexpr,
+    FRAME_TOKENS: tl.constexpr,
     COUNT: tl.constexpr,
     QP_OFF: tl.constexpr,
     KM_OFF: tl.constexpr,
@@ -81,9 +83,7 @@ def _reorder_kv64(
 
     g = orig // 16
     s = g * 16
-    rot = (5 * (s // PF) + 3 * ((s % PF) // 16) + 7 * h) % 16
-    side = rot // 8
-    chosen = s + (side * 8 + (rot + 3 * side) % 8) % tl.minimum(16, C - s)
+    chosen = sample_group(s, h, C, FRAME_TOKENS)
     use = orig == chosen
     dst = ((h * COUNT + g) * 16 + tok % 16)[:, None] * 256 + d[None, :]
     tl.store(ROUTE + RES_OFF + dst, k - km[None, :], mask=use[:, None])
@@ -2872,7 +2872,6 @@ class Runner:
             cov_start = center_elems + 2 * score_pad
             rows = count * 16
             block = triton.next_power_of_2(cb)
-            pf = frame_tokens // 16
             project_b = 128
             project_warps = 8
             project_grid = triton.cdiv(n, project_b)
@@ -2936,7 +2935,7 @@ class Runner:
                 cov_start,
                 rows,
                 block,
-                pf,
+                frame_tokens,
                 project_b,
                 project_warps,
                 project_grid,
@@ -2984,7 +2983,7 @@ class Runner:
             cov_start,
             rows,
             BLK,
-            pf,
+            frame_tokens,
             project_b,
             project_warps,
             project_grid,
@@ -3221,7 +3220,7 @@ class Runner:
                 c,
                 cb,
                 center_cb,
-                pf,
+                frame_tokens,
                 count,
                 route_start,
                 km_off,

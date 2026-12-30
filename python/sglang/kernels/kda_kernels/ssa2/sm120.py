@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .sampling import sample_group
+
 SCALE = tl.constexpr(0.12751743082459868)
 _LN2 = tl.constexpr(0.6931471805599453)
 _RD = tl.constexpr(0.08838834764831845)
@@ -428,7 +430,7 @@ def _pcode_reorder(
     H: tl.constexpr,
     C: tl.constexpr,
     NB: tl.constexpr,
-    PF: tl.constexpr,
+    FRAME_TOKENS: tl.constexpr,
     COUNT: tl.constexpr,
     W: tl.constexpr,
     NCH: tl.constexpr,
@@ -605,9 +607,7 @@ def _pcode_reorder(
             orig = tok // 16
             rg = orig // 16
             s = rg * 16
-            rot = (5 * (s // PF) + 3 * ((s % PF) // 16) + 7 * head) % 16
-            side = rot // 8
-            chosen = s + (side * 8 + (rot + 3 * side) % 8) % tl.minimum(16, C - s)
+            chosen = sample_group(s, head, C, FRAME_TOKENS)
             use = valid & (orig == chosen)
             dst = ((head * COUNT + rg) * 16 + tok % 16)[:, None] * 256
             dst += d[None, :]
@@ -635,7 +635,7 @@ def _reorder_kv64(
     H: tl.constexpr,
     C: tl.constexpr,
     NB: tl.constexpr,
-    PF: tl.constexpr,
+    FRAME_TOKENS: tl.constexpr,
     COUNT: tl.constexpr,
     CENTER_GROUP: tl.constexpr,
 ):
@@ -690,9 +690,7 @@ def _reorder_kv64(
 
     g = orig // 16
     s = g * 16
-    rot = (5 * (s // PF) + 3 * ((s % PF) // 16) + 7 * h) % 16
-    side = rot // 8
-    chosen = s + (side * 8 + (rot + 3 * side) % 8) % tl.minimum(16, C - s)
+    chosen = sample_group(s, h, C, FRAME_TOKENS)
     use = orig == chosen
     dst = ((h * COUNT + g) * 16 + tok % 16)[:, None] * 256 + d[None, :]
     tl.store(Route + RESO + dst, k - km[None, :], mask=use[:, None])
@@ -1783,8 +1781,6 @@ class Runner:
         cb = n >> 6
         c = n >> 4
         h2 = h << 1
-        spatial = frame_tokens
-        pf = spatial >> 4
         step = (n + 1023) >> 10
         ns = (n + step - 1) // step
         stride = (n + 4095) >> 12
@@ -2064,7 +2060,7 @@ class Runner:
                             h,
                             c,
                             cb,
-                            pf,
+                            frame_tokens,
                             count,
                             512,
                             4,
@@ -2075,7 +2071,18 @@ class Runner:
                             part,
                             center_group,
                         ),
-                        (30, n, h, spatial, count, 2, True, True, part, center_group),
+                        (
+                            30,
+                            n,
+                            h,
+                            frame_tokens,
+                            count,
+                            2,
+                            True,
+                            True,
+                            part,
+                            center_group,
+                        ),
                         stream,
                         8 if part == 1 else 4,
                         2,
@@ -2110,7 +2117,7 @@ class Runner:
                         h,
                         c,
                         cb,
-                        pf,
+                        frame_tokens,
                         count,
                         512,
                         4,
@@ -2121,7 +2128,18 @@ class Runner:
                         0,
                         center_group,
                     ),
-                    (30, n, h, spatial, count, 2, full_window, False, 0, center_group),
+                    (
+                        30,
+                        n,
+                        h,
+                        frame_tokens,
+                        count,
+                        2,
+                        full_window,
+                        False,
+                        0,
+                        center_group,
+                    ),
                     stream,
                     8,
                     2,
@@ -2149,11 +2167,11 @@ class Runner:
                     h,
                     c,
                     cb,
-                    pf,
+                    frame_tokens,
                     count,
                     center_group,
                 ),
-                (6, n, h, spatial, count, center_group),
+                (6, n, h, frame_tokens, count, center_group),
                 stream,
                 4,
             )
