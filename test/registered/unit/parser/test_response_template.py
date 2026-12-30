@@ -543,7 +543,9 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 one_shot, streaming = (
                     ReasoningParser(
                         model_type="response_template",
-                        tokenizer=SimpleNamespace(response_template=DELIMITED_TEMPLATE),
+                        tokenizer=SimpleNamespace(
+                            response_template=DELIMITED_TEMPLATE, eos_token_id=None
+                        ),
                         request=request,
                         prefix="<assistant>",
                     )
@@ -563,7 +565,9 @@ class TestResponseTemplateAdapters(CustomTestCase):
 
         framed = ReasoningParser(
             model_type="response_template",
-            tokenizer=SimpleNamespace(response_template=DELIMITED_TEMPLATE),
+            tokenizer=SimpleNamespace(
+                response_template=DELIMITED_TEMPLATE, eos_token_id=None
+            ),
             prefix="<assistant>",
         )
         self.assertEqual(
@@ -578,7 +582,9 @@ class TestResponseTemplateAdapters(CustomTestCase):
         )
         reasoning = ReasoningParser(
             model_type="response_template",
-            tokenizer=SimpleNamespace(response_template=GEMMA4_RESPONSE_TEMPLATE),
+            tokenizer=SimpleNamespace(
+                response_template=GEMMA4_RESPONSE_TEMPLATE, eos_token_id=None
+            ),
             request=request,
             prefix=PREFIX,
         )
