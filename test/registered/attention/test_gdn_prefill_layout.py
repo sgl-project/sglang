@@ -73,7 +73,7 @@ class TestGdnPrefillLayout(CustomTestCase):
                     activation="silu",
                 )
                 batch = SimpleNamespace(
-                    forward_mode=ForwardMode.MIXED,
+                    logical_forward_mode=ForwardMode.MIXED,
                     tbo_parent_token_range=None,
                     extend_seq_lens_cpu=seq_lens,
                     extend_prefix_lens=torch.ones(batch_size, device="cuda"),

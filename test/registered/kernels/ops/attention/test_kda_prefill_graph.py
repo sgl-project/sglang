@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     KDAKernelDispatcher,
@@ -24,6 +25,7 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import KDAPrefillGraph
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -290,6 +292,37 @@ class TestKDAPrefillGraph(CustomTestCase):
             self.assertTrue(torch.equal(self.ssm_pool, ref_ssm), "ssm pool differs")
         self.assertTrue(bool((out[:, total:] == 0).all()), "padded rows not zeroed")
         self.assertTrue(torch.equal(self.conv_pool, ref_conv), "conv pool differs")
+
+    @unittest.skipUnless(is_cuda(), "compact eager conv is CUDA-only")
+    def test_eager_compact_conv_matches_rectangular(self):
+        # One more token takes the rectangular grid from 32 * 255 to 32 * 256.
+        prefixes = [32, 0] * 16
+        long_len = 255 * CAUSAL_CONV1D_FWD_BLOCK_M
+        self.backend.init_forward_metadata(_batch([long_len] + [1] * 31, prefixes))
+        self.assertIsNone(self.backend.forward_metadata.conv_block_table)
+
+        lens = [long_len + 1] + [1] * 31
+        batch = _batch(lens, prefixes)
+        self.backend.init_forward_metadata(batch)
+        meta = self.backend.forward_metadata
+        self.assertEqual(meta.conv_block_table.shape, (256 + 31, 2))
+        mixed = torch.randn(sum(lens), DIM, device="cuda", dtype=torch.bfloat16)
+
+        def convolve(pool, table):
+            return self.backend._convolve_prefill(
+                self.layer,
+                batch,
+                mixed,
+                pool.transpose(-1, -2),
+                meta.mamba_cache_indices,
+                table,
+            )
+
+        ref_pool = self.conv_pool.clone()
+        expected = convolve(ref_pool, None)
+        actual = convolve(self.conv_pool, meta.conv_block_table)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(self.conv_pool, ref_pool, rtol=0, atol=0)
 
     def test_without_radix_tracking(self):
         meta, graph, out = self._capture(track=False)
