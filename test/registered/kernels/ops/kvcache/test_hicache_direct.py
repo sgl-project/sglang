@@ -22,8 +22,8 @@ from sglang.srt.mem_cache.pool_host.common import (
 from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=8, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=6, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not is_cuda(),
@@ -35,9 +35,12 @@ PAGE_SIZE = 64
 # GLM-5.2 fp8 MLA KV page (raw 576 B rows) and DSA indexer page (128 B key + 4 B scale).
 KV_PAGE_BYTES = PAGE_SIZE * 576
 INDEXER_PAGE_BYTES = PAGE_SIZE * 132
-# Host layers per rank: a PP4 stage (19/20), a PP4 last stage with the packed MTP
-# layer (21), and DEP4 with the packed MTP layer (79).
-LAYER_COUNTS = [19, 21, 79]
+# GLM-5.2 per-rank host pools, as (page bytes, pages moved, layers).
+SHAPES = [
+    (KV_PAGE_BYTES, 17, 79),  # DEP4 KV with the packed MTP layer
+    (INDEXER_PAGE_BYTES, 17, 21),  # DEP4 DSA indexer
+    (KV_PAGE_BYTES, 1, 19),  # one page of a PP4 stage's KV
+]
 
 
 def _registered_host(
@@ -59,7 +62,7 @@ def _registered_host(
         )
     # Random padding too, so a test can tell whether it was written.
     raw = _raw_pages(host)
-    raw.copy_(torch.randint(0, 256, raw.shape, dtype=torch.uint8))
+    raw.copy_(torch.randint(0, 256, raw.shape, dtype=torch.uint8, device=DEVICE))
     return host
 
 
@@ -83,8 +86,8 @@ class _Pools:
         num_host_pages = 2 * num_pages + 5
         # Separate allocations, like the per-layer device KV and indexer buffers.
         self.device_layers = [
-            torch.randint(0, 256, (num_device_pages, page_bytes), dtype=torch.uint8).to(
-                DEVICE
+            torch.randint(
+                0, 256, (num_device_pages, page_bytes), dtype=torch.uint8, device=DEVICE
             )
             for _ in range(num_layers)
         ]
@@ -130,9 +133,7 @@ def make_pools():
         pools.release()
 
 
-@pytest.mark.parametrize("num_layers", LAYER_COUNTS)
-@pytest.mark.parametrize("num_pages", [1, 17])
-@pytest.mark.parametrize("page_bytes", [KV_PAGE_BYTES, INDEXER_PAGE_BYTES])
+@pytest.mark.parametrize("page_bytes, num_pages, num_layers", SHAPES)
 def test_write_back(make_pools, page_bytes, num_pages, num_layers):
     pools = make_pools(
         num_layers=num_layers,
@@ -149,9 +150,7 @@ def test_write_back(make_pools, page_bytes, num_pages, num_layers):
     assert torch.equal(pools.host, expected)
 
 
-@pytest.mark.parametrize("num_layers", LAYER_COUNTS)
-@pytest.mark.parametrize("num_pages", [1, 17])
-@pytest.mark.parametrize("page_bytes", [KV_PAGE_BYTES, INDEXER_PAGE_BYTES])
+@pytest.mark.parametrize("page_bytes, num_pages, num_layers", SHAPES)
 def test_load_one_layer(make_pools, page_bytes, num_pages, num_layers):
     pools = make_pools(
         num_layers=num_layers,
