@@ -776,18 +776,39 @@ def test_profile_metrics_use_visible_l2_load_latency(
         l3_clock_calls = []
         sched.enable_hicache_storage = True
         sched.running_batch = SimpleNamespace(reqs=[])
+        sched.running_mbs = [SimpleNamespace(is_empty=lambda: True)]
         sched.waiting_queue = []
         sched.disagg_decode_prealloc_queue = None
         sched.disagg_decode_transfer_queue = None
+        sched.tree_cache.cache_controller.enable_storage = True
         sched.tree_cache.cache_controller.storage_backend = SimpleNamespace(
             on_offline_clock=lambda clock, **kw: l3_clock_calls.append((clock, kw))
         )
         sched.mbs = [None, None]
         sched.get_new_batch_prefill()
-        assert l3_clock_calls[-1][1]["all_stages"] is True
-        sched.mbs = [object(), None]
-        sched.get_new_batch_prefill()
-        assert l3_clock_calls[-1][1]["all_stages"] is False
+        assert l3_clock_calls[-1][1]["sync_from_pp_zero"] is False
+
+        # Non-zero PP stages sync from PP0 only after all microbatches and
+        # pending buffer/cache writes have drained on that stage.
+        with monkeypatch.context() as pp_mp:
+            pp_mp.setattr(
+                "sglang_simulator.simulation.sglang.scheduler.is_pp_rank_zero",
+                lambda: False,
+            )
+            l3_clock_calls.clear()
+            sched.tree_cache.buffer_pipeline.pending_write_queue = ["pending_intent"]
+            sched.get_new_batch_prefill()
+            assert l3_clock_calls == []
+            sched.tree_cache.buffer_pipeline.pending_write_queue = []
+            sched.mbs = [object(), None]
+            sched.get_new_batch_prefill()
+            assert l3_clock_calls == []
+            sched.mbs = [None, None]
+            sched.get_new_batch_prefill()
+            assert l3_clock_calls[-1][1]["sync_from_pp_zero"] is True
+            l3_clock_calls.clear()
+            sched.get_new_prebuilt_batch()
+            assert l3_clock_calls[-1][1]["sync_from_pp_zero"] is True
 
 
 @pytest.mark.parametrize(
