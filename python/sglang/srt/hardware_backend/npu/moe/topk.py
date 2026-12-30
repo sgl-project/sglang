@@ -34,6 +34,10 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+# DeepGEMM-Ascend layout::kNumMaxTokens is independent of workspace capacity.
+_MEGA_GATE_MAX_TOKENS = 1 << 20
+
+
 @lru_cache(maxsize=1)
 def supports_mega_gate() -> bool:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -96,7 +100,14 @@ def finalize_mega_gate_ids(
     ids = ids.to(torch.int32)
     recorder_ids = ids
     if valid is not None:
-        ids = torch.where(valid[:, None], ids, _dummy_ids(ids.shape[1], ids.device))
+        # Dispatch counts zero-weight routes. Spread padding across EP ranks
+        # using logical expert IDs before the placement map is applied.
+        topk = ids.shape[1]
+        start = moe.experts.dispatcher.padding_expert_start(
+            moe.gate.weight.shape[0], topk
+        )
+        padding = _dummy_ids(topk, ids.device, start)
+        ids = torch.where(valid[:, None], ids, padding)
     if not moe.is_hash:
         capture_routed_experts_if_allowed(moe.topk.topk_config, moe.layer_id, ids)
     if dispatch_info is not None:
@@ -116,6 +127,8 @@ def try_mega_gate(
         return None
 
     if not mega_gate.should_use_mega_gate(moe, hidden_states, forward_batch):
+        return None
+    if hidden_states.shape[0] > _MEGA_GATE_MAX_TOKENS:
         return None
     routing = mega_gate.run_mega_gate(
         moe, hidden_states, input_ids, forward_batch=forward_batch, ascend_ops=True

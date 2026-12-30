@@ -37,7 +37,7 @@ _MX_DISPATCH_QUANT_MODE = 4
 _COMPACT_INDEX_MIN_SOC_VERSION = 250
 _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
-_DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
+_DUMMY_IDS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _MASK_CACHE: dict[tuple, torch.Tensor] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
@@ -366,19 +366,19 @@ def _activation_args(config):
     return {"activation": "swiglu"}
 
 
-def _prepare_inputs(x, ids, weights, capacity, is_arch35):
-    rows, topk = ids.shape
-    ids = ids.to(torch.int32).contiguous()
-    weights = weights.float().contiguous()
+def _prepare_inputs(x, state: _MegaMoEState, is_arch35: bool):
+    rows, topk = state.topk_ids.shape
+    ids = state.topk_ids.to(torch.int32).contiguous()
+    weights = state.topk_weights.float().contiguous()
     active = (ids >= 0).all(dim=-1) & (weights != 0).any(dim=-1)
     # Graph padding can use -1 or repeated expert IDs. The provider requires
     # valid, distinct IDs even for rows with zero routing weights.
-    dummy_ids = torch.arange(topk, device=ids.device, dtype=torch.int32)
+    dummy_ids = _dummy_ids(topk, ids.device, state.padding_expert_start)
     ids = torch.where(active[:, None], ids, dummy_ids)
     weights = torch.where(active[:, None], weights, 0)
     if is_arch35:
         x = torch.where(active[:, None], x, 0)
-    padded_rows = max(rows, 1) if is_arch35 else capacity
+    padded_rows = max(rows, 1) if is_arch35 else state.buffer_capacity
     pad = padded_rows - rows
     if pad:
         x = F.pad(x, (0, 0, 0, pad))
@@ -563,11 +563,11 @@ def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
     return index
 
 
-def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
-    key = (device, topk)
+def _dummy_ids(topk: int, device: torch.device, start: int) -> torch.Tensor:
+    key = (device, topk, start)
     ids = _DUMMY_IDS.get(key)
     if ids is None:
-        ids = torch.arange(topk, dtype=torch.int32, device=device)
+        ids = torch.arange(start, start + topk, dtype=torch.int32, device=device)
         _DUMMY_IDS[key] = ids
     return ids
 
@@ -660,9 +660,8 @@ def _prepare_inputs_fast(
         if not compact_index and rows < state.buffer_capacity:
             pad = state.buffer_capacity - rows
             x = F.pad(x, (0, 0, 0, pad))
-            ids = torch.cat(
-                (ids, _dummy_ids(topk, ids.device).expand(pad, topk)), dim=0
-            )
+            dummy_ids = _dummy_ids(topk, ids.device, state.padding_expert_start)
+            ids = torch.cat((ids, dummy_ids.expand(pad, topk)), dim=0)
             weights = F.pad(weights, (0, 0, 0, pad))
             mask_rows = state.buffer_capacity
         else:
@@ -784,13 +783,7 @@ def run_mega_moe(
             num_token_non_padded=num_token_non_padded,
         )
     else:
-        x, ids, weights, mask = _prepare_inputs(
-            x,
-            state.topk_ids,
-            state.topk_weights,
-            state.buffer_capacity,
-            is_arch35,
-        )
+        x, ids, weights, mask = _prepare_inputs(x, state, is_arch35)
     megamoe_kwargs = dict(
         l1_weights=w13,
         l2_weights=w2,
