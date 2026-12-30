@@ -389,6 +389,7 @@ class RadixCache(BasePrefixCache):
             page_size=self.page_size,
             dynamo_format=params.dynamo_kv_event_format,
             lora_names=params.kv_event_lora_names,
+            residency_only=params.kv_event_residency_only,
         )
 
         if params.enable_metrics:
@@ -423,6 +424,7 @@ class RadixCache(BasePrefixCache):
         page_size: int = 1,
         enable_kv_cache_events: bool = False,
         dynamo_kv_event_format: bool = False,
+        kv_event_residency_only: bool = False,
         kv_event_lora_names: Optional[LoRANameTable] = None,
     ) -> RadixCache:
         """Init a radix cache without memory pools for simulation purpose."""
@@ -433,6 +435,7 @@ class RadixCache(BasePrefixCache):
             page_size=page_size,
             enable_kv_cache_events=enable_kv_cache_events,
             dynamo_kv_event_format=dynamo_kv_event_format,
+            kv_event_residency_only=kv_event_residency_only,
             kv_event_lora_names=kv_event_lora_names,
         )
         return RadixCache(params)

@@ -223,6 +223,15 @@ class Mm(msgspec.Struct):
         "skip reading media on a hot metadata-cache hit; only enable it when "
         "the caller guarantees that hashes identify immutable media bytes.",
     ] = False
+    trust_caller_mm_hashes: A[
+        bool,
+        "Trust caller-supplied 64-char hex SHA-256 multimodal hashes "
+        "(GenerateReqInput.mm_hashes or MultimodalDataItem.content_hash) to "
+        "derive deterministic canonical cache identities and pad values "
+        "without binding processor_fingerprint or raw pixels. Only enable when "
+        "a trusted frontend guarantees hash integrity across disaggregated "
+        "tokenization, routing, prefill, and decode workers.",
+    ] = False
     limit_mm_data_per_request: A[
         Optional[Union[str, Dict[str, int]]],
         Arg(

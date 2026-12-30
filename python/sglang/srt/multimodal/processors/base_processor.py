@@ -70,6 +70,7 @@ from sglang.srt.multimodal.transport.feature_transport import (
 )
 from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_mm,
     get_serving,
@@ -1805,6 +1806,15 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             item.modality in self.causal_media_prefix_modalities
             for item in output.mm_items
         )
+        canonical_changed = False
+        if (
+            get_context().is_config_namespace_published("mm")
+            and get_mm().trust_caller_mm_hashes
+        ):
+            for item in output.mm_items:
+                if item.content_hash is not None:
+                    item.set_canonical_caller_identity(item.content_hash)
+                    canonical_changed = True
         preprocess_cache_enabled = (
             self.mm_preprocess_cache.enabled
             if self.mm_preprocess_cache is not None
@@ -1824,9 +1834,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                         item.processor_fingerprint = self.processor_fingerprint
                     item.set_identity(next_uncached_identity())
         if (
-            self._bind_cache_namespaces(output.mm_items)
-            and output.padded_input_ids is not None
-        ):
+            self._bind_cache_namespaces(output.mm_items) or canonical_changed
+        ) and output.padded_input_ids is not None:
             output.padded_input_ids = output.build_padded_input_ids(
                 output.input_ids, output.mm_items
             )
