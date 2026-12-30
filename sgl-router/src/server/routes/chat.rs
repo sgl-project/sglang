@@ -194,10 +194,16 @@ pub(super) async fn serve_http(
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
+    let (body, kv_context) = match &ctx.orchestration {
+        Some(runtime) => runtime.extract(body).map_err(ApiError::BadRequest)?,
+        None => (body, None),
+    };
     let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
     reject_unsupported_media(&ctx, &request.model, &request.media)?;
     request.prefetch_media(&ctx).await?;
-    routing.dispatch(&ctx, request, headers, start).await
+    routing
+        .dispatch(&ctx, request, headers, start, kv_context)
+        .await
 }
 
 /// Reject media the served model cannot read, instead of letting the request
@@ -454,6 +460,7 @@ impl<'a> ModelRouting<'a> {
         mut request: PreparedRequest,
         headers: HeaderMap,
         start: Instant,
+        kv_context: Option<crate::orchestration::KvContext>,
     ) -> Result<Response<Body>, ApiError> {
         let mut excluded = Vec::new();
         let mut failed = None;
@@ -488,9 +495,35 @@ impl<'a> ModelRouting<'a> {
             }
             let duration = duration
                 .get_or_insert_with(|| RequestDurationGuard::new(ctx, &request.model, start));
-            let attempt =
+            let control_authorized = ctx
+                .orchestration
+                .as_ref()
+                .is_some_and(|runtime| runtime.request_prefetch_authorized(&headers));
+            let selected_url = control_authorized.then(|| workers.prefill.url.clone());
+            if let (Some(runtime), Some(context)) = (&ctx.orchestration, &kv_context) {
+                let prefetch = control_authorized
+                    .then(|| request.prefetch_prefix_len())
+                    .flatten();
+                runtime.routed(
+                    context,
+                    &workers.prefill.url,
+                    request.association_tokens(),
+                    request.cache_namespace.cache_salt.as_deref(),
+                    prefetch,
+                );
+            }
+            let mut attempt =
                 forward_request(ctx, &mut request, workers, headers.clone(), start, duration)
                     .await?;
+            if let Some(value) = selected_url
+                .as_deref()
+                .and_then(|url| axum::http::HeaderValue::from_str(url).ok())
+            {
+                attempt
+                    .response
+                    .headers_mut()
+                    .insert("x-sgl-worker-url", value);
+            }
             if attempt.retry_excluding.is_empty() {
                 return Ok(attempt.response);
             }

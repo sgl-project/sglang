@@ -152,6 +152,10 @@ async fn main() -> Result<()> {
         &engine_state,
         external_kv_indexer_client,
     )?;
+    app_context = app_context
+        .with_orchestration()
+        .await
+        .context("start KV hint transport")?;
     app_context.chat_routing = chat_routing;
     app_context.worker_control = Some(Arc::clone(&worker_control));
     let worker_manager_handle = tokio::spawn(manager::run_with_config_and_control(

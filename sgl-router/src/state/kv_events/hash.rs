@@ -40,6 +40,8 @@
 //! inside the non-bigram fast path. Prefix providers choose between them
 //! using the worker-reported bigram flag.
 
+use sgl_kv_indexer::hash::page_digests;
+pub use sgl_kv_indexer::hash::sha256_to_i64;
 use sha2::{Digest, Sha256};
 
 /// Public request fields that define canonical prompt lookup keys.
@@ -109,57 +111,11 @@ pub fn compute_block_hashes(token_ids: &[u32], block_size: usize) -> Vec<i64> {
     chain(token_ids, block_size, None)
 }
 
-fn chain(token_ids: &[u32], block_size: usize, mut prior: Option<[u8; 32]>) -> Vec<i64> {
+fn chain(token_ids: &[u32], block_size: usize, prior: Option<[u8; 32]>) -> Vec<i64> {
     assert!(block_size > 0, "block_size must be positive");
-    if token_ids.is_empty() {
-        return Vec::new();
-    }
-
-    let n = token_ids.len();
-    let num_blocks = n.div_ceil(block_size);
-    let mut out = Vec::with_capacity(num_blocks);
-
-    let mut start = 0;
-    while start < n {
-        let end = (start + block_size).min(n);
-        let digest = chain_block(prior.as_ref(), &token_ids[start..end]);
-        out.push(sha256_to_i64(&digest));
-        prior = Some(digest);
-        start = end;
-    }
-
-    out
-}
-
-/// Hash a single page, optionally chained to a parent block's full 32-byte
-/// SHA256 digest. Returns the new 32-byte digest.
-#[inline]
-fn chain_block(parent_digest: Option<&[u8; 32]>, block_tokens: &[u32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    if let Some(parent) = parent_digest {
-        hasher.update(parent);
-    }
-    for t in block_tokens {
-        hasher.update(t.to_le_bytes());
-    }
-    hasher.finalize().into()
-}
-
-/// Convert a full 32-byte SHA256 digest to the signed i64 truncation that
-/// SGLang publishes on the wire (top 64 bits, big-endian, reinterpreted as
-/// signed).
-///
-/// Mirrors Python's `hash_str_to_int64`:
-/// ```text
-/// uint64_val = int(hash_str[:16], 16)
-/// return uint64_val - 2**64 if uint64_val >= 2**63 else uint64_val
-/// ```
-/// which is equivalent to `i64::from_be_bytes(digest[..8])`.
-#[inline]
-pub fn sha256_to_i64(digest: &[u8; 32]) -> i64 {
-    let mut top = [0u8; 8];
-    top.copy_from_slice(&digest[..8]);
-    i64::from_be_bytes(top)
+    page_digests(token_ids, block_size, prior)
+        .map(|digest| sha256_to_i64(&digest))
+        .collect()
 }
 
 /// Bigram variant of [`compute_block_hashes`], matching the SGLang worker
@@ -317,7 +273,7 @@ mod tests {
     }
 
     /// Helper for tests: derive the expected i64 from a list of tokens
-    /// chained against an optional parent digest. This mirrors `chain_block`
+    /// chained against an optional parent digest. This mirrors `page_digests`
     /// but is duplicated here so a regression in the production helper
     /// cannot also hide itself in the test oracle.
     fn oracle_block_digest(parent: Option<&[u8; 32]>, tokens: &[u32]) -> [u8; 32] {

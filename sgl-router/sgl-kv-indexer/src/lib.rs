@@ -7,6 +7,7 @@
 
 pub mod bridge;
 pub mod client;
+pub mod hash;
 pub mod lora;
 
 pub mod pb {
