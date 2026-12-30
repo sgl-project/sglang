@@ -193,6 +193,11 @@ class SchedulerWeightUpdaterManager:
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
+    def _reset_eplb_generators(self, runners: List[Tuple[str, Any]]) -> None:
+        for _, runner in runners:
+            if runner.eplb_manager is not None:
+                runner.eplb_manager.reset_generator()
+
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         if error := self._weight_update_error("update_weights_from_disk"):
@@ -201,10 +206,12 @@ class SchedulerWeightUpdaterManager:
             )
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
+            runners = self._select_runners()
+            self._reset_eplb_generators(runners)
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             try:
-                for role, runner in self._select_runners():
+                for role, runner in runners:
                     success, message = runner.weight_updater.update_weights_from_disk(
                         recv_req.model_path,
                         recv_req.load_format,
@@ -409,9 +416,11 @@ class SchedulerWeightUpdaterManager:
             return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
+            runners = self._select_runners()
+            self._reset_eplb_generators(runners)
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
+            for role, runner in runners:
                 success, message = runner.weight_updater.update_weights_from_ipc(
                     recv_req
                 )
@@ -446,7 +455,9 @@ class SchedulerWeightUpdaterManager:
         if error := self._weight_update_error("begin_weight_update", recv_req.selector):
             return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
-        for _, runner in self._select_runners(recv_req.selector):
+        runners = self._select_runners(recv_req.selector)
+        self._reset_eplb_generators(runners)
+        for _, runner in runners:
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
         control_request_barrier()
@@ -605,6 +616,7 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             assert_weight_cache_inactive("release_memory_occupation")
+            self._reset_eplb_generators([("target", self.tp_worker.model_runner)])
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )

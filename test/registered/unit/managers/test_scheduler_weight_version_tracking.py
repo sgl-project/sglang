@@ -830,5 +830,76 @@ class TestPluginWeightUpdateReply(CustomTestCase):
         self.assertEqual(merged_failed.received_tensor_counts, [])
 
 
+class TestWeightUpdateResetsEplbGenerator(_WeightUpdaterManagerTestBase):
+    def test_weight_updates_reset_eplb_before_writing_weights(self):
+        cases = [
+            (
+                "disk",
+                lambda m: m.update_weights_from_disk(_request()),
+                "update_weights_from_disk",
+            ),
+            (
+                "ipc",
+                lambda m: m.update_weights_from_ipc(_request()),
+                "update_weights_from_ipc",
+            ),
+            (
+                "begin",
+                lambda m: m.begin_weight_update(BeginWeightUpdateReqInput()),
+                "begin_weight_update",
+            ),
+        ]
+        for label, invoke, updater_method in cases:
+            with self.subTest(case=label):
+                order = []
+                target = _runner()
+                target.eplb_manager = SimpleNamespace(
+                    reset_generator=lambda: order.append("reset")
+                )
+                getattr(target.weight_updater, updater_method).side_effect = (
+                    lambda *a, **kw: (
+                        (order.append("update"), (True, "ok"))[1]
+                        if updater_method != "begin_weight_update"
+                        else order.append("update")
+                    )
+                )
+                result = invoke(self._manager(target, session=False))
+                self.assertTrue(result.success)
+                self.assertEqual(order, ["reset", "update"])
+
+    def test_release_weights_resets_eplb_before_pause(self):
+        for tags, expected_resets in ((["weights"], 1), (["kv_cache"], 0)):
+            with self.subTest(tags=tags):
+                order = []
+                target = _runner()
+                target.eplb_manager = SimpleNamespace(
+                    reset_generator=lambda: order.append("reset")
+                )
+                manager = self._manager(target, session=False)
+                manager.scheduler = SimpleNamespace(
+                    pause_state=SimpleNamespace(paused=False),
+                    request_lists=dict,
+                    disaggregation_mode=updater.DisaggregationMode.NULL,
+                )
+                manager.memory_saver_adapter = SimpleNamespace(
+                    pause=lambda tag: order.append(f"pause:{tag}")
+                )
+                with (
+                    patch("torch.get_device_module"),
+                    patch.object(
+                        updater,
+                        "_export_static_state",
+                        side_effect=lambda model: order.append("export"),
+                    ),
+                ):
+                    result = manager.release_memory_occupation(
+                        ReleaseMemoryOccupationReqInput(tags=tags)
+                    )
+                self.assertTrue(result.success)
+                self.assertEqual(order.count("reset"), expected_resets)
+                if expected_resets:
+                    self.assertEqual(order[:2], ["reset", "export"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,7 @@ def _stream(events, name):
     return SimpleNamespace(
         cuda_stream=0,
         wait_stream=lambda _: events.append(name),
+        synchronize=lambda: events.append("sync"),
         record_event=lambda: SimpleNamespace(synchronize=lambda: events.append("done")),
     )
 
@@ -190,7 +191,7 @@ class TestAsyncRebalance(CustomTestCase):
                 next(gen)
                 self.assertEqual(events[2:], ["compute", 0, [0], "side", 1, "push"])
                 gen.close()
-                self.assertEqual(events[-1], "compute")
+                self.assertEqual(events[-1], "sync")
                 self.assertEqual(weights[1][0].tolist(), [0, 1])
                 self.assertEqual(old.physical_to_logical_map_cpu[:, 0].tolist(), [1, 0])
                 retry = move(nnodes=1)
@@ -346,6 +347,49 @@ class TestAsyncRebalance(CustomTestCase):
                 manager.on_forward_pass_end()
         self.assertEqual(plans, [None])
         self.assertEqual(votes, [(expected_group, rank)])
+
+    def test_reset_at_transfer_yield_preserves_updated_weights(self):
+        events = []
+        with (
+            self._planning_manager(events, 0, 2) as (manager, weights, meta),
+            get_parallel().override(tp_group=SimpleNamespace()),
+            patch.object(dist, "is_initialized", return_value=True),
+            patch.object(dist, "get_world_size", return_value=2),
+            patch.object(dist, "all_reduce", side_effect=lambda *a, **kw: None),
+            patch.object(eplb_manager, "get_eplb_group", return_value=None),
+        ):
+            buf = torch.empty(2, dtype=torch.int64)
+
+            def push(sends, pointers, stream):
+                events.append("push")
+                for layer, src, peer, row in sends:
+                    buf[row] = weights[src]
+
+            def create(template, fmt, vote):
+                return SimpleNamespace(
+                    fmt=fmt,
+                    local_views=[buf.view(torch.int32).view(2, 2)],
+                    push_packed=push,
+                    barrier=lambda channel: events.append(channel),
+                )
+
+            with (
+                _mock_nccl(2, lambda out, local: out.copy_(local.repeat(2))),
+                patch.object(SymmMemPackedCommunicator, "try_create", create),
+            ):
+                # Advance through the rebalance interval, async plan, and push yield.
+                for _ in range(5):
+                    manager.on_forward_pass_end()
+                self.assertEqual(events[-1], "push")
+                # Online weight update resets the generator before loading new weights.
+                manager.reset_generator()
+                self.assertEqual(events[-1], "sync")
+                weights.copy_(torch.tensor([100, 101]))
+                manager.on_forward_pass_end()
+                self.assertEqual(weights.tolist(), [100, 101])
+                self.assertEqual(
+                    meta.physical_to_logical_map_cpu[0].tolist(), [0, 1, 2, 3]
+                )
 
 
 if __name__ == "__main__":

@@ -165,10 +165,12 @@ class ExpertLocationUpdater:
                     pointers = batch.prepare_indices(expanded, comm)
                     comm.push_packed(batch.sends, pointers, transfer.cuda_stream)
                 yield
-            finally:
-                # On close, drain local pushes before the next collective layout check.
-                compute = torch.cuda.current_stream()
-                compute.wait_stream(transfer)
+            except BaseException:
+                # On close/abort, drain local pushes before any weight write or unmap.
+                transfer.synchronize()
+                raise
+            compute = torch.cuda.current_stream()
+            compute.wait_stream(transfer)
             comm.barrier(channel=0)
             batch.commit(expanded, comm.local_views, compute.cuda_stream)
             layer_ids = batch.layer_ids
