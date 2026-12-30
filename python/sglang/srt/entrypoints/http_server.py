@@ -24,6 +24,7 @@ import errno
 import inspect
 import ipaddress
 import logging
+import math
 import os
 import signal
 import socket
@@ -1083,6 +1084,18 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             ret = await _global_state.tokenizer_manager.generate_request(
                 obj, request
             ).__anext__()
+            # JSON serialization turns NaN and infinities into null.
+            # Reject invalid sampled-token scores before they reach a trainer.
+            if obj.return_logprob:
+                for output in ret if isinstance(ret, list) else (ret,):
+                    for score, token_id, *_ in output.get("meta_info", {}).get(
+                        "output_token_logprobs", ()
+                    ):
+                        if score is None or not math.isfinite(score):
+                            raise HTTPException(
+                                status_code=500,
+                                detail=f"Invalid sampled-token logprob for token {token_id}",
+                            )
             return orjson_response(ret)
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")
