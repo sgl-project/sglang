@@ -959,7 +959,7 @@ class Envs:
     # from prefill in a disjoint range.
     SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO = EnvFloat(1.0)
     # Optional cap (in virtual alignment pages) on the decode-side HiCache
-    # local restore range; None leaves it uncapped.
+    # local restore range. Unset means uncapped. Zero disables local restoration.
     SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES = EnvInt(None)
 
     # ===================================================================

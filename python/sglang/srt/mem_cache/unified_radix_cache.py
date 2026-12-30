@@ -32,7 +32,7 @@ from sglang.srt.distributed.parallel_state import isend_outside_profiler
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
-from sglang.srt.managers.cache_controller import CacheOperation
+from sglang.srt.managers.cache_controller import CacheOperation, UnfinishedLoadError
 from sglang.srt.managers.load_snapshot import PrefetchLoadStats
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
@@ -53,6 +53,8 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
     InsertParams,
     InsertResult,
+    LoadBackGeneration,
+    LoadBackToken,
     MatchPrefixParams,
     MatchResult,
     TreeLock,
@@ -671,11 +673,10 @@ class UnifiedRadixCache(BasePrefixCache):
             NodeId, list[tuple[tuple[NodeId, ...], Optional[NodeId]]]
         ] = {}
         self._pending_load_back_nodes: list[NodeId] = []
-        self._next_load_back_gen: int = 0
-        self._latest_load_back_token: tuple[int, int] = (-1, 0)
-        self._ack_load_meta: dict[int, tuple[int, int, tuple[NodeId, ...]]] = {}
-        self._failed_load_back_gens: set[int] = set()
-        self._completed_load_back_gens: set[int] = set()
+        self._latest_load_back_token: LoadBackToken = (-1, None)
+        self._ack_load_meta: dict[
+            int, tuple[int, LoadBackGeneration, tuple[NodeId, ...]]
+        ] = {}
         self._failed_load_back_events: set[int] = set()
         self._tainted_spans: list[tuple[NodeId, Optional[NodeId], bool]] = []
         self._tainted_device_nodes: set[NodeId] = set()
@@ -1481,7 +1482,9 @@ class UnifiedRadixCache(BasePrefixCache):
         result.device_frees.clear()
         self._apply_eviction_result(result)
 
-    def _apply_device_eviction(self, node_id: NodeId, result: BaseEvictionResult) -> None:
+    def _apply_device_eviction(
+        self, node_id: NodeId, result: BaseEvictionResult
+    ) -> None:
         quarantine = node_id in self._quarantined_nodes
         self._apply_eviction_result_maybe_quarantined(result, quarantine=quarantine)
         if quarantine:
@@ -5754,13 +5757,12 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = getattr(self, "cache_controller", None)
         counter = getattr(cc, "layer_done_counter", None) if cc is not None else None
         counter_events = getattr(counter, "events", None)
-        failed_gens = getattr(self, "_failed_load_back_gens", None)
         ready_count = 0
         for ack in ack_queue:
             meta = ack_meta_map.get(id(ack)) if ack_meta_map else None
             consumer_idx = meta[0] if meta is not None else -1
-            load_gen = meta[1] if meta is not None else 0
-            if failed_gens and load_gen > 0 and load_gen in failed_gens:
+            load_gen = meta[1] if meta is not None else None
+            if load_gen is not None and load_gen.outcome == "failed":
                 ready_count += 1
                 continue
             counter_ev = (
@@ -6532,13 +6534,13 @@ class UnifiedRadixCache(BasePrefixCache):
     def abort_started_load_back(
         self,
         consumer_index: int,
-        load_gen: int,
+        load_gen: Optional[LoadBackGeneration],
         pending_nodes: Sequence[NodeId],
     ) -> None:
         """Undo a locally-started load-back batch when a peer TP rank failed
         in ``start_loading()``, keeping ``ack_load_queue`` and L1 symmetric."""
-        if load_gen > 0:
-            self._failed_load_back_gens.add(load_gen)
+        if load_gen is not None:
+            load_gen.outcome = "failed"
         if consumer_index >= 0:
             self._failed_load_back_events.add(consumer_index)
 
@@ -6570,6 +6572,17 @@ class UnifiedRadixCache(BasePrefixCache):
                 remove_from_load_queue=False,
             )
 
+    def drain_decode_stage_loads(self) -> None:
+        """Drain only this PP stage's loads. Other stages admit on different ticks."""
+        cc = self.cache_controller
+        if cc is None or not cc.ack_load_queue:
+            return
+        ready = torch.tensor(
+            [self._count_ready_acks(cc.ack_load_queue)], dtype=torch.int64, device="cpu"
+        )
+        self._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
+        self.loading_check(finish_count=int(ready.item()))
+
     def loading_check(self, finish_count: Optional[int] = None) -> None:
         """Poll load-back completions."""
         cc = self.cache_controller
@@ -6600,8 +6613,6 @@ class UnifiedRadixCache(BasePrefixCache):
 
         acks = [cc.ack_load_queue.pop(0) for _ in range(finish_count)]
         ack_meta_map = getattr(self, "_ack_load_meta", None)
-        failed_gens = getattr(self, "_failed_load_back_gens", None)
-        completed_gens = getattr(self, "_completed_load_back_gens", None)
         failed_events = getattr(self, "_failed_load_back_events", None)
         load_back_meta = getattr(self, "_load_back_meta", None)
         counter = getattr(cc, "layer_done_counter", None)
@@ -6609,15 +6620,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
         local_failed: list[int] = []
         local_unquiesced: list[bool] = []
-        ack_metas: list[tuple[int, int]] = []
+        ack_metas: list[LoadBackToken] = []
         for ack in acks:
             meta = ack_meta_map.pop(id(ack), None) if ack_meta_map is not None else None
             consumer_idx = meta[0] if meta is not None else -1
-            load_gen = meta[1] if meta is not None else 0
+            load_gen = meta[1] if meta is not None else None
             ack_metas.append((consumer_idx, load_gen))
 
             failed = bool(getattr(ack.finish_event, "failed", False)) or (
-                failed_gens is not None and load_gen > 0 and load_gen in failed_gens
+                load_gen is not None and load_gen.outcome == "failed"
             )
             unquiesced = getattr(ack.finish_event, "quiesced", None) is False
             try:
@@ -6680,9 +6691,9 @@ class UnifiedRadixCache(BasePrefixCache):
         for ack, (consumer_idx, load_gen), is_failed, is_unquiesced in zip(
             acks, ack_metas, agreed_failed, local_unquiesced
         ):
+            if load_gen is not None:
+                load_gen.outcome = "failed" if is_failed else "ready"
             if is_failed:
-                if failed_gens is not None and load_gen > 0:
-                    failed_gens.add(load_gen)
                 if failed_events is not None and consumer_idx >= 0:
                     failed_events.add(consumer_idx)
                 self.rollback_load_back(
@@ -6691,9 +6702,6 @@ class UnifiedRadixCache(BasePrefixCache):
                     remove_from_load_queue=False,
                 )
                 continue
-
-            if completed_gens is not None and load_gen > 0:
-                completed_gens.add(load_gen)
 
             for ack_id in ack.node_ids:
                 if (
@@ -7134,9 +7142,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ack_len_before = len(ack_queue) if ack_queue is not None else 0
             try:
                 consumer_index = self.cache_controller.start_loading()
-            except Exception:
-                self._next_load_back_gen += 1
-                self._failed_load_back_gens.add(self._next_load_back_gen)
+            except Exception as exc:
                 self._pending_load_back_nodes.clear()
                 if hasattr(self.cache_controller, "load_queue"):
                     self.cache_controller.load_queue.clear()
@@ -7150,14 +7156,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 if pending_nodes:
                     self.rollback_load_back(
                         pending_nodes,
-                        quarantine_device_slots=False,
+                        quarantine_device_slots=isinstance(exc, UnfinishedLoadError),
                         remove_from_load_queue=False,
                     )
                 raise
             self._pending_load_back_nodes.clear()
             if consumer_index >= 0:
-                self._next_load_back_gen += 1
-                load_gen = self._next_load_back_gen
+                load_gen = LoadBackGeneration()
                 self._failed_load_back_events.discard(consumer_index)
                 self._latest_load_back_token = (consumer_index, load_gen)
                 if ack_queue is not None and len(ack_queue) > ack_len_before:
@@ -7173,11 +7178,11 @@ class UnifiedRadixCache(BasePrefixCache):
             return consumer_index
         return 0
 
-    def latest_load_back_token(self) -> tuple[int, int]:
+    def latest_load_back_token(self) -> LoadBackToken:
         """Return ``(consumer_index, load_gen)`` of the most recently started load."""
-        return getattr(self, "_latest_load_back_token", (-1, 0))
+        return self._latest_load_back_token
 
-    def active_load_back_tokens(self) -> tuple[tuple[int, int], ...]:
+    def active_load_back_tokens(self) -> tuple[LoadBackToken, ...]:
         """Return all ``(consumer_index, load_gen)`` batches currently pending
         in ``ack_load_queue`` (preserving submission order)."""
         cc = getattr(self, "cache_controller", None)
@@ -7185,8 +7190,8 @@ class UnifiedRadixCache(BasePrefixCache):
             return ()
         ack_queue = getattr(cc, "ack_load_queue", None)
         ack_meta_map = getattr(self, "_ack_load_meta", None)
-        tokens: list[tuple[int, int]] = []
-        seen: set[tuple[int, int]] = set()
+        tokens: list[LoadBackToken] = []
+        seen: set[LoadBackToken] = set()
         if ack_queue and ack_meta_map:
             for ack in ack_queue:
                 meta = ack_meta_map.get(id(ack))
@@ -7201,22 +7206,15 @@ class UnifiedRadixCache(BasePrefixCache):
         prod_idx = getattr(counter, "producer_index", -1)
         if prod_idx >= 0:
             latest_idx, latest_gen = self.latest_load_back_token()
-            if latest_idx == prod_idx and latest_gen > 0:
+            if latest_idx == prod_idx and latest_gen is not None:
                 return ((latest_idx, latest_gen),)
-            return ((prod_idx, 0),)
+            return ((prod_idx, None),)
         return ()
 
-    def load_back_token_has_tracked_nodes(self, load_gen: int) -> bool:
-        """Return True if ``load_gen`` is mapped to explicit batch node IDs."""
-        if load_gen <= 0:
-            return False
-        _, batch_nodes = self._find_pending_ack_for_gen(load_gen)
-        return bool(batch_nodes)
-
     def _find_pending_ack_for_gen(
-        self, load_gen: int
+        self, load_gen: Optional[LoadBackGeneration]
     ) -> tuple[Optional[Any], tuple[NodeId, ...]]:
-        if load_gen <= 0 or self.cache_controller is None:
+        if load_gen is None or self.cache_controller is None:
             return None, ()
         ack_queue = getattr(self.cache_controller, "ack_load_queue", None)
         ack_meta_map = getattr(self, "_ack_load_meta", None)
@@ -7228,7 +7226,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 return ack, meta[2]
         return None, ()
 
-    def poll_load_back_token(self, consumer_index: int, load_gen: int = 0) -> str:
+    def poll_load_back_token(
+        self, consumer_index: int, load_gen: Optional[LoadBackGeneration] = None
+    ) -> str:
         """Poll a ``(consumer_index, load_gen)`` load-back batch.
 
         Returns ``"ready"``, ``"pending"``, or ``"failed"``. Checks BOTH the
@@ -7236,21 +7236,18 @@ class UnifiedRadixCache(BasePrefixCache):
         so a fault on either event is never missed and ring-buffer slot reuse
         cannot clobber an earlier generation's verdict.
         """
-        if load_gen > 0:
-            if load_gen in self._failed_load_back_gens:
-                return "failed"
-            if load_gen in self._completed_load_back_gens:
-                return "ready"
+        if load_gen is not None and load_gen.outcome is not None:
+            return load_gen.outcome
         if consumer_index < 0 or self.cache_controller is None:
             return "ready"
-        if load_gen == 0 and consumer_index in self._failed_load_back_events:
+        if load_gen is None and consumer_index in self._failed_load_back_events:
             return "failed"
 
         ack, batch_nodes = self._find_pending_ack_for_gen(load_gen)
 
         def _mark_failed() -> str:
-            if load_gen > 0:
-                self._failed_load_back_gens.add(load_gen)
+            if load_gen is not None:
+                load_gen.outcome = "failed"
             if consumer_index >= 0:
                 self._failed_load_back_events.add(consumer_index)
             if batch_nodes:
@@ -7271,7 +7268,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 except Exception as e:
                     logger.warning(
                         "HiCache load-back counter event query() failed for "
-                        "consumer_index=%d load_gen=%d: %s",
+                        "consumer_index=%d load_gen=%s: %s",
                         consumer_index,
                         load_gen,
                         e,
@@ -7289,7 +7286,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 except Exception as e:
                     logger.warning(
                         "HiCache load-back ack finish_event query() failed for "
-                        "consumer_index=%d load_gen=%d: %s",
+                        "consumer_index=%d load_gen=%s: %s",
                         consumer_index,
                         load_gen,
                         e,
@@ -7298,16 +7295,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
         return "ready" if (counter_done and ack_done) else "pending"
 
-    def is_load_back_event_failed(self, consumer_index: int, load_gen: int = 0) -> bool:
+    def is_load_back_event_failed(
+        self, consumer_index: int, load_gen: Optional[LoadBackGeneration] = None
+    ) -> bool:
         """Return True if this rank's load-back event failed or errored."""
-        if load_gen > 0:
-            if load_gen in self._failed_load_back_gens:
-                return True
-            if load_gen in self._completed_load_back_gens:
-                return False
+        if load_gen is not None and load_gen.outcome is not None:
+            return load_gen.outcome == "failed"
         if consumer_index < 0:
             return False
-        if load_gen == 0 and consumer_index in self._failed_load_back_events:
+        if load_gen is None and consumer_index in self._failed_load_back_events:
             return True
         cc = self.cache_controller
         if cc is None:
@@ -7325,7 +7321,9 @@ class UnifiedRadixCache(BasePrefixCache):
             return True
         return False
 
-    def is_load_back_event_done(self, consumer_index: int, load_gen: int = 0) -> bool:
+    def is_load_back_event_done(
+        self, consumer_index: int, load_gen: Optional[LoadBackGeneration] = None
+    ) -> bool:
         """Return True after this rank's load-back event is complete."""
         return self.poll_load_back_token(consumer_index, load_gen) == "ready"
 

@@ -17,6 +17,8 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
     InitLoadBackParams,
+    LoadBackGeneration,
+    LoadBackToken,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.common import _req_radix_key
@@ -213,10 +215,10 @@ def _drop_l3_and_recheck_l2(tree_cache: Any, prefix_match: DecodePrefixMatch) ->
 
 
 def _poll_load_back_event(
-    tree_cache: Any, consumer_index: int, load_gen: int = 0
+    tree_cache: Any, consumer_index: int, load_gen: Optional[LoadBackGeneration] = None
 ) -> HiCacheRestoreResult:
     """Poll completion or failure of a HiCache load-back batch."""
-    if consumer_index < 0 and load_gen <= 0:
+    if consumer_index < 0 and load_gen is None:
         return HiCacheRestoreResult.READY
     try:
         poll_token_fn = getattr(tree_cache, "poll_load_back_token", None)
@@ -247,7 +249,7 @@ def _poll_load_back_event(
         return HiCacheRestoreResult.PENDING
     except Exception as e:
         logger.warning(
-            "HiCache load-back event poll failed for consumer_index=%d load_gen=%d: %s",
+            "HiCache load-back event poll failed for consumer_index=%d load_gen=%s: %s",
             consumer_index,
             load_gen,
             e,
@@ -335,6 +337,14 @@ class DecodeHiCachePreallocMixin:
         the disjoint local restore span via ``_select_decode_restore_span``.
         """
         prefix_indices = self.tree_cache.prefix_device_indices(req)
+        if not self.scheduler.enable_decode_hicache:
+            return DecodePrefixMatch(
+                prefix_indices=prefix_indices,
+                l2_host_hit_length=0,
+                l3_storage_hit_length=0,
+                last_device_node=result.last_device_node,
+            )
+
         l1_prefix_len = len(prefix_indices)
         available_l2 = max(0, int(result.host_hit_length))
         local_l1_plus_l2 = l1_prefix_len + available_l2
@@ -348,12 +358,7 @@ class DecodeHiCachePreallocMixin:
         # multi-stage PP (avoids cross-stage PP collectives during admission).
         last_host_node = None
         local_l3_eligible = False
-        if (
-            self.scheduler.enable_decode_hicache
-            and self.tree_cache.enable_storage
-            and not supports_mamba
-            and not pp_multi_stage
-        ):
+        if self.tree_cache.enable_storage and not supports_mamba and not pp_multi_stage:
             last_host_node = result.last_host_node
             if last_host_node is not None and (
                 self.tree_cache.is_backuped(last_host_node)
@@ -797,8 +802,8 @@ class DecodeHiCacheTransferMixin:
 
     def _queue_hicache_load_back_from_rematch(
         self, dr: DecodeRequest, rematch: Any
-    ) -> bool:
-        """Execute ``init_load_back`` for a preflighted request."""
+    ) -> tuple[bool, Any]:
+        """Return (queued, new node to roll back if a peer refuses this load)."""
         pm = dr.prefix_match
         owned_node = dr.req.last_node
         load_back_refusals = getattr(dr.req, "load_back_refusals", 0)
@@ -830,7 +835,7 @@ class DecodeHiCacheTransferMixin:
                 pm.l3_storage_hit_length,
             )
             dr.hicache_restore_status = HiCacheRestoreResult.FAILED
-            return False
+            return False, None
         finally:
             dr.req.last_node = owned_node
 
@@ -839,7 +844,7 @@ class DecodeHiCacheTransferMixin:
             and getattr(dr.req, "load_back_refusals", 0) == load_back_refusals
         ):
             # A deferred load did not refuse admission; retry next tick.
-            return False
+            return False, None
         # Consume the L3 span only once load-back is queued, not on deferred retries.
         if load_back is not None and pm.l3_storage_hit_length > 0:
             pop_span_fn = getattr(self.tree_cache, "pop_prefetch_loaded_span", None)
@@ -848,45 +853,26 @@ class DecodeHiCacheTransferMixin:
                     dr.req.cache_request_handle
                 )
         loaded_len, restored_node = load_back or (0, None)
-        # Failback: total coverage < required prefix means device alloc likely failed.
+        restored_kv_indices = None
         if (
-            load_back is None
-            or rematch.device_prefix_len + loaded_len < pm.decode_prefix_len
+            load_back is not None
+            and rematch.device_prefix_len + loaded_len >= pm.decode_prefix_len
+        ):
+            restored_kv_indices = self.tree_cache.path_device_indices(restored_node)[
+                pm.l1_prefix_len : pm.decode_prefix_len
+            ]
+        if (
+            restored_kv_indices is None
+            or len(restored_kv_indices) != pm.restore_token_count
         ):
             logger.warning(
-                "HiCache load_back failed for rid=%s: device_indices=%d, "
-                "new_indices=%d, expected decode_prefix_len=%d (l1=%d, l2=%d, l3=%d)",
+                "HiCache incomplete load for rid=%s: device=%d loaded=%d "
+                "restored=%d expected=%d",
                 dr.req.rid,
                 rematch.device_prefix_len,
                 loaded_len,
-                pm.decode_prefix_len,
-                pm.l1_prefix_len,
-                pm.l2_host_hit_length,
-                pm.l3_storage_hit_length,
-            )
-            if loaded_len > 0 and hasattr(self.tree_cache, "rollback_load_back"):
-                self.tree_cache.rollback_load_back(
-                    [restored_node],
-                    quarantine_device_slots=False,
-                    remove_from_load_queue=True,
-                )
-            dr.hicache_restore_status = HiCacheRestoreResult.FAILED
-            return False
-
-        # The load published its span: the restored path holds the whole prefix.
-        restored_kv_indices = self.tree_cache.path_device_indices(restored_node)[
-            pm.l1_prefix_len : pm.decode_prefix_len
-        ]
-        if len(restored_kv_indices) != pm.restore_token_count:
-            logger.warning(
-                "HiCache load_back path length mismatch for rid=%s: "
-                "restored_indices=%d, expected restore_token_count=%d "
-                "(l1=%d, decode_prefix_len=%d)",
-                dr.req.rid,
-                len(restored_kv_indices),
+                len(restored_kv_indices) if restored_kv_indices is not None else 0,
                 pm.restore_token_count,
-                pm.l1_prefix_len,
-                pm.decode_prefix_len,
             )
             if loaded_len > 0 and hasattr(self.tree_cache, "rollback_load_back"):
                 self.tree_cache.rollback_load_back(
@@ -895,16 +881,14 @@ class DecodeHiCacheTransferMixin:
                     remove_from_load_queue=True,
                 )
             dr.hicache_restore_status = HiCacheRestoreResult.FAILED
-            return False
+            return False, None
 
         dr.req.host_loaded_length = max(
             0, pm.decode_prefix_len - rematch.device_prefix_len
         )
         dr.hicache_restored_kv_indices = restored_kv_indices
         dr.hicache_restore_lock = self.tree_cache.lock(restored_node)
-        dr._hicache_queued_load_node = restored_node if loaded_len > 0 else None
-
-        return True
+        return True, restored_node if loaded_len > 0 else None
 
     def _try_hicache_queue_load_back(self, dr: DecodeRequest) -> bool:
         """Prepare the promised prefix and hold its lock until commit/abort."""
@@ -918,9 +902,76 @@ class DecodeHiCacheTransferMixin:
             return False
         if dr.prefix_match is None or not dr.prefix_match.needs_local_restore:
             return True
-        return DecodeHiCacheTransferMixin._queue_hicache_load_back_from_rematch(
+        queued, _ = DecodeHiCacheTransferMixin._queue_hicache_load_back_from_rematch(
             self, dr, rematch
         )
+        return queued
+
+    def _fail_hicache_restore(self, dr: DecodeRequest) -> None:
+        if dr.hicache_restore_lock is not None:
+            self.tree_cache.unlock(dr.hicache_restore_lock)
+            dr.hicache_restore_lock = None
+        dr.hicache_restored_kv_indices = None
+        dr.hicache_restore_status = HiCacheRestoreResult.FAILED
+
+    def _check_hicache_restore(
+        self, dr: DecodeRequest, results_map: dict[LoadBackToken, HiCacheRestoreResult]
+    ) -> None:
+        tokens = dr.hicache_load_tokens
+        has_tainted_fn = getattr(self.tree_cache, "has_tainted_ancestor", None)
+        taint_span_fn = getattr(self.tree_cache, "taint_device_node_span", None)
+        is_l1_follower = (
+            dr.prefix_match is None or not dr.prefix_match.needs_local_restore
+        )
+        token_results = [
+            results_map.get(tok, HiCacheRestoreResult.PENDING) for tok in tokens
+        ]
+        # Check taint AFTER polling tokens (polling a failed token taints
+        # its batch nodes immediately even before loading_check reaps it).
+        if callable(has_tainted_fn):
+            lock_node = (
+                dr.hicache_restore_lock.node
+                if dr.hicache_restore_lock is not None
+                else None
+            )
+            req_node = getattr(dr.req, "last_node", None)
+            if (lock_node is not None and has_tainted_fn(lock_node)) or (
+                req_node is not None and has_tainted_fn(req_node)
+            ):
+                if lock_node is not None and callable(taint_span_fn):
+                    taint_span_fn(lock_node, req_node, quarantine=False)
+                self._fail_hicache_restore(dr)
+                return
+        any_pending = any(r == HiCacheRestoreResult.PENDING for r in token_results)
+        any_failed = any(r == HiCacheRestoreResult.FAILED for r in token_results)
+        if any_failed:
+            own_token = (
+                dr.hicache_load_consumer_index,
+                dr.hicache_load_gen,
+            )
+            own_failed = (
+                not is_l1_follower
+                and own_token[0] >= 0
+                and results_map.get(own_token) == HiCacheRestoreResult.FAILED
+            )
+            # Direct restoring requests always fail when their own batch
+            # fails. Any request also fails if an untracked/legacy batch
+            # failed or taint tracking is unavailable; tracked earlier
+            # batches that touched this request's path already tripped
+            # has_tainted_fn above.
+            if (
+                own_failed
+                or not callable(has_tainted_fn)
+                or getattr(dr.req, "last_node", None) is None
+                or any(
+                    r == HiCacheRestoreResult.FAILED and tok[1] is None
+                    for tok, r in zip(tokens, token_results)
+                )
+            ):
+                self._fail_hicache_restore(dr)
+                return
+        if not any_pending:
+            dr.hicache_restore_status = HiCacheRestoreResult.READY
 
     def _process_hicache_local_restores(self, decode_reqs: List[DecodeRequest]) -> None:
         if not hasattr(self.tree_cache, "is_load_back_event_done"):
@@ -947,108 +998,26 @@ class DecodeHiCacheTransferMixin:
                     dr.hicache_restore_status = HiCacheRestoreResult.FAILED
             return
 
-        has_tainted_fn = getattr(self.tree_cache, "has_tainted_ancestor", None)
-        taint_span_fn = getattr(self.tree_cache, "taint_device_node_span", None)
-
-        def _req_tokens(dr: DecodeRequest) -> tuple[tuple[int, int], ...]:
-            tokens = getattr(dr, "hicache_load_tokens", ())
-            if tokens:
-                return tuple(tokens)
-            if dr.hicache_load_consumer_index >= 0:
-                return (
-                    (
-                        dr.hicache_load_consumer_index,
-                        getattr(dr, "hicache_load_gen", 0),
-                    ),
-                )
-            return ()
-
-        def _fail_dr(dr: DecodeRequest) -> None:
-            if dr.hicache_restore_lock is not None:
-                self.tree_cache.unlock(dr.hicache_restore_lock)
-                dr.hicache_restore_lock = None
-            dr.hicache_restored_kv_indices = None
-            dr.hicache_restore_status = HiCacheRestoreResult.FAILED
-
-        def _evaluate_bound_dr(
-            dr: DecodeRequest, results_map: dict[tuple[int, int], HiCacheRestoreResult]
-        ) -> None:
-            tokens = _req_tokens(dr)
-            if not tokens:
-                return
-            is_l1_follower = (
-                dr.prefix_match is None or not dr.prefix_match.needs_local_restore
-            )
-            token_results = [
-                results_map.get(tok, HiCacheRestoreResult.PENDING) for tok in tokens
-            ]
-            # Check taint AFTER polling tokens (polling a failed token taints
-            # its batch nodes immediately even before loading_check reaps it).
-            if callable(has_tainted_fn):
-                lock_node = (
-                    dr.hicache_restore_lock.node
-                    if dr.hicache_restore_lock is not None
-                    else None
-                )
-                req_node = getattr(dr.req, "last_node", None)
-                if (lock_node is not None and has_tainted_fn(lock_node)) or (
-                    req_node is not None and has_tainted_fn(req_node)
-                ):
-                    if lock_node is not None and callable(taint_span_fn):
-                        taint_span_fn(lock_node, req_node, quarantine=False)
-                    _fail_dr(dr)
-                    return
-            any_pending = any(r == HiCacheRestoreResult.PENDING for r in token_results)
-            any_failed = any(r == HiCacheRestoreResult.FAILED for r in token_results)
-            if any_failed:
-                own_token = (
-                    dr.hicache_load_consumer_index,
-                    getattr(dr, "hicache_load_gen", 0),
-                )
-                own_failed = (
-                    not is_l1_follower
-                    and own_token[0] >= 0
-                    and results_map.get(own_token) == HiCacheRestoreResult.FAILED
-                )
-                # Direct restoring requests always fail when their own batch
-                # fails. Any request also fails if an untracked/legacy batch
-                # failed or taint tracking is unavailable; tracked earlier
-                # batches that touched this request's path already tripped
-                # has_tainted_fn above.
-                if (
-                    own_failed
-                    or not callable(has_tainted_fn)
-                    or getattr(dr.req, "last_node", None) is None
-                    or any(
-                        r == HiCacheRestoreResult.FAILED and tok[1] <= 0
-                        for tok, r in zip(tokens, token_results)
-                    )
-                ):
-                    _fail_dr(dr)
-                    return
-            if not any_pending:
-                dr.hicache_restore_status = HiCacheRestoreResult.READY
-
         # Phase A: poll all bound load-back tokens and check whether any
         # ancestor on the restored or matched L1 path was tainted.
-        event_tokens = sorted(
-            {tok for dr in active for tok in _req_tokens(dr) if tok[0] >= 0}
+        event_tokens = dict.fromkeys(
+            tok for dr in active for tok in dr.hicache_load_tokens if tok[0] >= 0
         )
         event_results = {
             token: _poll_load_back_event(self.tree_cache, token[0], token[1])
             for token in event_tokens
         }
         for dr in active:
-            if not _req_tokens(dr):
+            if not dr.hicache_load_tokens:
                 continue
-            _evaluate_bound_dr(dr, event_results)
+            self._check_hicache_restore(dr, event_results)
 
         # Phase B: queue new load_back ops in lockstep across intra-stage ranks.
         candidates = [
             dr
             for dr in active
             if dr.hicache_restore_status == HiCacheRestoreResult.PENDING
-            and not _req_tokens(dr)
+            and not dr.hicache_load_tokens
         ]
         if not candidates:
             return
@@ -1059,8 +1028,16 @@ class DecodeHiCacheTransferMixin:
         if agreed_has_slot == 0:
             return
 
-        # Step B1: preflight every candidate across intra-stage ranks BEFORE
-        # any rank mutates its tree or allocates device pages in init_load_back.
+        ready = self._select_ready_hicache_restores(candidates, groups)
+        if ready:
+            queued = self._queue_hicache_restores(ready, groups)
+            if queued:
+                self._start_hicache_restores(queued, groups)
+
+    def _select_ready_hicache_restores(
+        self, candidates: list[DecodeRequest], groups: list[Any]
+    ) -> list[tuple[DecodeRequest, Any]]:
+        """Agree on admission before any rank mutates the tree or allocates pages."""
         preflight_codes: list[int] = []
         preflight_rematches: list[Any] = []
         for dr in candidates:
@@ -1078,18 +1055,17 @@ class DecodeHiCacheTransferMixin:
             elif agreed_code == 2:
                 ready_candidates.append((dr, rematch))
 
-        if not ready_candidates:
-            return
+        return ready_candidates
 
-        # Step B2: execute init_load_back for agreed-ready candidates and sync
-        # outcomes so any rank-local allocation failure is rolled back before
-        # start_loading() creates asymmetric ack_load_queue entries.
+    def _queue_hicache_restores(
+        self, ready_candidates: list[tuple[DecodeRequest, Any]], groups: list[Any]
+    ) -> list[DecodeRequest]:
+        """Queue agreed restores and roll back unmatched loads before submission."""
         # State codes (MIN-reduced across ranks): 0 = FAILED, 1 = RETRY, 2 = QUEUED
         local_states: list[int] = []
         queued_nodes: list[Any] = []
         tree_mutated_in_batch = False
         for idx, (dr, rematch) in enumerate(ready_candidates):
-            dr._hicache_queued_load_node = None
             if dr.prefix_match is None or not dr.prefix_match.needs_local_restore:
                 local_states.append(2)
                 queued_nodes.append(None)
@@ -1112,10 +1088,10 @@ class DecodeHiCacheTransferMixin:
                     queued_nodes.append(None)
                     run_queue = False
             if run_queue:
-                ok = self._queue_hicache_load_back_from_rematch(dr, rematch)
-                queued_node = getattr(dr, "_hicache_queued_load_node", None)
-                if queued_node is not None:
-                    local_mutated = True
+                ok, queued_node = self._queue_hicache_load_back_from_rematch(
+                    dr, rematch
+                )
+                local_mutated = queued_node is not None
                 if ok:
                     local_states.append(2)
                     queued_nodes.append(queued_node)
@@ -1151,7 +1127,6 @@ class DecodeHiCacheTransferMixin:
         for (dr, _rematch), local_state, agreed_state, queued_node in zip(
             ready_candidates, local_states, agreed_states, queued_nodes
         ):
-            dr._hicache_queued_load_node = None
             if agreed_state == 2:
                 queued.append(dr)
                 continue
@@ -1165,6 +1140,13 @@ class DecodeHiCacheTransferMixin:
             if agreed_state == 0:
                 dr.hicache_restore_status = HiCacheRestoreResult.FAILED
 
+        if rollback_candidates:
+            self._rollback_unshared_loads(queued, rollback_candidates)
+        return queued
+
+    def _rollback_unshared_loads(
+        self, queued: list[DecodeRequest], rollback_candidates: list[Any]
+    ) -> None:
         # Preserve every node along any surviving request's root path so
         # rolling back a failed sibling never removes a shared ancestor's H2D
         # copy out from under a surviving descendant request.
@@ -1192,18 +1174,17 @@ class DecodeHiCacheTransferMixin:
                 remove_from_load_queue=True,
             )
 
-        if not queued:
-            return
-
-        # Step B3: start_loading() in lockstep; if any rank raises, undo any
-        # peer rank's newly appended ack and taint/roll back symmetrically.
+    def _start_hicache_restores(
+        self, queued: list[DecodeRequest], groups: list[Any]
+    ) -> None:
+        """Submit together and bind followers to every in-flight generation."""
         counter = self.tree_cache.cache_controller.layer_done_counter
         pending_nodes_snapshot = list(
             getattr(self.tree_cache, "_pending_load_back_nodes", ())
         )
         start_ok = 1
         consumer_index = -1
-        load_gen = 0
+        load_gen = None
         try:
             consumer_index = self.tree_cache.ready_to_load_host_cache()
             if consumer_index >= 0 and hasattr(
@@ -1227,13 +1208,13 @@ class DecodeHiCacheTransferMixin:
                     consumer_index, load_gen, pending_nodes_snapshot
                 )
             for dr in queued:
-                _fail_dr(dr)
+                self._fail_hicache_restore(dr)
             return
 
         # Collect all active in-flight load-back tokens so L1 followers (and
         # requests sharing an earlier batch's DMA) wait on EVERY in-flight batch
         # rather than only the most recent counter slot.
-        active_tokens: tuple[tuple[int, int], ...] = ()
+        active_tokens: tuple[LoadBackToken, ...] = ()
         if hasattr(self.tree_cache, "active_load_back_tokens"):
             active_tokens = tuple(self.tree_cache.active_load_back_tokens())
         if consumer_index >= 0:
@@ -1247,45 +1228,19 @@ class DecodeHiCacheTransferMixin:
                 consumer_index = counter.producer_index
                 if hasattr(self.tree_cache, "latest_load_back_token"):
                     latest_idx, latest_gen = self.tree_cache.latest_load_back_token()
-                    if latest_idx == consumer_index and latest_gen > 0:
+                    if latest_idx == consumer_index and latest_gen is not None:
                         load_gen = latest_gen
                 if consumer_index >= 0:
                     active_tokens = ((consumer_index, load_gen),)
 
-        poll_tokens = sorted(
-            {tok for tok in active_tokens if tok[0] >= 0}
-            | ({(consumer_index, load_gen)} if consumer_index >= 0 else set())
-        )
         new_results = {
-            tok: _poll_load_back_event(self.tree_cache, tok[0], tok[1])
-            for tok in poll_tokens
+            tok: _poll_load_back_event(self.tree_cache, *tok) for tok in active_tokens
         }
         for dr in queued:
-            is_l1_follower = (
-                dr.prefix_match is None or not dr.prefix_match.needs_local_restore
-            )
-            if is_l1_follower and active_tokens:
-                dr.hicache_load_tokens = active_tokens
-                dr.hicache_load_consumer_index = active_tokens[-1][0]
-                dr.hicache_load_gen = active_tokens[-1][1]
-            else:
-                dr.hicache_load_consumer_index = consumer_index
-                dr.hicache_load_gen = load_gen
-                dr.hicache_load_tokens = (
-                    active_tokens
-                    if active_tokens
-                    else (((consumer_index, load_gen),) if consumer_index >= 0 else ())
-                )
-            if not _req_tokens(dr):
-                # No DMA in flight at all; still verify the matched path is untainted.
-                if callable(has_tainted_fn) and has_tainted_fn(
-                    getattr(dr.req, "last_node", None)
-                ):
-                    _fail_dr(dr)
-                else:
-                    dr.hicache_restore_status = HiCacheRestoreResult.READY
-            else:
-                _evaluate_bound_dr(dr, new_results)
+            dr.hicache_load_consumer_index = consumer_index
+            dr.hicache_load_gen = load_gen
+            dr.hicache_load_tokens = active_tokens
+            self._check_hicache_restore(dr, new_results)
 
     def _commit_hicache_local_restore_to_req(self, decode_req: DecodeRequest) -> None:
         prefix_match = decode_req.prefix_match

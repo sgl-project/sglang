@@ -2832,14 +2832,19 @@ class SchedulerPPMixin:
         stage) so every stage retires the request through the same path and the
         waiting queues stay in step with the others.
         """
-        succeeded, failed = self.get_rids(
-            list(self.disagg_decode_transfer_queue.queue.items()),
-            False,
-            [KVPoll.Success],
-            [KVPoll.Failed],
-        )
-        curr_transferred = dict.fromkeys(succeeded, False)
-        curr_transferred.update(dict.fromkeys(failed, True))
+        if self.enable_decode_hicache:
+            curr_transferred = (
+                self.disagg_decode_transfer_queue.poll_hicache_transfers_for_pp()
+            )
+        else:
+            succeeded, failed = self.get_rids(
+                list(self.disagg_decode_transfer_queue.queue.items()),
+                False,
+                [KVPoll.Success],
+                [KVPoll.Failed],
+            )
+            curr_transferred = dict.fromkeys(succeeded, False)
+            curr_transferred.update(dict.fromkeys(failed, True))
         if self.pp_group.is_first_rank:
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.
