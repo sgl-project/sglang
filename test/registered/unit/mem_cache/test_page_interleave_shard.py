@@ -96,7 +96,6 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolName,
     PoolTransfer,
-    SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -2493,7 +2492,7 @@ class TestShardedMooncakeStorageIO(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "indexed by the KV anchor"):
             validate_buffer_only_stack(
-                sidecar_pool_specs=[SidecarPoolSpec(pool_name=PoolName.MAMBA)],
+                sidecar_pool_specs=[],
                 host_pool_group=group,
                 swa_component=None,
             )
