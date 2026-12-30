@@ -14,16 +14,18 @@ weights from the seed instance at any time.
 """
 
 import gc
+import io
 import os
 import random
 import unittest
 
+import msgspec
 import numpy as np
 import requests
 import torch.multiprocessing as mp
 
 import sglang as sgl
-from sglang.srt.utils.device import get_device_count, get_device_module, is_xpu
+from sglang.srt.utils.device import get_device_count, get_device_module, is_cuda, is_xpu
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cuda_ci,
@@ -38,14 +40,16 @@ from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
+    find_available_port,
     is_in_ci,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 from sglang.utils import terminate_process
 
 mp.set_start_method("spawn", force=True)
 
-register_cuda_ci(est_time=123, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=300, stage="extra-a", runner_config="2-gpu-large")
 register_amd_ci(est_time=190, stage="extra-a", runner_config="2-gpu-large-amd")
 # backend-specific: torch.xpu allocator snapshot and Mooncake TENT, reached only on XPU
 register_xpu_ci(est_time=300, suite="nightly-kernel-main-test-2-gpu-xpu", nightly=True)
@@ -366,6 +370,92 @@ def _run_load_weights_from_remote_instance(
 
 
 class TestLoadWeightsFromRemoteInstance(CustomTestCase):
+    @unittest.skipUnless(is_cuda(), "Peer snapshots require CUDA")
+    def test_qwen3_peer_snapshot(self):
+        self._check_peer_snapshot(
+            "transfer_engine", {"MOONCAKE_PROTOCOL": "tcp", "MC_FORCE_TCP": "1"}
+        )
+
+    @unittest.skipUnless(is_cuda(), "Peer snapshots require CUDA")
+    def test_qwen3_nixl_snapshot(self):
+        self._check_peer_snapshot("nixl", {})
+
+    def _check_peer_snapshot(self, backend, env):
+        seed_url = DEFAULT_URL_FOR_TEST
+        host, port = seed_url.rsplit(":", 1)
+        reader_url = f"{host}:{find_available_port(int(port))}"
+        args = [
+            "--remote-instance-weight-loader-backend",
+            backend,
+            "--dtype",
+            "bfloat16",
+            "--mem-fraction-static",
+            "0.35",
+            "--cuda-graph-max-bs-decode",
+            "4",
+            "--cuda-graph-backend-prefill",
+            "disabled",
+            "--disable-flashinfer-autotune",
+            *ADMIN_LAUNCH_ARGS_FOR_TEST,
+        ]
+
+        def launch(url, extra, logs=None):
+            return popen_launch_server(
+                "Qwen/Qwen3-0.6B",
+                url,
+                timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+                other_args=[*args, *extra],
+                env=env,
+                return_stdout_stderr=(logs, logs) if logs is not None else None,
+            )
+
+        def generate(url):
+            response = requests.post(
+                f"{url}/generate",
+                json={
+                    "text": "The capital of France is",
+                    "sampling_params": {"temperature": 0, "max_new_tokens": 16},
+                },
+                timeout=60,
+            )
+            response.raise_for_status()
+            return response.json()["output_ids"]
+
+        seed = launch(seed_url, ["--remote-instance-weight-loader-start-seed"])
+        try:
+            response = requests.get(
+                f"{seed_url}/remote_instance_snapshot",
+                headers=ADMIN_HEADERS_FOR_TEST,
+                timeout=10,
+            )
+            response.raise_for_status()
+            advertised, version = msgspec.msgpack.decode(
+                response.content, type=tuple[str, str]
+            )
+            self.assertEqual(advertised, backend)
+            expected = generate(seed_url)
+            self.assertTrue(expected)
+            logs = io.StringIO()
+            reader = launch(
+                reader_url,
+                [
+                    "--base-gpu-id",
+                    "1",
+                    "--load-format",
+                    "remote_instance",
+                    "--remote-instance-weight-loader-seed-instance-ip",
+                    "127.0.0.1",
+                    "--remote-instance-weight-loader-seed-instance-service-port",
+                    port,
+                ],
+                logs,
+            )
+            self.addCleanup(terminate_and_kill_process_tree, reader)
+            self.assertIn(f"Loaded model from peer snapshot {version}", logs.getvalue())
+        finally:
+            terminate_and_kill_process_tree(seed)
+        self.assertEqual(generate(reader_url), expected)
+
     def test_load_weights_from_remote_instance(self):
 
         assert get_device_count() >= 2, "At least 2 GPUs are required"

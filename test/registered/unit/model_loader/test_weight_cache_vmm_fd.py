@@ -39,11 +39,12 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from sglang.srt.utils import cuda_vmm_utils
-from sglang.srt.weight_cache import legacy_ipc, transport
+from sglang.srt.weight_cache import legacy_ipc
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.sources.local_daemon import LegacyIpcPublisher
-from sglang.srt.weight_cache.transport import (
+from sglang.srt.weight_cache.transports import ipc as transport
+from sglang.srt.weight_cache.transports.ipc import (
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
     VmmFdTransportBackend,

@@ -10,8 +10,8 @@ from collections.abc import Callable
 import msgspec
 import torch
 
-from .schema import SnapshotManifest
-from .transport import WeightTransport
+from ..schema import SnapshotManifest
+from .base import WeightTransport
 
 # Even a rejected post can leave DMA in flight. Retain the handle, agent and
 # registered destinations until the failed worker exits.

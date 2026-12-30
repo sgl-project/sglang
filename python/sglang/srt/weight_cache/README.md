@@ -82,9 +82,9 @@ even when its view is disjoint from a parameter. Write-back preserves private
 source storage. If a zero-copy source has already exposed a buffer through
 a read-only mapping, the loader rejects the snapshot.
 
-[`WeightTransport.fetch()`](transport.py) receives caller-owned
+[`WeightTransport.fetch()`](transports/base.py) receives caller-owned
 `VmmWeightStorage`. Closing the reader session leaves installed mappings
-alive. [`VmmTransport`](vmm_transport.py) imports read-only shared CUDA
+alive. [`VmmTransport`](transports/vmm.py) imports read-only shared CUDA
 allocations by file descriptor and receives private bytes separately.
 On the owner, `get_export_transport()` provides the transport that prepares
 the weights for later pulls. Drop the model before publishing when the
@@ -393,8 +393,8 @@ Use `--load-format remote_instance` to read from a seed through
 [`PeerSource`](sources/peer.py). The seed and reader share
 [`WeightSnapshotLoader`](snapshot_loader.py). Select the same transport on
 both instances with `--remote-instance-weight-loader-backend`. Choose
-`transfer_engine` for [Mooncake](mooncake_transport.py) or `nixl` for
-[NIXL with UCX](nixl_transport.py). Install the selected library on both
+`transfer_engine` for [Mooncake](transports/mooncake.py) or `nixl` for
+[NIXL with UCX](transports/nixl.py). Install the selected library on both
 hosts and use a trusted network.
 The seed runs on one node and loads the checkpoint with `auto`. Both sides
 require dense unquantized CUDA BF16 `Qwen3ForCausalLM`, matching TP sizes
