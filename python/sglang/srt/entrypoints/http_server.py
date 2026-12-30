@@ -930,6 +930,7 @@ async def model_info():
         **build_model_info_fields(
             _global_state.tokenizer_manager.model_config,
             _global_state.tokenizer_manager.server_args,
+            mm_processor=_global_state.tokenizer_manager.mm_processor,
         ),
     }
     return msgspec_to_builtins(result)
