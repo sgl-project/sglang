@@ -1,7 +1,6 @@
 """CPU regression tests for Quark MXFP4 MoE loading and runner plumbing."""
 
 import dataclasses
-import importlib
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -39,27 +38,6 @@ def _fake_layer():
         # create_weights sets it; the preshuffle sets it to True.
         w13_gu_interleaved=False,
     )
-
-
-def _aiter_module(monkeypatch, name, **stub_attrs):
-    """The installed AITER module `name`, or a stub with `stub_attrs` without AITER.
-
-    A stub must not shadow an importable module: aiter.fused_moe, imported for
-    the first time inside a test, reads other names from these modules.
-    """
-    try:
-        return importlib.import_module(name)
-    except ImportError:
-        stub = ModuleType(name)
-        stub.__dict__.update(stub_attrs)
-        monkeypatch.setitem(sys.modules, name, stub)
-        return stub
-
-
-_STUB_GATE_MODE = SimpleNamespace(
-    INTERLEAVE=SimpleNamespace(value="INTERLEAVE"),
-    SEPARATED=SimpleNamespace(value="SEPARATED"),
-)
 
 
 def _capturing_runner(store):
@@ -145,16 +123,24 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     """The gate/up-interleaved preshuffle is only for layers AITER's
     fused_moe(deterministic=True) then runs; every other layer keeps the layout
     its backend and the default AITER path read."""
+    # Loaded before the aiter stubs below: with SGLANG_USE_AITER=1 it imports
+    # AITER's fused_moe (through top-k), which needs the real modules they replace.
+    import sglang.srt.layers.moe.token_dispatcher  # noqa: F401
     import sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe as mod
 
     case = {**_PRESHUFFLE_BASE, **change}
     deterministic, activation = case["deterministic"], case["activation"]
     supports_option = case["supports_option"]
-    _aiter_module(
-        monkeypatch, "aiter.fhmoe_contract", FHMOE_BUFFER_MAX_BYTES=(1 << 32) - 1
-    )
+    fake_contract = ModuleType("aiter.fhmoe_contract")
+    fake_contract.FHMOE_BUFFER_MAX_BYTES = (1 << 32) - 1
+    monkeypatch.setitem(sys.modules, "aiter.fhmoe_contract", fake_contract)
     # The load-time check builds the runner's quant info, which reads GateMode.
-    _aiter_module(monkeypatch, "aiter.ops.flydsl.moe_common", GateMode=_STUB_GATE_MODE)
+    fake_gate_mode = ModuleType("aiter.ops.flydsl.moe_common")
+    fake_gate_mode.GateMode = SimpleNamespace(
+        INTERLEAVE=SimpleNamespace(value="INTERLEAVE"),
+        SEPARATED=SimpleNamespace(value="SEPARATED"),
+    )
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.moe_common", fake_gate_mode)
     monkeypatch.setattr(mod, "_is_gfx95", True)
 
     monkeypatch.setattr(mod, "_use_triton_w4a16", False)
@@ -220,9 +206,13 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
 def test_apply_weights_gate_mode_follows_the_preshuffle(monkeypatch, interleaved):
     import sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe as mod
 
-    gate_mode = _aiter_module(
-        monkeypatch, "aiter.ops.flydsl.moe_common", GateMode=_STUB_GATE_MODE
-    ).GateMode
+    fake = SimpleNamespace(
+        GateMode=SimpleNamespace(
+            INTERLEAVE=SimpleNamespace(value="INTERLEAVE"),
+            SEPARATED=SimpleNamespace(value="SEPARATED"),
+        )
+    )
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.moe_common", fake)
     monkeypatch.setattr(mod, "_use_triton_w4a16", False)
     monkeypatch.setattr(mod, "_is_gfx1250", False)
     monkeypatch.setattr(mod, "_is_gfx95", True)
@@ -237,7 +227,7 @@ def test_apply_weights_gate_mode_follows_the_preshuffle(monkeypatch, interleaved
     scheme.apply_weights(layer, dispatch_output=object())
 
     assert store["quant_info"].fused_moe_kwargs["gate_mode"] == (
-        gate_mode.INTERLEAVE.value if interleaved else gate_mode.SEPARATED.value
+        "INTERLEAVE" if interleaved else "SEPARATED"
     )
 
 
