@@ -293,6 +293,58 @@ def _ring_p2p_worker(rank: int, world_size: int, init_file: str) -> None:
         torch.testing.assert_close(out_only, ref_out, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
 
+        # Mixed-rank fused-ring disagreement: rank 0 supports fused all-gather,
+        # rank 1 does not. Both must agree on P2P once, skip all-gather, and
+        # reuse the cached vote without another all_reduce.
+        scale_128 = 128**-0.5
+        impl_128 = _RealLseAttnImpl(scale_128)
+        torch.manual_seed(202)
+        q_mix = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
+        k_mix = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
+        v_mix = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
+        ql_mix = q_mix.chunk(world_size, dim=1)[rank].contiguous()
+        kl_mix = k_mix.chunk(world_size, dim=1)[rank].contiguous()
+        vl_mix = v_mix.chunk(world_size, dim=1)[rank].contiguous()
+        ref_mix, ref_mix_lse = _sdpa_with_lse(ql_mix, k_mix, v_mix, scale_128)
+
+        orig_all_reduce = dist.all_reduce
+        votes = 0
+
+        def _count_all_reduce(*args, **kwargs):
+            nonlocal votes
+            votes += 1
+            return orig_all_reduce(*args, **kwargs)
+
+        def _forbid_all_reduce(*_args, **_kwargs):
+            raise AssertionError("fused-ring agreement must be cached after first vote")
+
+        with (
+            torch.no_grad(),
+            patch.object(usp_module, "get_sp_group", return_value=sp_group),
+            patch.object(usp_module, "_FUSED_RING_MIN_SEQ_LEN", 4),
+            patch.object(
+                usp_module,
+                "_local_fused_ring_supported",
+                return_value=(rank == 0),
+            ),
+            patch.object(
+                dist, "all_gather_into_tensor", side_effect=_forbid_all_gather
+            ),
+        ):
+            with patch.object(dist, "all_reduce", side_effect=_count_all_reduce):
+                out_mix, lse_mix = ring_attn(
+                    ql_mix, kl_mix, vl_mix, impl_128, return_softmax_lse=True
+                )
+            with patch.object(dist, "all_reduce", side_effect=_forbid_all_reduce):
+                out_mix_cached = ring_attn(
+                    ql_mix, kl_mix, vl_mix, impl_128, return_softmax_lse=False
+                )
+
+        assert votes == 1, f"expected one agreement vote, got {votes}"
+        assert torch.equal(out_mix, out_mix_cached)
+        torch.testing.assert_close(out_mix.float(), ref_mix, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(lse_mix, ref_mix_lse, atol=2e-2, rtol=2e-2)
+
         # Varlen tail-pad: test both partial second chunk and fully-padded second chunk.
         chunk_len = 6
         for real_seq_len in (chunk_len + 2, chunk_len - 1):

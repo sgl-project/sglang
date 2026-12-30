@@ -4665,20 +4665,31 @@ class TestFSDPMeshSafety(unittest.TestCase):
 
         with (
             patch.object(
-                PipelineConfig, "from_kwargs", return_value=WanT2V480PConfig()
+                PipelineConfig,
+                "from_kwargs",
+                side_effect=lambda *_args, **_kwargs: ZImagePipelineConfig(),
             ),
             patch.object(ServerArgs, "_model_default_uses_cfg", return_value=True),
             mock_cuda_platform(memory_gb=80),
         ):
-            args = ServerArgs.from_dict(
+            tp1_args = ServerArgs.from_dict(
                 {
-                    "model_path": "Wan-AI/Wan2.1-T2V-14B-Diffusers",
+                    "model_path": "Tongyi-MAI/Z-Image",
+                    "num_gpus": 4,
+                    "tp_size": 1,
+                    "performance_mode": "speed",
+                }
+            )
+            tp2_args = ServerArgs.from_dict(
+                {
+                    "model_path": "Tongyi-MAI/Z-Image",
                     "num_gpus": 4,
                     "tp_size": 2,
                     "performance_mode": "speed",
                 }
             )
-        self.assertFalse(args.use_fsdp_inference)
+        self.assertTrue(tp1_args.use_fsdp_inference)
+        self.assertFalse(tp2_args.use_fsdp_inference)
 
 
 class TestFSDPShardConditions(unittest.TestCase):

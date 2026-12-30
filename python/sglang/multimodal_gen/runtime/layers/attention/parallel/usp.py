@@ -509,20 +509,30 @@ def _usp_exchange_prepacked_qkv(
 _GROUP_AGREEMENT: dict[tuple, bool] = {}
 
 
+def _group_agrees(
+    key, local_ok: bool, group: dist.ProcessGroup, device: torch.device
+) -> bool:
+    cache_key = (key, group, device)
+    agreed = _GROUP_AGREEMENT.get(cache_key)
+    if agreed is None:
+        if (
+            device.type in _A2A_DEVICE_TYPES
+            and torch.get_device_module(device).is_current_stream_capturing()
+        ):
+            return False
+        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
+    return agreed
+
+
 def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
     """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
 
     For a rank-local answer (device capability in a mixed group) that decides
     whether the ranks enter a collective together.
     """
-    group = get_sp_group().ulysses_group
-    cache_key = (key, group, device)
-    agreed = _GROUP_AGREEMENT.get(cache_key)
-    if agreed is None:
-        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
-        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
-        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
-    return agreed
+    return _group_agrees(key, local_ok, get_sp_group().ulysses_group, device)
 
 
 def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
@@ -1054,42 +1064,58 @@ def _usp_output_all_to_all_varlen(
     return x
 
 
+# Wan A14B, 81 frames at 480p, split over four GPUs.
+_FUSED_RING_MIN_SEQ_LEN = 8190
+
+
+def _local_fused_ring_supported(impl, device: torch.device) -> bool:
+    if (
+        device.type != "cuda"
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3))
+    ):
+        return False
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+
+    return (
+        isinstance(impl, flash_attn.FlashAttentionImpl)
+        and flash_attn.fa_ver == 4
+        and not impl.causal
+    )
+
+
 def _try_fused_ring(query, key, value, impl, group):
     if (
         torch.compiler.is_compiling()
         or torch.is_grad_enabled()
-        or not query.is_cuda
-        or torch.version.hip is not None
         or query.shape[2:] != (40, 128)
         or query.shape[0] != 1
-        # Wan A14B, 81 frames at 480p, split over four GPUs.
-        or query.shape[1] < 8190
+        or query.shape[1] < _FUSED_RING_MIN_SEQ_LEN
         or not (query.shape == key.shape == value.shape)
         or not (query.dtype == key.dtype == value.dtype == torch.bfloat16)
-        or torch.cuda.get_device_capability(query.device) not in ((10, 0), (10, 3))
     ):
         return None
 
     from torch.distributed.tensor.experimental._attention import _RotateMethod
 
-    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
-
     world = dist.get_world_size(group)
     if (
         world not in (2, 4)
-        or not isinstance(impl, flash_attn.FlashAttentionImpl)
-        or flash_attn.fa_ver != 4
-        or impl.causal
         or not _cp_options.convert_to_f32
         or _cp_options.enable_load_balance
         or _cp_options.rotate_method != _RotateMethod.ALL_GATHER
     ):
         return None
 
+    # All ranks must agree on all-gather vs P2P before issuing either collective.
+    local_ok = _local_fused_ring_supported(impl, query.device)
+    if not _group_agrees("fused_ring", local_ok, group, query.device) or not local_ok:
+        return None
+
     from sglang.kernels.ops.attention.ring_merge import ring_merge
 
-    # Match PyTorch's [K, V] BHSD wire layout even when another rank
-    # takes the generic path. FA4 accepts the transposed views directly.
+    # Stack [K, V] in BHSD; FA4 accepts the transposed gathered views directly.
     rank = dist.get_rank(group)
     kv = torch.stack((key.transpose(1, 2), value.transpose(1, 2)))
     gathered = kv.new_empty((world * 2, *kv.shape[1:]))
@@ -1146,28 +1172,21 @@ def _ring_merge_attention(
 
 
 def _can_use_triton_ring_merge(
-    out: torch.Tensor,
-    lse: torch.Tensor,
-    block_out: torch.Tensor,
-    block_lse: torch.Tensor,
+    step_out: torch.Tensor,
+    step_lse: torch.Tensor,
 ) -> bool:
     return (
         not torch.compiler.is_compiling()
         and not torch.is_grad_enabled()
-        and out.is_cuda
+        and step_out.is_cuda
         and torch.version.hip is None
-        and out.ndim == 4
-        and out.shape[0] == 1
-        and out.shape[3] == 128
-        and out.shape == block_out.shape
-        and lse.shape == block_lse.shape == (1, out.shape[2], out.shape[1])
-        and out.dtype in (torch.bfloat16, torch.float32)
-        and block_out.dtype == torch.bfloat16
-        and lse.dtype == block_lse.dtype == torch.float32
-        and all(
-            t.device == out.device and t.is_contiguous()
-            for t in (out, lse, block_out, block_lse)
-        )
+        and step_out.ndim == 4
+        and step_out.shape[0] == 1
+        and step_out.shape[3] == 128
+        and step_out.dtype == torch.bfloat16
+        and step_lse.dtype == torch.float32
+        and step_out.is_contiguous()
+        and step_lse.is_contiguous()
     )
 
 
@@ -1192,7 +1211,7 @@ def _merge_ring_step(
     if out_acc is None:
         return step_out, step_lse.to(torch.float32)
     assert lse_acc is not None
-    if _can_use_triton_ring_merge(out_acc, lse_acc, step_out, step_lse):
+    if _can_use_triton_ring_merge(step_out, step_lse):
         from sglang.kernels.ops.attention.ring_merge import ring_merge
 
         return ring_merge(out_acc, lse_acc, step_out, step_lse, final=is_final_step)
@@ -1229,16 +1248,6 @@ def _ring_p2p_attention(
             dtype=torch.float32,
         )
         return out, lse
-
-    if ring_ws == 1:
-        used = _chunk_used(0)
-        if used == 0:
-            return _empty_result()
-        key = k if used == ring_chunk_len else k[..., :used, :, :]
-        value = v if used == ring_chunk_len else v[..., :used, :, :]
-        step_out, step_lse = attend_chunk(q, key, value)
-        out = step_out.to(q.dtype)
-        return (out, step_lse.to(torch.float32)) if return_softmax_lse else out
 
     # isend/irecv address peers by global rank even on a subgroup.
     next_global_rank = dist.get_global_rank(group, (ring_rank + 1) % ring_ws)
