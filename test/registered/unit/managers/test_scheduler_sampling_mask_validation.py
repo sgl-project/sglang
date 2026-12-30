@@ -242,6 +242,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 max_new_tokens_limit=None,
                 max_req_len=128,
                 max_req_input_len=122,
+                num_reserved_tokens=0,
                 max_total_num_tokens=128,
                 kv_shard_widening=1,
                 page_size=64,
