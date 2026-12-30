@@ -1,16 +1,15 @@
 """gfx942 defaults of the MiniMax-M3.1 Quark export: custom all-reduce and KV dtype."""
 
-from sglang.test.ci.ci_register import register_amd_ci
-
-register_amd_ci(est_time=2, stage="base-b", runner_config="1-gpu-small-amd")
-
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups.model_overrides import minimax_m3_hip
 from sglang.srt.runtime_context import override_platform
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_amd_ci(est_time=2, stage="base-b", runner_config="1-gpu-small-amd")
 
 M31_QUARK = {
     "quant_method": "quark",
