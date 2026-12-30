@@ -906,6 +906,69 @@ def _attach_magi2_asym_cache_controller(
     _patch_cm_attr(transformer, context_manager, "apply_cache", _asym_apply_cache)
 
 
+def _prefetched_cache_step(block, hidden, ids, *args, **kwargs):
+    offload = block.transformer._expert_prefetch.heads > 1
+    # Headwise prefetch can also be selected on larger GPUs. Keep their
+    # existing cache path and avoid moving residuals over PCIe.
+    if offload:
+        capacity = torch.cuda.get_device_properties(hidden.device).total_memory
+        if capacity > 32 * 1024**3:
+            return block(hidden, ids, *args, **kwargs)
+
+    cm = block.context_manager
+    cm.set_context(block.cache_context)
+    if (
+        not cm.is_cache_residual()
+        or cm.enable_separate_cfg()
+        or not cm.is_steps_computation_mask_enabled()
+        or cm.get_steps_computation_policy() != "static"
+    ):
+        return block(hidden, ids, *args, **kwargs)
+
+    # Static SCM does not compare the front-block residual. Only the middle
+    # block input needs a snapshot across in-place mHC updates.
+    kwargs["reuse"] = True
+    hidden, _ = block.call_Fn_blocks(hidden, ids, *args, **kwargs)
+    cm.mark_step_begin()
+    prefix = f"{block.cache_prefix}_Bn_residual"
+    if cm.can_cache(hidden):
+        cm.add_cached_step()
+        residual = cm.get_Bn_buffer(prefix)
+        if residual.device == hidden.device:
+            hidden.add_(residual)
+        else:
+            for start in range(0, len(hidden), 2048):
+                rows = slice(start, start + 2048)
+                hidden[rows].add_(residual[rows].to(hidden.device))
+        del residual
+    else:
+        cal = cm._sglang_modality_calibrator
+        trackers = cal._get_trackers(prefix)
+        # Taylor order one reads only the last residual on a full step.
+        for tracker in trackers:
+            state = tracker._ts_state
+            if state is not None and state.n_derivatives == 1:
+                state.state["dY_current"][1] = None
+
+        residual = hidden.to("cpu" if offload else hidden.device, copy=True)
+        for layer in block._Mn_blocks():
+            hidden = layer(hidden, ids, *args, **kwargs)
+        # One BF16 [2048, 4, 6144] transfer is 96 MiB.
+        if offload:
+            for dst, src in zip(residual.split(2048), hidden.split(2048)):
+                dst.copy_(src - dst.to(src.device))
+        else:
+            torch.sub(hidden, residual, out=residual)
+        cal.set_pending_modality_ids(ids.to(residual.device))
+        cm.set_Bn_buffer(residual, prefix=prefix)
+        for tracker in trackers:
+            state = tracker._ts_state
+            if state is not None:
+                state.state["dY_prev"] = [None] * state.order
+    hidden, _ = block.call_Bn_blocks(hidden, ids, *args, **kwargs)
+    return hidden
+
+
 def on_mount(
     transformer: torch.nn.Module,
     context_manager: Any,
@@ -942,6 +1005,17 @@ def on_mount(
         _attach_modality_split_calibrator(
             transformer, context_manager, modality_calibrator
         )
+        if (
+            not use_audio_never_skip
+            and transformer.size == 1
+            and transformer._expert_prefetch is not None
+            and transformer.config.num_stream == 4
+            and config.taylorseer_order == 1
+            and config.Fn_compute_blocks == config.Bn_compute_blocks == 2
+            and config.steps_computation_policy == "static"
+            and config.steps_computation_mask
+        ):
+            transformer._prefetched_cache_step = _prefetched_cache_step
         logger.info("Attached %s on %s", modality_calibrator, model_name)
 
     if use_audio_never_skip:
@@ -1089,6 +1163,7 @@ def release_cache_step_buffers(transformer: torch.nn.Module) -> None:
 
 
 def on_disable(transformer: torch.nn.Module) -> None:
+    transformer._prefetched_cache_step = None
     release_cache_step_buffers(transformer)
     hook = getattr(transformer, "_sglang_cache_dit_modality_hook", None)
     if hook is not None:

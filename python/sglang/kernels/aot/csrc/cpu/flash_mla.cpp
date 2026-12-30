@@ -973,43 +973,48 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> flash_mla_sparse_fwd_cpu(
   }
   const int64_t avg_split_len = div_up(eff_topk, num_kv_splits);
 
-#define LAUNCH_FLASH_MLA_KERNEL(BLOCK_M, BLOCK_N)                      \
-  do {                                                                 \
-    using scalar_t = at::BFloat16;                                     \
-    MLA_DISPATCH_KV_TYPES(kv.scalar_type(), [&] {                      \
-      flash_mla_sparse_fwd_impl<scalar_t, packed_t, BLOCK_M, BLOCK_N>( \
-          out.data_ptr<scalar_t>(),                                    \
-          max_logits.data_ptr<float>(),                                \
-          lse.data_ptr<float>(),                                       \
-          q.data_ptr<scalar_t>(),                                      \
-          kv.data_ptr<packed_t>(),                                     \
-          indices.data_ptr<int32_t>(),                                 \
-          topk_len_ptr,                                                \
-          sink_f32,                                                    \
-          sink_bf16,                                                   \
-          num_tokens,                                                  \
-          num_heads,                                                   \
-          d_qk,                                                        \
-          d_v,                                                         \
-          topk,                                                        \
-          max_kv_tokens,                                               \
-          q_strideT,                                                   \
-          q_strideH,                                                   \
-          kv_strideS,                                                  \
-          idx_strideT,                                                 \
-          block_h,                                                     \
-          num_kv_splits,                                               \
-          static_cast<float>(sm_scale));                               \
-    });                                                                \
-  } while (0)
+#define LAUNCH_FLASH_MLA_KERNEL(BLOCK_M, BLOCK_N)                  \
+  flash_mla_sparse_fwd_impl<scalar_t, packed_t, BLOCK_M, BLOCK_N>( \
+      out.data_ptr<scalar_t>(),                                    \
+      max_logits.data_ptr<float>(),                                \
+      lse.data_ptr<float>(),                                       \
+      q.data_ptr<scalar_t>(),                                      \
+      kv.data_ptr<packed_t>(),                                     \
+      indices.data_ptr<int32_t>(),                                 \
+      topk_len_ptr,                                                \
+      sink_f32,                                                    \
+      sink_bf16,                                                   \
+      num_tokens,                                                  \
+      num_heads,                                                   \
+      d_qk,                                                        \
+      d_v,                                                         \
+      topk,                                                        \
+      max_kv_tokens,                                               \
+      q_strideT,                                                   \
+      q_strideH,                                                   \
+      kv_strideS,                                                  \
+      idx_strideT,                                                 \
+      block_h,                                                     \
+      num_kv_splits,                                               \
+      static_cast<float>(sm_scale))
 
-  if (avg_split_len >= 384) {
-    LAUNCH_FLASH_MLA_KERNEL(64, 512);
-  } else if (avg_split_len >= 192) {
-    LAUNCH_FLASH_MLA_KERNEL(64, 256);
-  } else {
-    LAUNCH_FLASH_MLA_KERNEL(64, 64);
-  }
+  const int block_n = (avg_split_len >= 384) ? 512 : ((avg_split_len >= 192) ? 256 : 64);
+  using scalar_t = at::BFloat16;
+  MLA_DISPATCH_KV_TYPES(kv.scalar_type(), [&] {
+    switch (block_n) {
+      case 64:
+        LAUNCH_FLASH_MLA_KERNEL(64, 64);
+        break;
+      case 256:
+        LAUNCH_FLASH_MLA_KERNEL(64, 256);
+        break;
+      case 512:
+        LAUNCH_FLASH_MLA_KERNEL(64, 512);
+        break;
+      default:
+        TORCH_CHECK(false, "Unexpected flash_mla block_n: ", block_n);
+    }
+  });
 
 #undef LAUNCH_FLASH_MLA_KERNEL
 

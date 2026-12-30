@@ -717,6 +717,8 @@ class _Magi2BaseTextEncoder(LayerwiseOffloadableModuleMixin, nn.Module):
         self._visual_offloaded = False
 
     def configure_layerwise_offload(self, server_args, **kwargs):
+        # Avoid a second, pageable copy of the decoder when weights aren't pinned.
+        self.layerwise_prefer_mapped = not server_args.pin_cpu_memory
         # Detach visual weights onto host before LayerwiseOffload's self.to(device)
         # so the ~879 MiB vision tower never occupies GPU HBM at startup or during
         # plain T2V / DiT denoising.
@@ -1071,7 +1073,7 @@ class Magi2BaseTextLoader(_Magi2WeightsLoader):
             return encoder.eval().requires_grad_(False)
 
         sp_group = get_tp_sp_group()
-        if is_qwen_tp_enabled(sp_group):
+        if is_qwen_tp_enabled(sp_group, server_args.encoder_parallel):
             rank = sp_group.rank_in_group
             try:
                 model = load_qwen_tp_sharded_model(

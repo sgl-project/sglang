@@ -217,7 +217,6 @@ if TYPE_CHECKING:
     SGLANG_MAGI2_QWEN_PREFIX_CACHE: bool
     SGLANG_MAGI2_QWEN_PREFIX_POLICY: str
     SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB: float | None
-    SGLANG_MAGI2_QWEN_TP: bool
     SGLANG_MAGI2_TURBO_VAE_FAST: bool
     SGLANG_MAGI2_EAR_FAST: bool
     SGLANG_MAGI2_ASYM_KV_MAX_GIB: str | None
@@ -616,8 +615,6 @@ _register_bool("SGLANG_MAGI2_QWEN_PREFIX_CACHE", "true")
 _register_str("SGLANG_MAGI2_QWEN_PREFIX_POLICY", "aligned")
 # MAGI-2 Base Qwen3.5 prefix cache host RAM cap in MiB (None = auto up to 4096 MiB).
 _register_number("SGLANG_MAGI2_QWEN_PREFIX_CACHE_MAX_MB", float, None)
-# MAGI-2 Base: Opt-in 2/4/8-GPU tensor parallelism for the Qwen3.5-27B text encoder.
-_register_bool("SGLANG_MAGI2_QWEN_TP", default=False)
 # MAGI-2 Base: Fused Triton TurboVAE decode kernels (CUDA and ROCm).
 _register_bool("SGLANG_MAGI2_TURBO_VAE_FAST", "true")
 # MAGI-2 Base: Fused Triton Snake activation in the EAR audio VAE (CUDA and ROCm).

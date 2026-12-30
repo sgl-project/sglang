@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Literal
 
 import msgspec
@@ -65,12 +65,14 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     modality_runs,
     quantize_activation_fp8,
     register_modality_runs,
+    slice_modality_ids,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     _NPU_MAX_OWNED_ROWS,
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
     Magi2MultiHeadMoE,
+    _is_graph_mode,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -133,6 +135,12 @@ _NON_VIDEO_MODALITIES: tuple[int, ...] = (
     MAGI2_MODALITY_AUDIO,
     MAGI2_MODALITY_TEXT,
 )
+
+# Row thresholds for lossless long-sequence (e.g. 30s) scratch activation
+# chunking. Clips at or below 32k local rows stay unchunked with zero overhead.
+_LONG_SEQ_DENSE_CHUNK_ROWS = 32768
+_LONG_SEQ_FP32_TRIGGER_ROWS = 32768
+_LONG_SEQ_FP32_CHUNK_ROWS = 16384
 
 
 @dataclass(frozen=True)
@@ -220,8 +228,12 @@ class Magi2BaseTierSpec:
                 raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
             sm120 = is_cuda_cap(12, 0, None if device.type == "cpu" else device)
             if sm120:
-                if ep_size != 1:
-                    raise ValueError("SM120 NVFP4 experts require a single GPU")
+                if ep_size != 1 and not (
+                    ep_size == 2 and self.nvfp4_activation in ("w4a4", "mixed")
+                ):
+                    raise ValueError(
+                        "SM120 NVFP4 requires EP1, or EP2 with nvfp4_cost or nvfp4_w4a4"
+                    )
                 from flashinfer.fused_moe.cute_dsl import B12xMoEWrapper  # noqa: F401
 
                 return
@@ -639,10 +651,23 @@ def _mx_exchange(x, exchange):
     return _mx_unpack(exchange(_mx_pack(x), head_dim=2), x.shape[-1])
 
 
-def _pre_norm(norm, x, ids):
+def _consume_fused_pre_norm(norm: Magi2ModalityRMSNorm, x: torch.Tensor) -> bool:
     fused = _FUSED_PRE_NORM.get()
     if fused is not None and fused[0] is norm and fused[1] is x:
         _FUSED_PRE_NORM.set(None)
+        return True
+    if _rocm_lossless(x):
+        from sglang.kernels.ops.diffusion.norm.magi2_modality_rmsnorm_triton import (
+            _consume_prenorm_bypass,
+        )
+
+        if _consume_prenorm_bypass(x, norm.weight, norm.eps) is not None:
+            return True
+    return False
+
+
+def _pre_norm(norm, x, ids):
+    if _consume_fused_pre_norm(norm, x):
         return x
     if (
         x.shape[1] == 6144
@@ -678,7 +703,7 @@ def _pre_norm(norm, x, ids):
         out = torch.empty_like(x)
         for start in range(0, len(x), 4096):
             rows = slice(start, start + 4096)
-            tags = ids[rows] if ids is not None and ids.numel() > 1 else ids
+            tags = slice_modality_ids(ids, start, start + 4096)
             out[rows].copy_(norm(x[rows], tags))
         return out
     return norm(x, ids)
@@ -721,6 +746,120 @@ def _rms(x):
         return out.mul_(torch.rsqrt(out.square().mean(-1, keepdim=True) + 1e-6))
     x = x.float()
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+
+
+def _chunked_rms_proj(
+    streams: torch.Tensor,
+    proj: Magi2ModalityLinear,
+    bias: torch.Tensor,
+    ids: torch.Tensor | None,
+    *,
+    chunk_rows: int = _LONG_SEQ_FP32_TRIGGER_ROWS,
+) -> torch.Tensor:
+    flat = streams.flatten(1)
+    tokens = len(flat)
+    if tokens <= chunk_rows:
+        return proj(_rms(flat), ids) + bias
+    out = bias.new_empty((tokens, bias.numel()))
+    for start in range(0, tokens, chunk_rows):
+        end = min(start + chunk_rows, tokens)
+        out[start:end] = (
+            proj(_rms(flat[start:end]), slice_modality_ids(ids, start, end)) + bias
+        )
+    return out
+
+
+def _adapter_chunk_rows(x: torch.Tensor, rows: int, can_chunk: bool) -> int:
+    if x.device.type == "npu" and rows > 2048:
+        return 2048
+    return (
+        _LONG_SEQ_FP32_CHUNK_ROWS
+        if can_chunk and rows > _LONG_SEQ_FP32_TRIGGER_ROWS
+        else 0
+    )
+
+
+def _project_pre_adapter(
+    proj: nn.Linear,
+    x_local: torch.Tensor,
+    rows: torch.Tensor,
+    index: slice | torch.Tensor,
+) -> None:
+    can_chunk = (
+        x_local.is_cuda
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and request_allows("lossless")
+    )
+    if isinstance(index, slice):
+        lo, hi, step = index.indices(len(x_local))
+        chunk = _adapter_chunk_rows(x_local, hi - lo, can_chunk)
+        if step == 1 and chunk:
+            for start in range(lo, hi, chunk):
+                end = min(start + chunk, hi)
+                projected = proj(
+                    x_local[start:end, : proj.in_features].contiguous().float()
+                )
+                rows[start:end].copy_(projected)
+                del projected
+            return
+        projected = proj(x_local[index, : proj.in_features].contiguous().float())
+        rows[index].copy_(projected)
+        del projected
+        return
+    if index.dtype == torch.bool:
+        projected = proj(x_local[index, : proj.in_features].contiguous().float())
+        rows[index] = projected.bfloat16()
+        del projected
+        return
+    if can_chunk and index.numel() > _LONG_SEQ_FP32_TRIGGER_ROWS:
+        for sub in index.split(_LONG_SEQ_FP32_CHUNK_ROWS):
+            projected = proj(
+                x_local[:, : proj.in_features].index_select(0, sub).float()
+            )
+            rows.index_copy_(0, sub, projected.bfloat16())
+            del projected
+        return
+    projected = proj(x_local[:, : proj.in_features].index_select(0, index).float())
+    rows.index_copy_(0, index, projected.bfloat16())
+    del projected
+
+
+def _project_post_adapter(
+    proj: nn.Linear,
+    flat_hidden: torch.Tensor,
+    out: torch.Tensor,
+    index: slice | torch.Tensor,
+    channels: int,
+) -> None:
+    can_chunk = (
+        flat_hidden.is_cuda
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and request_allows("lossless")
+    )
+    if isinstance(index, slice):
+        lo, hi, step = index.indices(len(flat_hidden))
+        chunk = _adapter_chunk_rows(flat_hidden, hi - lo, can_chunk)
+        if step == 1 and chunk:
+            for start in range(lo, hi, chunk):
+                end = min(start + chunk, hi)
+                out[start:end, : proj.out_features] = proj(_rms(flat_hidden[start:end]))
+            return
+        out[index, : proj.out_features] = proj(_rms(flat_hidden[index]))
+        return
+    if index.dtype == torch.bool:
+        out[index, : proj.out_features] = proj(_rms(flat_hidden[index]))
+        return
+    dst = out if proj.out_features == channels else out[:, : proj.out_features]
+    if can_chunk and index.numel() > _LONG_SEQ_FP32_TRIGGER_ROWS:
+        for sub in index.split(_LONG_SEQ_FP32_CHUNK_ROWS):
+            vals = proj(_rms(flat_hidden.index_select(0, sub)))
+            dst.index_copy_(0, sub, vals)
+            del vals
+        return
+    vals = proj(_rms(flat_hidden.index_select(0, index)))
+    dst.index_copy_(0, index, vals)
 
 
 @lru_cache(maxsize=1)
@@ -861,8 +1000,9 @@ class _HyperConnection(nn.Module):
                     **norm_kw,
                 )
             else:
-                # Preserve eager FP32 normalization and projection order.
-                logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
+                # Preserve eager FP32 normalization and projection order,
+                # chunking long sequences (>32k local rows) to cap FP32 scratch.
+                logits = _chunked_rms_proj(streams, self.proj, self.bias, ids)
                 x_in, post_w, mix_w = magi2_mhc_sinkhorn_pre_mix(
                     streams, logits, **norm_kw
                 )
@@ -896,7 +1036,12 @@ class _HyperConnection(nn.Module):
                     ops, streams, self.proj.weight, self.bias
                 )
         if gates is None:
-            logits = self._project_logits(streams, ids)
+            if streams.device.type == "npu":
+                logits = _chunked_rms_proj(
+                    streams, self.proj, self.bias, ids, chunk_rows=2048
+                )
+            else:
+                logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
             pre, post, residual = logits.split((n, n, n * n), dim=-1)
             read = pre.sigmoid().bfloat16()
             post_weight = (2 * post.sigmoid()).bfloat16()
@@ -1026,32 +1171,6 @@ class _HyperConnection(nn.Module):
             return result
         spread = post_weight.float().unsqueeze(-1) * y.float().unsqueeze(1)
         return (torch.bmm(mix.bfloat16().float(), streams.float()) + spread).bfloat16()
-
-    def _project_logits(self, streams, ids):
-        if streams.device.type == "npu" and len(streams) > 2048:
-            logits = self.bias.new_empty((len(streams), self.bias.numel()))
-            runs = (
-                [(0, len(streams), None)]
-                if self.proj.num_modality == 1 or ids is None or ids.numel() == 1
-                else modality_runs(ids)
-            )
-            for start, count, modality in runs:
-                for rows in range(start, start + count, 2048):
-                    part = slice(rows, min(rows + 2048, start + count))
-                    values = _rms(streams[part].flatten(1))
-                    if modality is None:
-                        logits[part] = self.proj(values, ids) + self.bias
-                    else:
-                        weight = self.proj.weight.view(
-                            self.proj.num_modality,
-                            self.proj.out_features,
-                            self.proj.in_features,
-                        )[modality]
-                        logits[part] = F.linear(values, weight) + self.bias
-                    del values
-        else:
-            logits = self.proj(_rms(streams.flatten(1)), ids) + self.bias
-        return logits
 
 
 def _merge_two_lse_with_sink(
@@ -3055,46 +3174,42 @@ class _Dense(nn.Module):
         self.chunk_rows = 0
 
     def forward(self, x, ids):
-        if not self.chunk_rows or len(x) <= self.chunk_rows:
-            return self._forward_dense(x, ids)
-        out = torch.empty_like(x)
-        for start in range(0, len(x), self.chunk_rows):
-            sl = slice(start, start + self.chunk_rows)
-            out[sl] = self._forward_dense(x[sl], ids[sl] if ids.numel() > 1 else ids)
-        return out
-
-    def _forward_dense(self, x, ids):
-        x = _pre_norm(self.pre_norm, x, ids)
+        chunk_rows = self.chunk_rows
         if (
             x.device.type == "npu"
-            and len(x) > 4096
             and not torch.is_grad_enabled()
             and self.gate_up_proj._npu_quant_scheme is not None
             and self.down_proj._npu_quant_scheme is not None
-            and (
-                self.gate_up_proj.num_modality == 1
-                or (ids is not None and ids.numel() == len(x))
-            )
         ):
-            return self._npu_chunked_ffn(x, ids)
-        out = _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
+            # Bound the 32768-wide gate/up temporary on Ascend.
+            chunk_rows = min(chunk_rows or 4096, 4096)
+        if (
+            not chunk_rows
+            and x.is_cuda
+            and len(x) > _LONG_SEQ_DENSE_CHUNK_ROWS
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+        ):
+            chunk_rows = _LONG_SEQ_DENSE_CHUNK_ROWS
+        if not chunk_rows or len(x) <= chunk_rows:
+            out = self._forward_dense(x, ids)
+        else:
+            already_normed = _consume_fused_pre_norm(self.pre_norm, x)
+            out = torch.empty_like(x)
+            for start in range(0, len(x), chunk_rows):
+                end = min(start + chunk_rows, len(x))
+                out[start:end] = self._forward_dense(
+                    x[start:end],
+                    slice_modality_ids(ids, start, end),
+                    skip_pre_norm=already_normed,
+                )
         return self.tp_group.all_reduce(out) if self.tp_size > 1 else out
 
-    def _npu_chunked_ffn(self, x, ids):
-        # Bound the 32768-wide gate/up temporary, including the projections.
-        out = torch.empty_like(x)
-        runs = (
-            modality_runs(ids)
-            if self.gate_up_proj.num_modality > 1
-            else [(0, len(x), 0)]
-        )
-        for start, count, mod in runs:
-            gate_up = self.gate_up_proj._npu_quant_linears[mod]
-            down = self.down_proj._npu_quant_linears[mod]
-            for offset in range(start, start + count, 4096):
-                rows = slice(offset, min(offset + 4096, start + count))
-                out[rows].copy_(down(_swiglu(gate_up(x[rows]))))
-        return out
+    def _forward_dense(self, x, ids, *, skip_pre_norm: bool = False):
+        if not skip_pre_norm:
+            x = _pre_norm(self.pre_norm, x, ids)
+        return _swiglu_linear(self.down_proj, self.gate_up_proj(x, ids), ids)
 
 
 class _MoE(nn.Module):
@@ -3177,19 +3292,9 @@ class _MoE(nn.Module):
 
     def _npu_chunked_moe(self, x, ids, chunk):
         result = torch.empty_like(x)
-        runs = modality_runs(ids)
         for start in range(0, len(x), chunk):
             end = min(start + chunk, len(x))
-            tags = ids[start:end]
-            # Preserve precomputed runs so each shard avoids a device sync.
-            register_modality_runs(
-                tags,
-                [
-                    (max(i, start) - start, min(i + n, end) - max(i, start), mod)
-                    for i, n, mod in runs
-                    if i < end and i + n > start
-                ],
-            )
+            tags = slice_modality_ids(ids, start, end)
             merged, shared, specific = self._project_parts(
                 x[start:end], tags, False, 0, None
             )
@@ -3626,6 +3731,8 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.bands = freq_bands(self.config.rope_bands).to(self.bands.device)
 
     projection_pipeline = None
+    _expert_prefetch = None
+    _prefetched_cache_step = None
 
     def configure_projection_prefetch(self):
         from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
@@ -4324,21 +4431,12 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             if span is not None:
                 lo, hi = span
                 if hi > lo:
-                    # The FP32 adapter expands to 24576 columns before the BF16 copy.
-                    chunk = 2048 if x.device.type == "npu" else hi - lo
-                    for start in range(lo, hi, chunk):
-                        part = slice(start, min(start + chunk, hi))
-                        rows[part].copy_(
-                            proj(x_local[part, : proj.in_features].contiguous().float())
-                        )
-                    streams.append((name, slice(lo, hi)))
+                    sl = slice(lo, hi)
+                    _project_pre_adapter(proj, x_local, rows, sl)
+                    streams.append((name, sl))
             elif idx is not None and idx.numel() > 0:
-                projected = proj(
-                    x_local[:, : proj.in_features].index_select(0, idx).float()
-                )
-                rows.index_copy_(0, idx, projected.bfloat16())
+                _project_pre_adapter(proj, x_local, rows, idx)
                 streams.append((name, idx))
-                del projected
 
         rows[:, : cfg.time_channel_dim] = time_features[local]
         register_modality_runs(sorted_ids, list(meta.modality_runs))
@@ -4392,12 +4490,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         for name, index in streams:
             proj = getattr(self.pre_adapter, name + "_embedder")
-            projected = proj(x[local][index, : proj.in_features].contiguous().float())
-            if unsorted:
-                rows[index] = projected.bfloat16()
-            else:
-                rows[index].copy_(projected)
-            del projected
+            _project_pre_adapter(proj, x[local], rows, index)
         rows[:, : cfg.time_channel_dim] = time_features[local]
         rope = _rope(coords[local], self.bands)
         # One projection per modality, including non-adjacent reference rows.
@@ -4547,24 +4640,38 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 rope_fn=_rope,
             )
         try:
-            for block in self.blocks:
-                hidden = block(
-                    hidden,
-                    sorted_ids,
-                    rope,
-                    valid,
-                    perm,
-                    inv_perm,
-                    reuse=reuse_streams,
-                    video_prefix_len=layout.video_prefix_len,
-                    sol_modality_valid=sol_modality_valid,
-                    sol_force_mask_cache=sol_force_mask_cache,
-                    global_unsorted=layout.global_unsorted,
-                    force_dense_video_ranges=sol_anchor_ranges,
-                    has_nonvideo=layout.has_nonvideo,
-                    attn_nonvideo_span=layout.attn_nonvideo_span,
-                    moe_nonvideo_spans=layout.moe_nonvideo_spans,
-                )
+            prefetch = self._expert_prefetch
+            with (
+                prefetch.run(x.device)
+                if prefetch is not None
+                and x.is_cuda
+                and not torch.compiler.is_compiling()
+                and not _is_graph_mode()
+                else nullcontext()
+            ):
+                blocks = self.blocks
+                if self._prefetched_cache_step is not None:
+                    # Cache-DiT wraps the whole stack in one block during forward.
+                    (cached,) = blocks
+                    blocks = (partial(self._prefetched_cache_step, cached),)
+                for block in blocks:
+                    hidden = block(
+                        hidden,
+                        sorted_ids,
+                        rope,
+                        valid,
+                        perm,
+                        inv_perm,
+                        reuse=reuse_streams,
+                        video_prefix_len=layout.video_prefix_len,
+                        sol_modality_valid=sol_modality_valid,
+                        sol_force_mask_cache=sol_force_mask_cache,
+                        global_unsorted=layout.global_unsorted,
+                        force_dense_video_ranges=sol_anchor_ranges,
+                        has_nonvideo=layout.has_nonvideo,
+                        attn_nonvideo_span=layout.attn_nonvideo_span,
+                        moe_nonvideo_spans=layout.moe_nonvideo_spans,
+                    )
         finally:
             if asym_ctrl is not None:
                 asym_ctrl.end_forward()
@@ -4575,22 +4682,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         for name, index in streams:
             proj = getattr(self.post_adapter, "final_linear_" + name)
             # Plans supply slices or integer indices, direct requests use slices or masks.
-            if hidden.device.type == "npu" and isinstance(index, slice):
-                source = flat_hidden[index]
-                target = out[index, : proj.out_features]
-                for start in range(0, len(source), 2048):
-                    rows = slice(start, start + 2048)
-                    target[rows].copy_(proj(_rms(source[rows])))
-            elif isinstance(index, slice) or index.dtype == torch.bool:
-                out[index, : proj.out_features] = proj(_rms(flat_hidden[index]))
-            else:
-                vals = proj(_rms(flat_hidden.index_select(0, index)))
-                dst = (
-                    out
-                    if proj.out_features == channels
-                    else out[:, : proj.out_features]
-                )
-                dst.index_copy_(0, index, vals)
+            _project_post_adapter(proj, flat_hidden, out, index, channels)
         if self.size == 1:
             return out
         full = out.new_empty(total, channels)

@@ -229,6 +229,7 @@ pub(crate) struct TagDetector {
     previous_content: String,
     buffer: String,
     streamed_reasoning_tail: String,
+    tool_start_tail: String,
     stripped_think_start: bool,
     accumulated_reasoning: String,
 }
@@ -253,6 +254,7 @@ impl TagDetector {
             previous_content,
             buffer: String::new(),
             streamed_reasoning_tail: String::new(),
+            tool_start_tail: String::new(),
             stripped_think_start: false,
             accumulated_reasoning: String::new(),
         }
@@ -265,7 +267,10 @@ impl TagDetector {
     }
 
     fn parse_impl(&mut self, text: &str) -> (String, String) {
-        let in_reasoning = self.in_reasoning || text.contains(self.start);
+        let in_reasoning = self.in_reasoning
+            || text
+                .split_once(self.start)
+                .is_some_and(|(prefix, _)| self.find_tool_start(prefix, "").is_none());
         if !in_reasoning {
             return (String::new(), text.to_owned());
         }
@@ -308,6 +313,23 @@ impl TagDetector {
     }
 
     fn push_impl(&mut self, text: &str) -> (String, String) {
+        // The template may open reasoning without a generated <think>. Once
+        // a tool starts, a later <think> is part of its arguments.
+        if !self.stripped_think_start
+            && let Some(token) = self.tool_start
+        {
+            // A reasoning end can flush part of the marker before it is complete.
+            let tail = &mut self.tool_start_tail;
+            tail.push_str(text);
+            if let Some((prefix, _)) = tail.split_once(token)
+                && !prefix.contains(self.start)
+            {
+                self.stripped_think_start = true;
+                self.tool_start_tail = String::new();
+            } else if let Some((i, ch)) = tail.char_indices().rev().nth(token.len() - 1) {
+                tail.drain(..i + ch.len_utf8());
+            }
+        }
         self.buffer.push_str(text);
         let mut current = self.buffer.clone();
         let partial = [Some(self.start), Some(self.end), self.tool_start]
@@ -538,6 +560,41 @@ mod tests {
             stream_detector(config, &forced, one_char_chunks(sample)),
             expected
         );
+    }
+
+    #[test]
+    fn tool_argument_keeps_literal_think() {
+        let balanced = "x<think>y</think>z";
+        for (thinking, prefix, value, reasoning, visible) in [
+            (false, "", balanced, "", ""),
+            (false, "answer", balanced, "", "answer"),
+            (false, "answer", "x<think>y", "", "answer"),
+            (true, "plan", "x<think>y", "plan", ""),
+            (true, "plan</think>", balanced, "plan", ""),
+            (true, "<think>plan</think>", balanced, "plan", ""),
+        ] {
+            let call = format!(
+                "<tool_call>write<arg_key>text</arg_key><arg_value>{value}</arg_value></tool_call>"
+            );
+            let text = format!("{prefix}{call}");
+            let expected = (reasoning.to_owned(), format!("{visible}{call}"));
+            let options = ReasoningOptions {
+                force_reasoning: Some(thinking),
+                ..Default::default()
+            };
+            let (left, right) = text.split_at(prefix.len() + 3);
+            for name in ["glm45", "qwen3"] {
+                let config = think_config(name).unwrap();
+                assert_eq!(ThinkDetector::new(config, &options).parse(&text), expected);
+                for chunks in [
+                    vec![text.as_str()],
+                    vec![left, right],
+                    one_char_chunks(&text),
+                ] {
+                    assert_eq!(stream_detector(config, &options, chunks), expected);
+                }
+            }
+        }
     }
 
     #[test]
