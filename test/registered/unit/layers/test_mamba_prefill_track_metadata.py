@@ -65,7 +65,7 @@ class TestMamba2ConvLayout(unittest.TestCase):
                     mamba_track_mask=torch.tensor([True]),
                 )
                 indices = backend._init_track_conv_indices(
-                    torch.tensor([0, 128]), batch
+                    torch.tensor([0, 128]), 128, batch
                 )
                 torch.testing.assert_close(indices, torch.tensor([[125, 126, 127]]))
 
