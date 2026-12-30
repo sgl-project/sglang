@@ -25,7 +25,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""QSA sparse attention over per-row selected token positions for GFX950.
+"""QSA sparse decode attention over an FP8 KV cache for GFX950.
 
 A one-wave workgroup owns one query row, up to 16 query heads of one KV head's
 GQA group (the MFMA M dimension) and a share of the row's selected positions.
@@ -154,6 +154,7 @@ def _load_tile(
     v_words,
     slots,
     valid,
+    spare_slot,
     k_row_words,
     v_row_words,
     k_load: gl.constexpr,
@@ -161,9 +162,8 @@ def _load_tile(
     K_WORDS: gl.constexpr,
     V_WORDS: gl.constexpr,
 ):
-    # Lanes without a token read slot 1, which always holds finite values, so
-    # the gathers need no predication.
-    k_slots = gl.where(valid, slots, 1)
+    # Lanes without a token read the spare slot, so the gathers need no mask.
+    k_slots = gl.where(valid, slots, spare_slot)
     v_slots = gl.convert_layout(k_slots, gl.SliceLayout(1, v_load))
     keys = _gather_rows(k_words, k_slots, k_row_words, k_load, K_WORDS)
     values = _gather_rows(v_words, v_slots, v_row_words, v_load, V_WORDS)
@@ -340,6 +340,9 @@ def gluon_qsa_sparse_attention_gfx950(
     pos_0 = _load_positions(row_positions, first, slot_layout, BLOCK_N, WIDTH)
     pos_1 = _load_positions(row_positions, first + 1, slot_layout, BLOCK_N, WIDTH)
     pos_2 = _load_positions(row_positions, first + 2, slot_layout, BLOCK_N, WIDTH)
+    # The slot of the request's first token, so it holds real data. An unused
+    # slot can hold NaN, which a zero weight does not remove.
+    spare_slot = gl.load(row_slots)
     slot_0, valid_0 = _load_slots(
         row_slots, pos_0, row_length, first, last, slot_layout, BLOCK_N, WIDTH
     )
@@ -351,6 +354,7 @@ def gluon_qsa_sparse_attention_gfx950(
         v_words,
         slot_0,
         valid_0,
+        spare_slot,
         k_row_words,
         v_row_words,
         k_load,
@@ -370,6 +374,7 @@ def gluon_qsa_sparse_attention_gfx950(
             v_words,
             slot_1,
             valid_1,
+            spare_slot,
             k_row_words,
             v_row_words,
             k_load,
@@ -403,7 +408,7 @@ def gluon_qsa_sparse_attention_gfx950(
     l_i = gl.convert_layout(l_i, gl.SliceLayout(1, pv_mma))
     m_i = gl.convert_layout(m_i, gl.SliceLayout(1, pv_mma))
     # Heads without any valid slot produce zeros.
-    out = acc * (1.0 / gl.where(l_i > 0, l_i, 1.0))[:, None]
+    out = gl.where((l_i > 0)[:, None], acc * (1.0 / l_i)[:, None], 0.0)
     o_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, pv_mma))
     o_d = gl.arange(0, VALUE_DIM, layout=gl.SliceLayout(0, pv_mma))
     o_heads = kv_head * GROUP + group_start + o_m
@@ -492,7 +497,7 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     *,
     scale: float,
 ) -> torch.Tensor:
-    """QSA sparse attention on GFX950.
+    """QSA sparse attention over an FP8 KV cache on GFX950.
 
     Row ``r`` attends to its ``positions[r]`` in ``[0, row_lengths[r])``; position
     ``p`` is in KV slot ``slot_table[table_rows[r], p]``.
@@ -515,6 +520,8 @@ def launch_gluon_qsa_sparse_attention_gfx950(
             raise ValueError("QSA needs one contiguous table row and length per query")
     # K/V rows are gathered as 16-byte words.
     for cache in (k_cache, v_cache):
+        if cache.dtype != torch.float8_e4m3fn:
+            raise ValueError("QSA K/V cache must be float8_e4m3fn")
         row_bytes = [
             size * cache.element_size()
             for size in (cache.stride(0), cache.stride(1), cache.shape[-1])

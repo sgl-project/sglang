@@ -25,11 +25,12 @@ def _inputs(rows: int, seed: int):
     q = torch.randn(rows, _HEADS, _DIM, generator=gen, device="cuda")
     k = torch.randn(_NUM_SLOTS, _KV_HEADS, _DIM, generator=gen, device="cuda")
     v = torch.randn(_NUM_SLOTS, _KV_HEADS, _DIM, generator=gen, device="cuda")
-    # Slot 0 is the KV pool's padding slot, so no token maps to it.
+    # No token maps to slots 0 (the KV pool's padding) and 1, so they can hold anything.
+    k[:2] = v[:2] = float("nan")
     table = torch.randint(
-        1, _NUM_SLOTS, (3, _CONTEXT), generator=gen, device="cuda", dtype=torch.int32
+        2, _NUM_SLOTS, (4, _CONTEXT), generator=gen, device="cuda", dtype=torch.int32
     )
-    table_rows = torch.arange(rows, device="cuda") % 3
+    table_rows = 1 + torch.arange(rows, device="cuda") % 3
     positions = torch.randint(
         0, _CONTEXT, (rows, _WIDTH), generator=gen, device="cuda", dtype=torch.int32
     )
@@ -39,6 +40,8 @@ def _inputs(rows: int, seed: int):
         1, _CONTEXT + 1, (rows,), generator=gen, device="cuda", dtype=torch.int32
     )
     lengths[0], lengths[1] = 0, _CONTEXT
+    # Row 0 has no tokens, so its slot table was never written.
+    table[0] = table_rows[0] = 0
     return (
         q.to(torch.bfloat16),
         k.to(torch.float8_e4m3fn),
