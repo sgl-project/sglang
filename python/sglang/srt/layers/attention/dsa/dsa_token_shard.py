@@ -83,11 +83,6 @@ def get_dsa_token_shard_plan(
 
 
 def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
-    if not is_npu():
-        # Token sharding is Ascend-only; elsewhere there is no plan, and the
-        # parallel config may not be published at all (e.g. CPU unit tests).
-        print_info_once("DSA token-shard is off: not an NPU backend")
-        return None
     parallel = get_parallel()
     if parallel.attn_tp_size <= 1:
         print_info_once("DSA token-shard is off: attention TP size is 1")
