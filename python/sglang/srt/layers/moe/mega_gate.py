@@ -223,13 +223,14 @@ def run_mega_gate(
     to_physical_map = logical_count = None
     if use_gpu_buffer:
         gate_out = (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
-        if dispatch_info is not None:
-            # MegaMoE reads physical expert IDs directly from the buffer.
-            to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
     elif ascend_ops:
         gate_out = npu_topk.try_get_mega_gate_output(
             moe, num_tokens, dispatch_info=dispatch_info, simulate=simulate
         )
+
+    if gate_out is not None and dispatch_info is not None:
+        # Both MegaMoE providers consume physical IDs directly from their buffers.
+        to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
 
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk

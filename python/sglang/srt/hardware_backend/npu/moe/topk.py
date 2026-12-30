@@ -85,7 +85,10 @@ def try_get_mega_gate_output(
     output = moe.experts.dispatcher.mega_gate_output
     if (
         output is None
-        or dispatch_info is not None
+        or (
+            dispatch_info is not None
+            and dispatch_info.ep_dispatch_algorithm != "static"
+        )
         or simulate
         or mega_gate.captures_routed_experts(moe)
         or _expert_recording_configured()
