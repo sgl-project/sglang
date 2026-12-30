@@ -209,6 +209,30 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
                             "cu_seqlens_q must cover every flattened draft query row",
                         )
 
+    def test_target_verify_buffers_carry_the_replay_bound(self):
+        """The SplitKV plan captured for a chain verify must cover every replay."""
+        backend = self._make_backend(
+            algorithm=SpeculativeAlgorithm.EAGLE,
+            is_draft_worker=False,
+            sample_from_anchor=False,
+            fa_impl_ver=4,
+        )
+        backend.topk = 1
+        backend._decode_uses_static_max_seqlen_k = True
+        width = backend.speculative_num_draft_tokens
+        backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2 * width)
+        backend._bind_metadata_buffers(
+            bs=2,
+            num_tokens=2 * width,
+            encoder_lens=None,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=object(),
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(
+            backend.target_verify_metadata[2].max_seq_len_k, backend.max_kv_len
+        )
+
 
 class TestFlashAttentionGraphMetadata(CustomTestCase):
     def test_full_prefill_swa_buffer_uses_capture_token_capacity(self):
@@ -453,6 +477,7 @@ class TestUnifiedVerifyGraphMetadata(CustomTestCase):
         b.topk = 1
         b.page_size = ps
         b.max_num_pages = pages
+        b._decode_uses_static_max_seqlen_k = False
         b.speculative_num_draft_tokens = delta
         b.use_sliding_window_kv_pool = use_swa
         # Request zero is the padded sink. Live virtual pages differ from

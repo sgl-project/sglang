@@ -284,7 +284,7 @@ def _reference_softmax(
     return wgt, idx
 
 
-_SOFTMAX_AOT_CASES = get_ci_test_range(
+_SOFTMAX_CASES = get_ci_test_range(
     [
         (1, 128, 4, True, torch.float32),
         (1, 256, 8, False, torch.float32),
@@ -303,13 +303,11 @@ _SOFTMAX_AOT_CASES = get_ci_test_range(
 
 @pytest.mark.parametrize(
     "M,num_experts,topk,renormalize,dtype",
-    _SOFTMAX_AOT_CASES,
+    _SOFTMAX_CASES,
 )
-def test_moe_fused_gate_softmax_matches_aot(
+def test_moe_fused_gate_softmax_matches_reference(
     M: int, num_experts: int, topk: int, renormalize: bool, dtype: torch.dtype
 ) -> None:
-    """Triton softmax path matches the AOT ``topk_softmax`` it replaces in fused_topk."""
-    sgl_kernel = pytest.importorskip("sgl_kernel")
     torch.manual_seed(num_experts * 13 + topk)
     gating = torch.randn(M, num_experts, dtype=dtype, device=DEVICE) * 2.0
     zero_bias = torch.zeros(num_experts, dtype=torch.float32, device=DEVICE)
@@ -319,17 +317,9 @@ def test_moe_fused_gate_softmax_matches_aot(
     )
     ref_w, ref_i = _reference_softmax(gating, topk, renormalize)
 
-    aot_w = torch.empty(M, topk, dtype=torch.float32, device=DEVICE)
-    aot_i = torch.empty(M, topk, dtype=torch.int32, device=DEVICE)
-    sgl_kernel.topk_softmax(aot_w, aot_i, gating, renormalize)
-    torch.cuda.synchronize()
-
     dense_tri = _scatter_by_expert(tri_w, tri_i, num_experts)
     torch.testing.assert_close(
         dense_tri, _scatter_by_expert(ref_w, ref_i, num_experts), rtol=1e-3, atol=1e-3
-    )
-    torch.testing.assert_close(
-        dense_tri, _scatter_by_expert(aot_w, aot_i, num_experts), rtol=1e-3, atol=1e-3
     )
 
 
@@ -350,7 +340,7 @@ def test_moe_fused_gate_softmax_none_bias_matches_zero_bias(M: int) -> None:
     torch.testing.assert_close(none_i, zero_i, rtol=0, atol=0)
 
 
-_SIGMOID_AOT_CASES = get_ci_test_range(
+_SIGMOID_CASES = get_ci_test_range(
     [
         (1, 128, 4, True, True, torch.float32),
         (1, 256, 8, False, True, torch.float32),
@@ -370,9 +360,9 @@ _SIGMOID_AOT_CASES = get_ci_test_range(
 
 @pytest.mark.parametrize(
     "M,num_experts,topk,renormalize,with_bias,dtype",
-    _SIGMOID_AOT_CASES,
+    _SIGMOID_CASES,
 )
-def test_moe_fused_gate_sigmoid_matches_aot(
+def test_moe_fused_gate_sigmoid_matches_reference(
     M: int,
     num_experts: int,
     topk: int,
@@ -380,8 +370,6 @@ def test_moe_fused_gate_sigmoid_matches_aot(
     with_bias: bool,
     dtype: torch.dtype,
 ) -> None:
-    """Triton sigmoid path matches the AOT ``topk_sigmoid`` it replaces in fused_topk."""
-    sgl_kernel = pytest.importorskip("sgl_kernel")
     torch.manual_seed(num_experts * 17 + topk)
     gating = torch.randn(M, num_experts, dtype=dtype, device=DEVICE) * 2.0
     bias = (
@@ -393,16 +381,13 @@ def test_moe_fused_gate_sigmoid_matches_aot(
     tri_w, tri_i = moe_fused_gate(
         gating, bias, topk=topk, scoring_func="sigmoid", renormalize=renormalize
     )
-    aot_w = torch.empty(M, topk, dtype=torch.float32, device=DEVICE)
-    aot_i = torch.empty(M, topk, dtype=torch.int32, device=DEVICE)
-    sgl_kernel.topk_sigmoid(
-        aot_w, aot_i, gating, renormalize, bias if with_bias else None
+    ref_w, ref_i = _reference_gate(
+        gating.float(), bias, topk, "sigmoid", 0, renormalize, 1.0, False
     )
-    torch.cuda.synchronize()
 
     torch.testing.assert_close(
         _scatter_by_expert(tri_w, tri_i, num_experts),
-        _scatter_by_expert(aot_w, aot_i, num_experts),
+        _scatter_by_expert(ref_w, ref_i, num_experts),
         rtol=1e-3,
         atol=1e-3,
     )

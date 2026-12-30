@@ -202,6 +202,10 @@ class MHATokenToKVPoolHost(HostKVCache):
     # transfer views.
     load_block_quota: int | None = None
 
+    @property
+    def storage_rank_sharded(self) -> bool:
+        return True
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,

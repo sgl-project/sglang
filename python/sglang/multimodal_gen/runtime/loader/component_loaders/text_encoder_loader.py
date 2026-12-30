@@ -10,6 +10,9 @@ from transformers import AutoConfig, PretrainedConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.multimodal_gen.configs.models import EncoderConfig
+from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
+    MiniMaxH3Qwen3VLConfig,
+)
 from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.pipeline_configs.longcat_image import (
     LongCatImageEditPipelineConfig,
@@ -29,8 +32,8 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import ComfyFp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_nvfp4 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import ComfyFp8Config
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
     ComfyNvfp4Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -66,6 +69,13 @@ from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     read_gguf_tensor_meta,
     remap_gguf_tensor_meta,
 )
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    get_quant_config,
+    get_quant_config_from_safetensors_metadata,
+    inspect_comfy_quant_markers,
+    process_model_weights_after_loading,
+    resolve_comfy_checkpoint_quantization,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     checkpoint_bytes,
     get_param_names_mapping,
@@ -75,6 +85,13 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
+)
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    get_diffusers_component_config,
+    load_dict,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     EncoderTensorParallelMixin,
@@ -88,19 +105,8 @@ from sglang.multimodal_gen.runtime.models.encoders.gemma_4_unified import (
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_diffusers_component_config,
-    load_dict,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    get_quant_config,
-    get_quant_config_from_safetensors_metadata,
-    inspect_comfy_quant_markers,
-    process_model_weights_after_loading,
-    resolve_comfy_checkpoint_quantization,
-)
 from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 from sglang.srt.layers.quantization.fp8 import Fp8Config as SrtFp8Config
 from sglang.srt.layers.quantization.unquant import (
@@ -445,18 +451,35 @@ def _build_rope_caches_on(model: nn.Module, device: torch.device) -> None:
             module.cos_sin_cache = cache.to(module.cos_sin_cache.device)
 
 
+def _maps_h3_text_layers(
+    model_config, keep_mapping: bool, quant_config, tp_size: int
+) -> bool:
+    """Whether MiniMax-H3's dense text layers keep their checkpoint's file
+    pages: one rank streaming them from a mapped host checkpoint."""
+    return (
+        isinstance(model_config, MiniMaxH3Qwen3VLConfig)
+        and keep_mapping
+        and quant_config is None
+        and tp_size == 1
+        and (current_platform.is_cuda() or current_platform.is_mps())
+    )
+
+
 def _require_quantized_encoder_layers(
     model: nn.Module,
     component_name: str,
     quant_config: QuantizationConfig | None = None,
 ) -> None:
+    linear_types = (LinearBase, SrtLinearBase)
     has_quantized_layers = any(
-        isinstance(module, (LinearBase, SrtLinearBase))
+        isinstance(module, linear_types)
         and module.quant_method is not None
         and not isinstance(
             module.quant_method,
             (UnquantizedLinearMethod, SrtUnquantizedLinearMethod),
         )
+        # a layer computed by linear layers inside it counts through them
+        and not any(isinstance(child, linear_types) for child in module.children())
         for module in model.modules()
     )
     if not has_quantized_layers:
@@ -783,9 +806,26 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             model_config.honor_cache_free_padding_mask = isinstance(
                 server_args.pipeline_config, LongCatImagePipelineConfig
             )
-            model = initialize_model(
-                model_cls, {"config": model_config}, param_dtype, model_device
+            keep_mapping = component_starts_on_cpu and (
+                current_platform.is_mps()
+                or keep_checkpoint_mapped(
+                    weight_bytes=checkpoint_bytes(model_path), component=component_name
+                )
             )
+            init_params = {"config": model_config}
+            if _maps_h3_text_layers(
+                model_config, keep_mapping, quant_config, encoder_tp_group.world_size
+            ):
+                init_params["map_text_layers"] = True
+            model = initialize_model(model_cls, init_params, param_dtype, model_device)
+            if (
+                encoder_tp_group.world_size > 1
+                and server_args.residency_mode(component_name) == LAYERWISE_OFFLOAD
+            ):
+                # only an unsharded vocab table can stay in host memory
+                for module in model.modules():
+                    if hasattr(module, "keep_whole_embedding"):
+                        module.keep_whole_embedding()
             if component_starts_on_cpu and isinstance(model_config, Qwen3TextConfig):
                 _build_rope_caches_on(model, local_torch_device)
 
@@ -805,12 +845,7 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
                     model, component_name, quant_config=quant_config
                 )
 
-            if component_starts_on_cpu and (
-                current_platform.is_mps()
-                or keep_checkpoint_mapped(
-                    weight_bytes=checkpoint_bytes(model_path), component=component_name
-                )
-            ):
+            if keep_mapping:
                 model._keep_checkpoint_mapping = True
 
             weights_to_load = {name for name, _ in model.named_parameters()}
