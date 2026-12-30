@@ -134,7 +134,11 @@ class InternViTCudaGraphRunner:
 
         torch.cuda.synchronize()
 
-        with torch.cuda.graph(g):
+        with torch.cuda.graph(
+            g,
+            # Captured while serving: background CUDA threads may run meanwhile.
+            capture_error_mode="thread_local",
+        ):
             y = self.inp[key]
             for blk in self.encoder.layers:
                 y = blk(y, cu_seqlens=cu_ws, output_ws=self.ws[key])
