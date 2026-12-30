@@ -47,7 +47,7 @@ def gqa_video_attention(
         or sinks.device != q.device
         or video_tokens > q.shape[0]
         or n >= q.shape[0]
-        or frame_tokens % 16
+        or min(grid) < 1
         or not 12 <= keep < blocks
         or group * blocks * blocks >= 2**31
     ):

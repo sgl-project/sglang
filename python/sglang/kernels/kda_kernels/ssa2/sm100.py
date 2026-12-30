@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .sampling import sample_group
+
 SCALE = tl.constexpr(0.12751743082459868)
 _LN2 = tl.constexpr(0.6931471805599453)
 _RD = tl.constexpr(0.08838834764831845)
@@ -35,7 +37,7 @@ def _reorder_kv64(
     H: tl.constexpr,
     C: tl.constexpr,
     NB: tl.constexpr,
-    PF: tl.constexpr,
+    FRAME_TOKENS: tl.constexpr,
     COUNT: tl.constexpr,
     Scale: tl.constexpr,
     SEPARATE_RES: tl.constexpr,
@@ -83,9 +85,7 @@ def _reorder_kv64(
             orig = tok // 16
             gg = orig // 16
             s = gg * 16
-            rot = (5 * (s // PF) + 3 * ((s % PF) // 16) + 7 * h) % 16
-            side = rot // 8
-            chosen = s + (side * 8 + (rot + 3 * side) % 8) % tl.minimum(16, C - s)
+            chosen = sample_group(s, h, C, FRAME_TOKENS)
             use = orig == chosen
             dst = ((h * COUNT + gg) * 16 + tok % 16)[:, None] * 256 + d[None, :]
         if part == 1:
@@ -135,7 +135,7 @@ def _sample_res(
     H: tl.constexpr,
     C: tl.constexpr,
     NB: tl.constexpr,
-    PF: tl.constexpr,
+    FRAME_TOKENS: tl.constexpr,
     Count: tl.constexpr,
 ):
     Inv = Inv.to(tl.pointer_type(tl.int32))
@@ -143,9 +143,7 @@ def _sample_res(
     gg = tl.program_id(0)
     h = tl.program_id(1)
     s = gg * 16
-    rot = (5 * (s // PF) + 3 * ((s % PF) // 16) + 7 * h) % 16
-    side = rot // 8
-    chosen = s + (side * 8 + (rot + 3 * side) % 8) % tl.minimum(16, C - s)
+    chosen = sample_group(s, h, C, FRAME_TOKENS)
     r = tl.arange(0, 16)
     d = tl.arange(0, 128)
     tok = chosen * 16 + r
@@ -2486,7 +2484,6 @@ class Runner:
             cb, c, h2 = n // 64, n // 16, 2 * h
             step = (n + 1023) // 1024
             ns = (n + step - 1) // step
-            pf = frame_tokens // 16
             axoff = h2 * c * 128
             sample_in_sq = h2 * ns <= h * n
             WK = h * 4176
@@ -2515,7 +2512,7 @@ class Runner:
                 h2,
                 step,
                 ns,
-                pf,
+                frame_tokens,
                 axoff,
                 sample_in_sq,
                 WK,
@@ -2649,7 +2646,7 @@ class Runner:
             h2,
             step,
             ns,
-            pf,
+            frame_tokens,
             axoff,
             sample_in_sq,
             WK,
@@ -3565,7 +3562,7 @@ class Runner:
                     h,
                     c,
                     cb,
-                    pf,
+                    frame_tokens,
                     count,
                     0.12751743082459868,
                     separate_res,
@@ -3597,7 +3594,7 @@ class Runner:
                 h,
                 c,
                 cb,
-                pf,
+                frame_tokens,
                 count,
                 0.12751743082459868,
                 separate_res,
@@ -3616,11 +3613,13 @@ class Runner:
                             14,
                             _sample_res,
                             (count, h),
-                            (qkv, inv, fpbase, fpo, res, h, c, cb, pf, count),
+                            (qkv, inv, fpbase, fpo, res, h, c, cb, frame_tokens, count),
                             4,
                         )
                     else:
-                        plan[14](qkv, inv, fpbase, fpo, res, h, c, cb, pf, count)
+                        plan[14](
+                            qkv, inv, fpbase, fpo, res, h, c, cb, frame_tokens, count
+                        )
                 torch.bmm(dkt, resb if split_cov else res, out=cov)
                 cov_scale_b = 256 if h == 1 else 1024
                 if plan[15] is None:

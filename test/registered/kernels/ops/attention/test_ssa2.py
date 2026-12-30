@@ -63,6 +63,14 @@ class TestSSA2(CustomTestCase):
             with self.subTest(shape=shape):
                 self._check(self._video(*shape), keep)
 
+    def test_unaligned_frame_stride(self):
+        qkv = self._video(64, 15, 17, 2)
+        grid = self._check(qkv, 51)
+        flat = ssa2_prepare(qkv.flatten(0, 2), 51, frame_tokens=255)
+        for actual, expected in zip(flat, grid):
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        self._check(qkv.flatten(0, 2), 51)
+
     def test_h3_video_prefix(self):
         # The final 48 tokens remain dense. The F sample stride must still
         # use the original 24 x 42 grid, even in the last partial window.

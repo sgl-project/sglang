@@ -74,11 +74,14 @@ def _scores(qp, km):
     return scores
 
 
-def sample_ids(c, per_frame, h, device):
+def sample_ids(c, frame_tokens, h, device):
     # F selects one intact original K16 group per stratum, before any sort.
     start = torch.arange(0, c, 16, device=device)[None, :]
     head = torch.arange(h, device=device)[:, None]
-    rot = (5 * (start // per_frame) + 3 * ((start % per_frame) // 16) + 7 * head) % 16
+    offset = start * 16
+    rot = (
+        5 * (offset // frame_tokens) + 3 * ((offset % frame_tokens) // 256) + 7 * head
+    ) % 16
     side = rot // 8
     return start + (side * 8 + (rot + side * 3) % 8) % (c - start).clamp_max(16)
 
@@ -130,7 +133,7 @@ def _select(scores, ik, keep):
 
 def _run(qkv, keep, iq, ik, frame_tokens):
     n, h = qkv.shape[:2]
-    assert frame_tokens % 16 == n % 64 == 0 and 12 <= keep < n // 64
+    assert n % 64 == 0 and 12 <= keep < n // 64
     q, k, v = qkv.reshape(n, h, 3, 128).permute(2, 1, 0, 3).unbind(0)
 
     def gather(a, i):
@@ -143,7 +146,9 @@ def _run(qkv, keep, iq, ik, frame_tokens):
     kp = sk.view(h, -1, 16, 128).float().mean(2).bfloat16()
     ids, mask, parent = _select(_scores(qp, kp), ik, keep)
     km, vm = [a.view(h, -1, 64, 128).float().mean(2) for a in (sk, sv)]
-    groups = sample_ids(n // 16, frame_tokens // 16, h, qkv.device)
+    groups = sample_ids(
+        n // 16, n if frame_tokens is None else frame_tokens, h, qkv.device
+    )
     # A sampled original K16 may map to 16 different sorted parents.
     physical = (groups[:, :, None] * 16 + torch.arange(16, device=qkv.device)).flatten(
         1

@@ -343,9 +343,10 @@ and Cache-DiT off. Both sparse methods used the same two dense steps.
 
 SSA2 runs eagerly on the four CUDA architectures above. For the benchmark
 shape, all 63 latent frames participate. The last 48 video tokens form an
-incomplete block and stay dense with audio and text. For custom shapes,
-the latent height times width must be divisible by 16 and each query block
-must select at least 12 complete 64-token blocks and omit at least one.
+incomplete block and stay dense with audio and text. F sampling uses the original
+token offset, so frame boundaries can fall inside a group of 16. Each
+query block must select at least 12 complete 64-token blocks and omit at
+least one.
 Ineligible shapes fall back to dense attention. Reference inputs, first-frame
 conditioning, rollout, `exact` and `lossless` also use dense attention.
 
