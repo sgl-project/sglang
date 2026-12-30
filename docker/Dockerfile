@@ -5,6 +5,16 @@ ARG ENABLE_SGL_NVIDIA_MEGA=1
 # MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
 # strided cache views, and the SGLang monokernel plugin.
 ARG MSA_COMMIT=1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+# GLM-5.3 release pins (docker/glm53-release.md). FlashInfer is built from FLASHINFER_REF, which no released wheel
+# matches; its cubin store must list exactly FLASHINFER_CUBIN_LIST_SHA256 (sha256 of the sorted "path size" lines).
+ARG FLASHINFER_REPO=https://github.com/flashinfer-ai/flashinfer.git
+ARG FLASHINFER_REF=78157a9d6116d75ba0a55915d4dcaffabbcf6ddf
+ARG FLASHINFER_CUBIN_LIST_SHA256=79ec14c71949bd54f1327168112d23f283bdd48ea38b7d1c19e5a7fb66917b85
+# AI Dynamo main 28d33ae480 + ai-dynamo/dynamo#19772 (the prefill router closes the response at decode EOF).
+ARG DYNAMO_REPO=https://github.com/nvjullin/dynamo.git
+ARG DYNAMO_REF=97b111eb14faf13d893d595e787032cc3b1451dc
+# The repository that holds the sgl-nvidia-mega commit pinned in docker/mega-release-ref.txt.
+ARG GLM53_MEGA_REPO=https://github.com/nvjullin/sgl-nvidia-mega.git
 ARG CUDA_VERSION=13.4.1
 ARG UV_VERSION=latest
 ARG PYTHON_VERSION=3.12
@@ -72,6 +82,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv pip install --upgrade pip \
     && /opt/sglang/bin/python -VV
 ENV PATH="/opt/sglang/bin:${PATH}"
+
+# Every later uv pip install resolves within the package versions the GLM-5.3
+# runs of record ran on (docker/release-constraints.txt).
+COPY docker/release-constraints.txt /opt/release-constraints.txt
+ENV UV_CONSTRAINT=/opt/release-constraints.txt
 
 # Install system dependencies (organized by category for better caching)
 RUN --mount=type=cache,target=/var/cache/apt,id=base-apt \
@@ -309,31 +324,94 @@ RUN mkdir -p /wheels && \
     || echo "WARNING: no halops ${HALOPS_VERSION} wheel for this platform; skipping")
 
 ########################################################
-# PARALLEL STAGE 3: FlashInfer Cache (needs torch_deps)
+# PARALLEL STAGE 3: FlashInfer from FLASHINFER_REF (needs torch_deps)
 ########################################################
+# The GLM-5.3 release runs FlashInfer main 78157a9d (version 0.7.8, between the 0.7.8 release candidates and the
+# release, which diverged from it), so this stage builds flashinfer-python from that commit and downloads that
+# commit's cubin store with FlashInfer's own artifact download. The FLASHINFER_VERSION release wheels
+# (flashinfer-cubin, flashinfer-jit-cache) belong to another commit and are not installed; FlashInfer compiles its
+# JIT modules at runtime instead.
 FROM torch_deps AS flashinfer_cache
 
-ARG CUDA_VERSION
+ARG FLASHINFER_REPO
+ARG FLASHINFER_REF
+ARG FLASHINFER_CUBIN_LIST_SHA256
 ARG INSTALL_FLASHINFER_JIT_CACHE
-ARG FLASHINFER_VERSION
 
-# Stage jit-cache/cubin artifacts into /flashinfer_jit_output for clean COPY later
-RUN --mount=type=cache,target=/root/.cache/uv \
-    case "$CUDA_VERSION" in \
-        13.0.3) CUINDEX=130 ;; \
-        13.4.1) CUINDEX=134 ;; \
-        *) echo "Unsupported CUDA version: $CUDA_VERSION" && exit 1 ;; \
-    esac \
-    && mkdir -p /flashinfer_jit_output \
-    # flashinfer-cubin is CUDA-version-agnostic, unlike jit-cache, so its index-url has no cu${CUINDEX} suffix
-    && uv pip install flashinfer-cubin==${FLASHINFER_VERSION} --index-url https://flashinfer.ai/whl \
-    && cp -r /opt/sglang/lib/python3.12/site-packages/flashinfer_cubin /flashinfer_jit_output/ \
-    && cp -r /opt/sglang/lib/python3.12/site-packages/flashinfer_cubin-*.dist-info /flashinfer_jit_output/ \
-    && if [ "$INSTALL_FLASHINFER_JIT_CACHE" = "1" ]; then \
-        uv pip install flashinfer-jit-cache==${FLASHINFER_VERSION} --index-url https://flashinfer.ai/whl/cu${CUINDEX} \
-        && cp -r /opt/sglang/lib/python3.12/site-packages/flashinfer_jit_cache /flashinfer_jit_output/ \
-        && cp -r /opt/sglang/lib/python3.12/site-packages/flashinfer_jit_cache*.dist-info /flashinfer_jit_output/ ; \
+# No NIXL-EP library and no installs from FlashInfer's build hooks (BUILD_NIXL_EP=0, FLASHINFER_BUILD_NO_PIP=1): the
+# wheel then has the files of the wheel the runs of record used.
+RUN git init -q /flashinfer \
+    && cd /flashinfer \
+    && git remote add origin "${FLASHINFER_REPO}" \
+    && git fetch -q --depth=1 origin "${FLASHINFER_REF}" \
+    && git checkout -q FETCH_HEAD \
+    && git submodule update --init --recursive \
+    && mkdir -p /flashinfer_jit_output/wheels \
+    && BUILD_NIXL_EP=0 FLASHINFER_BUILD_NO_PIP=1 \
+        python3 -m pip wheel --no-build-isolation --no-deps -w /flashinfer_jit_output/wheels . \
+    && ls -la /flashinfer_jit_output/wheels \
+    && cd / && rm -rf /flashinfer \
+    && if [ "${INSTALL_FLASHINFER_JIT_CACHE}" = "1" ]; then \
+        echo "INSTALL_FLASHINFER_JIT_CACHE=1 ignored: no flashinfer-jit-cache wheel matches FlashInfer ${FLASHINFER_REF}"; \
     fi
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --no-deps --reinstall /flashinfer_jit_output/wheels/flashinfer_python-*.whl \
+    && mkdir -p /flashinfer_jit_output/cubins \
+    && FLASHINFER_CUBIN_DIR=/flashinfer_jit_output/cubins \
+        python3 -c "from flashinfer.artifacts import download_artifacts; download_artifacts()" \
+    && got="$(cd /flashinfer_jit_output/cubins && find . -type f -printf '%P %s\n' | LC_ALL=C sort | sha256sum | cut -c1-64)" \
+    && echo "FlashInfer ${FLASHINFER_REF} cubin store: $(find /flashinfer_jit_output/cubins -type f | wc -l) files, list sha256 ${got}" \
+    && if [ -n "${FLASHINFER_CUBIN_LIST_SHA256}" ] && [ "${got}" != "${FLASHINFER_CUBIN_LIST_SHA256}" ]; then \
+        echo "The cubin store differs from the validated one (${FLASHINFER_CUBIN_LIST_SHA256})" && exit 1; \
+    fi
+
+########################################################
+# PARALLEL STAGE 3b: AI Dynamo wheels (ai-dynamo, ai-dynamo-runtime) from a pinned commit
+########################################################
+FROM torch_deps AS dynamo_wheels
+
+ARG TARGETARCH
+ARG DYNAMO_REPO
+ARG DYNAMO_REF
+# The ai-dynamo-runtime features of Dynamo's own wheel build, without media-ffmpeg.
+ARG DYNAMO_RUNTIME_FEATURES="kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx"
+ARG PROTOC_VERSION=25.3
+
+RUN --mount=type=cache,target=/var/cache/apt,id=dynamo-apt \
+    apt-get update && apt-get install -y --no-install-recommends \
+        clang libclang-dev pkg-config libssl-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+           amd64) PROTOC_ARCH=x86_64 ;; \
+           arm64) PROTOC_ARCH=aarch_64 ;; \
+           *) echo "Unsupported architecture for protoc" && exit 1 ;; \
+       esac \
+    && curl -fsSL -o /tmp/protoc.zip \
+        "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${PROTOC_ARCH}.zip" \
+    && unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*' \
+    && rm /tmp/protoc.zip \
+    && protoc --version
+
+RUN git init -q /dynamo \
+    && cd /dynamo \
+    && git remote add origin "${DYNAMO_REPO}" \
+    && git fetch -q --depth=1 origin "${DYNAMO_REF}" \
+    && git checkout -q FETCH_HEAD
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    export PROTOC=/usr/local/bin/protoc \
+    && cd /dynamo \
+    && rustup toolchain install --profile minimal \
+        "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" \
+    && uv build --wheel --out-dir /wheels \
+    && uv pip install "maturin[patchelf]>=1.0,<2.0" \
+    && cd /dynamo/lib/bindings/python \
+    && maturin build --release --features "${DYNAMO_RUNTIME_FEATURES}" \
+        --interpreter /opt/sglang/bin/python --out /wheels \
+    && ls -la /wheels
 
 ########################################################
 # PARALLEL STAGE 4: Dev Tools Builder (starts from base)
@@ -444,8 +522,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     fi; \
     rm -rf /tmp/wheels/halops
 
-# Copy flashinfer cubin (always) and jit-cache (if installed) packages
-COPY --from=flashinfer_cache /flashinfer_jit_output/ /opt/sglang/lib/python3.12/site-packages/
+# FlashInfer from FLASHINFER_REF in place of the flashinfer-python the dependency solve installed, and its cubin store,
+# which FlashInfer reads (and sha256-checks) from FLASHINFER_CUBIN_DIR without downloading.
+ARG FLASHINFER_REF
+COPY --from=flashinfer_cache /flashinfer_jit_output/wheels /tmp/flashinfer-wheels
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --no-deps --reinstall /tmp/flashinfer-wheels/flashinfer_python-*.whl \
+    && rm -rf /tmp/flashinfer-wheels
+COPY --from=flashinfer_cache /flashinfer_jit_output/cubins /opt/flashinfer-cubins/${FLASHINFER_REF}
+ENV FLASHINFER_CUBIN_DIR=/opt/flashinfer-cubins/${FLASHINFER_REF} \
+    FLASHINFER_NO_DOWNLOAD=1
 
 # Copy dev tools
 COPY --from=devtools_builder /tools/diff-so-fancy /usr/local/bin/
@@ -520,9 +606,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
        esac \
     && rm -rf /tmp/mscclpp
 
-# Install essential Python packages (use constraints to prevent conflicts)
+# Install essential Python packages (use constraints to prevent conflicts).
+# An explicit -c replaces UV_CONSTRAINT instead of adding to it, so pass both. typeguard is left out here: the
+# release set pairs inflect 7.6.0 (needs typeguard>=4.0.1) with typeguard 2.13.3, which no single solve accepts.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install -c /sgl-workspace/constraints.txt \
+    grep -v -i '^typeguard==' "${UV_CONSTRAINT}" > /tmp/release-constraints-tools.txt \
+    && uv pip install -c /sgl-workspace/constraints.txt -c /tmp/release-constraints-tools.txt \
     datamodel_code_generator \
     pre-commit \
     pytest \
@@ -538,7 +627,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     matplotlib \
     tabulate \
     termplotlib \
-    "runai-model-streamer[s3,gcs,azure]>=0.15.7"
+    "runai-model-streamer[s3,gcs,azure]>=0.15.7" \
+    && rm /tmp/release-constraints-tools.txt
 
 # DeepEP needs SGL_NCCL_VERSION at runtime even if torch pins another version;
 # install it after the constrained dependency solve so the solve cannot revert it.
@@ -553,10 +643,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install nixl nixl-cu13 --no-deps \
     && uv pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# AI Dynamo from the wheels of the pinned commit (dynamo_wheels stage).
+COPY --from=dynamo_wheels /wheels /tmp/dynamo-wheels
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --prerelease=allow --index-strategy unsafe-best-match \
-        --extra-index-url https://pypi.nvidia.com/ ai-dynamo
+    uv pip install --index-strategy unsafe-best-match \
+        --extra-index-url https://pypi.nvidia.com/ \
+        /tmp/dynamo-wheels/ai_dynamo_runtime-*.whl /tmp/dynamo-wheels/ai_dynamo-*.whl \
+    && rm -rf /tmp/dynamo-wheels
 
 # Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
 # transport and NCCL over aws-ofi-nccl.
@@ -568,6 +661,25 @@ RUN --mount=type=bind,source=scripts/install_efa.sh,target=/tmp/install_efa.sh \
 # ldconfig, which puts the distro libfabric first in the cache.
 ENV LD_LIBRARY_PATH="/opt/amazon/efa/lib:${LD_LIBRARY_PATH}" \
     PATH="/opt/amazon/efa/bin:${PATH}"
+
+# CUDA 13.5 forward-compatible user-mode driver (620.70.06, the version the runs of record used), first on the
+# library path, so processes run the 13.5 driver API on hosts with a 580.x kernel driver.
+# It is NVIDIA driver software under the NVIDIA driver license; set
+# ENABLE_CUDA_COMPAT=0 to build without it.
+ARG ENABLE_CUDA_COMPAT=1
+ARG CUDA_COMPAT_PACKAGE=cuda-compat-13-5
+ARG CUDA_COMPAT_VERSION=620.70.06-1ubuntu1
+RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
+    if [ "${ENABLE_CUDA_COMPAT}" = "1" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            "${CUDA_COMPAT_PACKAGE}=${CUDA_COMPAT_VERSION}" \
+        && rm -rf /var/lib/apt/lists/* \
+        && ls /usr/local/cuda-13.5/compat/libcuda.so.1; \
+    else \
+        mkdir -p /usr/local/cuda-13.5/compat; \
+    fi
+ENV LD_LIBRARY_PATH="/usr/local/cuda-13.5/compat:${LD_LIBRARY_PATH}"
 
 # Add yank script
 COPY --chown=root:root --chmod=755 docker/configs/yank /usr/local/bin/yank
@@ -588,8 +700,10 @@ COPY docker/configs/.zshrc /root/.zshrc
 # libsqlite3-0:    CVE-2025-{6965,7709}
 # libtasn1-6:      CVE-2025-13151
 # dpkg:            CVE-2025-6297
+# pillow is pinned here to the release set's 13.0.0 rather than in docker/release-constraints.txt,
+# since the dependency solve above requires pillow<13.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --upgrade "urllib3>=2.6.3" "pillow>=12.1.1"
+    uv pip install --upgrade "urllib3>=2.6.3" "pillow==13.0.0"
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
     binutils binutils-common binutils-x86-64-linux-gnu libbinutils \
@@ -608,18 +722,24 @@ RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
 FROM scratch AS local_src
 COPY . /src
 
-# A Git ADD resolves main before cache lookup, unlike RUN git clone. Select the
-# empty stage when disabled so those builds do not need access to the Mega repo.
+# Select the empty stage when disabled so those builds do not need access to the Mega repo.
 FROM scratch AS mega_source_0
 WORKDIR /src
 
-FROM scratch AS mega_source_1
-ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-# Keep the legacy commit argument as a fallback for existing build scripts.
-ARG SGL_NVIDIA_MEGA_COMMIT
-# Explicit REF takes precedence; otherwise use the legacy commit or main.
-ARG SGL_NVIDIA_MEGA_REF=${SGL_NVIDIA_MEGA_COMMIT:-main}
-ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
+# The GLM-5.3 release builds Mega from the commit pinned in docker/mega-release-ref.txt,
+# fetched from GLM53_MEGA_REPO. The SGL_NVIDIA_MEGA_* arguments CI passes are not used,
+# so every build of this branch gets the pinned Mega.
+FROM base AS mega_source_1
+ARG GLM53_MEGA_REPO
+COPY docker/mega-release-ref.txt /tmp/mega-release-ref.txt
+RUN ref="$(tr -d '[:space:]' < /tmp/mega-release-ref.txt)" \
+    && { echo "${ref}" | grep -Eq '^[0-9a-f]{40}$' \
+         || { echo "docker/mega-release-ref.txt must hold a 40-character SHA" && exit 1; }; } \
+    && git init -q /src \
+    && cd /src \
+    && git remote add origin "${GLM53_MEGA_REPO}" \
+    && git fetch -q --depth=1 origin "${ref}" \
+    && git checkout -q FETCH_HEAD
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 
@@ -747,6 +867,26 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
             echo "MSA ${MSA_COMMIT} has no SGLang monokernel plugin; --enable-nvidia-megakernel has no MSA plugin" >&2; \
         fi; \
     fi
+
+# The GLM-5.3 release components, checked after every install: the pinned Mega commit, FlashInfer from
+# FLASHINFER_REF with its cubin store and no release cubin or jit-cache package, and the pinned AI Dynamo.
+COPY docker/mega-release-ref.txt /opt/mega-release-ref.txt
+RUN set -eu; \
+    if [ "${ENABLE_SGL_NVIDIA_MEGA}" = "1" ]; then \
+        test "$(cat /sgl-workspace/sgl-nvidia-mega.commit)" = "$(tr -d '[:space:]' < /opt/mega-release-ref.txt)"; \
+    fi; \
+    test -n "$(find "${FLASHINFER_CUBIN_DIR}" -type f -print -quit)"; \
+    python3 -c "import importlib.metadata as m; \
+v = {d.metadata['Name'].lower().replace('_', '-'): d.version for d in m.distributions()}; \
+assert v.get('flashinfer-python') == '0.7.8', v.get('flashinfer-python'); \
+extra = sorted(k for k in v if k.startswith(('flashinfer-cubin', 'flashinfer-jit-cache'))); \
+assert not extra, extra; \
+assert v.get('ai-dynamo') == v.get('ai-dynamo-runtime') == '1.9.0', (v.get('ai-dynamo'), v.get('ai-dynamo-runtime')); \
+print('GLM-5.3 release components OK:', {k: v.get(k) for k in ('sglang', 'sgl-nvidia-mega', 'flashinfer-python', 'ai-dynamo', 'ai-dynamo-runtime', 'torch')})"
+
+# The release pins constrain this build only. uv reads an empty UV_CONSTRAINT as no constraint file, so uv calls
+# at runtime (e.g. a benchmark client creating its own venv) resolve freely.
+ENV UV_CONSTRAINT=
 
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
