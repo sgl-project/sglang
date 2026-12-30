@@ -142,6 +142,7 @@ class AccuracyTwoPassMixin:
     gsm8k_threshold: float = 0.90
     num_gsm8k_questions: int = 200
     gsm8k_parallel: int = 40
+    gsm8k_max_new_tokens: int = 16000
 
     max_accuracy_diff: float = 0.02
 
@@ -159,7 +160,7 @@ class AccuracyTwoPassMixin:
             num_shots=10,
             data_path=None,
             num_questions=self.num_gsm8k_questions,
-            max_new_tokens=16000,
+            max_new_tokens=self.gsm8k_max_new_tokens,
             parallel=self.gsm8k_parallel,
             host=url.hostname,
             port=int(url.port),

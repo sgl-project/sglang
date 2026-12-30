@@ -35,6 +35,8 @@ from typing import Optional, Tuple
 
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_config
+
 ERNIE5_5_MOE_ARCH = "Ernie5_5_MoeForCausalLM"
 ERNIE5_5_DSPARK_ARCH = "Ernie5_5_MoeForCausalLMDSpark"
 ERNIE5_5_NEXTN_ARCH = "Ernie5_5_MoeForCausalLMNextN"
@@ -74,6 +76,21 @@ _REQUIRED_CHECKPOINT_VALUES = {
     "routed_scaling_factor_learnable": True,
     "topk_group": 1,
 }
+
+
+# The SiTU constants DeepGEMM's MegaMoE kernel computes with.
+MEGA_MOE_SITU_BETAS = (4.0, 25.0)
+
+
+def check_mega_moe_situ_betas(config) -> None:
+    betas = (config.activation_situ_beta, config.activation_situ_linear_beta)
+    if betas != MEGA_MOE_SITU_BETAS:
+        # The routed experts would run the kernel's constants while the shared
+        # expert runs the checkpoint's.
+        raise ValueError(
+            "--moe-a2a-backend megamoe bakes SiTU beta/linear_beta "
+            f"{MEGA_MOE_SITU_BETAS}; this checkpoint uses {betas}"
+        )
 
 
 def to_dspark_draft_config(hf_config) -> None:
@@ -214,3 +231,14 @@ class Ernie5_5_MoeConfig(PretrainedConfig):
             )
             if r == COMPRESS_RATIO_MLA
         )
+
+
+register_draft_model_config(
+    ERNIE5_5_MOE_ARCH,
+    lambda model_config: to_nextn_draft_config(model_config.hf_config),
+)
+register_draft_model_config(
+    ERNIE5_5_MOE_ARCH,
+    lambda model_config: to_dspark_draft_config(model_config.hf_config),
+    speculative_algorithm="DSPARK",
+)
