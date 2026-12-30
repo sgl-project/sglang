@@ -779,6 +779,12 @@ class TestRowwiseConvScatterContract(CustomTestCase):
         # Not Inkling-2's six conv types.
         five = self._caches((128, 128, 128, 128, 4608))
         self.assertEqual(self._commit(five, flag=True, gfx95=True), "multi")
+        # Conv states with strided rows (stored channel-contiguous).
+        strided = self._caches()
+        strided.conv[0] = (
+            strided.conv[0].transpose(-1, -2).contiguous().transpose(-1, -2)
+        )
+        self.assertEqual(self._commit(strided, flag=True, gfx95=True), "multi")
 
 
 @unittest.skipUnless(

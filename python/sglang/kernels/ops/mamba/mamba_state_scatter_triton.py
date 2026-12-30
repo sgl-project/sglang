@@ -942,13 +942,19 @@ def _conv_window_scatter_v3_kernel(
 
 def _conv_v3_eligible(pairs) -> bool:
     """On top of _conv_multi_eligible: six types, the first four one width and the last two another (Inkling-2's K/V and stream
-    convs), every window row-contiguous like its conv-state row."""
+    convs), every window and conv-state row contiguous: the kernel copies rows flat, while the multi kernel also takes strided
+    conv-state rows."""
     if len(pairs) != 6:
         return False
     widths = [dst.shape[3] for dst, _ in pairs]
     if len(set(widths[:4])) != 1 or len(set(widths[4:])) != 1 or len({dst.shape[2] for dst, _ in pairs}) != 1:  # fmt: skip
         return False
-    return all(src.stride(4) == 1 and src.stride(3) == src.shape[4] for _, src in pairs)
+    return all(
+        src.stride(4) == 1
+        and src.stride(3) == src.shape[4]
+        and _conv_dst_entry_contiguous(dst)
+        for dst, src in pairs
+    )
 
 
 def fused_conv_window_scatter_v3(
