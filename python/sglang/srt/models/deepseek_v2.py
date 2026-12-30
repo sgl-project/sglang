@@ -1879,6 +1879,12 @@ class DeepseekV2MoE(nn.Module):
     def _deepep_topk(self, hidden_states, logits, input_ids, forward_batch):
         if self.is_hash:
             return self.topk(hidden_states, logits, input_ids=input_ids)
+        if _is_npu and self.moe_a2a_backend.is_ascend_ops():
+            from sglang.srt.hardware_backend.npu.moe.topk import ascend_ops_topk
+
+            return ascend_ops_topk(
+                self, hidden_states, logits, input_ids, forward_batch
+            )
         return self.topk(hidden_states, logits)
 
     def forward_deepep(

@@ -22,6 +22,7 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _MegaMoEState,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
@@ -535,7 +536,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
 
         self.mega_mod = mega_mod
         mega_mod._ROW_INDICES.clear()
-        mega_mod._DUMMY_IDS.clear()
+        mega_mod.get_padding_expert_ids.cache_clear()
         mega_mod._STATIC_ACTIVE_MASKS.clear()
         mega_mod._MASK_CACHE.clear()
         mega_mod._MASK_CACHE_OWNER = None
@@ -681,11 +682,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 if arch35
                 else nullcontext()
             ),
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(
-                self.mega_mod,
-                "get_forward_context",
-                return_value=SimpleNamespace(moe_num_token_non_padded=lambda: count),
+            forward_context(
+                ForwardContext(
+                    attn_backend=None, moe_num_token_non_padded=lambda: count
+                )
             ),
             recorder,
         ):
@@ -813,6 +813,19 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         names = self._op_names(recorder)
         self.assertTrue(any("aten.all" in n for n in names), names)
 
+    def test_padding_wraps_across_narrow_expert_shards(self):
+        # One padded row per rank, 384 experts, EP128, Top-6.
+        ids = torch.stack(
+            [
+                self.mega_mod.get_padding_expert_ids(
+                    6, torch.device("cpu"), expert_start=start, num_experts=384
+                )
+                for start in range(0, 384, 3)
+            ]
+        )
+        self.assertEqual(ids[-1].tolist(), [381, 382, 383, 0, 1, 2])
+        self.assertEqual(torch.bincount(ids.flatten()).tolist(), [2] * 384)
+
     def test_mask_cache_is_scoped_to_each_forward_context(self):
         count = torch.tensor(4, dtype=torch.int32)
 
@@ -821,29 +834,27 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 return count
 
         batch = _Batch()
-        warmup_ctx = SimpleNamespace(
-            moe_num_token_non_padded=batch.moe_num_token_non_padded
-        )
-        capture_ctx = SimpleNamespace(
-            moe_num_token_non_padded=batch.moe_num_token_non_padded
-        )
-        with (
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(self.mega_mod, "get_forward_context", return_value=warmup_ctx),
-        ):
-            warmup_l1 = self.mega_mod._get_active_mask(6, count)
-            warmup_l2 = self.mega_mod._get_active_mask(6, count)
-        with (
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(
-                self.mega_mod, "get_forward_context", return_value=capture_ctx
-            ),
-        ):
-            capture_l1 = self.mega_mod._get_active_mask(6, count)
-            capture_l2 = self.mega_mod._get_active_mask(6, count)
-        self.assertIs(warmup_l1, warmup_l2)
-        self.assertIs(capture_l1, capture_l2)
-        self.assertIsNot(warmup_l1, capture_l1)
+        input_ids = torch.tensor([1, 2, 3])
+
+        def run_forward():
+            ctx = ForwardContext(
+                attn_backend=None,
+                moe_num_token_non_padded=batch.moe_num_token_non_padded,
+            )
+            with forward_context(ctx):
+                mask = self.mega_mod._get_active_mask(6, count)
+                self.assertIs(mask, self.mega_mod._get_active_mask(6, count))
+                return mask, self.mega_mod.get_image_mask(3, input_ids, 2)
+
+        first, first_image = run_forward()
+        count.fill_(2)
+        input_ids[0] = 2
+        second, second_image = run_forward()
+        self.assertEqual(first_image.tolist(), [False, True, False])
+        self.assertEqual(second_image.tolist(), [True, True, False])
+        self.assertIsNot(first, second)
+        self.assertEqual(first.tolist(), [1, 1, 1, 1, 0, 0])
+        self.assertEqual(second.tolist(), [1, 1, 0, 0, 0, 0])
 
     def test_compact_index_failure_propagates_without_retry(self):
         with self.assertRaisesRegex(RuntimeError, "compact index unsupported"):
@@ -882,7 +893,12 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         )
         x = torch.randn((6, _HIDDEN), dtype=torch.bfloat16)
         px, pids, pw, mask1 = self.mega_mod._prepare_inputs_fast(
-            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+            x,
+            state,
+            is_arch35=False,
+            compact_index=False,
+            num_experts=128,
+            num_token_non_padded=None,
         )
         self.assertEqual(tuple(px.shape), (512, _HIDDEN))
         self.assertEqual(tuple(pids.shape), (512, 8))
@@ -894,7 +910,12 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertEqual(int(mask1[6:].sum()), 0)
 
         _, _, _, mask2 = self.mega_mod._prepare_inputs_fast(
-            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+            x,
+            state,
+            is_arch35=False,
+            compact_index=False,
+            num_experts=128,
+            num_token_non_padded=None,
         )
         self.assertIs(mask1, mask2)
 
@@ -911,6 +932,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             state_full,
             is_arch35=False,
             compact_index=False,
+            num_experts=128,
             num_token_non_padded=None,
         )
         self.assertIsNone(mask_full)
@@ -922,6 +944,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 state,
                 is_arch35=False,
                 compact_index=False,
+                num_experts=128,
                 num_token_non_padded=None,
             )
         self.assertIsNotNone(mask_cap)

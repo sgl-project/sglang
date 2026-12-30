@@ -87,6 +87,50 @@ class TestFusedTopkSqrtSoftplus(CustomTestCase):
         self.assertEqual(kwargs["bias"].dtype, torch.float32)
         self.assertEqual(finalize.call_args.kwargs["topk_weights"].dtype, torch.float32)
 
+    def test_visual_bias_is_independent_of_batch_composition(self):
+        """The same model IDs must route identically alone and in mixed batches."""
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        config = _cfg(
+            scoring_func="sqrtsoftplus",
+            correction_bias=torch.tensor([4.0, 3.0, 0.0, 0.0]),
+            allow_routed_experts_capture=False,
+        )
+        moe = SimpleNamespace(
+            layer_id=0,
+            gate=SimpleNamespace(
+                e_score_correction_bias_vl=config.correction_bias.flip(0)
+            ),
+            config=SimpleNamespace(image_token_id=99),
+            topk=SimpleNamespace(
+                topk_config=config, routing_inputs=lambda: (torch.tensor(2), None)
+            ),
+        )
+
+        def gate(*, x, bias, k, **kwargs):
+            ids = (x + bias).topk(k).indices
+            return torch.full_like(ids, 0.5, dtype=torch.float32), ids.int(), None
+
+        with (
+            patch.object(npu_topk, "moe_gating_top_k", gate),
+            get_context().override_server_args(expert_distribution_recorder_mode=None),
+            get_forward().scoped(npu_moe_valid_topk_ids=False),
+        ):
+            logits = torch.zeros(3, 4)
+            for has_mm in (True, False):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    contains_mm_inputs=lambda has_mm=has_mm: has_mm,
+                )
+                out = npu_topk.ascend_ops_topk(
+                    moe, logits, logits, torch.tensor([7, 99, 7]), batch
+                )
+                self.assertEqual(out.topk_ids.tolist(), [[0, 1], [3, 2], [0, 1]])
+                self.assertEqual(
+                    out.topk_weights.tolist(), [[0.5, 0.5], [0.5, 0.5], [0, 0]]
+                )
+            self.assertTrue(get_forward().npu_moe_valid_topk_ids)
+
 
 class TestFusedTopkGroupedPath(CustomTestCase):
     def _run(self, cfg, **kwargs):
