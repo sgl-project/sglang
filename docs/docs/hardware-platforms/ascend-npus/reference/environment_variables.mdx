@@ -33,6 +33,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_USE_CANN_RECURRENT_KDA</code></td>
+      <td>Set to <code>1</code> to route supported Ascend 950 (arch35) KDA decode shapes through CANN's AscendC <code>recurrent_kda</code> operator instead of the Triton decode fallback. Requires CANN 9.3+ (<code>cann_ops_transformer</code> or <code>sgl-kernel-npu</code> exporting <code>recurrent_kda</code>).</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_FLASH_MLA</code></td>
       <td>Enables FlashMLA for target-model MLA attention during DSpark verification, such as Kimi-K3. Applies to eager execution and graph replay. Does not enable FlashMLA on draft workers or ordinary non-speculative decode.</td>
       <td><code>false</code></td>

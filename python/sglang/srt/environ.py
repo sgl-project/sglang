@@ -1515,6 +1515,9 @@ class Envs:
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
     # Use FlashKDA for supported NPU KDA prefill shapes.
     SGLANG_NPU_FLASH_KDA = EnvBool(False)
+    # Use CANN's AscendC recurrent_kda kernel for supported Ascend 950 (arch35)
+    # KDA decode shapes instead of the Triton decode fallback.
+    SGLANG_NPU_USE_CANN_RECURRENT_KDA = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
