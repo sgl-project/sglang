@@ -1,6 +1,8 @@
+from __future__ import annotations
+
 import logging
 from functools import partial
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -42,6 +44,9 @@ from sglang.srt.utils.device import (
     is_npu,
     is_xpu,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 if is_cuda():
     from sglang.srt.layers.sampling_renorm import (
@@ -91,7 +96,7 @@ logger = logging.getLogger(__name__)
 
 SYNC_TOKEN_IDS_ACROSS_TP = envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP.get()
 SGLANG_RETURN_ORIGINAL_LOGPROB = get_bool_env_var("SGLANG_RETURN_ORIGINAL_LOGPROB")
-_CUSTOM_SAMPLER_FACTORIES: Dict[str, Callable[[], "Sampler"]] = {}
+_CUSTOM_SAMPLER_FACTORIES: Dict[str, Callable[[], Sampler]] = {}
 
 
 def _trace_e2e_sampler(stage: str, **fields) -> None:
@@ -158,6 +163,7 @@ class Sampler(nn.Module):
         positions: torch.Tensor,
         *,
         logprob_logits: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
     ):
         """Run a sampler & compute logprobs and update logits_output accordingly.
 
@@ -893,7 +899,7 @@ class Sampler(nn.Module):
             logprob_result.write_output_to(logits_output)
 
 
-def register_sampler_backend(backend: str, factory: Callable[[], "Sampler"]) -> None:
+def register_sampler_backend(backend: str, factory: Callable[[], Sampler]) -> None:
     """Register a custom sampler factory for a backend string."""
 
     if not backend:
@@ -907,7 +913,7 @@ def register_sampler_backend(backend: str, factory: Callable[[], "Sampler"]) -> 
     _CUSTOM_SAMPLER_FACTORIES[backend] = factory
 
 
-def create_sampler(backend: Optional[str] = None) -> "Sampler":
+def create_sampler(backend: Optional[str] = None) -> Sampler:
     """Create a sampler honoring custom backend registrations."""
 
     server_args = get_server_args()
