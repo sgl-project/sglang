@@ -1,7 +1,7 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
-import contextlib
 import itertools
+import multiprocessing
 import queue
 import sys
 import threading
@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, call, patch
 import msgspec
 import numpy as np
 import requests
+import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
@@ -59,7 +60,7 @@ from sglang.test.nixl_utils import (
     nixl_peer_layout,
     nixl_registration,
 )
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_in_child
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -2065,6 +2066,20 @@ class TestNixlLegacyControlMessages(CustomTestCase):
 
 class TestNixlPrefillComplete(CustomTestCase):
     def test_send_while_bootstrapping_is_queued_on_the_bootstrap_thread(self):
+        """A parked send must drain without the idle listener blocking process exit."""
+        child = multiprocessing.get_context("fork").Process(
+            target=run_in_child, args=(self._check_bootstrap_send,)
+        )
+        child.start()
+        try:
+            child.join(timeout=10)
+            self.assertEqual(child.exitcode, 0, "Prefill failed to exit cleanly")
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join()
+
+    def _check_bootstrap_send(self):
         mgr = object.__new__(NixlKVManager)
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.request_status = {1: KVPoll.Bootstrapping, 2: KVPoll.WaitingForInput}
@@ -2092,32 +2107,27 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(puts, [])
         self.assertEqual(mgr.send_counts(1), (1, 0))
 
-        mgr.server_socket = SimpleNamespace(
-            recv_multipart=MagicMock(
-                side_effect=[
-                    [b"BOOTSTRAP", b"1", b"decode", b"2"],
-                    [GUARD, b"1", b"decode", b"2", b"agent"]
-                    + [np.array([5], np.int32).tobytes(), b"0", b"1"],
-                    SystemExit(),
-                ]
-            )
+        inbox = iter(
+            [
+                [b"BOOTSTRAP", b"1", b"decode", b"2"],
+                [GUARD, b"1", b"decode", b"2", b"agent"]
+                + [np.array([5], np.int32).tobytes(), b"0", b"1"],
+            ]
         )
-        threads = []
-        real_thread = threading.Thread
+        idle = queue.Queue()
 
-        def make_thread(target):
-            def run():
-                # The fake socket ends the loop with SystemExit.
-                with contextlib.suppress(SystemExit):
-                    target()
+        def recv_multipart():
+            msg = next(inbox, None)
+            if msg is not None:
+                return msg
+            # No peer will send another message to wake the listener at shutdown.
+            socket = zmq.Context.instance().socket(zmq.PULL)
+            idle.put(threading.current_thread())
+            return socket.recv_multipart()
 
-            threads.append(real_thread(target=run))
-            return threads[-1]
-
-        with patch.object(threading, "Thread", side_effect=make_thread):
-            mgr._start_bootstrap_thread()
-        threads[0].join(5)
-        self.assertFalse(threads[0].is_alive())
+        mgr.server_socket = SimpleNamespace(recv_multipart=recv_multipart)
+        mgr._start_bootstrap_thread()
+        listener = idle.get(timeout=5)
 
         # BOOTSTRAP registered decode's endpoint, which heard the readiness.
         [(endpoint, parts), _] = mgr._send_multipart_locked.call_args
@@ -2126,7 +2136,8 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(int(parts[2]), KVPoll.WaitingForInput)
         [(chunk, thread)] = puts
         self.assertTrue(chunk.is_last_chunk)
-        self.assertIs(thread, threads[0])
+        self.assertIs(thread, listener)
+        self.assertTrue(thread.is_alive())
         self.assertEqual(mgr.send_counts(1), (1, 0))
 
         # A send after the transfer info is queued and counted at once.

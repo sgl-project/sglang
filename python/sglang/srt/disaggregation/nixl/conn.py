@@ -3636,7 +3636,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 raise
 
-        threading.Thread(target=bootstrap_thread_guarded).start()
+        # An idle recv_multipart can outlive the scheduler's event loop.
+        threading.Thread(target=bootstrap_thread_guarded, daemon=True).start()
 
     def _has_staging_allocator(self) -> bool:
         return self.enable_staging and self._staging_ctx.allocator is not None
