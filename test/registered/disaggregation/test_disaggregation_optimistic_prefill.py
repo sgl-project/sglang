@@ -202,6 +202,11 @@ def _generate(url, *, input_ids, rid):
     return result
 
 
+def _flush_cache(url):
+    response = requests.post(url + "/flush_cache?timeout=30", timeout=40)
+    response.raise_for_status()
+
+
 class TestOptimisticPrefillFailure(
     OptimisticPrefillRetryCounterMixin, PDDisaggregationServerBase
 ):
@@ -262,7 +267,7 @@ class TestOptimisticPrefillFailure(
             with ThreadPoolExecutor(max_workers=32) as executor:
                 statuses = Counter(executor.map(send, range(100)))
         finally:
-            self.failure_flag.unlink()
+            self.failure_flag.unlink(missing_ok=True)
         print(f"Injected response status counts: {statuses}")
         self.assertTrue(any(500 <= code < 600 for code in statuses), statuses)
         self.assertGreater(failure_count(), before)
@@ -275,6 +280,15 @@ class TestOptimisticPrefillFailure(
         )
         recovered = _generate(self.lb_url, input_ids=prompt, rid="after-faults")
         self.assertEqual(recovered["output_ids"], baseline["output_ids"])
+        # Flush both sides so recovery also exercises a full cold chunked prefill
+        # and full KV transfer, not just a warm prefix hit on the baseline prompt.
+        _flush_cache(self.prefill_url)
+        _flush_cache(self.decode_url)
+        cold_recovered = _generate(
+            self.lb_url, input_ids=prompt, rid="after-faults-cold"
+        )
+        self.assertEqual(cold_recovered["meta_info"]["cached_tokens"], 0)
+        self.assertEqual(cold_recovered["output_ids"], baseline["output_ids"])
 
 
 class TestOptimisticPrefillL3BufferWriteThrough(
@@ -340,10 +354,7 @@ class TestOptimisticPrefillL3BufferWriteThrough(
 
     def _flush_prefill(self):
         # Drop the device tree but keep the file backend and its persisted KV.
-        response = requests.post(
-            self.prefill_url + "/flush_cache?timeout=30", timeout=40
-        )
-        response.raise_for_status()
+        _flush_cache(self.prefill_url)
 
     def test_l3_prefix_reuse(self):
         # One uncached token beyond a page-aligned prefix above the 256-token threshold.
