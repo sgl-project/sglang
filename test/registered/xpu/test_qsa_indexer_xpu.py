@@ -60,11 +60,12 @@ class _DispatchIndexer:
 
 
 class _DispatchMetadata:
-    token_to_kv_pool = None
+    token_to_kv_pool = SimpleNamespace(qsa_ring_size=4)
     out_cache_loc = None
     compress_member_rows = None
     decode_logical_positions = None
     pending_ring_slots = None
+    prefill_tp_layout = None
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)
@@ -85,7 +86,7 @@ class _DispatchMetadata:
         return None
 
     @staticmethod
-    def get_prefill_mqa_inputs(layer_id, positions):
+    def get_prefill_mqa_inputs(layer_id, positions, query_sequence_ids=None):
         return (
             torch.zeros(1, 1, 128),
             torch.zeros(1, dtype=torch.int32),
