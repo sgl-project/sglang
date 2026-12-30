@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SGLang · NPU Bring-up</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header><div class="shell bar">
+    <span class="brand"><svg width="30" height="30" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true"><path d="M1 10 16 2l15 8-15 8z"/><path opacity=".72" d="m1 16 5-2.7L16 19l10-5.7 5 2.7-15 8z"/><path opacity=".45" d="m1 22 5-2.7L16 25l10-5.7 5 2.7-15 8z"/></svg>SGLang</span>
+    <span class="product">NPU Bring-up</span>
+    <span id="runTitle" hidden></span>
+    <span id="demo" hidden>Simulated data</span>
+    <span class="spacer"></span>
+    <span id="connection" role="status">Connecting</span>
+    <button id="theme" aria-label="Switch theme" title="Switch theme">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A8.8 8.8 0 0 1 10 3.5 8.7 8.7 0 1 0 20.5 14Z"/></svg>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </button>
+    <button id="present" aria-pressed="false" title="Presentation view (Esc to exit)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
+      <span>Present</span>
+    </button>
+  </div></header>
+  <main class="shell">
+    <div id="notice" role="alert" hidden></div>
+    <section class="overview" aria-label="Run overview">
+      <div class="row"><span id="status"></span><span id="step"></span></div>
+      <h1 id="headline">Model bring-up</h1>
+      <div class="summary">
+        <span id="activity"></span>
+        <span id="updated"></span>
+      </div>
+      <ol id="stages" aria-label="Workflow stages"></ol>
+    </section>
+    <div class="split">
+      <section class="panel trajectory">
+        <div class="row panel-top">
+          <div class="views" role="group" aria-label="Overview">
+            <button id="performanceTab" aria-controls="performance">Performance</button>
+            <button id="teamTab" aria-controls="team">Team <span id="activeCount"></span></button>
+          </div>
+          <span class="spacer"></span>
+          <div class="switch" id="phase" role="group" aria-label="Workload"><button data-value="P">Prefill</button><button data-value="D">Decode</button></div>
+          <span id="teamTime" hidden></span>
+        </div>
+        <section id="performance" aria-label="Performance">
+          <div class="metrics" role="group" aria-label="Chart metric"><button id="tps"></button><button id="p95_ms"></button></div>
+          <div id="chart"></div>
+          <div class="caption"><span id="comparison"></span><span id="load"></span></div>
+        </section>
+        <section id="team" aria-label="Current team activity" hidden>
+          <div id="taskSummary" aria-live="polite"></div>
+          <div id="tasks"></div>
+          <div id="roster" role="list"></div>
+          <div id="usageNote" class="caption"></div>
+        </section>
+      </section>
+      <div class="side">
+        <section class="panel checks">
+          <div class="row"><h2>Quality gates</h2><span class="spacer"></span><span id="passed"></span></div>
+          <div id="gates"></div>
+        </section>
+        <aside class="panel">
+          <div class="row"><h2 id="detailTitle">Latest update</h2><span class="spacer"></span><span id="position"></span></div>
+          <article id="detail"></article>
+          <dl id="matched" hidden></dl>
+          <div class="controls">
+            <button id="previous" aria-label="Previous event"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+            <button id="play">Replay</button>
+            <button id="next" aria-label="Next event"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+            <button id="latest" aria-label="Follow the latest event">Go to latest</button>
+          </div>
+        </aside>
+      </div>
+    </div>
+    <section class="panel history">
+      <div class="row"><h2>Iteration log</h2><span id="count"></span><span class="spacer"></span>
+        <label><select id="stageFilter" aria-label="Filter log by stage"><option value="">All stages</option></select></label>
+      </div>
+      <div class="scroll"><table aria-label="Iteration log, newest first">
+        <thead><tr><th>Event / Local time</th><th>Stage</th><th>Change</th><th>Role</th><th>Outcome</th><th>Load</th><th>Rate · tok/s</th><th>p95 · ms</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table></div>
+      <p id="empty" hidden>No iterations to show</p>
+    </section>
+    <footer><span>Local coordinator · Read only</span><span id="refresh"></span></footer>
+  </main>
+</body>
+</html>

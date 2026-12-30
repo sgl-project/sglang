@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 680 210" fill="none">
+  <defs>
+    <linearGradient id="board" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#3099ff"/><stop offset=".38" stop-color="#163fb3"/><stop offset=".68" stop-color="#0a2061"/><stop offset="1" stop-color="#2466ee"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#258eff"/><stop offset=".47" stop-color="#173991"/><stop offset=".5" stop-color="#3fcaff"/><stop offset=".51" stop-color="#2872e8"/><stop offset=".98" stop-color="#103587"/><stop offset="1" stop-color="#59bcff"/>
+    </linearGradient>
+    <linearGradient id="light" x1="0" x2="1" y1="0" y2=".6">
+      <stop stop-color="#d3ffff"/><stop offset=".44" stop-color="#3987ff"/><stop offset=".74" stop-color="#55e2ff"/><stop offset="1" stop-color="#aabfff"/>
+    </linearGradient>
+    <radialGradient id="aura"><stop stop-color="#037aff" stop-opacity=".85"/><stop offset="1" stop-color="#1464ff" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="64" height="32" patternUnits="userSpaceOnUse">
+      <path d="M0 16 32 0 64 16 32 32Z" stroke="#77caff" stroke-opacity=".17" stroke-width=".65"/>
+      <circle cx="32" r="1.4" fill="#83dcff"/>
+    </pattern>
+    <pattern id="cells" width="18" height="18" patternUnits="userSpaceOnUse">
+      <rect x="1.5" y="1.5" width="15" height="15" rx="1.8" stroke="#96ebff" stroke-width=".65" fill="#398dff" fill-opacity=".32"/>
+      <path d="M5 6h8M5 9h8M5 12h8" stroke="#91f6ff" stroke-width=".6"/>
+    </pattern>
+    <filter id="glow" x="-50%" y="-100%" width="200%" height="300%"><feGaussianBlur stdDeviation="5"/></filter>
+    <g id="wires" stroke="#52adff" stroke-width="1">
+      <path d="m0 0-130-65h-46l-98-49m238 136-138-69h-55l-77-39m261 113-104-52h-48l-114-57m263 114-56-28h-55l-112-56m215 88-28-14h-76l-66-33m312 112-70 35h-42l-70 35M8 81l-84 42h-55l-59 30M-5 75l-55 28h-64l-133 66M-20 68l-27 14h-57l-82 41h-57"/>
+      <path stroke="#7cf7ff" d="m-212-28 43 22h55m-27 131 10-2h55l28-14M-184-47h-45l-18-9"/>
+      <g fill="#88e9ff" stroke="none"><circle cx="-311" cy="-82" r="2"/><circle cx="-221" cy="-67" r="2"/><circle cx="-114" cy="-6" r="2.2"/><circle cx="-229" cy="-47" r="2"/><circle cx="-186" cy="123" r="2.3"/><circle cx="-104" cy="82" r="2"/><circle cx="-131" cy="123" r="2"/></g>
+    </g>
+    <g id="plate" stroke-linejoin="round">
+      <path d="M-120 0 0 60 120 0v9L0 69-120 9Z" fill="url(#edge)" stroke="#629fff"/>
+      <path d="M-120 0 0-60 120 0 0 60Z" fill="url(#board)" stroke="url(#light)" stroke-width="1.6"/>
+      <path d="M-111 0 0-55.5 111 0 0 55.5Z" stroke="#6fcaff" stroke-dasharray="1.5 2.4" stroke-width="4"/>
+      <path d="m-107 11 97 48m20 0 97-48" stroke="#45f2ff" stroke-width="3" stroke-dasharray="1 3.5"/>
+    </g>
+  </defs>
+  <ellipse cx="393" cy="118" rx="290" ry="135" fill="url(#aura)"/>
+  <path d="M0 0h680v210H0z" fill="url(#grid)" opacity=".65"/>
+  <g transform="translate(386 112)">
+    <g opacity=".63">
+      <use xlink:href="#wires" transform="translate(-30 -19)"/>
+      <use xlink:href="#wires" transform="translate(30 -19) scale(-1 1)"/>
+      <path d="M-183 10 0-81l183 91L0 101Z" stroke="#60b8ff" stroke-dasharray="3 5"/>
+    </g>
+    <path d="M-147 12 0-61l147 73L0 85Z" fill="#098cff" stroke="#0476ff" filter="url(#glow)"/>
+    <use xlink:href="#plate" y="12"/>
+    <path d="M-107 4 0 57 107 4 0-49Z" fill="#46ebff" filter="url(#glow)"/>
+    <use xlink:href="#plate" y="-6"/>
+    <path d="M-105-10 0 42 105-10 0-62Z" fill="#24d9ff" stroke="#67ffff" stroke-width="6" filter="url(#glow)"/>
+    <use xlink:href="#plate" y="-33"/>
+    <g transform="matrix(1 .5 -1 .5 0 -87)">
+      <rect x="4" y="4" width="100" height="100" fill="url(#cells)"/>
+      <rect x="20" y="20" width="68" height="68" rx="4" stroke="url(#light)" stroke-width="2" fill="url(#board)"/>
+      <rect x="24" y="24" width="60" height="60" rx="3" stroke="#7effff" stroke-opacity=".8" fill="#0a2769"/>
+      <text x="54" y="60" text-anchor="middle" font-family="Arial,sans-serif" font-weight="700" letter-spacing="1" font-size="19" fill="#eafaff">NPU</text>
+    </g>
+    <path d="M-120-33 0 27l120-60M-120-6 0 54l120-60" stroke="url(#light)" stroke-width="1.5"/>
+    <path d="M-120-30v36M120-30v36M0 32v48" stroke="#a7edff" stroke-dasharray="2 3"/>
+  </g>
+</svg>

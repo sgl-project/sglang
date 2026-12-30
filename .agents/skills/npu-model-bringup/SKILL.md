@@ -18,6 +18,7 @@ Serve the text model correctly and reliably. Optimize pure prefill (P) input thr
 - **Use native subagents.** PM decides context inheritance per assignment. If delegation is unavailable or prohibited, record why and perform both roles serially. Never launch nested agent CLIs or change permissions.
 - **Respect authorization.** Use strict SSH on the approved route and native Docker by ID. Never bypass the route, expose secrets, dump the environment, run unapproved checkpoint code, preempt jobs, reset devices or change the host. Stop at the user's `stop_after`. Unless a live handoff was requested, drain and stop only this run's service and verify resource release.
 - **Keep deliverables on the coordinator.** PM creates one private absolute `$RUN` outside the checkout, tells the user its location and shares it with workers. Use the target container for execution and device locks only. Never mirror or mount `$RUN` there. Follow the [run records and transfer rules](references/state-templates.md). Give each attempt its own trial and preserve scripts, patches, results and originals even on failure.
+- **Optional local dashboard.** Only on an explicit dashboard request, PM [starts the viewer](references/dashboard.md) for this `$RUN`, shares its loopback URL and includes the [worker reporting instructions](references/dashboard.md#worker-updates) in each assignment. Workers report their own progress and handoffs directly, even while PM waits. PM owns verified measurements and gate decisions. Otherwise skip the dashboard entirely.
 
 ## E0 Environment
 
