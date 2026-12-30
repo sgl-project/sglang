@@ -1163,9 +1163,9 @@ class DeepseekV2MoE(nn.Module):
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         if (
-            self.alt_stream is None
-            and get_moe_a2a_backend().is_mori()
-            and envs.SGLANG_MORI_EP_V2.get()
+            _is_hip
+            and self.alt_stream is None
+            and get_moe_a2a_backend().is_mori_epv2()
             and not self._fuse_shared_experts_inside_sbo
         ):
             # Overlap the shared expert with the MORI transfer (forward_deepep).
