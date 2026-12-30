@@ -1529,6 +1529,18 @@ def test_eviction_overlap_abort_close_reap_and_dflash_serialization_gates():
     finally:
         reset_context()
 
+    # empty ScheduleBatch.init_new short-circuits before reading runtime_context
+    b_empty = ScheduleBatch.init_new(
+        [],
+        None,
+        None,
+        None,
+        NS(token_id_vocab_size=128),
+        SpeculativeAlgorithm.NONE,
+        device="cpu",
+    )
+    assert b_empty.has_eviction_reqs is False
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

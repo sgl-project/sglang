@@ -676,7 +676,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 else has_bidir_reqs
             ),
             has_eviction_reqs=(
-                get_serving().enable_streaming_session
+                bool(reqs)
+                and get_serving().enable_streaming_session
                 and any(req.eviction_request is not None for req in reqs)
             ),
             device=device,

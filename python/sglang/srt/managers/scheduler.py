@@ -4327,7 +4327,8 @@ class Scheduler(
         ):
             # Session exists and is not closing: create request from session
             session = self.session_controller.get(session_id)
-            self._drain_if_same_session_inflight(session)
+            if session.streaming:
+                self._drain_if_same_session_inflight(session)
             req = session.create_req(
                 recv_req,
                 self.tokenizer,
@@ -6688,8 +6689,7 @@ class Scheduler(
     def _drain_if_same_session_inflight(self, session) -> bool:
         """Serialize consecutive turns of one streaming session against pending overlap steps."""
         if (
-            session.streaming
-            and session._inflight
+            session._inflight
             and self.inflight_steps
             and session._inflight_req.inflight_steps > 0
         ):
