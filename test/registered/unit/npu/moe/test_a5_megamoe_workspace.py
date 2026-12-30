@@ -64,6 +64,37 @@ class TestArch35Workspace(CustomTestCase):
         self.model = Mock()
         self.model.modules.return_value = [self.experts]
 
+    def test_dspark_reuses_only_compatible_target_storage(self):
+        """A smaller draft may share storage but not across FFN layouts or Combine modes."""
+        target = dict(
+            hidden=5120,
+            intermediate_hidden=2048,
+            num_shared_experts=1,
+            num_experts=256,
+            num_topk=8,
+            num_max_tokens_per_rank=4096,
+        )
+        draft = dict(target, num_experts=128, num_topk=4, num_max_tokens_per_rank=128)
+        storage = object()
+        buffers = {(False, False): (target, storage)}
+
+        def borrow(low_latency=False, **layout):
+            provider = SimpleNamespace(
+                geometry=dict(draft, **layout),
+                buffer_key=lambda is_draft: (is_draft, low_latency),
+            )
+            return mega_moe._draft_workspace_base(buffers, provider)
+
+        with patch.object(
+            mega_moe,
+            "get_spec",
+            return_value=SimpleNamespace(speculative_algorithm="DSPARK"),
+        ):
+            self.assertIs(borrow(), storage)
+            self.assertIsNone(borrow(intermediate_hidden=1024))
+            self.assertIsNone(borrow(low_latency=None))
+            self.assertIsNone(borrow(num_max_tokens_per_rank=4097))
+
     def test_workspace_matches_forward_dispatch(self):
         import sglang.srt.layers.quantization  # noqa: F401
         from sglang.srt.hardware_backend.npu.quantization import (

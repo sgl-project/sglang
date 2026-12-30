@@ -1529,7 +1529,7 @@ class Envs:
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
-    # Opt in to MegaMHC and its MXFP8 scaling rule, including on tiled prefills.
+    # MegaMHC changes MXFP8 scaling even for tiled prefills and can change outputs.
     SGLANG_NPU_DEEPGEMM_MHC_DIRECT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).

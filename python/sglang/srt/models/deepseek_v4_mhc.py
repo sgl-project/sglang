@@ -860,6 +860,17 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     )
 
 
+def _can_use_npu_mega_mhc(
+    next: HcNextBoundary, y: torch.Tensor, residual: torch.Tensor
+) -> bool:
+    return (
+        next.mega_moe_input is not None
+        and y.dtype == residual.dtype == torch.bfloat16
+        and y.is_contiguous()
+        and residual.is_contiguous()
+    )
+
+
 def _post_fusion(
     hc: HcSubLayer,
     y: torch.Tensor,
@@ -879,14 +890,7 @@ def _post_fusion(
         and y.shape[0] > 0
         and (
             (next.extend and _can_use_mega_mhc(cfg))
-            or (
-                _is_npu
-                and next.mega_moe_input is not None
-                and y.is_contiguous()
-                and y.dtype == torch.bfloat16
-                and residual.is_contiguous()
-                and residual.dtype == torch.bfloat16
-            )
+            or (_is_npu and _can_use_npu_mega_mhc(next, y, residual))
         )
     ):
         if _is_hip:

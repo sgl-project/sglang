@@ -84,6 +84,7 @@ def deepgemm_workspace_capacity(capacity: int, decode_capacity: int) -> int:
     from sglang.srt.runtime_context import get_exec, get_schedule
 
     tile_rows = LOW_LATENCY_MAX_ROWS
+    # Keep smaller prefills in one launch. Tiling trades host barriers for HBM.
     if (get_schedule().chunked_prefill_size or 0) < 2 * tile_rows:
         return capacity
     prefill = get_exec().graph.cuda_graph_config.prefill
@@ -99,11 +100,16 @@ def _prepare_deepgemm_workspace(provider, device, is_draft):
     )
 
 
-def _draft_workspace_base(target, draft):
+def _draft_workspace_base(buffers, provider):
     # DSPARK runs draft and verify in sequence. Each needs its own route views.
-    if target is None or get_spec().speculative_algorithm != "DSPARK":
+    if get_spec().speculative_algorithm != "DSPARK":
+        return None
+    # The key also isolates Combine modes that cannot share scratch storage.
+    target = buffers.get(provider.buffer_key(is_draft=False))
+    if target is None:
         return None
     layout, base = target
+    draft = provider.geometry
     # Narrower projections can require more ring blocks. Only shrink routing
     # dimensions within a fixed projection layout.
     if (
@@ -132,24 +138,21 @@ def _get_mega_moe_buffer(device, group, geometry, *, provider=None, is_draft=Fal
             )
         return buffer
 
-    if provider is None:
-        _, allocate = _mega_moe_ops()
-    else:
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError(
-                "Warm up DeepGEMM before graph capture to register its EP workspace"
-            )
-        allocate = provider.ops.SymmBuffer
+    if provider is not None and torch.npu.is_current_stream_capturing():
+        raise RuntimeError(
+            "Warm up DeepGEMM before graph capture to register its EP workspace"
+        )
 
     backend = group._get_backend(device)
     rank = torch.distributed.get_rank(group)
     if not backend.get_hccl_comm_name(rank, init_comm=True):
         raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-    if provider is not None and is_draft:
-        base = _draft_workspace_base(buffers.get(provider.buffer_key(False)), geometry)
-        buffer = allocate(group, base=base, **geometry)
-    else:
+    if provider is None:
+        _, allocate = _mega_moe_ops()
         buffer = allocate(group, **geometry)
+    else:
+        base = _draft_workspace_base(buffers, provider) if is_draft else None
+        buffer = provider.ops.SymmBuffer(group, base=base, **geometry)
     buffers[key] = (geometry, buffer)
     return buffer
 

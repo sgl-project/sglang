@@ -491,6 +491,57 @@ class TestDispatchLowLatency(CustomTestCase):
 
 
 class TestMegaMoEStateContract(CustomTestCase):
+    def test_deepgemm_keeps_peer_rows_with_dp_lm_head(self):
+        """A local LM head must not hide a peer's second MegaMoE tile."""
+        from sglang.srt.layers import dp_attention
+        from sglang.srt.layers.moe.utils import MoeA2ABackend
+
+        parallel = SimpleNamespace(
+            attn_dp_enabled=True,
+            enable_dp_lm_head=True,
+            moe_dense_tp_size=1,
+            tp_size=4,
+            num_dp_ranks=4,
+            attn_dp_size=4,
+            attn_tp_size=1,
+            attn_cp_size=1,
+            lm_head_vp_size=1,
+        )
+        execution = SimpleNamespace(moe=SimpleNamespace(elastic_ep_backend=None))
+        backend = MoeA2ABackend.ASCEND_OPS
+        config = AscendOpsConfig(prefill="fused_op", decode="fused_op")
+        with (
+            patch.object(dp_attention, "get_parallel", return_value=parallel),
+            patch.object(dp_attention, "get_exec", return_value=execution),
+            patch(
+                "sglang.srt.layers.moe.utils.get_moe_ascend_ops_config",
+                return_value=config,
+            ),
+        ):
+            self.assertFalse(
+                dp_attention.require_mlp_tp_gather(moe_a2a_backend=backend)
+            )
+            config.fused_op_provider = "deepgemm"
+            self.assertTrue(dp_attention.require_mlp_tp_gather(moe_a2a_backend=backend))
+
+    def test_deepgemm_uses_the_longest_peer_to_plan_tiles(self):
+        d = _dispatcher(
+            ep_size=4,
+            _fused_buffer_capacity=8192,
+            fused_experts=SimpleNamespace(capacity=4096),
+        )
+        hs, ids, weights = _topk(17)
+        with (
+            patch.object(disp, "is_dp_attention_enabled", return_value=True),
+            patch.object(
+                disp, "get_dp_global_num_tokens", return_value=[17, 4097, 0, 0]
+            ),
+        ):
+            state = d._dispatch_fused_op(
+                hs, weights, ids, is_prefill=True
+            ).forward_state
+        self.assertEqual((state.max_rows, state.buffer_capacity), (4097, 4096))
+
     def _fused_dispatcher(self):
         d = _dispatcher(ep_size=4, _fused_decode_capacity=8, _fused_buffer_capacity=8)
         d.moe_ascend_ops_config = AscendOpsConfig(decode="fused_op")

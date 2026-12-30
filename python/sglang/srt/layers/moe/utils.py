@@ -199,7 +199,7 @@ class AscendOpsConfig:
                 f"Invalid fused_op_provider {self.fused_op_provider!r}. "
                 f"Expected one of {self.FUSED_OP_PROVIDERS}"
             )
-        if self.fused_op_provider == "deepgemm" and (
+        if self.uses_deepgemm and (
             self.prefill != "fused_op" or self.decode != "fused_op"
         ):
             raise ValueError(
@@ -207,6 +207,10 @@ class AscendOpsConfig:
                 f"because they share packed weights. Got prefill={self.prefill!r}, "
                 f"decode={self.decode!r}"
             )
+
+    @property
+    def uses_deepgemm(self) -> bool:
+        return self.fused_op_provider == "deepgemm"
 
     @property
     def uses_fused_op(self) -> bool:

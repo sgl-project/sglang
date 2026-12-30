@@ -145,7 +145,7 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
 
         if (
             get_moe_a2a_backend().is_ascend_ops()
-            and get_moe_ascend_ops_config().fused_op_provider == "deepgemm"
+            and get_moe_ascend_ops_config().uses_deepgemm
         ):
             from sglang.srt.hardware_backend.npu.moe.deepgemm import (
                 should_scale_in_topk,
