@@ -132,6 +132,16 @@ class TestRemoteInstanceModelLoaderExtraConfig(CustomTestCase):
         self.assertEqual(post.call_args[1]["headers"], {"Authorization": "Bearer k"})
         self.assertTrue(self._precheck(kvqr, _seed((d0,))))
 
+    def test_same_names_with_other_sizes_are_refused(self):
+        """Only names were compared, so a client whose weights had other sizes went
+        on to the broadcast and hung together with the seed."""
+        self.enterContext(published_topology())
+        fn, seed = u.compute_nccl_param_names_digest, nn.Linear(4, 8)
+        self.assertTrue(self._precheck(nn.Linear(4, 8), _seed((fn(seed),))))
+        for client in (nn.Linear(2, 8), nn.Linear(4, 8, dtype=torch.float16)):
+            with self.assertRaisesRegex(RuntimeError, "layout mismatch"):
+                self._precheck(client, _seed((fn(seed),)))
+
     def test_fail_closed_and_tp_sharded_guard(self):
         fn, k = u.compute_nccl_param_names_digest, u.NCCL_PARAM_NAMES_DIGEST_KEY
         vlm, skip = _mdl("llm.w", "vis.w"), _mdl("llm.w")

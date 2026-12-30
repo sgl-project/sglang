@@ -29,18 +29,20 @@ def _seed_admin_headers() -> dict:
 
 
 def compute_nccl_param_names_digest(model: nn.Module) -> str:
-    """Deterministic SHA-256 over ordered parameter names broadcast via NCCL."""
+    """Deterministic SHA-256 over the ordered names and sizes of the parameters
+    broadcast via NCCL. A broadcast between two sizes hangs both sides."""
     kvqr = getattr(model, "post_remote_instance_nccl_recv_tensor", None) or getattr(
         model, "prepare_remote_instance_nccl_send_tensor", None
     )
     h = hashlib.sha256()
-    for name, _ in model.named_parameters():
+    for name, param in model.named_parameters():
         # BaseLayerWithLoRA wraps loaded layers after RemoteInstanceModelLoader runs.
         c = name.replace(".base_layer.", ".").removeprefix("base_layer.")
         if kvqr and ".attn.kvqr." in c and c.endswith((".weight", ".bias")):
             c = c.replace(".attn.kvqr.", ".attn.qkvr.")
         b = c.encode("utf-8")
         h.update(f"{len(b)}:".encode("ascii") + b)
+        h.update(f":{param.numel()}x{param.element_size()};".encode("ascii"))
     return h.hexdigest()
 
 
