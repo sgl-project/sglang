@@ -447,13 +447,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             )
 
         if is_deepseek_dsa(draft_mc.hf_config):
-            if self._fused_sparse_kv or draft_dtype != kvc.kv_cache_dtype:
+            if (
+                self._fused_sparse_kv
+                or draft_dtype != kvc.kv_cache_dtype
+                or (draft_dtype_str == "mxfp4") != (self.kv_cache_dtype_str == "mxfp4")
+            ):
                 # Size full draft rows when the target stores only index-K or
                 # the KV dtypes differ.
                 draft_kv_size = (
                     sizing_helpers.calculate_mla_kv_cache_dim(
                         model_config=draft_mc,
                         kv_cache_dtype=draft_dtype,
+                        kv_cache_dtype_str=draft_dtype_str,
                     )
                     * torch._utils._element_size(draft_dtype)
                     * draft_num_layers
@@ -466,6 +471,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 target_indexer_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=self._num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not dsa_shards_index_k():
                     target_indexer_size *= dcp_size
@@ -484,6 +490,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 num_layers=draft_num_layers,
                 allocate_all_layers=True,
                 kv_cache_dtype=draft_dtype,
+                kv_cache_dtype_str=draft_dtype_str,
             )
             return (draft_kv_size + draft_indexer_size) * dcp_size
 
@@ -611,6 +618,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             kv_cache_dim = sizing_helpers.calculate_mla_kv_cache_dim(
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
             )
             per_layer_bytes = kv_cache_dim * kv_size
             cell_size = per_layer_bytes * effective_num_layers
@@ -633,6 +641,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_cell_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
@@ -841,6 +850,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         num_layers: int,
         allocate_all_layers: bool = False,
         kv_cache_dtype: Optional[torch.dtype] = None,
+        kv_cache_dtype_str: Optional[str] = None,
     ) -> int:
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
@@ -868,6 +878,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype,
                     dtype,
+                    main_kv_cache_dtype_str=kv_cache_dtype_str,
                     kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1
                     and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )
@@ -905,7 +916,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             indexer_ratio = parse_hisparse_config().host_to_device_ratio
 
         if allocate_all_layers or not sizing_helpers.should_elide_dsa_index_k(
-            is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
+            is_draft_worker=kvc.is_draft_worker,
+            kv_cache_dtype=dtype,
+            kv_cache_dtype_str=kv_cache_dtype_str,
         ):
             num_indexer_layers = num_layers
         else:

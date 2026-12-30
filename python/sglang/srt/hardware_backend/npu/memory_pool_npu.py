@@ -59,7 +59,14 @@ else:
 
 
 def pack_dsa_quant_kv_cache(
-    cache_k, cache_v, *, kv_lora_rank, qk_rope_head_dim, quant_block_size, dtype
+    cache_k,
+    cache_v,
+    *,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    quant_block_size,
+    dtype,
+    is_mxfp4=False,
 ):
     latent = cache_k.reshape(-1, kv_lora_rank)
     rows = latent.shape[0]
@@ -69,7 +76,7 @@ def pack_dsa_quant_kv_cache(
         .contiguous()
         .view(torch.uint8)
     )
-    if dtype == torch.uint8:
+    if is_mxfp4:
         # C4: packed E2M1 latent | E8M0 scales | BF16 RoPE.
         data, scales = torch_npu.npu_dynamic_mx_quant(
             latent.contiguous(),
@@ -995,6 +1002,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         )
         # The capability describes the DSA layout; a pool without an indexer
         # (dense MLA, ModelSlim KV) never uses the packed record.
+        self.dsa_kv_cache_store_hif8 = (
+            kv_capability is not None and kv_capability.is_hif8
+        )
+        if self.dsa_kv_cache_store_hif8 and (self.use_fia_nz or index_head_dim is None):
+            raise ValueError("HiF8 DSA requires a row-major KPool cache")
         if index_head_dim is None:
             kv_capability = None
         elif kv_capability is None:
@@ -1008,7 +1020,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.dsa_kv_cache_store_c8 = (
             kv_capability is not None and kv_capability.main_kv_packed
         )
-        if self.dsa_kv_cache_store_c8 and dtype == torch.uint8:
+        if self.dsa_kv_cache_store_c8 and kv_capability.is_mxfp4:
             expected = mxfp4_dsa_row_bytes(kv_lora_rank, qk_rope_head_dim)
             if kv_cache_dim != expected:
                 raise ValueError(
@@ -1247,6 +1259,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     self.indexer_quant_mode = mode
                 elif (
                     self.dsa_kv_cache_store_fp8
+                    or self.dsa_kv_cache_store_hif8
                     or self._requested_indexer_quant_mode
                     in (
                         QUANT_MODE_TOKEN_FP8,
@@ -1776,6 +1789,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             qk_rope_head_dim=self.qk_rope_head_dim,
             quant_block_size=self.quant_block_size,
             dtype=self.dtype,
+            is_mxfp4=self.kv_capability.is_mxfp4,
         )
 
     def set_kv_buffer(
@@ -1820,6 +1834,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             )
 
         modelslim_kv_scheme = getattr(layer, "scheme", None)
+        if self.dsa_kv_cache_store_hif8 and modelslim_kv_scheme is None:
+            raise ValueError(f"Missing HiF8 scales for DSA layer {layer_id}")
         if modelslim_kv_scheme is not None:
             cache_k, cache_v, _ = modelslim_kv_scheme.quantize_cache(cache_k, cache_v)
         elif cache_k.dtype != self.dtype:
@@ -2175,6 +2191,8 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
         enable_index_k_sharding: bool = False,
+        kv_capability: Optional[PackedQuantKvCapability] = None,
+        indexer_quant_mode: Optional[int] = None,
     ):
         # Accepted for signature compatibility with the in-tree DSATokenToKVPool
         # contract; the NPU indexer kernels manage fp8 latent + fp32 per-tile
@@ -2213,6 +2231,8 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             index_head_dim=index_head_dim,
             index_page_size=page_size // index_kpool,
             indexer_layer_ids=indexer_layer_ids,
+            kv_capability=kv_capability,
+            indexer_quant_mode=indexer_quant_mode,
             kv_cache_dim=kv_cache_dim,
             index_kpool=index_kpool,
             index_kpool_compress=index_kpool_compress,

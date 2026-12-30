@@ -110,27 +110,37 @@ class _NpuPatchedTestCase(CustomTestCase):
 class TestResolveKvCapability(CustomTestCase):
     def test_mxfp4_keeps_fp8_indexer(self):
         cap = resolve_kv_capability(
-            kv_cache_dtype=torch.uint8, is_arch35=True, soc_name="A5"
+            kv_cache_dtype=torch.uint8,
+            kv_cache_dtype_str="mxfp4",
+            is_arch35=True,
+            soc_name="A5",
         )
         self.assertTrue(cap.main_kv_packed)
-        with override_platform(is_npu=True):
-            self.assertEqual(
-                resolve_indexer_quant_mode(None, torch.uint8), QUANT_MODE_TOKEN_FP8
+        self.assertTrue(cap.is_mxfp4)
+        self.assertEqual(
+            resolve_indexer_quant_mode(
+                None, torch.uint8, main_kv_cache_dtype_str="mxfp4"
+            ),
+            QUANT_MODE_TOKEN_FP8,
+        )
+        self.assertEqual(
+            resolve_indexer_quant_mode(
+                "fp4_e2m1", torch.uint8, main_kv_cache_dtype_str="mxfp4"
+            ),
+            QUANT_MODE_MXFP4,
+        )
+        with self.assertRaisesRegex(ValueError, "incompatible with MXFP4"):
+            resolve_indexer_quant_mode(
+                "int8", torch.uint8, main_kv_cache_dtype_str="mxfp4"
             )
-            self.assertEqual(
-                resolve_indexer_quant_mode("fp4_e2m1", torch.uint8), QUANT_MODE_MXFP4
-            )
-            with self.assertRaisesRegex(ValueError, "incompatible with MXFP4"):
-                resolve_indexer_quant_mode("int8", torch.uint8)
-        with override_platform(is_npu=False):
-            self.assertIsNone(resolve_indexer_quant_mode(None, torch.uint8))
+        self.assertIsNone(resolve_indexer_quant_mode(None, torch.uint8))
         self.assertEqual(cap.main_kv_scale_dtype, torch.uint8)
         self.assertEqual(cap.indexer_kv_dtype, torch.float8_e4m3fn)
         self.assertEqual(cap.indexer_scale_dtype, torch.float32)
 
     def test_unpacked_dtypes(self):
         """Other dtypes, one-byte e5m2 included, keep the unpacked layout."""
-        for dtype in (torch.bfloat16, torch.float16, torch.float8_e5m2):
+        for dtype in (torch.bfloat16, torch.float16, torch.float8_e5m2, torch.uint8):
             for is_arch35 in (True, False):
                 with self.subTest(dtype=dtype, is_arch35=is_arch35):
                     cap = resolve_kv_capability(
@@ -170,16 +180,22 @@ class TestMlaKvCacheDim(CustomTestCase):
             qk_rope_head_dim=QK_ROPE_HEAD_DIM,
         )
 
-    def _dim(self, dtype):
+    def _dim(self, dtype, kv_cache_dtype_str=None):
         return calculate_mla_kv_cache_dim(
-            model_config=self.model_config, kv_cache_dtype=dtype
+            model_config=self.model_config,
+            kv_cache_dtype=dtype,
+            kv_cache_dtype_str=kv_cache_dtype_str,
         )
 
     def test_packed_row_width_follows_the_dtype(self):
         """The packed record is the one-byte quantized dtype's row width."""
         with patch.object(sizing_helpers, "_is_npu", True):
-            self.assertEqual(self._dim(torch.uint8), 400)
+            self.assertEqual(self._dim(torch.uint8, "mxfp4"), 400)
+            self.assertEqual(self._dim(torch.uint8), 576)
             self.assertEqual(self._dim(INT8), PACKED_KV_CACHE_DIM)
+            with patch.object(self.model_config, "qk_rope_head_dim", 0):
+                self.assertEqual(self._dim(torch.uint8, "hif8"), 512)
+                self.assertEqual(self._dim(torch.uint8, "mxfp4"), 272)
         with patch.object(sizing_helpers, "_is_npu", False):
             self.assertEqual(self._dim(torch.uint8), 576)
         self.assertEqual(self._dim(FP8), PACKED_KV_CACHE_DIM)
@@ -200,10 +216,14 @@ def _build_pool(
     dcp_size=1,
     qk_rope_head_dim=QK_ROPE_HEAD_DIM,
     kv_cache_dim=PACKED_KV_CACHE_DIM,
+    kv_cache_dtype_str=None,
     **kwargs,
 ):
     capability = resolve_kv_capability(
-        kv_cache_dtype=dtype, is_arch35=arch35, soc_name="x"
+        kv_cache_dtype=dtype,
+        kv_cache_dtype_str=kv_cache_dtype_str,
+        is_arch35=arch35,
+        soc_name="x",
     )
     parallel = SimpleNamespace(attn_dcp_size=dcp_size, attn_dcp_rank=0)
     with (
@@ -237,10 +257,14 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "multiple of 64"):
             kv_capability.mxfp4_dsa_row_bytes(544, 64)
         with self.assertRaisesRegex(ValueError, "kv_cache_dim=400"):
-            _build_pool(torch.uint8, page_size=16, kv_cache_dim=399)
+            _build_pool(
+                torch.uint8, kv_cache_dtype_str="mxfp4", page_size=16, kv_cache_dim=399
+            )
 
     def test_mxfp4_record_layout(self):
-        pool = _build_pool(torch.uint8, page_size=16, kv_cache_dim=400)
+        pool = _build_pool(
+            torch.uint8, kv_cache_dtype_str="mxfp4", page_size=16, kv_cache_dim=400
+        )
         latent = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
         rope = torch.arange(128, dtype=torch.bfloat16).view(2, 1, 64)
         data = torch.full((2, 256), 0xC2, dtype=torch.uint8)
@@ -949,7 +973,9 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
 class TestNpuIndexerSizing(_NpuPatchedTestCase):
     NUM_LAYERS = 3
 
-    def _indexer_bytes(self, dtype, indexer_kv_cache_dtype=None):
+    def _indexer_bytes(
+        self, dtype, indexer_kv_cache_dtype=None, *, kpool=1, kv_cache_dtype_str=None
+    ):
         configurator = object.__new__(DefaultPoolConfigurator)
         kvc = SimpleNamespace(
             kv_cache_dtype=dtype,
@@ -965,10 +991,18 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             patch.object(
                 pool_configurator, "get_dsa_index_head_dim", return_value=INDEX_HEAD_DIM
             ),
-            patch.object(pool_configurator, "get_dsa_index_kpool", return_value=1),
+            patch.object(pool_configurator, "get_dsa_index_kpool", return_value=kpool),
+            patch.object(
+                pool_configurator,
+                "get_dsa_index_kpool_compress",
+                return_value=kpool > 1,
+            ),
         ):
             return configurator._compute_dsa_indexer_cell_size(
-                kvc=kvc, num_layers=self.NUM_LAYERS, allocate_all_layers=True
+                kvc=kvc,
+                num_layers=self.NUM_LAYERS,
+                allocate_all_layers=True,
+                kv_cache_dtype_str=kv_cache_dtype_str,
             )
 
     @staticmethod
@@ -978,34 +1012,70 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             per_token += pool.index_k_scale_buffer[0][0].nbytes // pool.index_page_size
         return per_token
 
-    @override_platform(is_npu=True)
+    def test_hif8_kpool_uses_tokenwise_fp8_scales(self):
+        self._use_npu(arch35=True)
+        self.assertIsNone(
+            resolve_indexer_quant_mode(
+                None, torch.uint8, main_kv_cache_dtype_str="hif8"
+            )
+        )
+        pool = _build_pool(
+            torch.uint8,
+            kv_cache_dtype_str="hif8",
+            page_size=64,
+            index_kpool=4,
+            index_kpool_compress=True,
+            max_running_requests=1,
+            qk_rope_head_dim=0,
+            indexer_quant_mode=resolve_indexer_quant_mode(
+                None, torch.uint8, main_kv_cache_dtype_str="hif8", kpool_compressed=True
+            ),
+        )
+        self.assertTrue(pool.dsa_kv_cache_store_hif8)
+        self.assertFalse(pool.kv_capability.is_mxfp4)
+        self.assertFalse(pool.dsa_kv_cache_store_fp8)
+        self.assertEqual(pool.kv_cache_dim, 512)
+        self.assertEqual(pool.indexer_quant_mode, QUANT_MODE_TOKEN_FP8)
+        self.assertEqual(pool.get_index_k_buffer(0).dtype, FP8)
+        scales = pool.get_index_k_scale_buffer(0)
+        self.assertEqual(scales.dtype, torch.float32)
+        self.assertEqual(scales.shape, pool.get_index_k_buffer(0).shape[:-1])
+        self.assertEqual(
+            self._indexer_bytes(torch.uint8, kpool=4, kv_cache_dtype_str="hif8"),
+            self.NUM_LAYERS * self._pool_indexer_bytes_per_token(pool) // 4,
+        )
+
     def test_sizer_matches_the_pool(self):
         """The sizer and the pool are written separately; a pool that outgrows
         its budget overruns device memory."""
         # FP8 on arch35: FP8 index K plus one FP32 scale; BF16: no scale;
         # INT8 main KV defaults to INT8 index K plus one FP16 scale.
-        for dtype, arch35, indexer_kv_cache_dtype, per_token in (
-            (FP8, True, None, 132),
-            (torch.uint8, True, None, 132),
-            (torch.bfloat16, False, None, 256),
-            (INT8, False, None, 130),
-            (torch.bfloat16, False, "int8", 130),
-            (INT8, False, "int8", 130),
+        for dtype, label, arch35, indexer_kv_cache_dtype, per_token in (
+            (FP8, None, True, None, 132),
+            (torch.uint8, "mxfp4", True, None, 132),
+            (torch.uint8, "mxfp4", True, "fp4_e2m1", 68),
+            (torch.bfloat16, None, False, None, 256),
+            (INT8, None, False, None, 130),
+            (torch.bfloat16, None, False, "int8", 130),
+            (INT8, None, False, "int8", 130),
         ):
             with self.subTest(dtype=dtype, indexer=indexer_kv_cache_dtype):
                 self._use_npu(arch35=arch35)
                 self.assertEqual(
-                    self._indexer_bytes(dtype, indexer_kv_cache_dtype),
+                    self._indexer_bytes(
+                        dtype, indexer_kv_cache_dtype, kv_cache_dtype_str=label
+                    ),
                     per_token * self.NUM_LAYERS,
                 )
                 pool = _build_pool(
                     dtype,
                     arch35=arch35,
+                    kv_cache_dtype_str=label,
+                    kv_cache_dim=400 if label == "mxfp4" else PACKED_KV_CACHE_DIM,
                     indexer_quant_mode=resolve_indexer_quant_mode(
-                        indexer_kv_cache_dtype, dtype
+                        indexer_kv_cache_dtype, dtype, main_kv_cache_dtype_str=label
                     ),
-                    page_size=16 if dtype in (FP8, torch.uint8) else 4,
-                    kv_cache_dim=400 if dtype == torch.uint8 else PACKED_KV_CACHE_DIM,
+                    page_size=16 if arch35 else 4,
                 )
                 self.assertEqual(self._pool_indexer_bytes_per_token(pool), per_token)
 
@@ -1246,7 +1316,9 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         self.assertFalse(kwargs["return_softmax_lse"])
 
     def test_mxfp4_prefill_budget_and_padding(self):
-        pool = _build_pool(torch.uint8, page_size=16, kv_cache_dim=400)
+        pool = _build_pool(
+            torch.uint8, kv_cache_dtype_str="mxfp4", page_size=16, kv_cache_dim=400
+        )
         backend = self._sparse_backend(pool, QK_ROPE_HEAD_DIM, None)
         backend.kv_cache_is_mxfp4 = True
         batch = SimpleNamespace(

@@ -6,12 +6,34 @@ A **snapshot** captures the already post-processed state of one rank after raw c
 
 ## Snapshot sources, publishers and transports
 
-[`SnapshotLoader`](snapshot_loader.py) tries snapshot sources in order and
-coordinates the choice across ranks. For example, given a peer source and
-a persistent backend that implements both source and publisher interfaces:
+[`WeightSnapshotLoader`](snapshot_loader.py) coordinates source selection, installation,
+validation and optional publication across ranks. Each source discovers a
+committed snapshot and supplies the transport for that read. The publisher
+chooses its own export transport. Adding a source or transport should not
+require a new model loader.
+
+```text
+WeightSnapshotLoader
+├── SnapshotSource
+│   ├── LocalDaemonSource
+│   ├── PeerSource           (future)
+│   ├── StorageSource        (future)
+│   └── ModelExpressSource   (future)
+├── SnapshotPublisher
+├── WeightTransport
+│   ├── VmmTransport
+│   ├── MooncakeTransport    (future)
+│   └── NixlTransport        (future)
+└── Checkpoint loader fallback
+```
+
+The engine reads from [its local daemon](sources/local_daemon.py). The daemon
+can publish after a raw checkpoint load with no read sources. For example,
+a future owner with a peer and a persistent store could also write back a
+validated peer hit to the store.
 
 ```python
-loader = SnapshotLoader(load_config, sources=[peer, store], publisher=store)
+loader = WeightSnapshotLoader(load_config, sources=[peer, store], publisher=store)
 model = loader.load_model(model_config=model_config, device_config=device_config)
 # Before any mutation, persist the validated weights if needed.
 manifest = loader.publish_snapshot()
@@ -27,11 +49,13 @@ which source, if any, is also the publisher.
 Use distinct, rank-independent `backend_id` values for multiple instances of
 the same backend.
 
-1. The leader calls `get_committed_version()` on the current source. Each
-   rank calls `lookup()` for its shard at that exact version. The manifest
-   and reader transport in `SnapshotLookupResult` stay local to the rank.
-   Ranks verify the version and exchange `LookupStatus(found=...)` before
-   any rank builds the model or fetches weights.
+1. The caller sets source priority by ordering `sources`. The loader tries one
+   source at a time. Each rank calls `discover_publication()` and agrees on
+   the source's discovery key, including any group-wide protocol requirements.
+   For a snapshot, the leader calls `get_committed_version()` and each rank
+   calls `lookup()` for its shard at that version. Ranks compare the selected
+   version and report whether they found their shard. Manifests, transport
+   objects and device handles stay local.
 2. A clean miss on any rank releases all partial hits. The rejected source's
    `validate_fallback()` can veto the next source or raw checkpoint load.
    `max_pending_wait` budgets retries on `Pending` separately for each marker
@@ -361,3 +385,64 @@ CPU unit tests live in
 the same server args and fetches over a real socket; it fails when the two
 specs differ. Add a case there when you add a config step under rule 1, and a
 case that changes the new input under rule 2 and expects a different spec.
+
+## Local daemon loading
+
+For `IPC_CACHE`, the engine creates
+`WeightSnapshotLoader(load_config, sources=(LocalDaemonSource(load_config),))`.
+The engine tries only its local daemon. A future owner can supply a list of
+peer, storage or ModelExpress sources in its preferred order. The loader
+selects the first publication available to all ranks. The publisher can
+write back a validated hit from another source.
+
+Each rank has its own local daemon. When the loader reaches this source,
+`discover_publication()` checks the local socket and protocol. The first
+version vote also compares presence, format, backend and publication across
+ranks. In client mode, unanimous absence allows the next source, or the
+original checkpoint loader if the list is exhausted. An absent daemon alone
+requires no checkpoint fingerprint. Required-daemon absence, partial hits,
+configuration mismatches and failures after selection stop the load.
+
+[`create_daemon_publisher()`](sources/local_daemon.py) selects a
+`LocalDaemonPublisher` for eligible VMM snapshots. For other configurations,
+`LegacyIpcPublisher` owns the existing named-tensor transport and
+[`LegacyIpcReader`](legacy_ipc.py) binds those tensors to the model. These publications
+lack a load-diff and attestation and cannot be written back as snapshots.
+
+### Local VMM snapshots
+
+With `--weight-cache-transport vmm_fd`, the daemon uses the snapshot path for
+unquantized CUDA BF16 `Qwen3ForCausalLM` with tensor parallelism and an eligible
+checkpoint format. The daemon default (`auto`) still selects `torch_ipc`.
+Torch IPC, HIP VMM and other supported layouts retain named-tensor IPC.
+Protocol v2 distinguishes the two formats independently of the transport.
+An older client cannot consume a snapshot publication. Use a matching
+client and daemon to exercise the snapshot path.
+
+The daemon records construction, loads once, exports the load diff and the
+independent attestation, then drops the model before packing shared GPU
+storages. Private buffers are staged on the host and copied into each engine.
+The daemon starts listening only after all shards have committed and released
+their loading communicators.
+
+The client checks the served spec and receives a manifest without descriptors.
+Each rank closes that connection before collective preflight. Only after
+preflight succeeds does it reconnect for `fetch_snapshot`, naming the same
+publication and rank digest. Shared CUDA allocations are mapped read-only.
+The engine retains the mappings before installation, so views and captured
+graphs remain valid after the daemon exits. A failed snapshot load stops
+startup, including a publication change between lookup and fetch.
+
+For a smoke test, launch the daemon and engine on the same GPUs in two shells.
+Use the same model path and parallel configuration in each.
+
+```sh
+python -m sglang.srt.weight_cache.daemon --model-path Qwen/Qwen3-0.6B \
+    --tp-size 2 --weight-cache-transport vmm_fd
+python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tp-size 2 \
+    --weight-cache-mode client --weight-cache-transport vmm_fd
+```
+
+Check that every rank logs `Loaded model via IPC using VMM snapshot` with the
+same version. The registered dense Qwen3 VMM tests compare greedy completions
+with torch IPC and repeat them after daemon exit. TP2 also checks a disk load.
