@@ -1355,7 +1355,7 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                 )
                 assert not rdma_called
 
-                # New NCCL seed broadcasts canonical [Q, K, V, ...] without mutating live weights.
+                # New NCCL seed broadcasts a status header plus canonical [Q, K, V, ...] without mutating live weights.
                 wire_from_new = []
                 exporter = WeightExporter(
                     tp_rank=tp_rank,
@@ -1388,11 +1388,11 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                 w_idx = param_names.index("llm.layers.0.attn.kvqr.weight")
                 b_idx = param_names.index("llm.layers.0.attn.kvqr.bias")
                 assert torch.equal(
-                    wire_from_new[w_idx],
+                    wire_from_new[2 * w_idx + 1],
                     canonical_state["llm.layers.0.attn.qkvr.weight"],
                 )
                 assert torch.equal(
-                    wire_from_new[b_idx],
+                    wire_from_new[2 * b_idx + 1],
                     canonical_state["llm.layers.0.attn.qkvr.bias"],
                 )
 

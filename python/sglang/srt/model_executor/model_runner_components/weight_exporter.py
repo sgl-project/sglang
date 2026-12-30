@@ -146,16 +146,41 @@ class WeightExporter:
                 model, "prepare_remote_instance_nccl_send_tensor", None
             )
             for name, weights in model.named_parameters():
-                send_tensor = (
-                    prepare_send(name, weights) if prepare_send is not None else weights
+                try:
+                    send_tensor = (
+                        prepare_send(name, weights)
+                        if prepare_send is not None
+                        else weights
+                    )
+                except Exception as e:
+                    message = f"Failed to send weights: {e}."
+                    logger.error(message)
+                    try:
+                        torch.distributed.broadcast(
+                            torch.zeros(1, dtype=torch.int32, device=weights.device),
+                            src=0,
+                            group=send_group,
+                        )
+                    except Exception as notify_exc:
+                        message = (
+                            f"{message} Failed to notify remote instance: {notify_exc}."
+                        )
+                        logger.error(message)
+                    break
+                # 1 announces the parameter tensor that immediately follows.
+                torch.distributed.broadcast(
+                    torch.ones(1, dtype=torch.int32, device=send_tensor.device),
+                    src=0,
+                    group=send_group,
                 )
                 torch.distributed.broadcast(
                     send_tensor,
                     src=0,
                     group=send_group,
                 )
-            success = True
-            message = f"Succeeded to send weights through {na.to_host_port_str()} {group_name}."
+            else:
+                success = True
+                message = f"Succeeded to send weights through {na.to_host_port_str()} {group_name}."
         except Exception as e:
             message = f"Failed to send weights: {e}."
             logger.error(message)

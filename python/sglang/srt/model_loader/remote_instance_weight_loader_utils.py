@@ -17,6 +17,7 @@ from sglang.srt.utils.network import NetworkAddress
 logger = logging.getLogger(__name__)
 
 NCCL_PARAM_NAMES_DIGEST_KEY = _KEY = "nccl_param_names_digest"
+NCCL_WIRE_PROTOCOL_VERSION = "status-header-v1"
 SeedDigestResult = tuple[Optional[tuple[str, ...]], Optional[str]]
 
 
@@ -29,11 +30,13 @@ def _seed_admin_headers() -> dict:
 
 
 def compute_nccl_param_names_digest(model: nn.Module) -> str:
-    """Deterministic SHA-256 over ordered parameter names broadcast via NCCL."""
+    """Deterministic SHA-256 over the NCCL wire protocol and parameter names."""
     kvqr = getattr(model, "post_remote_instance_nccl_recv_tensor", None) or getattr(
         model, "prepare_remote_instance_nccl_send_tensor", None
     )
     h = hashlib.sha256()
+    protocol = NCCL_WIRE_PROTOCOL_VERSION.encode("ascii")
+    h.update(f"{len(protocol)}:".encode("ascii") + protocol)
     for name, _ in model.named_parameters():
         # BaseLayerWithLoRA wraps loaded layers after RemoteInstanceModelLoader runs.
         c = name.replace(".base_layer.", ".").removeprefix("base_layer.")
@@ -178,7 +181,20 @@ def trigger_transferring_weights_request(
             headers=_seed_admin_headers(),
         ).raise_for_status()
     except Exception as e:
-        logger.error(f"Failed to trigger send weights to remote instance request: {e}")
+        detail = None
+        response = e.response if isinstance(e, requests.HTTPError) else None
+        if response is not None:
+            with contextlib.suppress(Exception):
+                payload = response.json()
+                if isinstance(payload, dict) and isinstance(
+                    payload.get("message"), str
+                ):
+                    detail = payload["message"]
+        logger.error(
+            f"Failed to trigger send weights to remote instance request: {detail or e}"
+        )
+        if detail:
+            raise RuntimeError(detail) from e
         raise
 
 
