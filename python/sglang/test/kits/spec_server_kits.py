@@ -714,8 +714,11 @@ class SpecGrammarKit:
 
 class SpecSamplingMaskKit:
     def test_sampling_mask(self):
-        returns_logprobs = [True, True, False, True]
-        returns_mask = [True, True, True, False]
+        for returns_mask in ([True, True, True, False], [False] * 4):
+            with self.subTest(returns_mask=returns_mask):
+                self._check_sampling_output(returns_mask)
+
+    def _check_sampling_output(self, returns_mask):
         response = requests.post(
             self.base_url + "/generate",
             json={
@@ -736,8 +739,8 @@ class SpecSamplingMaskKit:
                     },
                 ]
                 * 2,
-                "return_logprob": True,
-                "return_sampling_logprobs": returns_logprobs,
+                # A mask request returns the sampling logprobs without asking for them.
+                "return_sampling_logprobs": [not mask for mask in returns_mask],
                 "return_sampling_mask": returns_mask,
             },
             # SAIL JIT uses sailify and mixed-architecture compilation, which takes
@@ -750,34 +753,25 @@ class SpecSamplingMaskKit:
         for request_idx, output in enumerate(outputs):
             output_ids = output["output_ids"]
             meta_info = output["meta_info"]
-            logprobs = meta_info.get("output_token_sampling_logprobs")
+            logprobs = meta_info["output_token_sampling_logprobs"]
             mask_rows = meta_info.get("output_sampling_mask_logprobs")
             self.assertEqual(len(output_ids), 7)
-            # A mask request returns the sampling logprobs as well.
-            self.assertEqual(
-                logprobs is not None,
-                returns_logprobs[request_idx] or returns_mask[request_idx],
-            )
+            self.assertEqual(len(logprobs), len(output_ids))
+            self.assertTrue(all(math.isfinite(value) for value in logprobs))
+            is_greedy = request_idx % 2 == 0
+            if is_greedy:
+                self.assertEqual(logprobs, [0.0] * len(output_ids))
             self.assertEqual(mask_rows is not None, returns_mask[request_idx])
-            if logprobs is not None:
-                self.assertEqual(len(logprobs), len(output_ids))
-                self.assertTrue(all(math.isfinite(value) for value in logprobs))
             if mask_rows is None:
                 continue
             self.assertEqual(len(mask_rows), len(output_ids))
-            for token_idx, (output_id, mask_row) in enumerate(
-                zip(output_ids, mask_rows)
-            ):
+            for output_id, logprob, mask_row in zip(output_ids, logprobs, mask_rows):
                 support = {token_id: value for value, token_id in mask_row}
                 self.assertEqual(len(support), len(mask_row))
-                self.assertIn(output_id, support)
-                if logprobs is not None:
-                    self.assertAlmostEqual(
-                        support[output_id], logprobs[token_idx], places=5
-                    )
                 self.assertTrue(all(math.isfinite(value) for value in support.values()))
+                self.assertAlmostEqual(support[output_id], logprob, places=5)
                 self.assertAlmostEqual(
                     sum(math.exp(value) for value in support.values()), 1.0, places=5
                 )
-                if request_idx % 2 == 0:
+                if is_greedy:
                     self.assertEqual(support, {output_id: 0.0})
