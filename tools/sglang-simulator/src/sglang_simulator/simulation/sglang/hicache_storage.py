@@ -206,7 +206,7 @@ class MockHiCacheStorage(HiCacheStorage):
         self._offline_coord_active = False
         self._init_stage_clock = 0.0
         self._last_published_clock = -1.0
-        self._last_all_stages_clock = -1.0
+        self._last_pp0_poll_ts = 0.0
         self._connections_lock = threading.Lock()
         self._conns_by_key: dict[tuple[int, int], sqlite3.Connection] = {}
         self._ensure_db_initialized()
@@ -419,7 +419,7 @@ class MockHiCacheStorage(HiCacheStorage):
         *,
         starting: bool = False,
         finished: bool = False,
-        all_stages: bool = False,
+        sync_from_pp_zero: bool = False,
     ) -> None:
         if Envs.simulation_mode() != "OFFLINE":
             return
@@ -427,7 +427,7 @@ class MockHiCacheStorage(HiCacheStorage):
         pp_zero = stage_id == base_id
         if starting:
             self._last_published_clock = -1.0
-            self._last_all_stages_clock = -1.0
+            self._last_pp0_poll_ts = 0.0
             conn = self._conn()
             with _write_tx(conn):
                 total = conn.execute(
@@ -460,7 +460,7 @@ class MockHiCacheStorage(HiCacheStorage):
             self._offline_coord_active = False
             self._init_stage_clock = 0.0
             self._last_published_clock = -1.0
-            self._last_all_stages_clock = -1.0
+            self._last_pp0_poll_ts = 0.0
             with _write_tx(self._conn()) as conn:
                 if pp_zero:
                     conn.execute(
@@ -482,24 +482,25 @@ class MockHiCacheStorage(HiCacheStorage):
                         "UPDATE hicache_entries SET ready_at = 0.0 WHERE ready_at > 0.0"
                     )
             return
-        if all_stages and pp_zero:
-            if clock <= self._last_all_stages_clock:
+        if sync_from_pp_zero and not pp_zero:
+            now_mono = time.monotonic()
+            if (
+                clock <= self._last_published_clock
+                and now_mono - self._last_pp0_poll_ts < 0.0005
+            ):
                 return
-            pp_prefix = f"{base_id}#pp"
-            with _write_tx(self._conn()) as conn:
-                conn.execute(
-                    "UPDATE hicache_clock_frontier SET clock = MAX(clock, ?) "
-                    "WHERE instance_id = ? OR SUBSTR(instance_id, 1, ?) = ?",
-                    (clock, base_id, len(pp_prefix), pp_prefix),
+            self._last_pp0_poll_ts = now_mono
+            row = (
+                self._conn()
+                .execute(
+                    "SELECT clock FROM hicache_clock_frontier WHERE instance_id = ?",
+                    (base_id,),
                 )
-                conn.execute(
-                    "UPDATE hicache_clock_frontier SET owner_pid = ? "
-                    "WHERE instance_id = ?",
-                    (os.getpid(), stage_id),
-                )
-            self._last_all_stages_clock = clock
-            self._last_published_clock = max(self._last_published_clock, clock)
-            return
+                .fetchone()
+            )
+            if row is None:
+                return
+            clock = max(clock, float(row[0]))
         if clock <= self._last_published_clock:
             return
         with _write_tx(self._conn()) as conn:
