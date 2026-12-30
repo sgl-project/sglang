@@ -303,6 +303,9 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
 )
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -357,9 +360,6 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
 from sglang.srt.managers.scheduler_components.mm_request_processor import (
     MultimodalRequestProcessor,
 )
-from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
-    NewTokenRatioTracker,
-)
 from sglang.srt.managers.scheduler_components.output_sender import (
     SchedulerOutputCallback,
 )
@@ -407,6 +407,7 @@ from sglang.srt.managers.utils import (
     GenerationBatchResult,
     PinnedSmallD2HRing,
     allocate_distinct_stream,
+    compute_num_reserved_tokens,
     get_preserve_last_token_id,
     is_health_check_generate_req,
     is_war_barrier_enabled,
@@ -489,7 +490,6 @@ from sglang.srt.rust_server.server import (
     claim_sigterm_before_compiles,
     drain_notify_name,
 )
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -525,7 +525,7 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import is_confidential_compute, is_npu, is_xpu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -608,6 +608,7 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 
 
 class Scheduler(
@@ -803,7 +804,7 @@ class Scheduler(
         self.init_schedule_planner()
         self.init_prefill_delayer()
         self.init_priority_preemption()
-        self.init_new_token_ratio_tracker()
+        self.init_decode_token_estimator()
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
@@ -894,6 +895,8 @@ class Scheduler(
 
         self.init_rank_consensus_checker()
 
+        if self.tp_worker.model_runner.live_scale is not None:
+            self.tp_worker.model_runner.live_scale.finish_joiner()
         self.is_initializing = False
         self.init_startup_timing_summary()
 
@@ -904,15 +907,13 @@ class Scheduler(
         self.startup_time = build_scheduler_startup_time(
             target_load_weight=self.tp_worker.weight_load_time,
             draft_load_weight=(
-                0.0 if self.draft_worker is None else self.draft_worker.weight_load_time
+                0.0 if self.spec_worker is None else self.spec_worker.weight_load_time
             ),
             kv_cache_allocation=self.kv_cache_allocation_time,
             scheduler_e2e=time.perf_counter() - self.scheduler_startup_begin,
             target_cuda_graph=self.tp_worker.graph_time_usage,
             draft_cuda_graph=(
-                None
-                if self.draft_worker is None
-                else self.draft_worker.graph_time_usage
+                None if self.spec_worker is None else self.spec_worker.graph_time_usage
             ),
         )
         if self.rust_server is not None:
@@ -1262,9 +1263,14 @@ class Scheduler(
 
             self.tp_worker = TpModelWorker(**worker_kwargs)
 
-    def maybe_init_draft_worker(self):
+    @property
+    def active_worker(self):
+        """The worker that executes forward_batch_generation on this rank."""
+        return self.spec_worker if self.spec_worker is not None else self.tp_worker
+
+    def maybe_init_spec_worker(self):
         if self.spec_algorithm.is_none():
-            self.draft_worker = None
+            self.spec_worker = None
             self.external_corpus_manager = None
             return
 
@@ -1275,23 +1281,23 @@ class Scheduler(
         ):
             # PP+spec: the draft model (MTP layer) needs final hidden states and
             # the lm_head, both of which live on the last PP stage only.
-            self.draft_worker = None
+            self.spec_worker = None
             self.external_corpus_manager = None
             return
 
-        # Launch a draft worker for speculative decoding. It builds its draft
-        # from this process's own config: what differs for the draft — the
-        # target's context length, the draft load format, its attention backend
-        # — is resolved per runner, not on a config copy.
-        draft_worker_kwargs = dict(
+        # Launch a speculative worker. It builds its draft from this process's
+        # own config: what differs for the draft -- the target's context length,
+        # the draft load format, its attention backend -- is resolved per runner,
+        # not on a config copy.
+        spec_worker_kwargs = dict(
             server_args=self.server_args,
             gpu_id=get_device().gpu_id,
             nccl_port=self.nccl_port,
             target_worker=self.tp_worker,
         )
 
-        DraftWorkerClass = self.spec_algorithm.create_worker(self.server_args)
-        self.draft_worker = DraftWorkerClass(**draft_worker_kwargs)
+        SpecWorkerClass = self.spec_algorithm.create_worker(self.server_args)
+        self.spec_worker = SpecWorkerClass(**spec_worker_kwargs)
 
         if self.spec_algorithm.is_ngram():
             from sglang.srt.speculative.external_corpus_manager import (
@@ -1299,7 +1305,7 @@ class Scheduler(
             )
 
             self.external_corpus_manager = ExternalCorpusManager(
-                self.draft_worker,
+                self.spec_worker,
                 self.ipc_channels.send_to_tokenizer.send_output,
             )
         else:
@@ -1310,13 +1316,13 @@ class Scheduler(
         tic = time.perf_counter()
         allocate_target_memory_pool(
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            spec_worker=self.spec_worker,
         )
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
         resolve_decode_retraction_backend(tp_worker=self.tp_worker)
-        if self.draft_worker is not None:
-            self.draft_worker.init_memory_pool()
+        if self.spec_worker is not None:
+            self.spec_worker.init_memory_pool()
         self.kv_cache_allocation_time = time.perf_counter() - tic
         (
             self.req_to_token_pool,
@@ -1343,7 +1349,7 @@ class Scheduler(
             server_args=self.server_args,
             model_config=self.model_config,
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            draft_worker=self.spec_worker,
             kv_event_lora_names=self.kv_event_lora_names,
         )
         self.is_hybrid_swa = result.is_hybrid_swa
@@ -1363,8 +1369,8 @@ class Scheduler(
             prepare_hicache_staging(
                 tp_worker=self.tp_worker,
                 draft_plan=(
-                    self.draft_worker.hicache_draft_plan
-                    if self.draft_worker is not None
+                    self.spec_worker.hicache_draft_plan
+                    if self.spec_worker is not None
                     else None
                 ),
             )
@@ -1373,23 +1379,23 @@ class Scheduler(
         # Warm up on the forward stream so the allocations stay reusable.
         with device_module.stream(self.forward_stream):
             prewarm_graph_pool_borrow()
-            if self.draft_worker is None:
+            if self.spec_worker is None:
                 model_runner.prewarm_sampling()
             else:
-                self.draft_worker.prewarm_sampling()
+                self.spec_worker.prewarm_sampling()
             if model_runner.token_to_kv_pool.post_capture_active:
                 measure_post_capture_transient(self)
         self.kv_cache_allocation_time += finalize_post_capture_kv(
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            spec_worker=self.spec_worker,
         )
         agree_on_stage_request_capacity(tp_worker=self.tp_worker)
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
         self.tp_worker.init_attention_backends()
-        if self.draft_worker is not None:
-            self.draft_worker.init_attention_backends()
+        if self.spec_worker is not None:
+            self.spec_worker.init_attention_backends()
 
     # Not DynamicGradMode: tensors created under inference mode here could not
     # be written in place by the no_grad disagg event loops.
@@ -1398,14 +1404,10 @@ class Scheduler(
         """Capture cuda graphs for all workers."""
         # Raw NPUGraphs sharing a pool must capture in replay order.
         pool_scope = None
-        if (
-            _is_npu
-            and self.draft_worker is not None
-            and self.spec_algorithm.is_dspark()
-        ):
-            pool_scope = self.draft_worker.target_graph_pool_scope()
+        if _is_npu and self.spec_worker is not None and self.spec_algorithm.is_dspark():
+            pool_scope = self.spec_worker.target_graph_pool_scope()
         if pool_scope is not None:
-            self.draft_worker.init_cuda_graphs()
+            self.spec_worker.init_cuda_graphs()
         with pool_scope or nullcontext():
             self.tp_worker.init_cuda_graphs()
         if model_execution_config(ModelRole.DRAFT) is not None:
@@ -1418,8 +1420,8 @@ class Scheduler(
             refresh_deep_gemm_layout_memory_budget(
                 self.tp_worker.model_runner, only_if_initialized=True
             )
-        if self.draft_worker is not None and pool_scope is None:
-            self.draft_worker.init_cuda_graphs()
+        if self.spec_worker is not None and pool_scope is None:
+            self.spec_worker.init_cuda_graphs()
 
     def release_all_cuda_graphs(self) -> None:
         """Free the graphs init_all_cuda_graphs() captured. Graceful shutdown calls
@@ -1429,8 +1431,8 @@ class Scheduler(
         )
 
         runners = self.tp_worker.cuda_graph_runners()
-        if self.draft_worker is not None:
-            runners += self.draft_worker.cuda_graph_runners()
+        if self.spec_worker is not None:
+            runners += self.spec_worker.cuda_graph_runners()
         released = release_graph_runners(runners=runners)
         if released and get_parallel().tp_rank == 0:
             logger.info(f"Released the captured graphs of {released} graph runners")
@@ -1457,7 +1459,7 @@ class Scheduler(
         self.init_tp_model_worker()
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
-        self.maybe_init_draft_worker()
+        self.maybe_init_spec_worker()
 
         # Prepare KV cache pools for all workers
         # Before KV sizing, whose free-memory reading must exclude the staging.
@@ -1490,14 +1492,6 @@ class Scheduler(
             # Offset joiners already re-joined eagerly in ModelRunner.__init__.
             model_runner.post_capture_elastic_ep_recover()
 
-        # Dispatch the model worker
-        if self.spec_algorithm.is_none() or self.draft_worker is None:
-            # PP+spec: non-last stages have no draft worker; they run the
-            # verify-shaped target forward through the plain tp_worker.
-            self.model_worker = self.tp_worker
-        else:
-            self.model_worker = self.draft_worker
-
         # Get token and memory info from the model worker
         (
             self.max_total_num_tokens,
@@ -1513,6 +1507,7 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        self.num_reserved_tokens = compute_num_reserved_tokens()
         # Must precede resolve_min_free_slots, which sizes its threshold to it.
         if not get_parallel().pp_max_micro_batch_size:
             get_context().override(
@@ -1561,11 +1556,7 @@ class Scheduler(
     def _combined_graph_memory_usage(self) -> dict[str, float]:
         return combine_graph_memory_usage(
             self.tp_worker.graph_memory_usage,
-            (
-                None
-                if self.draft_worker is None
-                else self.draft_worker.graph_memory_usage
-            ),
+            (None if self.spec_worker is None else self.spec_worker.graph_memory_usage),
         )
 
     def emit_graph_memory_usage(self) -> None:
@@ -1864,8 +1855,8 @@ class Scheduler(
             and not get_memory().enable_unified_memory
         )
 
-    def init_new_token_ratio_tracker(self):
-        self.new_token_ratio_tracker = NewTokenRatioTracker.from_config()
+    def init_decode_token_estimator(self):
+        self.decode_token_estimator = DecodeTokenEstimator.from_config()
 
     def feed_watchdog(self) -> None:
         """Tell the watchdogs the scheduler is alive while it waits on the host
@@ -1946,13 +1937,13 @@ class Scheduler(
         draft_token_to_kv_pool = None
         corrector_context = None
         corrector_on_wire = False
-        if self.draft_worker is not None:
+        if self.spec_worker is not None:
             if get_spec().speculative_dflash_draft_kv_ring:
-                draft_kv_ring = self.draft_worker.draft_kv_ring
+                draft_kv_ring = self.spec_worker.draft_kv_ring
             else:
-                draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
-            corrector_context = getattr(self.draft_worker, "corrector_context", None)
-            corrector_on_wire = getattr(self.draft_worker, "has_corrector", False)
+                draft_token_to_kv_pool = self.spec_worker.primary_draft_kv_pool
+            corrector_context = getattr(self.spec_worker, "corrector_context", None)
+            corrector_on_wire = getattr(self.spec_worker, "has_corrector", False)
 
         if self.spec_algorithm.carries_draft_hidden_states():
             # Derive the rank-uniform PD wire schema from config because only the
@@ -2115,9 +2106,9 @@ class Scheduler(
         # Workers without the spec_v2_attn_backends override fall back to
         # target-only so the helper still produces a safe decision (no
         # accidental opt-out for unaudited shapes).
-        if self.draft_worker is not None:
+        if self.spec_worker is not None:
             attn_backends = getattr(
-                self.draft_worker,
+                self.spec_worker,
                 "spec_v2_attn_backends",
                 (self.tp_worker.model_runner.attn_backend,),
             )
@@ -2136,10 +2127,10 @@ class Scheduler(
         if (
             needs_confidence_relay
             and get_schedule().launches_before_result
-            and self.draft_worker is not None
+            and self.spec_worker is not None
         ):
             self._confidence_budget_prepare = (
-                self.draft_worker.get_confidence_budget_prepare()
+                self.spec_worker.get_confidence_budget_prepare()
             )
 
         # If enable async D2H copy when overlap is enabled
@@ -2503,14 +2494,15 @@ class Scheduler(
 
         if self.device == "cpu":
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
-        elif (is_cuda() or _is_hip) and self.schedule_stream is not self.forward_stream:
-            # CUDA/HIP streams come from a fixed round-robin pool. Redraw if this
-            # stream aliases forward_stream, which would eliminate scheduler
-            # overlap. Only CUDA/HIP streams expose a ``cuda_stream`` handle;
-            # other accelerators (e.g. NPU/XPU) skip the alias check.
+        elif (
+            is_cuda() or _is_hip or _is_xpu
+        ) and self.schedule_stream is not self.forward_stream:
+            # CUDA/HIP and XPU streams come from a fixed round-robin pool. Redraw if
+            # this stream aliases forward_stream, which would eliminate scheduler
+            # overlap. Other accelerators skip the alias check.
             if self._gpu_work_on_forward_stream():
                 self.schedule_stream = self.forward_stream
-            elif self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream:
+            elif self.schedule_stream.stream_id == self.forward_stream.stream_id:
                 self.schedule_stream = allocate_distinct_stream(
                     self.device_module, (self.forward_stream,)
                 )
@@ -2535,7 +2527,7 @@ class Scheduler(
         # Clearing matters: a phase that skips the publish then falls back to coarse.
         if not self._war_barrier_enabled:
             return
-        runner = self.model_worker.last_shared_read_runner
+        runner = self.active_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
@@ -2588,6 +2580,11 @@ class Scheduler(
                 self._sched_idled = True
                 self.on_idle()
 
+            # Consume sampling/logprob outputs before capture, even on idle DP ranks.
+            if self.tp_worker.model_runner.live_scale is not None:
+                self.tp_worker.model_runner.live_scale.tick()
+                self._maybe_report_active_ranks()
+
             # Update last_batch
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
@@ -2615,8 +2612,10 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            process_last_batch_early = self.should_process_last_batch_early(
-                self.last_batch
+            last_result_pending = bool(self.inflight_steps)
+            process_last_batch_early = (
+                last_result_pending
+                and self.should_process_last_batch_early(self.last_batch)
             )
             if process_last_batch_early:
                 pop_and_process()
@@ -2647,7 +2646,7 @@ class Scheduler(
 
             # Process the last batch
             if self.last_batch:
-                if not process_last_batch_early:
+                if last_result_pending and not process_last_batch_early:
                     pop_and_process()
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
@@ -2656,7 +2655,21 @@ class Scheduler(
             # Update last_batch
             self.last_batch = batch
 
+            if get_exec().moe.elastic_ep_backend is not None:
+                live_scale = self.tp_worker.model_runner.live_scale
+                if live_scale is not None and live_scale.agreed_target:
+                    # Preparation votes use WORLD too; queue them behind NIXL work.
+                    self.schedule_stream.wait_stream(self.forward_stream)
+                    live_scale.tick(before_admission=self._drain_overlap_results)
+                    self._maybe_report_active_ranks()
+
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _drain_overlap_results(self):
+        while self.inflight_steps:
+            step = self.inflight_steps.popleft()
+            self.process_batch_result(step.batch, step.result)
+        # Keep last_batch for the next tick's prefill merge and filtering.
 
     def should_process_last_batch_early(
         self, last_batch: Optional[ScheduleBatch]
@@ -3250,7 +3263,7 @@ class Scheduler(
     def init_weight_updater(self) -> None:
         self.weight_updater = SchedulerWeightUpdaterManager(
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            spec_worker=self.spec_worker,
             memory_saver_adapter=self.memory_saver_adapter,
             flush_cache=self.flush_cache,
             is_fully_idle=self.is_fully_idle,
@@ -3637,7 +3650,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             pool_stats_observer=self.pool_stats_observer,
             tp_worker=self.tp_worker,
-            draft_worker=self.draft_worker,
+            spec_worker=self.spec_worker,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             spec_algorithm=self.spec_algorithm,
             get_running_batch=lambda: self.running_batch,
@@ -3795,8 +3808,8 @@ class Scheduler(
             decode_offload_manager=self.decode_offload_manager,
             metrics_collector=self.metrics_collector,
             metrics_reporter=self.metrics_reporter,
-            draft_worker=self.draft_worker,
-            model_worker=self.model_worker,
+            tp_worker=self.tp_worker,
+            spec_worker=self.spec_worker,
             logprob_result_processor=SchedulerLogprobResultProcessor(
                 model_config=self.model_config
             ),
@@ -3855,7 +3868,9 @@ class Scheduler(
                 )
             max_new_tokens = min(max_new_tokens, self.max_new_tokens_limit)
 
-        context_max_new_tokens = self.max_req_len - input_len
+        # The frontends leave omitted or defaulted output limits to us.
+        # Apply the same draft reservation to the full prompt, including history.
+        context_max_new_tokens = self.max_req_len - input_len - self.num_reserved_tokens
         max_new_tokens = max(
             0,
             min(
@@ -4412,8 +4427,8 @@ class Scheduler(
             else:
                 error_msg = validate_dflash_request(
                     req,
-                    bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
-                    and self.draft_worker.has_bound_runtime,
+                    bound_runtime=isinstance(self.spec_worker, BaseSpecWorker)
+                    and self.spec_worker.has_bound_runtime,
                 )
                 if error_msg is not None:
                     req.set_finish_with_abort(error_msg)
@@ -4869,9 +4884,9 @@ class Scheduler(
             # Buffer mode host-backups nothing, so match_prefix anchors at
             # root; re-anchor on the deepest device node. The anchor is only
             # read for hash/extra-key context here (never locked), so a device
-            # node serves. Cache mode keeps the is_backuped gate below: its
-            # write-through prefix is contiguous from root, so an unbacked
-            # anchor means a guaranteed storage miss.
+            # node serves. Write-through keeps the is_backuped gate below: its
+            # host prefix is contiguous from root, so an unbacked anchor means
+            # a guaranteed storage miss.
             if (
                 buffer_mode
                 and tree_cache.is_root(last_host_node)
@@ -4882,11 +4897,13 @@ class Scheduler(
             matched_len = req.prefix_len + req.host_hit_length
             req.storage_prefetch_last_match_len = matched_len
 
+            # Write-back keeps a host-only suffix below a device-only anchor, and
+            # another writer (e.g. a P/D decode) may have stored that suffix.
             if (
                 tree_cache.is_backuped(last_host_node)
                 or tree_cache.is_root(last_host_node)
                 or (
-                    buffer_mode
+                    (buffer_mode or tree_cache.is_write_back)
                     and tree_cache.get_last_hash_value(last_host_node) is not None
                 )
             ):
@@ -5449,9 +5466,6 @@ class Scheduler(
             batch.top_logprobs_nums = [r.logprob.top_logprobs_num for r in reqs]
             batch.token_ids_logprobs = [list(r.origin_input_ids) for r in reqs]
 
-        batch.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=batch.device
-        )
         # todo hisparse, maybe other info to contain for the new batch
         return batch
 
@@ -6032,7 +6046,7 @@ class Scheduler(
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
-            self.new_token_ratio_tracker.current,
+            self.decode_token_estimator,
             max_prefill_tokens,
             chunked_prefill_size,
             num_mixed_decode_tokens,
@@ -6406,7 +6420,9 @@ class Scheduler(
         self.sampling_params_pool.admit(new_batch.reqs)
 
         protect_prefill_windows(
-            can_run_list, prefill_aware=self.tp_worker.model_runner.prefill_aware_swa
+            can_run_list,
+            prefill_aware=self.tp_worker.model_runner.prefill_aware_swa,
+            use_prompt_len=_is_npu,
         )
 
         # Record prefill stats for logging after forward.
@@ -6709,14 +6725,14 @@ class Scheduler(
             if self.decode_offload_manager is not None:
                 self.decode_offload_manager.require_no_pending_offload()
             old_available_tokens = self.token_to_kv_pool_allocator.available_size()
-            old_ratio = self.new_token_ratio_tracker.current
+            old_ratio = self.decode_token_estimator.new_token_ratio
             mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
             old_mamba_available = (
                 mamba_allocator.available_size()
                 if mamba_allocator is not None
                 else None
             )
-            retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
+            retracted_reqs, reqs_to_abort = retract_decode(
                 batch=batch, request_retirer=self.request_retirer
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
@@ -6730,7 +6746,7 @@ class Scheduler(
             self.metrics_reporter.record_retractions(
                 retracted_reqs, aborted=reqs_to_abort
             )
-            self.new_token_ratio_tracker.current = new_token_ratio
+            self.decode_token_estimator.on_retract(batch.reqs)
             for req in reqs_to_abort:
                 # retract_decode recorded the reason and freed any member rows.
                 self.request_retirer.abort_retracted(req, reason=req.to_finish)
@@ -6745,14 +6761,15 @@ class Scheduler(
                 msg_details += f", #mamba_num_gained: {mamba_num_gained}"
             if kv_full:
                 msg_details += (
-                    f", #new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
+                    f", #new_token_ratio: {old_ratio:.4f} -> "
+                    f"{self.decode_token_estimator.new_token_ratio:.4f}"
                 )
             logger.warning(msg_prefix + msg_details)
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
         else:
-            self.new_token_ratio_tracker.decay_step()
+            self.decode_token_estimator.on_decode_step()
 
         if batch.batch_size() < initial_bs:
             batch.batch_is_full = False
@@ -6782,16 +6799,12 @@ class Scheduler(
         """Make SB transactional across one forward (overlap and non-overlap).
 
         1. Snapshot SB fields so V2's mid-forward mutations (forward_mode /
-           input_ids / seq_lens / spec_info / ...) can be undone. V1 / non-spec
-           only need sampling_info restored - V1 carries spec_info forward as
-           next-iter draft input.
-        2. Substitute sampling_info with a forward-only copy, so the forward's
-           edits to it do not reach the scheduler's.
-        3. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
+           input_ids / seq_lens / spec_info / ...) can be undone. Non-spec
+           mutates no SB fields during forward (sampling_info is frozen).
+        2. (overlap=True only) Pin (batch, snapshot) into batch_record_buf
            for 2 iters so GPU tensors in the snapshot survive the caching
-           allocator past the forward stream. Must run AFTER the sampling_info
-           swap so the forward-only copy gets pinned. The non-overlap (sync) path
-           runs on a single stream and doesn't allocate batch_record_buf, so it
+           allocator past the forward stream. The non-overlap (sync) path runs
+           on a single stream and doesn't allocate batch_record_buf, so it
            passes overlap=False.
         """
         # 1. snapshot
@@ -6806,13 +6819,8 @@ class Scheduler(
             if snapshot_v2_full
             else None
         )
-        sched_sampling_info = batch.sampling_info
 
-        # 2. sampling_info substitute
-        if sched_sampling_info is not None:
-            batch.sampling_info = sched_sampling_info.copy_for_forward()
-
-        # 3. pin for 2-iter tensor lifetime (overlap path only)
+        # 2. pin for 2-iter tensor lifetime (overlap path only)
         if overlap:
             self.record_batch_in_overlap(batch)
 
@@ -6822,8 +6830,6 @@ class Scheduler(
             if snapshot_v2_full:
                 # Plain dataclass fields (no descriptors, no __setattr__ hook).
                 batch.__dict__.update(sched_snapshot)
-            else:
-                batch.sampling_info = sched_sampling_info
 
     def _record_unified_forward(
         self,
@@ -6853,16 +6859,15 @@ class Scheduler(
         if batch.forward_mode.is_decode():
             if batch.decode_rows is None or not batch.decode_rows.matches(batch):
                 batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
-            rows = batch.decode_rows.sampling_rows.for_another_launch()
-        else:
-            # A beam tail's member rows follow the requests' rows; they take no params.
-            num_reqs = len(batch.reqs)
-            rows = self.sampling_params_pool.gather(
-                batch.req_pool_indices[:num_reqs],
-                batch.req_pool_indices_cpu[:num_reqs],
-            )
-        batch.sampling_info.set_launch_state(
-            batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
+            batch.sampling_info = batch.decode_rows.sampling_info.for_another_launch()
+            return
+        # A beam tail's member rows follow the requests' rows; they take no params.
+        num_reqs = len(batch.reqs)
+        batch.sampling_info = self.sampling_params_pool.gather(
+            batch.reqs,
+            batch.req_pool_indices[:num_reqs],
+            batch.req_pool_indices_cpu[:num_reqs],
+            num_prefill_rows=batch.num_prefill_rows(),
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
@@ -6943,7 +6948,7 @@ class Scheduler(
                             )
 
                         # FIXME: pp is not compatible with overlap
-                        batch_result = self.model_worker.forward_batch_generation(
+                        batch_result = self.active_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
                         if batch.spec_algorithm.is_none() and not batch.is_dllm():
@@ -7039,7 +7044,7 @@ class Scheduler(
                             verify_forward_batch.out_cache_loc
                         )
                     else:
-                        batch_result = self.model_worker.forward_batch_generation(
+                        batch_result = self.active_worker.forward_batch_generation(
                             batch, pp_proxy_tensors=pp_proxy_tensors
                         )
                     batch.input_ids = None
@@ -7052,7 +7057,7 @@ class Scheduler(
                     # future_map relay / on_publish).
                     self.resolve_forward_inputs(batch, self.future_map)
                     with self._forward_isolation(batch, overlap=False):
-                        batch_result = self.model_worker.forward_batch_generation(
+                        batch_result = self.active_worker.forward_batch_generation(
                             batch, pp_proxy_tensors=pp_proxy_tensors
                         )
                     # The isolation restore reverted the worker's in-forward SB edits;
@@ -7097,7 +7102,7 @@ class Scheduler(
                         req.lora_id for req in self._get_all_pp_reqs()
                     }
                 self.resolve_forward_inputs(batch, self.future_map)
-                batch_result = self.model_worker.forward_batch_generation(
+                batch_result = self.active_worker.forward_batch_generation(
                     batch, **kwargs
                 )
                 if batch_result.has_sampled_token_ids:
@@ -7664,7 +7669,7 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
         # reset token ratio
-        self.new_token_ratio_tracker.reset()
+        self.decode_token_estimator.on_idle()
 
         # Fully-idle publish, post-flush so the gauge reflects compacted KV.
         # Forced (immediate) so the busy->idle transition is never delayed.
@@ -7940,8 +7945,8 @@ class Scheduler(
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 
-            if self.draft_worker:
-                self.draft_worker.clear_cache_pool()
+            if self.spec_worker is not None:
+                self.spec_worker.clear_cache_pool()
 
             # Encoder outputs depend on the weights; drop them before empty_cache().
             clear_mm_embedding_cache()
@@ -8224,7 +8229,7 @@ class Scheduler(
             self._publish_paused_state()
             return
 
-        if get_schedule().launches_before_result and self.last_batch:
+        if get_schedule().launches_before_result and self.inflight_steps:
             if (
                 self.disaggregation_mode == DisaggregationMode.PREFILL
                 and (req := self.chunked_req) is not None
