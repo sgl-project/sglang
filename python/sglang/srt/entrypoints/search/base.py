@@ -23,6 +23,8 @@ class SearchClientError(RuntimeError):
 def truncate_error_body(text: str, max_chars: int = MAX_ERROR_BODY_CHARS) -> str:
     if len(text) <= max_chars:
         return text
+    if max_chars <= 3:
+        return text[:max_chars] if max_chars > 0 else ""
     return text[: max_chars - 3].rstrip() + "..."
 
 

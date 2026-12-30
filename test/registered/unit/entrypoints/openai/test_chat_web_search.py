@@ -19,6 +19,7 @@ from sglang.srt.entrypoints.openai.serving_chat import (
     normalize_assistant_tool_call_arguments,
 )
 from sglang.srt.entrypoints.search import web_tools
+from sglang.srt.entrypoints.search.base import truncate_error_body
 from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -119,6 +120,26 @@ class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
                 backend, [("c4", "web_fetch", json.dumps({"url": DOC_URL}))], config
             )
             self.assertEqual(empty.error_code, "url_not_accessible")
+
+    async def test_a_small_text_cap_never_returns_more_than_asked_for(self):
+        """A cap below the ellipsis length must cut from the start, not from the
+        end: Python reads a negative slice end as an offset from the end, so a
+        0-2 char cap used to hand the model nearly the whole text plus "..."."""
+        for cap in (0, 1, 2, 3):
+            with self.subTest(cap=cap):
+                self.assertLessEqual(len(web_tools._truncate("A" * 100, cap)), cap)
+                self.assertLessEqual(len(truncate_error_body("A" * 100, cap)), cap)
+
+        class FixedPage:
+            async def contents(self, urls):
+                return {"results": [{"url": urls[0], "text": "A" * 100}]}
+
+        (execution,) = await web_tools.execute_web_tool_calls(
+            FixedPage(),
+            [("c1", "web_fetch", json.dumps({"url": DOC_URL}))],
+            web_tools.WebToolConfig(max_fetch_chars=0),
+        )
+        self.assertEqual(execution.results[0]["text"], "")
 
     def test_what_the_loop_reports_and_replays_survives_the_next_render(self):
         """A pair of parentheses balanced inside a URL belongs to it: cutting
