@@ -93,6 +93,7 @@ Use `sglang generate --help` and `sglang serve --help` for the full argument lis
 - `--numa-node {N} [N ...]`: NUMA node for each GPU worker, the i-th value for the worker on local GPU i. When unset, each worker binds its CPUs and host memory to its GPU's NUMA node on multi-socket hosts, as srt does (CPUs only without `CAP_SYS_NICE`); set `SGLANG_AUTO_NUMA_BIND=0` to turn that off. Unbound workers on a two-socket host (e.g. GB200/GB300) can drift to the other socket, which slows host-bound steps and makes latency vary run to run.
 - `--performance-mode {manual|auto|speed|memory}` / `--mode`: preset for latency/throughput and memory defaults. `auto` is the default and dispatches residency from selected-GPU headroom and workload type: image DiTs stay resident above the 45 GiB threshold, while video DiT placement remains model-specific. It uses FSDP only for validated DiT-offload replacement paths. `speed` keeps `torch.compile` disabled unless a model-specific deployment config opts in after validation; pass `--enable-torch-compile true` to enable it explicitly. Use `manual` to keep performance-related server args under explicit user control. Explicit offload, FSDP, and parallelism flags take precedence in all modes.
 - `--direct-gpu-weight-loading {true|false}`: opt into direct GPU loading for an unquantized, GPU-resident, TP=1 DiT by materializing its complete checkpoint state dict on GPU. Compatible tensors become parameter storage without another GPU copy, while tensors requiring transforms can still need temporary allocations. It is disabled by default; startup time and peak GPU memory remain model-dependent, so benchmark the target model before deployment. It is incompatible with DiT CPU/layerwise offload and FSDP.
+- `--enable-topology-aware-placement {true|false}` (default `false`): map logical ranks to visible GPUs using NVLink and PCIe topology. The planner prioritizes TP, SP, PP, then CFG. If placements tie on link classes and NVLink widths, it favors faster links for Ulysses over Ring. Use this on a single NVIDIA node without disaggregation or explicit GPU assignments. Single-GPU and pure DP runs skip discovery. Other configurations require NVML. Uniform link priorities preserve GPU order at any GPU count. The search for non-uniform topologies supports up to eight GPUs.
 - `--tp-size {N}`: tensor parallelism size. Depending on the pipeline, it can shard the DiT, one or more encoders, or both.
 - `--pp-size {N}`: pipeline-parallel stages for the DiT. Each stage builds and loads a contiguous share of the DiT blocks; see [Pipeline parallelism](/docs/sglang-diffusion/parallelism#pipeline-parallelism) for supported models and limits.
 - `--sp-degree {N}`: sequence parallelism size
@@ -128,11 +129,34 @@ Use `sglang generate --help` and `sglang serve --help` for the full argument lis
 - `--pe-server-url {HTTPADDRESS}`: url of SGLang server hosting the PE model (e.g., for ERNIE-Image). See [Models with Prompt Enhancement](/docs/sglang-diffusion/models_with_pe).
 - `--prompt-enhancer-config {JSON_FILE}`: configure an independent SRT LLM/VLM for opt-in HTTP prompt rewriting. Requests use `enhance_prompt=true`; no enhancer runs by default. See [Prompt enhancement](/docs/sglang-diffusion/models_with_pe).
 
-Keep internal scheduler ports on a trusted network: they use Python pickle,
-not an authenticated public API. On a monolithic scheduler, malformed payloads
-in valid request envelopes receive an error without discarding other requests
-received in the same poll.
-This isolation does not make untrusted pickle safe or recover from GPU failures.
+Keep internal scheduler ports on a trusted network. The scheduler accepts
+versioned MessagePack messages without peer authentication. Drain pending work
+and upgrade the frontend, scheduler, and workers together. Old pickle messages
+are rejected. A monolithic scheduler returns a per-request error for a malformed
+payload in a valid envelope and continues processing other requests in that poll.
+
+For `/update_weights_from_tensor`, encode each rank's named tensors with
+`encode_named_tensors(named_tensors, output_str=True)` from
+`sglang.multimodal_gen.runtime.post_training.weight_wire`. Pass the resulting
+base64 strings in the `serialized_named_tensors` JSON array. Use one entry for
+weights shared within a single replica (`dp_size=1`), or call the encoder
+separately for each GPU (passing `payload_gpu_uuids` when `dp_size > 1`).
+
+On the same host, CUDA weights use PyTorch CUDA IPC. Only the handle and tensor
+metadata travel in MessagePack, and shared replica broadcasts stream one tensor
+at a time to bound extra GPU memory to the largest tensor. Keep the producer
+process alive and the weights unchanged until the authenticated update returns.
+Encode a fresh payload for each update, including retries. A single CUDA IPC
+payload cannot be shared across `dp_size > 1` replicas; supply one payload per
+GPU or pass `use_cuda_ipc=False`. If a request fails before any worker opens a
+handle (for example, an HTTP 400 response with `cuda_ipc_handles_opened: false`
+or a client send failure), call `release_unopened_cuda_weights(payload)` from
+`sglang.multimodal_gen.runtime.post_training.weight_wire` on the producer so
+unconsumed IPC references do not keep allocations pinned. See [PyTorch CUDA tensor sharing](https://docs.pytorch.org/docs/stable/multiprocessing.html#sharing-cuda-tensors).
+
+For remote workers or environments without CUDA IPC, pass `use_cuda_ipc=False`.
+This sends the tensor bytes inline and incurs a host copy and base64 expansion.
+CPU weights always travel inline.
 
 ### Disaggregated serving
 

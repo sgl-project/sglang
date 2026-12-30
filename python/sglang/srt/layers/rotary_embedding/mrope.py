@@ -115,7 +115,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         assert len(section) == 3 and sum(section) == num_pairs, (
             f"mrope_section {section} must be three axes summing to {num_pairs}"
         )
-        if self.mrope_interleaved_glm:
+        if self.mrope_interleaved and self.mrope_interleaved_glm:
             axes = []
             spent = [0, 0, 0]
             for lane in range(num_pairs):
@@ -265,8 +265,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
         if (
-            _is_hip
-            and self.mrope_section
+            self.mrope_section
             and fused_set_kv_buffer_arg is None
             and positions.is_contiguous()
             and query.ndim == 2
@@ -286,6 +285,8 @@ class MRotaryEmbedding(RotaryEmbedding):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
         self._match_cos_sin_cache_dtype(query)
+        if self.axis_map is not None and self.axis_map.device != query.device:
+            self.axis_map = self.axis_map.to(query.device)
         triton_mrope_fused(
             query,
             key,
@@ -297,7 +298,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.mrope_interleaved,
             self.mrope_interleaved_glm,
             self.is_neox_style,
-            self._legacy_axis_map,
+            self.axis_map,
         )
         return query, key
 

@@ -30,10 +30,11 @@ def _rank_pairs(args: "ServerArgs") -> dict[str, list[tuple[int, int]]]:
         args.tp_size,
         args.sp_degree,
         args.pp_size,
-        args.cfg_parallel_degree,
+        args.cfg_parallel_degree or 1,
         args.dp_size,
     )
     pairs = {}
+    ulysses = []
     for axis in ranks.order.split("-"):
         if axis == "dp" or ranks.name_to_size[axis] == 1:
             continue  # Independent replicas exchange no activations.
@@ -45,7 +46,7 @@ def _rank_pairs(args: "ServerArgs") -> dict[str, list[tuple[int, int]]]:
                 # Ulysses exchanges within rows, Ring along strided columns.
                 u = args.ulysses_degree
                 for start in range(0, len(group), u):
-                    edges.extend(combinations(group[start : start + u], 2))
+                    ulysses.extend(combinations(group[start : start + u], 2))
                 for lane in range(u):
                     ring = group[lane::u]
                     edges.extend(pairwise(ring))
@@ -54,6 +55,9 @@ def _rank_pairs(args: "ServerArgs") -> dict[str, list[tuple[int, int]]]:
             else:
                 edges.extend(combinations(group, 2))
         pairs[axis] = edges
+    if ulysses:
+        pairs["sp"].extend(ulysses)
+        pairs["ulysses"] = ulysses
     return pairs
 
 
@@ -81,6 +85,7 @@ def plan_gpu_placement(server_args: "ServerArgs") -> tuple[int, ...]:
         )
 
     pairs = _rank_pairs(server_args)
+    ulysses = pairs.pop("ulysses", ())
 
     def priority(order):
         # Compare each axis worst link first. Only break ties by NVLink
@@ -91,6 +96,13 @@ def plan_gpu_placement(server_args: "ServerArgs") -> tuple[int, ...]:
             for tier, width in group:
                 tiers.append(tier)
                 widths.append(width)
+        # Ring can overlap KV transfers with attention, so favor Ulysses on ties.
+        if ulysses:
+            return (
+                tiers,
+                widths,
+                sorted((links[order[i], order[j]] for i, j in ulysses), reverse=True),
+            )
         return tiers, widths
 
     # permutations yields the original order first, so min preserves it on ties.
