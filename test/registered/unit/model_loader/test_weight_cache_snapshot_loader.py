@@ -2009,10 +2009,14 @@ class TestWeightSnapshotLoader(CustomTestCase):
             spec, model_class="sglang.srt.models.qwen3.Qwen3ForCausalLM"
         )
         self.assertIsNone(config.snapshot_support(qwen3))
+        moe = msgspec.structs.replace(
+            qwen3,
+            model_class="sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM",
+            ep_size=2,
+        )
+        self.assertIsNone(config.snapshot_support(moe))
         for unverified in (
-            msgspec.structs.replace(
-                qwen3, model_class="sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM"
-            ),
+            msgspec.structs.replace(moe, enable_eplb=True),
             msgspec.structs.replace(qwen3, quant_method="fp8"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),

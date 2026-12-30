@@ -319,7 +319,8 @@ _SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
 # support record: a model may write its weights during inference, or hold state
 # that a snapshot does not carry.
 _QWEN3 = "sglang.srt.models.qwen3.Qwen3ForCausalLM"
-_SNAPSHOT_MODEL_CLASSES = frozenset({_QWEN3})
+_QWEN3_MOE = "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM"
+_SNAPSHOT_MODEL_CLASSES = frozenset({_QWEN3, _QWEN3_MOE})
 
 # Formats an owner may publish from: DefaultModelLoader reading the checkpoint
 # files that LoadSpec.checkpoint_id and weight_files name, unchanged. Every other
@@ -416,17 +417,34 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
 def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
     """Restrict local VMM publications and readers to the verified layout."""
     if not (
-        spec.model_class == _QWEN3
+        spec.model_class in (_QWEN3, _QWEN3_MOE)
         and current_platform.is_cuda()
-        and spec.dtype == "torch.bfloat16"
-        and spec.pp_size
-        == spec.dp_size
-        == spec.ep_size
-        == spec.attn_cp_size
-        == spec.attn_dcp_size
-        == 1
+        and spec.dtype in ("torch.bfloat16", "torch.float16")
+        and spec.pp_size == spec.dp_size == spec.attn_cp_size == spec.attn_dcp_size == 1
     ):
-        return "Local VMM snapshots require dense CUDA BF16 Qwen3 with TP only"
+        return (
+            "Local VMM snapshots require CUDA BF16 or FP16 Qwen3 with TP or static EP"
+        )
+    if spec.model_class == _QWEN3 and spec.ep_size != 1:
+        return "Dense Qwen3 snapshots require TP only"
+    if spec.model_class == _QWEN3_MOE:
+        if (
+            spec.moe_a2a_backend != "none"
+            or spec.moe_dp_size != 1
+            or spec.attn_dp_size != 1
+        ):
+            return "Qwen3 MoE snapshots require the standard TP/EP dispatcher"
+        if spec.moe_runner_backend == "flashinfer_trtllm":
+            # The fused router consumes one logit per physical expert and
+            # cannot remap logical IDs to a different placement.
+            if (
+                spec.dtype != "torch.bfloat16"
+                or spec.ep_num_redundant_experts
+                or spec.init_expert_location not in (None, "trivial")
+            ):
+                return "FlashInfer TRT-LLM MoE snapshots require BF16 and trivial placement"
+        elif spec.moe_runner_backend not in ("auto", "triton"):
+            return "Unsupported Qwen3 MoE snapshot runner"
     return snapshot_support(spec)
 
 

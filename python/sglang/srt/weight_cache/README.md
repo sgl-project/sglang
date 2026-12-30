@@ -175,7 +175,8 @@ directly.
 
 ## Final-state validation (Part E1, draft)
 
-Only unquantized `Qwen3ForCausalLM` targets are eligible for snapshots.
+Snapshot support covers unquantized `Qwen3ForCausalLM` and
+`Qwen3MoeForCausalLM` targets.
 Legacy ModelOpt requests and other model classes load raw. Before enabling
 another model, exercise its checkpoint loader and post-processing, then
 check export, installation on meta, and validation against the raw model.
@@ -411,9 +412,21 @@ lack a load-diff and attestation and cannot be written back as snapshots.
 
 ### Local VMM snapshots
 
-With `--weight-cache-transport vmm_fd`, the daemon uses the snapshot path for
-unquantized CUDA BF16 `Qwen3ForCausalLM` with tensor parallelism and an eligible
-checkpoint format. The daemon default (`auto`) still selects `torch_ipc`.
+With `--weight-cache-transport vmm_fd`, the daemon can publish unquantized
+CUDA BF16 and FP16 Qwen3 snapshots from eligible checkpoints. Dense Qwen3
+supports TP. Qwen3 MoE also supports fixed expert placement with EP and
+static replicas. Use the standard dispatcher (`--moe-a2a-backend none`)
+and the Triton runner. FlashInfer TRT-LLM also supports BF16 with trivial
+expert placement and no replicas. For redundant or remapped experts, set
+`--moe-runner-backend triton` on both sides. PP, DP and attention CP are
+outside this path.
+
+For example, to use TP2/EP2, pass `--tp-size 2 --ep-size 2` to both the
+daemon and the engine for `Qwen/Qwen3-30B-A3B`. Both sides must agree on
+the initial expert placement. EPLB remains unsupported because rebalancing
+would rewrite shared expert weights.
+
+The daemon default (`auto`) still selects `torch_ipc`.
 Torch IPC, HIP VMM and other supported layouts retain named-tensor IPC.
 Protocol v2 distinguishes the two formats independently of the transport.
 An older client cannot consume a snapshot publication. Use a matching
@@ -444,5 +457,5 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tp-size 2 \
 ```
 
 Check that every rank logs `Loaded model via IPC using VMM snapshot` with the
-same version. The registered dense Qwen3 VMM tests compare greedy completions
+same version. The registered dense and MoE VMM tests compare greedy completions
 with torch IPC and repeat them after daemon exit. TP2 also checks a disk load.
