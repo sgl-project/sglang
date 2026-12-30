@@ -1533,12 +1533,10 @@ def get_pp_stage_load_group() -> LoadGroup:
     return parallel.tp_group if parallel.pp_size > 1 else _DEFAULT_LOAD_GROUP
 
 
-def instanttensor_weights_iterator(
-    hf_weights_files: List[str],
-    extra_config: Optional[dict] = None,
-    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
-) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over Safetensors weights with InstantTensor."""
+def prepare_instanttensor_load(
+    hf_weights_files: Iterable[str], extra_config: Optional[dict] = None
+):
+    """Validate local prerequisites before entering an InstantTensor communicator."""
     if current_platform.device_type != "cuda":
         raise ValueError(
             "InstantTensor requires a CUDA-compatible device (including CUDA and ROCm); "
@@ -1576,6 +1574,17 @@ def instanttensor_weights_iterator(
                 f"Invalid InstantTensor backend {backend!r}; expected names from {sorted(available)}"
             )
         kwargs["backend"] = [available[name] for name in names]
+
+    return instanttensor, kwargs
+
+
+def instanttensor_weights_iterator(
+    hf_weights_files: List[str],
+    extra_config: Optional[dict] = None,
+    load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Iterate over Safetensors weights with InstantTensor."""
+    instanttensor, kwargs = prepare_instanttensor_load(hf_weights_files, extra_config)
 
     distributed = torch.distributed.is_initialized()
     if load_group is _DEFAULT_LOAD_GROUP:
@@ -1654,42 +1663,24 @@ def _instanttensor_tensors(
             del item
 
 
-def fastsafetensors_weights_iterator(
-    hf_weights_files: List[str],
-    enable_gds: bool = True,
-    drop_cache_after_load: bool = False,
-) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """
-    Iterate over the weights in the model safetensor files
-    using fastsafetensor library to accelerate loading via GPU Direct Storage (if available).
-    """
+def prepare_fastsafetensors_load(
+    hf_weights_files: Iterable[str] = (),
+) -> tuple[torch.device, bool]:
+    """Check local prerequisites without entering loader communication."""
+    unsupported_files = [f for f in hf_weights_files if not f.endswith(".safetensors")]
+    if unsupported_files:
+        raise ValueError(
+            "FastSafetensors only supports .safetensors checkpoints; "
+            f"unsupported files: {unsupported_files}"
+        )
     if SafeTensorsFileLoader is None:
         raise ImportError(
             "Please install fastsafetensors via `pip install fastsafetensors`"
         )
 
-    if torch.distributed.is_initialized():
-        pg = torch.distributed.group.WORLD
-    else:
-        pg = SingleGroup()
-
-    try:
-        rank = pg.rank()
-    except Exception:
-        rank = 0
-
     # The group rank is global; on multi-node TP it exceeds the local GPU count.
     # ModelRunner has already set this process's device (its gpu_id).
     device = torch.device("cuda", torch.cuda.current_device())
-
-    weight_files_sub_lists = [
-        hf_weights_files[i : i + pg.size()]
-        for i in range(0, len(hf_weights_files), pg.size())
-    ]
-
-    _BAR_FORMAT = (
-        "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
-    )
 
     import importlib.metadata
 
@@ -1701,6 +1692,43 @@ def fastsafetensors_weights_iterator(
         ) >= Version("0.5.0")
     except importlib.metadata.PackageNotFoundError:
         fb_close_safe = True
+
+    return device, fb_close_safe
+
+
+def get_fastsafetensors_load_group():
+    """The native loader process group, or None for an uninitialized singleton."""
+    return torch.distributed.group.WORLD if torch.distributed.is_initialized() else None
+
+
+def fastsafetensors_weights_iterator(
+    hf_weights_files: List[str],
+    enable_gds: bool = True,
+    drop_cache_after_load: bool = False,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """
+    Iterate over the weights in the model safetensor files
+    using fastsafetensor library to accelerate loading via GPU Direct Storage (if available).
+    """
+    device, fb_close_safe = prepare_fastsafetensors_load(hf_weights_files)
+
+    pg = get_fastsafetensors_load_group()
+    if pg is None:
+        pg = SingleGroup()
+
+    try:
+        rank = pg.rank()
+    except Exception:
+        rank = 0
+
+    weight_files_sub_lists = [
+        hf_weights_files[i : i + pg.size()]
+        for i in range(0, len(hf_weights_files), pg.size())
+    ]
+
+    _BAR_FORMAT = (
+        "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
+    )
 
     for f_list in tqdm(
         weight_files_sub_lists,
