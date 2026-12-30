@@ -101,13 +101,23 @@ class TestGemm(CustomTestCase):
             out = torch.ops.sgl_kernel.fused_linear_sigmoid_mul(
                 mat1, packed_mat2, bias, True, mat_mul
             )
+            atol = rtol = precision[ref.dtype]
+            torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
         else:
-            ref = ref.to(dtype)
-            out = torch.ops.sgl_kernel.weight_packed_linear(
-                mat1, packed_mat2, bias, True
-            )
-        atol = rtol = precision[ref.dtype]
-        torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+            for out_dtype in (
+                (None, torch.float32) if dtype == torch.bfloat16 else (None,)
+            ):
+                expected_dtype = out_dtype if out_dtype is not None else dtype
+                out = torch.ops.sgl_kernel.weight_packed_linear(
+                    mat1, packed_mat2, bias, True, out_dtype
+                )
+                self.assertEqual(out.dtype, expected_dtype)
+                atol = rtol = (
+                    1e-2 if expected_dtype == torch.float32 else precision[dtype]
+                )
+                torch.testing.assert_close(
+                    ref.to(expected_dtype), out, atol=atol, rtol=rtol
+                )
 
     @parametrize(
         M=[1, 3, 16, 64, 256],
@@ -127,6 +137,19 @@ class TestGemm(CustomTestCase):
         self.assertEqual(out.dtype, torch.float32)
         tol = 1e-3 if (dtype == torch.bfloat16 and M >= 64 and K % 32 == 0) else 1e-4
         torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+
+    @parametrize(has_bias=[False, True])
+    def test_linear_bf16_fp32_cpu_amx_splitk(self, has_bias):
+        M, N, K = 64, 128, 2560
+        mat1 = torch.randn(M, K, dtype=torch.bfloat16) * 0.25
+        mat2 = torch.randn(N, K, dtype=torch.float32) * 0.25
+        bias = torch.randn(N, dtype=torch.float32) * 0.1 if has_bias else None
+
+        ref = torch.nn.functional.linear(mat1.float(), mat2, bias)
+        out = torch.ops.sgl_kernel.linear_bf16_fp32_cpu(mat1, mat2, bias)
+
+        self.assertEqual(out.dtype, torch.float32)
+        torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
 
     @parametrize(M=[2, 128], N=[32 * 12], K=[32 * 17], has_bias=[False, True])
     def test_int8_gemm(self, M, N, K, has_bias):

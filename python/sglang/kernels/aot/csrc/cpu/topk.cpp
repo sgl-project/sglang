@@ -835,8 +835,7 @@ std::tuple<at::Tensor, at::Tensor> grouped_topk_cpu(
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(gating_output);
   CHECK_DIM(2, gating_output);
 
-  const auto st = hidden_states.scalar_type();
-  CHECK_EQ(gating_output.scalar_type(), st);
+  const auto st = gating_output.scalar_type();
 
   int64_t num_tokens = hidden_states.size(0);
   int64_t num_experts = gating_output.size(1);
@@ -853,7 +852,7 @@ std::tuple<at::Tensor, at::Tensor> grouped_topk_cpu(
     return std::make_tuple(topk_weights, topk_ids);
   }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "grouped_topk_kernel", [&] {
+  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, st, "grouped_topk_kernel", [&] {
     DISPATCH_STACK_SIZE(num_experts, kMaxStackE, [&] {
       grouped_topk_kernel_impl<scalar_t, kMaxStackE>(
           topk_weights.data_ptr<float>(),
