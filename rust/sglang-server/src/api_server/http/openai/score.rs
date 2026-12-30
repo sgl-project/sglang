@@ -251,6 +251,10 @@ pub(crate) async fn score_request(
     received: impl Fn() -> ReceivedAs,
     request: &api::OpenAiScoreRequest,
 ) -> Result<Scored, (StatusCode, String)> {
+    let temperature = request.temperature.unwrap_or(1.0);
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(bad("temperature must be a positive finite number"));
+    }
     let Some((prompts, labels)) = prompts_and_labels(request, server_args.model_config.vocab_size)?
     else {
         return Ok(Scored {
@@ -259,10 +263,6 @@ pub(crate) async fn score_request(
             prompt_tokens: 0,
         });
     };
-    let temperature = request.temperature.unwrap_or(1.0);
-    if !temperature.is_finite() || temperature <= 0.0 {
-        return Err(bad("temperature must be a positive finite number"));
-    }
     let rids = match request.rid.as_deref() {
         Some(rid) => expand_base_rid(rid, prompts.len())?
             .into_iter()
@@ -578,6 +578,10 @@ mod tests {
             (
                 r#"{"query": "Q", "items": ["a"], "label_token_ids": [1], "return_pooled_hidden_states": true}"#,
                 "CausalLM",
+            ),
+            (
+                r#"{"query": "Q", "items": "", "label_token_ids": [5], "temperature": 0}"#,
+                "temperature",
             ),
         ] {
             let response = app
