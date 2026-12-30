@@ -40,6 +40,7 @@ checkpoint loading and weight transfer are unaffected.
 
 from __future__ import annotations
 
+from functools import partial
 from types import MethodType
 
 import torch
@@ -422,7 +423,28 @@ def _residual_up_block_forward(
     return _UPSAMPLE_BIAS_FUSION.accept_or_fallback(fused, reference, logger=logger)
 
 
-def _decoder_layout_forward(self, x, *args, **kwargs):
+def _residual_down_block_forward(self, x, feat_cache=None, feat_idx=None):
+    """Preserve channels_last_3d across ``AvgDown3D`` shortcut add on CUDA fast path."""
+    x_copy = x
+    for resnet in self.resnets:
+        x = resnet(x, feat_cache=feat_cache, feat_idx=feat_idx)
+    if self.downsampler is not None:
+        x = self.downsampler(x, feat_cache=feat_cache, feat_idx=feat_idx)
+    shortcut = self.avg_shortcut(x_copy)
+    if (
+        self._sgl_gate.enabled
+        and x.is_cuda
+        and x.dim() == 5
+        and not torch.compiler.is_compiling()
+    ):
+        if not x.is_contiguous(memory_format=torch.channels_last_3d):
+            x = x.contiguous(memory_format=torch.channels_last_3d)
+        if not shortcut.is_contiguous(memory_format=torch.channels_last_3d):
+            shortcut = shortcut.contiguous(memory_format=torch.channels_last_3d)
+    return x + shortcut
+
+
+def _ensure_branch_layout(self) -> bool:
     want_channels_last = self._sgl_gate.enabled
     if want_channels_last != self._sgl_channels_last:
         # Layout swaps permute parameter memory only; flipping back restores the
@@ -433,6 +455,11 @@ def _decoder_layout_forward(self, x, *args, **kwargs):
             )
         )
         self._sgl_channels_last = want_channels_last
+    return want_channels_last
+
+
+def _decoder_layout_forward(self, x, *args, **kwargs):
+    want_channels_last = _ensure_branch_layout(self)
     if want_channels_last and x.dim() == 5:
         x = x.contiguous(memory_format=torch.channels_last_3d)
     return type(self).forward(self, x, *args, **kwargs)
@@ -506,13 +533,15 @@ def _replace_children(root: nn.Module, child_cls: type, make) -> int:
 
 
 def maybe_optimize_qwen_image21_vae(vae: nn.Module) -> nn.Module:
-    """Install the Qwen-Image 2.1 decoder fast paths; other VAEs pass through."""
+    """Install the Qwen-Image 2.1 decoder & encoder fast paths; other VAEs pass through."""
     from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21 import (
         AutoencoderKLQwenImage21,
         QwenImage21CausalConv3d,
         QwenImage21Decoder3d,
+        QwenImage21Encoder3d,
         QwenImage21Resample,
         QwenImage21ResidualBlock,
+        QwenImage21ResidualDownBlock,
         QwenImage21ResidualUpBlock,
         QwenImage21RMS_norm,
         QwenImage21Upsample,
@@ -522,42 +551,94 @@ def maybe_optimize_qwen_image21_vae(vae: nn.Module) -> nn.Module:
         return vae
     if not current_platform.is_cuda() or current_platform.is_rocm():
         return vae
-    decoder = vae.decoder if vae.config.load_decoder else None
-    if type(decoder) is not QwenImage21Decoder3d or vae.spatial_parallel:
+    if getattr(vae, "_sgl_cuda_opt_installed", False):
         return vae
+    decoder = vae.decoder if vae.config.load_decoder else None
+    encoder = vae.encoder if vae.config.load_encoder else None
+    opt_dec = type(decoder) is QwenImage21Decoder3d and not vae.spatial_parallel
+    opt_enc = type(encoder) is QwenImage21Encoder3d
+    if not opt_dec and not opt_enc:
+        return vae
+
     gate = VaeFastPathGate()
-    n_norm = _install_norm_silu(
-        decoder, gate, QwenImage21ResidualBlock, QwenImage21RMS_norm
-    )
-    n_conv = _replace_children(decoder, QwenImage21CausalConv3d, FoldedPadConv2d)
-    for module in decoder.modules():
-        if type(module) is QwenImage21ResidualBlock:
-            module.forward = MethodType(_residual_block_forward, module)
-    if type(vae.post_quant_conv) is QwenImage21CausalConv3d:
-        vae.post_quant_conv = FoldedPadConv2d(vae.post_quant_conv)
-        n_conv += 1
-    n_up = _replace_children(
-        decoder, QwenImage21Upsample, lambda up: ChannelsLastNearestUpsample(up, gate)
-    )
-    n_fold = 0
-    for module in decoder.modules():
-        if type(module) is QwenImage21Resample and _foldable_resample(
-            module, QwenImage21Upsample
-        ):
-            module.resample = FusedUpsample2xConv(module.resample, gate)
-            n_fold += 1
-    for module in decoder.modules():
-        if type(module) is QwenImage21ResidualUpBlock:
-            module.forward = MethodType(_residual_up_block_forward, module)
-    decoder._sgl_gate = gate
-    decoder._sgl_channels_last = False
-    decoder.forward = MethodType(_decoder_layout_forward, decoder)
+    n_norm = n_conv = n_up = n_fold = 0
+
+    if opt_dec:
+        n_norm += _install_norm_silu(
+            decoder, gate, QwenImage21ResidualBlock, QwenImage21RMS_norm
+        )
+        n_conv += _replace_children(decoder, QwenImage21CausalConv3d, FoldedPadConv2d)
+        for module in decoder.modules():
+            if type(module) is QwenImage21ResidualBlock:
+                module.forward = MethodType(_residual_block_forward, module)
+        if type(vae.post_quant_conv) is QwenImage21CausalConv3d:
+            vae.post_quant_conv = FoldedPadConv2d(vae.post_quant_conv)
+            n_conv += 1
+        n_up += _replace_children(
+            decoder,
+            QwenImage21Upsample,
+            lambda up: ChannelsLastNearestUpsample(up, gate),
+        )
+        for module in decoder.modules():
+            if type(module) is QwenImage21Resample and _foldable_resample(
+                module, QwenImage21Upsample
+            ):
+                module.resample = FusedUpsample2xConv(module.resample, gate)
+                n_fold += 1
+        for module in decoder.modules():
+            if type(module) is QwenImage21ResidualUpBlock:
+                module.forward = MethodType(_residual_up_block_forward, module)
+        decoder._sgl_gate = gate
+        decoder._sgl_channels_last = False
+        decoder._sgl_ensure_layout = MethodType(_ensure_branch_layout, decoder)
+        decoder.forward = MethodType(_decoder_layout_forward, decoder)
+
+    if opt_enc:
+        n_norm += _install_norm_silu(
+            encoder, gate, QwenImage21ResidualBlock, QwenImage21RMS_norm
+        )
+        n_conv += _replace_children(encoder, QwenImage21CausalConv3d, FoldedPadConv2d)
+        for module in encoder.modules():
+            if type(module) is QwenImage21ResidualBlock:
+                module.forward = MethodType(_residual_block_forward, module)
+            elif type(module) is QwenImage21ResidualDownBlock:
+                module._sgl_gate = gate
+                module.forward = MethodType(_residual_down_block_forward, module)
+        if type(vae.quant_conv) is QwenImage21CausalConv3d:
+            vae.quant_conv = FoldedPadConv2d(vae.quant_conv)
+            n_conv += 1
+        encoder._sgl_gate = gate
+        encoder._sgl_channels_last = False
+        encoder._sgl_ensure_layout = MethodType(_ensure_branch_layout, encoder)
+        encoder.forward = MethodType(_decoder_layout_forward, encoder)
+
+    vae._sgl_cuda_opt_installed = True
     register_vae_fast_path_gate(vae, gate)
-    _build_first_decode_jit_modules(decoder, QwenImage21ResidualBlock)
+    builders = []
+    if opt_dec:
+        builders.extend(_first_decode_jit_builders(decoder, QwenImage21ResidualBlock))
+    if opt_enc:
+        builders.extend(_first_decode_jit_builders(encoder, QwenImage21ResidualBlock))
+    if builders:
+        seen = set()
+        deduped = []
+        for b in builders:
+            key = (
+                (b.func, b.args, tuple(sorted((b.keywords or {}).items())))
+                if isinstance(b, partial)
+                else b
+            )
+            if key not in seen:
+                seen.add(key)
+                deduped.append(b)
+        try:
+            parallel_compile(deduped)
+        except Exception as e:
+            logger.debug("Qwen-Image 2.1 VAE: JIT prebuild failed: %s", e)
     logger.info(
         "Qwen-Image 2.1 VAE: %d fused RMSNorm+SiLU sites, %d convs with folded padding, "
         "%d channels_last upsamplers, %d folded upsample+conv pairs "
-        "(channels_last decode and the fold at quality lossless/high).",
+        "(channels_last decode/encode and the fold at quality lossless/high).",
         n_norm,
         n_conv,
         n_up,

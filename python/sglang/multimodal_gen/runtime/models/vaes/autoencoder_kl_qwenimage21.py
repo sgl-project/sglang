@@ -712,7 +712,13 @@ class AutoencoderKLQwenImage21(ParallelTiledVAE):
             plan.append(tuple(previous))
         return list(reversed(plan))
 
-    def _context_prefix(self, source, window, *, encode):
+    @staticmethod
+    def _tile_contiguous(x: torch.Tensor, *, channels_last: bool) -> torch.Tensor:
+        if channels_last and x.dim() == 5:
+            return x.contiguous(memory_format=torch.channels_last_3d)
+        return x.contiguous()
+
+    def _context_prefix(self, source, window, *, encode, channels_last=False):
         branch = self.encoder if encode else self.decoder
         stages = [(branch.conv_in, 1, 1)]
         if encode:
@@ -733,7 +739,9 @@ class AutoencoderKLQwenImage21(ParallelTiledVAE):
                 for (a, b), n in zip(plan[0], source.shape[-2:])
             )
         (top, bottom), (left, right) = plan[0]
-        x = source[..., top:bottom, left:right]
+        x = self._tile_contiguous(
+            source[..., top:bottom, left:right], channels_last=channels_last
+        )
         if not encode:
             x = self.post_quant_conv(x)
         for index, (block, _, scale) in enumerate(stages):
@@ -742,11 +750,16 @@ class AutoencoderKLQwenImage21(ParallelTiledVAE):
             if scale == -2:
                 top, left = top // 2, left // 2
             (a, b), (c, d) = plan[index + 1]
-            x = x[..., a - top : b - top, c - left : d - left].contiguous()
+            x = self._tile_contiguous(
+                x[..., a - top : b - top, c - left : d - left],
+                channels_last=channels_last,
+            )
         return x
 
     def _context_tiled(self, source, *, encode):
         branch = self.encoder if encode else self.decoder
+        ensure_layout = getattr(branch, "_sgl_ensure_layout", None)
+        channels_last = bool(ensure_layout()) if ensure_layout is not None else False
         ratio = self.spatial_compression_ratio
         shape = tuple(n // ratio if encode else n for n in source.shape[-2:])
         _, _, step_h, step_w = self._spatial_tile_geometry()
@@ -762,7 +775,10 @@ class AutoencoderKLQwenImage21(ParallelTiledVAE):
         context = None
         for (top, bottom), (left, right) in cores:
             tile = self._context_prefix(
-                source, ((top, bottom), (left, right)), encode=encode
+                source,
+                ((top, bottom), (left, right)),
+                encode=encode,
+                channels_last=channels_last,
             )
             if context is None:
                 context = tile.new_empty((*tile.shape[:-2], *shape))
@@ -782,7 +798,9 @@ class AutoencoderKLQwenImage21(ParallelTiledVAE):
             target = tuple((a * output_scale, b * output_scale) for a, b in core)
             plan = self._context_plan(target, stages, shape)
             (top, bottom), (left, right) = plan[0]
-            x = context[..., top:bottom, left:right].contiguous()
+            x = self._tile_contiguous(
+                context[..., top:bottom, left:right], channels_last=channels_last
+            )
             # Resume the original core grid after the attention barrier. Include
             # the complete suffix halo, then discard dead halo at each stage.
             for index, (block, _, scale) in enumerate(stages):
@@ -794,11 +812,14 @@ class AutoencoderKLQwenImage21(ParallelTiledVAE):
                     x = block(x)
                 (top, _), (left, _) = plan[index]
                 (a, b), (c, d) = plan[index + 1]
-                x = x[
-                    ...,
-                    a - top * scale : b - top * scale,
-                    c - left * scale : d - left * scale,
-                ].contiguous()
+                x = self._tile_contiguous(
+                    x[
+                        ...,
+                        a - top * scale : b - top * scale,
+                        c - left * scale : d - left * scale,
+                    ],
+                    channels_last=channels_last,
+                )
             if encode:
                 x = self.quant_conv(x)
             if output is None:
