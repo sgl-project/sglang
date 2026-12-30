@@ -38,12 +38,16 @@ layout should compare the loaded bytes with those of ``load_weights``. TP slices
 ownership and storage formats stay with the parameters' own loaders. What a model derives,
 packs or binds after loading stays with its post-load hooks.
 
-The way from a layout to the weights:
+The way from a layout to the weights, one module for each step:
 
-- ``layout``: what a model file states, and ``LayoutTable``, the same for one model. It
-  finds the source of every parameter.
-- ``sources``, ``experts``: what each source reads, and the ``LoadStep`` objects it makes.
-- ``plan``: runs all steps of a rank on the file headers first, then on the weights.
+- ``layout``: what a model file states.
+- ``sources``, ``experts``: what an entry can be. Each kind makes its own load steps.
+- ``steps``: a load step, which is one call of a parameter's own loader, and the checks
+  before it.
+- ``table``: the layout for one built model. It finds the source of every parameter.
+- ``plan``: all steps of one rank, run on the file headers first, then on the weights.
+
+``paths`` has the names that all of them use.
 """
 
 from sglang.srt.model_loader.weight_layout.experts import Experts, PackedExperts

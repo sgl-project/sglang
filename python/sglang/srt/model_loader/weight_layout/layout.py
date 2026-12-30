@@ -1,26 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The layout that a model file states, and the same layout for one config."""
+"""What a model file states about its checkpoint, and which layout a model loads by."""
 
 from __future__ import annotations
 
-import itertools
 import re
 from collections.abc import Callable, Iterable, Mapping, Set
-from functools import partial
 from typing import Any, Optional, Union
 
 from torch import nn
 
-from sglang.srt.model_loader.weight_layout.sources import (
-    Invalid,
-    Mismatch,
-    Name,
-    Source,
-    as_source,
-    fill_placeholders,
-    is_path,
-    placeholders_in,
-)
+from sglang.srt.model_loader.weight_layout.paths import is_path, placeholders_in
+from sglang.srt.model_loader.weight_layout.sources import Source, as_source
 
 
 class ModelLayout:
@@ -95,7 +85,8 @@ LayoutChooser = Callable[[Any, Set[str]], Optional[ModelLayout]]
 def get_weight_layout(
     model: nn.Module,
 ) -> Optional[Union[ModelLayout, LayoutChooser]]:
-    """What this exact class declares, if it can apply to its config.
+    """What this exact class declares, if it can apply to its config. This needs no file,
+    so a loader asks it first.
 
     Subclasses do not inherit it: one that overrides ``load_weights`` for a different
     checkpoint would otherwise load through its parent's layout.
@@ -112,75 +103,7 @@ def choose_weight_layout(
     config: Any,
     names: Set[str],
 ) -> Optional[ModelLayout]:
-    """The declared layout, or the one that the declared function picks."""
+    """The declared layout, or the one that the declared function picks once the names of
+    the checkpoint's tensors are known."""
     layout = declared(config, names) if callable(declared) else declared
     return layout if layout is not None and layout.applies_to(config) else None
-
-
-class LayoutTable:
-    """A layout for one model, with a row for every layer that the model has."""
-
-    def __init__(self, layout: ModelLayout, model: nn.Module):
-        self.keys = layout.weights.keys()
-        self._names = layout.names
-        # The key and the source of each path that a key names.
-        self.rows: dict[str, tuple[str, Source]] = {}
-        self.problems: list[str] = []
-        self._found: dict[str, list[dict[str, str]]] = {}
-        modules = model.named_modules(remove_duplicate=False)
-        params = model.named_parameters(remove_duplicate=False)
-        self._built = [path for path, _ in itertools.chain(modules, params)]
-        for key, source in layout.weights.items():
-            self._add_rows(key, source)
-
-    def _add_rows(self, key: str, source: Source) -> None:
-        count = len(placeholders_in(key))
-        for numbers in self._numbers(key):
-            fill = partial(fill_placeholders, numbers)
-            path = fill(key.removesuffix("?"))
-            other, _ = self.rows.get(path, (None, None))
-            others = None if other is None else len(placeholders_in(other))
-            if others == count:
-                self.problems.append(f"{path}: {other} and {key} both fit")
-            elif others is None or count < others:
-                # A number written out is more specific than a placeholder.
-                self.rows[path] = key, source.rename(fill)
-
-    def _numbers(self, key: str) -> list[dict[str, str]]:
-        """What the placeholders of ``key`` stand for, by the modules up to the last one.
-
-        The rest of the key does not count: a rank can lack a module that others have.
-        """
-        end = key.rfind("}") + 1
-        if not end:
-            return [{}]
-        if key[:end] not in self._found:
-            text = re.sub(r"\{(\w+)\}", r"(?P<\1>\\d+)", key[:end].replace(".", r"\."))
-            matches = map(re.compile(text).fullmatch, self._built)
-            self._found[key[:end]] = [m.groupdict() for m in matches if m]
-        return self._found[key[:end]]
-
-    def source_of(self, path: str) -> Source:
-        """A key decides for its own path. Any other path follows the module above it."""
-        if path in self.rows:
-            return self.rows[path][1]
-        if not path:
-            return Name("")
-        above, _, part = path.rpartition(".")
-        try:
-            return self.source_of(above).child(part, self)
-        except Mismatch as e:
-            return Invalid(str(e))
-
-    def rule(self, part: str) -> Source:
-        """What ``names`` says about one part of a path. Any other part keeps its name."""
-        return self._names.get(part) or Name(part)
-
-    def plain_name(self, part: str) -> str:
-        """What ``part`` is called in the checkpoint, where only a name can stand."""
-        rule = self.rule(part)
-        if not isinstance(rule, Name):
-            raise Mismatch(
-                f"the rule for {part} is {rule}, and this needs a plain name"
-            )
-        return rule.names[0]

@@ -8,28 +8,23 @@ projection at a time, and stores some wrong tensors without a word. The checks a
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Iterable
 from functools import partial
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import torch
 from torch import nn
 
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
-from sglang.srt.model_loader.weight_layout.sources import (
+from sglang.srt.model_loader.weight_layout.paths import is_path, join
+from sglang.srt.model_loader.weight_layout.sources import Rules, Source, plain_name
+from sglang.srt.model_loader.weight_layout.steps import (
     LoadStep,
     Mismatch,
     ModelParam,
-    Source,
     check_dtype,
-    is_path,
-    join,
 )
 from sglang.srt.runtime_context import get_exec
-
-if TYPE_CHECKING:
-    from sglang.srt.model_loader.weight_layout.layout import LayoutTable
 
 # What FusedMoE turns into FP4 when it fuses an FP8 shared expert with FP4 experts.
 _BECOMES_FP4 = {
@@ -39,42 +34,39 @@ _BECOMES_FP4 = {
 
 
 class _ExpertSource(Source):
-    """A source for the experts of a FusedMoE, which are the parameters of that module.
+    """A source for the experts of a FusedMoE. Its key names that module."""
 
-    Its key names the module. ``child`` gives the same source for one parameter, such as
-    ``w13_weight``, which is filled projection by projection.
-    """
-
-    _param = ""
-    _table: Optional[LayoutTable] = None
-
-    def child(self, part, table):
-        if self._param:
-            raise Mismatch(f"{self} has nothing below {self._param}")
-        of_param = copy.copy(self)
-        of_param._param, of_param._table = part, table
-        return of_param
+    def child(self, part, rules):
+        return _ExpertParameter(self, part, rules)
 
     def projection_steps(
-        self, projection: str, *, field: str, param: ModelParam, table: LayoutTable
+        self, projection: str, *, field: str, param: ModelParam, rules: Rules
     ) -> Iterable[LoadStep]:
         """The steps for w1, w2 or w3 of every expert, into the parameter for ``field``."""
         raise NotImplementedError
 
+
+class _ExpertParameter(Source):
+    """One parameter of a FusedMoE, such as ``w13_weight``, filled projection by
+    projection."""
+
+    def __init__(self, experts: _ExpertSource, name: str, rules: Rules):
+        self.names = experts.names
+        self.experts, self.name, self.rules = experts, name, rules
+
     def load_steps(self, param):
-        if not self._param:
-            super().load_steps(param)
         if get_exec().moe.enable_paged_experts:
             # Only experts with a slot on the GPU would be read, and the host needs all.
             raise Mismatch("paged experts are not supported")
         gated = param.module.moe_runner_config.is_gated
         projections = {"w13": ("w1", "w3") if gated else ("w1",), "w2": ("w2",)}
-        part, _, field = self._param.partition("_")
-        if part not in projections:
-            raise Mismatch(f"{self} fills only w13_* and w2_*")
-        for projection in projections[part]:
-            yield from self.projection_steps(
-                projection, field=field, param=param, table=self._table
+        # ``w13_weight_scale_inv`` has the ``weight_scale_inv`` of w1 and of w3.
+        fused, _, field = self.name.partition("_")
+        if fused not in projections:
+            raise Mismatch(f"{self.experts} fills only w13_* and w2_*")
+        for projection in projections[fused]:
+            yield from self.experts.projection_steps(
+                projection, field=field, param=param, rules=self.rules
             )
 
 
@@ -98,7 +90,8 @@ class Experts(_ExpertSource):
         above, expert, self.below = routed.partition("{expert}")
         if not expert:
             raise ValueError(f"Experts: {routed!r} needs an {{expert}}")
-        # The number is not the key's to fill in, so ``names`` ends above it.
+        # A key fills in the numbers of ``self.names``. The number of an expert is not
+        # one of them, so the first name ends above it.
         self.names = (above.rstrip("."), *self.names[1:])
         named = {"w1": w1, "w2": w2, "w3": w3}
         for name in named.values():
@@ -106,10 +99,11 @@ class Experts(_ExpertSource):
                 raise ValueError(f"Experts: {name!r} is not a checkpoint name")
         self.projections = {k: name for k, name in named.items() if name is not None}
 
-    def projection_steps(self, projection, *, field, param, table):
+    def projection_steps(self, projection, *, field, param, rules):
         moe, tensor = param.module, param.tensor
         if projection not in self.projections:
             raise Mismatch(f"the entry names no {projection}")
+        # The checkpoint name of each expert, in the order of their numbers.
         routed, *shared = self.names
         experts = [
             join(routed, f"{i}{self.below}") for i in range(_num_routed_experts(moe))
@@ -118,18 +112,23 @@ class Experts(_ExpertSource):
             if num_shared != 1 or not shared:
                 raise Mismatch(f"no entry for {num_shared} fused shared experts")
             experts += shared
+        # The slots of the parameter that take each expert, as FusedMoE counts them. An
+        # expert of another rank has none here, and no slot may stay without an expert.
         slots = [
             set(moe._weight_loader_expert_ids(tensor, i)) for i in range(len(experts))
         ]
         if empty := tensor.shape[0] - len(set().union(*slots)):
             raise Mismatch(f"{empty} slots get no {projection}")
 
-        leaf = join(self.projections[projection], table.plain_name(field))
+        leaf = join(self.projections[projection], plain_name(field, rules))
+        # One check of the shape for all experts: each must be like the first.
         as_built = [partial(check_dtype, tensor), _SameShape()]
         if field == "weight":
             as_built.append(partial(_check_width, projection, param))
         fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
         for i, expert in enumerate(experts):
+            # FusedMoE makes FP4 of an FP8 shared expert itself. The file's tensor is
+            # then not what the parameter stores, and only its dtype can be checked.
             converted = fp4 and expert in shared and field in _BECOMES_FP4
             yield LoadStep(
                 fills=f"{param.path}[{i}].{projection}",
@@ -160,7 +159,7 @@ class PackedExperts(_ExpertSource):
     def __init__(self, *, w13: str, w2: str):
         super().__init__(w13, w2)
 
-    def projection_steps(self, projection, *, field, param, table):
+    def projection_steps(self, projection, *, field, param, rules):
         moe, tensor = param.module, param.tensor
         if moe.num_fused_shared_experts or not moe.moe_runner_config.is_gated:
             raise Mismatch(

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Where a weight comes from in the checkpoint, and how it gets into the model.
+"""What an entry of a layout can be: where a weight comes from in the checkpoint.
 
 Every kind of source answers the same questions, so nothing else asks which kind it is:
 
@@ -12,29 +12,15 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from functools import partial
-from typing import TYPE_CHECKING, Any, Union
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any, Union
 
-import msgspec
 import torch
-from torch import nn
 
-from sglang.srt.layers.linear import (
-    ColumnParallelLinear,
-    QKVParallelLinear,
-    RowParallelLinear,
-)
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_layout.paths import is_path, join
+from sglang.srt.model_loader.weight_layout.steps import LoadStep, Mismatch, ModelParam
 
-if TYPE_CHECKING:
-    from sglang.srt.model_loader.weight_layout.layout import LayoutTable
-
-_PLACEHOLDER = re.compile(r"\{(\w+)\}")
-_PART = r"(\w|\{\w+\})+"
-_PATH = re.compile(rf"({_PART}(\.{_PART})*)?")
 _HOOK_ID = re.compile(r"\w+(\.\w+)+@\d+")
-_FLOATS = (torch.float64, torch.float32, torch.float16, torch.bfloat16)
 _DTYPES = {
     "fp8": torch.float8_e4m3fn,
     "bf16": torch.bfloat16,
@@ -45,103 +31,16 @@ _DTYPES = {
 _HOOKS: dict[str, Callable[..., torch.Tensor]] = {}
 
 
-def weight_hook(name: str):
-    """Register a conversion of checkpoint tensors into one, as ``model.name@version``.
-
-    Every plan first runs it on meta tensors, so it may branch on shapes and dtypes but
-    not on values.
-    """
-    _check_hook_id(name)
-
-    def register(fn):
-        if name in _HOOKS:
-            raise ValueError(f"Weight hook {name} is already registered")
-        _HOOKS[name] = fn
-        return fn
-
-    return register
-
-
-class Mismatch(ValueError):
-    """Why a source cannot fill a parameter."""
-
-
-class ModelParam(msgspec.Struct, frozen=True, eq=False):
-    """A parameter of the built model, and the module that has it."""
-
-    path: str
-    tensor: nn.Parameter
-    module: nn.Module
-
-    def loader(self, *args: Any, **kwargs: Any) -> Callable[[torch.Tensor], None]:
-        """The parameter's own loader. The arguments name a part of it, such as a shard."""
-        load = getattr(self.tensor, "weight_loader", default_weight_loader)
-        return lambda tensor: load(self.tensor, tensor, *args, **kwargs)
-
-    def fill(self, inputs: tuple[str, ...], **how: Any) -> LoadStep:
-        """One step for the whole parameter, with ``convert`` and ``via`` in ``how``."""
-        checks = [
-            partial(check_dtype, self.tensor),
-            partial(_check_shape, self.tensor),
-            partial(_check_channels, self, None),
-        ]
-        return LoadStep(self.path, inputs, self.loader(), checks, **how)
-
-
-class LoadStep(msgspec.Struct, frozen=True, eq=False):
-    """One call of a parameter's loader, made once all its inputs are there."""
-
-    # The parameter, and the expert in it if there is one.
-    fills: str
-    inputs: tuple[str, ...]
-    store: Callable[[torch.Tensor], None]
-    # Each refuses something that the loader would store wrong without a word.
-    checks: Sequence[Callable[[torch.Tensor], None]]
-    # Makes one tensor of the inputs.
-    convert: Callable[..., torch.Tensor] = lambda tensor: tensor
-    via: str = ""
-    # Why this rank leaves the inputs unread, if it does.
-    skip: str = ""
-
-    def validate(self, headers: Mapping[str, torch.Tensor]) -> None:
-        """Raise ``Mismatch`` if ``run`` would go wrong. Needs only meta tensors."""
-        if absent := [name for name in self.inputs if name not in headers]:
-            raise Mismatch(f"the checkpoint has no {', '.join(absent)}")
-        try:
-            value = self._value(headers)
-            for check in self.checks:
-                check(value)
-        except Mismatch:
-            raise
-        except Exception as e:
-            raise Mismatch(f"{self.via} rejects {', '.join(self.inputs)}: {e}") from e
-
-    @torch.no_grad()
-    def run(self, tensors: Mapping[str, torch.Tensor]) -> None:
-        try:
-            self.store(self._value(tensors))
-        except Exception as e:
-            e.add_note(f"while loading {self}")
-            raise
-
-    def _value(self, tensors: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        return self.convert(*(tensors[name] for name in self.inputs))
-
-    def __str__(self):
-        inputs = ", ".join(self.inputs)
-        return f"{self.fills} <- {f'{self.via}({inputs})' if self.via else inputs}"
-
-
 class Source:
     """Where a module or a parameter of the model comes from."""
 
     # The checkpoint names that it reads. Each is a tensor, or a module with tensors.
     names: tuple[str, ...] = ()
 
-    def __init__(self, *names: str, at_least: int = 1):
+    def __init__(self, *names: str):
         kind = type(self).__name__
-        if len(names) < at_least:
-            raise ValueError(f"{kind} needs at least {at_least} names")
+        if not names:
+            raise ValueError(f"{kind} needs at least 1 names")
         for name in names:
             if not is_path(name):
                 raise ValueError(f"{kind}: {name!r} is not a checkpoint name")
@@ -153,10 +52,13 @@ class Source:
         renamed.names = tuple(map(change, self.names))
         return renamed
 
-    def child(self, part: str, table: LayoutTable) -> Source:
-        """The source of ``part``, if this one is for the module that has it."""
-        name = table.plain_name(part)
-        return self.rename(lambda above: join(above, name))
+    def child(self, part: str, rules: Rules) -> Source:
+        """The source of ``part``, if this one is for the module that has it.
+
+        Here, each checkpoint name gets the name of the part at its end.
+        """
+        below = plain_name(part, rules)
+        return self.rename(lambda above: join(above, below))
 
     def load_steps(self, param: ModelParam) -> Iterable[LoadStep]:
         """The steps that fill ``param``. Without any, it keeps its initial value."""
@@ -166,11 +68,19 @@ class Source:
         return f"{type(self).__name__}({', '.join(self.names)})"
 
 
+# What the ``names`` of a layout say about single parts of a path: another name, or a
+# source such as the shards of a fused projection.
+Rules = Mapping[str, Source]
+
+
 class Name(Source):
     """Another name for the same tensor or module. A layout has it as a plain string."""
 
-    def child(self, part, table):
-        return table.rule(part).rename(partial(join, *self.names))
+    def child(self, part, rules):
+        # What the rules have for the part, below this name. Only below a plain name can
+        # that be another kind of source.
+        (above,) = self.names
+        return _rule(part, rules).rename(lambda below: join(above, below))
 
     def load_steps(self, param):
         yield param.fill(self.names)
@@ -183,7 +93,9 @@ class Concat(Source):
     """Tensors joined into one along ``dim``."""
 
     def __init__(self, *names: str, dim: int = 0):
-        super().__init__(*names, at_least=2)
+        if len(names) < 2:
+            raise ValueError("Concat needs at least 2 names")
+        super().__init__(*names)
         self.dim = dim
 
     def load_steps(self, param):
@@ -206,16 +118,28 @@ class Shards(Source):
 
     def load_steps(self, param):
         for shard, name in zip(self.shards, self.names):
-            store = param.loader(shard)
-            checks = [
-                partial(check_dtype, param.tensor),
-                partial(_check_channels, param, shard),
-            ]
-            yield LoadStep(param.path, (name,), store, checks, via=f"shard {shard}")
+            yield param.fill((name,), shard=shard, via=f"shard {shard}")
 
     def __repr__(self):
         pieces = zip(self.shards, self.names)
         return f"Shards({', '.join(f'{shard}: {name}' for shard, name in pieces)})"
+
+
+def weight_hook(name: str):
+    """Register a conversion of checkpoint tensors into one, as ``model.name@version``.
+
+    Every plan first runs it on meta tensors, so it may branch on shapes and dtypes but
+    not on values.
+    """
+    _check_hook_id(name)
+
+    def register(fn):
+        if name in _HOOKS:
+            raise ValueError(f"Weight hook {name} is already registered")
+        _HOOKS[name] = fn
+        return fn
+
+    return register
 
 
 class Hook(Source):
@@ -226,7 +150,7 @@ class Hook(Source):
         super().__init__(*names)
         self.hook_id = hook_id
 
-    def child(self, part, table):
+    def child(self, part, rules):
         raise Mismatch(f"{self} fills one parameter, so its key must name one")
 
     def load_steps(self, param):
@@ -246,7 +170,7 @@ class Init(Source):
             raise ValueError("Init needs a reason")
         self.why = why
 
-    def child(self, part, table):
+    def child(self, part, rules):
         return self
 
     def load_steps(self, param):
@@ -262,7 +186,7 @@ class Invalid(Source):
     def __init__(self, why: str):
         self.why = why
 
-    def child(self, part, table):
+    def child(self, part, rules):
         return self
 
     def load_steps(self, param):
@@ -291,8 +215,8 @@ class ByDtype(Source):
     def rename(self, change):
         return self._each(lambda source: source.rename(change))
 
-    def child(self, part, table):
-        return self._each(lambda source: source.child(part, table))
+    def child(self, part, rules):
+        return self._each(lambda source: source.child(part, rules))
 
     def load_steps(self, param):
         for dtype, source in self.sources.items():
@@ -316,82 +240,19 @@ def as_source(value: Union[str, Source], owner: str) -> Source:
     return value
 
 
+def plain_name(part: str, rules: Rules) -> str:
+    """What ``part`` is called in the checkpoint, where only a name can stand."""
+    rule = _rule(part, rules)
+    if not isinstance(rule, Name):
+        raise Mismatch(f"the rule for {part} is {rule}, and this needs a plain name")
+    return rule.names[0]
+
+
+def _rule(part: str, rules: Rules) -> Source:
+    """What ``names`` say about one part of a path. Any other part keeps its name."""
+    return rules[part] if part in rules else Name(part)
+
+
 def _check_hook_id(name: str) -> None:
     if not _HOOK_ID.fullmatch(name):
         raise ValueError(f"A weight hook ID looks like model.name@1, not {name!r}")
-
-
-def is_path(value: Any) -> bool:
-    """A dotted name, whose parts can be a ``{placeholder}``. An empty one is the root."""
-    return isinstance(value, str) and _PATH.fullmatch(value) is not None
-
-
-def join(*parts: str) -> str:
-    return ".".join(part for part in parts if part)
-
-
-def placeholders_in(name: str) -> list[str]:
-    return _PLACEHOLDER.findall(name)
-
-
-def fill_placeholders(numbers: Mapping[str, int], name: str) -> str:
-    """``name`` with the ``numbers`` in place of their ``{placeholders}``."""
-    return _PLACEHOLDER.sub(lambda m: str(numbers.get(m[1], m[0])), name)
-
-
-def check_dtype(param: nn.Parameter, value: torch.Tensor) -> None:
-    """Refuse a cast that needs a scale."""
-    if not (
-        value.dtype == param.dtype
-        or (value.dtype in _FLOATS and param.dtype in _FLOATS)
-        or (value.dtype == torch.float8_e8m0fnu and param.dtype == torch.float32)
-    ):
-        raise Mismatch(f"{value.dtype} cannot be stored as {param.dtype}")
-
-
-def _check_shape(param: nn.Parameter, value: torch.Tensor) -> None:
-    """Refuse a shape that is certain to be wrong.
-
-    A parameter's own loader slices and pads, so with one that is only another number of
-    dimensions, or a copy that would repeat a single value.
-    """
-    if value.shape != param.shape and (
-        not hasattr(param, "weight_loader")
-        or value.dim() != param.dim()
-        or any(n == 1 < m for n, m in zip(value.shape, param.shape))
-    ):
-        raise Mismatch(f"{tuple(value.shape)} does not match {tuple(param.shape)}")
-
-
-def _check_channels(param: ModelParam, shard: Any, value: torch.Tensor) -> None:
-    """Refuse a weight that has not as many channels as its linear layer, on all ranks.
-
-    The loader of a layer that is split over ranks fills missing ones with zeros, and
-    leaves out those that are too many.
-    """
-    layer = param.module
-    if not param.path.endswith(".weight") or value.dim() != 2:
-        return
-    if getattr(layer, "use_presharded_weights", False):
-        return
-    if isinstance(layer, RowParallelLinear):
-        dim, size = param.tensor.input_dim, layer.input_size
-    elif isinstance(layer, QKVParallelLinear):
-        # Its output_sizes count a head again on each rank that has a copy of it.
-        kv_heads = layer.total_num_kv_heads
-        sizes = {
-            "q": layer.total_num_heads * layer.head_size,
-            "k": kv_heads * layer.head_size,
-            "v": kv_heads * layer.v_head_size,
-        }
-        dim = param.tensor.output_dim
-        size = sum(sizes.values()) if shard is None else sizes[shard]
-    elif isinstance(layer, ColumnParallelLinear):
-        dim = param.tensor.output_dim
-        size = layer.output_size if shard is None else layer.output_sizes[shard]
-    else:
-        return
-    if value.shape[dim] != size:
-        raise Mismatch(
-            f"{tuple(value.shape)} has {value.shape[dim]} of the {size} channels"
-        )

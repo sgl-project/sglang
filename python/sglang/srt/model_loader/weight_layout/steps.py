@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One call of a parameter's own loader, and what that call must not get.
+
+A parameter's loader slices, pads and casts what it is given, so it can store a wrong
+tensor without a word. Each step has checks that refuse such a tensor. They need only its
+shape and dtype, so a plan runs them on the file headers, before it reads any weight.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
+from typing import Any
+
+import msgspec
+import torch
+from torch import nn
+
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
+from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+_FLOATS = (torch.float64, torch.float32, torch.float16, torch.bfloat16)
+
+
+class Mismatch(ValueError):
+    """Why a source cannot fill a parameter."""
+
+
+class LoadStep(msgspec.Struct, frozen=True, eq=False):
+    """One call of a parameter's loader, made once all its inputs are there."""
+
+    # The parameter, and the expert in it if there is one.
+    fills: str
+    inputs: tuple[str, ...]
+    store: Callable[[torch.Tensor], None]
+    # Each refuses something that the loader would store wrong without a word.
+    checks: Sequence[Callable[[torch.Tensor], None]]
+    # Makes one tensor of the inputs.
+    convert: Callable[..., torch.Tensor] = lambda tensor: tensor
+    via: str = ""
+    # Why this rank leaves the inputs unread, if it does.
+    skip: str = ""
+
+    def validate(self, headers: Mapping[str, torch.Tensor]) -> None:
+        """Raise ``Mismatch`` if ``run`` would go wrong. Needs only meta tensors."""
+        if absent := [name for name in self.inputs if name not in headers]:
+            raise Mismatch(f"the checkpoint has no {', '.join(absent)}")
+        try:
+            value = self._value(headers)
+            for check in self.checks:
+                check(value)
+        except Mismatch:
+            raise
+        except Exception as e:
+            raise Mismatch(f"{self.via} rejects {', '.join(self.inputs)}: {e}") from e
+
+    @torch.no_grad()
+    def run(self, tensors: Mapping[str, torch.Tensor]) -> None:
+        try:
+            self.store(self._value(tensors))
+        except Exception as e:
+            e.add_note(f"while loading {self}")
+            raise
+
+    def _value(self, tensors: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        return self.convert(*(tensors[name] for name in self.inputs))
+
+    def __str__(self):
+        inputs = ", ".join(self.inputs)
+        return f"{self.fills} <- {f'{self.via}({inputs})' if self.via else inputs}"
+
+
+class ModelParam(msgspec.Struct, frozen=True, eq=False):
+    """A parameter of the built model, and the module that has it."""
+
+    path: str
+    tensor: nn.Parameter
+    module: nn.Module
+
+    def loader(self, *args: Any, **kwargs: Any) -> Callable[[torch.Tensor], None]:
+        """The parameter's own loader. The arguments name a part of it, such as a shard."""
+        load = getattr(self.tensor, "weight_loader", default_weight_loader)
+        return lambda tensor: load(self.tensor, tensor, *args, **kwargs)
+
+    def fill(
+        self, inputs: tuple[str, ...], *, shard: Any = None, **how: Any
+    ) -> LoadStep:
+        """One step for the whole parameter, or for one shard of a fused one.
+
+        ``how`` has the ``convert`` and the ``via`` of the step, if it needs them.
+        """
+        checks = [partial(check_dtype, self.tensor)]
+        if shard is None:
+            checks.append(partial(_check_shape, self.tensor))
+        checks.append(partial(_check_channels, self, shard))
+        store = self.loader() if shard is None else self.loader(shard)
+        return LoadStep(self.path, inputs, store, checks, **how)
+
+
+def check_dtype(param: nn.Parameter, value: torch.Tensor) -> None:
+    """Refuse a cast that needs a scale."""
+    if not (
+        value.dtype == param.dtype
+        or (value.dtype in _FLOATS and param.dtype in _FLOATS)
+        or (value.dtype == torch.float8_e8m0fnu and param.dtype == torch.float32)
+    ):
+        raise Mismatch(f"{value.dtype} cannot be stored as {param.dtype}")
+
+
+def _check_shape(param: nn.Parameter, value: torch.Tensor) -> None:
+    """Refuse a shape that is certain to be wrong.
+
+    A parameter without a loader of its own takes only its own shape. A loader slices and
+    pads, so with one, only two things are certain: another number of dimensions, and a
+    size of 1 that the copy would repeat.
+    """
+    if value.shape != param.shape and (
+        not hasattr(param, "weight_loader")
+        or value.dim() != param.dim()
+        or any(n == 1 < m for n, m in zip(value.shape, param.shape))
+    ):
+        raise Mismatch(f"{tuple(value.shape)} does not match {tuple(param.shape)}")
+
+
+def _check_channels(param: ModelParam, shard: Any, value: torch.Tensor) -> None:
+    """Refuse a weight that has not as many channels as its linear layer, on all ranks.
+
+    The loader of a layer that is split over ranks fills missing ones with zeros, and
+    leaves out those that are too many.
+    """
+    layer = param.module
+    if not param.path.endswith(".weight") or value.dim() != 2:
+        return
+    if getattr(layer, "use_presharded_weights", False):
+        return
+    if isinstance(layer, RowParallelLinear):
+        dim, size = param.tensor.input_dim, layer.input_size
+    elif isinstance(layer, QKVParallelLinear):
+        # Its output_sizes count a head again on each rank that has a copy of it.
+        kv_heads = layer.total_num_kv_heads
+        sizes = {
+            "q": layer.total_num_heads * layer.head_size,
+            "k": kv_heads * layer.head_size,
+            "v": kv_heads * layer.v_head_size,
+        }
+        dim = param.tensor.output_dim
+        size = sum(sizes.values()) if shard is None else sizes[shard]
+    elif isinstance(layer, ColumnParallelLinear):
+        dim = param.tensor.output_dim
+        size = layer.output_size if shard is None else layer.output_sizes[shard]
+    else:
+        return
+    if value.shape[dim] != size:
+        raise Mismatch(
+            f"{tuple(value.shape)} has {value.shape[dim]} of the {size} channels"
+        )

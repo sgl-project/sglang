@@ -114,6 +114,12 @@ class TestWeightLayout(CustomTestCase):
                 {},
                 "norm.weight: the model built it as torch.float32, and ByDtype has no",
             ),
+            # A hook makes one parameter, and this key names a module.
+            (
+                {"embed": Hook("test.negate@1", "tok")},
+                {},
+                "embed.weight: Hook.* fills one parameter, so its key must name one",
+            ),
         )
         for weights, tensors, reason in cases:
             with self.subTest(reason=reason):

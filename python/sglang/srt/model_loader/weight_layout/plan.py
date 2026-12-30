@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """What one rank reads from a checkpoint and where it writes it.
 
-Every source lists its load steps. The plan runs each of them on the file headers first,
-and on the weights later. It does not know the kinds of sources.
+The plan asks the layout for the source of every parameter, and each source for its load
+steps. It runs the steps on the file headers first, and on the weights later. It does not
+know the kinds of sources.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import fnmatch
-import itertools
 import re
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Set
@@ -19,15 +19,12 @@ from torch import nn
 
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.model_loader.utils import maybe_executor_submit, should_async_load
-from sglang.srt.model_loader.weight_layout.layout import LayoutTable, ModelLayout
-from sglang.srt.model_loader.weight_layout.sources import (
-    LoadStep,
-    Mismatch,
-    ModelParam,
-    Source,
-)
+from sglang.srt.model_loader.weight_layout.layout import ModelLayout
+from sglang.srt.model_loader.weight_layout.paths import fold, upward
+from sglang.srt.model_loader.weight_layout.sources import Source
+from sglang.srt.model_loader.weight_layout.steps import LoadStep, Mismatch, ModelParam
+from sglang.srt.model_loader.weight_layout.table import LayoutTable
 
-_INDEX = re.compile(r"(?<=[.\[])\d+(?=[.\]]|$)")
 _MAX_LISTED = 20
 _OTHER_STAGE = "belong to other pipeline stages"
 
@@ -53,11 +50,13 @@ class LoadPlan:
         # Checkpoint names and prefixes that this rank leaves unread, with the reason.
         self._unread: dict[str, str] = {}
 
-        table = LayoutTable(layout, model)
+        modules = dict(model.named_modules(remove_duplicate=False))
+        params = dict(model.named_parameters(remove_duplicate=False))
+        table = LayoutTable(layout, [*modules, *params])
         self._problems = [*table.problems]
-        for params in _parameters(model):
-            self._fill(params, table)
-        self._leave_out_unbuilt(model, table)
+        for names in _parameters(modules, params):
+            self._plan_parameter(names, table)
+        self._leave_out_unbuilt(modules, params, table)
         self._check_every_tensor(layout.ignore)
         if self._problems:
             listed = self._problems[:_MAX_LISTED]
@@ -72,6 +71,94 @@ class LoadPlan:
         for step in self._steps:
             for name in dict.fromkeys(step.inputs):
                 self._readers[name].append(step)
+
+    def _plan_parameter(self, names: list[ModelParam], table: LayoutTable) -> None:
+        """Plan the steps of one parameter. A tied one has several names, and the
+        checkpoint may have it under any of them."""
+        sources = [(param, table.source_of(param.path)) for param in names]
+        param, source = sources[0]
+        if len(sources) > 1:
+            param, source = min(sources, key=self._preference)
+        for other in names:
+            if other is not param:
+                self._kept[other.path] = f"tied to {param.path}"
+        try:
+            steps = list(source.load_steps(param))
+        except Mismatch as e:
+            self._problems.append(f"{param.path}: {e}")
+            self._leave_unread(source, "belong to a parameter that does not fit")
+            return
+        if not steps:
+            self._kept[param.path] = str(source)
+        for step in steps:
+            if step.skip:
+                self._unread.update(dict.fromkeys(step.inputs, step.skip))
+                continue
+            try:
+                step.validate(self._checkpoint)
+            except Mismatch as e:
+                self._problems.append(f"{step.fills}: {e}")
+            self._steps.append(step)
+
+    def _preference(self, choice: tuple[ModelParam, Source]) -> int:
+        """Which name of a tied parameter to load by. The lowest wins: 0 if the
+        checkpoint has all that fills it, 1 if nothing has to, and 2 if a part is missing
+        or the source does not fit."""
+        param, source = choice
+        try:
+            steps = list(source.load_steps(param))
+        except Mismatch:
+            return 2
+        if not steps:
+            return 1
+        inputs = {name for step in steps for name in step.inputs}
+        return 0 if self._checkpoint.keys() >= inputs else 2
+
+    def _leave_out_unbuilt(
+        self,
+        modules: Mapping[str, nn.Module],
+        params: Mapping[str, nn.Parameter],
+        table: LayoutTable,
+    ) -> None:
+        """Note why the tensors of modules that this rank did not build stay unread."""
+        built = modules.keys() | params.keys()
+        other_stages = {
+            path for path, m in modules.items() if isinstance(m, PPMissingLayer)
+        }
+        for path in other_stages:
+            self._leave_unread(table.source_of(path), _OTHER_STAGE)
+        matched = set()
+        for path, (key, source) in table.rows.items():
+            if path not in built:
+                if not other_stages.isdisjoint(upward(path)):
+                    reason = _OTHER_STAGE
+                elif key.endswith("?"):
+                    reason = f"are for {key[:-1]}, which is off"
+                else:
+                    continue
+                self._leave_unread(source, reason)
+            matched.add(key)
+        self._unmatched = [key for key in table.keys if key not in matched]
+
+    def _leave_unread(self, source: Source, reason: str) -> None:
+        for name in source.names:
+            self._unread.setdefault(name, reason)
+
+    def _check_every_tensor(self, ignore: Iterable[str]) -> None:
+        """Each tensor of the checkpoint is read, or there is a reason why not."""
+        read = {name for step in self._steps for name in step.inputs}
+        patterns = {p: re.compile(fnmatch.translate(p)) for p in ignore}
+        self._skipped: Counter[str] = Counter()
+        for name in self._checkpoint:
+            if name in read:
+                continue
+            # A reason for the tensor or for a module above it, then a pattern.
+            reasons = [self._unread[p] for p in upward(name) if p in self._unread]
+            reasons += [f"match {p}" for p in patterns if patterns[p].match(name)]
+            if reasons:
+                self._skipped[reasons[0]] += 1
+            else:
+                self._problems.append(f"checkpoint tensor {name}: nothing reads it")
 
     @property
     def reads(self) -> Set[str]:
@@ -132,134 +219,19 @@ class LoadPlan:
 
     def describe(self) -> str:
         """Where every parameter of this rank comes from. Rows that differ only in their
-        indices are shown as one, with the range of each index."""
+        numbers are shown as one, with the range of each number."""
         rows = [str(step) for step in self._steps]
         rows += [f"{path} <- {why}" for path, why in self._kept.items()]
         unmatched = [f"{key}: matches nothing in this build" for key in self._unmatched]
-        return "\n".join(_fold(rows) + unmatched)
-
-    def _fill(self, params: list[ModelParam], table: LayoutTable) -> None:
-        """Plan the steps of one parameter. The checkpoint may have a tied one under any
-        of its names."""
-        sources = [(param, table.source_of(param.path)) for param in params]
-        param, source = sources[0]
-        if len(sources) > 1:
-            param, source = min(sources, key=self._is_missing)
-        for other in params:
-            if other is not param:
-                self._kept[other.path] = f"tied to {param.path}"
-        try:
-            steps = list(source.load_steps(param))
-        except Mismatch as e:
-            self._problems.append(f"{param.path}: {e}")
-            self._leave_unread(source, "belong to a parameter that does not fit")
-            return
-        if not steps:
-            self._kept[param.path] = str(source)
-        for step in steps:
-            if step.skip:
-                self._unread.update(dict.fromkeys(step.inputs, step.skip))
-                continue
-            try:
-                step.validate(self._checkpoint)
-            except Mismatch as e:
-                self._problems.append(f"{step.fills}: {e}")
-            self._steps.append(step)
-
-    def _is_missing(self, choice: tuple[ModelParam, Source]) -> int:
-        """0 if the checkpoint has all that fills the parameter, 1 if nothing has to."""
-        param, source = choice
-        try:
-            steps = list(source.load_steps(param))
-        except Mismatch:
-            return 2
-        if not steps:
-            return 1
-        inputs = {name for step in steps for name in step.inputs}
-        return 0 if self._checkpoint.keys() >= inputs else 2
-
-    def _leave_out_unbuilt(self, model: nn.Module, table: LayoutTable) -> None:
-        """Note why the tensors of modules that this rank did not build stay unread."""
-        modules = dict(model.named_modules(remove_duplicate=False))
-        params = dict(model.named_parameters(remove_duplicate=False))
-        built = modules.keys() | params.keys()
-        other_stages = {
-            path for path, m in modules.items() if isinstance(m, PPMissingLayer)
-        }
-        for path in other_stages:
-            self._leave_unread(table.source_of(path), _OTHER_STAGE)
-        matched = set()
-        for path, (key, source) in table.rows.items():
-            if path not in built:
-                if not other_stages.isdisjoint(_upward(path)):
-                    reason = _OTHER_STAGE
-                elif key.endswith("?"):
-                    reason = f"are for {key[:-1]}, which is off"
-                else:
-                    continue
-                self._leave_unread(source, reason)
-            matched.add(key)
-        self._unmatched = [key for key in table.keys if key not in matched]
-
-    def _leave_unread(self, source: Source, reason: str) -> None:
-        for name in source.names:
-            self._unread.setdefault(name, reason)
-
-    def _check_every_tensor(self, ignore: Iterable[str]) -> None:
-        """Each tensor of the checkpoint is read, or there is a reason why not."""
-        read = {name for step in self._steps for name in step.inputs}
-        ignored = [(p, re.compile(fnmatch.translate(p))) for p in ignore]
-        self._skipped: Counter[str] = Counter()
-        for name in self._checkpoint:
-            if name in read:
-                continue
-            above = (self._unread[p] for p in _upward(name) if p in self._unread)
-            matches = (f"match {p}" for p, pattern in ignored if pattern.match(name))
-            if reason := next(itertools.chain(above, matches), None):
-                self._skipped[reason] += 1
-            else:
-                self._problems.append(f"checkpoint tensor {name}: nothing reads it")
+        return "\n".join(fold(rows) + unmatched)
 
 
-def _parameters(model: nn.Module) -> Collection[list[ModelParam]]:
+def _parameters(
+    modules: Mapping[str, nn.Module], params: Mapping[str, nn.Parameter]
+) -> Collection[list[ModelParam]]:
     """Every parameter, under each of its names. Only a tied one has several."""
-    modules = dict(model.named_modules(remove_duplicate=False))
-    params: dict[int, list[ModelParam]] = defaultdict(list)
-    for path, tensor in model.named_parameters(remove_duplicate=False):
+    names: dict[int, list[ModelParam]] = defaultdict(list)
+    for path, tensor in params.items():
         module = modules[path.rpartition(".")[0]]
-        params[id(tensor)].append(ModelParam(path, tensor, module))
-    return params.values()
-
-
-def _upward(path: str) -> Iterator[str]:
-    """``a.b.c``, then ``a.b``, then ``a``."""
-    while path:
-        yield path
-        path = path.rpartition(".")[0]
-
-
-def _fold(rows: Iterable[str]) -> list[str]:
-    """Rows that differ only in their indices as one, with the range of each index."""
-    groups: dict[tuple[str, ...], list[list[int]]] = defaultdict(list)
-    for row in rows:
-        groups[tuple(_INDEX.split(row))].append([int(i) for i in _INDEX.findall(row)])
-    folded = []
-    for text, indices in groups.items():
-        ranges = map(_ranges, zip(*indices))
-        row = "".join(
-            a + b for a, b in itertools.zip_longest(text, ranges, fillvalue="")
-        )
-        folded.append(row + (f"  (x{len(indices)})" if len(indices) > 1 else ""))
-    return folded
-
-
-def _ranges(values: Iterable[int]) -> str:
-    """Numbers in short: 3 as ``3``, and 0, 1, 2, 5 as ``{0-2,5}``."""
-    runs: list[list[int]] = []
-    for value in sorted(set(values)):
-        if runs and value == runs[-1][1] + 1:
-            runs[-1][1] = value
-        else:
-            runs.append([value, value])
-    text = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
-    return text if len(runs) == 1 and runs[0][0] == runs[0][1] else f"{{{text}}}"
+        names[id(tensor)].append(ModelParam(path, tensor, module))
+    return names.values()
