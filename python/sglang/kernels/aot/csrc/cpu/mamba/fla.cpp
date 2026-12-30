@@ -285,7 +285,8 @@ struct gdn_apply_decay_mask_kernel<at::BFloat16, CHUNK_SIZE> {
             _mm512_storeu_ps(l_dst + col * 16, vzero);
           } else {
             const __mmask16 m_qk = static_cast<__mmask16>((1u << len_qk) - 1u);
-            __m512 vd = _mm512_fexp_u20_ps(_mm512_sub_ps(vg_r, vg_cols[col]));
+            // zero the masked lanes: j > i can overflow to inf, and 0 * inf is NaN
+            __m512 vd = _mm512_maskz_mov_ps(m_qk, _mm512_fexp_u20_ps(_mm512_sub_ps(vg_r, vg_cols[col])));
             __m512 vqk = _mm512_mul_ps(_mm512_maskz_loadu_ps(m_qk, qk_row + col * 16), vd);
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(aqk_dst + col * 16), (__m256i)_mm512_cvtneps_pbh(vqk));
             const int len_kk = std::max(0, std::min(row - static_cast<int>(col) * 16, 16));
