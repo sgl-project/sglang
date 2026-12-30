@@ -983,12 +983,7 @@ def top_k_top_p_min_p_sampling_from_probs_torch(
     # exact. The seeded path keeps the full sort because the order of tied
     # probabilities may depend on k, which is a batch-wide value, and a seeded draw
     # must not depend on the batch composition.
-    if (
-        max_top_k is not None
-        and max_top_k < probs.shape[-1]
-        and sampling_seeds is None
-        and not return_filtered_probs
-    ):
+    if max_top_k is not None and max_top_k < probs.shape[-1] and sampling_seeds is None:
         probs_sort, probs_idx = torch.topk(probs, k=max_top_k, dim=-1, sorted=True)
     else:
         probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
