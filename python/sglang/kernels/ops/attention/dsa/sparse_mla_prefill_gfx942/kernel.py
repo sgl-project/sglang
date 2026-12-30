@@ -313,14 +313,20 @@ def _end(a, row, state):
         l = l + l.shuffle_xor(off, 64)
     # A row without any key gives zeros, as in the Triton kernel.
     by = (l > 0.0).select(fx.Float32(1.0) / l, fx.Float32(0.0))
-    if a["two_banks"]:  # a padding row gives zeros too
+    kept = None
+    if a["two_banks"]:  # a padding row gives zeros too, even from NaN queries
         at = _global(a["valid"] + Int64(row))
         valid = Int32(llvm.zext(T.i32, llvm.load(T.i8, at, alignment=1)))
-        by = (valid != 0).select(by, fx.Float32(0.0))
+        kept = valid != 0
+
+    def scaled(v):
+        v = v * by
+        return v if kept is None else kept.select(v, fx.Float32(0.0))
+
     out = []
     for c in range(LATENT_CHUNKS):
         lo, hi = (
-            [_bf16_high(acc[2 * c + h][i] * by) for i in range(4)] for h in (0, 1)
+            [_bf16_high(scaled(acc[2 * c + h][i])) for i in range(4)] for h in (0, 1)
         )
         w0, w1 = _pack4(lo), _pack4(hi)
         out.append([w0[0], w0[1], w1[0], w1[1]])

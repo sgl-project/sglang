@@ -100,6 +100,7 @@ def test_two_banks_share_one_softmax(rows, ctx, heads):
     idx_b = torch.where(idx_b < 0, -1, idx_b)
     valid = torch.ones(rows, dtype=torch.bool, device="cuda")
     valid[5] = False
+    q[5] = torch.nan  # what a padding row holds is undefined
 
     def run(n):
         return fly.sparse_mla_prefill_gfx942(

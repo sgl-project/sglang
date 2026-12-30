@@ -186,7 +186,8 @@ def forward_dual_bank_triton(
     prefix_slots: torch.Tensor,
     sm_scale: float,
 ) -> torch.Tensor:
-    """Attend over both banks with a shared softmax, merging per-bank LSEs for larger batches."""
+    """Attend over both banks with one softmax: in one launch where a kernel takes both,
+    otherwise one launch a bank and a merge of their LSEs."""
     from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx942 import (
         MIN_ROWS_TWO_BANKS,
         sparse_mla_prefill_gfx942,
@@ -239,7 +240,7 @@ def forward_dual_bank_triton(
 
     if prefix_kv.stride(0) == current_kv.stride(0) and all(
         supports_sparse_mla_prefill_gfx942(
-            q_nope, q_rope, kv, slots, layer.v_head_dim, MIN_ROWS_TWO_BANKS
+            q_nope, q_rope, kv, slots, layer.v_head_dim, two_banks=True
         )
         for kv, slots in ((prefix_kv, prefix_slots), (current_kv, current_slots))
     ):
@@ -260,7 +261,12 @@ def forward_dual_bank_triton(
     if (
         (
             num_heads >= 64
-            or (prefix_kv.dtype == torch.bfloat16 and is_gfx942_supported())
+            or (
+                # longer batches would need a large split workspace
+                num_rows < MIN_ROWS_TWO_BANKS
+                and prefix_kv.dtype == torch.bfloat16
+                and is_gfx942_supported()
+            )
         )
         and prefix_kv.dtype == current_kv.dtype
         and prefix_kv.shape[-1] == current_kv.shape[-1]

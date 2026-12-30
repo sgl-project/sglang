@@ -58,10 +58,11 @@ def supports_sparse_mla_prefill_gfx942(
     kv: torch.Tensor,
     indices: torch.Tensor,
     d_v: int,
-    min_rows: int = MIN_ROWS,
+    two_banks: bool = False,
 ) -> bool:
     from sglang.kernels.arch import current_arch
 
+    min_rows = MIN_ROWS_TWO_BANKS if two_banks else MIN_ROWS
     hip = current_arch().hip
     return (
         hip is not None
@@ -79,7 +80,7 @@ def supports_sparse_mla_prefill_gfx942(
             for t in (q_nope, q_rope, kv)
         )
         and indices.shape[-1] % TILE == 0
-        and _launcher(q_nope.device) is not None
+        and _launcher(q_nope.device, two_banks) is not None
     )
 
 

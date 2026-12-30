@@ -742,7 +742,7 @@ def sparse_mla_decode(
         return out
     kv_stages = 3
     if kv_a.dtype == torch.bfloat16 and is_gfx942_supported():
-        # Three stages of gathered KV rows do not fit the 64 KiB of LDS.
+        # A staged tile of 64 keys is 72 KiB in bf16; the LDS has 64 KiB.
         kv_stages = 1
     lse_ws, acc_ws = workspace.take(entries=entries, d_v=d_v, device=q.device)
     kv_b_arg = kv_a if kv_b is None else kv_b
