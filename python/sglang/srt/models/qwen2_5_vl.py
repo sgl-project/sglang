@@ -39,6 +39,11 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
     Qwen2_5_VLVisionConfig,
 )
 
+from sglang.media_input.vision_grid import (
+    permute_inv,
+    vision_position_ids,
+    vision_window_index,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
@@ -75,11 +80,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import (
-    permute_inv,
-    vision_position_ids,
-    vision_window_index,
-)
 from sglang.srt.multimodal.deferred_image_preprocess import (
     has_deferred_image_preprocess,
 )
@@ -577,9 +577,6 @@ class Qwen2_5_VisionTransformer(nn.Module):
         x: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        if self.enable_cg:
-            return self.forward_with_cuda_graph(x, grid_thw)
-
         # patchify
         x = x.to(device=self.device, dtype=self.dtype)
         x = self.patch_embed(x)
@@ -592,6 +589,16 @@ class Qwen2_5_VisionTransformer(nn.Module):
         x = x.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
         x = x[geometry.window_index, :, :]
         x = x.reshape(seq_len, -1)
+
+        if self.enable_cg:
+            return self.cuda_graph_runner.run(
+                x=x,
+                position_embeddings=geometry.position_embeddings,
+                cu_seqlens=geometry.cu_seqlens,
+                cu_window_seqlens=geometry.cu_window_seqlens,
+                output_indices=geometry.reverse_indices,
+                attention_layout_key=(geometry.full_layout, geometry.cu_window_layout),
+            )
 
         # pre-compute attention metadata once for all layers (two variants)
         full_metadata = prepare_vision_attention_metadata(
@@ -605,12 +612,11 @@ class Qwen2_5_VisionTransformer(nn.Module):
             max_seqlen=geometry.max_window_seqlen,
         )
 
-        # transformers
+        fullatt_indexes = self.fullatt_block_indexes
+        if isinstance(fullatt_indexes, torch.Tensor):
+            fullatt_indexes = fullatt_indexes.tolist()
         x = x.unsqueeze(1)
         for layer_num, blk in enumerate(self.blocks):
-            fullatt_indexes = self.fullatt_block_indexes
-            if isinstance(fullatt_indexes, torch.Tensor):
-                fullatt_indexes = fullatt_indexes.tolist()
             if layer_num in fullatt_indexes:
                 cu_seqlens_now = geometry.cu_seqlens
                 metadata_now = full_metadata
@@ -624,39 +630,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
                 forward_metadata=metadata_now,
             )
 
-        # adapter
-        x = self.merger(x)
-        x = x[geometry.reverse_indices, :]
-
-        return x
-
-    def forward_with_cuda_graph(
-        self,
-        x: torch.Tensor,
-        grid_thw: torch.Tensor,
-    ) -> torch.Tensor:
-        # patchify
-        x = x.to(device=self.device, dtype=self.dtype)
-        x = self.patch_embed(x)
-
-        seq_len, _ = x.size()
-        geometry = _resolve_qwen2_5_vision_geometry(
-            self, grid_thw, seq_len, x.device, x.dtype
-        )
-
-        # [G, M, hidden]
-        x = x.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
-        x = x[geometry.window_index, :, :]
-        x = x.reshape(seq_len, -1)
-
-        return self.cuda_graph_runner.run(
-            x=x,
-            position_embeddings=geometry.position_embeddings,
-            cu_seqlens=geometry.cu_seqlens,
-            cu_window_seqlens=geometry.cu_window_seqlens,
-            output_indices=geometry.reverse_indices,
-            attention_layout_key=(geometry.full_layout, geometry.cu_window_layout),
-        )
+        return self.merger(x)[geometry.reverse_indices, :]
 
 
 class Qwen2_5_VLForConditionalGeneration(nn.Module):

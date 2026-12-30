@@ -214,7 +214,7 @@ class RequestMedia:
         self.lock = threading.Lock()
         self.uploads: set[str] = set()
         self.named_uploads: dict[str, str | object] = {}
-        self.staged_uploads: dict[str, str] = {}
+        self.promoted_uploads: dict[str, str] = {}
         self.snapshots: dict[str, str] = {}
         self.localized: dict[str, str] = {}
         self.directory: str | None = None
@@ -257,12 +257,9 @@ class RequestMedia:
         path: str,
         *,
         allow_ambiguous: bool = False,
-        staged: bool = False,
     ) -> str:
         with self.lock:
             self.uploads.add(path)
-            if staged:
-                self.staged_uploads.setdefault(path, "")
             existing = self.named_uploads.get(alias)
             if existing is None or existing == path:
                 self.named_uploads[alias] = path
@@ -293,17 +290,14 @@ class RequestMedia:
                 )
             if not isinstance(target, str):
                 raise HTTPException(400, f"Unknown upload media reference: {alias!r}")
-            if target not in self.staged_uploads:
-                return target
-            promoted = self.staged_uploads[target]
-            if promoted:
-                return promoted
-            directory = self._ensure_directory_locked()
-            promoted = os.path.join(directory, os.path.basename(target))
-            shutil.move(target, promoted)
-            self.staged_uploads[target] = promoted
-            self.uploads.discard(target)
-            self.uploads.add(promoted)
+            promoted = self.promoted_uploads.get(target)
+            if promoted is None:
+                directory = self._ensure_directory_locked()
+                promoted = os.path.join(directory, os.path.basename(target))
+                shutil.move(target, promoted)
+                self.promoted_uploads[target] = promoted
+                self.uploads.discard(target)
+                self.uploads.add(promoted)
             return promoted
 
     def admit(self, source):
@@ -438,13 +432,10 @@ def register_request_upload(
     path: str,
     *,
     allow_ambiguous: bool = False,
-    staged: bool = False,
 ) -> str:
     context = _active.get()
     if context is not None:
-        return context.register_upload(
-            alias, path, allow_ambiguous=allow_ambiguous, staged=staged
-        )
+        return context.register_upload(alias, path, allow_ambiguous=allow_ambiguous)
     return path
 
 

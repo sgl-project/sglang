@@ -549,6 +549,7 @@ class TestQwenVLDeferredPreprocess(CustomTestCase):
                     return_value=(
                         [torch.zeros((16, 1536), dtype=torch.bfloat16)],
                         torch.tensor([[1, 4, 4]]),
+                        [("gpu", False)],
                     ),
                 ),
                 patch.object(
