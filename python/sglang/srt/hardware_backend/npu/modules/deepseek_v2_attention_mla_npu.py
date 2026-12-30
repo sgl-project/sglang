@@ -1079,7 +1079,7 @@ def forward_dsa_core_npu(
     pre_sharded = isinstance(q_nope_out, TokenShardedDsaQuery)
     if pre_sharded and dsa_token_shard_plan is None:
         raise RuntimeError("NPU DSA sharded query lost its token plan")
-    if k_nope.shape[0] != forward_batch.out_cache_loc.shape[0]:
+    if pre_sharded and k_nope.shape[0] != forward_batch.out_cache_loc.shape[0]:
         # The streaming path feeds activations padded to num_tokens_pad while
         # out_cache_loc covers real tokens only; the KV save scatters per loc
         # (the backend re-reads the pool for compute), so drop the pad tail.
