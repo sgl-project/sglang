@@ -637,6 +637,66 @@ class TestSubBlockNumerics(unittest.TestCase):
             )[0]
             self.assertGreater(_cosine(out[start:stop], ref), 0.999)
 
+    def test_sm120_sinks_match_dense_with_sink_logit(self):
+        """Full-budget SM120 BF16 and Sage-FP8 with active sinks (calibrated near
+        the dense LSE so sigmoid(lse - sink) spans ~[0.05, 0.95]) and non-zero-mean K."""
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("SM120-only sink dispatch test")
+        device = torch.device("cuda")
+        torch.manual_seed(0)
+        S, H, D = 512, 8, HEAD_DIM
+        q = torch.randn((1, S, H, D), dtype=torch.bfloat16, device=device) * 0.5 + 0.3
+        k = torch.randn((1, S, H, D), dtype=torch.bfloat16, device=device) * 0.5 + 2.0
+        v = torch.randn((1, S, H, D), dtype=torch.bfloat16, device=device) * 0.5
+        scale = D**-0.5
+
+        qf, kf, vf = (t[0].transpose(0, 1).float() for t in (q, k, v))
+        scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale
+        dense_lse = torch.logsumexp(scores, dim=-1)
+        sinks = (
+            dense_lse.mean(dim=-1)
+            + torch.linspace(-3.0, 3.0, H, dtype=torch.float32, device=device)
+        ).contiguous()
+        sink_col = sinks.view(H, 1, 1).expand(H, S, 1)
+        probs = torch.softmax(torch.cat([scores, sink_col], dim=-1), dim=-1)[..., :-1]
+        ref_sink = (
+            torch.matmul(probs, vf).transpose(0, 1).unsqueeze(0).to(torch.bfloat16)
+        )
+        ref_nosink = (
+            torch.matmul(torch.softmax(scores, dim=-1), vf)
+            .transpose(0, 1)
+            .unsqueeze(0)
+            .to(torch.bfloat16)
+        )
+        self.assertGreater(
+            (ref_nosink.float() - ref_sink.float()).norm().item()
+            / ref_sink.float().norm().item(),
+            0.3,
+        )
+
+        nb = S // 64
+        idx = (
+            torch.arange(nb, dtype=torch.int32, device=device)
+            .view(1, 1, 1, nb)
+            .expand(1, H, nb, nb)
+            .contiguous()
+        )
+        out_bf16 = _run_subblock_sparse_attention(
+            q, k, v, idx, nb, scale, compute_mode="bf16", sinks=sinks
+        )
+        rel_bf16 = (
+            out_bf16.float() - ref_sink.float()
+        ).norm().item() / ref_sink.float().norm().item()
+        self.assertLess(rel_bf16, 0.01)
+
+        out_sage = _run_subblock_sparse_attention(
+            q, k, v, idx, nb, scale, compute_mode="sage_fp8", sinks=sinks
+        )
+        rel_sage = (
+            out_sage.float() - ref_sink.float()
+        ).norm().item() / ref_sink.float().norm().item()
+        self.assertLess(rel_sage, 0.08)
+
 
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.mem_get_info()[0] >= 48 * 2**30,

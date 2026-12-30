@@ -49,6 +49,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadata,
     AttentionMetadataBuilder,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.sink_utils import (
+    apply_attention_sink,
+    apply_attention_sink_and_pad,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
     SubBlockRouter,
     load_bsa_attn_blk64_fwd,
@@ -283,31 +287,63 @@ def _sm120_sage_fp8_sparse_attention(
     topk: int,
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Quantize BSHD views online and execute a Q64 x K64 CAKE Sage plan."""
+    """Quantize BSHD views online and execute a Q64 x K64 SM120 Sage plan."""
     quantize, attention = _load_sm120_sage_ops()
     # The quantizer reads BHSD strides; only the head dimension must be
     # contiguous. Preserve packed QKV views instead of copying BF16 inputs.
     q_hnd, k_hnd, v_hnd = (x.transpose(1, 2) for x in (q, k, v))
-    quantized = quantize(q_hnd, k_hnd, v_hnd)
-    out = attention(
-        *quantized,
+    block_sizes = _cached_block_sizes(k.shape[1], k.device)
+    block_nums = block_counts.contiguous() if block_counts is not None else None
+
+    if sinks is None:
+        quantized = quantize(q_hnd, k_hnd, v_hnd)
+        out = attention(
+            *quantized,
+            q2k_block_index.contiguous(),
+            topk,
+            block_sizes=block_sizes,
+            q2k_block_nums=block_nums,
+            softmax_scale=softmax_scale,
+            out=torch.empty(q_hnd.shape, dtype=torch.bfloat16, device=q.device),
+            uniform_block_count=block_counts is None,
+            contiguous_block_indices=False,
+            backend="cake",
+        )
+        result = out.transpose(1, 2)
+        return result.contiguous() if q.is_contiguous() else result
+
+    # CuTe-DSL returns centered-QK LSE; reuse shared apply_attention_sink_and_pad
+    # to fuse per-row (q @ k_mean) restoration, sink scaling, and contiguous BSHD write.
+    q_i8, k_i8, v_f8, q_sc, k_sc, v_sc, k_mean = quantize(
+        q_hnd, k_hnd, v_hnd, return_k_mean=True
+    )
+    out, lse = attention(
+        q_i8,
+        k_i8,
+        v_f8,
+        q_sc,
+        k_sc,
+        v_sc,
         q2k_block_index.contiguous(),
         topk,
-        block_sizes=_cached_block_sizes(k.shape[1], k.device),
-        q2k_block_nums=(
-            block_counts.contiguous() if block_counts is not None else None
-        ),
+        block_sizes=block_sizes,
+        q2k_block_nums=block_nums,
         softmax_scale=softmax_scale,
-        out=torch.empty(q_hnd.shape, dtype=torch.bfloat16, device=q.device),
-        uniform_block_count=block_counts is None,
-        contiguous_block_indices=False,
-        backend="cake",
+        backend="cute_dsl",
+        return_lse=True,
     )
-    # Preserve contiguous BSHD output for ordinary contiguous callers. Packed
-    # QKV callers copy each segment into their destination and can use the view.
-    result = out.transpose(1, 2)
-    return result.contiguous() if q.is_contiguous() else result
+    return apply_attention_sink_and_pad(
+        out.transpose(1, 2),
+        lse,
+        sinks,
+        q.shape[1],
+        q=q,
+        k_mean=k_mean,
+        softmax_scale=softmax_scale,
+    )
 
 
 def _sm120_sparse_attention(
@@ -318,6 +354,8 @@ def _sm120_sparse_attention(
     topk: int,
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run a SubBlock routing plan through FlashInfer's SM120 kernel."""
     logger.info_once("SubBlock sparse attention kernel active: FlashInfer SM120 blk64")
@@ -330,8 +368,12 @@ def _sm120_sparse_attention(
         block_sizes=_cached_block_sizes(k.shape[1], k.device),
         q2k_block_nums=block_counts,
         softmax_scale=softmax_scale,
+        return_lse=sinks is not None,
     )
-    return out[0] if isinstance(out, tuple) else out
+    if sinks is None:
+        return out[0] if isinstance(out, tuple) else out
+    output, lse = out
+    return apply_attention_sink(output, lse, sinks)
 
 
 @functools.lru_cache(maxsize=None)
@@ -373,6 +415,8 @@ def _run_subblock_sparse_attention(
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
     compute_mode: str = DEFAULT_COMPUTE_MODE,
+    *,
+    sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dispatch a prepared routing plan to Hopper or Blackwell.
 
@@ -382,6 +426,21 @@ def _run_subblock_sparse_attention(
     rows.
     """
     runner = _get_subblock_sparse_attention_runner(q.device, compute_mode)
+    if sinks is not None:
+        if runner not in (_sm120_sparse_attention, _sm120_sage_fp8_sparse_attention):
+            raise NotImplementedError(
+                f"SubBlock learned sinks are currently supported on SM120 only, got {runner.__name__}"
+            )
+        return runner(
+            q,
+            k,
+            v,
+            q2k_block_index,
+            topk,
+            softmax_scale,
+            block_counts,
+            sinks=sinks,
+        )
     return runner(
         q,
         k,
