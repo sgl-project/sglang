@@ -1345,25 +1345,35 @@ class ServerArgs(DisaggServerArgsMixin):
                         for role, backend in sorted(text_encoder_roles.items())
                     ),
                 )
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+        )
         from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
             MiniMaxH3PipelineConfig,
         )
 
-        if (
-            self.backend != Backend.DIFFUSERS
-            and isinstance(self.pipeline_config, MiniMaxH3PipelineConfig)
-            and self.attention_backend in ("laser_attn", "ascend_sparse_attn")
-            and "text_encoder" not in self.component_attention_backends
-            and "text_encoder" not in self.component_attention_backend_roles
-        ):
-            # Laser and Ascend sparse attention target the H3 transformer. Keep the
-            # Qwen3-VL text encoder on SDPA to preserve its causal mask semantics.
-            logger.info(
-                "Automatically set torch_sdpa backend for the MiniMax H3 text "
-                "encoder; %s applies to the transformer",
-                self.attention_backend,
-            )
-            self.component_attention_backends["text_encoder"] = "torch_sdpa"
+        sparse_transformer_models = (
+            (MiniMaxH3PipelineConfig, ("laser_attn", "ascend_sparse_attn")),
+            (Magi2BasePipelineConfig, ("ascend_sparse_attn",)),
+        )
+        for pipeline_cls, sparse_backends in sparse_transformer_models:
+            if (
+                self.backend != Backend.DIFFUSERS
+                and isinstance(self.pipeline_config, pipeline_cls)
+                and self.attention_backend in sparse_backends
+                and "text_encoder" not in self.component_attention_backends
+                and "text_encoder" not in self.component_attention_backend_roles
+            ):
+                # Sparse attention targets the transformer. Keep the text
+                # encoder on SDPA to preserve its causal mask semantics.
+                logger.info(
+                    "Automatically set torch_sdpa backend for the %s text "
+                    "encoder; %s applies to the transformer",
+                    pipeline_cls.__name__,
+                    self.attention_backend,
+                )
+                self.component_attention_backends["text_encoder"] = "torch_sdpa"
+                break
 
         if self.ring_degree > 1:
             if (
@@ -3797,14 +3807,9 @@ class ServerArgs(DisaggServerArgsMixin):
     def scheduler_endpoint_for(self, replica: int) -> str:
         """Ingress endpoint of one DP replica's driver rank.
 
-        The scheduler ingress is an unauthenticated pickle-RPC endpoint
-        (``managers/scheduler.py`` ``recv_reqs`` deserializes client bytes
-        with ``pickle.loads``), so it must never be derived from the public
-        ``--host``: binding it to ``0.0.0.0`` would expose unsafe
-        deserialization to the network (CVE-2026-3059 family). Wildcard hosts
-        are pinned to loopback; IPv6 hosts also use IPv4 loopback for internal
-        ZMQ compatibility. Explicit non-wildcard IPv4 hosts and hostnames
-        (used for intentional cross-machine deployments) are honored.
+        The scheduler RPC socket carries privileged control messages. Keep it
+        on loopback for wildcard and IPv6 public hosts. Explicit concrete IPv4
+        hosts and hostnames support intentional multi-host deployments.
         """
         scheduler_host = self.host
         if (
@@ -3881,6 +3886,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 and alias_suffix is not None
                 and key_part.startswith("--")
                 and key_part.endswith(alias_suffix)
+                # The retired sampling flag must not become a component path.
+                and key_part != "--moba-config-path"
             ):
                 component = key_part[2 : -len(alias_suffix)].replace("-", "_")
 

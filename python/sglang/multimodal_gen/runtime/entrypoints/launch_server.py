@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
     PIPELINE_IMPORT_FAILED_EXIT_CODE,
+    SDMA_FAILURE_EXIT_CODE,
     SchedulerProcessSpec,
     ServerArgsPayload,
     WorkerPipelineImportError,
@@ -116,6 +117,23 @@ def _kill_alive_processes(processes, timeout_s: float) -> None:
     for process in alive:
         process.kill()
     _join_processes_with_deadline(alive, timeout_s)
+
+
+def _watch_sdma_workers(processes: list[mp.Process]) -> None:
+    # A failed non-output rank cannot rely on the scheduler to broadcast shutdown.
+    pending = {p.sentinel: p for p in processes}
+    while pending:
+        for fd in wait(pending):
+            worker = pending.pop(fd)
+            # The sentinel can close just before the exit status is available.
+            worker.join()
+            if worker.exitcode == SDMA_FAILURE_EXIT_CODE:
+                logger.error("SDMA failed on %s, stopping local workers", worker.name)
+                alive = _terminate_alive_processes(
+                    processes, _WORKER_TERMINATE_TIMEOUT_S
+                )
+                _kill_alive_processes(alive, _WORKER_KILL_TIMEOUT_S)
+                return
 
 
 def _request_monolithic_scheduler_shutdown(server_args: ServerArgs) -> None:
@@ -302,6 +320,14 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
         _ulysses_peer_devices(server_args, local_num_gpus),
         numa_node=server_args.numa_node,
     )
+
+    if local_num_gpus > 1:
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_rocm():
+            threading.Thread(
+                target=_watch_sdma_workers, args=(processes,), daemon=True
+            ).start()
 
     logger.debug("All workers are ready")
     logger.info("[server-load] workers_ready_monotonic_ns=%d", time.monotonic_ns())

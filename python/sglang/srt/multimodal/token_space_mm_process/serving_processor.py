@@ -1,7 +1,8 @@
 import functools
 import os
+from contextlib import asynccontextmanager
 from copy import deepcopy
-from typing import Optional
+from typing import AsyncIterator, Optional
 
 import torch
 from transformers import (
@@ -11,15 +12,25 @@ from transformers import (
     ProcessorMixin,
 )
 
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+    set_mm_item_pad_values,
+)
 from sglang.srt.multimodal.cache import (
     MultimodalPreprocessCache,
     build_processor_fingerprint,
+    derive_artifact_feature_identity,
 )
+from sglang.srt.multimodal.cache.identity import should_skip_mm_content_hash
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.multimodal_processor_mixin import (
+    _TokenizerGpuRequestGate,
+    build_gpu_mm_request_gate,
+)
 from sglang.srt.multimodal.processors.base_processor import (
     _pixel_values_transport_dtype,
 )
@@ -77,6 +88,7 @@ class TokenSpaceSGLangProcessor:
     prefer_tokenized_input = True
     generates_input_ids_from_raw_prompt = True
     string_content_media_placeholders: Optional[dict[str, str]] = None
+    mm_preprocess_cache: Optional[MultimodalPreprocessCache] = None
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 
@@ -172,6 +184,9 @@ class TokenSpaceSGLangProcessor:
         self.mm_tokens = self._serving_spec.build_mm_tokens(_processor)
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
+
+    def supports_video_input(self) -> bool:
+        return Modality.VIDEO in self._strategy_class.mm_item_fields.values()
 
     def normalize_chat_messages(self, messages, template_kwargs):
         return self._serving_spec.normalize_chat_messages(
@@ -272,6 +287,7 @@ class TokenSpaceSGLangProcessor:
         state is the CUDA IPC pool, which locks its own allocations, and the processor
         fingerprint, which every thread builds to the same value.
         """
+        image_cache_keys = output.pop("_sglang_image_cache_keys", None)
         input_ids = output["input_ids"].flatten()
         # Offsets are where locate_media put each media, inclusive, in list order.
         offsets = {}
@@ -283,10 +299,31 @@ class TokenSpaceSGLangProcessor:
         for item in mm_items:
             item.offsets = offsets[item.modality]
         mm_items = self._serving_spec.split_mm_items(mm_items)
-        # Hash the feature tensors themselves: transport may swap them for CUDA IPC handles.
+        # derive cached image identities from verified cache keys before falling
+        # back to batched feature hashing for uncached/fallback items
         self._bind_cache_namespaces(mm_items)
-        for item in mm_items:
-            item.set_pad_value()
+        preprocess_cache_enabled = self.mm_preprocess_cache is not None
+        if image_cache_keys is not None and not should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        ):
+            image_items = [item for item in mm_items if item.is_image()]
+            if len(image_items) == len(image_cache_keys):
+                for item, cache_key in zip(image_items, image_cache_keys):
+                    if cache_key is None:
+                        continue
+                    item.set_identity(
+                        derive_artifact_feature_identity(
+                            cache_key,
+                            modality="image",
+                            metadata=(
+                                item.processor_fingerprint,
+                                item.model_specific_data,
+                            ),
+                        )
+                    )
+        set_mm_item_pad_values(
+            mm_items, preprocess_cache_enabled=preprocess_cache_enabled
+        )
         mm_items = self._feature_transport.prepare_mm_items_for_transport(mm_items)
         input_ids_list = input_ids.tolist()
         params = self._core.strategy.mm_token_expansion_params
@@ -378,7 +415,41 @@ class TokenSpaceSGLangProcessor:
         if self.mm_preprocess_cache is not None:
             self._core._item_feature_cache.clear_serving_cache(self.mm_preprocess_cache)
 
+    def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
+        if "_gpu_mm_request_gate" in self.__dict__:
+            return self.__dict__["_gpu_mm_request_gate"]
+        if (
+            not is_cuda_alike()
+            or "_core" not in self.__dict__
+            or "_feature_transport" not in self.__dict__
+        ):
+            self.__dict__["_gpu_mm_request_gate"] = None
+            return None
+        base_gpu_id = getattr(self._server_args, "base_gpu_id", 0) or 0
+        worker_num = int(getattr(self._core, "mm_processor_worker_num", 1))
+        gate = build_gpu_mm_request_gate(
+            keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
+            worker_num=worker_num,
+            device_id=base_gpu_id,
+        )
+        self.__dict__["_gpu_mm_request_gate"] = gate
+        return gate
+
+    @asynccontextmanager
+    async def gpu_mm_request_slot(
+        self, *, enable_idle_trim: bool = True
+    ) -> AsyncIterator[None]:
+        gate = self._get_gpu_mm_request_gate()
+        if gate is None:
+            yield
+            return
+        async with gate.slot(enable_idle_trim=enable_idle_trim):
+            yield
+
     def shutdown(self) -> None:
+        gate = self.__dict__.get("_gpu_mm_request_gate")
+        if gate is not None:
+            gate.shutdown()
         self.hash_executor.shutdown()
         self._core.shutdown()
         self.clear_preprocess_cache()
