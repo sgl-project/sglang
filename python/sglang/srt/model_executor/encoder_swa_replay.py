@@ -274,7 +274,11 @@ def _fold_batch(*, batch, runner, rows) -> FoldedExtend:
     folded.prefix_lens = pre
     folded.extend_lens = new_ext
     folded.extend_num_tokens = fold_off
-    folded.cp_bcg_mm_replay_verified = False
+    if folded.cp_bcg_mm_replay_verified and any(
+        r and mm is not None and mm.contains_mm_input()
+        for r, mm in zip(replay, batch.multimodal_inputs or ())
+    ):
+        folded.cp_bcg_mm_replay_verified = False
     if batch.extend_logprob_start_lens is not None:
         folded.extend_logprob_start_lens = [
             x + r for x, r in zip(batch.extend_logprob_start_lens, replay)

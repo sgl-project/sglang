@@ -885,13 +885,16 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+    def _weight_name_filter(self, source: Source) -> Optional[Callable[[str], bool]]:
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
-            return files
+            return None
+        return source.is_unused_weight
+
+    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
         return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
-            is_unused_weight=source.is_unused_weight,
+            is_unused_weight=self._weight_name_filter(source),
         )
 
     def _get_weights_iterator(
@@ -969,10 +972,14 @@ class DefaultModelLoader(BaseModelLoader):
                     known_tensor_names=read_safetensors_tensor_names(hf_weights_files),
                 )
         elif use_safetensors:
+            weight_name_filter = self._weight_name_filter(source)
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
             if configured_prefetch is None:
-                configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
+                configured_prefetch = should_auto_prefetch_checkpoints(
+                    hf_weights_files,
+                    is_unused_weight=weight_name_filter,
+                )
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )
@@ -1018,6 +1025,7 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_weights_files,
                     enable_gds=enable_gds,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    is_unused_weight=weight_name_filter,
                 )
                 if row_fp8_precision in ("fp8", "nvfp4"):
                     weights_iterator = expand_row_scale_weights(
@@ -1047,6 +1055,7 @@ class DefaultModelLoader(BaseModelLoader):
                         if weight_loader_drop_cache_after_load
                         else None
                     ),
+                    is_unused_weight=weight_name_filter,
                 )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
@@ -1059,6 +1068,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    is_unused_weight=weight_name_filter,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -1072,6 +1082,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    is_unused_weight=weight_name_filter,
                 )
 
         else:

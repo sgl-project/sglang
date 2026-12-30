@@ -250,6 +250,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     num_image_tokens,
     patchify_image,
     prepare_image_gpu,
+    resolve_cpu_patchify,
     unpack_patches,
 )
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
@@ -5349,6 +5350,11 @@ class DeepseekV4ForCausalLM(
         self.use_data_parallel = (
             self.vision is not None and get_mm().mm_enable_dp_encoder
         )
+        self._cpu_patchify = (
+            resolve_cpu_patchify(get_mm().image_processor_backend)[1]
+            if self.vision is not None
+            else patchify_image
+        )
         self._can_receive_pooled_embeddings = (
             language_only
             and get_disagg().encoder_transfer_backend != "zmq_to_tokenizer"
@@ -5494,7 +5500,6 @@ class DeepseekV4ForCausalLM(
         *,
         use_gpu_preprocessing: bool = False,
     ):
-        """Prepare per-image inputs for encoder disaggregation."""
         if modality != Modality.IMAGE:
             raise ValueError("DeepSeek-V4.1 encoder mode supports image input only")
         if not mm_data:
@@ -5515,7 +5520,7 @@ class DeepseekV4ForCausalLM(
                 feature = pixels
                 metadata = {"n_vit_h": h, "n_vit_w": w, GPU_PLAN_KEY: plan}
             else:
-                patches, h, w, _, _ = patchify_image(image, self.config)
+                patches, h, w, _, _ = self._cpu_patchify(image, self.config)
                 feature = patches
                 metadata = {"n_vit_h": h, "n_vit_w": w}
             features.append(feature)
@@ -5611,7 +5616,7 @@ class DeepseekV4ForCausalLM(
         ]
         pool_leases = (
             _collect_embedding_pool_leases(mm_inputs_list)
-            if getattr(self, "_can_receive_pooled_embeddings", False)
+            if self._can_receive_pooled_embeddings
             else []
         )
         try:
@@ -5958,7 +5963,8 @@ class DeepseekV4ForCausalLM(
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
 
     def precompile_kernels_after_loading(self) -> None:
-        if self.model is None:
+        # Shared with DeepseekV4ForCausalLMDSpark, which has no `self.model`.
+        if getattr(self.config, "encoder_only", False):
             return
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,

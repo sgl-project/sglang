@@ -1,8 +1,6 @@
 """DeepSeek-V4.1 image preprocessing, preserving raw token IDs for Engram."""
 
 import asyncio
-import logging
-from functools import partial
 from typing import Optional
 
 import msgspec
@@ -22,8 +20,8 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     num_image_tokens,
     patchify_image,
-    patchify_image_rust,
     prepare_image_gpu,
+    resolve_cpu_patchify,
     unpack_patches,
 )
 from sglang.srt.multimodal.media_artifacts import (
@@ -37,9 +35,6 @@ from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
 from sglang.srt.runtime_context import get_mm
-from sglang.srt.rust_extensions import load_rust_extension
-
-logger = logging.getLogger(__name__)
 
 
 def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
@@ -118,20 +113,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         elif backend == "auto":
             # Resolved before super().__init__(), which fingerprints the backend;
             # a load failure falls back to PIL, later image errors do not.
-            try:
-                extension = load_rust_extension(
-                    "sglang.srt.rust_extensions._multimodal"
-                )
-                resize_patchify = extension.dsv41.resize_patchify
-            except (ImportError, OSError, RuntimeError, AttributeError) as error:
-                logger.warning(
-                    "V4.1 Rust image processor unavailable; using PIL: %s", error
-                )
-            else:
-                self.preprocess_backend = "rust"
-                self.cpu_patchify = partial(
-                    patchify_image_rust, resize_patchify=resize_patchify
-                )
+            self.preprocess_backend, self.cpu_patchify = resolve_cpu_patchify(backend)
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
         self.image_token_id = hf_config.image_token_id
         self.mm_tokens = MultimodalSpecialTokens(

@@ -1211,9 +1211,34 @@ def np_cache_weights_iterator(
 
 
 _PREFETCH_RAM_THRESHOLD_PCT = 90
+_PREFETCH_MIN_USED_BYTES_RATIO = 0.5
 
 
-def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
+def _selected_safetensors_bytes(
+    files: List[str],
+    is_unused_weight: Callable[[str], bool],
+) -> Optional[int]:
+    used_bytes = 0
+    for st_file in files:
+        with open(st_file, "rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) < 8:
+                return None
+            hdr_len = struct.unpack("<Q", raw_len)[0]
+            header = json.loads(f.read(hdr_len).decode("utf-8"))
+        for name, meta in header.items():
+            if name == "__metadata__" or is_unused_weight(name):
+                continue
+            start, end = meta["data_offsets"]
+            used_bytes += end - start
+    return used_bytes
+
+
+def should_auto_prefetch_checkpoints(
+    files: List[str],
+    *,
+    is_unused_weight: Optional[Callable[[str], bool]] = None,
+) -> bool:
     """Enable prefetch on shared storage when the checkpoint fits in available RAM."""
     if not files:
         return False
@@ -1248,6 +1273,26 @@ def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
             fs_name,
         )
         return False
+
+    if is_unused_weight is not None and total_bytes > 0:
+        try:
+            used_bytes = _selected_safetensors_bytes(files, is_unused_weight)
+        except (OSError, ValueError, KeyError, struct.error):
+            used_bytes = None
+        if (
+            used_bytes is not None
+            and used_bytes < _PREFETCH_MIN_USED_BYTES_RATIO * total_bytes
+        ):
+            logger.info(
+                "Shared filesystem (%s) detected, but selected weights (%.2f GiB) "
+                "cover less than %.0f%% of shard files (%.2f GiB); skipping "
+                "full-shard auto-prefetch.",
+                fs_name,
+                used_bytes / 1024**3,
+                _PREFETCH_MIN_USED_BYTES_RATIO * 100,
+                total_bytes / 1024**3,
+            )
+            return False
 
     if not fits_in_ram:
         logger.warning(
@@ -1490,8 +1535,13 @@ def safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    is_unused_weight: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
+    from sglang.srt.layers.quantization.row_fp8_weights import (
+        load_safetensors_file_nommap,
+    )
+
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1510,13 +1560,16 @@ def safetensors_weights_iterator(
         position=tqdm._get_free_pos(),
     ):
         if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
-                    yield name, result[name]
+            result = load_safetensors_file_nommap(
+                st_file, is_unused_weight=is_unused_weight
+            )
+            for name in sorted(result.keys()):
+                yield name, result[name]
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
+                    if is_unused_weight is not None and is_unused_weight(name):
+                        continue
                     yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
@@ -1658,6 +1711,7 @@ def fastsafetensors_weights_iterator(
     hf_weights_files: List[str],
     enable_gds: bool = True,
     drop_cache_after_load: bool = False,
+    is_unused_weight: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """
     Iterate over the weights in the model safetensor files
@@ -1716,6 +1770,8 @@ def fastsafetensors_weights_iterator(
             try:
                 keys = list(fb.key_to_rank_lidx.keys())
                 for k in keys:
+                    if is_unused_weight is not None and is_unused_weight(k):
+                        continue
                     t = fb.get_tensor(k)
                     yield k, t
             finally:
@@ -1736,6 +1792,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
+    is_unused_weight: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1748,6 +1805,10 @@ def buffered_multi_thread_safetensors_weights_iterator(
     yielded is not counted, and with ``disable_mmap`` a shard is held as
     bytes and then as tensors (measured 2-3x with ``disable_mmap``).
     """
+    from sglang.srt.layers.quantization.row_fp8_weights import (
+        load_safetensors_file_nommap,
+    )
+
     prefetch_handle = None
     if prefetch and not disable_mmap:
         prefetch_handle = _prefetch_all_checkpoints(
@@ -1759,11 +1820,16 @@ def buffered_multi_thread_safetensors_weights_iterator(
 
     def _load_file(st_file: str):
         if disable_mmap:
-            with open(st_file, "rb") as f:
-                result = safetensors.torch.load(f.read())
+            result = load_safetensors_file_nommap(
+                st_file, is_unused_weight=is_unused_weight
+            )
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
+                result = {
+                    k: f.get_tensor(k)
+                    for k in f.keys()
+                    if is_unused_weight is None or not is_unused_weight(k)
+                }
         return result
 
     # Sliding window: max_workers loading + 1 prefetched.

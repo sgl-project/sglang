@@ -217,6 +217,28 @@ def read_safetensors_tensor_names(hf_weights_files: Sequence[str]) -> set[str]:
     return names
 
 
+def load_safetensors_file_nommap(
+    st_file: str,
+    is_unused_weight: Optional[Callable[[str], bool]] = None,
+) -> dict[str, torch.Tensor]:
+    if is_unused_weight is None:
+        with open(st_file, "rb") as f:
+            return safetensors.torch.load(f.read())
+    with open(st_file, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(hdr_len).decode("utf-8"))
+    all_names = [k for k in header if k != "__metadata__"]
+    kept_names = [k for k in all_names if not is_unused_weight(k)]
+    if len(kept_names) == len(all_names):
+        with open(st_file, "rb") as f:
+            return safetensors.torch.load(f.read())
+    data_base = 8 + hdr_len
+    return {
+        name: _read_safetensors_tensor_nommap(st_file, data_base, name, header[name])
+        for name in kept_names
+    }
+
+
 def row_fp8_safetensors_weights_iterator(
     hf_weights_files: Sequence[str],
     *,
@@ -224,6 +246,7 @@ def row_fp8_safetensors_weights_iterator(
     disable_mmap: bool = False,
     prefetch_fn: Optional[Callable[[], Any]] = None,
     drop_cache_fn: Optional[Callable[[str], None]] = None,
+    is_unused_weight: Optional[Callable[[str], bool]] = None,
 ) -> Iterator[Tuple[str, torch.Tensor]]:
     """Stream safetensors shards, expanding each .row_scale projection locally."""
     prefetch_handle = prefetch_fn() if prefetch_fn is not None else None
@@ -278,6 +301,8 @@ def row_fp8_safetensors_weights_iterator(
             for names in shard_tensors:
                 for name in names:
                     if name.endswith(aux_suffixes):
+                        continue
+                    if is_unused_weight is not None and is_unused_weight(name):
                         continue
                     prefix = name[: -len(".weight")] if name.endswith(".weight") else ""
                     if prefix in row_scale_prefixes:

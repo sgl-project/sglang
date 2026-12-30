@@ -1,4 +1,4 @@
-"""Unit tests for DeepSeek-V4.1 encoder disaggregation (EPD)."""
+"""Contracts for DeepSeek-V4.1 encoder/language disaggregation, mixed-shard weight filtering, and CP BCG multimodal chunk fallback."""
 
 import asyncio
 import os
@@ -12,7 +12,9 @@ from PIL import Image
 from safetensors.torch import save_file
 
 import sglang.srt.layers.cp.bcg.dsv4_bcg as dsv4_bcg
+import sglang.srt.model_executor.encoder_swa_replay as swa_replay
 import sglang.srt.model_loader.loader as loader_mod
+import sglang.srt.model_loader.weight_utils as weight_utils_mod
 import sglang.srt.models.deepseek_v4 as dsv4
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_encoder_disaggregation
@@ -50,6 +52,8 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     num_image_tokens,
+    patchify_image,
+    resolve_cpu_patchify,
 )
 from sglang.srt.multimodal.encoder_preprocessing import (
     EncoderPreprocessOutput,
@@ -135,6 +139,12 @@ class _TestEncoderPreprocessor(EncoderPreprocessor):
         self.image_processor = None
 
 
+class _TestMMEncoderWithPreprocessor(_TestMMEncoder):
+    def __init__(self, hf_config):
+        super().__init__()
+        self.preprocessor = _TestEncoderPreprocessor(hf_config)
+
+
 class _TestCPBCGRunner(PrefillCudaGraphRunner):
     def __init__(self, cp_input, *, vision=None):
         self.__dict__.update(
@@ -185,7 +195,10 @@ def _build_encoder_only_model(config=None, mm_enable_dp_encoder: bool = False):
     prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)
     try:
-        mm_cfg = SimpleNamespace(mm_enable_dp_encoder=mm_enable_dp_encoder)
+        mm_cfg = SimpleNamespace(
+            mm_enable_dp_encoder=mm_enable_dp_encoder,
+            image_processor_backend="auto",
+        )
         with (
             patch.object(dsv4, "_is_hip", False),
             patch.object(dsv4, "get_parallel", return_value=_fake_parallel()),
@@ -236,7 +249,10 @@ def _build_lm_model(
         patch.object(
             dsv4,
             "get_mm",
-            return_value=SimpleNamespace(mm_enable_dp_encoder=False),
+            return_value=SimpleNamespace(
+                mm_enable_dp_encoder=False,
+                image_processor_backend="auto",
+            ),
         ),
         patch.object(dsv4, "_v41_vision_a2a_supported", return_value=True),
         patch.object(dsv4, "get_num_fused_shared_experts", return_value=0),
@@ -374,6 +390,15 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
         self.assertEqual(model.autotune_prefill_kernels(8, dtype=torch.bfloat16), 0)
         model.post_load_weights()
         model.precompile_kernels_after_loading()
+        # DeepseekV4ForCausalLMDSpark aliases precompile_kernels_after_loading without `self.model`.
+        dspark_stub = torch.nn.Module()
+        dspark_stub.config = _make_v41_config(language_only=True)
+        with patch.object(
+            dsv4,
+            "get_platform",
+            return_value=SimpleNamespace(is_blackwell=False),
+        ):
+            dsv4.DeepseekV4ForCausalLM.precompile_kernels_after_loading(dspark_stub)
         with self.assertRaises(RuntimeError):
             model.forward(
                 torch.zeros(1, dtype=torch.long), torch.zeros(1), SimpleNamespace()
@@ -431,18 +456,81 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
             s_llm = os.path.join(tmpdir, "model-00003.safetensors")
             save_file({"vision.patch_embed.proj.weight": torch.zeros(2, 2)}, s_vit)
             save_file(
-                {"embed.weight": torch.zeros(2, 2), "image_start": torch.zeros(2)},
+                {
+                    "embed.weight": torch.zeros(64, 64),
+                    "image_start": torch.full((2,), 7.0),
+                },
                 s_img,
             )
-            save_file({"layers.0.attn.wo_a.weight": torch.zeros(2, 2)}, s_llm)
-            loader = loader_mod.DefaultModelLoader(LoadConfig())
-            src = loader_mod.DefaultModelLoader.Source.init_new(
-                SimpleNamespace(model_path=tmpdir, revision=None), model
+            save_file({"layers.0.attn.wo_a.weight": torch.zeros(64, 64)}, s_llm)
+            src_cfg = SimpleNamespace(
+                model_path=tmpdir, revision=None, hf_config=SimpleNamespace()
             )
+            loader = loader_mod.DefaultModelLoader(LoadConfig())
+            src = loader_mod.DefaultModelLoader.Source.init_new(src_cfg, model)
             self.assertEqual(
                 loader._select_safetensors_files(src, [s_vit, s_img, s_llm]),
                 [s_vit, s_img],
             )
+
+            # Mixed vision+LLM shards (Flash-1214 layout) yield only vision tensors
+            # across single-thread, multi-thread, and disable_mmap iterators, and
+            # skip full-shard auto-prefetch when kept bytes are < 50% of shard bytes.
+            for use_mt, disable_mmap in ((False, False), (True, False), (False, True)):
+                it_loader = loader_mod.DefaultModelLoader(
+                    LoadConfig(
+                        load_format="safetensors",
+                        model_loader_extra_config={
+                            "enable_multithread_load": use_mt,
+                            **({"num_threads": 2} if use_mt else {}),
+                        },
+                    )
+                )
+                with (
+                    patch.object(loader_mod, "get_server_args", return_value=None),
+                    patch.object(
+                        loader_mod,
+                        "get_model",
+                        return_value=SimpleNamespace(
+                            weight_loader_disable_mmap=disable_mmap,
+                            weight_loader_prefetch_checkpoints=False,
+                            weight_loader_prefetch_num_threads=1,
+                            weight_loader_drop_cache_after_load=False,
+                        ),
+                    ),
+                ):
+                    loaded = dict(it_loader._get_all_weights(src_cfg, model))
+                self.assertEqual(
+                    set(loaded), {"vision.patch_embed.proj.weight", "image_start"}
+                )
+                torch.testing.assert_close(loaded["image_start"], torch.full((2,), 7.0))
+
+            with (
+                patch(
+                    "sglang.srt.utils.weight_page_cache_prefetch._filesystem_type",
+                    return_value="fuse.quarkfs",
+                ),
+                patch(
+                    "sglang.srt.utils.weight_page_cache_prefetch._mount_table",
+                    return_value=[],
+                ),
+                patch(
+                    "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
+                    return_value=1 << 40,
+                ),
+            ):
+                self.assertFalse(
+                    weight_utils_mod.should_auto_prefetch_checkpoints(
+                        [s_vit, s_img],
+                        is_unused_weight=model.is_unused_checkpoint_weight,
+                    )
+                )
+                self.assertTrue(
+                    weight_utils_mod.should_auto_prefetch_checkpoints(
+                        [s_img, s_llm],
+                        is_unused_weight=lambda name: name.startswith("vision."),
+                    )
+                )
 
     def test_language_only_skips_vision_but_keeps_vl_bias_and_mm_injection(self):
         cfg = _make_v41_config(language_only=True)
@@ -991,6 +1079,42 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                     )
                 )
 
+        # Encoder SWA _fold_batch preserves cp_bcg_mm_replay_verified when only
+        # text-only requests in a mixed batch gain replay rows, and clears it
+        # when a multimodal request gains replay rows.
+        fake_runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(64, dtype=torch.int32).reshape(2, 32)
+            ),
+        )
+        reqs = [
+            SimpleNamespace(full_untruncated_fill_ids=list(range(32))),
+            SimpleNamespace(full_untruncated_fill_ids=list(range(32))),
+        ]
+        fold_base = SimpleNamespace(
+            reqs=reqs,
+            extend_lens=[4, 4],
+            prefix_lens=[16, 16],
+            req_pool_indices_cpu=torch.tensor([0, 1], dtype=torch.int64),
+            input_ids=torch.arange(8, dtype=torch.int64),
+            out_cache_loc=torch.arange(8, dtype=torch.int64),
+            prefill_input_ids_cpu=None,
+            multimodal_inputs=[None, img],
+            cp_bcg_mm_replay_verified=True,
+            extend_logprob_start_lens=None,
+            engram_history=None,
+        )
+        with patch.object(swa_replay, "is_pin_memory_available", return_value=False):
+            text_folded = swa_replay._fold_batch(
+                batch=fold_base, runner=fake_runner, rows=[(0, 12, 16)]
+            )
+            self.assertTrue(text_folded.batch.cp_bcg_mm_replay_verified)
+            mm_folded = swa_replay._fold_batch(
+                batch=fold_base, runner=fake_runner, rows=[(1, 12, 16)]
+            )
+            self.assertFalse(mm_folded.batch.cp_bcg_mm_replay_verified)
+
     def test_sharded_and_remote_loaders_split_roles_and_reject_unexpected_keys(self):
         ssl_cls = loader_mod.ShardedStateLoader
         full_ckpt = _StubV41()
@@ -1184,6 +1308,23 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
         ):
             asyncio.run(enc._compute_direct_embedding(ctx, keep_on_gpu=False))
 
+        # Dict-only mm_inputs fallback (without EncoderPreprocessOutput) still splits
+        # per-image items with n_vit_h / n_vit_w populated for DeepSeek-V4.1.
+        dict_enc = _TestMMEncoderWithPreprocessor(_make_v41_config())
+        flat_pv = torch.cat([it.feature for it in mm_items], dim=0)
+        dict_res = EncoderPreprocessResult(
+            mm_inputs={"pixel_values": flat_pv, "image_grid_thw": grid},
+            grid_thw=grid,
+            token_counts=[8, 4],
+        )
+        rebuilt = dict_enc._build_model_mm_items(
+            flat_pv, dict_res, [0, 1], Modality.IMAGE
+        )
+        self.assertEqual(len(rebuilt), 2)
+        self.assertEqual((rebuilt[0].n_vit_h, rebuilt[0].n_vit_w), (4, 5))
+        self.assertEqual((rebuilt[1].n_vit_h, rebuilt[1].n_vit_w), (1, 1))
+        self.assertEqual([it.feature.shape[0] for it in rebuilt], [20, 1])
+
 
 class TestDeepseekV41ProcessorGetMMData(CustomTestCase):
     def test_single_and_multi_image_odd_grids_tokenized_and_str(self):
@@ -1301,6 +1442,33 @@ class TestDeepseekV41NativeEncoderPreprocess(CustomTestCase):
             )
         with self.assertRaisesRegex(ValueError, "image input only"):
             model.preprocess_mm_for_encoder([img1], Modality.VIDEO, {})
+
+        # Auto backend matches resolve_cpu_patchify("auto") (Rust when present),
+        # while explicit backend="pil" selects PIL patchify_image on the model.
+        _, auto_fn = resolve_cpu_patchify("auto")
+        expected_auto, _, _, _, _ = auto_fn(img1, cfg)
+        torch.testing.assert_close(out.mm_items[0].feature, expected_auto)
+        pil_backend, pil_fn = resolve_cpu_patchify("pil")
+        self.assertEqual(pil_backend, "cpu")
+        self.assertIs(pil_fn, patchify_image)
+        sentinel = torch.full_like(out.mm_items[0].feature, -0.5)
+        with patch.object(
+            dsv4,
+            "resolve_cpu_patchify",
+            return_value=(
+                "rust",
+                lambda _img, _cfg: (
+                    sentinel,
+                    int(out.mm_items[0].n_vit_h),
+                    int(out.mm_items[0].n_vit_w),
+                    1,
+                    1,
+                ),
+            ),
+        ):
+            rust_model = _build_encoder_only_model(cfg)
+        rust_out = rust_model.preprocess_mm_for_encoder([img1], Modality.IMAGE, {})
+        torch.testing.assert_close(rust_out.mm_items[0].feature, sentinel)
 
 
 if __name__ == "__main__":

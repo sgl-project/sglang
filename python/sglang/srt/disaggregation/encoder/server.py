@@ -522,7 +522,6 @@ def _validate_encoder_embedding_sequence(
 def _normalize_encoder_embeddings(
     embeddings, expected_counts: Optional[List[int]] = None
 ) -> torch.Tensor:
-    """Normalize a 2D/ND tensor or per-item tensor sequence into a 2D tensor."""
     if isinstance(embeddings, (list, tuple)):
         normalized = _validate_encoder_embedding_sequence(embeddings, expected_counts)
         return normalized[0] if len(normalized) == 1 else torch.cat(normalized, dim=0)
@@ -1101,8 +1100,9 @@ class MMEncoder:
                 item.bind_processor_fingerprint(self.cache_namespace)
             return selected
 
-        split_kimi_k3_images = (
-            self.model_type == "kimi_k3" and modality == Modality.IMAGE
+        split_per_item_images = modality == Modality.IMAGE and self.model_type in (
+            "kimi_k3",
+            "deepseek_v41",
         )
 
         if modality == Modality.AUDIO:
@@ -1112,26 +1112,43 @@ class MMEncoder:
                 sub_feature = mm_feature[list(indices)]
         else:
             feature_slices = []
-            offsets = [0]
-            curr = 0
-            for grid in grid_thw:
-                curr += self.preprocessor.get_num_patches(grid, modality)
-                offsets.append(curr)
-            for idx in indices:
-                feature_slices.append(mm_feature[offsets[idx] : offsets[idx + 1]])
-            if not split_kimi_k3_images:
+            if isinstance(mm_feature, list):
+                for idx in indices:
+                    feature_slices.append(mm_feature[idx])
+            else:
+                offsets = [0]
+                curr = 0
+                for grid in grid_thw:
+                    curr += self.preprocessor.get_num_patches(grid, modality)
+                    offsets.append(curr)
+                for idx in indices:
+                    feature_slices.append(mm_feature[offsets[idx] : offsets[idx + 1]])
+            if not split_per_item_images:
                 sub_feature = (
                     feature_slices[0]
                     if len(feature_slices) == 1
                     else torch.cat(feature_slices, dim=0)
                 )
 
-        if split_kimi_k3_images:
+        if split_per_item_images:
             mm_items = [
                 MultimodalDataItem.from_dict(
-                    {"modality": modality, "feature": _convert(feature)}
+                    {
+                        "modality": modality,
+                        "feature": _convert(feature),
+                        **(
+                            {
+                                "model_specific_data": {
+                                    "n_vit_h": int(grid_thw[idx][-2]),
+                                    "n_vit_w": int(grid_thw[idx][-1]),
+                                }
+                            }
+                            if self.model_type == "deepseek_v41"
+                            else {}
+                        ),
+                    }
                 )
-                for feature in feature_slices
+                for idx, feature in zip(indices, feature_slices)
             ]
         else:
             mm_items = [
@@ -1152,7 +1169,7 @@ class MMEncoder:
                 continue
             value = _convert(value)
             if key in _mm_grid_attrs.get(modality, []):
-                if split_kimi_k3_images:
+                if split_per_item_images:
                     for mm_item, idx in zip(mm_items, indices):
                         mm_item.set(key, value[idx : idx + 1])
                 else:

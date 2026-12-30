@@ -109,6 +109,8 @@ class _Fixture:
             global_num_tokens_for_logprob=[1 + 1 + 15],
             can_run_decode_cuda_graph=False,
             can_run_dp_draft_cuda_graph=False,
+            cp_bcg_mm_replay_verified=False,
+            multimodal_inputs=None,
             dp_spec_prefill_coordination_applied=False,
         )
         self.folded = _fold_batch(
@@ -246,6 +248,7 @@ class TestFoldedExtendRows(CustomTestCase):
             mm_input_embeds=None,
         )
         model = SimpleNamespace(
+            _can_receive_pooled_embeddings=False,
             get_input_embeddings=lambda: embedding,
             get_image_feature=MagicMock(side_effect=AssertionError("cached features")),
         )
