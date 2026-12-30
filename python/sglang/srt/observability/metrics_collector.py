@@ -1815,6 +1815,16 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         self.last_log_time = time.perf_counter()
 
+    def emit_graph_memory_usage(
+        self,
+        graph_memory_usage_gb: Mapping[str, float],
+    ) -> None:
+        for phase, memory_usage_gb in graph_memory_usage_gb.items():
+            self.graph_memory_usage_gb.labels(
+                **self.labels,
+                phase=phase,
+            ).set(memory_usage_gb)
+
     def emit_constants(
         self,
         max_total_num_tokens: int,
@@ -1836,11 +1846,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self._log_gauge(self.max_total_num_tokens_swa, max_total_num_tokens_swa)
         self._log_gauge(self.weight_memory_usage_gb, weight_memory_usage_gb)
         self._log_gauge(self.kv_cache_memory_usage_gb, kv_cache_memory_usage_gb)
-        for phase, memory_usage_gb in graph_memory_usage_gb.items():
-            self.graph_memory_usage_gb.labels(
-                **self.labels,
-                phase=phase,
-            ).set(memory_usage_gb)
+        self.emit_graph_memory_usage(graph_memory_usage_gb)
         self._log_gauge(self.page_size, page_size)
         self._log_gauge(self.num_pages, num_pages)
         self._log_gauge(self.context_len, context_len)
@@ -2701,7 +2707,7 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.swa_interior_resume_points = Counter(
             name="sglang:swa_interior_resume_points_total",
             documentation="Interior SWA resume points published inside a "
-            "checkpointed span (SGLANG_SWA_RESUME_POINT_INTERVAL). Every TP "
+            "checkpointed span (SGLANG_SWA_L1_CHECKPOINT_INTERVAL). Every TP "
             "rank reports the same logical count; read one rank.",
             labelnames=labels.keys(),
         )

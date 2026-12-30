@@ -137,6 +137,12 @@ class TestGlm47SchemaTypes(CustomTestCase):
             {"value": '"null"'},
         )
 
+    def test_python_only_literals_are_returned_as_text(self):
+        """A Python complex number cannot be serialized as a JSON argument."""
+        schema = {"type": "object", "properties": {"value": {"type": "number"}}}
+        self.check_arguments(schema, {"value": "1j"})
+        self.check_arguments(schema, {"value": 1000}, {"value": "1_000"})
+
     def test_local_references_and_cycles(self):
         for value, field in [
             (7, {"type": "integer"}),
@@ -405,6 +411,28 @@ class TestGlm47SchemaTypes(CustomTestCase):
             json.loads("".join(call.parameters for call in first.calls + last.calls)),
             {"value": "hello"},
         )
+
+    def test_union_schema_tuple_literal(self):
+        """Non-JSON literals (e.g. tuple) in union schemas must not raise KeyError."""
+        schema = {
+            "oneOf": [
+                {
+                    "properties": {
+                        "kind": {"const": "a"},
+                        "value": {"type": "string"},
+                        "meta": {"type": "object"},
+                    }
+                },
+                {
+                    "properties": {
+                        "kind": {"const": "b"},
+                        "value": {"type": "integer"},
+                        "meta": {"type": "object"},
+                    }
+                },
+            ]
+        }
+        self.check_arguments(schema, {"meta": "1, 2", "kind": "a"})
 
 
 if __name__ == "__main__":

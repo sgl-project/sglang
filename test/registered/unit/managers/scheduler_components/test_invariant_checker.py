@@ -189,6 +189,38 @@ class TestEveryWindowIsConserved(CustomTestCase):
             self.assertTrue(leak)
             self.assertIn("[window_64]", msg)
 
+    def test_uocr_ring_skips_window_pool_conservation(self):
+        checker = SchedulerInvariantChecker(
+            page_size=1,
+            tree_cache=MagicMock(),
+            token_to_kv_pool_allocator=MagicMock(),
+            req_to_token_pool=MagicMock(),
+            pool_stats_observer=MagicMock(),
+            scheduler_stage_metrics=None,
+        )
+        window = WindowPoolStats(
+            name="window_128",
+            sub_pool="window_128",
+            capacity=739200,
+            available_size=739072,
+            evictable_size=0,
+            num_used=0,
+            token_usage=0.0,
+        )
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.invariant_checker.is_swa_req_ring",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.invariant_checker.ring_regions_of",
+                return_value=object(),
+            ),
+        ):
+            leak, msg = checker._check_window_pool(window)
+            self.assertFalse(leak, msg)
+            self.assertIn("leak-check skipped", msg)
+
 
 class TestPrivateSwaTokens(CustomTestCase):
     def test_floor_shielded_prefix_stays_private(self):

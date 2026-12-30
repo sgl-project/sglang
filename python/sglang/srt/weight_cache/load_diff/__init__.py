@@ -2,8 +2,9 @@
 """Export and install the post-processed state of one model rank.
 
 The owner calls record_construction before loading weights, then export.
-The reader calls check_install before fetching any storage, then install.
-The manifest format and generic model walk live in load_diff.format.
+The reader calls check_install before fetching storage, then install.
+SnapshotLoader validates the installed model before it can be used or republished.
+load_diff.format defines the manifest and export visitor for the shared model walker.
 """
 
 from __future__ import annotations
@@ -16,9 +17,7 @@ from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest
 from .construction import Baseline, record_construction
 from .exporter import export
 from .format import SnapshotError
-from .installer import _install as _install
 from .installer import install
-from .verify import _verify_install as _verify_install
 
 __all__ = [
     "Baseline",
