@@ -22,6 +22,7 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _MegaMoEState,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
@@ -531,14 +532,13 @@ class _OpRecorder(TorchDispatchMode):
 
 class TestMegaMoEFastPrepare(CustomTestCase):
     def setUp(self):
-        from sglang.srt.hardware_backend.npu.moe import mega_moe as mega_mod
+        from sglang.srt.hardware_backend.npu.moe import mega_moe, routing_utils
 
-        self.mega_mod = mega_mod
-        mega_mod._ROW_INDICES.clear()
-        mega_mod._DUMMY_IDS.clear()
-        mega_mod._STATIC_ACTIVE_MASKS.clear()
-        mega_mod._MASK_CACHE.clear()
-        mega_mod._MASK_CACHE_OWNER = None
+        self.mega_mod = mega_moe
+        self.routing = routing_utils
+        mega_moe._STATIC_ACTIVE_MASKS.clear()
+        routing_utils._row_indices.cache_clear()
+        routing_utils.get_padding_expert_ids.cache_clear()
 
     def _run_layers(
         self,
@@ -681,11 +681,10 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 if arch35
                 else nullcontext()
             ),
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(
-                self.mega_mod,
-                "get_forward_context",
-                return_value=SimpleNamespace(moe_num_token_non_padded=lambda: count),
+            forward_context(
+                ForwardContext(
+                    attn_backend=None, moe_num_token_non_padded=lambda: count
+                )
             ),
             recorder,
         ):
@@ -821,29 +820,23 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 return count
 
         batch = _Batch()
-        warmup_ctx = SimpleNamespace(
-            moe_num_token_non_padded=batch.moe_num_token_non_padded
-        )
-        capture_ctx = SimpleNamespace(
-            moe_num_token_non_padded=batch.moe_num_token_non_padded
-        )
-        with (
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(self.mega_mod, "get_forward_context", return_value=warmup_ctx),
-        ):
-            warmup_l1 = self.mega_mod._get_active_mask(6, count)
-            warmup_l2 = self.mega_mod._get_active_mask(6, count)
-        with (
-            patch.object(self.mega_mod, "has_forward_context", return_value=True),
-            patch.object(
-                self.mega_mod, "get_forward_context", return_value=capture_ctx
-            ),
-        ):
-            capture_l1 = self.mega_mod._get_active_mask(6, count)
-            capture_l2 = self.mega_mod._get_active_mask(6, count)
-        self.assertIs(warmup_l1, warmup_l2)
-        self.assertIs(capture_l1, capture_l2)
-        self.assertIsNot(warmup_l1, capture_l1)
+
+        def run_forward():
+            ctx = ForwardContext(
+                attn_backend=None,
+                moe_num_token_non_padded=batch.moe_num_token_non_padded,
+            )
+            with forward_context(ctx):
+                mask = self.routing.get_active_mask(6, count)
+                self.assertIs(mask, self.routing.get_active_mask(6, count))
+                return mask
+
+        first = run_forward()
+        count.fill_(2)
+        second = run_forward()
+        self.assertIsNot(first, second)
+        self.assertEqual(first.tolist(), [1, 1, 1, 1, 0, 0])
+        self.assertEqual(second.tolist(), [1, 1, 0, 0, 0, 0])
 
     def test_compact_index_failure_propagates_without_retry(self):
         with self.assertRaisesRegex(RuntimeError, "compact index unsupported"):

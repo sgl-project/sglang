@@ -9,10 +9,10 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
-from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-    _dummy_ids,
-    _get_active_mask,
-    _mask_cache_for_current_forward,
+from sglang.srt.hardware_backend.npu.moe.routing_utils import (
+    get_active_mask,
+    get_image_mask,
+    get_padding_expert_ids,
 )
 from sglang.srt.layers.moe import mega_gate
 from sglang.srt.layers.moe.topk import (
@@ -57,21 +57,12 @@ def mega_gate_row_masks(
     bound: torch.Tensor | None,
     image_input_ids: torch.Tensor | None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """Reuse the AscendOps forward cache for padding and image routing."""
     valid = None
     if bound is not None:
-        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
-    if image_input_ids is None:
-        return valid, None
-
-    cache = _mask_cache_for_current_forward()
-    image_id = moe.config.image_token_id
-    key = ("image", rows, image_input_ids, image_id)
-    if cache is not None and key in cache:
-        return valid, cache[key]
-    image = (image_input_ids[:rows] == image_id).contiguous()
-    if cache is not None:
-        cache[key] = image
+        valid = get_active_mask(rows, bound.flatten(), dtype=torch.bool)
+    image = None
+    if image_input_ids is not None:
+        image = get_image_mask(rows, image_input_ids, moe.config.image_token_id)
     return valid, image
 
 
@@ -114,8 +105,12 @@ def finalize_mega_gate_ids(
     # expert rebalancing cannot move every rank's padding to the same peer.
     if valid is not None:
         topk = ids.shape[1]
-        start = moe.experts.dispatcher.padding_expert_start(topk)
-        ids = torch.where(valid[:, None], ids, _dummy_ids(topk, ids.device, start))
+        padding_ids = get_padding_expert_ids(
+            topk,
+            ids.device,
+            expert_start=moe.experts.dispatcher.padding_expert_start(topk),
+        )
+        ids = torch.where(valid[:, None], ids, padding_ids)
     return ids
 
 

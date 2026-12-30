@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import logging
-import weakref
 from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.model_executor.forward_context import (
-    get_forward_context,
-    has_forward_context,
+from sglang.srt.hardware_backend.npu.moe.routing_utils import (
+    get_active_mask,
+    get_num_token_non_padded,
+    get_padding_expert_ids,
 )
 from sglang.srt.runtime_context import (
     get_buffer,
@@ -36,12 +36,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 _MX_DISPATCH_QUANT_MODE = 4
 _COMPACT_INDEX_MIN_SOC_VERSION = 250
 _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
-_ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
-_DUMMY_IDS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 _STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple, torch.Tensor] = {}
-_MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
-_MASK_CACHE_CAPTURING = False
 
 
 def _mega_moe_ops():
@@ -366,35 +361,39 @@ def _activation_args(config):
     return {"activation": "swiglu"}
 
 
+def _pad_inputs(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    pad: int,
+    padding_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x = F.pad(x, (0, 0, 0, pad))
+    ids = torch.cat((ids, padding_ids.expand(pad, -1)), dim=0)
+    weights = F.pad(weights, (0, 0, 0, pad))
+    return x, ids, weights
+
+
 def _prepare_inputs(x, state: _MegaMoEState, is_arch35: bool):
     rows, topk = state.topk_ids.shape
     ids = state.topk_ids.to(torch.int32).contiguous()
     weights = state.topk_weights.float().contiguous()
     active = (ids >= 0).all(dim=-1) & (weights != 0).any(dim=-1)
-    # Graph padding can use -1 or repeated expert IDs. The provider requires
-    # valid, distinct IDs even for rows with zero routing weights.
-    dummy_ids = _dummy_ids(topk, ids.device, state.padding_expert_start)
-    ids = torch.where(active[:, None], ids, dummy_ids)
+    padding_ids = get_padding_expert_ids(
+        topk, ids.device, expert_start=state.padding_expert_start
+    )
+    ids = torch.where(active[:, None], ids, padding_ids)
     weights = torch.where(active[:, None], weights, 0)
     if is_arch35:
         x = torch.where(active[:, None], x, 0)
     padded_rows = max(rows, 1) if is_arch35 else state.buffer_capacity
     pad = padded_rows - rows
     if pad:
-        x = F.pad(x, (0, 0, 0, pad))
-        ids = torch.cat((ids, dummy_ids.expand(pad, topk)), dim=0)
-        weights = F.pad(weights, (0, 0, 0, pad))
+        x, ids, weights = _pad_inputs(x, ids, weights, pad, padding_ids)
         active = torch.cat((active, active.new_zeros((pad,))))
     # arch35 accepts the local row count and disallows x_active_mask. Keep one
     # zero-weight dummy on an empty rank so URMA can still run the collective.
     return x.contiguous(), ids, weights, None if is_arch35 else active.to(torch.int8)
-
-
-def _resolve_num_token_non_padded() -> Optional[torch.Tensor]:
-    if not has_forward_context():
-        return None
-    get_bound = get_forward_context().moe_num_token_non_padded
-    return get_bound() if get_bound is not None else None
 
 
 def _can_fast_prepare(
@@ -554,73 +553,6 @@ def _compact_index_window_fits(
     )
 
 
-def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
-    key = (device, rows)
-    index = _ROW_INDICES.get(key)
-    if index is None:
-        index = torch.arange(rows, dtype=torch.int32, device=device)
-        _ROW_INDICES[key] = index
-    return index
-
-
-def _dummy_ids(topk: int, device: torch.device, start: int) -> torch.Tensor:
-    key = (device, topk, start)
-    ids = _DUMMY_IDS.get(key)
-    if ids is None:
-        ids = torch.arange(start, start + topk, dtype=torch.int32, device=device)
-        _DUMMY_IDS[key] = ids
-    return ids
-
-
-def _mask_cache_for_current_forward() -> Optional[dict]:
-    """Share masks across layers within one forward and execution phase."""
-    if not has_forward_context():
-        return None
-    owner = get_forward_context().moe_num_token_non_padded
-    if owner is None:
-        return None
-    # Capture must record its own mask ops. On return to eager, the same input
-    # buffers may hold new row counts or token IDs, invalidating earlier masks.
-    global _MASK_CACHE_OWNER, _MASK_CACHE_CAPTURING
-    capturing = is_npu() and torch.npu.is_current_stream_capturing()
-    if (
-        _MASK_CACHE_OWNER is None
-        or _MASK_CACHE_OWNER() is not owner
-        or _MASK_CACHE_CAPTURING != capturing
-    ):
-        try:
-            _MASK_CACHE_OWNER = weakref.ref(owner)
-        except TypeError:
-            return None
-        _MASK_CACHE_CAPTURING = capturing
-        _MASK_CACHE.clear()
-    return _MASK_CACHE
-
-
-def _get_active_mask(
-    rows: int,
-    num_token_non_padded: torch.Tensor,
-    dtype: torch.dtype = torch.int8,
-) -> torch.Tensor:
-    # Computed once per forward; replay refreshes the shared mask while all
-    # MegaMoE layers reuse it.
-    cache = _mask_cache_for_current_forward()
-    key = (
-        rows,
-        num_token_non_padded.device,
-        num_token_non_padded.data_ptr(),
-        dtype,
-    )
-    if cache is not None and key in cache:
-        return cache[key]
-    mask = (_row_indices(rows, num_token_non_padded.device) < num_token_non_padded).to(
-        dtype
-    )
-    if cache is not None:
-        cache[key] = mask
-    return mask
-
-
 def _is_npu_stream_capturing(device: torch.device) -> bool:
     return device.type == "npu" and torch.npu.is_current_stream_capturing()
 
@@ -653,21 +585,21 @@ def _prepare_inputs_fast(
 
     if is_arch35:
         # arch35 rejects x_active_mask; zero padded rows of x instead.
-        active = _get_active_mask(rows, num_token_non_padded, dtype=torch.bool)
+        active = get_active_mask(rows, num_token_non_padded, dtype=torch.bool)
         x = torch.where(active[:, None], x, 0)
         mask = None
     else:
         if not compact_index and rows < state.buffer_capacity:
             pad = state.buffer_capacity - rows
-            x = F.pad(x, (0, 0, 0, pad))
-            dummy_ids = _dummy_ids(topk, ids.device, state.padding_expert_start)
-            ids = torch.cat((ids, dummy_ids.expand(pad, topk)), dim=0)
-            weights = F.pad(weights, (0, 0, 0, pad))
+            padding_ids = get_padding_expert_ids(
+                topk, ids.device, expert_start=state.padding_expert_start
+            )
+            x, ids, weights = _pad_inputs(x, ids, weights, pad, padding_ids)
             mask_rows = state.buffer_capacity
         else:
             mask_rows = rows
         if num_token_non_padded is not None:
-            mask = _get_active_mask(mask_rows, num_token_non_padded)
+            mask = get_active_mask(mask_rows, num_token_non_padded)
         elif rows < mask_rows:
             mask = _get_static_active_mask(mask_rows, rows, x.device)
         else:
@@ -734,7 +666,7 @@ def run_mega_moe(
 
     # Skip resolving the count when the fast-prep contract already fails.
     num_token_non_padded = (
-        _resolve_num_token_non_padded()
+        get_num_token_non_padded()
         if state.valid_topk_ids and state.ep_size >= 2
         else None
     )
