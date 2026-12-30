@@ -2770,29 +2770,6 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
-def parse_live_update_http_json(raw_body: bytes):
-    from sglang.srt.live_update.manager import LiveUpdateReqInput
-
-    return msgspec.json.decode(raw_body, type=LiveUpdateReqInput)
-
-
-class LiveUpdateWorkerReqInput(BaseReq, kw_only=True):
-    tx_id: str = ""
-    step: str = "quiesce"
-    stash_epoch: str = ""
-    min_free_bytes: int = 0
-    prefill_chunk: int | None = None
-    old_files: dict[str, str | None] = {}
-    files: dict[str, str | None] = {}
-    plan_payload: dict[str, Any] | None = None
-    kernel_builds_payload: list[dict[str, Any]] = []
-
-
-class LiveUpdateWorkerReqOutput(BaseReq, kw_only=True):
-    # Named RankStepReply payloads all-gathered across TP ranks onto TP rank 0.
-    replies: list[dict[str, Any]] = []
-
-
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False
