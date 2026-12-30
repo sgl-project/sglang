@@ -6462,6 +6462,11 @@ class UnifiedRadixCache(BasePrefixCache):
             return True
 
         event = self.cache_controller.layer_done_counter.events[consumer_index]
+        # Readiness alone releases a consumer that never waits per layer: a
+        # decode batch carries no consumer index, so the PD local restore
+        # takes its go-ahead from here. A burst that failed to enqueue must
+        # raise here too, or those rows reach a forward uncopied.
+        event.raise_if_failed()
         # A burst still queued for enqueue has not recorded finish_event yet.
         return event.is_enqueue_done() and event.finish_event.query()
 

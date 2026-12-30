@@ -74,7 +74,13 @@ class _CPUController:
             producer_index=-1,
             num_counters=3,
             events=[
-                SimpleNamespace(finish_event=_Event(), is_enqueue_done=lambda: True)
+                # raise_if_failed: readiness raises on a burst that failed to
+                # enqueue, and these bursts always succeed.
+                SimpleNamespace(
+                    finish_event=_Event(),
+                    is_enqueue_done=lambda: True,
+                    raise_if_failed=lambda: None,
+                )
                 for _ in range(3)
             ],
         )

@@ -1307,6 +1307,7 @@ class HiCacheController:
                 self.load_enqueue_queue.task_done()
                 continue
             op, producer_event, fence_event = job
+            ack = None
             try:
                 ack = self._enqueue_load_burst_on_loader(
                     op=op, producer_event=producer_event, fence_event=fence_event
@@ -1321,6 +1322,19 @@ class HiCacheController:
                         op=op, producer_event=producer_event, exc=abort_exc
                     )
             finally:
+                if ack is None:
+                    # Unwinding on something the excepts above do not take,
+                    # a BaseException. Publish the burst anyway: without an
+                    # ack, this queue's join() and pop_load_ack would wait on
+                    # a loader that is gone.
+                    ack = self._poison_load_burst(
+                        op=op,
+                        producer_event=producer_event,
+                        exc=RuntimeError(
+                            "HiCache load-enqueue thread is unwinding; the "
+                            "burst it held was not submitted."
+                        ),
+                    )
                 with self._load_ack_appended:
                     self.ack_load_queue.append(ack)
                     self._queued_load_bursts -= 1

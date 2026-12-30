@@ -27,6 +27,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
+    HiCacheGraphEvents,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -645,6 +648,7 @@ class TestLoaderFailure(AsyncLoadEnqueueTestBase):
         self.assertTrue(
             waited.wait(TIMEOUT), "a failed burst left its consumer blocked"
         )
+        self.assertEqual(len(errors), 1, "the consumer read the burst's rows")
         self.assertIs(errors[0].__cause__, controller.mem_pool_host.failure)
         self.assertEqual([ack.node_ids for ack in controller.ack_load_queue], [[81]])
         self.assertEqual(controller.ack_load_queue[0].num_tokens, 0)
@@ -697,6 +701,7 @@ class TestLoaderFailure(AsyncLoadEnqueueTestBase):
         self.assertTrue(
             waited.wait(TIMEOUT), "a poisoned burst left its consumer blocked"
         )
+        self.assertEqual(len(errors), 1, "the consumer read the burst's rows")
         self.assertIs(errors[0].__cause__, broken)
         slot = controller.layer_done_counter.events[producer_id]
         self.assertTrue(slot.is_enqueue_done())
@@ -823,6 +828,48 @@ class TestLoadBackEventDone(AsyncLoadEnqueueTestBase):
         self.assertFalse(cache.is_load_back_event_done(slot))
         counter.events[slot].mark_enqueue_done()
         self.assertTrue(cache.is_load_back_event_done(slot))
+
+    def test_a_failed_slot_is_never_reported_done(self):
+        # A decode batch carries no consumer index, so the PD local restore
+        # releases its requests on this readiness alone, with no layer wait
+        # to raise in. Readiness itself has to raise.
+        counter = LayerDoneCounter(self.layer_num, async_enqueue=True)
+        cache = _RadixCacheView(SimpleNamespace(layer_done_counter=counter))
+
+        slot = counter.update_producer()
+        counter.events[slot].fail(RuntimeError("submission failed"))
+        counter.events[slot].mark_enqueue_done()
+        with self.assertRaises(RuntimeError) as caught:
+            cache.is_load_back_event_done(slot)
+        self.assertEqual(str(caught.exception.__cause__), "submission failed")
+
+
+class TestGraphEventBinding(AsyncLoadEnqueueTestBase):
+    """A captured graph replays the slot's raw events with no Python wait of
+    its own, so the bind is the only place left to stop a failed burst."""
+
+    class _Binder:
+        bind = HiCacheGraphEvents.bind
+
+        def __init__(self, counter, start_layer=0):
+            self.ready_events = {}
+            self.pool = SimpleNamespace(
+                layer_transfer_counter=counter, start_layer=start_layer
+            )
+
+    def test_binding_a_failed_slot_raises(self):
+        counter = LayerDoneCounter(self.layer_num, async_enqueue=True)
+        slot = counter.update_producer()
+        counter.set_consumer(slot)
+        counter.events[slot].mark_enqueue_done()
+        binder = self._Binder(counter)
+        # One non-empty binding, so bind() gets past its empty-work check.
+        waits = [[SimpleNamespace(layer=0, event_handle=0, node=object())]]
+
+        counter.events[slot].fail(RuntimeError("submission failed"))
+        with self.assertRaises(RuntimeError) as caught:
+            binder.bind([object()], waits)
+        self.assertEqual(str(caught.exception.__cause__), "submission failed")
 
 
 class TestHybridCounterOverride(AsyncLoadEnqueueTestBase):
