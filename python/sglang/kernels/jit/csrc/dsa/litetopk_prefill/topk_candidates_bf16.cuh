@@ -47,6 +47,7 @@
 
 #include "topk_candidates_common.cuh"
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 
 namespace sglang {
@@ -104,7 +105,7 @@ struct TopKCandidatesBF16Params {
 
 // The bf16 candidate top-k of one row: one CTA per row, `run` is the kernel body.
 // kTopK_ Selected elements per row (512 / 1024 / 2048).
-template <uint32_t kTopK_>
+template <uint32_t kTopK_, bool kDeterministic = false>
 struct TopKCandidatesBF16Impl {
   static constexpr uint32_t kTopK = kTopK_;
   static constexpr uint32_t kBlockSize = 256;
@@ -164,6 +165,7 @@ struct TopKCandidatesBF16Impl {
         uint32_t match[3];  // bin, count above it, count in it
         uint32_t counter, eq_counter;
         uint32_t value_min[kNumWarps], value_max[kNumWarps];
+        uint64_t tie_key64[kTieCap];  // deterministic tie keys (bf16_order << 32 | ~key_idx)
       } radix;
     };
   };
@@ -336,10 +338,38 @@ struct TopKCandidatesBF16Impl {
     return static_cast<uint32_t>(__dp4a(static_cast<int>(hi), static_cast<int>(0x80C0E0F0u), nib));  // -16..-128
   }
 
-  // Order-preserving 16-bit key of the bf16 `raw`: negatives below positives, -0 keyed as +0.
+  // Order-preserving 16-bit key of the bf16 `raw`: negatives below positives (-0 folded to +0 when kDeterministic).
   SGL_DEVICE static uint32_t order_key(uint32_t raw) {
-    raw = raw == 0x8000u ? 0u : raw;
-    return raw & 0x8000u ? ~raw & 0xFFFFu : raw | 0x8000u;
+    return topk_cands::bf16_order_key<kDeterministic, false>(raw);
+  }
+
+  SGL_DEVICE uint32_t phys_of(uint32_t e) const {
+    uint32_t o = 0;
+#pragma unroll
+    for (uint32_t s = 0; s < kMaxBanks; ++s) {
+      const uint32_t entry = smem.seg[s + 1][1];
+      o = e >= (entry & 0xFFFFu) ? (entry >> 16) : o;
+    }
+    return e + o;
+  }
+
+  // Map a candidate position `pos` to its row-local key index (before `out_offsets`).
+  // kMode: 0 identity, 1 layout 0, 2 staged layout-1, 3 banked via segment table, 4 staged layout-2.
+  template <int kMode>
+  SGL_DEVICE int32_t resolve_key_idx(
+      uint32_t pos, const int32_t* indices_row, uint32_t w_shift, uint32_t w_mask, uint32_t w_bcap, uint32_t idx_mask)
+      const {
+    if constexpr (kMode == 0) {
+      return static_cast<int32_t>(pos);
+    } else if constexpr (kMode == 1) {
+      return indices_row[pos];
+    } else if constexpr (kMode == 2) {
+      return static_cast<int32_t>(stg()[pos] & 0xFFFFu);
+    } else if constexpr (kMode == 4) {
+      return indices_row[(pos >> w_shift) * w_bcap + (pos & w_mask)];
+    } else {
+      return static_cast<int32_t>(indices_row[phys_of(pos)] & idx_mask);
+    }
   }
 
   // Composite rank key of the bf16 `raw` at row position `pos`: the order key above the inverted position.
@@ -583,7 +613,16 @@ struct TopKCandidatesBF16Impl {
   // holes. Fall back to a 2-round 8-bit CTA radix select over all candidates already resident in shared memory
   // (`stg()` / `stg16()` for staged rows, contiguous `smem.data` for all other layouts), reusing `smem.sel.tie_key`
   // as the 256-bin histogram and writing all kTopK winning positions directly into `smem.sel.ids`.
-  SGL_DEVICE static void select_wide_ties(Smem& smem, uint32_t tx, uint32_t n, bool staged, bool staged12, bool wide) {
+  SGL_DEVICE static void select_wide_ties(
+      Smem& smem,
+      uint32_t tx,
+      uint32_t n,
+      bool staged,
+      bool staged12,
+      bool wide,
+      const int32_t* indices_row,
+      uint32_t cap,
+      int mode) {
     static_assert(kTieCap == 256 && kBlockSize == 256);
     uint32_t* const hist = smem.sel.tie_key;
     const auto for_each_cand = [&](auto&& fn) {
@@ -609,14 +648,15 @@ struct TopKCandidatesBF16Impl {
     };
     const auto find_byte = [&](uint32_t need) {
       if (tx == 0) {
-        uint32_t above = 0, b = 255;
+        uint32_t above = 0, b = 255, c = 0;
         for (;; --b) {
-          const uint32_t c = hist[b];
+          c = hist[b];
           if (above + c >= need || b == 0) break;
           above += c;
         }
         smem.warp_sums[0] = b;
         smem.warp_sums[1] = above;
+        if constexpr (kDeterministic) smem.warp_sums[4] = c;
       }
       __syncthreads();
     };
@@ -641,6 +681,73 @@ struct TopKCandidatesBF16Impl {
     const uint32_t above1 = smem.warp_sums[1];
     const uint32_t kth = (hi_byte << 8) | lo_byte;
     const uint32_t remain = kTopK - above0 - above1;
+    if constexpr (kDeterministic) {
+      const auto resolve_pos = [&](uint32_t pos) -> int32_t {
+        if (mode == 0) return static_cast<int32_t>(pos);
+        if (mode == 1) return indices_row[pos];
+        if (mode == 2) {
+          const auto* const stg_ptr =
+              reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(&smem.data[0][0]) + kSpecOff);
+          return static_cast<int32_t>(stg_ptr[pos] & 0xFFFFu);
+        }
+        if (mode == 4) {
+          const uint32_t w_shift = staged12 ? 8u : 10u;
+          const uint32_t w_bcap = cap / (staged12 ? kSpec12Banks : kSpecBanks);
+          return indices_row[(pos >> w_shift) * w_bcap + (pos & ((1u << w_shift) - 1u))];
+        }
+        uint32_t o = 0;
+#pragma unroll
+        for (uint32_t s = 0; s < kMaxBanks; ++s) {
+          const uint32_t entry = smem.seg[s + 1][1];
+          o = pos >= (entry & 0xFFFFu) ? (entry >> 16) : o;
+        }
+        return static_cast<int32_t>(indices_row[pos + o] & (wide ? 0xFFFFFFFFu : 0xFFFFu));
+      };
+      uint32_t id_prefix = 0, id_remain = remain, id_total = smem.warp_sums[4];
+      uint32_t id_rounds = 0;
+#pragma unroll 1
+      for (uint32_t round = 0; round < 4 && id_total > id_remain; ++round) {
+        const uint32_t shift = 24 - 8 * round;
+        const uint32_t matched = round == 0 ? 0u : ~0u << (shift + 8);
+        hist[tx] = 0;
+        __syncthreads();
+        for_each_cand([&](uint32_t raw, uint32_t pos) {
+          if (order_key(raw) == kth) {
+            const uint32_t inv_id = ~static_cast<uint32_t>(resolve_pos(pos));
+            if (((inv_id ^ id_prefix) & matched) == 0) atomicAdd(&hist[(inv_id >> shift) & 0xFFu], 1u);
+          }
+        });
+        __syncthreads();
+        find_byte(id_remain);
+        id_prefix |= smem.warp_sums[0] << shift;
+        id_remain -= smem.warp_sums[1];
+        id_total = smem.warp_sums[4];
+        id_rounds = round + 1;
+      }
+      if (tx == 0) {
+        smem.warp_sums[2] = 0;
+        smem.warp_sums[3] = 0;
+      }
+      __syncthreads();
+      const uint32_t id_mask = id_rounds == 0 ? 0u : (~0u << (32u - 8u * id_rounds));
+      for_each_cand([&](uint32_t raw, uint32_t pos) {
+        const uint32_t k = order_key(raw);
+        if (k > kth) {
+          smem.sel.ids[atomicAdd(&smem.warp_sums[2], 1u)] = resolve_pos(pos);
+        } else if (k == kth) {
+          const int32_t key_idx = resolve_pos(pos);
+          const uint32_t inv_id = ~static_cast<uint32_t>(key_idx);
+          const uint32_t hi = inv_id & id_mask;
+          if (hi > id_prefix) {
+            smem.sel.ids[atomicAdd(&smem.warp_sums[2], 1u)] = key_idx;
+          } else if (hi == id_prefix) {
+            const uint32_t slot = atomicAdd(&smem.warp_sums[3], 1u);
+            if (slot < id_remain) smem.sel.ids[kTopK - id_remain + slot] = key_idx;
+          }
+        }
+      });
+      return;
+    }
     if (tx == 0) {
       smem.warp_sums[2] = 0;
       smem.warp_sums[3] = 0;
@@ -804,6 +911,112 @@ struct TopKCandidatesBF16Impl {
     if (active) {
       const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
       if (slot < remain) ids[quota - remain + slot] = pos;
+    }
+  }
+
+  template <uint32_t kSlots>
+  SGL_DEVICE void rank_ties_u64(int32_t* ids, uint32_t num, uint32_t quota) {
+    uint64_t held[kSlots];
+#pragma unroll
+    for (uint32_t s = 0; s < kSlots; ++s) {
+      const uint32_t j = s * device::kWarpThreads + lane_id;
+      held[s] = j < num ? smem.radix.tie_key64[j] : 0;
+    }
+    constexpr uint32_t kTargets = host::div_ceil(kSlots * device::kWarpThreads, kNumWarps);
+#pragma unroll
+    for (uint32_t i = 0; i < kTargets; ++i) {
+      const uint32_t t = i * kNumWarps + warp_id;
+      if (t < num) {
+        const uint64_t key = smem.radix.tie_key64[t];
+        uint32_t rank = 0;
+#pragma unroll
+        for (uint32_t s = 0; s < kSlots; ++s) {
+          rank += __popc(__ballot_sync(device::warp::kFullMask, held[s] > key));
+        }
+        if (lane_id == 0 && rank < quota) ids[rank] = static_cast<int32_t>(~static_cast<uint32_t>(key));
+      }
+    }
+  }
+
+  SGL_DEVICE void radix_ties_u64(int32_t* ids, uint64_t tie, uint32_t num, uint32_t quota) {
+    static_assert(kTieCap <= kBlockSize && kBlockSize == 256);
+    auto& r = smem.radix;
+    const bool mine = tx < num;
+    const uint32_t key = mine ? static_cast<uint32_t>(tie >> 32) : 0u;
+    const uint32_t inv_id = mine ? static_cast<uint32_t>(tie) : 0u;
+    const int32_t key_idx = static_cast<int32_t>(~inv_id);
+    const uint32_t warp_min = device::warp::reduce_min(mine ? key : 0xFFFFu);
+    const uint32_t warp_max = device::warp::reduce_max(key);
+    if (lane_id == 0) r.value_min[warp_id] = warp_min, r.value_max[warp_id] = warp_max;
+    r.hist[0][tx] = 0;
+    if (tx == 0) r.counter = 0, r.eq_counter = 0;
+    __syncthreads();
+    uint32_t lo = 0xFFFFu, hi = 0;
+#pragma unroll
+    for (uint32_t w = 0; w < kNumWarps; ++w) {
+      lo = min(lo, r.value_min[w]), hi = max(hi, r.value_max[w]);
+    }
+    bool active = mine;
+    uint32_t remain = quota, total = num;
+    if (lo != hi) {
+#pragma unroll
+      for (uint32_t round = 0; round < 2; ++round) {
+        const uint32_t shift = 8 - 8 * round;
+        uint32_t* hist = r.hist[round];
+        if (active) atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+        r.hist[(round + 1) % 2][tx] = 0;
+        __syncthreads();
+        const uint32_t cnt = hist[tx];
+        const uint32_t inc = topk_cands::prefix_sum(cnt);
+        if (lane_id == device::kWarpThreads - 1) smem.warp_sums[warp_id] = inc;
+        __syncthreads();
+        uint32_t prefix = inc;
+        for (uint32_t w = 0; w < warp_id; ++w) {
+          prefix += smem.warp_sums[w];
+        }
+        const uint32_t above = total - prefix;
+        if (above < remain && above + cnt >= remain) r.match[0] = tx, r.match[1] = above, r.match[2] = cnt;
+        __syncthreads();
+        const uint32_t bin = r.match[0];
+        remain -= r.match[1];
+        total = r.match[2];
+        if (active) {
+          const uint32_t b = (key >> shift) & 0xFFu;
+          if (b > bin) ids[atomicAdd(&r.counter, 1u)] = key_idx;
+          active = b == bin;
+        }
+      }
+    }
+#pragma unroll 1
+    for (uint32_t round = 0; round < 4 && total > remain; ++round) {
+      const uint32_t shift = 24 - 8 * round;
+      uint32_t* hist = r.hist[round % 2];
+      if (active) atomicAdd(&hist[(inv_id >> shift) & 0xFFu], 1u);
+      r.hist[(round + 1) % 2][tx] = 0;
+      __syncthreads();
+      const uint32_t cnt = hist[tx];
+      const uint32_t inc = topk_cands::prefix_sum(cnt);
+      if (lane_id == device::kWarpThreads - 1) smem.warp_sums[warp_id] = inc;
+      __syncthreads();
+      uint32_t prefix = inc;
+      for (uint32_t w = 0; w < warp_id; ++w) {
+        prefix += smem.warp_sums[w];
+      }
+      const uint32_t above = total - prefix;
+      if (above < remain && above + cnt >= remain) r.match[0] = tx, r.match[1] = above, r.match[2] = cnt;
+      __syncthreads();
+      const uint32_t bin = r.match[0];
+      remain -= r.match[1];
+      total = r.match[2];
+      if (active) {
+        const uint32_t b = (inv_id >> shift) & 0xFFu;
+        if (b > bin) ids[atomicAdd(&r.counter, 1u)] = key_idx;
+        active = b == bin;
+      }
+    }
+    if (active) {
+      const uint32_t slot = atomicAdd(&r.eq_counter, 1u);
+      if (slot < remain) ids[quota - remain + slot] = key_idx;
     }
   }
 
@@ -1069,20 +1282,39 @@ struct TopKCandidatesBF16Impl {
       const uint32_t idx_mask = wide ? 0xFFFFFFFFu : 0xFFFFu;
       const bool identity = smem.thr == -INFINITY && !packed;
       uint32_t seg = 0;  // banked rows: the segment of t (t rises along the loop)
-      static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) {
-        int32_t v = -1;
-        if (t < n) {
-          if (packed) {
-            while (t >= smem.seg[seg + 1][0]) {
-              ++seg;
+      if constexpr (kDeterministic) {
+        static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) {
+          int32_t v = INT_MAX;
+          if (t < n) {
+            if (packed) {
+              while (t >= smem.seg[seg + 1][0]) {
+                ++seg;
+              }
+              v = static_cast<int32_t>(indices_row[smem.seg[seg][2] + (t - smem.seg[seg][0])] & idx_mask);
+            } else {
+              v = identity ? static_cast<int32_t>(t) : indices_row[t];
             }
-            v = (indices_row[smem.seg[seg][2] + (t - smem.seg[seg][0])] & idx_mask) + off;
-          } else {
-            v = (identity ? static_cast<int32_t>(t) : indices_row[t]) + off;
           }
-        }
-        out[t] = v;
-      });
+          smem.sel.ids[t] = v;
+        });
+        __syncthreads();
+        topk_cands::sort_and_store_selected_ids<kTopK, kBlockSize, true>(smem.sel.ids, out, off, tx, lane_id);
+      } else {
+        static_loop<kTopK, kBlockSize>(tx, [&](uint32_t t) {
+          int32_t v = -1;
+          if (t < n) {
+            if (packed) {
+              while (t >= smem.seg[seg + 1][0]) {
+                ++seg;
+              }
+              v = (indices_row[smem.seg[seg][2] + (t - smem.seg[seg][0])] & idx_mask) + off;
+            } else {
+              v = (identity ? static_cast<int32_t>(t) : indices_row[t]) + off;
+            }
+          }
+          out[t] = v;
+        });
+      }
       if (tx == 0 && !packed) {
         ptx::mbar_wait_parity(&smem.full_bar[0], 0);  // no CTA exits with a copy in flight
       }
@@ -1152,8 +1384,129 @@ struct TopKCandidatesBF16Impl {
     // ---- rank the rank-k bin by value ----
     // the pivot bin's population, >= quota
     const uint32_t num_ties = smem.emit_counter >> 16;
+    if constexpr (kDeterministic) {
+      if (num_ties > kTieCap) {
+        const int32_t d_layout = smem.layout;
+        const bool d_packed = d_layout != 0;
+        const bool d_wide = d_layout == 2;
+        const bool d_staged = d_packed && (smem.staged & 1u) != 0;
+        const bool d_staged12 = d_packed && (smem.staged & 4u) != 0;
+        const int d_mode = (d_staged && !d_wide)     ? 2
+                           : (d_staged && d_wide)    ? 4
+                           : d_packed                ? 3
+                           : (smem.thr == -INFINITY) ? 0
+                                                     : 1;
+        const auto d_indices = params.indices + bx * params.indices_stride;
+        select_wide_ties(smem, tx, n, d_staged, d_staged12, d_wide, d_indices, params.cap, d_mode);
+      } else {
+        const uint32_t count_above = smem.count_above;
+        const uint32_t quota = kTopK - count_above;
+        int32_t* const tie_ids = smem.sel.ids + count_above;
+        // Resolve only tie keys before ranking (<= 1 load/thread); reload uniform metadata and
+        // indices pointer after ranking to avoid spilling across select_log/radix_ties_u64
+        // (`sizeof(Smem::radix) <= kSpecOff` keeps `stg()` live for the batched quad gather).
+        uint64_t my_tie = 0;
+        if (tx < num_ties) {
+          const int32_t t_layout = smem.layout;
+          const bool t_packed = t_layout != 0;
+          const bool t_wide = t_layout == 2;
+          const bool t_staged = t_packed && (smem.staged & 1u) != 0;
+          const bool t_staged12 = t_packed && (smem.staged & 4u) != 0;
+          const uint32_t w_shift = t_staged12 ? 8u : 10u;
+          const uint32_t w_mask = (1u << w_shift) - 1u;
+          const uint32_t w_bcap = params.cap / (t_staged12 ? kSpec12Banks : kSpecBanks);
+          const uint32_t idx_mask = t_wide ? 0xFFFFFFFFu : 0xFFFFu;
+          const auto t_indices = params.indices + bx * params.indices_stride;
+          const uint32_t tk = smem.sel.tie_key[tx];
+          const uint32_t pos = 0xFFFFu - (tk & 0xFFFFu);
+          int32_t key_idx;
+          if (t_staged && !t_wide) {
+            key_idx = resolve_key_idx<2>(pos, t_indices, w_shift, w_mask, w_bcap, idx_mask);
+          } else if (t_staged && t_wide) {
+            key_idx = resolve_key_idx<4>(pos, t_indices, w_shift, w_mask, w_bcap, idx_mask);
+          } else if (t_packed) {
+            key_idx = resolve_key_idx<3>(pos, t_indices, w_shift, w_mask, w_bcap, idx_mask);
+          } else if (smem.thr == -INFINITY) {
+            key_idx = resolve_key_idx<0>(pos, t_indices, w_shift, w_mask, w_bcap, idx_mask);
+          } else {
+            key_idx = resolve_key_idx<1>(pos, t_indices, w_shift, w_mask, w_bcap, idx_mask);
+          }
+          my_tie = (uint64_t{tk >> 16} << 32) | ~static_cast<uint32_t>(key_idx);
+        }
+        if (num_ties <= quota) {
+          if (tx < num_ties) tie_ids[tx] = static_cast<int32_t>(~static_cast<uint32_t>(my_tie));
+        } else if (num_ties <= 2 * kWarpThreads) {
+          if (tx < num_ties) smem.radix.tie_key64[tx] = my_tie;
+          __syncthreads();
+          if (num_ties <= kWarpThreads) {
+            rank_ties_u64<1>(tie_ids, num_ties, quota);
+          } else {
+            rank_ties_u64<2>(tie_ids, num_ties, quota);
+          }
+        } else {
+          radix_ties_u64(tie_ids, my_tie, num_ties, quota);
+        }
+        __syncthreads();
+        // Reload uniform metadata after ranking and issue all above-pivot gathers in flight.
+        const int32_t d_layout = smem.layout;
+        const bool d_packed = d_layout != 0;
+        const bool d_wide = d_layout == 2;
+        const bool d_staged = d_packed && (smem.staged & 1u) != 0;
+        const bool d_staged12 = d_packed && (smem.staged & 4u) != 0;
+        const uint32_t w_shift = d_staged12 ? 8u : 10u;
+        const uint32_t w_mask = (1u << w_shift) - 1u;
+        const uint32_t w_bcap = params.cap / (d_staged12 ? kSpec12Banks : kSpecBanks);
+        const uint32_t idx_mask = d_wide ? 0xFFFFFFFFu : 0xFFFFu;
+        const auto d_indices = params.indices + bx * params.indices_stride;
+        constexpr uint32_t kQuads = kTopK / 4;
+        constexpr uint32_t kPerThread = host::div_ceil(kQuads, kBlockSize);
+        const auto gather_above = [&](auto mode_t) {
+          constexpr int kMode = decltype(mode_t)::value;
+          AlignedVector<int32_t, 4> res[kPerThread];
+#pragma unroll
+          for (uint32_t r = 0; r < kPerThread; ++r) {
+            const uint32_t q4 = r * kBlockSize + tx;
+            const uint32_t base = 4 * q4;
+            if (q4 < kQuads && base < count_above) {
+              AlignedVector<int32_t, 4> ids;
+              ids.load(smem.sel.ids, q4);
+#pragma unroll
+              for (uint32_t i = 0; i < 4; ++i) {
+                res[r][i] = base + i < count_above
+                                ? resolve_key_idx<kMode>(
+                                      static_cast<uint32_t>(ids[i]), d_indices, w_shift, w_mask, w_bcap, idx_mask)
+                                : ids[i];
+              }
+            }
+          }
+#pragma unroll
+          for (uint32_t r = 0; r < kPerThread; ++r) {
+            const uint32_t q4 = r * kBlockSize + tx;
+            const uint32_t base = 4 * q4;
+            if (q4 < kQuads && base < count_above) res[r].store(smem.sel.ids, q4);
+          }
+        };
+        if (d_staged && !d_wide) {
+          gather_above(std::integral_constant<int, 2>{});
+        } else if (d_staged && d_wide) {
+          gather_above(std::integral_constant<int, 4>{});
+        } else if (d_packed) {
+          gather_above(std::integral_constant<int, 3>{});
+        } else if (smem.thr == -INFINITY) {
+          gather_above(std::integral_constant<int, 0>{});
+        } else {
+          gather_above(std::integral_constant<int, 1>{});
+        }
+      }
+      __syncthreads();
+      const int32_t off = params.out_offsets != nullptr ? params.out_offsets[bx] : 0;
+      const auto out = params.out + bx * params.out_stride;
+      topk_cands::sort_and_store_selected_ids<kTopK, kBlockSize>(smem.sel.ids, out, off, tx, lane_id);
+      return;
+    }
+
     if (num_ties > kTieCap) {
-      select_wide_ties(smem, tx, n, staged, staged12, wide);
+      select_wide_ties(smem, tx, n, staged, staged12, wide, nullptr, 0, 0);
     } else {
       const uint32_t count_above = smem.count_above;
       const uint32_t quota = kTopK - count_above;  // taken from the pivot bin, >= 1
@@ -1273,9 +1626,9 @@ __global__ __launch_bounds__(Impl::kBlockSize, Impl::kOccupancy)  //
   impl.run(params);
 }
 
-template <uint32_t kTopK>
+template <uint32_t kTopK, bool kDeterministic = false>
 struct TopKCandidatesBF16Kernel {
-  using C = TopKCandidatesBF16Impl<kTopK>;
+  using C = TopKCandidatesBF16Impl<kTopK, kDeterministic>;
   static constexpr auto kernel = topk_candidates_bf16_kernel<C>;
 
   static void

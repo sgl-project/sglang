@@ -13,9 +13,9 @@
 // Layout (vLLM #60618): each math warpgroup owns half of the rows (128 row x
 // head columns) and scans both halves of every tile, so one KV tile serves all
 // the CTA's rows.
-// Linear-term trick (vLLM #60618): relu(s) w = (|s| w + s w) / 2; the s w half
-// comes from the tensor core as 16 extra B rows per warpgroup (N = 144), so
-// the scores are not bitwise DeepGEMM's.
+// Linear-term trick (kExactRelu == false, vLLM #60618): relu(s) w = (|s| w + s w) / 2; the s w half
+// comes from the tensor core as 16 extra B rows per warpgroup (N = 144), so the scores are not bitwise
+// DeepGEMM's. With kExactRelu == true, the math warps compute exact fp32 ReLU (N = 128, 4 TMEM stages).
 //
 // Roles (384 threads): warps 0-7 math (two warpgroups), warp 8 TMA producer,
 // warp 9 UMMA issuer, warps 10-11 candidate drains (warp 10 also allocates
@@ -92,8 +92,8 @@ struct Fp8IndexerParams {
   const int32_t* __restrict__ ks;      // [rows] first visible key
   const int32_t* __restrict__ ke;      // [rows] one past the last visible key
   const float* __restrict__ kv_scale;  // [keys]
-  uint32_t* __restrict__ block_ready;  // [num_blocks] 1 once the block's thresholds are out (0 between launches)
-  uint32_t* __restrict__ block_done;   // [num_blocks] scan tiles of the block done (0 between launches)
+  uint32_t* __restrict__ block_ready;  // [tail_blocks] 1 once a tail block's thresholds are out (0 between launches)
+  uint32_t* __restrict__ block_done;   // [tail_blocks] scan tiles of a tail block done (0 between launches)
   float* __restrict__ cand_scores;     // [rows, cap]
   int32_t* __restrict__ cand_indices;  // [rows, cap], key - ks[row]
   int32_t* __restrict__ cand_count;    // [rows] number of scores >= T (may exceed cap)
@@ -104,10 +104,13 @@ struct Fp8IndexerParams {
   uint32_t num_keys;
   uint32_t cap;
   uint32_t topk;
-  uint32_t dense_bound;              // rows with at most this many keys take T = -inf
-  uint32_t tail_chunks;              // pieces per block of the last, partial wave (1: whole blocks)
-  uint2* __restrict__ sample_codes;  // [grid][Impl::kCodesPerCta] a block's sample codes between the two passes
-  uint32_t sample_limit[3];          // keys < limit[m] = (num_keys / S_m) * S_m are reachable through kv_strided[m]
+  uint32_t dense_bound;                 // rows with at most this many keys take T = -inf
+  uint32_t tail_chunks;                 // pieces per block of the last, partial wave (1: whole blocks)
+  uint2* __restrict__ sample_codes;     // [grid][Impl::kCodesPerCta] a block's sample codes between the two passes
+  uint32_t sample_limit[3];             // keys < limit[m] = (num_keys / S_m) * S_m are reachable through kv_strided[m]
+  int32_t* __restrict__ fallback_rows;  // nullable [>= rows], rows needing exact fallback
+  uint32_t* __restrict__ fallback_state;  // nullable [4]: {fallback_count, ...}
+  uint32_t* __restrict__ sched;           // dynamic unit counter (zero between launches)
 };
 
 namespace device::fp8_indexer {
@@ -226,12 +229,11 @@ SGL_DEVICE float reduce_heads_lin(const float* acc, const float* lin, const Weig
   return (sum.x + sum.y) * scale;
 }
 
+// 2 * relu(x) = x + |x| (FADD2 with |R| operand modifier; 0.5x applied once to scale).
 template <typename Weights>
 SGL_DEVICE void reduce_part_exact(const float* acc, const Weights& w, uint32_t j0, float2& sum_0, float2& sum_1) {
 #pragma unroll
   for (uint32_t j = 0; j < 16; j += 4) {
-    // 2 * relu(x) = x + |x| (exact for normal fp32 dot products; 0.5x applied to scale once).
-    // Uses FADD2 with |R| operand modifier instead of 2x scalar FMNMX.
     const auto a_0 = math::add_f32x2(make_float2(acc[j], acc[j + 1]), make_float2(fabsf(acc[j]), fabsf(acc[j + 1])));
     const auto a_1 =
         math::add_f32x2(make_float2(acc[j + 2], acc[j + 3]), make_float2(fabsf(acc[j + 2]), fabsf(acc[j + 3])));
@@ -239,7 +241,6 @@ SGL_DEVICE void reduce_part_exact(const float* acc, const Weights& w, uint32_t j
     sum_1 = math::fma_f32x2(a_1, w.pair(j0 + j + 2), sum_1);
   }
 }
-
 template <uint32_t kNumHeads, typename Weights>
 SGL_DEVICE float reduce_heads_exact(const float* acc, const Weights& w, float scale) {
   float2 sum_0 = make_float2(0.0f, 0.0f);
@@ -259,7 +260,7 @@ SGL_DEVICE float reduce_heads_exact(const float* acc, const Weights& w, float sc
 // kNumHeads    index heads (32 or 64).
 // kNumKVStages KV pipeline depth (32 KB per stage).
 // kNumQStages  Q pipeline depth.
-// kExactRelu   exact fp32 relu(s) * w without linear-term e4m3 splitting.
+// kExactRelu   exact fp32 ReLU reduction (no linear-term B rows).
 template <uint32_t kNumHeads, uint32_t kNumKVStages, uint32_t kNumQStages, bool kExactRelu = false>
 struct Fp8IndexerImpl {
   // 64 heads at most: a uint2 sample code holds 4 rows, a drain warp serves 4 rows (8 lanes each).
@@ -272,17 +273,20 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t kSplitKV = 256;
   static constexpr uint32_t kUmmaM = 128;
   static constexpr uint32_t kUmmaK = 32;
-  static constexpr uint32_t kLinTerms = kExactRelu ? 0u : 4u;
-  static constexpr uint32_t kLinRows = kExactRelu ? 0u : div_ceil(kRowsPerWG * 4u, 16u) * 16u;
+  static constexpr uint32_t kLinTerms = kExactRelu ? 0u : 4u;  // e4m3 terms of q' per row
+  // Linear-term B rows per warpgroup, padded to 16 (an M = 128 UMMA takes N in steps of 16); the padding rows are
+  // never written and their TMEM columns never read.
+  static constexpr uint32_t kLinRows = kExactRelu ? 0u : div_ceil(kRowsPerWG * kLinTerms, 16u) * 16u;
   static constexpr uint32_t kHeadCols = kRowsPerWG * kNumHeads;  // per warpgroup
   static constexpr uint32_t kUmmaN = kHeadCols + kLinRows;
   static constexpr uint32_t kNumTmemStages = kExactRelu ? 4u : 3u;
   static constexpr uint32_t kNumTmemCols = 512;
   static constexpr uint32_t kSlotsPerTile = 4;  // MMAs (TMEM slots) per KV tile
-  // Threshold samples use prime strides to avoid periodic aliasing on repeated text/logs:
-  // 67 up to 512K keys, 131 up to 1M, 257 above (each fits kMaxSampleTiles tiles of 256).
+  // Threshold samples are single keys on an odd stride: 65 up to 512K keys of span, 129 up to 1M, 257 above (at most
+  // kMaxSampleTiles tiles of 256). Top keys sit in runs, so a block of consecutive keys lands in one or misses it
+  // and makes the threshold noisy.
   static constexpr uint32_t sample_stride(uint32_t m) {
-    return m == 0 ? 67u : m == 1 ? 131u : 257u;
+    return m == 0 ? 65u : m == 1 ? 129u : 257u;
   }
   // Q stage: [lin WG0 16 | Q 256 | lin WG1 16] (each warpgroup's B is kUmmaN contiguous rows), 128 B swizzled rows.
   static constexpr uint32_t kQTmaRows = kBlockQ * kNumHeads;
@@ -306,6 +310,9 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t kInterval = 2;  // tiles per handoff
   // Slots a (warp, row) list holds per interval: one per lane and half tile.
   static constexpr uint32_t kListCap = kInterval * 2 * 32;
+  static constexpr uint32_t kSchedDepth = 4;
+  static constexpr uint32_t kSchedEnd = 0xffffffffu;
+  static constexpr uint32_t kSchedConsumers = kNumMathWarps + 3;  // 8 math + 1 MMA + 2 drain warps
   static constexpr uint32_t kMathRegs = 224, kSpecRegs = 56;
   static_assert(kNumTmemStages * kUmmaN <= kNumTmemCols);
   static_assert(kHeadCols == kUmmaM && kUmmaN % 16 == 0 && kUmmaN <= 256, "UMMA shape");
@@ -344,12 +351,13 @@ struct Fp8IndexerImpl {
     uint64_t h_empty[2][2];  // [bank][warpgroup]: arrived by its drain warp
     uint64_t drain_done;
     // Linear term: per Q stage the row scales s_r and the weights as w / (2 s_r).
-    float lin_scale[kNumQStages][kBlockQ];
-    alignas(16) float wscaled[kNumQStages][kBlockQ * kNumHeads];
-    uint64_t full_lin[kNumQStages];
+    float lin_scale[kExactRelu ? 1 : kNumQStages][kExactRelu ? 1 : kBlockQ];
+    alignas(16) float wscaled[kExactRelu ? 1 : kNumQStages][kExactRelu ? 1 : kBlockQ * kNumHeads];
+    uint64_t full_lin[kExactRelu ? 1 : kNumQStages];
     float thr[kBlockQ];
     uint32_t cnt[kBlockQ];  // candidates of a whole block's rows
-    uint32_t bad_nan[kBlockQ];
+    uint32_t ks_cur[kBlockQ];
+    uint32_t len_cur[kBlockQ];
     uint32_t sel_bin[kBlockQ];
     uint32_t sel_above[kBlockQ];
     uint32_t sel_rank[kBlockQ];
@@ -359,7 +367,11 @@ struct Fp8IndexerImpl {
     uint64_t empty_kv[kNumKVStages];
     uint64_t full_tmem[kNumTmemStages];
     uint64_t empty_tmem[kNumTmemStages];
+    uint64_t sched_full[kSchedDepth];
+    uint64_t sched_empty[kSchedDepth];
+    uint32_t sched_uid[kSchedDepth];
     uint32_t tmem_base;
+    uint32_t forward;  // 1: claim WHOLE blocks ascending (0..whole-1); 0: descending (longest first)
   };
   static constexpr uint32_t kSmemBytes = sizeof(Smem);
   static_assert(kSmemBytes <= 232448, "shared memory exceeds the 227 KB opt-in limit");
@@ -448,43 +460,46 @@ struct Fp8IndexerImpl {
     return b;
   }
 
-  // A CTA's work. Blocks go round-robin to the CTAs as whole units (sample, thresholds, scan) for the full waves;
-  // the last, partial wave of r blocks is split so it keeps every SM busy: each tail block gets a sample unit (on CTA
-  // j for tail block j, publishing its thresholds to global memory) and `tail_chunks` scan pieces (key fractions
-  // i / C of the block), ordered chunk-major so the pieces running at the same time scan the same keys and share L2.
+  // Dynamic work-stealing unit list. Units [0, whole) are WHOLE blocks ordered longest-first (ascending or
+  // descending by endpoint length) to balance causal/ragged batches while preserving wave-level KV locality in L2.
+  // When tail_chunks > 1, the remaining `tail` blocks get SAMPLE units [whole, whole + tail) strictly before their
+  // chunk-major PIECE units [whole + tail, total_units), guaranteeing every SAMPLE is claimed before any PIECE waits.
   enum class UnitKind { WHOLE, SAMPLE, PIECE };
   struct Unit {
     BlockInfo b;
     UnitKind kind;
     uint32_t sample_tiles;  // sample tiles the unit scores (0 for a piece)
     uint32_t t0, t1;        // the unit's scan tiles [t0, t1)
-    bool valid;             // false past the CTA's last unit
+    bool valid;             // false past the last unit
     // Whether the unit runs the pipeline: a block with keys, and a piece with tiles.
     SGL_DEVICE bool live() const {
       return valid && b.any && (kind != UnitKind::PIECE || t0 < t1);
     }
   };
-  SGL_DEVICE static Unit unit_at(const Fp8IndexerParams& params, uint32_t k) {
-    const uint32_t nb = params.num_blocks, grid = gridDim.x, c = blockIdx.x;
+  SGL_DEVICE static uint32_t total_unit_count(const Fp8IndexerParams& params) {
+    const uint32_t nb = params.num_blocks, grid = gridDim.x;
+    if (params.tail_chunks == 1) return nb;
+    return (nb / grid) * grid + (nb % grid) * (1u + params.tail_chunks);
+  }
+  SGL_DEVICE static Unit unit_from_uid(const Fp8IndexerParams& params, uint32_t uid, bool forward) {
+    const uint32_t nb = params.num_blocks, grid = gridDim.x;
     const uint32_t full = nb / grid, tail = nb % grid;
+    const uint32_t whole = params.tail_chunks == 1 ? nb : full * grid;
     Unit u{};
-    uint32_t blk = c + k * grid, chunk = 0;
-    u.kind = UnitKind::WHOLE;
+    uint32_t blk = 0, chunk = 0;
     u.valid = true;
-    if (k >= full) {
-      if (params.tail_chunks == 1) {
-        u.valid = k == full && c < tail;
-      } else if (k == full && c < tail) {
-        u.kind = UnitKind::SAMPLE;
-      } else {
-        const uint32_t piece = c + (k - full - (c < tail ? 1 : 0)) * grid;
-        blk = full * grid + piece % max(tail, 1u);
-        chunk = piece / max(tail, 1u);
-        u.kind = UnitKind::PIECE;
-        u.valid = piece < tail * params.tail_chunks;
-      }
+    if (uid < whole) {
+      u.kind = UnitKind::WHOLE;
+      blk = forward ? uid : (whole - 1u - uid);
+    } else if (uid < whole + tail) {
+      u.kind = UnitKind::SAMPLE;
+      blk = whole + (uid - whole);
+    } else {
+      const uint32_t piece = uid - whole - tail;
+      u.kind = UnitKind::PIECE;
+      blk = whole + piece % max(tail, 1u);
+      chunk = piece / max(tail, 1u);
     }
-    if (!u.valid) return u;
     u.b = make_block_info(params, blk);
     // Piece starts are multiples of kInterval, so a piece's handoff intervals line up with the tile index.
     const uint32_t splits = u.b.splits;
@@ -505,6 +520,15 @@ struct Fp8IndexerImpl {
         break;
     }
     return u;
+  }
+  SGL_DEVICE static uint32_t sched_peek(Smem& smem, uint32_t k) {
+    const uint32_t slot = k % kSchedDepth;
+    ptx::mbar_wait_parity(&smem.sched_full[slot], (k / kSchedDepth) & 1u);
+    return smem.sched_uid[slot];
+  }
+  SGL_DEVICE static void sched_release(Smem& smem, uint32_t k, uint32_t lane_id) {
+    __syncwarp();
+    if (lane_id == 0) ptx::mbar_arrive(&smem.sched_empty[k % kSchedDepth]);
   }
 
   // One warp: the linear-term rows [r_begin, r_end) of Q stage `qs`. q'_r = sum_h (w_rh / 2) q_rh (lane l owns dims
@@ -584,16 +608,35 @@ struct Fp8IndexerImpl {
     __syncwarp();
   }
 
-  // The TMA warp: per unit its block's Q and weights, then a whole or sample unit's sample tiles, then the scan
-  // tiles.
+  // The TMA warp: dynamically claims units from `params.sched`, publishes each unit's id to the SMEM schedule ring,
+  // and loads Q, weights, sample tiles, and scan tiles.
   SGL_DEVICE static void
   load_warp(const Fp8IndexerParams& params, const Fp8IndexerTensorMaps& tmaps, Smem& smem, uint32_t lane_id) {
     ptx::setmaxnreg_dec<kSpecRegs>();
+    const bool forward = smem.forward != 0;
+    const uint32_t total_units = total_unit_count(params);
     Ring<kNumQStages> q_pipe;
     Ring<kNumKVStages> kv_pipe;
     for (uint32_t ui = 0;; ++ui) {
-      const Unit u = unit_at(params, ui);
-      if (!u.valid) break;
+      const uint32_t slot = ui % kSchedDepth;
+      ptx::mbar_wait_parity(&smem.sched_empty[slot], ((ui / kSchedDepth) & 1u) ^ 1u);
+      uint32_t uid = kSchedEnd;
+      if (lane_id == 0) {
+        if (ui == 0) {
+          uid = blockIdx.x;
+        } else {
+          // Exact self-zero: total atomicAdd calls across all CTAs == total_units (total_units >= gridDim.x).
+          const uint32_t a = atomicAdd(params.sched, 1u);
+          if (a + 1u == total_units) atomicExch(params.sched, 0u);
+          const uint32_t cand = gridDim.x + a;
+          if (cand < total_units) uid = cand;
+        }
+        smem.sched_uid[slot] = uid;
+        ptx::mbar_arrive(&smem.sched_full[slot]);
+      }
+      uid = warp::broadcast(uid, 0);
+      if (uid == kSchedEnd) break;
+      const Unit u = unit_from_uid(params, uid, forward);
       if (!u.live()) continue;
       const BlockInfo& b = u.b;
       const auto [qs, qph] = q_pipe.advance();
@@ -666,6 +709,7 @@ struct Fp8IndexerImpl {
   SGL_DEVICE static void mma_warp(const Fp8IndexerParams& params, Smem& smem, uint32_t tmem_base) {
     ptx::setmaxnreg_dec<kSpecRegs>();
     if (!warp::elect_one_lane()) return;
+    const bool forward = smem.forward != 0;
     Ring<kNumQStages> q_pipe;
     Ring<kNumKVStages> kv_pipe;
     Ring<kNumTmemStages> tmem_pipe;
@@ -673,13 +717,19 @@ struct Fp8IndexerImpl {
     const auto kv_desc0 = tcgen05::make_desc_kmajor_sw128(smem.kv[0]);
     const auto q_desc0 = tcgen05::make_desc_kmajor_sw128(smem.q[0]);
     for (uint32_t ui = 0;; ++ui) {
-      const Unit u = unit_at(params, ui);
-      if (!u.valid) break;
-      if (!u.live()) continue;
+      const uint32_t uid = sched_peek(smem, ui);
+      if (uid == kSchedEnd) break;
+      const Unit u = unit_from_uid(params, uid, forward);
+      if (!u.live()) {
+        ptx::mbar_arrive(&smem.sched_empty[ui % kSchedDepth]);
+        continue;
+      }
       const BlockInfo& b = u.b;
       const auto [qs, qph] = q_pipe.advance();
       ptx::mbar_wait_parity(&smem.full_q[qs], qph);
-      if constexpr (!kExactRelu) ptx::mbar_wait_parity(&smem.full_lin[qs], qph);
+      if constexpr (!kExactRelu) {
+        ptx::mbar_wait_parity(&smem.full_lin[qs], qph);
+      }
       tcgen05::fence_after_thread_sync();
       const auto b_desc = q_desc0.advance_bytes(qs * kQBytes);
       const uint32_t total = u.sample_tiles + u.t1 - u.t0;
@@ -725,6 +775,7 @@ struct Fp8IndexerImpl {
         }
       }
       ptx::mbar_arrive(&smem.empty_q[qs]);
+      ptx::mbar_arrive(&smem.sched_empty[ui % kSchedDepth]);
     }
   }
 
@@ -784,26 +835,29 @@ struct Fp8IndexerImpl {
   // A piece's scan is drained: count its tiles; the block's last piece writes the rows' overflow flags and resets the
   // block's workspace for the next launch.
   SGL_DEVICE static void finish_piece(const Fp8IndexerParams& params, uint32_t blk, uint32_t tiles, uint32_t splits) {
+    const uint32_t slot = blk - (params.num_blocks / gridDim.x) * gridDim.x;
     __threadfence();
-    if (atomicAdd(params.block_done + blk, tiles) + tiles != splits) return;
+    if (atomicAdd(params.block_done + slot, tiles) + tiles != splits) return;
     __threadfence();
 #pragma unroll
     for (uint32_t i = 0; i < kBlockQ; ++i) {
       const uint32_t row = blk * kBlockQ + i;
       if (row < params.num_rows) {
         const uint32_t c = static_cast<uint32_t>(__ldcg(params.cand_count + row));
-        if constexpr (kExactRelu) {
-          const int32_t ks_r = min(max(__ldg(params.ks + row), 0), static_cast<int32_t>(params.num_keys));
-          const int32_t ke_r = min(max(__ldg(params.ke + row), ks_r), static_cast<int32_t>(params.num_keys));
-          const uint32_t need = min(params.topk, static_cast<uint32_t>(ke_r - ks_r));
-          if (c > params.cap || c < need) params.overflow[row] = 1;
-        } else {
-          params.overflow[row] = c > params.cap;
+        const bool ovf = c > params.cap;
+        params.overflow[row] = ovf ? 1 : 0;
+        if (params.fallback_rows != nullptr && (ovf || c < params.topk)) {
+          const uint32_t s = min(static_cast<uint32_t>(max(__ldg(params.ks + row), 0)), params.num_keys);
+          const uint32_t e = max(min(static_cast<uint32_t>(max(__ldg(params.ke + row), 0)), params.num_keys), s);
+          if (ovf || c < e - s) {
+            const uint32_t slot_fb = atomicAdd(&params.fallback_state[0], 1u);
+            params.fallback_rows[slot_fb] = static_cast<int32_t>(row);
+          }
         }
       }
     }
-    params.block_done[blk] = 0;
-    params.block_ready[blk] = 0;
+    params.block_done[slot] = 0;
+    params.block_ready[slot] = 0;
   }
 
   // One tile half's ballots of the warpgroup's rows into the drain's mask table.
@@ -826,47 +880,67 @@ struct Fp8IndexerImpl {
     // TMEM lane quadrant of this warp.
     const uint32_t taddr = tmem_base + ((warp_id % 4) * 32u << 16);
     const uint32_t heads_col = slot_heads_col(wg);
-    const uint32_t lin_col = slot_lin_col(wg);
+    [[maybe_unused]] const uint32_t lin_col = slot_lin_col(wg);
     const uint32_t row0 = wg * kRowsPerWG;  // this warpgroup's first row of the block
     // Whether this lane writes the block's per-row outputs of row row0 + lane_id.
     const bool row_owner = warp_id % 4 == 0 && lane_id < kRowsPerWG;
-    Ring<kNumQStages> q_pipe;
     Ring<kNumKVStages> kv_pipe;
     Ring<kNumTmemStages> tmem_pipe;
     tmem_pipe.advance(wg);
     uint32_t emit_epoch = 0;  // interval handoffs so far (bank = epoch & 1)
-    uint32_t drain_phase = 0;
+    uint32_t q_drain = 0;     // bits [30:0] = Q stage step, bit 31 = drain_done phase
+    const bool forward = smem.forward != 0;
     float weights[kRowsPerWG][kNumHeads];
     for (uint32_t ui = 0;; ++ui) {
-      const Unit u = unit_at(params, ui);
-      if (!u.valid) break;
-      const BlockInfo& b = u.b;
-      if (!b.any) {
+      const uint32_t uid = warp::broadcast(sched_peek(smem, ui), 0);
+      if (uid == kSchedEnd) break;
+      const Unit u_raw = unit_from_uid(params, uid, forward);
+      // Broadcast per-unit scalars from lane 0 so ptxas keeps the block loop and pipeline rings in uniform registers.
+      const bool b_any = warp::broadcast(static_cast<uint32_t>(u_raw.b.any), 0) != 0;
+      const uint32_t blk = warp::broadcast(u_raw.b.blk, 0);
+      const auto kind = static_cast<UnitKind>(warp::broadcast(static_cast<uint32_t>(u_raw.kind), 0));
+      if (!b_any) {
         // Rows without keys: no pipeline, the sample unit writes their outputs.
-        const uint32_t row = b.blk * kBlockQ + row0 + lane_id;
-        if (u.kind != UnitKind::PIECE && row_owner && row < params.num_rows) {
+        const uint32_t row = blk * kBlockQ + row0 + lane_id;
+        if (kind != UnitKind::PIECE && row_owner && row < params.num_rows) {
           params.thresholds[row] = INFINITY;
           params.cand_count[row] = 0;
           params.overflow[row] = 0;
         }
+        sched_release(smem, ui, lane_id);
         continue;
       }
-      if (!u.live()) continue;
-      // This warpgroup's rows and the unit's scalars, copied out of `u`: capturing it in the lambdas below, a run-time
-      // index into it, or keeping it alive across the scan puts it on the stack or spills registers.
+      const uint32_t t0 = warp::broadcast(u_raw.t0, 0);
+      const uint32_t t1 = warp::broadcast(u_raw.t1, 0);
+      if (kind == UnitKind::PIECE && t0 >= t1) {
+        sched_release(smem, ui, lane_id);
+        continue;
+      }
+      // This warpgroup's rows and the unit's scalars, copied out of `u_raw` as uniform registers.
+      // `ks` and `len` live in SMEM across the scan so edge-only range checks do not occupy 8 lane registers in the
+      // interior loop (keeps math_warps at STACK:0 with zero LDS in the interior scan).
       uint32_t ks[kRowsPerWG], len[kRowsPerWG];
+      uint32_t need_t = 0;
 #pragma unroll
       for (uint32_t i = 0; i < kRowsPerWG; ++i) {
-        ks[i] = wg ? b.ks[kRowsPerWG + i] : b.ks[i];  // constant indices: the arrays stay in registers
-        len[i] = wg ? b.len[kRowsPerWG + i] : b.len[i];
+        ks[i] = warp::broadcast(wg ? u_raw.b.ks[kRowsPerWG + i] : u_raw.b.ks[i], 0);
+        len[i] = warp::broadcast(wg ? u_raw.b.len[kRowsPerWG + i] : u_raw.b.len[i], 0);
+        need_t |= (len[i] > params.dense_bound ? 1u : 0u) << i;
       }
-      const uint32_t kv_lo = b.kv_lo, stride = b.stride, sample_tiles = u.sample_tiles, blk = b.blk, splits = b.splits;
-      const uint32_t sbase = b.sbase, slimit = b.slimit;
-      const uint32_t t0 = u.t0, t1 = u.t1;
-      const UnitKind kind = u.kind;
+      const uint32_t kv_lo = warp::broadcast(u_raw.b.kv_lo, 0);
+      const uint32_t stride = warp::broadcast(u_raw.b.stride, 0);
+      const uint32_t sample_tiles = warp::broadcast(u_raw.sample_tiles, 0);
+      const uint32_t splits = warp::broadcast(u_raw.b.splits, 0);
+      const uint32_t sbase = warp::broadcast(u_raw.b.sbase, 0);
+      const uint32_t slimit = warp::broadcast(u_raw.b.slimit, 0);
+      uint32_t full_beg, full_end;
+      full_tile_range(ks, len, kv_lo, splits, full_beg, full_end);
       // Length of row `warp_id` of the block, for the per-row selection warps.
-      const uint32_t len_w = warp_id < kBlockQ ? select_at(b.len, warp_id) : 0u;
-      const auto [qs, qph] = q_pipe.advance();
+      const uint32_t len_w = warp_id < kBlockQ ? warp::broadcast(select_at(u_raw.b.len, warp_id), 0) : 0u;
+      const uint32_t q_step = q_drain & 0x7fffffffu;
+      const uint32_t qs = q_step % kNumQStages;
+      const uint32_t qph = (q_step / kNumQStages) & 1u;
+      q_drain = (q_drain & 0x80000000u) | ((q_step + 1u) & 0x7fffffffu);
       // Unit setup: zero the histograms (the previous unit's readers passed its final barrier), then wait for Q, the
       // weights and the linear-term rows.
       for (uint32_t j = threadIdx.x; j < 2 * kBlockQ * 128 / 4; j += kNumMathThreads) {
@@ -876,12 +950,13 @@ struct Fp8IndexerImpl {
       }
       if (row_owner) {
         smem.cnt[row0 + lane_id] = 0;
-        if constexpr (kExactRelu) smem.bad_nan[row0 + lane_id] = 0;
+        smem.ks_cur[row0 + lane_id] = select_at(ks, lane_id);
+        smem.len_cur[row0 + lane_id] = select_at(len, lane_id);
       }
       ptx::mbar_wait_parity(&smem.full_q[qs], qph);
-      if constexpr (!kExactRelu) ptx::mbar_wait_parity(&smem.full_lin[qs], qph);
-      float row_s[kRowsPerWG];
+      [[maybe_unused]] float row_s[kExactRelu ? 1 : kRowsPerWG];
       if constexpr (!kExactRelu) {
+        ptx::mbar_wait_parity(&smem.full_lin[qs], qph);
 #pragma unroll
         for (uint32_t i = 0; i < kRowsPerWG; ++i) {
           row_s[i] = smem.lin_scale[qs][row0 + i];
@@ -893,12 +968,6 @@ struct Fp8IndexerImpl {
       const auto row_weights_s = [&](uint32_t i) { return WeightsSmem{&w_src[i * kNumHeads]}; };
       const auto row_weights = [&](uint32_t i) { return WeightsReg{weights[i]}; };
       ptx::bar_sync(BAR_MATH, kNumMathThreads);
-
-      uint32_t need_t = 0;
-#pragma unroll
-      for (uint32_t i = 0; i < kRowsPerWG; ++i) {
-        need_t |= (len[i] > params.dense_bound ? 1u : 0u) << i;
-      }
 
       // This thread's sample codes of the block (see kCodesPerCta).
       uint2* const codes = params.sample_codes + blockIdx.x * kCodesPerCta + threadIdx.x;
@@ -922,7 +991,7 @@ struct Fp8IndexerImpl {
 #pragma unroll
           for (uint32_t i = 0; i < kRowsPerWG; ++i) {
             float acc[kNumHeads];
-            float lin[kExactRelu ? 1 : kLinTerms];
+            [[maybe_unused]] float lin[kExactRelu ? 1 : kLinTerms];
             tcgen05::ld_32x32b<kNumHeads>(taddr + ts * kUmmaN + heads_col + i * kNumHeads, acc);
             if constexpr (!kExactRelu) {
               tcgen05::ld_32x32b<kLinTerms>(taddr + ts * kUmmaN + lin_col + i * kLinTerms, lin);
@@ -938,7 +1007,8 @@ struct Fp8IndexerImpl {
             } else {
               score = reduce_heads_lin<kNumHeads>(acc, lin, row_weights_s(i), scale) * row_s[i];
             }
-            const bool valid = ((need_t >> i) & 1u) && (key - ks[i]) < len[i] && key < slimit && (score == score);
+            const bool valid = ((need_t >> i) & 1u) && (key - smem.ks_cur[row0 + i]) < smem.len_cur[row0 + i] &&
+                               key < slimit && (score == score);
             code[i] = valid ? f16_code(ptx::cvt_rm_f16_f32(score)) : 0u;  // 0: not a sample (no real code is 0)
             if (valid) hist_add(smem.hist[row0 + i], code[i] >> 8);
           }
@@ -987,12 +1057,12 @@ struct Fp8IndexerImpl {
       } else if (kind != UnitKind::PIECE) {
 #pragma unroll
         for (uint32_t i = 0; i < kRowsPerWG; ++i) {
-          thr[i] = len[i] == 0 ? INFINITY : -INFINITY;
+          thr[i] = smem.len_cur[row0 + i] == 0 ? INFINITY : -INFINITY;
         }
       } else {
         // A piece: the sample unit of the block published the thresholds.
         if (warp_id == 0 && lane_id == 0) {
-          while (ptx::ld_acquire_gpu(params.block_ready + blk) == 0) {
+          while (ptx::ld_acquire_gpu(params.block_ready + (blk - (params.num_blocks / gridDim.x) * gridDim.x)) == 0) {
             __nanosleep(64);
           }
         }
@@ -1008,11 +1078,11 @@ struct Fp8IndexerImpl {
       // One tile; `edge`: the per-key range check is needed (some row does not see the whole tile). TMEM is read in
       // 16-column parts into two landing buffers: a part lands while the previous one reduces, also across rows and
       // slots (36 registers next to the register weights, no spills).
-      float acc_a[16], lin_a[kExactRelu ? 1 : kLinTerms];
-      float acc_b[16], lin_b[kExactRelu ? 1 : kLinTerms];
-      bool nan_row[kRowsPerWG] = {};
+      constexpr uint32_t kLinBuf = kExactRelu ? 1u : kLinTerms;
+      float acc_a[16], lin_a[kLinBuf];
+      float acc_b[16], lin_b[kLinBuf];
       // Part of a row: columns [c0, c0 + 16) of row r (the linear columns with the first part).
-      const auto load_half = [&](uint32_t ts, uint32_t r, uint32_t c0, float* acc, float* lin) {
+      const auto load_half = [&](uint32_t ts, uint32_t r, uint32_t c0, float* acc, [[maybe_unused]] float* lin) {
         tcgen05::ld_32x32b<16>(taddr + ts * kUmmaN + heads_col + r * kNumHeads + c0, acc);
         if constexpr (!kExactRelu) {
           if (c0 == 0) tcgen05::ld_32x32b<kLinTerms>(taddr + ts * kUmmaN + lin_col + r * kLinTerms, lin);
@@ -1037,7 +1107,7 @@ struct Fp8IndexerImpl {
           const uint32_t half = h;  // the KV half this thread scans
           const uint32_t idx = half * 128 + tid_wg;
           const uint32_t key = kv_lo + t * kSplitKV + idx;
-          const float scale = smem.sf_kv[s][idx];
+          const float scale = kExactRelu ? smem.sf_kv[s][idx] * 0.5f : smem.sf_kv[s][idx];
           float score[kRowsPerWG];
           bool pass[kRowsPerWG];
           bool any = false;
@@ -1096,14 +1166,14 @@ struct Fp8IndexerImpl {
             }
             const auto sum = math::add_f32x2(s0, s1);
             if constexpr (kExactRelu) {
-              score[r] = (sum.x + sum.y) * (scale * 0.5f);
-              const bool in_range = !decltype(edge)::value || (key - ks[r]) < len[r];
-              nan_row[r] = nan_row[r] || (in_range && !(score[r] == score[r]));
+              score[r] = (sum.x + sum.y) * scale;
             } else {
               score[r] = ((sum.x + sum.y) * scale) * row_s[r];
             }
             pass[r] = score[r] >= thr[r];
-            if constexpr (decltype(edge)::value) pass[r] = pass[r] && (key - ks[r]) < len[r];
+            if constexpr (decltype(edge)::value) {
+              pass[r] = pass[r] && (key - smem.ks_cur[row0 + r]) < smem.len_cur[row0 + r];
+            }
             any |= pass[r];
             if (r + 1 == kRowsPerWG && more) load_half(ts, 0, 0, acc_a, lin_a);
           }
@@ -1136,8 +1206,6 @@ struct Fp8IndexerImpl {
           ++emit_epoch;
         }
       };
-      uint32_t full_beg, full_end;
-      full_tile_range(ks, len, kv_lo, splits, full_beg, full_end);
 #pragma unroll
       for (uint32_t i = 0; i < kRowsPerWG; ++i) {
 #pragma unroll
@@ -1165,40 +1233,41 @@ struct Fp8IndexerImpl {
           scan_tile(t, std::true_type{});
         }
       }
-      if constexpr (kExactRelu) {
-#pragma unroll
-        for (uint32_t r = 0; r < kRowsPerWG; ++r) {
-          if (nan_row[r]) smem.bad_nan[row0 + r] = 1;
-        }
-      }
-      // The next block's linear-term rows, one row per math warp, while the drains finish (its Q landed long ago:
-      // the stage was free since the block before this one ended).
       if constexpr (!kExactRelu) {
-        if (warp_id < kBlockQ && unit_at(params, ui + 1).live()) {
-          Ring<kNumQStages> peek = q_pipe;
-          const auto nxt = peek.advance();
-          ptx::mbar_wait_parity(&smem.full_q[nxt.idx], nxt.phase);
-          write_lin_rows(smem, nxt.idx, lane_id, warp_id, warp_id + 1);
-          // kBlockQ warps x (32 / kBlockQ) lanes = the barrier's 32 arrivals.
-          if (lane_id < 32 / kBlockQ) ptx::mbar_arrive(&smem.full_lin[nxt.idx]);
+        // The next block's linear-term rows, one row per math warp, while the drains finish (its Q landed long ago:
+        // the stage was free since the block before this one ended).
+        if (warp_id < kBlockQ) {
+          const uint32_t nxt_uid = sched_peek(smem, ui + 1);
+          if (nxt_uid != kSchedEnd && unit_from_uid(params, nxt_uid, forward).live()) {
+            const uint32_t nxt_step = q_drain & 0x7fffffffu;
+            const uint32_t nxt_qs = nxt_step % kNumQStages;
+            const uint32_t nxt_qph = (nxt_step / kNumQStages) & 1u;
+            ptx::mbar_wait_parity(&smem.full_q[nxt_qs], nxt_qph);
+            write_lin_rows(smem, nxt_qs, lane_id, warp_id, warp_id + 1);
+            // kBlockQ warps x (32 / kBlockQ) lanes = the barrier's 32 arrivals.
+            if (lane_id < 32 / kBlockQ) ptx::mbar_arrive(&smem.full_lin[nxt_qs]);
+          }
         }
       }
       if (kind == UnitKind::WHOLE) {
-        ptx::mbar_wait_parity(&smem.drain_done, drain_phase);
-        drain_phase ^= 1;
+        ptx::mbar_wait_parity(&smem.drain_done, q_drain >> 31);
+        q_drain ^= 0x80000000u;
         ptx::bar_sync(BAR_MATH, kNumMathThreads);
         const uint32_t row = blk * kBlockQ + row0 + lane_id;
         if (row_owner && row < params.num_rows) {
           const uint32_t c = smem.cnt[row0 + lane_id];
+          const bool ovf = c > params.cap;
           params.cand_count[row] = static_cast<int32_t>(c);
-          if constexpr (kExactRelu) {
-            const uint32_t row_len = select_at(len, lane_id);
-            const uint32_t need = min(params.topk, row_len);
-            params.overflow[row] = (c > params.cap || c < need || smem.bad_nan[row0 + lane_id] != 0) ? 1 : 0;
-          } else {
-            params.overflow[row] = c > params.cap ? 1 : 0;
-          }
+          params.overflow[row] = ovf ? 1 : 0;
           params.thresholds[row] = select_at(thr, lane_id);
+          if (params.fallback_rows != nullptr && (ovf || c < params.topk)) {
+            const uint32_t s = min(static_cast<uint32_t>(max(__ldg(params.ks + row), 0)), params.num_keys);
+            const uint32_t e = max(min(static_cast<uint32_t>(max(__ldg(params.ke + row), 0)), params.num_keys), s);
+            if (ovf || c < e - s) {
+              const uint32_t slot = atomicAdd(&params.fallback_state[0], 1u);
+              params.fallback_rows[slot] = static_cast<int32_t>(row);
+            }
+          }
         }
       } else if (kind == UnitKind::SAMPLE) {
         // Publish the block: its thresholds and zeroed counters, then the ready flag the pieces wait for.
@@ -1206,26 +1275,20 @@ struct Fp8IndexerImpl {
         if (row_owner && row < params.num_rows) {
           params.thresholds[row] = select_at(thr, lane_id);
           params.cand_count[row] = 0;
-          if constexpr (kExactRelu) params.overflow[row] = 0;
           __threadfence();
         }
         ptx::bar_sync(BAR_MATH, kNumMathThreads);
-        if (warp_id == 0 && lane_id == 0) ptx::st_release_gpu(params.block_ready + blk, 1);
+        if (warp_id == 0 && lane_id == 0)
+          ptx::st_release_gpu(params.block_ready + (blk - (params.num_blocks / gridDim.x) * gridDim.x), 1);
       } else {
-        ptx::mbar_wait_parity(&smem.drain_done, drain_phase);
-        drain_phase ^= 1;
+        ptx::mbar_wait_parity(&smem.drain_done, q_drain >> 31);
+        q_drain ^= 0x80000000u;
         ptx::bar_sync(BAR_MATH, kNumMathThreads);
-        if constexpr (kExactRelu) {
-          const uint32_t row = blk * kBlockQ + row0 + lane_id;
-          if (row_owner && row < params.num_rows && smem.bad_nan[row0 + lane_id] != 0) {
-            atomicOr(params.overflow + row, 1);
-          }
-          ptx::bar_sync(BAR_MATH, kNumMathThreads);
-        }
         if (warp_id == 0 && lane_id == 0) finish_piece(params, blk, t1 - t0, splits);
       }
       ptx::fence_proxy_async_shared();
-      ptx::mbar_arrive(&smem.empty_q[qs]);
+      ptx::mbar_arrive(&smem.empty_q[((q_drain & 0x7fffffffu) - 1u) % kNumQStages]);
+      sched_release(smem, ui, lane_id);
     }
     tcgen05::fence_before_thread_sync();
     ptx::bar_sync(BAR_MATH, kNumMathThreads);
@@ -1300,22 +1363,30 @@ struct Fp8IndexerImpl {
   SGL_DEVICE static void drain_warp(const Fp8IndexerParams& params, Smem& smem, uint32_t g, uint32_t lane_id) {
     // setmaxnreg is warpgroup-collective: these warps take part too.
     ptx::setmaxnreg_dec<kSpecRegs>();
-    Ring<kNumQStages> q_pipe;
+    const bool forward = smem.forward != 0;
+    [[maybe_unused]] Ring<kNumQStages> q_pipe;
+    [[maybe_unused]] bool prev_live = false;
     uint32_t epoch = 0;
     for (uint32_t ui = 0;; ++ui) {
-      const Unit u = unit_at(params, ui);
-      if (!u.valid) break;
-      if (!u.live()) continue;
+      const uint32_t uid = sched_peek(smem, ui);
+      if (uid == kSchedEnd) break;
+      const Unit u = unit_from_uid(params, uid, forward);
+      if (!u.live()) {
+        prev_live = false;
+        sched_release(smem, ui, lane_id);
+        continue;
+      }
       const BlockInfo& b = u.b;
       if constexpr (!kExactRelu) {
         if (g == 1) {
           const auto [qs, qph] = q_pipe.advance();
-          if (ui == 0 || !unit_at(params, ui - 1).live()) {
+          if (!prev_live) {
             ptx::mbar_wait_parity(&smem.full_q[qs], qph);
             write_lin_rows(smem, qs, lane_id, 0, kBlockQ);
             ptx::mbar_arrive(&smem.full_lin[qs]);
           }
         }
+        prev_live = true;
       }
       const uint32_t rb = g * kRowsPerWG + (lane_id >> 3);
       const uint32_t ks_r = select_at(b.ks, rb);
@@ -1339,6 +1410,7 @@ struct Fp8IndexerImpl {
         __syncwarp();
         if (lane_id == 0) ptx::mbar_arrive(&smem.drain_done);
       }
+      sched_release(smem, ui, lane_id);
     }
   }
 
@@ -1359,12 +1431,16 @@ struct Fp8IndexerImpl {
       ptx::prefetch_tensormap(&tmaps.kv_strided[0]);
       ptx::prefetch_tensormap(&tmaps.kv_strided[1]);
       ptx::prefetch_tensormap(&tmaps.kv_strided[2]);
+      smem.forward =
+          make_block_info(params, 0).splits >= make_block_info(params, params.num_blocks - 1).splits ? 1u : 0u;
     } else if (warp_id == 9 && lane_id == 0) {
 #pragma unroll
       for (uint32_t i = 0; i < kNumQStages; ++i) {
         ptx::mbar_init(&smem.full_q[i], 1);
         ptx::mbar_init(&smem.empty_q[i], kNumMathThreads + 1);
-        ptx::mbar_init(&smem.full_lin[i], 32);
+        if constexpr (!kExactRelu) {
+          ptx::mbar_init(&smem.full_lin[i], 32);
+        }
       }
 #pragma unroll
       for (uint32_t i = 0; i < kNumKVStages; ++i) {
@@ -1375,6 +1451,11 @@ struct Fp8IndexerImpl {
       for (uint32_t i = 0; i < kNumTmemStages; ++i) {
         ptx::mbar_init(&smem.full_tmem[i], 1);
         ptx::mbar_init(&smem.empty_tmem[i], 128);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kSchedDepth; ++i) {
+        ptx::mbar_init(&smem.sched_full[i], 1);
+        ptx::mbar_init(&smem.sched_empty[i], kSchedConsumers);
       }
 #pragma unroll
       for (uint32_t i = 0; i < 4; ++i) {
@@ -1391,8 +1472,8 @@ struct Fp8IndexerImpl {
     tcgen05::fence_after_thread_sync();
     const uint32_t tmem_base = smem.tmem_base;
 
-    // Every role walks the same unit sequence (unit_at) and the same tile sequence per unit: the sample tiles, then the
-    // scan tiles.
+    // Every role walks the same dynamically claimed unit sequence from `smem.sched_uid` and the same tile sequence
+    // per unit: the sample tiles, then the scan tiles.
     if (warp_id == WARP_LOAD) {
       load_warp(params, tmaps, smem, lane_id);
     } else if (warp_id == WARP_MMA) {
@@ -1432,6 +1513,8 @@ struct Fp8IndexerKernel {
       tvm::ffi::TensorView cand_count,
       tvm::ffi::TensorView thresholds,
       tvm::ffi::TensorView overflow,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_rows,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> fallback_state,
       int64_t topk,
       int64_t dense_bound,
       int64_t num_ctas,
@@ -1482,6 +1565,19 @@ struct Fp8IndexerKernel {
         .with_dtype<fp32_t>()
         .with_device(device_)
         .verify(thresholds);
+    CHECK_HOST(fallback_rows.has_value() == fallback_state.has_value())
+        << "fallback_rows and fallback_state must be provided together";
+    if (fallback_rows.has_value()) {
+      TensorMatcher({-1})  // fallback_rows
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(fallback_rows.value());
+      TensorMatcher({4})  // fallback_state
+          .with_dtype<int32_t>()
+          .with_device(device_)
+          .verify(fallback_state.value());
+      CHECK_HOST(fallback_rows.value().size(0) >= R.unwrap()) << "fallback_rows too small";
+    }
 
     const int64_t num_rows = R.unwrap();
     const int64_t num_keys = K.unwrap();
@@ -1540,9 +1636,6 @@ struct Fp8IndexerKernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(workspace);
-    CHECK_HOST(W.unwrap() >= 2 * int64_t{num_blocks}) << "workspace of " << W.unwrap() << " < 2 x " << num_blocks;
-    params.block_ready = static_cast<uint32_t*>(workspace.data_ptr());
-    params.block_done = params.block_ready + num_blocks;
     auto C = SymbolicSize{"sample_codes"};
     TensorMatcher({C})  //
         .with_dtype<int32_t>()
@@ -1555,6 +1648,10 @@ struct Fp8IndexerKernel {
     params.cand_count = static_cast<int32_t*>(cand_count.data_ptr());
     params.thresholds = static_cast<float*>(thresholds.data_ptr());
     params.overflow = static_cast<int32_t*>(overflow.data_ptr());
+    params.fallback_rows =
+        fallback_rows.has_value() ? static_cast<int32_t*>(fallback_rows.value().data_ptr()) : nullptr;
+    params.fallback_state =
+        fallback_state.has_value() ? static_cast<uint32_t*>(fallback_state.value().data_ptr()) : nullptr;
     params.num_rows = static_cast<uint32_t>(num_rows);
     params.num_blocks = num_blocks;
     params.num_keys = static_cast<uint32_t>(num_keys);
@@ -1576,6 +1673,12 @@ struct Fp8IndexerKernel {
     // launch of fewer blocks than CTAs is all tail: its pieces need at most num_blocks * tail_chunks CTAs.
     const uint32_t grid =
         std::min({num_ctas > 0 ? static_cast<uint32_t>(num_ctas) : num_sms, num_sms, num_blocks * params.tail_chunks});
+    const uint32_t tail_blocks = num_blocks % grid;
+    CHECK_HOST(W.unwrap() >= 2 * int64_t{tail_blocks} + 1)
+        << "workspace of " << W.unwrap() << " < 2 x " << tail_blocks << " + 1";
+    params.block_ready = static_cast<uint32_t*>(workspace.data_ptr());
+    params.block_done = params.block_ready + tail_blocks;
+    params.sched = params.block_done + tail_blocks;
     CHECK_HOST(C.unwrap() >= 2 * int64_t{grid} * Impl::kCodesPerCta) << "sample_codes of " << C.unwrap();
     LaunchKernel(grid, Impl::kNumThreads, device, Impl::kSmemBytes)(kernel, params, tmaps);
   }

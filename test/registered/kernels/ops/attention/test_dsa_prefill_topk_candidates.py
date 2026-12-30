@@ -242,114 +242,60 @@ def test_wide_ties(k, dtype):
     run(scores, indices, count, thr, k)
 
 
-def test_fp32_deterministic_and_exact_fallback():
+def test_deterministic_fp32_and_bf16():
+    """Deterministic mode breaks ties by smallest key index, folds -0.0 into +0.0, and sorts ascending."""
     _requires_sm100()
-    import deep_gemm
+    gen = torch.Generator(device="cuda").manual_seed(29)
+    cap = TOPK_CANDIDATES_CAP
 
-    from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp8_indexer_exact_topk
-    from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer_exact_fallback import (
-        fp8_indexer_exact_fallback,
-    )
+    def exact_ref(scores_r, indices_r, n, k, off, bf16):
+        if n == 0:
+            return torch.full((k,), -1, dtype=torch.int32, device="cuda")
+        s = scores_r[:n].to(torch.bfloat16).float() if bf16 else scores_r[:n].float()
+        s = torch.where(s == 0.0, torch.zeros_like(s), s)
+        idx = indices_r[:n]
+        take = min(n, k)
+        # Sort by (-score, key_idx) via CPU lexicographic sort (n <= 12288).
+        s_cpu, i_cpu = s.cpu().tolist(), idx.cpu().tolist()
+        order = sorted(range(n), key=lambda p: (-s_cpu[p], i_cpu[p]))[:take]
+        chosen = sorted(i_cpu[p] for p in order)
+        out = [v + off for v in chosen] + [-1] * (k - take)
+        return torch.tensor(out, dtype=torch.int32, device="cuda")
 
-    k = 2048
-    gen = torch.Generator(device="cuda").manual_seed(23)
-    counts = [k // 2, 9000, 3000]
-    scores, indices, count, thr = make_rows(3, k, counts, gen)
-    s1 = scores[1, :9000]
-    s1[s1.argsort(descending=True)[k - 450 : k + 450]] = s1.sort(
-        descending=True
-    ).values[k - 1]
-    thr[1] = s1.min().half().float()
-    s2 = scores[2, :3000]
-    s2[: k - 80], s2[k - 80 : k + 80], s2[k - 80 : k + 80 : 2] = 5.0, 0.0, -0.0
-    thr[2] = s2.min().half().float()
+    for k in (512, 2048):
+        counts = [k // 2, 4096, 3000, cap]
+        scores, indices, count, thr = make_rows(4, k, counts, gen)
+        # Row 1: moderate tie at pivot (~120 ties)
+        s1 = scores[1, :4096]
+        o1 = s1.argsort(descending=True)
+        s1[o1[k - 60 : k + 60]] = s1[o1[k - 1]].item()
+        thr[1] = s1.min().half().float()
+        # Row 2: signed-zero wide ties (~900 ties)
+        s2 = scores[2, :3000]
+        s2[: k - 80], s2[k - 80 : k + 820], s2[k - 80 : k + 820 : 2] = 5.0, 0.0, -0.0
+        thr[2] = s2.min().half().float()
+        # Row 3: all-equal full slab (cap ties)
+        scores[3].zero_()
+        thr[3] = 0.0
+        off = torch.tensor([0, 17, 100, 31], dtype=torch.int32, device="cuda")
 
-    off = torch.arange(3, dtype=torch.int32, device="cuda") * 100
-    ref = torch.empty((3, k), dtype=torch.int32, device="cuda")
-    ov = torch.zeros(3, dtype=torch.int32, device="cuda")
-    bad_r, bad_c = (
-        torch.empty(3, dtype=torch.int32, device="cuda"),
-        torch.zeros(1, dtype=torch.int32, device="cuda"),
-    )
-    topk_candidates_fp32(
-        scores,
-        indices,
-        count,
-        thr,
-        ref,
-        out_offsets=off,
-        overflow=ov,
-        bad_rows=bad_r,
-        bad_count=bad_c,
-    )
-    assert int(bad_c.item()) == 0 and int(ov.sum().item()) == 0
-    check(scores, indices, count, k, torch.where(ref >= 0, ref - off[:, None], ref))
+        perm_s, perm_i = scores.clone(), indices.clone()
+        for r, n in enumerate(counts):
+            p = torch.randperm(n, device="cuda", generator=gen)
+            perm_s[r, :n], perm_i[r, :n] = scores[r, :n][p], indices[r, :n][p]
 
-    perm_s, perm_i = scores.clone(), indices.clone()
-    for r, n in enumerate(counts):
-        p = torch.randperm(n, device="cuda", generator=gen)
-        perm_s[r, :n], perm_i[r, :n] = scores[r, :n][p], indices[r, :n][p]
-    out_p = torch.empty_like(ref)
-    topk_candidates_fp32(
-        perm_s, perm_i, count, thr, out_p, out_offsets=off, deterministic=True
-    )
-    assert torch.equal(out_p, ref)
-
-    torch.manual_seed(114)
-    rows, keys = 8, 32768
-    q = (torch.randn(rows, 32, 128, dtype=torch.bfloat16, device="cuda") * 0.5).to(
-        torch.float8_e4m3fn
-    )
-    w = torch.randn(rows, 32, dtype=torch.float32, device="cuda").abs() + 0.05
-    kv = (torch.randn(keys, 128, dtype=torch.bfloat16, device="cuda") * 0.5).to(
-        torch.float8_e4m3fn
-    )
-    kv_s = (
-        torch.rand(keys, dtype=torch.float32, device="cuda") * 0.5 + 0.5
-    ).contiguous()
-    ks = torch.tensor([0] * 6 + [4096, 4096], dtype=torch.int32, device="cuda")
-    ke = torch.linspace(1024, keys, rows, dtype=torch.int32, device="cuda")
-
-    out1, ov1, any1 = fp8_indexer_exact_topk(q, w, kv, kv_s, ks, ke, k)
-    assert int(any1.item()) == 0 and int(ov1.sum().item()) == 0
-    ref_l = deep_gemm.fp8_mqa_logits(q, (kv, kv_s), w, ks, ke, clean_logits=False)
-    for r in range(rows):
-        s_r, e_r = int(ks[r].item()), int(ke[r].item())
-        vn = min(k, e_r - s_r)
-        got = out1[r, :vn]
-        assert (got >= 0).all() and (out1[r, vn:] == -1).all()
-        got_v = ref_l[r, s_r + got.long()].sort(descending=True).values
-        ref_v = torch.topk(ref_l[r, s_r:e_r], vn).values.sort(descending=True).values
-        torch.testing.assert_close(got_v, ref_v, rtol=1e-5, atol=1e-5)
-
-    ke4 = torch.full((4,), keys, dtype=torch.int32, device="cuda")
-    out_c, _, bc = fp8_indexer_exact_topk(
-        torch.zeros_like(q[:4]), w[:4], kv, kv_s, ks[:4], ke4, k
-    )
-    assert int(bc.item()) == 4 and torch.equal(
-        out_c, torch.arange(k, dtype=torch.int32, device="cuda").expand(4, k)
-    )
-    kv_nan = kv_s.clone()
-    kv_nan[1234] = float("nan")
-    out_n, _, bn = fp8_indexer_exact_topk(q[:4], w[:4], kv, kv_nan, ks[:4], ke4, k)
-    assert int(bn.item()) == 4 and not (out_n == 1234).any()
-
-    br = torch.arange(6, dtype=torch.int32, device="cuda")
-    c6, c4 = (
-        torch.tensor([6], dtype=torch.int32, device="cuda"),
-        torch.tensor([4], dtype=torch.int32, device="cuda"),
-    )
-    out_u, out_t = (
-        torch.full((6, k), -7, dtype=torch.int32, device="cuda"),
-        torch.full((4, k), -7, dtype=torch.int32, device="cuda"),
-    )
-    fp8_indexer_exact_fallback(
-        q[:6], w[:6], kv, kv_s, ks[:6], ke[:6], br, c6, out_u, max_slots=4
-    )
-    fp8_indexer_exact_fallback(
-        q[:4], w[:4], kv, kv_s, ks[:4], ke[:4], br[:4], c4, out_t, max_slots=0
-    )
-    assert torch.equal(out_u[:4], out_t)
+        for bf16 in (False, True):
+            fn = topk_candidates_bf16 if bf16 else topk_candidates_fp32
+            s_in = scores.to(torch.bfloat16) if bf16 else scores
+            ps_in = perm_s.to(torch.bfloat16) if bf16 else perm_s
+            out1 = torch.empty((4, k), dtype=torch.int32, device="cuda")
+            out2 = torch.empty((4, k), dtype=torch.int32, device="cuda")
+            fn(s_in, indices, count, thr, out1, out_offsets=off, deterministic=True)
+            fn(ps_in, perm_i, count, thr, out2, out_offsets=off, deterministic=True)
+            assert torch.equal(out1, out2)
+            for r, n in enumerate(counts):
+                exp = exact_ref(scores[r], indices[r], n, k, int(off[r].item()), bf16)
+                assert torch.equal(out1[r], exp), f"bf16={bf16} k={k} row={r}"
 
 
 if __name__ == "__main__":
