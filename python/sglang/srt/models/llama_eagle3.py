@@ -52,24 +52,19 @@ class LlamaDecoderLayer(LlamaDecoderLayer):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> None:
-        super().__init__(
-            config,
-            layer_id,
-            quant_config=quant_config,
-            prefix=prefix,
-            stage_boundaries=False,
-        )
-
         # Input layer concats embeds + target_hidden before qkv (input dim 2x).
-        self.is_input_layer = layer_id == 0
-        hidden_size = 2 * self.hidden_size if self.is_input_layer else self.hidden_size
-
-        # override qkv
-        self.self_attn.qkv_proj = QKVParallelLinear(
+        is_input_layer = layer_id == 0
+        hidden_size = config.hidden_size * (2 if is_input_layer else 1)
+        head_dim = getattr(
+            config, "head_dim", config.hidden_size // config.num_attention_heads
+        )
+        # Passed to the base, not replaced after it: a dropped parallel linear
+        # keeps its weight alive in a reference cycle until a gc collection.
+        qkv_proj = QKVParallelLinear(
             hidden_size,
-            self.self_attn.head_dim,
-            self.self_attn.total_num_heads,
-            self.self_attn.total_num_kv_heads,
+            head_dim,
+            config.num_attention_heads,
+            config.num_key_value_heads,
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("qkv_proj", prefix),
@@ -80,9 +75,19 @@ class LlamaDecoderLayer(LlamaDecoderLayer):
         else:
             inter_size = config.intermediate_size
 
-        self.mlp = LlamaMLP(
+        mlp = LlamaMLP(
             config.hidden_size, inter_size, config.hidden_act, quant_config, prefix
         )
+        super().__init__(
+            config,
+            layer_id,
+            quant_config=quant_config,
+            prefix=prefix,
+            stage_boundaries=False,
+            qkv_proj=qkv_proj,
+            mlp=mlp,
+        )
+        self.is_input_layer = is_input_layer
 
         self.hidden_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 

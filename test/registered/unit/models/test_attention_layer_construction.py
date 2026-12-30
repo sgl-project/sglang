@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from transformers import Gemma2Config, GPT2Config
+from transformers import Gemma2Config, GPT2Config, LlamaConfig
 
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -112,6 +112,41 @@ class TestGemma2LayerPrefix(_ContextTestCase):
                 )
             ),
         )
+
+
+class TestEagle3LayerBuildsOnlyKeptLinears(_ContextTestCase):
+    def test_no_linear_is_built_then_replaced(self):
+        """A replaced parallel linear keeps its weight in a reference cycle until a
+        gc collection; the draft layer builds each linear once, under its own name."""
+        from sglang.srt.models.llama_eagle3 import LlamaDecoderLayer
+
+        config = LlamaConfig(
+            hidden_size=32,
+            intermediate_size=48,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=64,
+            max_position_embeddings=32,
+        )
+        for layer_id, qkv_input in ((0, 64), (1, 32)):
+            with self.subTest(layer_id=layer_id):
+                recorder = _PrefixRecorder()
+                prefix = f"model.layers.{layer_id}"
+                layer = LlamaDecoderLayer(config, layer_id, recorder, prefix)
+                self.assertEqual(
+                    sorted(recorder.linear_prefixes),
+                    sorted(
+                        f"{prefix}.{name}"
+                        for name in (
+                            "qkv_proj",
+                            "self_attn.o_proj",
+                            "gate_up_proj",
+                            "down_proj",
+                        )
+                    ),
+                )
+                self.assertEqual(layer.self_attn.qkv_proj.input_size, qkv_input)
 
 
 class TestGpt2KvHeadsUnderTp(_ContextTestCase):
