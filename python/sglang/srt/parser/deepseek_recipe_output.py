@@ -54,10 +54,11 @@ class RecipeToolCall(msgspec.Struct, frozen=True):
 def whole_tool_calls(delta: RecipeOutputDelta) -> list[RecipeToolCall]:
     calls: dict[int, list[str]] = {}
     for piece in delta.tool_calls:
+        call = calls.setdefault(piece.index, ["", ""])
         if piece.name is not None:
-            calls[piece.index] = [piece.name, piece.arguments]
+            call[:] = [piece.name, piece.arguments]
         else:
-            calls[piece.index][1] += piece.arguments
+            call[1] += piece.arguments
     return [
         RecipeToolCall(index=index, name=name, arguments=arguments)
         for index, (name, arguments) in sorted(calls.items())
