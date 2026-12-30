@@ -2186,7 +2186,15 @@ class EngramEmbedding(nn.Module):
         dp_gather_replicate(ids_global, indices.clone(), forward_batch)
         if rows == 0:
             return self.new_rows(indices)
-        values = self._owned_rows(ids_global).view(rows, -1)
+        # Dequantizing all DP rows at once needs two 6 GiB FP32 tensors
+        # at DP8 x 32K. Only the final BF16 rows enter the collective.
+        if rows > 65536 and indices.device.type == "npu":
+            values = self.new_rows(ids_global)
+            for src, dst in zip(ids_global.split(65536), values.split(65536)):
+                dst.copy_(self._owned_rows(src))
+        else:
+            values = self._owned_rows(ids_global)
+        values = values.view(rows, -1)
         local = torch.empty(
             (indices.shape[0], values.shape[1]),
             dtype=values.dtype,
@@ -2357,6 +2365,22 @@ class Engram(nn.Module):
         input_ids: torch.Tensor,
         gate_basis: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # One eager FP32 projection costs 2.5 GiB at 32K x 4 x 5120. Bound
+        # only the token-local gate scratch, leaving the EP batch intact.
+        max_rows = 16384
+        if x.shape[0] > max_rows and x.device.type == "npu":
+            parts = []
+            for start in range(0, x.shape[0], max_rows):
+                rows = slice(start, start + max_rows)
+                parts.append(
+                    self.gate(
+                        x[rows],
+                        kv[rows],
+                        input_ids=input_ids[rows] if input_ids is not None else None,
+                        gate_basis=gate_basis,
+                    )
+                )
+            return torch.cat(parts)
         image_ids = input_ids if self.image_token_id is not None else None
         return engram_gate(
             x,
