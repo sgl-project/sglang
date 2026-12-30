@@ -66,6 +66,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils.weight_versions import record_weight_version_events
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -814,12 +815,10 @@ class SchedulerBatchResultProcessor:
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 run_release_ops(kv_ops)
                 auxiliary_output.consume(batch, commits)
-            self._flush_prefill(
-                batch,
-                self._reqs_still_in_batch(batch, still_in_batch_rows),
-                kv_ops,
-                skip_stream_req,
-            )
+            stream_reqs = self._reqs_still_in_batch(batch, still_in_batch_rows)
+            if self.is_generation and result.pending_weight_version is not None:
+                record_weight_version_events(stream_reqs, result.pending_weight_version)
+            self._flush_prefill(batch, stream_reqs, kv_ops, skip_stream_req)
 
         can_run_cuda_graph = result.can_run_cuda_graph
         # None on decode->extend converted batches; they are decode work and
@@ -1296,6 +1295,7 @@ class SchedulerBatchResultProcessor:
             or result.routed_experts_output is not None
             or result.indexer_topk_output is not None
             or result.kv_weight_version_record is not None
+            or result.pending_weight_version is not None
             or get_global_indexer_capturer() is not None
         ):
             return False
@@ -1614,6 +1614,10 @@ class SchedulerBatchResultProcessor:
                 req.grammar.finished = req.finished()
 
         if not result.output_emitted:
+            if result.pending_weight_version is not None:
+                record_weight_version_events(
+                    reqs_still_in_batch, result.pending_weight_version
+                )
             if auxiliary_output is not None:
                 # A consumer may defer_response a finished request: release first.
                 run_release_ops(release_ops)

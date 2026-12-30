@@ -48,6 +48,7 @@ def _req(rid, return_logprob=False):
 def _scheduler():
     scheduler = object.__new__(Scheduler)
     empty_request_lists(scheduler)
+    scheduler.inflight_steps = InflightSteps()
     scheduler.collect_inflight_reqs = lambda: set()
     scheduler.ipc_channels = Mock()
     scheduler.rust_server = None
@@ -184,7 +185,6 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.pause_state = PauseState()
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
-    scheduler.inflight_steps = InflightSteps()
     scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
     scheduler.enable_hierarchical_cache = False
     scheduler.enable_lmcache = False
