@@ -466,8 +466,16 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             attn_backend.init_forward_metadata_in_graph(forward_batch)
             return self._run_step_body(forward_batch, num_tokens, bs)
 
-        with forward_context(
-            ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
+        canary_ctx = (
+            c.with_active_single_forward_manager(0)
+            if (c := self.model_runner.canary_manager) is not None
+            else contextlib.nullcontext()
+        )
+        with (
+            forward_context(
+                ForwardContext(attn_backend=attn_backend), forward_batch=forward_batch
+            ),
+            canary_ctx,
         ):
             attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
             self.deepep_adapter.capture(is_extend_in_batch=True)
@@ -1115,14 +1123,18 @@ class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
         select_index_orig = buffers.select_index.clone()
 
         shape_key = first._make_graph_key(bs)
-        first.backend.capture_one(
-            shape_key,
-            multi_step_fn,
-            capture_inputs=None,
-            post_warmup_hook=getattr(
-                first.attn_backend, "on_after_cuda_graph_warmup", None
-            ),
-        )
+        with contextlib.ExitStack() as canary_ctx:
+            for r in runners:
+                if (c := r.model_runner.canary_manager) is not None:
+                    canary_ctx.enter_context(c.with_active_single_forward_manager(0))
+            first.backend.capture_one(
+                shape_key,
+                multi_step_fn,
+                capture_inputs=None,
+                post_warmup_hook=getattr(
+                    first.attn_backend, "on_after_cuda_graph_warmup", None
+                ),
+            )
 
         buffers.input_ids.copy_(input_ids_orig)
         buffers.hidden_states.copy_(hidden_states_orig)

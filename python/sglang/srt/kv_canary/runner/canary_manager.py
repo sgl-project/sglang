@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence
@@ -8,7 +9,14 @@ from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence
 import torch
 
 from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
-from sglang.kernels.ops.kv_canary.consts import TOKEN_TO_KV_SLOT_PADDING
+from sglang.kernels.ops.kv_canary.consts import (
+    CANARY_FIELD_PREV_HASH,
+    TOKEN_TO_KV_SLOT_PADDING,
+)
+from sglang.kernels.ops.kv_canary.label_rows import (
+    as_label_rows,
+    needs_page_addressing,
+)
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.environ import envs
@@ -64,9 +72,19 @@ class CanaryManager:
         backend_provider=None,
         speculative_num_steps: int = 1,
         is_eagle_draft_decode: bool = False,
+        runner_label: str = "target",
     ) -> None:
+        # The sampler installs its input oracle only on the target. Draft
+        # prefill and extend still verify known tokens from their own history.
+        if (
+            is_eagle_draft_decode
+            and token_oracle_manager is None
+            and config.enable_write_input_assert
+        ):
+            config = dataclasses.replace(config, enable_write_input_assert=False)
         self.config = config
         self._outer_step_counter: int = 0
+        self._candidate_width = 0
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
 
@@ -156,6 +174,7 @@ class CanaryManager:
         )
         self._stats_logger = PeriodicCanaryStatsLogger(
             config=config,
+            runner_label=runner_label,
             device_state=self._device_state,
             active_tags=self._active_tags,
             outer_step_counter_getter=self._get_outer_step_counter,
@@ -209,7 +228,37 @@ class CanaryManager:
     def prefix_result(self, before: int, lanes: int) -> torch.Tensor | None:
         if self._workspace.observations is None or self.prefix_generation != before + 1:
             return None
-        return self._workspace.observations[:, :lanes]
+        observed = self._workspace.observations[:, :lanes]
+        width = self._candidate_width
+        if not width:
+            return observed
+        # Top-k 1 only. The label at p already holds H(p), and the last
+        # sealed row supplied H(P + width). Save this short range now:
+        # grammar and stop conditions can shorten acceptance on the host.
+        # Never re-read req_to_token or rely on rejected KV surviving commit.
+        output = observed.new_empty((len(self._bands), lanes, width + 2))
+        output[:, :, 0] = observed[:, :, 0]
+        output[:, :, -1] = observed[:, :, 1]
+        for i, band in enumerate(self._bands):
+            ids = self._workspace.write_rows[i][: lanes * width]
+            label_rows = as_label_rows(band.labels)
+            rows = label_rows.view(torch.int64)
+            valid_ids = ids.clamp(0, rows.shape[0] * rows.shape[1] - 1)
+            # A negative result status invalidates the entire range.
+            if not needs_page_addressing(label_rows):
+                hashes = (
+                    rows[:, :, CANARY_FIELD_PREV_HASH]
+                    .view(-1)
+                    .index_select(0, valid_ids)
+                )
+            else:
+                hashes = rows[
+                    valid_ids // rows.shape[1],
+                    valid_ids % rows.shape[1],
+                    CANARY_FIELD_PREV_HASH,
+                ]
+            output[i, :, 1:-1].copy_(hashes.view(lanes, width))
+        return output
 
     def per_forward_workspace_bytes(self) -> int:
         return self._launch_capacities.per_forward_workspace_bytes(
@@ -327,6 +376,11 @@ class CanaryManager:
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
         )
         self._sweep_orchestrator.maybe_run_sweep()
+        self._candidate_width = (
+            int(maybe_inaccurate_forward_batch.spec_info.draft_token_num)
+            if maybe_inaccurate_forward_batch.forward_mode.is_target_verify()
+            else 0
+        )
         self._outer_step_counter += 1
         self._violation_manager.step()
         self._health_checker.step()

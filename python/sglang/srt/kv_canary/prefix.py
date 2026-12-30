@@ -73,6 +73,12 @@ class PrefixStep:
     generation: int
     ends: tuple[int, ...]
     retractions: tuple[int, ...]
+    speculative: bool = False
+    # Committed output lengths immediately before this step's result. CPU
+    # launch can be ahead of the previous verify under overlap.
+    output_starts: tuple[int, ...] | None = None
+    mixed_tail_count: int = 0
+    ends_pending: bool = False
     captured: bool = False
     consumed: bool = False
 
@@ -101,19 +107,94 @@ class PrefixChecker:
             not batch.launched_reqs
             or batch.forward_mode.is_prebuilt()
             or batch.forward_mode.is_idle()
-            or not batch.spec_algorithm.is_none()
         ):
             return None
-        ends = tuple(batch.seq_lens_cpu.tolist())
-        if len(ends) != len(batch.launched_reqs):
-            raise RuntimeError("kv-canary: missing launch lengths")
+        n_lanes = len(batch.launched_reqs)
+        speculative = (
+            not batch.spec_algorithm.is_none() and batch.forward_mode.is_decode()
+        )
+        mix_indices = getattr(batch, "mix_running_indices", None)
+        mixed_tail_count = (
+            int(mix_indices.shape[0])
+            if (
+                not speculative
+                and not batch.spec_algorithm.is_none()
+                and mix_indices is not None
+            )
+            else 0
+        )
+        if mixed_tail_count < 0 or mixed_tail_count > n_lanes:
+            raise RuntimeError(
+                f"kv-canary: invalid mixed tail count {mixed_tail_count} for {n_lanes} lanes"
+            )
+        ends_pending = mixed_tail_count > 0
+        if speculative or ends_pending:
+            ends = (-1,) * n_lanes
+        else:
+            seq_lens_cpu = getattr(batch, "seq_lens_cpu", None)
+            if seq_lens_cpu is None or len(seq_lens_cpu) != n_lanes:
+                raise RuntimeError("kv-canary: missing launch lengths")
+            ends = tuple(int(x) for x in seq_lens_cpu.tolist())
         self._pending_lanes += len(ends)
         return PrefixStep(
             batch.forward_iter,
             self.manager.prefix_generation,
             ends,
             tuple(req.retraction_count for req in batch.launched_reqs),
+            speculative=speculative,
+            mixed_tail_count=mixed_tail_count,
+            ends_pending=ends_pending,
         )
+
+    def on_inputs_resolved(self, batch: ScheduleBatch) -> None:
+        """Bind late-resolved mixed speculative lane ends once after input resolution."""
+        step = getattr(batch, "prefix_step", None)
+        if step is None or not step.ends_pending:
+            return
+        n_lanes = len(step.ends)
+        n_tails = step.mixed_tail_count
+        n_prefill = n_lanes - n_tails
+
+        mirror_ends: tuple[int, ...] | None = None
+        seq_lens_cpu = getattr(batch, "seq_lens_cpu", None)
+        if seq_lens_cpu is not None and int(seq_lens_cpu.shape[0]) == n_lanes:
+            mirror_ends = tuple(int(x) for x in seq_lens_cpu.tolist())
+
+        derived_ends: tuple[int, ...] | None = None
+        prefix_lens = getattr(batch, "prefix_lens", None)
+        extend_lens = getattr(batch, "extend_lens", None)
+        if (
+            prefix_lens is not None
+            and extend_lens is not None
+            and len(prefix_lens) == n_lanes
+            and len(extend_lens) in (n_prefill, n_lanes)
+        ):
+            if len(extend_lens) == n_lanes and any(
+                int(extend_lens[i]) != 1 for i in range(n_prefill, n_lanes)
+            ):
+                raise RuntimeError(
+                    "kv-canary: mixed decode tails must have extend_len == 1"
+                )
+            derived_ends = tuple(
+                int(prefix_lens[i]) + (1 if i >= n_prefill else int(extend_lens[i]))
+                for i in range(n_lanes)
+            )
+
+        if (
+            mirror_ends is not None
+            and derived_ends is not None
+            and mirror_ends != derived_ends
+        ):
+            raise RuntimeError(
+                f"kv-canary: conflicting mixed prefix ends mirror={mirror_ends} derived={derived_ends}"
+            )
+        resolved = mirror_ends if mirror_ends is not None else derived_ends
+        if resolved is None:
+            raise RuntimeError(
+                "kv-canary: incomplete mixed launch lengths after input resolution"
+            )
+        step.ends = resolved
+        step.ends_pending = False
 
     def on_result_ready(
         self,
@@ -137,7 +218,8 @@ class PrefixChecker:
             from sglang.srt.utils.device import async_d2h
 
             pairs = async_d2h(pairs)
-        else:
+        elif pairs.shape[-1:] == (2,):
+            # Candidate ranges already own their storage.
             pairs = pairs.clone(memory_format=torch.contiguous_format)
         result.prefix_observation = PrefixObservation(step, pairs)
 
@@ -178,11 +260,18 @@ class PrefixChecker:
         self._pending_lanes -= len(step.ends)
         if len(batch.launched_reqs) != len(step.ends):
             return self._protocol_error(step, "changed lane count")
+        if step.ends_pending:
+            return self._protocol_error(step, "unresolved mixed launch lengths")
         pairs = None
+        width = 0
         if payload is not None:
             if payload.step is not step:
                 return self._protocol_error(step, "wrong step")
-            if payload.pairs.shape != (len(self.counters), len(step.ends), 2):
+            if step.speculative and payload.pairs.ndim == 3:
+                width = payload.pairs.shape[-1] - 2
+                if width <= 0:
+                    return self._protocol_error(step, "missing candidate boundaries")
+            if payload.pairs.shape != (len(self.counters), len(step.ends), width + 2):
                 return self._protocol_error(step, "unexpected result shape")
             pairs = payload.pairs.tolist()
         failures = []
@@ -193,6 +282,40 @@ class PrefixChecker:
                 or isinstance(req.finished_reason, FINISH_ABORT)
             )
             end = step.ends[lane]
+            accepted = 0
+            if step.speculative:
+                start = (
+                    step.output_starts[lane] if step.output_starts is not None else None
+                )
+                if start is not None and start < 0:
+                    cancelled = True
+                elif start is not None:
+                    # The first input is the previous sample. Normally the new
+                    # bonus has no KV, but a streaming turn may keep a written
+                    # stop token after trimming the rest of an accepted run.
+                    visible = min(
+                        len(req.output_ids),
+                        req.finished_len
+                        if req.finished_len is not None
+                        else len(req.output_ids),
+                    )
+                    first_input = len(req.origin_input_ids) + start - 1
+                    retained = getattr(req, "session_kv_end", None)
+                    accepted = (
+                        visible - start if retained is None else retained - first_input
+                    )
+                    if (
+                        (
+                            0 < accepted <= width
+                            or (accepted == 0 and req.finished_len == start)
+                        )
+                        and start > 0
+                        and result is not None
+                        and result.accept_lens_cpu is not None
+                        and 0 < result.accept_lens_cpu[lane] <= width
+                        and accepted <= result.accept_lens_cpu[lane]
+                    ):
+                        end = first_input + accepted
             expected = None
             if not cancelled and req.input_embeds is None:
                 if req.canary_prefix is None:
@@ -202,9 +325,18 @@ class PrefixChecker:
                 )
             for band, counts in enumerate(self.counters):
                 counts["expected"] += 1
-                observed, bits = (
-                    pairs[band][lane] if pairs is not None else (OBS_PLANNED, 0)
-                )
+                observed, bits = OBS_PLANNED, 0
+                if pairs is not None:
+                    row = pairs[band][lane]
+                    observed = row[0]
+                    if observed >= 0 and step.speculative:
+                        if end < 0 or not 0 <= accepted <= width or observed < width:
+                            observed = OBS_INCOMPLETE
+                        else:
+                            observed = observed - width + accepted
+                            bits = row[1 + accepted]
+                    elif not step.speculative:
+                        bits = row[1]
                 if cancelled:
                     counts["cancelled"] += 1
                     continue
