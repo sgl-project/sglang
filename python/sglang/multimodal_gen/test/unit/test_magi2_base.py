@@ -2467,7 +2467,7 @@ def test_magi2_startup_lora_layerwise_repack_and_removal(tmp_path, monkeypatch):
 
     # Non-registered parent reference: base_layer must never register the DiT as a child.
     assert "_offload_root" not in qkv.base_layer._modules
-    assert list(qkv.base_layer.children()) == []
+    assert model not in qkv.base_layer.modules()
     assert "_packed_weight_cpu" not in vars(qkv.base_layer)
     assert has_offload_cpu_view(qkv.base_layer)
 
