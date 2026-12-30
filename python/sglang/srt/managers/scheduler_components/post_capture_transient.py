@@ -26,7 +26,6 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 if TYPE_CHECKING:
@@ -135,13 +134,10 @@ def _backed_slots_ctx(
 
 def _prepare_launch(batch: ScheduleBatch, model_runner) -> None:
     """As the scheduler does at each launch."""
-    batch.sampling_info = SamplingBatchInfo.for_launch(
+    batch.sampling_info = model_runner.sampling_params_pool.gather(
         batch.reqs,
-        model_runner.sampling_params_pool.gather(
-            batch.req_pool_indices, batch.req_pool_indices_cpu
-        ),
-        vocab_size=model_runner.model_config.vocab_size,
-        device=batch.device,
+        batch.req_pool_indices,
+        batch.req_pool_indices_cpu,
         num_prefill_rows=batch.num_prefill_rows(),
     )
     if require_mlp_sync():

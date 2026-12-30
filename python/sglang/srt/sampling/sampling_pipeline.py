@@ -139,8 +139,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
                     else forward_batch.seq_lens - 1
                 ),
                 logprob_logits=logprob_logits,
-                rids_int=forward_batch.rids_int,
-                bootstrap_room_ids_int=forward_batch.bootstrap_room_ids_int,
+                forward_batch=forward_batch,
             )
         if observer_state is not None:
             logits_output.auxiliary_device_output = observer.after_sample(

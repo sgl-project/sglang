@@ -44,8 +44,6 @@ def _batch(reqs, slots=None, forward_mode=ForwardMode.DECODE):
         reqs=list(reqs),
         forward_mode=forward_mode,
         num_prefill_rows=lambda: 0,
-        device="cpu",
-        model_config=SimpleNamespace(vocab_size=8),
         sampling_info=None,
         decode_rows=None,
     )
@@ -88,10 +86,7 @@ class TestDecodeRows(CustomTestCase):
         self.addCleanup(p.stop)
 
     def launch(self, batch):
-        scheduler = SimpleNamespace(
-            sampling_params_pool=self.pool,
-            model_config=SimpleNamespace(vocab_size=8),
-        )
+        scheduler = SimpleNamespace(sampling_params_pool=self.pool)
         Scheduler._set_sampling_launch_state(scheduler, batch)
         return batch.sampling_info
 

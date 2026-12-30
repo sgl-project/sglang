@@ -99,7 +99,6 @@ from sglang.srt.multimodal.modality import Modality as Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 if TYPE_CHECKING:
     from typing import Any
@@ -1316,12 +1315,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens_sum = 0
         self.extend_num_tokens = 0
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info = SamplingBatchInfo.for_launch(
-            [],
-            SamplingRows.empty(self.device),
-            vocab_size=self.model_config.vocab_size,
-            device=self.device,
-            num_prefill_rows=0,
+        self.sampling_info = SamplingBatchInfo.empty(
+            vocab_size=self.model_config.vocab_size, device=self.device
         )
 
     def prepare_for_decode(self):

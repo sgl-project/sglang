@@ -10,6 +10,7 @@ from sglang.srt.managers.scheduler import run_scheduler_process
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 
@@ -37,8 +38,7 @@ class CustomizedInfoSampler(Sampler):
         positions: torch.Tensor,
         *,
         logprob_logits: Optional[torch.Tensor] = None,
-        rids_int: Optional[torch.Tensor] = None,
-        bootstrap_room_ids_int: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         batch_next_token_ids = super().forward(
             logits_output,
@@ -48,8 +48,7 @@ class CustomizedInfoSampler(Sampler):
             token_ids_logprobs,
             positions,
             logprob_logits=logprob_logits,
-            rids_int=rids_int,
-            bootstrap_room_ids_int=bootstrap_room_ids_int,
+            forward_batch=forward_batch,
         )
 
         if logits_output.customized_info is None:

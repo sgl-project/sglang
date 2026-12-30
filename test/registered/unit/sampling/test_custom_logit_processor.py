@@ -38,7 +38,6 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingFacts,
 )
 from sglang.srt.sampling.sampling_params import REQUEST_REASONING_END_TOKEN_IDS_KEY
-from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -133,10 +132,8 @@ class TestCustomLogitProcessorRows(CustomTestCase):
                     "sglang.srt.sampling.sampling_batch_info.get_exec",
                     return_value=exec_context,
                 ):
-                    rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
-                    rows = rows._replace(facts=SamplingFacts())
                     info = SamplingBatchInfo.for_launch(
-                        reqs, rows, vocab_size=4, device="cpu", num_prefill_rows=0
+                        reqs, vocab_size=4, device="cpu"
                     )
                 logits = torch.full((3, 4), -1.0)
                 apply_custom_logit_processor(logits, info)

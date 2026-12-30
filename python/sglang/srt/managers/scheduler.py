@@ -489,7 +489,6 @@ from sglang.srt.rust_server.server import (
     claim_sigterm_before_compiles,
     drain_notify_name,
 )
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -6860,15 +6859,10 @@ class Scheduler(
             return
         # A beam tail's member rows follow the requests' rows; they take no params.
         num_reqs = len(batch.reqs)
-        rows = self.sampling_params_pool.gather(
+        batch.sampling_info = self.sampling_params_pool.gather(
+            batch.reqs,
             batch.req_pool_indices[:num_reqs],
             batch.req_pool_indices_cpu[:num_reqs],
-        )
-        batch.sampling_info = SamplingBatchInfo.for_launch(
-            batch.reqs,
-            rows,
-            vocab_size=self.model_config.vocab_size,
-            device=batch.device,
             num_prefill_rows=batch.num_prefill_rows(),
         )
 

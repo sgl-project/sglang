@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 import msgspec
 import torch
@@ -21,7 +21,6 @@ from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
-    from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 
 class ProcessorRows(msgspec.Struct, frozen=True, eq=False):
@@ -39,7 +38,7 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     stage facts from the launch state (`for_launch`). The defaults describe a
     sampled batch with no truncation and no stage."""
 
-    # Every row is greedy (top_k 1); `SamplingRows.empty` sets it for no rows.
+    # Every row is greedy (top_k 1); `SamplingBatchInfo.empty` sets it for no rows.
     all_greedy: bool = False
     any_greedy: bool = False
     # Some row truncates with top-k, top-p, or min-p.
@@ -100,7 +99,7 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
 
     # Constants, set at construction.
     vocab_size: int
-    device: Any = "cuda"
+    device: str | torch.device = "cuda"
 
     # The rows gathered by slot from `SamplingParamsPool`, in batch order.
     temperatures: Optional[torch.Tensor] = None
@@ -150,17 +149,54 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
         )
 
     @classmethod
+    def empty(cls, *, vocab_size: int, device) -> SamplingBatchInfo:
+        """Zero-row launch state for an idle batch."""
+        sampling_seeds = (
+            torch.empty(0, dtype=torch.int64, device=device)
+            if get_exec().deterministic.enable_deterministic_inference
+            else None
+        )
+        return cls(
+            vocab_size=vocab_size,
+            device=device,
+            temperatures=torch.empty((0, 1), dtype=torch.float32, device=device),
+            top_ps=torch.empty(0, dtype=torch.float32, device=device),
+            top_ks=torch.empty(0, dtype=torch.int32, device=device),
+            min_ps=torch.empty(0, dtype=torch.float32, device=device),
+            sampling_seeds=sampling_seeds,
+            facts=SamplingFacts(
+                all_greedy=True,
+                any_greedy=False,
+                need_top_p=False,
+                need_top_k=False,
+                need_min_p=False,
+                npu_top_k_top_p_eligible=True,
+                max_top_k=None,
+                sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
+                seeded=sampling_seeds is not None,
+            ),
+        )
+
+    @classmethod
     def for_launch(
         cls,
-        reqs: List[Req],
-        rows: SamplingRows,
+        reqs: Sequence[Req],
         *,
         vocab_size: int,
         device,
-        num_prefill_rows: int,
+        num_prefill_rows: int = 0,
+        temperatures: Optional[torch.Tensor] = None,
+        top_ps: Optional[torch.Tensor] = None,
+        top_ks: Optional[torch.Tensor] = None,
+        min_ps: Optional[torch.Tensor] = None,
+        sampling_seeds: Optional[torch.Tensor] = None,
+        penalties: Optional[PenaltyRows] = None,
+        watermark: Optional[WatermarkRows] = None,
+        logit_bias: Optional[LogitBiasRows] = None,
+        facts: SamplingFacts = SamplingFacts(),
     ) -> SamplingBatchInfo:
-        """Build one launch's sampling state: the gathered `rows`, the stages'
-        inputs built from `reqs`, then the facts over both.
+        """Build one launch's sampling state from the pool-gathered columns and
+        the stages' inputs built from `reqs`.
 
         `num_prefill_rows`: how many leading rows prefill; 0 unless the batch extends.
         """
@@ -196,8 +232,8 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
             custom_logit_processors = None
 
         watermark_prefill = (
-            build_watermark_prefill(rows.watermark, reqs, num_prefill_rows)
-            if rows.watermark is not None and num_prefill_rows > 0
+            build_watermark_prefill(watermark, reqs, num_prefill_rows)
+            if watermark is not None and num_prefill_rows > 0
             else None
         )
 
@@ -226,27 +262,27 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
         )
 
         facts = msgspec.structs.replace(
-            rows.facts,
+            facts,
             grammar=grammars is not None,
-            watermark=rows.watermark is not None,
-            penalties=rows.penalties is not None,
-            logit_bias=rows.logit_bias is not None,
+            watermark=watermark is not None,
+            penalties=penalties is not None,
+            logit_bias=logit_bias is not None,
             custom_logit_processor=has_custom_logit_processor,
             sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
-            seeded=rows.sampling_seeds is not None,
+            seeded=sampling_seeds is not None,
         )
 
         return cls(
             vocab_size=vocab_size,
             device=device,
-            temperatures=rows.temperatures,
-            top_ps=rows.top_ps,
-            top_ks=rows.top_ks,
-            min_ps=rows.min_ps,
-            sampling_seeds=rows.sampling_seeds,
-            penalties=rows.penalties,
-            watermark=rows.watermark,
-            logit_bias=rows.logit_bias,
+            temperatures=temperatures,
+            top_ps=top_ps,
+            top_ks=top_ks,
+            min_ps=min_ps,
+            sampling_seeds=sampling_seeds,
+            penalties=penalties,
+            watermark=watermark,
+            logit_bias=logit_bias,
             grammars=grammars,
             custom_params=custom_params,
             custom_logit_processors=custom_logit_processors,

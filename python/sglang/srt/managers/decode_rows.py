@@ -32,18 +32,13 @@ class DecodeRows(msgspec.Struct, frozen=True, eq=False):
     ) -> DecodeRows:
         num_reqs = len(batch.reqs)
         req_pool_indices_cpu = batch.req_pool_indices_cpu[:num_reqs]
-        rows = sampling_params_pool.gather(
-            batch.req_pool_indices[:num_reqs], req_pool_indices_cpu
-        )
         return cls(
             reqs=list(batch.reqs),
             slots=req_pool_indices_cpu.tolist(),
-            sampling_info=SamplingBatchInfo.for_launch(
+            sampling_info=sampling_params_pool.gather(
                 batch.reqs,
-                rows,
-                vocab_size=batch.model_config.vocab_size,
-                device=batch.device,
-                num_prefill_rows=0,
+                batch.req_pool_indices[:num_reqs],
+                req_pool_indices_cpu,
             ),
         )
 

@@ -386,10 +386,7 @@ class TestCloverPenalties(CustomTestCase):
             ),
             patch(
                 "sglang.srt.speculative.clover_worker.CloverVerifyInput.prepare_for_verify",
-                return_value=(
-                    SimpleNamespace(rids_int=None, bootstrap_room_ids_int=None),
-                    False,
-                ),
+                return_value=(SimpleNamespace(), False),
             ),
             patch(
                 "sglang.srt.speculative.clover_worker.commit_mamba_states_after_verify"

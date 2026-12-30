@@ -14,6 +14,7 @@ from sglang.srt.layers.sampler import Sampler, register_sampler_backend
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 
@@ -41,9 +42,12 @@ class _OracleSampler(Sampler):
         positions: torch.Tensor,
         *,
         logprob_logits: Optional[torch.Tensor] = None,
-        rids_int: Optional[torch.Tensor] = None,
-        bootstrap_room_ids_int: Optional[torch.Tensor] = None,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
+        rids_int = None if forward_batch is None else forward_batch.rids_int
+        bootstrap_room_ids_int = (
+            None if forward_batch is None else forward_batch.bootstrap_room_ids_int
+        )
         if rids_int is None:
             raise RuntimeError(
                 "_OracleSampler.forward: generalized_req_id source tensor is None; "
