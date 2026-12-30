@@ -70,7 +70,7 @@ pub use render::{
     OneOrMany, PreparedChat, TemplateArgs, TemplateError, ThinkingTemplates, ValidatedChat,
     ValidatedTokenizeChat, continues_final_message, extract_images, extract_videos,
     has_image_parts, load_chat_formatter, requested_effort, requested_thinking,
-    select_chat_formatter, template_tools,
+    select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning, prompt_starts_in_reasoning};

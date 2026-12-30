@@ -41,7 +41,19 @@ pub(crate) fn request_tokens_outcome_for_worker(
     mistral_common: bool,
 ) -> (Option<RequestTokens>, bool) {
     if has_caller_input_ids(value) {
-        return (supplied_tokens(&value["input_ids"]), false);
+        // A flat u32 array (empty included) supplies routing tokens; anything
+        // else yields none, leaving validation to the engine.
+        let tokens = serde::Deserialize::deserialize(&value["input_ids"])
+            .ok()
+            .map(|ids: Vec<u32>| {
+                let untagged_len = ids.len();
+                RequestTokens {
+                    ids,
+                    untagged_len,
+                    rendered_from_chat: false,
+                }
+            });
+        return (tokens, false);
     }
     if value["messages"].is_array() {
         return match tokenizers.chat_tokens_outcome(&model_id.0, value, true, mistral_common) {
@@ -51,16 +63,6 @@ pub(crate) fn request_tokens_outcome_for_worker(
         };
     }
     (routing_text_tokens(tokenizers, model_id, value), false)
-}
-
-/// Only a flat u32 array supplies one routing prefix. The engine validates malformed IDs.
-pub(crate) fn supplied_tokens(value: &serde_json::Value) -> Option<RequestTokens> {
-    let ids: Vec<u32> = serde::Deserialize::deserialize(value).ok()?;
-    Some(RequestTokens {
-        untagged_len: ids.len(),
-        ids,
-        rendered_from_chat: false,
-    })
 }
 
 /// Tokenize a non-chat prompt for routing.
@@ -77,20 +79,6 @@ fn routing_text_tokens(
         untagged_len,
         rendered_from_chat: false,
     })
-}
-
-/// Estimate declined tool history without supplying IDs for prefix matching.
-pub(crate) fn tool_history_length(
-    tokenizers: &TokenizerRegistry,
-    model_id: &ModelId,
-    value: &serde_json::Value,
-) -> Option<usize> {
-    let history = match sglang_processor::template_tools(value).ok()? {
-        Some(tools) => serde_json::to_string(&(&value["messages"], tools)),
-        None => serde_json::to_string(&value["messages"]),
-    }
-    .ok()?;
-    tokenize_text(tokenizers, model_id, &history).map(|ids| ids.len())
 }
 
 /// Tokenizes text with the model tokenizer.

@@ -48,11 +48,6 @@ use self::thinking::ThinkingPolicy;
 pub use self::thinking::ThinkingTemplates;
 pub use crate::reasoning::{requested_effort, requested_thinking};
 
-/// Tools visible to a chat template after applying the request's tool choice.
-pub fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
-    models::template_tools(request, ChatInput::Chat)
-}
-
 /// A prompt encoded by its formatter, with the images its placeholders refer to.
 #[derive(Debug)]
 pub struct EncodedPrompt {
