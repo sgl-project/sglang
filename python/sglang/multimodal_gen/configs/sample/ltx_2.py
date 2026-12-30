@@ -43,6 +43,10 @@ class LTX2SamplingParams(SamplingParams):
         "inconsistent tone, cinematic oversaturation, stylized filters, or AI artifacts."
     )
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return frozenset({"generate_audio", "use_diffusion_decoder"})
+
     def prepare_synthetic_warmup_request_for_queue(
         self, req: Any, server_args: Any
     ) -> None:
@@ -74,6 +78,25 @@ class LTX23SamplingParams(LTX2SamplingParams):
     audio_skip_step: int = 0
     audio_stg_blocks: list[int] = field(default_factory=lambda: [28])
     skip_v2a_cross_attn_for_video_gt: bool = False
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | frozenset(
+            {
+                "audio_cfg_scale",
+                "audio_modality_scale",
+                "audio_rescale_scale",
+                "audio_skip_step",
+                "audio_stg_blocks",
+                "audio_stg_scale",
+                "video_cfg_scale",
+                "video_modality_scale",
+                "video_rescale_scale",
+                "video_skip_step",
+                "video_stg_blocks",
+                "video_stg_scale",
+            }
+        )
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
@@ -122,6 +145,15 @@ class LTX23HQSamplingParams(LTX23SamplingParams):
     audio_modality_scale: float = 3.0
     audio_skip_step: int = 0
     audio_stg_blocks: list[int] = field(default_factory=list)
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | frozenset(
+            {
+                "distilled_lora_strength_stage_1",
+                "distilled_lora_strength_stage_2",
+            }
+        )
 
     def build_request_extra(self) -> dict[str, Any]:
         extra = super().build_request_extra()
