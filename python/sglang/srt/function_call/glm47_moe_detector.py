@@ -14,6 +14,7 @@ from sglang.srt.function_call.base_format_detector import (
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
     ToolCallItem,
+    ToolCallParseError,
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import safe_literal_eval
@@ -316,6 +317,7 @@ class Glm47MoeDetector(BaseFormatDetector):
     def __init__(self):
         super().__init__()
         self.use_full_assistant_constraint = False
+        self.parse_error: Optional[ToolCallParseError] = None
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
         # An unclosed trailing call matches the second branch, with group 1 unset,
@@ -366,6 +368,7 @@ class Glm47MoeDetector(BaseFormatDetector):
         :param tools: List of available tools.
         :return: StreamingParseResult with normal text and parsed tool calls.
         """
+        self.parse_error = None
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=text, calls=[])
 
@@ -408,12 +411,25 @@ class Glm47MoeDetector(BaseFormatDetector):
 
                 # construct match_result for parse_base_json
                 match_result = {"name": func_name, "parameters": arguments}
-                calls.extend(self.parse_base_json(match_result, tools))
+                parsed = self.parse_base_json(match_result, tools)
+                if parsed:
+                    self._check_closed_call(func_args)
+                calls.extend(parsed)
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
+
+    def _check_closed_call(self, raw: str) -> None:
+        # The pair parser omits an unfinished value, but a stream may already
+        # have sent part of it. Let serving reject the call on natural stop.
+        tail = raw.rsplit("</arg_value>", 1)[-1]
+        if "<arg_value>" in tail.partition("<arg_key>")[2]:
+            self.parse_error = ToolCallParseError(
+                "GLM tool call closed with an unfinished argument value",
+                error_type="malformed_tool_call",
+            )
 
     def _get_value_type(self, func_name: str, key: str, tools: List[Tool]) -> str:
         return get_argument_type(func_name, key, tools) or "auto"
@@ -691,6 +707,7 @@ class Glm47MoeDetector(BaseFormatDetector):
             List of tool call items to add
         """
         calls = []
+        self._check_closed_call(func_args_raw)
 
         if self._buffer_arguments:
             arguments = self._parse_argument_pairs(

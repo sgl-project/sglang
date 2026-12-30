@@ -15,7 +15,7 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.cohere_command4_detector import CohereCommand4Detector
-from sglang.srt.function_call.core_types import StreamingParseResult
+from sglang.srt.function_call.core_types import StreamingParseResult, ToolCallParseError
 from sglang.srt.function_call.deepseekv3_detector import DeepSeekV3Detector
 from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
 from sglang.srt.function_call.deepseekv31_detector import DeepSeekV31Detector
@@ -3271,6 +3271,24 @@ class TestGlm47MoeDetector(unittest.TestCase):
         text = "<tool_call>invalid_func<arg_key>city</arg_key><arg_value>Beijing</arg_value></tool_call>"
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 0)
+
+    def test_closed_call_with_unfinished_value(self):
+        """A tool call cannot succeed with a value still open at natural stop."""
+        text = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>London"
+        stop = {"type": "stop"}
+        parser = FunctionCallParser(self.tools, "glm47")
+        parser.parse_non_stream(text + "</tool_call>")
+        with self.assertRaises(ToolCallParseError) as buffered:
+            parser.raise_for_unparsed_call(stop)
+        self.assertEqual(buffered.exception.error_type, "malformed_tool_call")
+
+        parser = FunctionCallParser(self.tools, "glm47")
+        parser.parse_stream_chunk(text)
+        with self.assertRaises(ToolCallParseError) as streamed:
+            parser.parse_stream_segments(
+                "</tool_call>", finished=True, finish_reason=stop
+            )
+        self.assertEqual(streamed.exception.error_type, "malformed_tool_call")
 
     def test_partial_tool_call(self):
         """Test parsing a partial tool call that spans multiple chunks."""
