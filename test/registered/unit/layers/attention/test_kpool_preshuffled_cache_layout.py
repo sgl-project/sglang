@@ -55,5 +55,39 @@ class TestKpoolPreshuffledCacheLayout(CustomTestCase):
         torch.testing.assert_close(scale_out, scale, atol=0, rtol=0)
 
 
+
+    def test_gather_packed_regimes_exact(self):
+        """Verify page-packed gather across all BLOCK_T regimes (4, 16, 64) and unaligned tails."""
+        torch.manual_seed(0)
+        pool = SimpleNamespace(page_size=4 * PAGE_SIZE, index_page_size=PAGE_SIZE)
+        fp8_dtype = torch.float8_e4m3fnuz if _is_fp8_fnuz else torch.float8_e4m3fn
+        for seq_len in (69, 1025, 8195):
+            num_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+            buf = torch.zeros(
+                num_pages,
+                PAGE_SIZE * (INDEX_HEAD_DIM + 4),
+                dtype=torch.uint8,
+                device="cuda",
+            )
+            k = torch.randint(
+                1, 127, (seq_len, INDEX_HEAD_DIM), dtype=torch.uint8, device="cuda"
+            )
+            scale = torch.randn(seq_len, dtype=torch.float32, device="cuda")
+            SetKAndS.triton(
+                pool, buf, torch.arange(seq_len, device="cuda"), k.view(fp8_dtype), scale
+            )
+            k_out = torch.zeros_like(k)
+            scale_out = torch.zeros_like(scale)
+            gather_index_k_scale_prefix_into(
+                pool,
+                buf,
+                torch.arange(num_pages, dtype=torch.int32, device="cuda"),
+                seq_len,
+                k_out,
+                scale_out,
+            )
+            torch.testing.assert_close(k_out, k, atol=0, rtol=0)
+            torch.testing.assert_close(scale_out, scale, atol=0, rtol=0)
+
 if __name__ == "__main__":
     unittest.main()
