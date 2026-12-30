@@ -217,8 +217,8 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
             # which a streamed response only carries when asked for. Default the
             # key rather than the object, so a user's stream_options still gets
             # it, while an explicit include_usage=false is kept.
-            if not args_or_global(inner_input.args).disable_stream:
-                body = inner_input.extra_request_body
+            body = inner_input.extra_request_body
+            if body.get("stream", not args_or_global(inner_input.args).disable_stream):
                 options = body.get("stream_options") or {}
                 options.setdefault("include_usage", True)
                 body["stream_options"] = options

@@ -124,6 +124,24 @@ class TestServerTrafficPromptLen(CustomTestCase):
                     [b["stream_options"] for b in self.server.bodies], [sent] * 3
                 )
 
+    def test_multi_turn_stream_override(self):
+        """Only effective streaming requests should get automatic usage options."""
+        multi_turn = wrap_multi_turn_request_func(
+            async_request_openai_chat_completions, backend="vllm-chat"
+        )
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                lens = self._run(
+                    multi_turn,
+                    ["one", "two"],
+                    [100, 250],
+                    stream=not stream,
+                    extra={"stream": stream},
+                )
+                self.assertEqual(lens, [100, 250])
+                for body in self.server.bodies:
+                    self.assertEqual("stream_options" in body, stream)
+
 
 if __name__ == "__main__":
     unittest.main()
