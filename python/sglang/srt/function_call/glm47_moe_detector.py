@@ -236,6 +236,16 @@ def _convert_to_integer(value: str) -> Any:
         return value
 
 
+def _is_rewritten_number(value: Any, raw: str) -> bool:
+    # A parsed number that does not serialize back to the raw text (4711.250,
+    # 12345678E123, overflow to Infinity) has lost the original identifier.
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and json.dumps(value) != raw.strip()
+    )
+
+
 def _coerce_numeric_string(value: Any, arg_type: Optional[str]) -> Any:
     # A quoted value must not become a type its schema forbids: "1.5" may coerce
     # for number but never for integer.
@@ -938,6 +948,9 @@ class Glm47MoeDetector(BaseFormatDetector):
                     and _json_type(parsed_value) not in allowed
                     and native is not None
                     and "string" in native
+                ) or (
+                    _is_rewritten_number(parsed_value, arg_value)
+                    and (native is None or "string" in native)
                 ):
                     parsed_value = arg_value
                 arguments[arg_key] = parsed_value if is_good_json else arg_value
