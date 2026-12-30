@@ -7,10 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Optional
-
-import msgspec
+from typing import TYPE_CHECKING, Literal, Optional
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import is_multimodal_model
@@ -50,7 +47,6 @@ from .protocol import (
     weight_cache_incompatibility,
 )
 from .schema import SNAPSHOT_REVISION, LoadSpec
-from .walk import dense_handlers, moe_handlers
 
 if TYPE_CHECKING:
     import torch
@@ -315,54 +311,10 @@ def build_load_spec(
     )
 
 
-class SnapshotProfile(msgspec.Struct, frozen=True, kw_only=True):
-    """Pair a verified VMM layout with the helpers its validator can traverse."""
-
-    check_vmm_layout: Callable[[LoadSpec], str | None]
-    extra_handlers: Callable[[], dict[type, Callable]]
-    vmm_dtypes: tuple[str, ...] = ("torch.bfloat16", "torch.float16")
-    quant_methods: tuple[str, ...] = ("",)
-
-
-def _check_dense_tp(spec: LoadSpec) -> str | None:
-    if spec.ep_size != 1:
-        return "Dense snapshots require TP only"
-    return None
-
-
-def _check_static_moe(spec: LoadSpec) -> str | None:
-    if (
-        spec.moe_a2a_backend != "none"
-        or spec.moe_dp_size != 1
-        or spec.attn_dp_size != 1
-    ):
-        return "MoE snapshots require the standard TP/EP dispatcher"
-    if spec.moe_runner_backend in ("auto", "triton"):
-        return None
-    if spec.moe_runner_backend != "flashinfer_trtllm":
-        return "Unsupported MoE snapshot runner"
-    # The fused router consumes one logit per physical expert and cannot
-    # remap logical IDs to a different placement.
-    if (
-        spec.dtype != "torch.bfloat16"
-        or spec.ep_num_redundant_experts
-        or spec.init_expert_location not in (None, "trivial")
-    ):
-        return "FlashInfer TRT-LLM MoE snapshots require BF16 and trivial placement"
-    return None
-
-
-DENSE_TP = SnapshotProfile(
-    check_vmm_layout=_check_dense_tp, extra_handlers=dense_handlers
-)
-STATIC_MOE = SnapshotProfile(
-    check_vmm_layout=_check_static_moe, extra_handlers=moe_handlers
-)
-
 # Opt in exact implementations only after checkpoint and snapshot parity tests.
-SNAPSHOT_MODELS = {
-    "sglang.srt.models.qwen3.Qwen3ForCausalLM": DENSE_TP,
-    "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM": STATIC_MOE,
+SNAPSHOT_MODELS: dict[str, Literal["dense", "moe"]] = {
+    "sglang.srt.models.qwen3.Qwen3ForCausalLM": "dense",
+    "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM": "moe",
 }
 
 # Formats an owner may publish from: DefaultModelLoader reading the checkpoint
@@ -447,10 +399,9 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
         return reason
     if spec.role == "draft":
         return "a draft loads raw: LoadSpec records the target's MoE backends"
-    profile = SNAPSHOT_MODELS.get(spec.model_class)
-    if profile is None:
+    if spec.model_class not in SNAPSHOT_MODELS:
         return f"no snapshot support record for model class {spec.model_class!r}"
-    if spec.quant_method not in profile.quant_methods:
+    if spec.quant_method != "":
         return f"no snapshot parity record for quantization {spec.quant_method!r}"
     for _, active, raw_reason in _raw_only_settings():
         if active:
@@ -468,10 +419,35 @@ def vmm_snapshot_support(spec: LoadSpec) -> Optional[str]:
         return "Local VMM snapshots require TP or static EP"
     if reason := snapshot_support(spec):
         return reason
-    profile = SNAPSHOT_MODELS[spec.model_class]
-    if spec.dtype not in profile.vmm_dtypes:
+    if spec.dtype not in ("torch.bfloat16", "torch.float16"):
         return f"No VMM snapshot support for {spec.model_class} with {spec.dtype}"
-    return profile.check_vmm_layout(spec)
+    if SNAPSHOT_MODELS[spec.model_class] == "moe":
+        return _check_static_moe(spec)
+    if spec.ep_size != 1:
+        return "Dense snapshots require TP only"
+    return None
+
+
+def _check_static_moe(spec: LoadSpec) -> str | None:
+    if (
+        spec.moe_a2a_backend != "none"
+        or spec.moe_dp_size != 1
+        or spec.attn_dp_size != 1
+    ):
+        return "MoE snapshots require the standard TP/EP dispatcher"
+    if spec.moe_runner_backend in ("auto", "triton"):
+        return None
+    if spec.moe_runner_backend != "flashinfer_trtllm":
+        return "Unsupported MoE snapshot runner"
+    # The fused router consumes one logit per physical expert and cannot
+    # remap logical IDs to a different placement.
+    if (
+        spec.dtype != "torch.bfloat16"
+        or spec.ep_num_redundant_experts
+        or spec.init_expert_location not in (None, "trivial")
+    ):
+        return "FlashInfer TRT-LLM MoE snapshots require BF16 and trivial placement"
+    return None
 
 
 def supports_vmm_snapshot(spec: LoadSpec, load_format: str) -> bool:

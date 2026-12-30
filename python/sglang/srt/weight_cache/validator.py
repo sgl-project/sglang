@@ -23,10 +23,10 @@ from torch import nn
 from sglang.srt.weight_cache.schema import LoadSpec
 from sglang.srt.weight_cache.walk import (
     ATOM,
-    STATE_HANDLERS,
     ModelWalker,
     WalkError,
     state_fallback,
+    state_handlers,
 )
 
 _HEADER = b"SGV\x05"
@@ -142,13 +142,7 @@ class ValidationVisitor:
     revisit_containers = False
 
     def __init__(self, model, model_class):
-        from sglang.srt.weight_cache.config import SNAPSHOT_MODELS
-
-        # Fallback dispatch caches exact types for this traversal only.
-        self.handlers = STATE_HANDLERS.copy()
-        profile = SNAPSHOT_MODELS.get(model_class)
-        if profile is not None:
-            self.handlers.update(profile.extra_handlers())
+        self.handlers = state_handlers(model_class)
         self.in_hf_config = False
         self.field_records: dict[str, bytes] = {}
         self.state = blake3.blake3()

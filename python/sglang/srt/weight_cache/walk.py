@@ -300,7 +300,7 @@ def _hf_config(walk, obj, path, depth):
         walk.visitor.in_hf_config = previous
 
 
-STATE_HANDLERS = {
+_STATE_HANDLERS = {
     **COMMON_HANDLERS,
     torch.Size: ModelWalker.sequence,
     SimpleNamespace: ModelWalker.fields,
@@ -315,9 +315,14 @@ STATE_HANDLERS = {
 }
 
 
+def state_handlers(model_class):
+    factory = _MODEL_HANDLERS.get(model_class)
+    return _STATE_HANDLERS.copy() if factory is None else _STATE_HANDLERS | factory()
+
+
 @cache
-def dense_handlers():
-    # Import runtime helpers only when validating a registered model.
+def _qwen3_handlers():
+    # Keep the Qwen3 runtime out of generic export and validation.
     from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
         MultimemAllGatherer,
     )
@@ -350,7 +355,7 @@ def dense_handlers():
 
 
 @cache
-def moe_handlers():
+def _qwen3_moe_handlers():
     from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
     from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
@@ -358,9 +363,16 @@ def moe_handlers():
 
     # Walk the lazy expert descriptor's fields without materializing its
     # weight views. The reader's closure must still refer to its own model.
-    return dense_handlers() | {
+    return _qwen3_handlers() | {
         MoeRunner: ModelWalker.fields,
         TritonRunnerCore: ModelWalker.fields,
         StandardDispatcher: ModelWalker.fields,
         LazyValue: ModelWalker.fields,
     }
+
+
+# Keyed by LoadSpec.model_class. Unregistered models get common handlers only.
+_MODEL_HANDLERS = {
+    "sglang.srt.models.qwen3.Qwen3ForCausalLM": _qwen3_handlers,
+    "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM": _qwen3_moe_handlers,
+}

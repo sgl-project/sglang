@@ -343,7 +343,7 @@ class TestWeightSnapshotLoader(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # The stand-in config has no model class: let it stand for a supported one.
-        supported = mock.patch.dict(config.SNAPSHOT_MODELS, {"": config.DENSE_TP})
+        supported = mock.patch.dict(config.SNAPSHOT_MODELS, {"": "dense"})
         supported.start()
         self.addCleanup(supported.stop)
 
