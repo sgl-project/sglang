@@ -57,6 +57,7 @@ def _stub_tokenizer_manager(
     tokenizer_manager.served_model_name = server_args.served_model_name
     tokenizer_manager.startup_time = None
     tokenizer_manager.get_internal_state = get_internal_state
+    tokenizer_manager.mm_processor = None
     return tokenizer_manager
 
 
@@ -348,6 +349,7 @@ class TestModelInfoTransportParity(CustomTestCase):
             max_req_len=1024,
             max_req_input_len=1018,
             load_snapshot_writer=None,
+            _mm_processor=None,
             rust_server_endpoints=[
                 {"dp_rank": 0, "endpoint": "http://127.0.0.1:30000"}
             ],

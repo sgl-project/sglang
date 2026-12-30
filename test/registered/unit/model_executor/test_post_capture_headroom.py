@@ -7,13 +7,15 @@ import torch
 
 from sglang.srt.managers.scheduler_components import post_capture_transient
 from sglang.srt.mem_cache import post_capture_kv_resize
-from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.mem_cache.kv_cache_configurator import (
+    KVCacheConfigurator,
+    MemoryPoolConfig,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
     PhaseConfig,
 )
-from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -278,7 +280,7 @@ class TestPostCaptureTransient(CustomTestCase):
         )
         scheduler = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=runner),
-            draft_worker=object() if draft else None,
+            spec_worker=object() if draft else None,
         )
         growth = {
             ("prefill", True): 3 * _GIB,
@@ -371,7 +373,7 @@ class TestSpeculativeStepBacking(CustomTestCase):
             tp_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(token_to_kv_pool=target)
             ),
-            draft_worker=SimpleNamespace(
+            spec_worker=SimpleNamespace(
                 draft_model_runners=lambda: [
                     SimpleNamespace(token_to_kv_pool=draft),
                     SimpleNamespace(token_to_kv_pool=eager),

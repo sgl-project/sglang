@@ -12,7 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.mem_cache import kv_cache_configurator as kcc  # noqa: E402
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc  # noqa: E402
 from sglang.srt.platforms.interface import PlatformCapabilities  # noqa: E402
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")

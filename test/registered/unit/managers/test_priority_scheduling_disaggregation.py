@@ -599,7 +599,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.tree_cache = MagicMock()
         scheduler.model_config = MagicMock()
         scheduler.spec_algorithm = MagicMock()
-        scheduler.draft_worker = None
+        scheduler.spec_worker = None
         scheduler.max_running_requests = 1
         scheduler.future_map = MagicMock()
         scheduler.schedule_planner = MagicMock()
@@ -608,6 +608,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.ngram_embedding_manager = MagicMock()
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
+        scheduler.disagg_decode_admit_cap = None
         return scheduler
 
     def test_prebuilt_waits_for_a_free_sparse_resident_row(self):

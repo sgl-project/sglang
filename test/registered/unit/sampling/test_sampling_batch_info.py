@@ -142,9 +142,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 side_effect=lambda logits, msg: events.append(f"probe {named(logits)}"),
             ),
         ):
-            pipeline.sample(
-                logits_output, forward_batch, observer=None, graph_token_ids=None
-            )
+            pipeline.sample(logits_output, forward_batch, observer=None)
 
         self.assertEqual(
             events,
@@ -289,7 +287,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 forward_mode=SimpleNamespace(is_decode=lambda: True),
             ),
             observer=None,
-            graph_token_ids=None,
         )
         self.assertEqual(drawn_with[0].top_ps.tolist(), [1.0, 0.5])
         self.assertEqual(drawn_with[0].min_ps.tolist(), [0.0, 0.125])
@@ -356,7 +353,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
 # build_grammar_mask
 class TestBuildGrammarMask(CustomTestCase):
     def test_no_grammars_builds_no_mask(self):
-        for grammars in (None, []):
+        for grammars in (None, [], [None, None]):
             self.assertIsNone(
                 build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
             )

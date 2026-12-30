@@ -12,6 +12,9 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.managers.req import LOAD_BACK_REFUSAL_LIMIT, Req
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -971,7 +974,7 @@ class UnifiedRadixCacheLoadBackSuite(UnifiedRadixCacheLoadBackFixtures):
             tree_cache=cache,
             token_to_kv_pool_allocator=allocator,
             running_batch=None,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=100,
             rem_chunk_tokens=None,
         )

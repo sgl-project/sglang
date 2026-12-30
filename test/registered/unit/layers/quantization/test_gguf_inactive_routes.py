@@ -690,7 +690,7 @@ class TestGgufInactiveRoutes(CustomTestCase):
         from sglang.kernels.ops.moe.gguf_moe_weights_aot import resolve_gguf_moe_weights
         from sglang.srt.utils import is_musa
 
-        finalizer = resolve_gguf_moe_weights("musa" if is_musa() else "cuda")
+        finalizer = resolve_gguf_moe_weights("musa") if is_musa() else None
         finalizers = (None,) if finalizer is None else (None, finalizer)
         for finalizer in finalizers:
             with self.subTest(native_finalizer=finalizer is not None):

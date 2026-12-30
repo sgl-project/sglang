@@ -259,7 +259,7 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
 
                 processor = types.SimpleNamespace(
                     metrics_reporter=reporter,
-                    model_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
+                    spec_worker=types.SimpleNamespace(on_verify_complete_cpu=Mock()),
                 )
                 SchedulerBatchResultProcessor._settle_spec_v2_verify(
                     processor,
@@ -361,8 +361,8 @@ def _make_reporter(test, scheduler) -> SchedulerMetricsReporter:
         scheduler.tp_worker = types.SimpleNamespace(
             model_runner=types.SimpleNamespace(),
         )
-    if not hasattr(scheduler, "draft_worker"):
-        scheduler.draft_worker = None
+    if not hasattr(scheduler, "spec_worker"):
+        scheduler.spec_worker = None
     if not hasattr(scheduler, "enable_hierarchical_cache"):
         scheduler.enable_hierarchical_cache = False
     context = types.SimpleNamespace(

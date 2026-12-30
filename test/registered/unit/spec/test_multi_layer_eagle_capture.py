@@ -1,6 +1,5 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import torch
 
@@ -10,12 +9,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
-from sglang.srt.model_executor import graph_memory_usage
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-from sglang.srt.speculative import multi_layer_eagle_worker_v2 as eagle
+from sglang.srt.speculative.multi_layer_eagle_draft_extend_cuda_graph_runner import (
+    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
+    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
+)
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
     _rotate_mm_input_embeds,
+    compute_boundary_kv_front_tokens,
     draft_step_capture_mode,
+    select_multi_layer_draft_extend_graph_runner_cls,
 )
 
 
@@ -28,57 +31,33 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
             )
 
         captured, staged = backend(captured=True), backend(staged=True)
-        combined = SimpleNamespace(runners=[SimpleNamespace()])
-        per_step = SimpleNamespace(runners=[SimpleNamespace()])
         for backends, npu, expected in (
-            ([captured, staged], False, combined),
-            ([captured, backend()], False, per_step),
-            ([staged, captured], True, per_step),
+            (
+                [captured, staged],
+                False,
+                OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
+            ),
+            (
+                [captured, backend()],
+                False,
+                MultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
+            ),
+            (
+                [staged, captured],
+                True,
+                MultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
+            ),
         ):
-            worker = SimpleNamespace(
-                draft_runner_list=[SimpleNamespace(attn_backend=b) for b in backends],
-                device="cpu",
-                gpu_id=0,
-            )
-            with (
-                self.subTest(npu=npu, expected=expected),
-                eagle.envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(False),
-                patch.object(
-                    graph_memory_usage,
-                    "get_available_gpu_memory",
-                    Mock(return_value=0),
-                ),
-                patch.multiple(
-                    eagle,
-                    _is_cpu=False,
-                    _is_npu=npu,
-                    check_cuda_graph_backend=Mock(return_value=False),
-                    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner=Mock(
-                        return_value=combined
+            runners = [SimpleNamespace(attn_backend=b) for b in backends]
+            with self.subTest(npu=npu, expected=expected):
+                self.assertIs(
+                    select_multi_layer_draft_extend_graph_runner_cls(
+                        runners, is_npu_device=npu
                     ),
-                    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner=Mock(
-                        return_value=per_step
-                    ),
-                ),
-            ):
-                eagle.MultiLayerEagleDraftWorker._capture_cuda_graphs(worker)
-                self.assertIs(worker.cuda_graph_runner_for_draft_extend, expected)
+                    expected,
+                )
 
     def test_boundary_kv_repair_needs_matching_hybrid_chain(self):
-        pool = Mock(holds_state_slots=True, req_to_token=torch.empty(4, 16))
-        target = Mock()
-        target.model_config.hidden_size = 8
-        target.token_to_kv_pool.layer_router.part_view.return_value.mamba_cache.conv = [
-            torch.empty(4, 1, 3, 8)
-        ]
-        draft = Mock(dtype=torch.float32)
-        draft.model_config.hidden_size = 8
-        worker = SimpleNamespace(
-            device="cpu",
-            draft_runner_list=[draft],
-            req_to_token_pool=pool,
-            target_worker=SimpleNamespace(model_runner=target),
-        )
         for topk, steps, hybrid, width, front in (
             (1, 3, True, 8, 5),
             (1, 3, False, 8, 0),
@@ -87,17 +66,17 @@ class TestMultiLayerEagleCaptureMode(CustomTestCase):
             (1, 1, True, 8, 0),
         ):
             with self.subTest(topk=topk, steps=steps, hybrid=hybrid, width=width):
-                worker.topk, worker.speculative_num_steps = topk, steps
-                pool.holds_state_slots = hybrid
-                target.model_config.hidden_size = width
-                eagle.MultiLayerEagleDraftWorker._init_boundary_kv_fix_state(worker)
-                self.assertEqual(worker.draft_extend_num_front_tokens, front)
-                if front:
-                    self.assertEqual(
-                        worker.boundary_kv_stash_hiddens.shape, (4, front, 8)
-                    )
-                else:
-                    self.assertIsNone(worker.boundary_kv_stash_hiddens)
+                self.assertEqual(
+                    compute_boundary_kv_front_tokens(
+                        topk=topk,
+                        num_steps=steps,
+                        holds_state_slots=hybrid,
+                        target_hidden_size=width,
+                        draft_hidden_size=8,
+                        conv_kernel_size=3,
+                    ),
+                    front,
+                )
 
     def test_last_chain_depth_captures_nothing(self):
         modes = [

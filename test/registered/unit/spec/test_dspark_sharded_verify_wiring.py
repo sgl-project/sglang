@@ -322,6 +322,7 @@ def _gate_worker(
     shard = VocabShard(start=GATE_RANK * width, width=width, gather=None)
     worker = SimpleNamespace(
         _sharded_accept=True,
+        _vp_shard=None,
         _hosts_draft=True,
         _verify_epilogue=None,
         _simulated_num_correct_drafts=simulated,
@@ -389,6 +390,10 @@ class TestShardVerifyGate(CustomTestCase):
             "sampling accept off": (
                 dict(worker=dict(_sharded_accept=False)),
                 "the sampling accept does not run on the vocab shards",
+            ),
+            "LM-head VP": (
+                dict(worker=dict(_vp_shard=object())),
+                "LM-head vocabulary parallelism manages verify logits",
             ),
             "verify epilogue": (
                 dict(worker=dict(_verify_epilogue=object())),
