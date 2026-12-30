@@ -67,6 +67,10 @@ AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
 DUAL_EXPERT_SPEED_RUNTIME_HEADROOM_GB = 24.0
 
 
+def _supports_auto_layerwise_offload() -> bool:
+    return current_platform.is_cuda() or current_platform.is_xpu()
+
+
 def _device_capacity_gb(device_id: int) -> float | None:
     """What the allocator can ever hold on this GPU (NVML's total also counts the
     driver's reserve); None off CUDA and ROCm."""
@@ -523,10 +527,16 @@ class ServerArgsAutoTuner:
             or args.dit_layerwise_offload is True
         ):
             return
-        if not current_platform.is_cuda():
+        if not _supports_auto_layerwise_offload():
             return
 
         layerwise_components = self._default_layerwise_components_for_unset_placement()
+        if not current_platform.is_cuda():
+            layerwise_components = [
+                component
+                for component in layerwise_components
+                if component == LAYERWISE_OFFLOAD_DIT_GROUP
+            ]
         if not layerwise_components:
             return
 
@@ -957,7 +967,7 @@ class ServerArgsAutoTuner:
         return min_available_gb >= threshold_gb + device_gb
 
     def _can_apply_default_layerwise_offload_policy(self) -> bool:
-        return current_platform.is_cuda()
+        return _supports_auto_layerwise_offload()
 
     def _default_layerwise_components_for_unset_placement(self) -> list[str]:
         args = self.server_args

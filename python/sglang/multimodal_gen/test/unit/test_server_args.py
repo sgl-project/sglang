@@ -1595,6 +1595,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         dit_parameter_count=None,
         checkpoint_sizes=None,
         is_cuda=True,
+        is_xpu=False,
         device_name="Test CUDA",
         kwargs=None,
     ):
@@ -1634,6 +1635,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
                 return_value=is_cuda,
+            ),
+            patch(
+                "sglang.multimodal_gen.runtime.platforms.current_platform.is_xpu",
+                return_value=is_xpu,
             ),
             patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.enable_dit_layerwise_offload_by_default",
@@ -2689,6 +2694,124 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertTrue(unsized.text_encoder_cpu_offload)
         self.assertFalse(sized.text_encoder_cpu_offload)
         self.assertEqual(set(self._residency(sized).values()), {RESIDENT})
+
+    # (pipeline config, model path, checkpoint sizes, DiT parameter count)
+    AUTO_PLACEMENT_MODELS = (
+        (QwenImagePipelineConfig, "Qwen/Qwen-Image", None, 20_430_401_088),
+        (
+            ZImagePipelineConfig,
+            "Tongyi-MAI/Z-Image-Turbo",
+            ZIMAGE_TURBO_SIZES,
+            6_154_908_736,
+        ),
+    )
+
+    def _auto_placement(self, model, memory, **platform):
+        config_cls, model_path, sizes, dit_parameter_count = model
+        memory_gb, available_memory_gb = memory
+        args = self._from_dict_with_pipeline_config(
+            config_cls(),
+            memory_gb=memory_gb,
+            available_memory_gb=available_memory_gb,
+            checkpoint_sizes=sizes,
+            dit_parameter_count=dit_parameter_count,
+            kwargs={"model_path": model_path, "performance_mode": "auto"},
+            **platform,
+        )
+        return self._residency(args), args.layerwise_offload_components
+
+    def test_xpu_auto_places_the_dit_like_cuda(self):
+        for model in self.AUTO_PLACEMENT_MODELS:
+            for memory in ((12, 11), (24, 22), (32, 31), (141, 139)):
+                with self.subTest(model=model[1], memory_gb=memory[0]):
+                    cuda, _ = self._auto_placement(model, memory, is_cuda=True)
+                    xpu, components = self._auto_placement(
+                        model, memory, is_cuda=False, is_xpu=True
+                    )
+                    self.assertEqual(xpu["transformer"], cuda["transformer"])
+                    self.assertEqual(
+                        components,
+                        ["dit"] if xpu["transformer"] == LAYERWISE_OFFLOAD else None,
+                    )
+
+    def test_xpu_auto_streams_only_the_dit(self):
+        qwen_image, z_image = self.AUTO_PLACEMENT_MODELS
+        expected = (
+            (
+                qwen_image,
+                (24, 22),
+                {
+                    "transformer": LAYERWISE_OFFLOAD,
+                    "text_encoder": COMPONENT_OFFLOAD,
+                    "image_encoder": COMPONENT_OFFLOAD,
+                    "vae": RESIDENT,
+                },
+            ),
+            (
+                qwen_image,
+                (32, 31),
+                {
+                    "transformer": LAYERWISE_OFFLOAD,
+                    "text_encoder": COMPONENT_OFFLOAD,
+                    "image_encoder": RESIDENT,
+                    "vae": RESIDENT,
+                },
+            ),
+            (
+                z_image,
+                (24, 22),
+                {
+                    "transformer": COMPONENT_OFFLOAD,
+                    "text_encoder": COMPONENT_OFFLOAD,
+                    "image_encoder": COMPONENT_OFFLOAD,
+                    "vae": RESIDENT,
+                },
+            ),
+            (
+                z_image,
+                (32, 31),
+                {
+                    "transformer": RESIDENT,
+                    "text_encoder": COMPONENT_OFFLOAD,
+                    "image_encoder": RESIDENT,
+                    "vae": RESIDENT,
+                },
+            ),
+        )
+        for model, memory, placement in expected:
+            with self.subTest(model=model[1], memory_gb=memory[0]):
+                residency, _ = self._auto_placement(
+                    model, memory, is_cuda=False, is_xpu=True
+                )
+                self.assertEqual(residency, placement)
+
+    def test_cuda_auto_still_streams_auxiliary_components(self):
+        residency, components = self._auto_placement(
+            self.AUTO_PLACEMENT_MODELS[1], (32, 31), is_cuda=True
+        )
+
+        self.assertIn("text_encoder", components)
+        self.assertEqual(residency["text_encoder"], LAYERWISE_OFFLOAD)
+
+    def test_xpu_memory_mode_matches_cuda(self):
+        for model in self.AUTO_PLACEMENT_MODELS:
+            with self.subTest(model=model[1]):
+                config_cls, model_path, sizes, dit_parameter_count = model
+                placements = []
+                for platform in ({"is_cuda": True}, {"is_cuda": False, "is_xpu": True}):
+                    args = self._from_dict_with_pipeline_config(
+                        config_cls(),
+                        memory_gb=32,
+                        available_memory_gb=31,
+                        checkpoint_sizes=sizes,
+                        dit_parameter_count=dit_parameter_count,
+                        kwargs={"model_path": model_path, "performance_mode": "memory"},
+                        **platform,
+                    )
+                    placements.append(
+                        (self._residency(args), args.layerwise_offload_components)
+                    )
+                self.assertEqual(placements[1], placements[0])
 
     # (parameters, stored bytes) of Lightricks/LTX-2.5-Diffusers, all bf16: 75.5 GiB
     # declared in model_index.json, 65.2 GiB without the prompt enhancer and the
