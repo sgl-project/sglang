@@ -256,6 +256,20 @@ def checkpoint_model_name(
     return f"{model_name}-{tag}" if model_name else tag
 
 
+def storage_model_id(
+    model_name: str | None, *, dtype: str | None = None, format_tag: str | None = None
+) -> str:
+    """Build the controller and direct linker namespace before chunk planning."""
+    from sglang.srt.runtime_context import get_context, get_model, get_serving
+
+    if get_context().is_config_namespace_published("model"):
+        model_name = checkpoint_model_name(
+            model_name, get_model().model_path, get_serving().weight_version
+        )
+    dtype_tag = f"dtype_{dtype}" if dtype is not None else None
+    return "-".join(filter(None, (model_name, format_tag, dtype_tag)))
+
+
 def normalize_dtype(dtype: object) -> str:
     """``torch.bfloat16`` -> ``"bfloat16"``."""
     return str(dtype).removeprefix("torch.")

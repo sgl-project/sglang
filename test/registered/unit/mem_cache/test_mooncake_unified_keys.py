@@ -5,8 +5,11 @@ so these tests check what lands in the reader's page blocks, not just keys.
 """
 
 import ctypes
+import os
+import tempfile
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -473,7 +476,9 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
             )
         )
 
-    def _make_linker(self, cluster, *, mla, load_mode, head_partition):
+    def _make_linker(
+        self, cluster, *, mla, load_mode, head_partition, model_path="dummy"
+    ):
         pool_kwargs = dict(
             size=PAGES * PAGE_SIZE,
             page_size=PAGE_SIZE,
@@ -503,6 +508,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
         with (
             patch.dict("sys.modules", _fake_mooncake_modules(cluster)),
             get_context().override_server_args(
+                model_path=model_path,
                 served_model_name="org/model",
                 hicache_storage_key_scheme="unified",
                 hicache_storage_head_partition=head_partition,
@@ -532,6 +538,43 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
             return linker.prefetch([transfer]).result(timeout=5)
         self.assertTrue(linker.load("request", [transfer]))
         return linker.finish_layer_wise_loading(linker.start_layer_wise_loading())
+
+    def test_linker_reuses_host_pages_only_for_the_same_checkpoint(self):
+        cluster = _FakeCluster()
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        shard = Path(root) / "model.safetensors"
+        shard.write_bytes(b"old")
+        with get_context().override_server_args(model_path=root):
+            host = _Rank(
+                cluster,
+                mla=False,
+                tp_rank=0,
+                tp_size=1,
+                head_partition=None,
+                layer_partition=None,
+                model_name=storage_model_name("org/model", HostKVCache, torch.bfloat16),
+            )
+        host.fill_from(_logical_pages(False, 1), host_pages=[1])
+        self.assertEqual(host.store.batch_set_v1(["p0"], _page_indices([1])), [True])
+
+        def lookup():
+            linker, _ = self._make_linker(
+                cluster,
+                mla=False,
+                load_mode="prefetch",
+                head_partition=None,
+                model_path=root,
+            )
+            transfer = PoolTransfer(
+                name=PoolName.KV, keys=["p0"], device_indices=_page_indices([0])
+            )
+            return linker.lookup("request", [transfer])
+
+        self.assertEqual(lookup(), [1])
+        mtime = shard.stat().st_mtime_ns
+        shard.write_bytes(b"new")
+        os.utime(shard, ns=(mtime, mtime))
+        self.assertEqual(lookup(), [])
 
     # Two objects per read cap staging at one page of two head groups, so a
     # two-page transfer stages twice in every direction.
