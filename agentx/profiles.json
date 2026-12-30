@@ -1,0 +1,55 @@
+{
+  "profiles": {
+    "c61": {
+      "base": null,
+      "sglang": {
+        "commit": "3fc9acb2bb8844721a4ee6452c67ac1a8fadb515",
+        "tree": "01bfad506336d28a3234819f273da22e46546d35"
+      },
+      "sgl-nvidia-mega": {
+        "commit": "5d62345c7c1164dc00f499c6e24c230ed8ba43e6",
+        "tree": "3f8ac41f8d35e45b06067c90dc67cd4f6664740c"
+      }
+    },
+    "tp4-c1": {
+      "base": "c61",
+      "sglang": {
+        "commit": "9e8f53e80f5839daed00867bcbddaccf78771f31",
+        "tree": "e24fd5ef3d1e6ae20895130168295f8e8287fbe1",
+        "patch_sha256": "15d5a7e98aa73829ddacc9f6eefcffb59c4e4cd766bd674e336d4ce0f11a1521"
+      },
+      "sgl-nvidia-mega": {
+        "commit": "085ee58900c9d896865956cd617ad36776643fc5",
+        "tree": "2a2a2d96051c057a26e3f69ee6c5ecb5d0cb626e",
+        "patch_sha256": "5060c165500263ef8868dfcfb444f151f1032228525bed478f44d49b2e93b227"
+      }
+    },
+    "tp8-c1": {
+      "base": "tp4-c1",
+      "sglang": {
+        "commit": "e13eae60cf0577fd3c17305ec03152d81473ce8d",
+        "tree": "9c9967141ab3be148a07fd107a425b719542f31b",
+        "patch_sha256": "e0afd826d0291b1c2295a16771e132eb8fa8a912aae3b8e88098b301c056ca45"
+      },
+      "sgl-nvidia-mega": {
+        "commit": "28981b94e36ed7ad014802b2710109fabe5913ae",
+        "tree": "ac9265faa6fee39efdd5f0b8aab651a3a8de51c4",
+        "patch_sha256": "c2afc56cd763d852cd31163f70f5960e98886ad80195574691e7c8013aba9297"
+      }
+    },
+    "tp16-c1": {
+      "base": "tp8-c1",
+      "sglang": {
+        "commit": "f41d7cc74d1b6fa6e0434aae294ea54ed92f3b54",
+        "tree": "cb7352659f944164365e2afc29dfeada9703c8b7",
+        "patch_sha256": "9470cccf2c47bae3bd2950b8f1d726d8f167b89b4123e8721296832e4cfccbef"
+      },
+      "sgl-nvidia-mega": {
+        "commit": "0759118690ff415783302afdf2a514b0aaef45b2",
+        "tree": "7fef90cf94727df233320843da047cca0a8a09de",
+        "patch_sha256": "7945fa662ad825e7c03fc14a6712d3f4692f9d5b335471f07d798b84957f023d"
+      }
+    }
+  },
+  "format": 1
+}

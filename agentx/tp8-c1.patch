@@ -1,0 +1,1051 @@
+diff --git a/python/sglang/kernels/jit/csrc/distributed/fused_all_reduce/push/residual_rms_norm.cuh b/python/sglang/kernels/jit/csrc/distributed/fused_all_reduce/push/residual_rms_norm.cuh
+index 6f1d3effe7c6106e3ae9a6bca72b8e22ba0939e7..6f53eead29b354d4e771f109afdf785dfed3c8d1 100644
+--- a/python/sglang/kernels/jit/csrc/distributed/fused_all_reduce/push/residual_rms_norm.cuh
++++ b/python/sglang/kernels/jit/csrc/distributed/fused_all_reduce/push/residual_rms_norm.cuh
+@@ -7,0 +8 @@
++#include <cstdlib>
+@@ -10,0 +12,8 @@ namespace sglang::host::distributed::push {
++// Small draft rows can use the push plane's existing symmetric multicast mapping.
++// Keep the same slot, local rank-ordered poll, BF16 rounding and epoch advancement.
++inline bool use_nextn_mcast(const CommunicatorRef& comm, const TensorView& residual) {
++  if (residual.size(0) != 1 || comm.get()->get_push_obj().mc_workspace == nullptr) return false;
++  const char* opt = std::getenv("SGLANG_OPT_NEXTN_H86_MULTICAST");
++  return opt && opt[0] == '1' && opt[1] == 0;
++}
++
+@@ -26,0 +36,6 @@ void all_reduce_residual_norm(
++  if constexpr (!kTwoShot && (kWorldSize == 8 || kWorldSize == 16) && kHiddenSize == 4096) {
++    if (use_nextn_mcast(comm, residual)) {
++      Launcher::template launch<ONE_WAVE | MULTICAST, Pro, Epi>(comm, shape, pro, epi);
++      return;
++    }
++  }
+@@ -53,0 +69,7 @@ void moe_finalize_all_reduce_residual_norm(
++  if constexpr (!kTwoShot && (kWorldSize == 8 || kWorldSize == 16) && kHiddenSize == 4096) {
++    if (use_nextn_mcast(comm, residual)) {
++      launch_finalize<Launcher, ONE_WAVE | MULTICAST, kHiddenSize, kTopK, WeightT, Epi>(
++          comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi);
++      return;
++    }
++  }
+diff --git a/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh b/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh
+index daad596679ae213bfb74dd445a89fa88393ccfb1..172e81a23cde8f9631c610b55286b235a6618042 100644
+--- a/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh
++++ b/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh
+@@ -2 +2 @@
+-// GLM-5.3-Flash NextN on SM103. Single-row BF16 expert MLP on one TP4 rank.
++// GLM-5.3-Flash NextN on SM103. Single-row BF16 expert MLP on one TP rank.
+@@ -20 +20,5 @@ constexpr int H = 4096;
+-constexpr int I = 512;
++#ifndef SGL_NEXTN_BF16_INTERMEDIATE
++#define SGL_NEXTN_BF16_INTERMEDIATE 512
++#endif
++constexpr int I = SGL_NEXTN_BF16_INTERMEDIATE;
++static_assert(I == 512 || I == 256 || I == 128);
+@@ -216 +220,2 @@ __global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __gri
+-  constexpr int T = 8 / S;
++  static_assert(I % (64 * S) == 0);
++  constexpr int T = I / (64 * S);
+@@ -222 +227,3 @@ __global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __gri
+-    b[t] = load16(w + j * stride + I);
++    // Dense: adjacent logical rows. Packed: 8 physical rows of 64 BF16.
++    // The two offsets coincide only for TP4.
++    b[t] = load16(w + j * stride + (shared ? I : 8 * 64));
+@@ -289 +296 @@ struct NextNBf16Kernel {
+-    TensorMatcher({E, 8, H, 64}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(w2);
++    TensorMatcher({E, I / 64, H, 64}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(w2);
+diff --git a/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
+index 4b097490c746e9428fdee71d29a8ac29ce26e1ba..7da99f9ebabf8ba37ea147d5f37407e3da7cb1ce 100644
+--- a/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
+@@ -63 +63 @@ def _copy_kda_conv_tile(
+-        # Each of 16 programs owns 1152 contiguous elements in a [3, 6144] row.
++        # Each head owns 1152 contiguous elements of a [3, 384 * HV] row.
+@@ -134 +134 @@ def kda_replayssm_exact_fold_kernel(
+-        tl.static_assert(HV == 16)
++        tl.static_assert((HV == 16) or (HV == 8) or (HV == 4))
+@@ -478 +478 @@ def commit_kda_replayssm_spec_all_layers(
+-def _tp4_conv_commit(
++def _glm_conv_commit(
+@@ -492,0 +493,4 @@ def _tp4_conv_commit(
++    if h.ndim != 5 or h.shape[2] not in (16, 8, 4):
++        return None
++    heads = h.shape[2]
++    channels = heads * 3 * 128  # Q, K and V per local head.
+@@ -497,2 +501,2 @@ def _tp4_conv_commit(
+-        and h.shape[2:] == (16, 128, 128)
+-        and state.replayssm_rawk.shape[2] == 16
++        and h.shape[3:] == (128, 128)
++        and state.replayssm_rawk.shape[2] == heads
+@@ -502,2 +506,2 @@ def _tp4_conv_commit(
+-        and src.shape[3:] == dst.shape[2:] == (3, 6144)
+-        and src.stride()[-2:] == dst.stride()[-2:] == (6144, 1)
++        and src.shape[3:] == dst.shape[2:] == (3, channels)
++        and src.stride()[-2:] == dst.stride()[-2:] == (channels, 1)
+@@ -578 +582 @@ def commit_kda_replayssm_after_verify(
+-        conv_commit = _tp4_conv_commit(
++        conv_commit = _glm_conv_commit(
+diff --git a/python/sglang/kernels/ops/moe/nextn_bf16.py b/python/sglang/kernels/ops/moe/nextn_bf16.py
+index 8654b600957458e2bead173b57ee0b6a8f1e06f0..c05d5bf2441eb2c20d3cc9cbcea8963e144da8f7 100644
+--- a/python/sglang/kernels/ops/moe/nextn_bf16.py
++++ b/python/sglang/kernels/ops/moe/nextn_bf16.py
+@@ -2 +2 @@
+-"""SM103 single-token BF16 NextN MoE. Emit deferred rows for the TP4 fused all-reduce."""
++"""SM103 single-token BF16 NextN MoE. Emit deferred rows for fused all-reduce."""
+@@ -14 +14 @@ from sglang.kernels.jit.utils import cache_once, load_jit
+-def _verify_layout() -> None:
++def _verify_layout(width: int) -> None:
+@@ -22,2 +22,2 @@ def _verify_layout() -> None:
+-        gu = torch.empty((1024, 8192), dtype=torch.uint8)
+-        down = torch.empty((4096, 1024), dtype=torch.uint8)
++        gu = torch.empty((2 * width, 8192), dtype=torch.uint8)
++        down = torch.empty((4096, 2 * width), dtype=torch.uint8)
+@@ -30 +30,2 @@ def _verify_layout() -> None:
+-        interleaved = (row[:1024] >> 1) + (row[:1024] & 1) * 512
++        first = row[: 2 * width]
++        interleaved = (first >> 1) + (first & 1) * width
+@@ -32 +33 @@ def _verify_layout() -> None:
+-            torch.equal(p13[dst[:1024]], interleaved) and torch.equal(p2[dst], row)
++            torch.equal(p13[dst[: 2 * width]], interleaved) and torch.equal(p2[dst], row)
+@@ -38,2 +39,4 @@ def _verify_layout() -> None:
+-def prepare_nextn_bf16():
+-    _verify_layout()
++def prepare_nextn_bf16(width=512):
++    if width not in (512, 256, 128):
++        raise ValueError("Expected a GLM-5.3-Flash TP4, TP8 or TP16 BF16 expert shard")
++    _verify_layout(width)
+@@ -41 +44 @@ def prepare_nextn_bf16():
+-    if os.environ.get("SGLANG_OPT_NEXTN_TP4_M1_SCHEDULE") == "1":
++    if width != 512 or os.environ.get("SGLANG_OPT_NEXTN_TP4_M1_SCHEDULE") == "1":
+@@ -42,0 +46,2 @@ def prepare_nextn_bf16():
++    if width != 512:
++        flags.append(f"-DSGL_NEXTN_BF16_INTERMEDIATE={width}")
+@@ -44 +49 @@ def prepare_nextn_bf16():
+-        "nextn_bf16_deferred",
++        "nextn_bf16_deferred" if width == 512 else f"nextn_bf16_deferred_i{width}",
+@@ -63 +68,2 @@ class NextNBf16MoE:
+-        self.module = prepare_nextn_bf16()
++        self.width = shared_w2.shape[1]
++        self.module = prepare_nextn_bf16(self.width)
+@@ -77 +83 @@ class NextNBf16MoE:
+-        act = x.new_empty((9, 512))
++        act = x.new_empty((9, self.width))
+diff --git a/python/sglang/kernels/ops/speculative/draft_hop.py b/python/sglang/kernels/ops/speculative/draft_hop.py
+index a1e73ff97889d72797d29bc3fc30c4766dd35485..669678370f1f14712c1be99e4d8d711dd598d826 100644
+--- a/python/sglang/kernels/ops/speculative/draft_hop.py
++++ b/python/sglang/kernels/ops/speculative/draft_hop.py
+@@ -526,0 +527 @@ class HopState:
++        self.table8 = None
+@@ -540,0 +542,8 @@ class HopState:
++    def prepare_table8(self, weight, emb, enorm, eps, vocab):
++        from sglang.kernels.ops.speculative.h98_table8 import ProjectedEmbeddings
++
++        assert self.world == 8
++        self.table8 = ProjectedEmbeddings(
++            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
++        )
++
+@@ -594,0 +604,9 @@ def draft_hop(
++    if (
++        state.table8 is not None and rows == 1 and ts is None
++        and (logits is None or (
++            logits.shape[1] == 19360 and logits.data_ptr() % 16 == 0
++            and vocab_size == state.table8.vocab
++        ))
++    ):
++        state.table8.launch(P, trig)
++        return out
+diff --git a/python/sglang/kernels/ops/speculative/h98_table8.py b/python/sglang/kernels/ops/speculative/h98_table8.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..117049792c603d5d1f155c8724b40f2e0e003e19
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/h98_table8.py
+@@ -0,0 +1,326 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Preproject the TP8 GLM-5.3-Flash draft embedding with H98 rank ordering.
++
++Each of eight ranks owns 512 output features, split over 128 CTAs.
++P0..P3 are immutable embedding partials. Store their ordered sum in FP32.
++Exchange P4..P7 separately so all ranks can finish the same ordered sum.
++"""
++
++from __future__ import annotations
++
++import ctypes
++import os
++
++import torch
++
++from sgl_nvidia_mega.common import jit
++
++# The source follows draft_hop.SOURCE, sharing Params and the CA-v2 protocol.
++TABLE_SOURCE = r"""
++static_assert(W == 8 && KS == 1024 && TP4_M1 == 0, "requires TP8 H98");
++constexpr int splits = 10, shard = 19360, features = HID / W;
++
++// Same FP32 FMA, XOR and four-warp sum order as norm_rows(TP4_M1=0).
++__device__ __forceinline__ void normalize4096(
++    const u16* x, const u16* weight, float eps, u16* out) {
++  __shared__ float sums[4];
++  const int t = threadIdx.x;
++  if (t < 128) {
++    float ss = 0.f;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      uint4 a = ((const uint4*)x)[t + 128*i];
++      const u32 v[4] = {a.x, a.y, a.z, a.w};
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        const float a0 = bf2f(v[j]), a1 = bf2f(v[j] >> 16);
++        ss = fmaf(a0, a0, ss);
++        ss = fmaf(a1, a1, ss);
++      }
++    }
++#pragma unroll
++    for (int i = 16; i; i >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, i);
++    if (!(t & 31)) sums[t >> 5] = ss;
++  }
++  uint4 xv[2], wv[2];
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    xv[i] = ((const uint4*)x)[t + i*NT];
++    wv[i] = ((const uint4*)weight)[t + i*NT];
++  }
++  __syncthreads();
++  const float rstd = rsqrtf((sums[0]+sums[1]+sums[2]+sums[3])*(1.f / 4096.f) + eps);
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    const uint4 a = xv[i], b = wv[i];
++    const u32 q[4] = {a.x,a.y,a.z,a.w}, w[4] = {b.x,b.y,b.z,b.w};
++    u32 z[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      z[j] = f2bf(bf2f(q[j]) * rstd * bf2f(w[j])) |
++             (f2bf(bf2f(q[j] >> 16) * rstd * bf2f(w[j] >> 16)) << 16);
++    }
++    ((uint4*)out)[t + i*NT] = make_uint4(z[0],z[1],z[2],z[3]);
++  }
++}
++
++extern "C" __global__ void embed_norm(const u16* emb, const u16* weight, float eps, u16* norm) {
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++  const int off = blockIdx.x * HID;
++  normalize4096(emb + off, weight, eps, norm + off);
++}
++
++__device__ __forceinline__ float dot8(uint4 a, uint4 b, float acc) {
++  const u32 x[4] = {a.x,a.y,a.z,a.w}, y[4] = {b.x,b.y,b.z,b.w};
++#pragma unroll
++  for (int k = 0; k < 4; ++k) {
++    acc = fmaf(bf2f(x[k]), bf2f(y[k]), acc);
++    acc = fmaf(bf2f(x[k] >> 16), bf2f(y[k] >> 16), acc);
++  }
++  return acc;
++}
++
++// Every lane owns the same 4 x 8 consecutive elements per partial as in H98.
++// The old zero-sentinel exchange encoded +0 as -0 before addition.
++template<int R>
++__device__ __forceinline__ void project2(const u16* w, const u16* x, float (&acc)[R][2]) {
++  const int lane = threadIdx.x & 31;
++#pragma unroll
++  for (int j = 0; j < 4; ++j) {
++#pragma unroll
++    for (int half = 0; half < 2; ++half) {
++      const int v = lane + j*32 + half*(KS/8);
++      const uint4 a = ((const uint4*)w)[v];
++#pragma unroll
++      for (int r = 0; r < R; ++r)
++        acc[r][half] = dot8(a, ((const uint4*)x)[v + r*HID/8], acc[r][half]);
++    }
++  }
++#pragma unroll
++  for (int shift = 16; shift; shift >>= 1)
++#pragma unroll
++    for (int r = 0; r < R; ++r)
++#pragma unroll
++      for (int i = 0; i < 2; ++i)
++        acc[r][i] += __shfl_xor_sync(0xffffffffu, acc[r][i], shift);
++#pragma unroll
++  for (int r = 0; r < R; ++r)
++#pragma unroll
++    for (int i = 0; i < 2; ++i)
++      acc[r][i] = __uint_as_float(nz(__float_as_uint(acc[r][i])));
++}
++
++// Build four token rows per warp. Each row has 4096 FP32 projected features.
++extern "C" __global__ void embed_project(const u16* full, const u16* norm, float* table) {
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++  const int n = blockIdx.x * 8 + threadIdx.x / 32, r0 = blockIdx.y * 4;
++  float lo[4][2] = {}, hi[4][2] = {};
++  project2<4>(full + n*2*HID, norm + r0*HID, lo);
++  project2<4>(full + n*2*HID + 2*KS, norm + r0*HID + 2*KS, hi);
++  if (!(threadIdx.x & 31)) {
++#pragma unroll
++    for (int r = 0; r < 4; ++r)
++      table[(r0+r)*HID + n] = ((lo[r][0] + lo[r][1]) + hi[r][0]) + hi[r][1];
++  }
++}
++
++// Sort BF16s with a 16-bit ordinal. Collapse signed zero and reserve the
++// gap between 0xf14a and 0xf149 for NaN's exact H98 replacement (-1e30f).
++__device__ __forceinline__ u32 ordinal(u32 b) {
++  constexpr u32 sentinel = 65536u - 0xf14au;
++  const u32 key = b & 32768u ? 65536u-b-(b >= 0xf14au) : 32768u+b;
++  return (b & 32767u) > 0x7f80u ? sentinel : key;
++}
++
++__device__ __forceinline__ void offer(const Params& p, u64 base, int split) {
++  __shared__ u32 best[8];
++  const int t = threadIdx.x, i = split*BLK + t*8;
++  u32 key = 0;
++  if (i < shard) {
++    const uint4 a = *(const uint4*)(p.logits + i);
++    const u32 q[4] = {a.x,a.y,a.z,a.w};
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      const u32 b = (q[j/2] >> (16*(j&1))) & 65535u;
++      const u32 candidate = (ordinal(b) << 16) | (65535u - (i+j));
++      if (p.colbase + i + j < p.vocab) key = max(key, candidate);
++    }
++  }
++  key = __reduce_max_sync(0xffffffffu, key);
++  if (!(t&31)) best[t>>5] = key;
++  __syncthreads();
++  if (t < 32) {
++    key = __reduce_max_sync(0xffffffffu, t < 8 ? best[t] : 0u);
++    if (t < W) {
++      const u64 addr = p.ws[t] + base + (u64)p.rank*p.slot_bytes + split*4;
++      // Zero means "not written". Use 1 for an entirely padded split.
++      asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(max(key,1u)) : "memory");
++    }
++  }
++}
++
++__device__ __forceinline__ void collect(const Params& p, u64 base, u32 tag) {
++  __shared__ u32 best[W];
++  const int t = threadIdx.x, rank = t/32, lane = t&31;
++  const long long pos0 = (!t && p.pos) ? p.pos[0] : 0;
++  if (rank < W) {
++    u32 k = 0;
++    if (lane < splits) {
++      const u64 a = p.ws[p.rank] + base + (u64)rank*p.slot_bytes + 4*lane;
++      int spin_ = 0;
++      do {
++        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(k) : "l"(a) : "memory");
++        SPIN_GUARD(0)
++      } while (!k);
++      asm volatile("st.global.u32 [%0], 0;" :: "l"(a) : "memory");
++    }
++    k = __reduce_max_sync(0xffffffffu, k);
++    if (!lane) best[rank] = k;
++  }
++  __syncthreads();
++  if (!rank) {
++    const u32 k = lane < W ? ((best[lane] >> 16) << 3) | (7u-lane) : 0u;
++    const int winner = 7 - (__reduce_max_sync(0xffffffffu,k) & 7u);
++    if (!lane) {
++      const u32 token = winner*shard + 65535u - (best[winner]&65535u);
++      const u64 publish = ((u64)tag << 32) | token;
++      asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p.ctl + 16), "l"(publish) : "memory");
++      p.tidx[0] = token;
++      p.tp[0] = 1.f;
++      if (p.dtok) p.dtok[p.dtcol] = token;
++      if (p.pos) p.pos[0] = pos0 + 1;
++    }
++  }
++}
++
++// 10 candidate CTAs + one reader + 128 hidden projection CTAs. H143
++// sees the same early trigger as the original one-row H98 graph.
++extern "C" __global__ void __launch_bounds__(NT) draft_hop_table8(const __grid_constant__ Params p) {
++  extern __shared__ __align__(16) uint4 sm[];
++  const int t = threadIdx.x, lane = t&31, warp = t/32;
++  const int c = (int)blockIdx.x - (splits+1);
++  const uint4* wg = (const uint4*)p.wsl;
++  if (c >= 0) {
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      const int v = t + NT*i;
++      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
++          "r"(smem_u32(sm+v)), "l"(wg + c*(HID/2) + v) : "memory");
++    }
++    asm volatile("cp.async.commit_group;" ::: "memory");
++  }
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#if H143_TRIG
++  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
++#endif
++  const u32 ehi = ((volatile u32*)p.epoch)[1], tag = ehi + 1u;
++  const u64 base = (u64)(ehi&1u)*W*p.slot_bytes;
++  if (c < 0) {
++    if (p.logits) {
++      if (c == -1) collect(p, base, tag);
++      else offer(p, base, blockIdx.x);
++    }
++  } else {
++    __shared__ float2 part[8];
++    __shared__ float4 recv[32];
++    __shared__ float projected[32];
++    u16* x = (u16*)(sm+HID/2);
++    normalize4096(p.prev, p.hnw, p.eps, x);
++    asm volatile("cp.async.wait_all;" ::: "memory");
++    __syncthreads();
++    float acc[1][2] = {};
++    // Two warps share a feature. Even warps own hidden partials 4,5.
++    // Odd warps own 6,7. Each partial is reduced in the original order.
++    project2<1>((const u16*)sm + warp*2*KS, x + (warp&1)*2*KS, acc);
++    if (!lane) part[warp] = make_float2(acc[0][0], acc[0][1]);
++    __syncthreads();
++    // One warp pushes four independent FP32 partials to all eight peers.
++    // The next warp fetches the cached embedding concurrently.
++    if (warp == 0) {
++      const int peer = lane>>2, feature = lane&3;
++      const u64 off = base + AR_OFF + (c*4+feature)*16;
++      const u64 dst = p.ws[peer] + off + (u64)p.rank*p.slot_bytes;
++      const float2 lo = part[2*feature], hi = part[2*feature+1];
++      st4_sys(dst, __float_as_uint(lo.x), __float_as_uint(lo.y),
++                   __float_as_uint(hi.x), __float_as_uint(hi.y));
++      const u64 src = p.ws[p.rank] + off + (u64)peer*p.slot_bytes;
++      u32 a,b,d,e;
++      int spin_ = 0;
++      do {
++        ld4_sys(src, a, b, d, e);
++        SPIN_GUARD(1)
++      } while (!a || !b || !d || !e);
++      st4_zero(src);
++      recv[lane] = make_float4(__uint_as_float(a), __uint_as_float(b),
++                               __uint_as_float(d), __uint_as_float(e));
++    } else if (warp == 1) {
++      u32 tok;
++      if (p.logits) {
++        u64 v; int spin_ = 0;
++        do {
++          asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p.ctl+16) : "memory");
++          SPIN_GUARD(2)
++        } while ((u32)(v >> 32) != tag);
++        tok = (u32)v;
++      } else {
++        tok = (u32)p.ids[0];
++      }
++      const int n = (lane>>2)*features + c*4 + (lane&3);
++      projected[lane] = ((const float*)p.emb)[(u64)tok*HID + n];
++    }
++    __syncthreads();
++    if (!warp) {
++      const int n = (lane>>2)*features + c*4 + (lane&3);
++      const float4 z = recv[lane];
++      p.out[n] = (u16)f2bf((((projected[lane] + z.x) + z.y) + z.z) + z.w);
++    }
++  }
++  // The last of the 139 CTA commits advances the shared CA-v2 epoch.
++  if (!t) {
++    const u64 inc = blockIdx.x ? 1ull : (1ull<<32) - (gridDim.x-1);
++    asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" :: "l"(p.epoch), "l"(inc) : "memory");
++  }
++}
++"""
++
++
++class ProjectedEmbeddings:
++    def __init__(self, source, full, emb, enorm, eps, vocab, rank, early):
++        assert torch.cuda.get_device_capability() == (10, 3)
++        assert torch.cuda.get_device_properties(full.device).multi_processor_count >= 139
++        assert vocab == 154880
++        assert full.shape == (4096, 8192) and 0 <= rank < 8
++        assert emb.shape[0] >= vocab and emb.shape[1] == 4096
++        assert enorm.shape == (4096,)
++        assert all(
++            t.device == full.device and t.is_contiguous() and t.dtype == torch.bfloat16
++            and t.data_ptr() % 16 == 0 for t in (full, emb, enorm)
++        )
++        self.vocab = vocab
++        self.kernels = []
++        for trig in range(1 + int(early)):
++            code = jit.compile_source(
++                source + TABLE_SOURCE, f"h98_table8_{trig}", "sm_103a",
++                ("-std=c++17", "-DTP4_M1=0", "-DW=8", "-DKS=1024",
++                 f"-DH143_TRIG={trig}",
++                 f"-DSPINMAX={int(os.getenv('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0'))}"),
++            )
++            self.kernels.append(jit.load(code, "draft_hop_table8", (256, 1, 1), 5 * 8192))
++        norm = jit.load(code, "embed_norm", (256, 1, 1), 0)
++        project = jit.load(code, "embed_project", (256, 1, 1), 0)
++        self.w = full[rank*512:(rank+1)*512, 4096:].contiguous()
++        self.table = torch.empty((vocab, 4096), device=full.device, dtype=torch.float32)
++        stream = torch.cuda.current_stream().cuda_stream
++        # Bound temporary storage and stay below the y grid limit.
++        tmp = torch.empty((8192, 4096), device=full.device, dtype=torch.bfloat16)
++        for i in range(0, vocab, 8192):
++            rows = min(vocab-i, 8192)
++            jit.launch(norm, (rows, 1, 1), [jit.pointer(emb[i:]), jit.pointer(enorm),
++                                          ctypes.c_float(eps), jit.pointer(tmp)], stream)
++            jit.launch(project, (512, rows // 4, 1),
++                       [jit.pointer(full), jit.pointer(tmp), jit.pointer(self.table[i:])], stream)
++
++    def launch(self, params, trig):
++        params.wsl = self.w.data_ptr()
++        params.emb = self.table.data_ptr()
++        jit.launch(self.kernels[trig], (139, 1, 1), [params], torch.cuda.current_stream().cuda_stream)
+diff --git a/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py b/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
+index 3cad854be0ca346eb168f3de1d1a56cd3364e219..8e6f78126d07b852bd87b7e1f61611d630b6c56c 100644
+--- a/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
++++ b/python/sglang/srt/distributed/device_communicators/triton_symm_mem_ag.py
+@@ -40,0 +41,2 @@ _MAX_BLOCKS = 32
++_tp8_verify = __import__("os").environ.get("SGLANG_OPT_TP8_VERIFY_GATHER_BLOCKS", "")
++_TP8_VERIFY_BLOCKS = int(_tp8_verify) if _tp8_verify in ("8", "12", "16", "24") else 0
+@@ -549,0 +552,2 @@ def all_gather_inner(
++    *,
++    tp8_verify: bool = False,
+@@ -587 +591,5 @@ def all_gather_inner(
+-    if state.push_epoch is not None and skip_entry_sync:
++    if tp8_verify and _TP8_VERIFY_BLOCKS:
++        num_blocks = _TP8_VERIFY_BLOCKS
++    if state.push_epoch is not None and skip_entry_sync and (
++        not _TP8_VERIFY_BLOCKS or tp8_verify
++    ):
+@@ -726 +734,3 @@ class MultimemAllGatherer:
+-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
++    def __call__(
++        self, x: torch.Tensor, *, target_verify: bool = False
++    ) -> torch.Tensor:
+@@ -747,0 +758,8 @@ class MultimemAllGatherer:
++                tp8_verify=bool(
++                    _TP8_VERIFY_BLOCKS
++                    and target_verify
++                    and self._skip_entry_sync
++                    and state.world_size == 8
++                    and x.shape == (6, 19360)
++                    and state.hidden_dim == 154880
++                ),
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0218b4465587c29363d15f3393c560c81c00f266..63b3c171cec508561520a6630d87192a8a9a03cf 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1929,0 +1930,2 @@ class Envs:
++    # GLM TP8, one BF16 draft row. Nonzero selects the exchange CTA count.
++    SGLANG_OPT_TP8_DRAFT_TOP1 = EnvInt(0)
+@@ -1937,2 +1938,0 @@ class Envs:
+-    # Return the packed head window to normal priority before target verification.
+-    SGLANG_OPT_TP4_DRAFT_L2_RELEASE = EnvBool(False)
+diff --git a/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py b/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py
+index 92c4a91eae9b6d0d8e77e8c75f8c327df7932c95..e3568da9827df573653ebc0b3e295866b903a3c7 100644
+--- a/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py
++++ b/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py
+@@ -95,7 +95 @@ def bind_tp4_draft_head(model, target, group, cache_mib, warps):
+-        lp._tp4_draft_policy = DraftPolicy(
+-            weight.device.index,
+-            cache_mib,
+-            release_last=(
+-                packed is not None and envs.SGLANG_OPT_TP4_DRAFT_L2_RELEASE.get()
+-            ),
+-        )
++        lp._tp4_draft_policy = DraftPolicy(weight.device.index, cache_mib)
+diff --git a/python/sglang/srt/kernel_plugins/nvidia/head_l2.py b/python/sglang/srt/kernel_plugins/nvidia/head_l2.py
+index a1b86efd4e3cba3acf66de2dd0696ef2e653f6a8..36f874c4aac3211588a21b5ae0c772956acdc99e 100644
+--- a/python/sglang/srt/kernel_plugins/nvidia/head_l2.py
++++ b/python/sglang/srt/kernel_plugins/nvidia/head_l2.py
+@@ -85,14 +84,0 @@ def set_policy(stream, attr):
+-def _last_projection(sink):
+-    # The extension stage generates column zero. The inner draft stages
+-    # generate columns 1 through steps-1 and write them via the top-1 sink.
+-    if sink is None or sink.draft_tokens is None:
+-        return False
+-    shape = sink.draft_tokens.shape
+-    return (
+-        len(shape) == 2
+-        and shape[0] == 1
+-        and shape[1] > 1
+-        and sink.column == shape[1] - 1
+-    )
+-
+-
+@@ -102 +88 @@ class DraftPolicy:
+-    def __init__(self, device, mib, *, release_last=False):
++    def __init__(self, device, mib):
+@@ -104,2 +89,0 @@ class DraftPolicy:
+-        self._logged_release = False
+-        self.release_last = release_last
+@@ -114 +98 @@ class DraftPolicy:
+-    def attach(self, stream, weight, *, sink=None):
++    def attach(self, stream, weight):
+@@ -116,4 +100 @@ class DraftPolicy:
+-        # NORMAL on the last use permits replacement during target
+-        # verification. The policy applies to this one captured node.
+-        release = self.release_last and _last_projection(sink)
+-        attr = Attr(policy=Window(weight.data_ptr(), window, 1.0, 0 if release else PERSIST, 0))
++        attr = Attr(policy=Window(weight.data_ptr(), window, 1.0, PERSIST, 0))
+@@ -121,6 +102 @@ class DraftPolicy:
+-        if ok and release and not self._logged_release:
+-            logging.getLogger(__name__).info(
+-                "GLM TP4 final draft projection captured with %d B normal priority", window
+-            )
+-            self._logged_release = True
+-        if ok and not release and not self._logged:
++        if ok and not self._logged:
+diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
+index 0e2b12f60a7b1b76f2736b1a4fd9cabfb196fa02..d5c99a7900f69be757845d6beaf952da476749aa 100644
+--- a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
++++ b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
+@@ -192 +192 @@ __device__ __forceinline__ float q_e4m3(float x) {
+-template <int T, int W, int MB = 1, int NH = 16, bool CM = false, bool Direct = false, bool Reg = false>
++template <int T, int W, int MB = 1, int NH = 16, bool CM = false, bool Direct = false, bool Reg = false, bool TP8 = false>
+@@ -208 +208 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-  static_assert(!Direct || ((NH == 16 || NH == 8) && W == 8 && T == 128 && !CM));
++  static_assert(!Direct || ((NH == 16 || NH == 8) && W == 8 && (T == 128 || (TP8 && T == 256 && Reg)) && !CM));
+@@ -210 +210,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-  constexpr bool Split = Direct && NH == 8;
++  static_assert(!TP8 || (Direct && NH == 8));
++  constexpr bool Split = Direct && NH == 8 && !TP8;
+@@ -222,2 +223,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-    if (lane == 0) {
+-      mbar_init(&s.bar[warp], 1);
++    if (lane == 0 || (kMt == 2 && lane == 16)) {
++      mbar_init(&s.bar[warp * kMt + (lane / 16)], 1);
+@@ -254 +255 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-    // The same warp reads 16 slots, validates them, and issues their bulk
++    // The same warp reads 16 or 32 slots, validates them, and issues their bulk
+@@ -256,2 +257,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-    const int j = warp * 16 + lane, col = split * T + j;
+-    const int raw = (lane < 16 && col < p.cols) ? ld_coherent(sel + j) : -1;
++    const int j = warp * kTw + lane, col = split * T + j;
++    const int raw = (lane < kTw && col < p.cols) ? ld_coherent(sel + j) : -1;
+@@ -285 +286,21 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-  if (f_bulk) {
++  if constexpr (Direct && T == 256) {
++    // One slot per lane. Two 16-row barriers allow QK on the first half
++    // to overlap outstanding copies on the second half.
++    cp_async_commit();
++    constexpr unsigned full = 0xffffffffu;
++    reg_mask = __ballot_sync(full, reg_slot >= 0);
++    const int part = lane / 16;
++    const unsigned vm = (reg_mask >> (16 * part)) & 0xffffu;
++    auto* barrier = &s.bar[warp * 2 + part];
++    if (lane == 16 * part) mbar_expect_tx(barrier, 512u * __popc(vm));
++    __syncwarp();
++    const int r0 = warp * 32;
++    if (reg_slot >= 0)
++      bulk_row(&s.kv[r0 + lane][0], p.kv + static_cast<int64_t>(reg_slot) * kDim, 512u, barrier);
++    if (reg_mask != full) {
++      for (unsigned mask = ~reg_mask; mask; mask &= mask - 1) {
++        const int r = __ffs(mask) - 1;
++        *reinterpret_cast<uint4*>(&s.kv[r0 + r][16 * lane]) = make_uint4(0, 0, 0, 0);
++      }
++    }
++  } else if (f_bulk) {
+@@ -381,2 +402,2 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-    const bool v0 = Reg ? ((reg_mask >> g) & 1u) : s.slot[r] >= 0;
+-    const bool v1 = Reg ? ((reg_mask >> (g + 8)) & 1u) : s.slot[r + 8] >= 0;
++    const bool v0 = Reg ? ((reg_mask >> (16 * mt + g)) & 1u) : s.slot[r] >= 0;
++    const bool v1 = Reg ? ((reg_mask >> (16 * mt + g + 8)) & 1u) : s.slot[r + 8] >= 0;
+@@ -450 +471,3 @@ __global__ void __launch_bounds__(32 * W, MB) h67_smla_kernel(const __grid_const
+-      if constexpr (Direct) {
++      // The optimized single-tile conversion only covers 16 KV entries.
++      // For 32-entry warps retain the original ordered softmax accumulation.
++      if constexpr (Direct && kMt == 1) {
+@@ -1040,0 +1064 @@ struct MuvParams {
++template<int NH = 16>
+@@ -1042 +1066 @@ __device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, fl
+-  constexpr int NH = 16, NS = 17;
++  constexpr int NS = 17;
+@@ -1077 +1101 @@ __device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, fl
+-// Exact split order, fixed physical pitches for GLM Flash TP4.
++// Exact split order, fixed physical pitches for GLM Flash.
+@@ -1079 +1103 @@ __device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, fl
+-template<int S>
++template<int S, int NH = 16>
+@@ -1082 +1106 @@ __device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, f
+-  const float2 st = lane < S ? p.stats[base + lane*16] : make_float2(-INFINITY, 0.f);
++  const float2 st = lane < S ? p.stats[base + lane*NH] : make_float2(-INFINITY, 0.f);
+@@ -1098 +1122 @@ __device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, f
+-        const float* src = p.partial + (base + (tile + i) * 16) * kDim + d;
++        const float* src = p.partial + (base + (tile + i) * NH) * kDim + d;
+@@ -1124 +1148 @@ __device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, f
+-template<int R, int VS, int Merge>
++template<int R, int VS, int Merge, int NH = 16, int S = 17>
+@@ -1128,0 +1153 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
++  static_assert((NH == 8 || NH == 16) && (S == 17 || (S == 9 && Merge == 1)));
+@@ -1150 +1175 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
+-    const int base = (r + row) * 17 * 16 + h;
++    const int base = (r + row) * S * NH + h;
+@@ -1152,3 +1177,3 @@ h67_reg_muv(const __grid_constant__ MuvParams p) {
+-    if constexpr (Merge == 0) den = merge17(p, base, 4 * x, v);
+-    else if constexpr (Merge == 1) den = tp4_fold<17>(p, base, 4 * x, v);
+-    else den = merge_vals<4,17>(p.partial, p.stats, base, 17, 4 * x, true, false, p.scale_log2, v, 16);
++    if constexpr (Merge == 0) den = merge17<NH>(p, base, 4 * x, v);
++    else if constexpr (Merge == 1) den = tp4_fold<S, NH>(p, base, 4 * x, v);
++    else den = merge_vals<4,S>(p.partial, p.stats, base, S, 4 * x, true, false, p.scale_log2, v, NH);
+@@ -1318,0 +1344,4 @@ struct Binding {
++    if (heads == 8 && flags == (609 | 4194304) && tokens == 256 && warps == 8)
++      return f(h67_smla_kernel<256, 8, 1, 8, false, true, true, true>, sizeof(Smem<256, 8, 8>), 8);
++    if (heads == 8 && flags == (609 | 4194304) && tokens == 128 && warps == 8)
++      return f(h67_smla_kernel<128, 8, 1, 8, false, true, true, true>, sizeof(Smem<128, 8, 8>), 8);
+@@ -1507,0 +1537,15 @@ struct Binding {
++    if (flags & 4194304) {
++      RuntimeCheck(flags == (609 | 4194304) && wt && heads == 8 &&
++                   ((splits == 17 && rows == 1 && vs == 64) || (splits == 9 && rows == 6 && vs == 32)),
++                   "TP8 packed MUV requires 1 row / 17 splits or 6 rows / 9 splits");
++      RuntimeCheck(partial.size(0) >= rows * splits * heads * kDim && stats.size(0) >= rows * splits * heads * 2,
++                   "TP8 MUV workspace too small");
++      if (rows == 1) {
++        LaunchKernel(dim3(4, 8, 1), 256, out.device(), 0)
++            .config({.use_pdl = true})(h67_reg_muv<1, 64, 0, 8>, p);
++      } else {
++        LaunchKernel(dim3(8, 8, 2), 384, out.device(), 0)
++            .config({.use_pdl = true})(h67_reg_muv<3, 32, 1, 8, 9>, p);
++      }
++      return;
++    }
+diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.py b/python/sglang/srt/layers/attention/dsa/h67_smla.py
+index 84174c0057cb595ec9db20cceea02827e14b70d3..ad328cc2f2342bc0d022da60e16e806293ab73a8 100644
+--- a/python/sglang/srt/layers/attention/dsa/h67_smla.py
++++ b/python/sglang/srt/layers/attention/dsa/h67_smla.py
+@@ -177,0 +178,13 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
++        _TP8_DIRECT_R6 and nh == 8 and rows == 6 and tok == 256 and splits == 9
++        and torch.cuda.get_device_capability(q.device) == (10, 3)
++    ):
++        core_flags |= 4194304
++        if "direct-r6" not in _PACKED_LOGGED:
++            _PACKED_LOGGED.add("direct-r6")
++            logger.info("H67 TP8 direct gather rows=6 splits=9 tokens=256")
++    if (
++        _TP8_PACKED_MUV and nh == 8 and rows == 1 and tok == 128 and splits == 17
++        and torch.cuda.get_device_capability(q.device) == (10, 3)
++    ):
++        core_flags |= 4194304
++    if (
+@@ -226,0 +240,5 @@ _PACKED_MUV = (
++_TP8_PACKED_MUV = (
++    os.environ.get("SGLANG_OPT_DSA_TP8_PACKED_MUV", "0") == "1"
++    and FLAGS == 609 and MUV_VS == 64 and WARPS == 8
++)
++_TP8_DIRECT_R6 = _TP8_PACKED_MUV and os.environ.get("SGLANG_OPT_DSA_TP8_DIRECT_R6", "0") == "1"
+@@ -231 +249 @@ def pack_muv_weight(w):
+-    """One extra 4 MiB tensor per qualifying layer, built before graph capture."""
++    """One extra 256 KiB per local head, built before graph capture."""
+@@ -233,2 +251,4 @@ def pack_muv_weight(w):
+-        not _PACKED_MUV or not w.is_cuda or w.dtype != torch.bfloat16
+-        or w.shape != (16, 512, 256) or w.stride() != (131072, 1, 512)
++        not w.is_cuda or w.dtype != torch.bfloat16
++        or len(w.shape) != 3 or w.shape[1:] != (512, 256)
++        or not ((_PACKED_MUV and w.shape[0] == 16) or (_TP8_PACKED_MUV and w.shape[0] == 8))
++        or w.stride() != (131072, 1, 512)
+@@ -239 +259 @@ def pack_muv_weight(w):
+-        w.detach().transpose(1, 2).view(16, 32, 8, 16, 4, 4, 2)
++        w.detach().transpose(1, 2).view(w.shape[0], 32, 8, 16, 4, 4, 2)
+@@ -241 +261 @@ def pack_muv_weight(w):
+-        .view(16, 256, 512).transpose(1, 2)
++        .view(w.shape[0], 256, 512).transpose(1, 2)
+@@ -289 +309,16 @@ def consume(attn_output, w_vc, out, packed_w_vc=None):
+-        _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, flags, MUV_VS)
++        vs = MUV_VS
++        if (
++            _TP8_PACKED_MUV and packed_w_vc is not None
++            and ((rows == 1 and splits == 17) or (rows == 6 and splits == 9))
++            and w_vc.shape == packed_w_vc.shape == (8, 512, 256)
++            and packed_w_vc.device == w_vc.device == out.device
++            and w_vc.dtype == packed_w_vc.dtype == torch.bfloat16
++            and w_vc.stride() == packed_w_vc.stride() == (131072, 1, 512)
++            and torch.cuda.get_device_capability(out.device) == (10, 3)
++        ):
++            vs = 64 if rows == 1 else 32
++            flags, w_vc = FLAGS | 4194304, packed_w_vc
++            if (rows, splits) not in _PACKED_LOGGED:
++                _PACKED_LOGGED.add((rows, splits))
++                logger.info("H67 TP8 packed MUV rows=%d splits=%d slice=%d", rows, splits, vs)
++        _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, flags, vs)
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index bec675497b4603c610bc6cbc277169a1dfdbbc6e..fce0e2f40b5ac02bff25ddd6379772ab0554ce00 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -635,0 +636 @@ class LogitsProcessor(nn.Module):
++        self._tp8_draft_top1 = None
+@@ -761,0 +763,20 @@ class LogitsProcessor(nn.Module):
++        splits8 = envs.SGLANG_OPT_TP8_DRAFT_TOP1.get()
++        if (
++            splits8
++            and self.can_exchange_argmax
++            and not self.can_exchange_argmax_dp
++            and get_parallel().tp_group.world_size == 8
++            and get_parallel().pp_group.world_size == 1
++            and get_exec().kernel.enable_nvidia_megakernel
++            and envs.SGLANG_SPEC_DRAFT_TOPK1_SINK.get()
++            and getattr(self.config, "model_type", "") == "glm5_next_text"
++            and self.config.vocab_size == 154880
++            and getattr(self.config, "hidden_size", None) == 4096
++            and torch.cuda.get_device_capability() == (10, 3)
++        ):
++            from sgl_nvidia_mega.glm5_next.sm103.draft.tp8_top1 import DraftTop1Eight
++
++            group = get_parallel().tp_group
++            self._tp8_draft_top1 = DraftTop1Eight(group.device_group, splits=splits8)
++            if self._tp8_draft_top1.rank != group.rank_in_group:
++                raise RuntimeError("TP8 draft selector rank order mismatch")
+@@ -1408 +1429,6 @@ class LogitsProcessor(nn.Module):
+-                logits = self._logits_gatherer(logits)
++                if triton_symm_mem_ag._TP8_VERIFY_BLOCKS:
++                    logits = self._logits_gatherer(
++                        logits, target_verify=logits_metadata.forward_mode.is_target_verify()
++                    )
++                else:
++                    logits = self._logits_gatherer(logits)
+@@ -1631,5 +1657 @@ class LogitsProcessor(nn.Module):
+-            cache.attach(
+-                torch.cuda.current_stream(weight.device).cuda_stream,
+-                weight,
+-                sink=None if extend else sink,
+-            )
++            cache.attach(torch.cuda.current_stream(weight.device).cuda_stream, weight)
+@@ -1643,0 +1666,32 @@ class LogitsProcessor(nn.Module):
++        top8 = self._tp8_draft_top1
++        if (
++            top8 is not None
++            and logits.shape == (1, 19360)
++            and logits.dtype == torch.bfloat16
++            and logits.is_contiguous()
++        ):
++            if extend and sink is None:
++                candidate = partials[:, :4]
++                top8.run_extend(logits, candidate)
++                self._log_argmax_exchange_once(
++                    group=group, outcome="fused TP8 draft-extend argmax"
++                )
++                return candidate
++            if (
++                sink is not None
++                and sink.positions.dtype == torch.int64
++                and sink.draft_tokens.dtype == torch.int64
++            ):
++                top8.run(
++                    logits,
++                    sink.topk_p,
++                    sink.topk_index,
++                    sink.positions,
++                    sink.draft_tokens,
++                    sink.column,
++                )
++                sink.filled = True
++                self._log_argmax_exchange_once(
++                    group=group, outcome=f"fused TP8 top-1 sink ({top8.splits} CTAs)"
++                )
++                return None
+diff --git a/python/sglang/srt/layers/quantization/unquant.py b/python/sglang/srt/layers/quantization/unquant.py
+index 847951c14ce36927a2950f19d1ee3c1e2b74d09e..5115f95d262777c5d8d5dd958177ee5ed75bdc60 100644
+--- a/python/sglang/srt/layers/quantization/unquant.py
++++ b/python/sglang/srt/layers/quantization/unquant.py
+@@ -805,0 +806,73 @@ def _bf16_low_m_autotune(
++def _glm_tp8_shared_down(layer, x, bias, out=None):
++    """Change only the output tile of a tuned shared projection during graph capture."""
++    if (
++        not _use_glm_tp4_tactics
++        or _mm_bf16 is None
++        or not getattr(layer, "_glm_tp8_shared_down", False)
++        or bias is not None
++        or torch.compiler.is_compiling()
++        or x.ndim != 2
++        or x.shape != (6, 256)
++        or not x.is_cuda
++        or x.dtype != torch.bfloat16
++        or not x.is_contiguous()
++    ):
++        return None
++    weight = layer.weight
++    if (
++        weight.shape != (4096, 256)
++        or weight.device != x.device
++        or weight.dtype != torch.bfloat16
++        or weight.requires_grad
++        or not weight.is_contiguous()
++        or (out is not None and (
++            out.shape != (6, 4096)
++            or out.device != x.device
++            or out.dtype != torch.bfloat16
++            or not out.is_contiguous()
++        ))
++    ):
++        return None
++    if _flashinfer_autotuner.is_tuning_mode:
++        layer._glm_tp8_down_choice = None
++        return None
++    if not get_is_capture_mode() or is_in_prefill_graph_scope():
++        return None
++
++    def run(inp, result, k):
++        tactic = _warp_splitk_tactic(32, 8, k, 256 // k, 2)
++        _run_warp_splitk_dense(inp, weight.T, result, True, tactic, None)
++        return result
++
++    k = getattr(layer, "_glm_tp8_down_choice", None)
++    if k is None:
++        if torch.cuda.is_current_stream_capturing():
++            return None
++        # Warmup rows can be all zero. Exercise the same weight on three
++        # nonconstant inputs as well. Do not consume any sampling RNG.
++        index = torch.arange(6 * 256, device=x.device, dtype=torch.float32).view(6, 256)
++        inputs = [x]
++        for scale in (0.037, 0.593, 2.137):
++            inputs.append(torch.sin(index * scale).to(torch.bfloat16))
++        possible = []
++        for inp in inputs:
++            ref = _mm_bf16(inp, weight.T, None, pdl=True, out=None, backend="cute-dsl")
++            finite = torch.isfinite(ref).all()
++            trials = []
++            for tile in (128, 256):
++                candidate = run(inp, torch.empty_like(ref), tile)
++                trials.append(finite & (candidate.view(torch.int16) == ref.view(torch.int16)).all())
++            possible.append(torch.stack(trials))
++        # A single synchronization during eager warmup only. If both
++        # groupings agree, the probe has not distinguished their K order.
++        a, b = torch.stack(possible).all(dim=0).tolist()
++        k = (128 if a else 256) if a != b else 0
++        layer._glm_tp8_down_choice = k
++        logger.info("TP8 shared BF16 down M6 output tile 32, K tile %d (0 keeps tuned)", k)
++    if not k:
++        return None
++    if out is None:
++        out = x.new_empty((6, 4096))
++    return run(x, out, k)
++
++
+@@ -1368,0 +1442,4 @@ class UnquantizedLinearMethod(LinearMethodBase):
++            if getattr(layer, "_glm_tp8_shared_down", False):
++                result = _glm_tp8_shared_down(layer, x, bias)
++                if result is not None:
++                    return result
+@@ -1406,0 +1484,4 @@ class UnquantizedLinearMethod(LinearMethodBase):
++        if getattr(layer, "_glm_tp8_shared_down", False):
++            result = _glm_tp8_shared_down(layer, x, bias, output)
++            if result is not None:
++                return result
+diff --git a/python/sglang/srt/models/deepseek_common/h146_abs6.py b/python/sglang/srt/models/deepseek_common/h146_abs6.py
+index 6002f23bd8631035260710347cad67ad7788b81f..ada231a902e80d8d7df20f9c7b065d4f63c95f28 100644
+--- a/python/sglang/srt/models/deepseek_common/h146_abs6.py
++++ b/python/sglang/srt/models/deepseek_common/h146_abs6.py
+@@ -51,0 +52,20 @@ class _State:
++def _draft_heads_ok(attn) -> bool:
++    if attn.num_local_heads == 16:
++        return True
++    if os.environ.get("SGLANG_OPT_DSA_WIDE_DRAFT_EXTEND") != "1":
++        return False
++    from sglang.srt.runtime_context import get_parallel
++
++    p = get_parallel()
++    # The first six CTAs own one KV write each. Every remaining block
++    # contributes to its local head only, with four blocks per head.
++    return (
++        p.attn_tp_size in (8, 16)
++        and p.tp_size == p.attn_tp_size
++        and p.attn_dcp_size == 1
++        and attn.num_heads == 64
++        and attn.num_local_heads == 64 // p.attn_tp_size
++        and _cfg()[0] == 4
++    )
++
++
+@@ -58 +78 @@ def _static_ok(attn, *, draft=False) -> bool:
+-            or attn.num_local_heads != 16
++            or not _draft_heads_ok(attn)
+@@ -119 +139,4 @@ def prepare_nextn(model) -> None:
+-    logger.info("H146 ABS6 prepared TP4 draft extend")
++    if attn.num_local_heads == 16:
++        logger.info("H146 ABS6 prepared TP4 draft extend")
++    else:
++        logger.info("H146 ABS6 prepared draft extend with %d local heads", attn.num_local_heads)
+diff --git a/python/sglang/srt/models/deepseek_common/qa6.py b/python/sglang/srt/models/deepseek_common/qa6.py
+index 066c8c0e9741320eb7eefca2f794f65c25231ecc..1a77a882a5cea358e71636f2eb7c8de9ccf3a66d 100644
+--- a/python/sglang/srt/models/deepseek_common/qa6.py
++++ b/python/sglang/srt/models/deepseek_common/qa6.py
+@@ -4,0 +5 @@ import ctypes
++import os
+@@ -235 +236,10 @@ def prepare_model(model, mode):
+-    if (p.attn_tp_size, p.attn_dcp_size) != (4, 1):
++    # Q-A and KV-A are replicated. The downstream Q-B projection is sharded.
++    # Restrict wider groups to the paired RMSNorm on the original projection.
++    if p.attn_dcp_size != 1:
++        return
++    if p.attn_tp_size != 4 and not (
++        mode == "norm"
++        and os.environ.get("SGLANG_OPT_DSA_WIDE_QA6") == "1"
++        and p.attn_tp_size in (8, 16)
++        and p.tp_size == p.attn_tp_size
++    ):
+@@ -244,0 +255,5 @@ def prepare_model(model, mode):
++        if p.attn_tp_size != 4 and (
++            getattr(a, "num_heads", None) != 64
++            or getattr(a, "num_local_heads", None) != 64 // p.attn_tp_size
++        ):
++            continue
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index 0dc9c46c081bd1704413ac5529bcc03682531a91..e7631d274b046eef1daadb1dfed37b8229556142 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -1030,0 +1031,9 @@ class DeepseekV2MoE(nn.Module):
++            if (
++                self.tp_size == 8
++                and not self.is_nextn
++                and not _shared_expert_use_tp1
++                and config.hidden_size == 4096
++                and intermediate_size == 2048
++                and os.environ.get("SGLANG_OPT_GLM_TP8_SHARED_M6_ADAPTIVE") == "1"
++            ):
++                self.shared_experts.down_proj._glm_tp8_shared_down = True
+@@ -1145 +1154 @@ class DeepseekV2MoE(nn.Module):
+-        self._nextn_bf16_tp4 = (
++        self._nextn_bf16_enabled = (
+@@ -1147,2 +1156,8 @@ class DeepseekV2MoE(nn.Module):
+-            and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get()
+-            and self._prepare_nextn_bf16_tp4()
++            and (
++                (self.tp_size == 4 and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get())
++                or (
++                    self.tp_size in (8, 16)
++                    and os.environ.get("SGLANG_OPT_NEXTN_BF16_MOE_WIDE") == "1"
++                )
++            )
++            and self._prepare_nextn_bf16()
+@@ -1164 +1179 @@ class DeepseekV2MoE(nn.Module):
+-    def _prepare_nextn_bf16_tp4(self) -> bool:
++    def _prepare_nextn_bf16(self) -> bool:
+@@ -1173 +1188 @@ class DeepseekV2MoE(nn.Module):
+-            and self.tp_size == 4
++            and self.tp_size in (4, 8, 16)
+@@ -1205 +1220 @@ class DeepseekV2MoE(nn.Module):
+-            logger.warning("NextN BF16 TP4 fusion unavailable for this configuration")
++            logger.warning("NextN BF16 TP%d fusion unavailable for this configuration", self.tp_size)
+@@ -1210,2 +1225,2 @@ class DeepseekV2MoE(nn.Module):
+-        prepare_nextn_bf16()
+-        logger.info("Prepared GLM-5.3-Flash TP4 BF16 single-row draft MoE")
++        prepare_nextn_bf16(2048 // self.tp_size)
++        logger.info("Prepared GLM-5.3-Flash TP%d BF16 single-row draft MoE", self.tp_size)
+@@ -1225 +1240,7 @@ class DeepseekV2MoE(nn.Module):
+-        shapes = ((288, 64, 1024, 64), (288, 8, 4096, 64), (1024, 4096), (4096, 512))
++        width = 2048 // self.tp_size
++        shapes = (
++            (288, 64, 2 * width, 64),
++            (288, width // 64, 4096, 64),
++            (2 * width, 4096),
++            (4096, width),
++        )
+@@ -1230 +1251 @@ class DeepseekV2MoE(nn.Module):
+-            logger.warning_once("NextN BF16 TP4 fusion skipped for weight layout")
++            logger.warning_once("NextN BF16 TP%d fusion skipped for weight layout", self.tp_size)
+@@ -1242 +1263 @@ class DeepseekV2MoE(nn.Module):
+-        logger.info_once("Running NextN TP4 BF16 MoE with deferred terminal reduction")
++        logger.info_once("Running NextN TP%d BF16 MoE with deferred terminal reduction", self.tp_size)
+@@ -1320 +1341 @@ class DeepseekV2MoE(nn.Module):
+-            self._nextn_bf16_tp4
++            self._nextn_bf16_enabled
+diff --git a/python/sglang/srt/speculative/h98_hop.py b/python/sglang/srt/speculative/h98_hop.py
+index a727821927917d57217dbe19c5a9ad53a78dc7cb..19201af4bc24e8e1ae4422f917070832cbaea331 100644
+--- a/python/sglang/srt/speculative/h98_hop.py
++++ b/python/sglang/srt/speculative/h98_hop.py
+@@ -114,0 +115,6 @@ def state_for(model) -> Optional[object]:
++                if group.world_size == 8 and os.getenv("SGLANG_OPT_NEXTN_EH_TABLE8") == "1":
++                    st.prepare_table8(
++                        w.detach(), emb.weight, model.enorm.weight,
++                        model.enorm.variance_epsilon, st.vocab,
++                    )
++                    _log_once("table8", "using TP8 projected embedding table for one-row draft decode")
+@@ -133,0 +140,2 @@ def state_for(model) -> Optional[object]:
++        if os.getenv("SGLANG_OPT_NEXTN_EH_TABLE8") == "1":
++            raise

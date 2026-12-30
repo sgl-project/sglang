@@ -1,0 +1,3032 @@
+diff --git a/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh b/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
+index bdfec967cd1e3a9d29213485caba26c68d040c21..53c72095b8dc0814f90df34a44f9403a349bc26b 100644
+--- a/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
++++ b/python/sglang/kernels/jit/csrc/deepseek_v4/topk_v2.cuh
+@@ -724,0 +725,56 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__
++// One DSMEM mailbox per row in rank 0's existing dynamic SMEM. Its
++// mbarrier is published by TopKCluster's initialization barrier. Each
++// warp owning 32 packed groups (plus one warp for the tail) sends a
++// count and the possible first slot. The last store to out[0] must obey
++// the empty-row convention even if every physical slot was negative.
++// Only the leader writes it. All other writes are disjoint.
++template <uint32_t kOwners>
++struct GlmKpoolMailbox {
++  static constexpr uint32_t kWarps = 16 * kOwners + 1;
++  static_assert(kOwners == 16 || kOwners == 8);
++  uint2 partial[kWarps];
++  uint64_t done;
++
++  SGL_DEVICE static GlmKpoolMailbox* get(int32_t* staged) {
++    static_assert(sizeof(GlmKpoolMailbox) <= (kMaxTopK - 512) * sizeof(int32_t));
++    return reinterpret_cast<GlmKpoolMailbox*>(staged + 512);
++  }
++
++  SGL_DEVICE void init() {
++    if (blockIdx.y == 0 && threadIdx.x == 0) {
++      impl::ptx::mbar_init(&done, 1);
++      impl::ptx::fence_barrier_init();
++    }
++  }
++
++  SGL_DEVICE void finish(uint32_t live, uint32_t first, int32_t* out, int32_t* length) {
++    const auto tid = threadIdx.x;
++    const auto rank = blockIdx.y;
++    const auto bar = impl::ptx::to_shared(&done);
++    if (rank == 0 && tid == 0) impl::ptx::mbar_arrive_expect_tx(bar, sizeof(partial));
++    if (tid < 512 || (rank == 0 && tid < 544)) {
++      const auto warp_live = __reduce_add_sync(0xffffffffu, live);
++      if ((tid & 31u) == 0) {
++        const auto i = tid < 512 ? rank * 16 + tid / 32 : 16 * kOwners;
++        const auto dst = impl::ptx::map_rank(impl::ptx::to_shared(&partial[i]), 0);
++        impl::ptx::st_async_v2(dst, warp_live, first, impl::ptx::map_rank(bar, 0));
++      }
++    }
++    if (rank != 0 || tid >= 32) return;
++    impl::ptx::mbar_wait_shared(bar);
++    uint32_t count = 0, first_bits = 0;
++#pragma unroll
++    for (uint32_t j = tid; j < kWarps; j += 32) {
++      const uint2 pair = partial[j];
++      count += pair.x;
++      first_bits |= pair.y;
++    }
++    const auto total = __reduce_add_sync(0xffffffffu, count);
++    const auto x = __reduce_or_sync(0xffffffffu, first_bits);
++    if (tid == 0) {
++      out[0] = total == 0 ? 0 : static_cast<int32_t>(x);
++      *length = total == 0 ? 1 : static_cast<int32_t>(total);
++    }
++  }
++};
++
+@@ -730 +786 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__
+-template <uint32_t kOwners>
++template <uint32_t kOwners, bool kAsync = false>
+@@ -740 +796 @@ SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint
+-  uint32_t live = 0;
++  uint32_t live = 0, first = 0;
+@@ -753 +809,8 @@ SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint
+-      reinterpret_cast<int4*>(out)[tid] = t;
++      if (kAsync && tid == 0) {
++        first = static_cast<uint32_t>(t.x);
++        out[1] = t.y;
++        out[2] = t.z;
++        out[3] = t.w;
++      } else {
++        reinterpret_cast<int4*>(out)[tid] = t;
++      }
+@@ -764,0 +828,3 @@ SGL_DEVICE void glm_packed_kpool(const TopKPagedParams& p, int32_t* staged, uint
++  if constexpr (kAsync) {
++    return GlmKpoolMailbox<kOwners>::get(staged)->finish(live, first, out, p.lens_out + row);
++  }
+@@ -816 +882,4 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
+-  if (problem.seq_len <= kReg4MaxSeqLen) {
++  // For six GLM queries the single-block streaming path leaves most
++  // SMs idle. Use all CTAs above 8192 pools on the SM103 C16 path.
++  constexpr bool kAsync = kPacked >= 3 && kClusterSize == 16;
++  if (problem.seq_len <= (kAsync ? kReg2MaxSeqLen : kReg4MaxSeqLen)) {
+@@ -819 +888 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
+-  } else if (problem.seq_len <= params.static_cluster_floor) {
++  } else if (!kAsync && problem.seq_len <= params.static_cluster_floor) {
+@@ -827 +896 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
+-    constexpr bool kOwnTransform = kPacked == 2 || kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
++    constexpr bool kOwnTransform = kPacked >= 2 || kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
+@@ -833,0 +903 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
++    if constexpr (kAsync) GlmKpoolMailbox<kClusterSize>::get(s_topk_indices)->init();
+@@ -835 +905,2 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
+-    Cluster::forward<kPDL>(problem, &smem);
++    constexpr uint32_t kPairs = kAsync && kPacked == 5 ? 4 : 0;
++    Cluster::template forward<kPDL, false, kAsync && kPacked >= 4, kPairs>(problem, &smem);
+@@ -839,2 +910,2 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
+-      if constexpr (kPacked == 2) {
+-        return glm_packed_kpool<kClusterSize>(params, s_topk_indices, problem.seq_len);
++      if constexpr (kPacked >= 2) {
++        return glm_packed_kpool<kClusterSize, kAsync>(params, s_topk_indices, problem.seq_len);
+diff --git a/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh b/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh
+index 9558e5eb484ae6ba1470a6fc1747fa7abb3f5ab3..daad596679ae213bfb74dd445a89fa88393ccfb1 100644
+--- a/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh
++++ b/python/sglang/kernels/jit/csrc/moe/nextn_bf16.cuh
+@@ -2 +2 @@
+-// GLM-5.3-Flash NextN on SM103. Small-batch BF16 expert MLP on one TP4 rank.
++// GLM-5.3-Flash NextN on SM103. Single-row BF16 expert MLP on one TP4 rank.
+@@ -55,2 +54,0 @@ __global__ void route8(
+-  const int token = blockIdx.x;
+-  const int rows = gridDim.x;
+@@ -67 +65 @@ __global__ void route8(
+-    score[i] = sigmoid(logits[token * E + lane + i * 32]);
++    score[i] = sigmoid(logits[lane + i * 32]);
+@@ -96,4 +94,3 @@ __global__ void route8(
+-    const int index = token * K + lane;
+-    ids[index] = winner;
+-    ids[rows * K + index] = index;  // global identity map for deferred finalize
+-    weights[index] = __bfloat162float(__float2bfloat16_rn(__fdividef(scale * s, total + 1e-20f)));
++    ids[lane] = winner;
++    ids[K + lane] = lane;  // identity FC2 row mapping, no graph kernel for arange
++    weights[lane] = __bfloat162float(__float2bfloat16_rn(__fdividef(scale * s, total + 1e-20f)));
+@@ -145,6 +142 @@ void gate_mma(const __grid_constant__ Params p) {
+-  // All dense slots come first. Their projection is independent of the
+-  // router and they can share cached weights. In both intermediate buffers,
+-  // rows [0, 8*M) are routed token-major and [8*M, 9*M) are shared.
+-  const int rows = gridDim.y / Slots;
+-  const int y = blockIdx.y;
+-  const int slot = Early ? (y < rows ? rows * K + y : y - rows) : y;
++  const int slot = Early ? (blockIdx.y == 0 ? K : int(blockIdx.y) - 1) : int(blockIdx.y);
+@@ -157,2 +149 @@ void gate_mma(const __grid_constant__ Params p) {
+-  const bool shared = slot >= rows * K;
+-  const int token = shared ? slot - rows * K : slot / K;
++  const bool shared = slot == K;
+@@ -172 +163 @@ void gate_mma(const __grid_constant__ Params p) {
+-    dot64(c, load16(up + i * stride), load16(gate + i * stride), load16(p.x + token * H + i * 64 + k));
++    dot64(c, load16(up + i * stride), load16(gate + i * stride), load16(p.x + i * 64 + k));
+@@ -221 +212 @@ __global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __gri
+-  const bool shared = slot >= (gridDim.y / Slots) * K;
++  const bool shared = slot == K;
+@@ -265,3 +256 @@ struct NextNBf16Kernel {
+-    CHECK_HOST(logits.ndim() == 2 && logits.size(0) >= 1 && logits.size(0) <= 8);
+-    const int rows = logits.size(0);
+-    TensorMatcher({rows, 288}).with_dtype<float>().with_device(device).verify(logits);
++    TensorMatcher({1, 288}).with_dtype<float>().with_device(device).verify(logits);
+@@ -269,3 +258,3 @@ struct NextNBf16Kernel {
+-    TensorMatcher({2 * rows, 8}).with_dtype<int32_t>().with_device(device).verify(ids);
+-    TensorMatcher({rows, 8}).with_dtype<float>().with_device(device).verify(weights);
+-    LaunchKernel(rows, 32, device.unwrap())
++    TensorMatcher({2, 8}).with_dtype<int32_t>().with_device(device).verify(ids);
++    TensorMatcher({1, 8}).with_dtype<float>().with_device(device).verify(weights);
++    LaunchKernel(1, 32, device.unwrap())
+@@ -298,5 +287 @@ struct NextNBf16Kernel {
+-    CHECK_HOST(x.ndim() == 2 && x.size(0) >= 1 && x.size(0) <= 8);
+-    const int rows = x.size(0);
+-    CHECK_HOST(logits.ndim() == 2 && logits.size(0) == rows);
+-    const unsigned slots = rows * Slots;
+-    TensorMatcher({rows, H}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(x);
++    TensorMatcher({1, H}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(x);
+@@ -307,2 +292,2 @@ struct NextNBf16Kernel {
+-    TensorMatcher({rows * Slots, I}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(act);
+-    TensorMatcher({rows * Slots, H}).with_dtype<bf16_t>().with_device(dev).verify(out);
++    TensorMatcher({Slots, I}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(act);
++    TensorMatcher({Slots, H}).with_dtype<bf16_t>().with_device(dev).verify(out);
+@@ -321,2 +306,2 @@ struct NextNBf16Kernel {
+-    LaunchKernel(dim3{I / 8, slots}, 512, dev.unwrap()).config({.use_pdl = true})(gate_mma<16, true>, p);
+-    LaunchKernel(dim3{H / (16 * DownGroups), slots}, 64 * DownGroups, dev.unwrap())
++    LaunchKernel(dim3{I / 8, Slots}, 512, dev.unwrap()).config({.use_pdl = true})(gate_mma<16, true>, p);
++    LaunchKernel(dim3{H / (16 * DownGroups), Slots}, 64 * DownGroups, dev.unwrap())
+diff --git a/python/sglang/kernels/jit/csrc/speculative/h53_stage_meta.cuh b/python/sglang/kernels/jit/csrc/speculative/h53_stage_meta.cuh
+index 2d246459adc2ede9e994b1d1bf7bbd4fb13ca723..6095ef04a42fee6d9f251a8bb4de1bfcfd6d1e26 100644
+--- a/python/sglang/kernels/jit/csrc/speculative/h53_stage_meta.cuh
++++ b/python/sglang/kernels/jit/csrc/speculative/h53_stage_meta.cuh
+@@ -648 +648 @@ inline bool h53_use_b1(const H53Params& p) {
+-  return (v[kB1Stage] & 1) && v[kMode] >= 0 && v[kMode] <= 2 && v[kBs] == 1 && v[kNb] == 1 &&
++  return v[kB1Stage] == 1 && v[kMode] >= 0 && v[kMode] <= 2 && v[kBs] == 1 && v[kNb] == 1 &&
+@@ -656,184 +655,0 @@ inline bool h53_use_b1(const H53Params& p) {
+-// One CTA per control role. Up to 24 requests x 6 rows fit in a
+-// 256-thread CTA. All lanes, including inactive ones, enter the scan.
+-SGL_DEVICE uint32_t h53_cta_prefix(uint32_t value, uint32_t* warps) {
+-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+-#pragma unroll
+-  for (int off = 1; off < 32; off *= 2) {
+-    uint32_t a = __shfl_up_sync(0xffffffffu, value, off);
+-    if (lane >= off) value += a;
+-  }
+-  if (lane == 31) warps[warp] = value;
+-  __syncthreads();
+-#pragma unroll
+-  for (int w = 0; w < kH53Threads / 32 - 1; ++w)
+-    if (w < warp) value += warps[w];
+-  return value;
+-}
+-
+-template <int Mode, int NB>
+-__global__ void __launch_bounds__(kH53Threads) h53_batch_stage_meta_kernel(const __grid_constant__ H53Params p) {
+-  constexpr int n = Mode == 0 ? 1 : 6;
+-  const int bs = int(p.v[kBs]), tid = threadIdx.x, role = blockIdx.x;
+-  const int b = blockIdx.y;
+-  const int add = Mode == 0 ? int(p.v[kSeqAdd]) : (Mode == 1 ? 6 : 0);
+-  const int rows = bs * n;
+-  if (role < 4 && b > 0) return;
+-  __shared__ uint32_t warp_prefix[kH53Threads / 32];
+-  __shared__ uint32_t prefix[kH53Threads];
+-  if (role == 0) {
+-    const int b0 = tid / n;
+-    const int cache = b0 < bs ? h53_seq(p, b0) + add : 0;
+-    int len = cache - n + (tid % n) + 1;
+-    if constexpr (Mode == 2) len = len < 0 ? 0 : len;
+-    const int d = h53_dsa_seq(len, 2048, 4);
+-    const unsigned dcu = h53_cta_prefix(d, warp_prefix);
+-    const unsigned cu = h53_cta_prefix(tid % n == 0 ? cache : 0, prefix);
+-    if (tid >= rows) return;
+-#pragma unroll
+-    for (int j = 0; j < NB; ++j) {
+-      if (tid == 0) {
+-        h53_ptr<int32_t>(p, j, dCu)[0] = 0;
+-        h53_ptr<int32_t>(p, j, dDsaCu)[0] = 0;
+-      }
+-      if (tid % n == 0) {
+-        h53_ptr<int32_t>(p, j, dCu)[b0 + 1] = int(cu);
+-        h53_ptr<int32_t>(p, j, dCache)[b0] = cache;
+-        if constexpr (Mode == 0) {
+-          if (auto* ps = h53_ptr<int32_t>(p, j, dPseq)) ps[b0] = h53_floordiv(cache, 4);
+-        }
+-      }
+-      h53_ptr<int32_t>(p, j, dDsa)[tid] = d;
+-      h53_ptr<int32_t>(p, j, dDsaCu)[tid + 1] = int(dcu);
+-      if constexpr (Mode != 0) h53_ptr<int32_t>(p, j, dSexp)[tid] = len;
+-      if (auto* ctx = h53_ptr<int32_t>(p, j, dCtx)) {
+-        const int64_t off = (Mode == 1 ? b0 : tid) * h53_d(p, j, dCtxS0)
+-                            + (Mode == 1 ? (tid % n) * h53_d(p, j, dCtxS1) : 0);
+-        if (Mode != 1 || tid % n == 0 || h53_d(p, j, dCtxS1)) ctx[off] = Mode == 1 ? cache : len;
+-      }
+-    }
+-    return;
+-  }
+-  if (role == 1 || role == 2) {
+-    const bool main = role == 1;
+-    const unsigned count = Mode == 1 && main ? bs : rows;
+-    const unsigned nn = Mode == 1 && main ? n : 1;
+-    const int b0 = Mode == 1 && main ? tid : tid / n;
+-    int ctx = tid < count ? h53_seq(p, b0) + add : 0;
+-    if (!(Mode == 1 && main)) ctx += (tid % n) + 1 - n;
+-    if (!main) {
+-      ctx /= 4;
+-      ctx = ctx < 1 ? 1 : ctx;
+-    } else if (Mode == 2 && ctx < 0) {
+-      ctx = 0;
+-    }
+-    prefix[tid] = h53_cta_prefix(((unsigned(ctx) + 255u) >> 8) * nn, warp_prefix);
+-    __syncthreads();
+-    const unsigned sm = tid, sms = unsigned(p.v[kNumSms]);
+-    if (sm > sms) return;
+-    const unsigned total = prefix[count - 1];
+-    const unsigned rem = total % sms;
+-    const unsigned w = sm * (total / sms) + (sm < rem ? sm : rem);
+-    unsigned lo = 0, hi = count;
+-    while (lo < hi) {
+-      const unsigned mid = (lo + hi) >> 1;
+-      if (prefix[mid] <= w) lo = mid + 1;
+-      else hi = mid;
+-    }
+-    unsigned base = lo ? prefix[lo - 1] : 0;
+-#pragma unroll
+-    for (int j = 0; j < NB; ++j) {
+-      auto* out = h53_ptr<int32_t>(p, j, main ? dSched : (Mode == 0 ? dPsched : dKPsched));
+-      if (!out) continue;
+-      out[2 * sm] = int(lo * nn);
+-      out[2 * sm + 1] = lo < count ? int((w - base) / nn) : 0;
+-    }
+-    return;
+-  }
+-  const auto* r2t = reinterpret_cast<const int32_t*>(p.v[kR2tPtr]);
+-  if (role == 3) {
+-    if (!p.v[kKpOn]) return;
+-    constexpr int lanes = 8;
+-    const int b0 = tid / lanes, q = tid % lanes;
+-    if (b0 >= bs) return;
+-    const int ws = h53_seq(p, b0) + add - n;
+-    const int64_t req = h53_req(p, b0);
+-    const int pool = ws / 4;
+-    int64_t loc = 0;
+-    if (q < p.v[kKpMaxClosed]) {
+-      const int id = pool + q;
+-      int col = (id / 64) * 4;
+-      col = col < 0 ? 0 : col;
+-      col = col >= p.v[kKpRptCols] ? int(p.v[kKpRptCols]) - 1 : col;
+-      const int64_t packed = (r2t[req * p.v[kR2tS0] + col * 64] / 64) / 4;
+-      loc = packed * 64 + (id % 64);
+-    }
+-#pragma unroll
+-    for (int j = 0; j < NB; ++j) {
+-      if (q == 0) {
+-        h53_ptr<int64_t>(p, j, dKReq)[b0] = req;
+-        h53_ptr<int32_t>(p, j, dKWs)[b0] = ws;
+-        h53_ptr<int32_t>(p, j, dKTls)[b0] = pool * 4;
+-        if (auto* eff = h53_ptr<int32_t>(p, j, dKEffN))
+-          eff[b0] = int(h53_load_int(p.v[kAccPtr], p.v[kAccIs64] != 0, b0 * p.v[kAccStride]));
+-      }
+-      if (q < n && p.v[kKpHasPerQ]) {
+-        h53_ptr<int32_t>(p, j, dKPq)[b0 * n + q] = ws + q + 1;
+-        h53_ptr<int32_t>(p, j, dKPpq)[b0 * n + q] = (ws + q + 1) / 4;
+-      }
+-      if (q < p.v[kKpMaxClosed]) h53_ptr<int64_t>(p, j, dKWloc)[b0 * h53_d(p, j, dKWlocS0) + q] = loc;
+-    }
+-    return;
+-  }
+-
+-  const int cache = h53_seq(p, b) + add;
+-  const int64_t req = h53_req(p, b);
+-  const int end = int(p.v[kMaxLen]);
+-  const int rounded = ((cache + 127) / 128) * 128;
+-  const int live = rounded < end ? rounded : end;
+-  if (live <= 0) return;
+-  const auto* src = r2t + req * p.v[kR2tS0];
+-  constexpr int rpt_ctas = 32;
+-  if (role < 4 + rpt_ctas) {
+-    for (int c = (role - 4) * kH53Threads + tid; c < (live + 63) / 64; c += rpt_ctas * kH53Threads) {
+-      const int rv = __ldg(src + c * 64) / 64;
+-#pragma unroll
+-      for (int j = 0; j < NB; ++j) {
+-        auto* rpt = h53_ptr<int32_t>(p, j, dRpt);
+-        auto* prpt = h53_ptr<int32_t>(p, j, dPrpt);
+-#pragma unroll
+-        for (int r = 0; r < n; ++r) rpt[(b * n + r) * h53_d(p, j, dRptS0) + c] = rv;
+-        if (prpt && !(c & 3) && c / 4 < h53_d(p, j, dPrptCols)) {
+-#pragma unroll
+-          for (int r = 0; r < n; ++r)
+-            prpt[(b * n + r) * h53_d(p, j, dPrptS0) + c / 4] = h53_floordiv(rv, 4);
+-        }
+-      }
+-    }
+-    return;
+-  }
+-  if (!h53_ptr<int32_t>(p, 0, dPt1)) return;
+-  const int start = (role - 4 - rpt_ctas) * kH53Threads + tid;
+-  const int step = int(p.v[kPageCtas]) * kH53Threads;
+-  for (int c = start; c < live; c += step) {
+-    const int v = __ldg(src + c);
+-#pragma unroll
+-    for (int j = 0; j < NB; ++j) {
+-      auto* dst = h53_ptr<int32_t>(p, j, dPt1);
+-#pragma unroll
+-      for (int r = 0; r < n; ++r) dst[(b * n + r) * h53_d(p, j, dPt1S0) + c] = v;
+-    }
+-  }
+-}
+-
+-inline bool h53_use_batch(const H53Params& p) {
+-  const auto& v = p.v;
+-  const int n = v[kMode] == 0 ? 1 : 6;
+-  return (v[kB1Stage] & 2) && v[kMode] >= 0 && v[kMode] <= 2 && v[kBs] >= 1 && v[kBs] <= 24 &&
+-         (v[kMode] == 0 ? v[kNb] == 4 : v[kNb] == 1) &&
+-         v[kNextN] == n && v[kRows] == v[kBs] * n && v[kTopk] == 2048 && v[kKpool] == 4 &&
+-         v[kPps] == 64 && v[kIps] == 64 && v[kSplitMain] == 256 && v[kSplitPool] == 256 &&
+-         v[kNumSms] > 0 && v[kNumSms] < kH53Threads && v[kKpMaxClosed] <= 8 && v[kKpRptCols] > 0 &&
+-         v[kMaxLen] > 0 && v[kMaxLen] <= (1 << 26) && v[kR2tS1] == 1 &&
+-         v[kPageCtas] >= 1 && v[kPageCtas] <= 65536;
+-}
+-
+@@ -864,8 +679,0 @@ inline void h53_stage_meta(tvm::ffi::TensorView slots, tvm::ffi::TensorView anch
+-  if (h53_use_batch(p)) {
+-    const dim3 dims(static_cast<uint32_t>(grid + 32), static_cast<uint32_t>(bs));
+-    auto launch = LaunchKernel(dims, kH53Threads, anchor.device());
+-    if (p.v[kMode] == 0) launch(h53_batch_stage_meta_kernel<0, 4>, p);
+-    else if (p.v[kMode] == 1) launch(h53_batch_stage_meta_kernel<1, 1>, p);
+-    else launch(h53_batch_stage_meta_kernel<2, 1>, p);
+-    return;
+-  }
+diff --git a/python/sglang/kernels/jit/csrc/speculative/verify_topp_chain.cuh b/python/sglang/kernels/jit/csrc/speculative/verify_topp_chain.cuh
+index 8b90c6f9458a92aef9f2885c4a6e2e5f8f71e008..e106d2d471890fe0d9a744f8ecea9c7cba9368e3 100644
+--- a/python/sglang/kernels/jit/csrc/speculative/verify_topp_chain.cuh
++++ b/python/sglang/kernels/jit/csrc/speculative/verify_topp_chain.cuh
+@@ -96 +96 @@ struct Params {
+-// Finalize one short request per warp in the last arriving sampler CTA. The
++// Finalize one short request in the last arriving sampler cluster. The
+@@ -105,2 +105,2 @@ struct ChainFinish {
+-  int32_t* out32;  // predict[rows], accept_index[rows], length[bs], bonus[bs], correct[bs]
+-  int64_t* out64;  // ids[rows], last[bs], track[bs], select[bs], new_seq_len[bs]
++  int32_t* out32;  // predict[n], accept_index[n], length, bonus, correct
++  int64_t* out64;  // ids[n], last, track, select, new_seq_len
+@@ -114,6 +114 @@ SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
+-  const int lane = threadIdx.x % 32;
+-  const int b = threadIdx.x / 32;
+-  const int rows = gridDim.y;
+-  const int bs = rows / n;
+-  const int base = b * n;
+-  const int row = base + lane;
++  const int lane = static_cast<int>(threadIdx.x);
+@@ -123,7 +118,6 @@ SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
+-  const int sample = valid ? reinterpret_cast<volatile int32_t*>(p.tokens)[row] : 0;
+-  const int argmax = kArgmax && valid ? reinterpret_cast<volatile int32_t*>(p.argmax)[row] : 0;
+-  const int draft = valid ? static_cast<int>(t.draft[row]) : 0;
+-  // Only retrieve_index is global. Keep the warp shuffle indices local.
+-  const int idx = valid ? static_cast<int>(t.index[row]) - base : -1;
+-  const int next = valid ? static_cast<int>(t.next[row]) : -1;
+-  const int sib = valid ? static_cast<int>(t.sibling[row]) : -1;
++  const int sample = valid ? reinterpret_cast<volatile int32_t*>(p.tokens)[lane] : 0;
++  const int argmax = kArgmax && valid ? reinterpret_cast<volatile int32_t*>(p.argmax)[lane] : 0;
++  const int draft = valid ? static_cast<int>(t.draft[lane]) : 0;
++  const int idx = valid ? static_cast<int>(t.index[lane]) : -1;
++  const int next = valid ? static_cast<int>(t.next[lane]) : -1;
++  const int sib = valid ? static_cast<int>(t.sibling[lane]) : -1;
+@@ -177 +171 @@ SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
+-  const int seq_len = static_cast<int>(t.seq_len[b]);
++  const int seq_len = static_cast<int>(t.seq_len[0]);
+@@ -183,3 +177,3 @@ SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
+-    t.out32[row] = pred;
+-    t.out32[rows + row] = accepted < 0 ? -1 : base + accepted;
+-    t.out64[row] = pred;
++    t.out32[lane] = pred;
++    t.out32[n + lane] = accepted;
++    t.out64[lane] = pred;
+@@ -188,7 +182,7 @@ SGL_DEVICE void finish_chain(const Params& p, const ChainFinish& t) {
+-    t.out32[2 * rows + b] = length;
+-    t.out64[rows + 3 * bs + b] = post;
+-    t.out32[2 * rows + bs + b] = bonus;
+-    t.out32[2 * rows + 2 * bs + b] = length - 1;
+-    t.out64[rows + b] = last;
+-    t.out64[rows + bs + b] = position >= 0 ? track : -1;
+-    t.out64[rows + 2 * bs + b] = base + length - 1;
++    t.out32[2 * n] = length;
++    t.out64[n + 3] = post;
++    t.out32[2 * n + 1] = bonus;
++    t.out32[2 * n + 2] = length - 1;
++    t.out64[n] = last;
++    t.out64[n + 1] = position >= 0 ? track : -1;
++    t.out64[n + 2] = length - 1;
+@@ -201 +195 @@ SGL_DEVICE void arrive_and_finish(const Params& p, const ChainFinish& finish) {
+-  __shared__ int finish_batch;
++  bool last = false;
+@@ -204,2 +198 @@ SGL_DEVICE void arrive_and_finish(const Params& p, const ChainFinish& finish) {
+-    // The CTA barrier hands all rows to the finishing warps. The last CTA
+-    // needs no extra storage across launches or per-request atomic counters.
++    // The subsequent warp sync makes these rows visible to the whole warp.
+@@ -207,2 +200 @@ SGL_DEVICE void arrive_and_finish(const Params& p, const ChainFinish& finish) {
+-    const bool last = counter.fetch_add(1ull, cuda::memory_order_acq_rel) == gridDim.y - 1;
+-    finish_batch = last;
++    last = counter.fetch_add(1ull, cuda::memory_order_acq_rel) == gridDim.y - 1;
+@@ -214,2 +206,2 @@ SGL_DEVICE void arrive_and_finish(const Params& p, const ChainFinish& finish) {
+-  __syncthreads();
+-  if (finish_batch && threadIdx.x / 32 * p.num_draft < gridDim.y) finish_chain<kArgmax>(p, finish);
++  __syncwarp();
++  if (__shfl_sync(warp::kFullMask, static_cast<int>(last), 0)) finish_chain<kArgmax>(p, finish);
+@@ -914 +906 @@ __global__ void __launch_bounds__(kThreads / 2, 1) logical_sampler(const Params
+-    if (rank == 0) arrive_and_finish<kArgmax>(p, finish);
++    if (warp_id == 0 && rank == 0) arrive_and_finish<kArgmax>(p, finish);
+@@ -1049,11 +1041,7 @@ void verify_topp_chain_finish(
+-  SymbolicSize batch{"batch"};
+-  TensorMatcher({batch}).with_dtype<int64_t>().with_device(device).verify(seq_lens);
+-  const int64_t bs = batch.unwrap();
+-  CHECK_HOST(bs > 0 && bs <= kThreads / 64) << "Need one warp per request";
+-  const int64_t n = rows.unwrap() / bs;
+-  CHECK_HOST(rows.unwrap() == n * bs && n >= 2 && n <= 8 && interval >= 0 && interval <= INT32_MAX)
+-      << "Unsupported chain";
+-  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(candidates);
+-  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_index);
+-  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_token);
+-  TensorMatcher({bs, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_sibling);
++  const int64_t n = rows.unwrap();
++  CHECK_HOST(n >= 2 && n <= 8 && interval >= 0 && interval <= INT32_MAX) << "Unsupported chain";
++  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(candidates);
++  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_index);
++  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_token);
++  TensorMatcher({1, n}).with_dtype<int64_t>().with_device(device).verify(retrieve_next_sibling);
++  TensorMatcher({1}).with_dtype<int64_t>().with_device(device).verify(seq_lens);
+@@ -1061,2 +1049,2 @@ void verify_topp_chain_finish(
+-  TensorMatcher({bs * (2 * n + 3)}).with_dtype<int32_t>().with_device(device).verify(out32);
+-  TensorMatcher({bs * (n + 4)}).with_dtype<int64_t>().with_device(device).verify(out64);
++  TensorMatcher({2 * n + 3}).with_dtype<int32_t>().with_device(device).verify(out32);
++  TensorMatcher({n + 4}).with_dtype<int64_t>().with_device(device).verify(out64);
+diff --git a/python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh b/python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh
+index a52e2371c024e7fc8ec9b8bf0cd29ace19cb875e..d190b92a8fda6f16c4204a4d559afb8984f90908 100644
+--- a/python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh
++++ b/python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh
+@@ -1625,0 +1626,34 @@ struct TopKCluster : TopKRadixBase<11> {
++  // Resolve a short threshold bin with register comparisons and a single
++  // REDUX per candidate. A warp owns M targets, one per 32-entry panel.
++  // Values are ordered by score, then by index in the staged tie buffer.
++  // Equal scores may choose arbitrary indices in exact mode. A padded -inf
++  // always loses to a valid -inf because the padded index is higher.
++  template <uint32_t M>
++  SGL_DEVICE static void rank_ties(
++      const TopKProblem& problem, const TieValue* ties, uint32_t base, uint32_t n, uint32_t remain) {
++    static_assert(kNumWarps == kWarpSize && (M == 4 || M == 8));
++    const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    float other[M];
++#pragma unroll
++    for (uint32_t j = 0; j < M; ++j) {
++      const uint32_t idx = 32 * j + lane;
++      other[j] = idx < n ? ties[idx].value : -infinity_value();
++    }
++#pragma unroll
++    for (uint32_t i = 0; i < M; ++i) {
++      const uint32_t dst = 32 * i + warp;
++      if (dst < n) {
++        const auto mine = ties[dst];
++        uint32_t count = 0;
++#pragma unroll
++        for (uint32_t j = 0; j < M; ++j) {
++          if (j < i) count += other[j] >= mine.value;
++          if (j > i) count += other[j] > mine.value;
++          if (j == i) count += other[j] > mine.value || (other[j] == mine.value && lane < warp);
++        }
++        const auto rank = __reduce_add_sync(0xffffffffu, count);
++        if (lane == 0 && rank < remain) problem.emit(base + rank, mine.idx);
++      }
++    }
++  }
++
+@@ -1630 +1664 @@ struct TopKCluster : TopKRadixBase<11> {
+-  template <bool kUsePDL, bool kInlineCold = false>
++  template <bool kUsePDL, bool kInlineCold = false, bool kRetain = false, uint32_t kPairs = 0>
+@@ -1657 +1691,21 @@ struct TopKCluster : TopKRadixBase<11> {
+-    for_each_vec(problem.in, div_ceil(problem.seq_len, kVecSize), [&](const vec_t& v, uint32_t) {
++    // Keep up to two vectors in registers across the threshold exchange on
++    // C16. The remaining scores use the original streamed traversal.
++    const auto start = scan_start();
++    const auto vectors = div_ceil(problem.seq_len, kVecSize);
++    vec_t v0, v1;
++    if constexpr (kRetain) {
++      if (start < vectors) load_scores(v0, problem.in, start);
++      if (start + kScanStride < vectors) load_scores(v1, problem.in, start + kScanStride);
++    }
++    const auto visit = [&](auto fn) {
++      constexpr uint32_t skip = kRetain ? kScanStride * 2 : 0;
++      if constexpr (kRetain) {
++        if (start < vectors) fn(v0, start * kVecSize);
++        if (start + kScanStride < vectors) fn(v1, (start + kScanStride) * kVecSize);
++      }
++      if (vectors > skip) {
++        for_each_vec(problem.in + skip * kVecSize, vectors - skip,
++                     [&](const vec_t& v, uint32_t base) { fn(v, base + skip * kVecSize); });
++      }
++    };
++    visit([&](const vec_t& v, uint32_t) {
+@@ -1691,0 +1746,12 @@ struct TopKCluster : TopKRadixBase<11> {
++    const auto collect = [&](auto fn) {
++      if constexpr (kRetain) {
++        visit([&](const vec_t& v, uint32_t base) {
++          if (fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])) < v_lo) return;
++#pragma unroll
++          for (uint32_t j = 0; j < kVecSize; ++j) fn(v[j], base + j);
++        });
++      } else {
++        collect_scan(problem, v_lo, fn);
++      }
++    };
++
+@@ -1702 +1768 @@ struct TopKCluster : TopKRadixBase<11> {
+-      collect_scan(problem, v_lo, [&](float val, uint32_t idx) {
++      collect([&](float val, uint32_t idx) {
+@@ -1718 +1784 @@ struct TopKCluster : TopKRadixBase<11> {
+-      collect_scan(problem, v_lo, [&](float val, uint32_t idx) {
++      collect([&](float val, uint32_t idx) {
+@@ -1761,0 +1828,8 @@ struct TopKCluster : TopKRadixBase<11> {
++      if constexpr (kPairs > 0 && kExactness == Exactness::EXACT) {
++        if (tie_total > kWarpSize && tie_total <= kPairs * 32 && tie_total > remain_topk) {
++          if (tx < kWarpSize) ptx::mbar_wait_shared(ptx::to_shared(&smem->mbar_ties));
++          __syncthreads();
++          if (tx == 0) ptx::mbar_skip_phase(ptx::to_shared(&smem->mbar_ties));
++          return rank_ties<kPairs>(problem, smem->tie_values, above_total, tie_total, remain_topk);
++        }
++      }
+diff --git a/python/sglang/kernels/ops/attention/dsv4/topk.py b/python/sglang/kernels/ops/attention/dsv4/topk.py
+index c6584674ec6456bf059942a70a899163e75d7d36..87414f6865224e3cb8dda3fa1c0d459291b31a4d 100644
+--- a/python/sglang/kernels/ops/attention/dsv4/topk.py
++++ b/python/sglang/kernels/ops/attention/dsv4/topk.py
+@@ -70 +70 @@ def _jit_topk_v2_module(deterministic: bool = False, bf16_scores: bool = False):
+-        if opt in ("1", "2") and torch.cuda.get_device_capability() == (10, 3):
++        if opt in ("1", "2", "3", "4", "5") and torch.cuda.get_device_capability() == (10, 3):
+diff --git a/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py b/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
+index c43053b11138a22c191119f8c2cc54c1334c591e..4b097490c746e9428fdee71d29a8ac29ce26e1ba 100644
+--- a/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
++++ b/python/sglang/kernels/ops/attention/linear/kda_replayssm_spec_decode.py
+@@ -57 +57 @@ def _copy_kda_conv_tile(
+-    # Match the scatter's int32 index conversions and bounds checks.
++    # B=1. Match the scatter's int32 index conversions and bounds checks.
+@@ -114 +113,0 @@ def kda_replayssm_exact_fold_kernel(
+-    stride_conv_src_row: tl.constexpr = 0,
+@@ -116 +114,0 @@ def kda_replayssm_exact_fold_kernel(
+-    stride_conv_last: tl.constexpr = 0,
+@@ -137,3 +135,2 @@ def kda_replayssm_exact_fold_kernel(
+-        # One extra CTA per head. Scratch is indexed by the batch position,
+-        # independently of the state slot and request ring. Keep conv rollback
+-        # independent of the SSM fold's early exits, even on padding rows.
++        # One extra CTA per head. Conv rollback uses positional scratch row 0,
++        # independent of both the request ring and the SSM fold's early exits.
+@@ -142,6 +139 @@ def kda_replayssm_exact_fold_kernel(
+-            src = (
+-                conv_src
+-                + i_layer * stride_conv_src_layer
+-                + i_n.to(tl.int64) * stride_conv_src_row
+-                + i_hv * 1152
+-            )
++            src = conv_src + i_layer * stride_conv_src_layer + i_hv * 1152
+@@ -151,2 +143,2 @@ def kda_replayssm_exact_fold_kernel(
+-                ssm_state_indices + i_n * stride_indices,
+-                conv_last_steps + i_n * stride_conv_last,
++                ssm_state_indices,
++                conv_last_steps,
+@@ -163,2 +155,2 @@ def kda_replayssm_exact_fold_kernel(
+-                    mamba_track_indices + i_n * stride_track,
+-                    mamba_steps_to_track + i_n * stride_steps,
++                    mamba_track_indices,
++                    mamba_steps_to_track,
+@@ -426 +417,0 @@ def commit_kda_replayssm_spec_all_layers(
+-            stride_conv_src_row=src.stride(1) if B > 1 else 0,
+@@ -428 +418,0 @@ def commit_kda_replayssm_spec_all_layers(
+-            stride_conv_last=last_steps.stride(0) if B > 1 else 0,
+@@ -491 +481 @@ def _tp4_conv_commit(
+-    """Dense positional KDA scratch. Preserve the optional CUDA fold."""
++    """Dense single-request KDA scratch. Preserve the optional CUDA fold."""
+@@ -497,2 +487 @@ def _tp4_conv_commit(
+-        or slots.ndim != 1
+-        or not 1 <= slots.numel() <= envs.SGLANG_OPT_KDA_CONV_COMMIT_MAX_BATCH.get()
++        or slots.shape != (1,)
+@@ -515 +504 @@ def _tp4_conv_commit(
+-        and src.shape[1] >= slots.numel()
++        and src.shape[1] > 0
+@@ -522 +511 @@ def _tp4_conv_commit(
+-            index.shape != slots.shape
++            index.shape != (1,)
+diff --git a/python/sglang/kernels/ops/moe/nextn_bf16.py b/python/sglang/kernels/ops/moe/nextn_bf16.py
+index 9ad05c9412d5a792d433d8fd24437ac4a13a16d4..8654b600957458e2bead173b57ee0b6a8f1e06f0 100644
+--- a/python/sglang/kernels/ops/moe/nextn_bf16.py
++++ b/python/sglang/kernels/ops/moe/nextn_bf16.py
+@@ -2 +2 @@
+-"""SM103 BF16 NextN MoE. Emit deferred rows for the TP4 fused all-reduce."""
++"""SM103 single-token BF16 NextN MoE. Emit deferred rows for the TP4 fused all-reduce."""
+@@ -69,3 +69,2 @@ class NextNBf16MoE:
+-        m = logits.shape[0]
+-        ids = logits.new_empty((2 * m, 8), dtype=torch.int32)
+-        weights = logits.new_empty((m, 8))
++        ids = logits.new_empty((2, 8), dtype=torch.int32)
++        weights = logits.new_empty((1, 8))
+@@ -73 +72 @@ class NextNBf16MoE:
+-        return ids[:m], weights
++        return ids[:1], weights
+@@ -76,5 +75,4 @@ class NextNBf16MoE:
+-        m = x.shape[0]
+-        ids = logits.new_empty((2 * m, 8), dtype=torch.int32)
+-        weights = logits.new_empty((m, 8))
+-        act = x.new_empty((9 * m, 512))
+-        out = x.new_empty((9 * m, 4096))
++        ids = logits.new_empty((2, 8), dtype=torch.int32)
++        weights = logits.new_empty((1, 8))
++        act = x.new_empty((9, 512))
++        out = x.new_empty((9, 4096))
+@@ -92 +90 @@ class NextNBf16MoE:
+-        return out[: 8 * m], weights, ids[m:].view(-1), out[8 * m :]
++        return out[:8], weights, ids[1], out[8:]
+diff --git a/python/sglang/kernels/ops/speculative/draft_hop.py b/python/sglang/kernels/ops/speculative/draft_hop.py
+index 9960394d75f3e586d619f50f791e9abe4eb40a02..a1e73ff97889d72797d29bc3fc30c4766dd35485 100644
+--- a/python/sglang/kernels/ops/speculative/draft_hop.py
++++ b/python/sglang/kernels/ops/speculative/draft_hop.py
+@@ -526,0 +527 @@ class HopState:
++        self.table = None
+@@ -531,0 +533,8 @@ class HopState:
++    def prepare_table(self, weight, emb, enorm, eps, vocab):
++        from sglang.kernels.ops.speculative.h98_table import ProjectedEmbeddings
++
++        assert self.tp4_m1 == 7 and self.world == 4
++        self.table = ProjectedEmbeddings(
++            SOURCE, weight, emb, enorm, eps, vocab, self.rank, _H143_HOP_TRIG,
++        )
++
+@@ -588,0 +598,6 @@ def draft_hop(
++    if (
++        mask == 7 and state.table is not None and ts is None
++        and (logits is None or vocab_size == state.table.vocab)
++    ):
++        state.table.launch(P, trig)
++        return out
+diff --git a/python/sglang/kernels/ops/speculative/h98_table.py b/python/sglang/kernels/ops/speculative/h98_table.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..93ca2452a19f929c0240a81f4e33581c40c3c458
+--- /dev/null
++++ b/python/sglang/kernels/ops/speculative/h98_table.py
+@@ -0,0 +1,324 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Preproject immutable embedding rows for TP4 GLM NextN draft decode.
++
++P0..P3 are the four FP32 partials of the original H98 kernel. At load,
++store (P0 + P1) as FP32 for every token. Concurrent with top-1 selection
++each rank now computes (P2, P3) for 1/4 of the output features. Exchange
++the two FP32 values separately so the final reduction stays left associative.
++Rebuild the table if embedding, EH or norm weights are ever replaced.
++"""
++from __future__ import annotations
++
++import ctypes
++import os
++
++import torch
++
++from sgl_nvidia_mega.common import jit
++
++# The source follows draft_hop.SOURCE, sharing Params and the CA-v2 protocol.
++TABLE_SOURCE = r"""
++static_assert(W == 4 && KS == 2048 && TP4_M1 == 7, "requires TP4 H98");
++constexpr int splits = 19, shard = 38720, features = HID / W;
++
++// Same FP32 FMA, XOR and four-warp sum order as norm_rows(TP4_M1=7).
++__device__ __forceinline__ void normalize4096(
++    const u16* x, const u16* weight, float eps, u16* out) {
++  __shared__ float sums[4];
++  const int t = threadIdx.x;
++  if (t < 128) {
++    float ss = 0.f;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      uint4 a = ((const uint4*)x)[t + 128*i];
++      const u32 v[4] = {a.x, a.y, a.z, a.w};
++#pragma unroll
++      for (int j = 0; j < 4; ++j) {
++        const float a0 = bf2f(v[j]), a1 = bf2f(v[j] >> 16);
++        ss = fmaf(a0, a0, ss);
++        ss = fmaf(a1, a1, ss);
++      }
++    }
++#pragma unroll
++    for (int i = 16; i; i >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, i);
++    if (!(t & 31)) sums[t >> 5] = ss;
++  }
++  uint4 xv[2], wv[2];
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    xv[i] = ((const uint4*)x)[t + i*NT];
++    wv[i] = ((const uint4*)weight)[t + i*NT];
++  }
++  __syncthreads();
++  const float rstd = rsqrtf((sums[0]+sums[1]+sums[2]+sums[3])*(1.f / 4096.f) + eps);
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    const uint4 a = xv[i], b = wv[i];
++    const u32 q[4] = {a.x,a.y,a.z,a.w}, w[4] = {b.x,b.y,b.z,b.w};
++    u32 z[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      z[j] = f2bf(bf2f(q[j]) * rstd * bf2f(w[j])) |
++             (f2bf(bf2f(q[j] >> 16) * rstd * bf2f(w[j] >> 16)) << 16);
++    }
++    ((uint4*)out)[t + i*NT] = make_uint4(z[0],z[1],z[2],z[3]);
++  }
++}
++
++extern "C" __global__ void embed_norm(const u16* emb, const u16* weight, float eps, u16* norm) {
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++  const int off = blockIdx.x * HID;
++  normalize4096(emb + off, weight, eps, norm + off);
++}
++
++__device__ __forceinline__ float dot8(uint4 a, uint4 b, float acc) {
++  const u32 x[4] = {a.x,a.y,a.z,a.w}, y[4] = {b.x,b.y,b.z,b.w};
++#pragma unroll
++  for (int k = 0; k < 4; ++k) {
++    acc = fmaf(bf2f(x[k]), bf2f(y[k]), acc);
++    acc = fmaf(bf2f(x[k] >> 16), bf2f(y[k] >> 16), acc);
++  }
++  return acc;
++}
++
++// Every lane owns the same 8 x 8 consecutive elements of each half as in H98.
++// The old zero-sentinel exchange encoded +0 as -0 before addition.
++template<int R>
++__device__ __forceinline__ void project(const u16* w, const u16* x, float (&acc)[R][2]) {
++  const int lane = threadIdx.x & 31;
++#pragma unroll
++  for (int j = 0; j < 8; ++j) {
++#pragma unroll
++    for (int half = 0; half < 2; ++half) {
++      const int v = lane + j*32 + half*(KS/8);
++      const uint4 a = ((const uint4*)w)[v];
++#pragma unroll
++      for (int r = 0; r < R; ++r)
++        acc[r][half] = dot8(a, ((const uint4*)x)[v + r*HID/8], acc[r][half]);
++    }
++  }
++#pragma unroll
++  for (int shift = 16; shift; shift >>= 1)
++#pragma unroll
++    for (int r = 0; r < R; ++r)
++#pragma unroll
++      for (int i = 0; i < 2; ++i)
++        acc[r][i] += __shfl_xor_sync(0xffffffffu, acc[r][i], shift);
++#pragma unroll
++  for (int r = 0; r < R; ++r)
++#pragma unroll
++    for (int i = 0; i < 2; ++i)
++      acc[r][i] = __uint_as_float(nz(__float_as_uint(acc[r][i])));
++}
++
++// Build four token rows per warp. Each row has 4096 FP32 projected features.
++extern "C" __global__ void embed_project(const u16* full, const u16* norm, float* table) {
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++  const int n = blockIdx.x * 8 + threadIdx.x / 32, r0 = blockIdx.y * 4;
++  float acc[4][2] = {};
++  project<4>(full + n*2*HID, norm + r0*HID, acc);
++  if (!(threadIdx.x & 31)) {
++#pragma unroll
++    for (int r = 0; r < 4; ++r)
++      table[(r0+r)*HID + n] = acc[r][0] + acc[r][1];
++  }
++}
++
++// Sort BF16s with a 16-bit ordinal. Collapse signed zero and reserve the
++// gap between 0xf14a and 0xf149 for NaN's exact H98 replacement (-1e30f).
++__device__ __forceinline__ u32 ordinal(u32 b) {
++  constexpr u32 sentinel = 65536u - 0xf14au;
++  const u32 key = b & 32768u ? 65536u-b-(b >= 0xf14au) : 32768u+b;
++  return (b & 32767u) > 0x7f80u ? sentinel : key;
++}
++
++__device__ __forceinline__ void offer(const Params& p, u64 base, int split) {
++  __shared__ u32 best[8];
++  const int t = threadIdx.x, i = split*BLK + t*8;
++  u32 key = 0;
++  if (i < shard) {
++    const uint4 a = *(const uint4*)(p.logits + i);
++    const u32 q[4] = {a.x,a.y,a.z,a.w};
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      const u32 b = (q[j/2] >> (16*(j&1))) & 65535u;
++      const u32 candidate = (ordinal(b) << 16) | (65535u - (i+j));
++      if (p.colbase + i + j < p.vocab) key = max(key, candidate);
++    }
++  }
++  key = __reduce_max_sync(0xffffffffu, key);
++  if (!(t&31)) best[t>>5] = key;
++  __syncthreads();
++  if (t < 32) {
++    key = __reduce_max_sync(0xffffffffu, t < 8 ? best[t] : 0u);
++    if (t < W) {
++      const u64 addr = p.ws[t] + base + (u64)p.rank*p.slot_bytes + split*4;
++      // Zero means "not written". Use 1 for an entirely padded split.
++      asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(max(key,1u)) : "memory");
++    }
++  }
++}
++
++__device__ __forceinline__ void collect(const Params& p, u64 base, u32 tag) {
++  __shared__ u32 best[W];
++  const int t = threadIdx.x, rank = t/32, lane = t&31;
++  const long long pos0 = (!t && p.pos) ? p.pos[0] : 0;
++  if (rank < W) {
++    u32 k = 0;
++    if (lane < splits) {
++      const u64 a = p.ws[p.rank] + base + (u64)rank*p.slot_bytes + 4*lane;
++      int spin_ = 0;
++      do {
++        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(k) : "l"(a) : "memory");
++        SPIN_GUARD(0)
++      } while (!k);
++      asm volatile("st.global.u32 [%0], 0;" :: "l"(a) : "memory");
++    }
++    k = __reduce_max_sync(0xffffffffu, k);
++    if (!lane) best[rank] = k;
++  }
++  __syncthreads();
++  if (!rank) {
++    const u32 k = lane < W ? ((best[lane] >> 16) << 2) | (3u-lane) : 0u;
++    const int winner = 3 - (__reduce_max_sync(0xffffffffu,k) & 3u);
++    if (!lane) {
++      const u32 token = winner*shard + 65535u - (best[winner]&65535u);
++      const u64 publish = ((u64)tag << 32) | token;
++      asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(p.ctl + 16), "l"(publish) : "memory");
++      p.tidx[0] = token;
++      p.tp[0] = 1.f;
++      if (p.dtok) p.dtok[p.dtcol] = token;
++      if (p.pos) p.pos[0] = pos0 + 1;
++    }
++  }
++}
++
++// 19 candidate CTAs + one reader + 128 hidden projection CTAs. H143
++// sees the same early trigger as the original one-row H98 graph.
++extern "C" __global__ void __launch_bounds__(NT) draft_hop_table(const __grid_constant__ Params p) {
++  extern __shared__ __align__(16) uint4 sm[];
++  const int t = threadIdx.x, lane = t&31, warp = t/32;
++  const int c = (int)blockIdx.x - (splits+1);
++  const uint4* wg = (const uint4*)p.wsl;
++  if (c >= 0) {
++#pragma unroll
++    for (int i = 0; i < 16; ++i) {
++      const int v = t + NT*i;
++      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
++          "r"(smem_u32(sm+v)), "l"(wg + c*HID + v) : "memory");
++    }
++    asm volatile("cp.async.commit_group;" ::: "memory");
++  }
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++#if H143_TRIG
++  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
++#endif
++  const u32 ehi = ((volatile u32*)p.epoch)[1], tag = ehi + 1u;
++  const u64 base = (u64)(ehi&1u)*W*p.slot_bytes;
++  if (c < 0) {
++    if (p.logits) {
++      if (c == -1) collect(p, base, tag);
++      else offer(p, base, blockIdx.x);
++    }
++  } else {
++    __shared__ float2 part[8];
++    __shared__ float2 recv[32];
++    __shared__ float projected[32];
++    u16* x = (u16*)(sm+HID);
++    normalize4096(p.prev, p.hnw, p.eps, x);
++    asm volatile("cp.async.wait_all;" ::: "memory");
++    __syncthreads();
++    float acc[1][2] = {};
++    project<1>((const u16*)sm + warp*HID, x, acc);
++    if (!lane) part[warp] = make_float2(acc[0][0], acc[0][1]);
++    __syncthreads();
++    // One warp pushes two FP32 partials for every feature to the four peers.
++    // A second warp fetches the precomputed embedding projection concurrently.
++    if (warp == 0) {
++      const int owner = lane>>3, offset = lane&7;
++      const u64 off = base + AR_OFF + (c*8+offset)*8;
++      const u64 dst = p.ws[owner] + off + (u64)p.rank*p.slot_bytes;
++      const float2 pair = part[offset];
++      asm volatile("st.relaxed.sys.global.v2.f32 [%0], {%1,%2};" ::
++          "l"(dst), "f"(pair.x), "f"(pair.y) : "memory");
++      const u64 src = p.ws[p.rank] + off + (u64)owner*p.slot_bytes;
++      u32 a, b;
++      int spin_ = 0;
++      do {
++        asm volatile("ld.relaxed.sys.global.v2.u32 {%0,%1}, [%2];" :
++            "=r"(a), "=r"(b) : "l"(src) : "memory");
++        SPIN_GUARD(1)
++      } while (!a || !b);
++      asm volatile("st.global.v2.u32 [%0], {%1,%1};" :: "l"(src), "r"(0u) : "memory");
++      recv[lane] = make_float2(__uint_as_float(a), __uint_as_float(b));
++    } else if (warp == 1) {
++      u32 tok;
++      if (p.logits) {
++        u64 v; int spin_ = 0;
++        do {
++          asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p.ctl+16) : "memory");
++          SPIN_GUARD(2)
++        } while ((u32)(v >> 32) != tag);
++        tok = (u32)v;
++      } else {
++        tok = (u32)p.ids[0];
++      }
++      const int n = (lane>>3)*features + c*8 + (lane&7);
++      projected[lane] = ((const float*)p.emb)[(u64)tok*HID + n];
++    }
++    __syncthreads();
++    if (!warp) {
++      const int n = (lane>>3)*features + c*8 + (lane&7);
++      const float2 z = recv[lane];
++      p.out[n] = (u16)f2bf((projected[lane] + z.x) + z.y);
++    }
++  }
++  // The last of the 148 CTA commits advances the shared CA-v2 epoch.
++  if (!t) {
++    const u64 inc = blockIdx.x ? 1ull : (1ull<<32) - (gridDim.x-1);
++    asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;" :: "l"(p.epoch), "l"(inc) : "memory");
++  }
++}
++"""
++
++
++class ProjectedEmbeddings:
++    def __init__(self, source, full, emb, enorm, eps, vocab, rank, early):
++        assert torch.cuda.get_device_capability() == (10, 3)
++        assert torch.cuda.get_device_properties(full.device).multi_processor_count >= 148
++        assert 3 * 38720 < vocab <= 154880 and vocab % 4 == 0
++        assert full.shape == (4096, 8192) and 0 <= rank < 4
++        assert emb.shape[0] >= vocab and emb.shape[1] == 4096
++        assert enorm.shape == (4096,)
++        assert all(
++            t.device == full.device and t.is_contiguous() and t.dtype == torch.bfloat16
++            and t.data_ptr() % 16 == 0 for t in (full, emb, enorm)
++        )
++        self.vocab = vocab
++        self.kernels = []
++        for trig in range(1 + int(early)):
++            code = jit.compile_source(
++                source + TABLE_SOURCE, f"h98_table_{trig}", "sm_103a",
++                ("-std=c++17", "-DTP4_M1=7", "-DW=4", "-DKS=2048",
++                 f"-DH143_TRIG={trig}",
++                 f"-DSPINMAX={int(os.getenv('SGLANG_OPT_NEXTN_DRAFT_HOP_SPINMAX', '0'))}"),
++            )
++            self.kernels.append(jit.load(code, "draft_hop_table", (256, 1, 1), 9 * 8192))
++        norm = jit.load(code, "embed_norm", (256, 1, 1), 0)
++        project = jit.load(code, "embed_project", (256, 1, 1), 0)
++        self.w = full[rank*1024:(rank+1)*1024, 4096:].contiguous()
++        self.table = torch.empty((vocab, 4096), device=full.device, dtype=torch.float32)
++        stream = torch.cuda.current_stream().cuda_stream
++        # Bound temporary storage and stay below the y grid limit.
++        tmp = torch.empty((8192, 4096), device=full.device, dtype=torch.bfloat16)
++        for i in range(0, vocab, 8192):
++            rows = min(vocab-i, 8192)
++            jit.launch(norm, (rows, 1, 1), [jit.pointer(emb[i:]), jit.pointer(enorm),
++                                          ctypes.c_float(eps), jit.pointer(tmp)], stream)
++            jit.launch(project, (512, rows // 4, 1),
++                       [jit.pointer(full), jit.pointer(tmp), jit.pointer(self.table[i:])], stream)
++
++    def launch(self, params, trig):
++        params.wsl = self.w.data_ptr()
++        params.emb = self.table.data_ptr()
++        jit.launch(self.kernels[trig], (148, 1, 1), [params], torch.cuda.current_stream().cuda_stream)
+diff --git a/python/sglang/kernels/ops/speculative/topk1.py b/python/sglang/kernels/ops/speculative/topk1.py
+index 5e688f987c78c64ba9c0747f063b63ff2c569c9d..b585893c65528d27fc0a8fccd0c375b76bd656f1 100644
+--- a/python/sglang/kernels/ops/speculative/topk1.py
++++ b/python/sglang/kernels/ops/speculative/topk1.py
+@@ -455,0 +456,68 @@ def draft_topk1_argmax_from_partials(partials: torch.Tensor):
++
++
++@triton.jit
++def _draft_topk1_seed_kernel(
++    partials, partials_stride, candidates, probs, ids, source, rows, seeds,
++    WIDTH: tl.constexpr, TILE: tl.constexpr, BLOCK: tl.constexpr, USE_PDL: tl.constexpr,
++):
++    tile = tl.program_id(1)
++    if tile == 0:
++        # Reuse the unmodified partials reducer with its original launch shape
++        # along axis zero, including the NaN and equal-value tie rules.
++        _draft_topk1_partials_finalize_kernel(
++            partials, partials_stride, candidates, probs, ids, ids, ids, 0, 0,
++            NAN_FIRST=True, ADVANCE_POSITIONS=False, WRITE_DRAFT_TOKEN=False,
++            BLOCK=BLOCK, USE_PDL=USE_PDL,
++        )
++    else:
++        if USE_PDL:
++            tl.extra.cuda.gdc_wait()
++        row = tl.program_id(0).to(tl.int64)
++        which = tl.load(rows + row).to(tl.int64)
++        cols = (tile - 1) * TILE + tl.arange(0, TILE)
++        mask = cols < WIDTH
++        vals = tl.load(source + which * WIDTH + cols, mask, other=-1)
++        tl.store(seeds + row * WIDTH + cols, vals, mask)
++
++
++def try_topk1_argmax_with_seed(partials, source, rows, token_width):
++    """Fuse stock argmax and the last accepted DSA row gather on TP4 GLM."""
++    if (
++        partials.device.type != "cuda"
++        or partials.device != source.device
++        or partials.device != rows.device
++        or partials.dtype != torch.float32
++        or partials.ndim != 2
++        or partials.stride(1) != 1
++        or partials.shape[1] % DRAFT_TOPK1_PARTIAL_LANES
++        or not 4 <= partials.shape[1] <= 256
++        or source.dtype != torch.int32
++        or source.ndim != 2
++        or source.shape[1] not in (2048, 2051)
++        or not source.is_contiguous()
++        or rows.dtype not in (torch.int32, torch.int64)
++        or rows.ndim != 1
++        or not rows.is_contiguous()
++        or not 1 <= rows.shape[0] <= 8
++        or partials.shape[0] != rows.shape[0]
++        or token_width not in (5, 6)
++        or source.shape[0] < token_width * rows.shape[0]
++        or any(t.is_neg() for t in (partials, source, rows))
++    ):
++        return None
++    # select_index is the same valid [0, N) index used by the original
++    # index_select. Each request owns token_width rows in the buffer.
++    b = rows.numel()
++    width = source.shape[1]
++    candidates = partials.shape[1] // DRAFT_TOPK1_PARTIAL_LANES
++    probs = torch.empty((b, 1), dtype=torch.float32, device=partials.device)
++    ids = torch.empty((b, 1), dtype=torch.int64, device=partials.device)
++    seeds = torch.empty((b, width), dtype=torch.int32, device=partials.device)
++    pdl = is_arch_support_pdl()
++    tile = 128
++    _draft_topk1_seed_kernel[(b, 1 + triton.cdiv(width, tile))](
++        partials, partials.stride(0), candidates, probs, ids, source, rows, seeds,
++        WIDTH=width, TILE=tile, BLOCK=triton.next_power_of_2(candidates), USE_PDL=pdl,
++        num_warps=1, **({"launch_pdl": True} if pdl else {}),
++    )
++    return probs, ids, seeds
+diff --git a/python/sglang/kernels/ops/speculative/verify_topp_chain.py b/python/sglang/kernels/ops/speculative/verify_topp_chain.py
+index b620edfa67c49c4ac598fb3ab406416e103fcce6..2139d1a5a2ad0a048b841d292a3ddf37b82df17f 100644
+--- a/python/sglang/kernels/ops/speculative/verify_topp_chain.py
++++ b/python/sglang/kernels/ops/speculative/verify_topp_chain.py
+@@ -148 +148 @@ def verify_topp_chain_finish(
+-    """Fuse sampling, acceptance and commit preparation across short chains.
++    """Fuse one request's sampling, acceptance and commit preparation.
+@@ -154,2 +153,0 @@ def verify_topp_chain_finish(
+-    bs, width = candidates.shape
+-    assert 1 <= bs <= 16 and bs * width == n and 2 <= width <= 8
+@@ -160,2 +158,2 @@ def verify_topp_chain_finish(
+-    o = torch.empty(2 * n + 3 * bs, dtype=torch.int32, device=logits.device)
+-    z = torch.empty(n + 4 * bs, dtype=torch.int64, device=logits.device)
++    o = torch.empty(2 * n + 3, dtype=torch.int32, device=logits.device)
++    z = torch.empty(n + 4, dtype=torch.int64, device=logits.device)
+@@ -181,2 +179,2 @@ def verify_topp_chain_finish(
+-    predict, indices, length, bonus, correct = o.split([n, n, bs, bs, bs])
+-    ids, last, track, select, new_seq = z.split([n, bs, bs, bs, bs])
++    predict, indices, length, bonus, correct = o.split([n, n, 1, 1, 1])
++    ids, last, track, select, new_seq = z.split([n, 1, 1, 1, 1])
+@@ -186 +184 @@ def verify_topp_chain_finish(
+-        indices.view(bs, width),
++        indices.view(1, n),
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index f2a4dd70ab28dc3b80bfcfb3c40261689fcbfe9a..c51521ca3dde62e901f33cb213f75b6ce6958692 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -4088,28 +4087,0 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+-# Optional FIFO policy for disaggregated speculative decode. Count scheduler
+-# decisions locally on each tensor-parallel rank. Independent host clocks
+-# could disagree about the number of slots.
+-_PD_SOFT_LIMIT = int(os.environ.get("SGLANG_OPT_PD_DECODE_SOFT_LIMIT", "0") or 0)
+-_PD_WAIT_STEPS = int(os.environ.get("SGLANG_OPT_PD_DECODE_WAIT_STEPS", "0") or 0)
+-_PD_OPEN_STEPS = int(os.environ.get("SGLANG_OPT_PD_DECODE_OPEN_STEPS", "0") or 0)
+-_PD_LIMIT_ENABLED = _PD_SOFT_LIMIT > 0 and 0 < _PD_WAIT_STEPS <= _PD_OPEN_STEPS
+-
+-
+-def _pd_admission_capacity(
+-    running: int, waiting: int, hard_limit: int, deferred_steps: int
+-) -> tuple[int, int]:
+-    """Prefer small batches, opening one more slot before full admission.
+-
+-    Keep FIFO order and never preempt an active request. A continuously
+-    backlogged queue gets full capacity after OPEN_STEPS decisions. Stay
+-    open while the backlog exceeds the hard limit. Both deadlines refer
+-    to one backlog, so the bounds do not add together.
+-    """
+-    total = running + waiting
+-    if not waiting or total <= min(_PD_SOFT_LIMIT, hard_limit):
+-        return hard_limit, 0
+-    if deferred_steps >= _PD_OPEN_STEPS:
+-        return hard_limit, _PD_OPEN_STEPS if total > hard_limit else 0
+-    slots = min(hard_limit, _PD_SOFT_LIMIT + int(deferred_steps >= _PD_WAIT_STEPS))
+-    return slots, 0 if total <= slots else deferred_steps + 1
+-
+-
+@@ -4117,2 +4088,0 @@ class SchedulerDisaggregationDecodeMixin:
+-    _pd_deferred_steps = 0
+-
+@@ -4457,2 +4426,0 @@ class SchedulerDisaggregationDecodeMixin:
+-            if _PD_LIMIT_ENABLED:
+-                self._pd_deferred_steps = 0
+@@ -4475,12 +4442,0 @@ class SchedulerDisaggregationDecodeMixin:
+-        if (
+-            _PD_LIMIT_ENABLED
+-            and not host_restore
+-            and not self.enable_priority_scheduling
+-            and get_parallel().pp_size == 1
+-        ):
+-            batch_size, self._pd_deferred_steps = _pd_admission_capacity(
+-                curr_batch_size,
+-                len(self.waiting_queue),
+-                batch_size,
+-                self._pd_deferred_steps,
+-            )
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0633c642b391adca9640e3671db04e3630b95f85..0218b4465587c29363d15f3393c560c81c00f266 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1582 +1581,0 @@ class Envs:
+-    SGLANG_OPT_KDA_CONV_COMMIT_MAX_BATCH = EnvInt(1)
+@@ -1929 +1927,0 @@ class Envs:
+-    SGLANG_OPT_SPEC_CHAIN_TOPP_MAX_BATCH = EnvInt(1)
+@@ -1938,0 +1937,2 @@ class Envs:
++    # Return the packed head window to normal priority before target verification.
++    SGLANG_OPT_TP4_DRAFT_L2_RELEASE = EnvBool(False)
+diff --git a/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py b/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py
+index e3568da9827df573653ebc0b3e295866b903a3c7..92c4a91eae9b6d0d8e77e8c75f8c327df7932c95 100644
+--- a/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py
++++ b/python/sglang/srt/kernel_plugins/nvidia/glm5_next_binding.py
+@@ -95 +95,7 @@ def bind_tp4_draft_head(model, target, group, cache_mib, warps):
+-        lp._tp4_draft_policy = DraftPolicy(weight.device.index, cache_mib)
++        lp._tp4_draft_policy = DraftPolicy(
++            weight.device.index,
++            cache_mib,
++            release_last=(
++                packed is not None and envs.SGLANG_OPT_TP4_DRAFT_L2_RELEASE.get()
++            ),
++        )
+diff --git a/python/sglang/srt/kernel_plugins/nvidia/head_l2.py b/python/sglang/srt/kernel_plugins/nvidia/head_l2.py
+index 36f874c4aac3211588a21b5ae0c772956acdc99e..a1b86efd4e3cba3acf66de2dd0696ef2e653f6a8 100644
+--- a/python/sglang/srt/kernel_plugins/nvidia/head_l2.py
++++ b/python/sglang/srt/kernel_plugins/nvidia/head_l2.py
+@@ -84,0 +85,14 @@ def set_policy(stream, attr):
++def _last_projection(sink):
++    # The extension stage generates column zero. The inner draft stages
++    # generate columns 1 through steps-1 and write them via the top-1 sink.
++    if sink is None or sink.draft_tokens is None:
++        return False
++    shape = sink.draft_tokens.shape
++    return (
++        len(shape) == 2
++        and shape[0] == 1
++        and shape[1] > 1
++        and sink.column == shape[1] - 1
++    )
++
++
+@@ -88 +102 @@ class DraftPolicy:
+-    def __init__(self, device, mib):
++    def __init__(self, device, mib, *, release_last=False):
+@@ -89,0 +104,2 @@ class DraftPolicy:
++        self._logged_release = False
++        self.release_last = release_last
+@@ -98 +114 @@ class DraftPolicy:
+-    def attach(self, stream, weight):
++    def attach(self, stream, weight, *, sink=None):
+@@ -100 +116,4 @@ class DraftPolicy:
+-        attr = Attr(policy=Window(weight.data_ptr(), window, 1.0, PERSIST, 0))
++        # NORMAL on the last use permits replacement during target
++        # verification. The policy applies to this one captured node.
++        release = self.release_last and _last_projection(sink)
++        attr = Attr(policy=Window(weight.data_ptr(), window, 1.0, 0 if release else PERSIST, 0))
+@@ -102 +121,6 @@ class DraftPolicy:
+-        if ok and not self._logged:
++        if ok and release and not self._logged_release:
++            logging.getLogger(__name__).info(
++                "GLM TP4 final draft projection captured with %d B normal priority", window
++            )
++            self._logged_release = True
++        if ok and not release and not self._logged:
+diff --git a/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py b/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
+index d43f3dafa69bf0749c11ebecb56304ad4413c859..aa49b6ec8a236caa1ddb79b54600bb1f745706d4 100644
+--- a/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
++++ b/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py
+@@ -102 +101,0 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
+-_TP4_BATCH_LN = os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
+@@ -104,0 +104 @@ _TP4_GATE_PRELAUNCH = os.environ.get("SGLANG_OPT_DSA_TP4_KPOOL_PRELAUNCH", "0")
++_TP4_GATE_NORM_WRITE = os.environ.get("SGLANG_OPT_DSA_TP4_KPOOL_NORM_WRITE", "0") == "1"
+@@ -371,3 +370,0 @@ class IndexerKPool(MultiPlatformOp):
+-        self._glm_batch = None
+-        self._glm_batch_logged = set()
+-        use_batch = os.environ.get("SGLANG_OPT_GLM_VERIFY_BATCH_SM103", "0") == "1"
+@@ -378 +375 @@ class IndexerKPool(MultiPlatformOp):
+-            (b1_mode in ("dynamic", "striped") or use_batch)
++            b1_mode in ("dynamic", "striped")
+@@ -394,8 +391,3 @@ class IndexerKPool(MultiPlatformOp):
+-                    if b1_mode in ("dynamic", "striped"):
+-                        opts = ("-DSGL_GLM_VERIFY_STRIPED=1",) if b1_mode == "striped" else ()
+-                        paged_logits_h109.load_kernel(torch.cuda.current_device(), 6, 64, opts)
+-                        self._glm_b1 = (paged_logits_h109, opts)
+-                    if use_batch:
+-                        opts = ("-DSGL_GLM_VERIFY_STRIPED=1", "-DSGL_GLM_VERIFY_BATCH=2")
+-                        paged_logits_h109.load_kernel(torch.cuda.current_device(), 6, 64, opts)
+-                        self._glm_batch = (paged_logits_h109, opts)
++                    opts = ("-DSGL_GLM_VERIFY_STRIPED=1",) if b1_mode == "striped" else ()
++                    paged_logits_h109.load_kernel(torch.cuda.current_device(), 6, 64, opts)
++                    self._glm_b1 = (paged_logits_h109, opts)
+@@ -403 +395 @@ class IndexerKPool(MultiPlatformOp):
+-                    logger.warning("GLM TP4 paged MQA unavailable, using DeepGEMM: %r", e)
++                    logger.warning("GLM TP4 B1 paged MQA unavailable, using DeepGEMM: %r", e)
+@@ -1271,14 +1262,0 @@ class IndexerKPool(MultiPlatformOp):
+-            # Both forward modes repeat one physical page table over
+-            # six consecutive queries. Keep per-query lengths for top-k.
+-            batch_verify=(
+-                self._glm_batch is not None
+-                and (
+-                    forward_batch.forward_mode.is_target_verify()
+-                    or forward_batch.forward_mode.is_draft_extend_v2()
+-                )
+-                and seqlens_32.shape[0] in (12, 18, 24, 30)
+-                and metadata.attn_metadata.kpool_write_plan is not None
+-                and metadata.attn_metadata.kpool_write_plan.num_draft_tokens == 6
+-                and metadata.attn_metadata.kpool_write_plan.req.numel() * 6 == seqlens_32.shape[0]
+-                and metadata.attn_metadata.kpool_write_plan.pool_seqlens_per_q is not None
+-            ),
+@@ -1581,19 +1558,0 @@ class IndexerKPool(MultiPlatformOp):
+-        if pre.get("batch_verify") and n_real == num_q_padded and q_fp8.is_contiguous():
+-            module, opts = self._glm_batch
+-            batch = n_real // 6
+-            try:
+-                logits = module.paged_logits_batch(
+-                    q_fp8.view(batch, 6, *q_fp8.shape[1:]),
+-                    kv_cache_fp8,
+-                    weights,
+-                    pool_seqlens,
+-                    pool_block_tables,
+-                    pool_max_seq_len,
+-                    opts,
+-                )
+-            except ValueError:
+-                # Unsupported layouts retain the standard DeepGEMM path.
+-                logits = None
+-            if logits is not None and batch not in self._glm_batch_logged and torch.cuda.is_current_stream_capturing():
+-                logger.info("GLM TP4 paged MQA captured with %d requests, six rows each", batch)
+-                self._glm_batch_logged.add(batch)
+@@ -2315,0 +2275,3 @@ class IndexerKPool(MultiPlatformOp):
++                # Keep the head-gate event upstream of normalization. Only the
++                # KPool writer consumes key, and it runs on this same stream.
++                defer = _TP4_GATE_NORM_WRITE and _H26_LAYER_NORM_WRITE and not _h130.KPOOL
+@@ -2321 +2283,2 @@ class IndexerKPool(MultiPlatformOp):
+-                    key = self.k_norm(key)
++                    if not defer:
++                        key = self.k_norm(key)
+@@ -2331,0 +2295 @@ class IndexerKPool(MultiPlatformOp):
++                    "deferred_k_norm": self.k_norm if defer else None,
+@@ -2365,4 +2329 @@ class IndexerKPool(MultiPlatformOp):
+-                if not _h130.KPOOL and (
+-                    (_H26_LAYER_NORM_WRITE and key.shape == (6, 128))
+-                    or (_TP4_BATCH_LN and key.shape == (12, 128))
+-                ):
++                if _H26_LAYER_NORM_WRITE and not _h130.KPOOL and key.shape == (6, 128):
+@@ -2518,11 +2479 @@ class IndexerKPool(MultiPlatformOp):
+-                delayed = None
+-                if (
+-                    _TP4_BATCH_LN
+-                    and not _h130.KPOOL
+-                    and num_draft_tokens == 6
+-                    and 2 <= plan.req.shape[0] <= 5
+-                    and key.dtype == torch.bfloat16
+-                ):
+-                    delayed = self.k_norm
+-                else:
+-                    key = self.k_norm(key)
++                key = self.k_norm(key)
+@@ -2531 +2481,0 @@ class IndexerKPool(MultiPlatformOp):
+-                delayed = pre_x.get("deferred_k_norm")
+@@ -2551 +2501,5 @@ class IndexerKPool(MultiPlatformOp):
+-                deferred_k_norm=delayed,
++                deferred_k_norm=(
++                    pre_x.get("deferred_k_norm")
++                    if kstream is not alt and pre_x is not None
++                    else None
++                ),
+diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
+index 5b31b90fb1ee7c79f79f458151a78af63763d9e8..0e2b12f60a7b1b76f2736b1a4fd9cabfb196fa02 100644
+--- a/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
++++ b/python/sglang/srt/layers/attention/dsa/h67_smla.cuh
+@@ -1076,0 +1077,110 @@ __device__ __forceinline__ float merge17(const MuvParams& p, int base, int d, fl
++// Exact split order, fixed physical pitches for GLM Flash TP4.
++// Tail and all-masked splits produce a finite zero numerator.
++template<int S>
++__device__ __forceinline__ float tp4_fold(const MuvParams& p, int base, int d, float (&acc)[4]) {
++  const int lane = threadIdx.x % 32;
++  const float2 st = lane < S ? p.stats[base + lane*16] : make_float2(-INFINITY, 0.f);
++  float mx = st.x;
++#pragma unroll
++  for (int bit = 1; bit < 32; bit *= 2)
++    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, bit));
++  const float scale = st.x == -INFINITY ? 0.f : ex2((st.x - mx) * p.scale_log2);
++  float den = 0.f;
++  float2 a = make_float2(0.f, 0.f), b = a;
++  // Keep one group of adjacent splits in flight. The second half
++  // is issued as the first vector accumulators are consumed.
++#pragma unroll
++  for (int tile = 0; tile < S; tile += 9) {
++    float4 val[9];
++#pragma unroll
++    for (int i = 0; i < 9; ++i) {
++      if (tile + i < S) {
++        const float* src = p.partial + (base + (tile + i) * 16) * kDim + d;
++        asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
++            : "=f"(val[i].x), "=f"(val[i].y), "=f"(val[i].z), "=f"(val[i].w)
++            : "l"(src) : "memory");
++      }
++    }
++#pragma unroll
++    for (int i = 0; i < 9; ++i) {
++      if (tile + i < S) {
++        const float w = __shfl_sync(0xffffffffu, scale, tile + i);
++        const float l = __shfl_sync(0xffffffffu, st.y, tile + i);
++        const auto w2 = make_float2(w, w);
++        a = __ffma2_rn(w2, make_float2(val[i].x, val[i].y), a);
++        b = __ffma2_rn(w2, make_float2(val[i].z, val[i].w), b);
++        den += w * l;
++      }
++    }
++  }
++  acc[0] = a.x; acc[1] = a.y; acc[2] = b.x; acc[3] = b.y;
++  return den;
++}
++
++// The immutable W_UV is laid out once in m16n8k16 B-fragment order.
++// One warp then reads 8 output columns via 16 coalesced uint4 loads.
++// Predicated reads before the grid dependency wait only touch W_UV,
++// never the predecessor's partials or softmax statistics.
++template<int R, int VS, int Merge>
++__global__ void __launch_bounds__(128 * R > 4 * VS ? 128 * R : 4 * VS)
++h67_reg_muv(const __grid_constant__ MuvParams p) {
++  static_assert(VS == 32 || VS == 64);
++  static_assert(R >= 1 && R <= 3);
++  __shared__ __align__(128) __nv_bfloat16 a[R+1][kUvAPitch];
++  const int j = blockIdx.x, h = blockIdx.y, r = blockIdx.z * R;
++  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
++  const int row = tid / 128, x = tid % 128;
++  const int g = lane / 4, t = lane % 4;
++  pdl_trigger();
++  constexpr int NK = kDim / 32;
++  uint4 b[NK];
++  if (warp < VS / 8) {
++    const int tile = (kV * h + VS * j) / 8 + warp;
++    const uint4* w = reinterpret_cast<const uint4*>(p.w) + tile * NK * 32 + lane;
++#pragma unroll
++    for (int k = 0; k < NK; ++k) {
++      asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
++                   : "=r"(b[k].x), "=r"(b[k].y), "=r"(b[k].z), "=r"(b[k].w)
++                   : "l"(w + k * 32) : "memory");
++    }
++  }
++  if (tid < kUvAPitch / 8) *reinterpret_cast<uint4*>(&a[R][8 * tid]) = make_uint4(0,0,0,0);
++  pdl_wait();
++  if (row < R) {
++    const int base = (r + row) * 17 * 16 + h;
++    float v[4], den;
++    if constexpr (Merge == 0) den = merge17(p, base, 4 * x, v);
++    else if constexpr (Merge == 1) den = tp4_fold<17>(p, base, 4 * x, v);
++    else den = merge_vals<4,17>(p.partial, p.stats, base, 17, 4 * x, true, false, p.scale_log2, v, 16);
++    const float sc = den > 0.f ? p.out_scale / den : 0.f;
++    __nv_bfloat162 o2[2] = {__floats2bfloat162_rn(v[0]*sc,v[1]*sc),
++                            __floats2bfloat162_rn(v[2]*sc,v[3]*sc)};
++    *reinterpret_cast<uint2*>(&a[row][4*x]) = *reinterpret_cast<uint2*>(o2);
++  }
++  __syncthreads();
++  if (warp >= VS / 8) return;
++  // Full-warp matrix loads. The first R rows contain merged latents.
++  // The remaining rows map to the same read-only zero row.
++  const int mi = lane / 8, lr = lane % 8, ar = min((mi & 1) * 8 + lr, R);
++  float sx=0.f, sy=0.f;
++#pragma unroll
++  for (int c=0; c<kDim / kChunk; ++c) {
++    float acc[4] = {};
++#pragma unroll
++    for (int i=0; i<kChunk/32; ++i) {
++      const int k = c*(kChunk/32)+i;
++      uint32_t a0[4], a1[4];
++      ldsm_x4_p(a0, smem_addr(&a[ar][32*k + (mi >> 1)*8]));
++      ldsm_x4_p(a1, smem_addr(&a[ar][32*k + (mi >> 1)*8 + 16]));
++      mma_bf16(acc, a0, b[k].x, b[k].y);
++      mma_bf16(acc, a1, b[k].z, b[k].w);
++    }
++    sx += acc[0];
++    sy += acc[1];
++  }
++  if (g < R) {
++    const int v = h * kV + VS * j + 8 * warp + 2 * t;
++    *reinterpret_cast<__nv_bfloat162*>(p.out + (r+g)*p.out_stride + v) = __floats2bfloat162_rn(sx,sy);
++  }
++}
++
+@@ -1395,0 +1506,14 @@ struct Binding {
++    // W_UV arrives in BF16 B-fragment order. Never dispatch a regular
++    // projection on this buffer, even for malformed direct FFI calls.
++    if (flags & 2097152) {
++      RuntimeCheck(heads == 16 && wt && vs == 64 && splits == 17 && (rows == 1 || rows == 6),
++                   "packed MUV requires TP4 with one or six rows and 17 splits");
++      if (rows == 1) {
++        LaunchKernel(dim3(4, 16, 1), 256, out.device(), 0)
++            .config({.use_pdl = true})(h67_reg_muv<1, 64, 0>, p);
++      } else {
++        LaunchKernel(dim3(4, 16, 2), 384, out.device(), 0)
++            .config({.use_pdl = true})(h67_reg_muv<3, 64, 1>, p);
++      }
++      return;
++    }
+diff --git a/python/sglang/srt/layers/attention/dsa/h67_smla.py b/python/sglang/srt/layers/attention/dsa/h67_smla.py
+index c85d217522eee86fe66dd293bcaab7a324fe6f8d..84174c0057cb595ec9db20cceea02827e14b70d3 100644
+--- a/python/sglang/srt/layers/attention/dsa/h67_smla.py
++++ b/python/sglang/srt/layers/attention/dsa/h67_smla.py
+@@ -223 +223,23 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
+-def consume(attn_output, w_vc, out):
++_PACKED_MUV = (
++    os.environ.get("SGLANG_OPT_DSA_TP4_PACKED_MUV", "0") == "1"
++    and MUV_VS == 64 and FLAGS == 609
++)
++_PACKED_LOGGED = set()
++
++
++def pack_muv_weight(w):
++    """One extra 4 MiB tensor per qualifying layer, built before graph capture."""
++    if (
++        not _PACKED_MUV or not w.is_cuda or w.dtype != torch.bfloat16
++        or w.shape != (16, 512, 256) or w.stride() != (131072, 1, 512)
++        or torch.cuda.get_device_capability(w.device) != (10, 3)
++    ):
++        return None
++    return (
++        w.detach().transpose(1, 2).view(16, 32, 8, 16, 4, 4, 2)
++        .permute(0, 1, 3, 2, 5, 4, 6).contiguous()
++        .view(16, 256, 512).transpose(1, 2)
++    )
++
++
++def consume(attn_output, w_vc, out, packed_w_vc=None):
+@@ -253,0 +276,13 @@ def consume(attn_output, w_vc, out):
++        if (
++            _PACKED_MUV and packed_w_vc is not None and rows in (1, 6) and splits == 17
++            and packed_w_vc.device == w_vc.device == out.device
++            and w_vc.dtype == packed_w_vc.dtype == torch.bfloat16
++            and w_vc.shape == packed_w_vc.shape == (16, 512, 256)
++            and w_vc.stride() == packed_w_vc.stride() == (131072, 1, 512)
++            and torch.cuda.get_device_capability(out.device) == (10, 3)
++        ):
++            flags = FLAGS | 2097152
++            w_vc = packed_w_vc
++            if rows not in _PACKED_LOGGED:
++                _PACKED_LOGGED.add(rows)
++                logger.info("H67 TP4 packed MUV active at %d row(s)", rows)
+diff --git a/python/sglang/srt/layers/attention/dsa/indexer_qpath_fused.py b/python/sglang/srt/layers/attention/dsa/indexer_qpath_fused.py
+index 01767d50328bc4768aba994162aa35550966ce3d..2be1913593adac0f00bdf0b7d76d5a209f2bb005 100644
+--- a/python/sglang/srt/layers/attention/dsa/indexer_qpath_fused.py
++++ b/python/sglang/srt/layers/attention/dsa/indexer_qpath_fused.py
+@@ -149 +149 @@ def fused_indexer_qpath(
+-    # Each token has 32 independent Hadamard transforms.
++    # The six-token verify path has 192 independent Hadamard transforms.
+@@ -154 +154 @@ def fused_indexer_qpath(
+-        and H == 32 and M in (6, 12, 18, 24, 30)
++        and (M, H) == (6, 32)
+diff --git a/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py b/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py
+index a98dbb34db0a79abaa50227937b4613598b9b760..2d0978d34fd7d9f2116b23c206b6f61c7f54f53b 100644
+--- a/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py
++++ b/python/sglang/srt/layers/attention/dsa/kpool_fp8_index.py
+@@ -2042,2 +2041,0 @@ def _kpool_layernorm_write_sm103_kernel(
+-    # Y selects one request. Its six keys map to two or three
+-    # four-slot groups, at most two of which can close.
+@@ -2045,4 +2043,3 @@ def _kpool_layernorm_write_sm103_kernel(
+-    batch = tl.program_id(1)
+-    start = tl.load(write_start + batch)
+-    first = tl.load(tail_start + batch)
+-    req_base = tl.load(req_ids + batch) * 10
++    start = tl.load(write_start)
++    first = tl.load(tail_start)
++    req_base = tl.load(req_ids) * 10
+@@ -2050 +2047 @@ def _kpool_layernorm_write_sm103_kernel(
+-        count = tl.load(effective_n + batch).to(tl.int32)
++        count = tl.load(effective_n).to(tl.int32)
+@@ -2053 +2050 @@ def _kpool_layernorm_write_sm103_kernel(
+-    if tl.load(out_cache_loc + 6 * batch) == 0:
++    if tl.load(out_cache_loc) == 0:
+@@ -2066 +2063 @@ def _kpool_layernorm_write_sm103_kernel(
+-    src = 6 * batch + tl.minimum(tl.maximum(logical - start, 0), 5)
++    src = tl.minimum(tl.maximum(logical - start, 0), 5)
+@@ -2083 +2080 @@ def _kpool_layernorm_write_sm103_kernel(
+-    loc = tl.load(write_loc + 2 * batch + p)
++    loc = tl.load(write_loc + p)
+@@ -2143 +2139,0 @@ def _kpool_norm_layout_supported(key, score, tail_k, tail_score, norm):
+-_TP4_BATCH_LN = os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_LN", "0") == "1"
+@@ -2209 +2205 @@ def kpool_write_tail_and_maybe_compress(
+-            and (bs == 1 or (_TP4_BATCH_LN and 2 <= bs <= 5))
++            and bs == 1
+@@ -2229 +2225 @@ def kpool_write_tail_and_maybe_compress(
+-            _kpool_layernorm_write_sm103_kernel[(3, bs)](
++            _kpool_layernorm_write_sm103_kernel[(3,)](
+diff --git a/python/sglang/srt/layers/attention/dsa/kpool_plan.py b/python/sglang/srt/layers/attention/dsa/kpool_plan.py
+index 29f9ebbbffc44b584d73baa83c163af9c4c9c52b..2bf6d0797a0e6c399e7a3b453e641affcae7277e 100644
+--- a/python/sglang/srt/layers/attention/dsa/kpool_plan.py
++++ b/python/sglang/srt/layers/attention/dsa/kpool_plan.py
+@@ -3,0 +4 @@ import dataclasses
++import os
+@@ -650,0 +652,3 @@ def _compute_pool_schedule_metadata(
++_B1_EXTEND_POOL = os.environ.get("SGLANG_OPT_DSA_EXTEND_POOLED_TABLE") == "1"
++
++
+@@ -660,0 +665,7 @@ def init_pooled_paged_mqa_metadata(
++    # A six-token GLM draft extension normally rebuilds the pooled table
++    # in the indexer. Keep a stable buffer for H53, just as in verification.
++    pool_extend = (
++        _B1_EXTEND_POOL and forward_mode.is_draft_extend_v2()
++        and kpool == 4 and physical_page_size == index_page_size == 64
++        and seqlens_32.numel() == 1 and metadata.real_page_table.shape[0] == 6
++    )
+@@ -664 +675 @@ def init_pooled_paged_mqa_metadata(
+-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
++        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify() or pool_extend)
+@@ -671 +682 @@ def init_pooled_paged_mqa_metadata(
+-    if forward_mode.is_target_verify():
++    if forward_mode.is_target_verify() or pool_extend:
+@@ -706,0 +718,6 @@ def update_pooled_paged_mqa_metadata(
++    # Stock replay can still run after capture, e.g. when H53 declines.
++    pool_extend = (
++        _B1_EXTEND_POOL and forward_mode.is_draft_extend_v2()
++        and metadata.pooled_real_page_table is not None
++        and metadata.pooled_index_kpool == kpool
++    )
+@@ -710 +727 @@ def update_pooled_paged_mqa_metadata(
+-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
++        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify() or pool_extend)
+@@ -714 +731 @@ def update_pooled_paged_mqa_metadata(
+-    if forward_mode.is_target_verify():
++    if forward_mode.is_target_verify() or pool_extend:
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 0343fd97f0543935852d70c9b2130412ebefaf55..bec675497b4603c610bc6cbc277169a1dfdbbc6e 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -1614 +1614 @@ class LogitsProcessor(nn.Module):
+-        eligible = (
++        one = (
+@@ -1616,2 +1616 @@ class LogitsProcessor(nn.Module):
+-            and 1 <= num_rows <= (packed.max_rows if packed is not None else 1)
+-            and hidden_states.shape == (num_rows, 4096)
++            and hidden_states.shape == (1, 4096)
+@@ -1623 +1622 @@ class LogitsProcessor(nn.Module):
+-        if eligible and packed is not None:
++        if one and packed is not None:
+@@ -1630 +1629 @@ class LogitsProcessor(nn.Module):
+-        if eligible and cache is not None and torch.cuda.is_current_stream_capturing():
++        if one and cache is not None and torch.cuda.is_current_stream_capturing():
+@@ -1632 +1631,5 @@ class LogitsProcessor(nn.Module):
+-            cache.attach(torch.cuda.current_stream(weight.device).cuda_stream, weight)
++            cache.attach(
++                torch.cuda.current_stream(weight.device).cuda_stream,
++                weight,
++                sink=None if extend else sink,
++            )
+@@ -1645,2 +1648 @@ class LogitsProcessor(nn.Module):
+-            and 1 <= num_rows <= self._tp4_draft_top1.max_rows
+-            and logits.shape == (num_rows, 38720)
++            and logits.shape == (1, 38720)
+@@ -1650,2 +1652 @@ class LogitsProcessor(nn.Module):
+-            # The extend kernel emits packed [rows, 4] candidates.
+-            candidate = partials.view(-1)[: 4 * num_rows].view(num_rows, 4)
++            candidate = partials[:, :4]
+@@ -1660,2 +1661 @@ class LogitsProcessor(nn.Module):
+-            and 1 <= num_rows <= self._tp4_draft_top1.max_rows
+-            and logits.shape == (num_rows, 38720)
++            and logits.shape == (1, 38720)
+@@ -1666,2 +1665,0 @@ class LogitsProcessor(nn.Module):
+-            and sink.draft_tokens.stride(1) == 1
+-            and sink.positions.is_contiguous()
+diff --git a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+index 08c58174f6404fbcd8b0f9abebc3a888f43cc833..c2ebbe424a45258dc3306490b1d591b8be892886 100644
+--- a/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
++++ b/python/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla.py
+@@ -586 +586 @@ class DeepseekMLAForwardMixin:
+-                getattr(self, "_tp4_batch_pair", False)
++                getattr(self, "_qa6_state", None) is not None
+@@ -591,3 +591 @@ class DeepseekMLAForwardMixin:
+-                and qa_input.ndim == 2
+-                and qa_input.shape[0] in (6, 12, 18, 24, 30)
+-                and qa_input.shape[1] == 2048
++                and qa_input.shape == (6, 2048)
+@@ -599,2 +597,2 @@ class DeepseekMLAForwardMixin:
+-                from sglang.srt.models.deepseek_common import glm_batch_norm
+-                q, k_nope = glm_batch_norm.pair_norm(
++                from sglang.srt.models.deepseek_common import qa6
++                q, k_nope = qa6.pair_norm(
+@@ -1497 +1495 @@ class DeepseekMLAForwardMixin:
+-                attn_output, self.w_vc, attn_bmm_output
++                attn_output, self.w_vc, attn_bmm_output, getattr(self, "w_vc_h67", None)
+diff --git a/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py b/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py
+index 6c06ca4a1910256928f7aaec515a70b144db98d7..6a74e1c316b4e60a59b69133ea5ab0e2c4cfbca7 100644
+--- a/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py
++++ b/python/sglang/srt/models/deepseek_common/deepseek_weight_loader.py
+@@ -891,0 +892,9 @@ class DeepseekV2WeightLoaderMixin:
++                if _is_cuda:
++                    from sglang.srt.layers.attention.dsa import h67_smla
++
++                    packed_muv = h67_smla.pack_muv_weight(self_attn.w_vc)
++                    if packed_muv is not None:
++                        # Preserve the CUDA graph address across weight reloads.
++                        self_attn.w_vc_h67 = bind_or_assign(
++                            getattr(self_attn, "w_vc_h67", None), packed_muv
++                        )
+diff --git a/python/sglang/srt/models/deepseek_common/glm_batch_norm.py b/python/sglang/srt/models/deepseek_common/glm_batch_norm.py
+deleted file mode 100644
+index c78abb79eefd8edf9c9f66ade644452c47254378..0000000000000000000000000000000000000000
+--- a/python/sglang/srt/models/deepseek_common/glm_batch_norm.py
++++ /dev/null
+@@ -1,136 +0,0 @@
+-"""SM103 paired GLM NoPE RMSNorm for MTP5 TP4, 1-5 local requests."""
+-import ctypes
+-from functools import lru_cache
+-
+-import torch
+-
+-
+-SOURCE = r"""
+-using u16 = unsigned short;
+-using u32 = unsigned int;
+-__device__ __forceinline__ u16 bfloat(float x) {
+-    u16 r; asm("cvt.rn.bf16.f32 %0,%1;":"=h"(r):"f"(x)); return r;
+-}
+-__device__ __forceinline__ float f32(u16 x) {
+-    return __uint_as_float(((u32)x)<<16);
+-}
+-__device__ __forceinline__ void pdl_wait() {
+-    asm volatile("griddepcontrol.wait;":::"memory");
+-}
+-__device__ __forceinline__ void pdl_done() {
+-    asm volatile("griddepcontrol.launch_dependents;":::"memory");
+-}
+-// Each warp covers 512 columns. Warps 0-2 cooperate on Q, warp 3
+-// normalizes KV independently. Both outputs stay dense as expected
+-// by the low-M GEMMs and H146.
+-extern "C" __global__ __launch_bounds__(128)
+-void glm_mtp_pair_norm(const u16* __restrict__ raw, const u16* __restrict__ qw,
+-              const u16* __restrict__ kw, u16* __restrict__ q,
+-              u16* __restrict__ k, float epsq, float epsk) {
+-    __shared__ float partial[3];
+-    const int t=threadIdx.x, w=t>>5, l=t&31, r=blockIdx.x;
+-    const bool kv=w==3;
+-    const int col=(kv ? l:t)*16;
+-    const u16* weights = (kv ? kw:qw)+col;
+-    u16* out = kv ? k+r*512+col : q+r*1536+col;
+-    union B {uint4 v[2]; u16 h[16];};
+-    B g, a, y;
+-    g.v[0]=*reinterpret_cast<const uint4*>(weights);
+-    g.v[1]=*reinterpret_cast<const uint4*>(weights+8);
+-    pdl_wait();
+-    const u16* x=raw+r*2048+t*16;
+-    a.v[0]=*reinterpret_cast<const uint4*>(x);
+-    a.v[1]=*reinterpret_cast<const uint4*>(x+8);
+-    float s0=0.f,s1=0.f;
+-    #pragma unroll
+-    for(int j=0;j<16;j+=2) {
+-        float x0=f32(a.h[j]),x1=f32(a.h[j+1]);
+-        s0=fmaf(x0,x0,s0); s1=fmaf(x1,x1,s1);
+-    }
+-    float s=s0+s1;
+-    #pragma unroll
+-    for(int i=16;i>0;i>>=1) s+=__shfl_xor_sync(0xffffffffu,s,i);
+-    if(!kv && l==0) partial[w]=s;
+-    __syncthreads();
+-    if(!kv) s=(partial[0]+partial[1])+partial[2];
+-    float inv=rsqrtf(s*(kv? 1.f/512.f:1.f/1536.f)+(kv ? epsk:epsq));
+-    #pragma unroll
+-    for(int j=0;j<16;++j) y.h[j]=bfloat(f32(a.h[j])*f32(g.h[j])*inv);
+-    reinterpret_cast<uint4*>(out)[0]=y.v[0];
+-    reinterpret_cast<uint4*>(out)[1]=y.v[1];
+-    pdl_done();
+-}
+-"""
+-
+-
+-@lru_cache(None)
+-def kernel():
+-    from sgl_nvidia_mega.common import jit
+-
+-    cubin = jit.compile_source(SOURCE, "glm_mtp_pair_norm", "sm_103a", ("-std=c++17",))
+-    return jit.load(cubin, "glm_mtp_pair_norm", (128, 1, 1), 0)
+-
+-
+-def pair_norm(raw, qw, kw, epsq, epsk):
+-    from sgl_nvidia_mega.common import jit
+-
+-    n = raw.shape[0]
+-    q = raw.new_empty((n, 1536))
+-    kv = raw.new_empty((n, 512))
+-    args = [jit.pointer(t) for t in (raw, qw, kw, q, kv)]
+-    args += [ctypes.c_float(epsq), ctypes.c_float(epsk)]
+-    jit.launch(kernel(), (n, 1, 1), args, torch.cuda.current_stream().cuda_stream)
+-    return q, kv
+-
+-
+-def _norm_ok(norm, size, device):
+-    from sglang.srt.layers.layernorm import RMSNorm
+-    return (
+-        type(norm) is RMSNorm
+-        and norm.has_weight
+-        and norm.use_jit_rmsnorm
+-        and not norm.cast_x_before_out_mul
+-        and getattr(norm, "_quant_linear", None) is None
+-        and norm.variance_size_override is None
+-        and norm.override_orig_dtype is None
+-        and norm.weight.dtype == torch.bfloat16
+-        and norm.weight.device == device
+-        and norm.weight.shape == (size,)
+-        and norm.weight.is_contiguous()
+-        and norm.weight.data_ptr() % 16 == 0
+-    )
+-
+-
+-def prepare_model(model):
+-    import logging
+-    from sglang.srt.runtime_context import get_exec, get_parallel
+-
+-    p = get_parallel()
+-    if (
+-        get_exec().deterministic.enable_deterministic_inference
+-        or (p.attn_tp_size, p.attn_dcp_size) != (4, 1)
+-        or not torch.cuda.is_available()
+-        or torch.cuda.get_device_capability() != (10, 3)
+-    ):
+-        return
+-    count = 0
+-    for layer in getattr(getattr(model, "model", model), "layers", []):
+-        a = getattr(layer, "self_attn", None)
+-        if a is None or not getattr(a, "use_dsa", False) or getattr(a, "is_nextn", False):
+-            continue
+-        a._tp4_batch_pair = False
+-        if (a.q_lora_rank, a.kv_lora_rank, a.qk_rope_head_dim) != (1536, 512, 0):
+-            continue
+-        if a.rotary_emb is not None or getattr(a, "alt_stream", None) is None:
+-            continue
+-        qw = a.q_a_layernorm.weight
+-        if not qw.is_cuda or not _norm_ok(a.q_a_layernorm, 1536, qw.device):
+-            continue
+-        if not _norm_ok(a.kv_a_layernorm, 512, qw.device):
+-            continue
+-        kernel()
+-        a._tp4_batch_pair = True
+-        count += 1
+-    logging.getLogger(__name__).warning(
+-        "GLM SM103 TP4 batched verify RMSNorm prepared on %d target layers", count
+-    )
+diff --git a/python/sglang/srt/models/deepseek_common/h143_dfront.py b/python/sglang/srt/models/deepseek_common/h143_dfront.py
+index 533e47a5a7ba3c5fb642313bcbb79f4c67984cff..45e396e6722ecd9750acab091302aa3819d6c537 100644
+--- a/python/sglang/srt/models/deepseek_common/h143_dfront.py
++++ b/python/sglang/srt/models/deepseek_common/h143_dfront.py
+@@ -32,4 +31,0 @@ _CFG = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_ATTN_FRONT_CONFIG", "")  # "ncta_a
+-# 1 = replace M1 as well, 2 = only process M2-M4. Keep M1 independent.
+-_MMA = os.environ.get("SGLANG_OPT_NEXTN_DRAFT_FRONT_MMA", "0")
+-
+-
+@@ -100 +96 @@ def _static_ok(attn, decoder) -> bool:
+-def _kv_target(attn, forward_batch, rows=1):
++def _kv_target(attn, forward_batch):
+@@ -130 +126 @@ def _kv_target(attn, forward_batch, rows=1):
+-        if loc is None or loc.numel() != rows or loc.dtype not in (torch.int64, torch.int32) or not loc.is_contiguous():
++        if loc is None or loc.numel() != 1 or loc.dtype not in (torch.int64, torch.int32) or not loc.is_contiguous():
+@@ -138,37 +133,0 @@ def _kv_target(attn, forward_batch, rows=1):
+-class _MmaState:
+-    def __init__(self, attn, decoder):
+-        from sglang.srt.models.deepseek_common.h143_mma import Front
+-
+-        self.df = Front(
+-            decoder.input_layernorm.weight.data,
+-            attn.fused_qkv_a_proj_with_mqa.weight.data,
+-            attn.q_a_layernorm.weight.data,
+-            attn.kv_a_layernorm.weight.data,
+-            attn.q_b_proj.weight.data,
+-            attn.w_kc,
+-            float(decoder.input_layernorm.variance_epsilon),
+-            float(attn.q_a_layernorm.variance_epsilon),
+-            float(attn.kv_a_layernorm.variance_epsilon),
+-            early_b=bool(_cfg()[3]),
+-        )
+-        self.nh = 16
+-        dev = attn.w_kc.device
+-        self.qout = torch.empty(4, 16, 512, dtype=torch.uint8, device=dev)
+-        self.qnope = torch.empty(4, 16, 256, dtype=torch.bfloat16, device=dev)
+-        self.kvn = torch.empty(4, 1, 512, dtype=torch.bfloat16, device=dev)
+-
+-
+-def _mma_eligible(attn, decoder, x, buf):
+-    if attn.num_local_heads != 16 or not x.is_cuda or x.data_ptr() % 16 or buf.data_ptr() % 16:
+-        return False
+-    if torch.cuda.get_device_capability(x.device) != (10, 3):
+-        return False
+-    for norm, width in ((decoder.input_layernorm, 4096), (attn.q_a_layernorm, 1536),
+-                        (attn.kv_a_layernorm, 512)):
+-        w = norm.weight
+-        if (w is None or w.shape != (width,) or w.device != x.device
+-                or w.dtype != torch.bfloat16 or w.data_ptr() % 16):
+-            return False
+-    return True
+-
+-
+@@ -180 +138,0 @@ def decide(decoder, hidden_states, forward_batch, prev_topk_indices) -> bool:
+-    attn._h143_mma = False
+@@ -196 +154 @@ def decide(decoder, hidden_states, forward_batch, prev_topk_indices) -> bool:
+-    if hidden_states.dim() != 2 or hidden_states.shape[1] != 4096 or hidden_states.dtype != torch.bfloat16:
++    if hidden_states.dim() != 2 or hidden_states.shape != (1, 4096) or hidden_states.dtype != torch.bfloat16:
+@@ -215,17 +173 @@ def decide(decoder, hidden_states, forward_batch, prev_topk_indices) -> bool:
+-    rows = hidden_states.shape[0]
+-    use_mma = _MMA == "1" or (_MMA == "2" and rows > 1)
+-    if rows != 1 and not (use_mma and 2 <= rows <= 4):
+-        return False
+-    target = _kv_target(attn, forward_batch, rows)
+-    if target is None:
+-        return False
+-    if use_mma and _mma_eligible(attn, decoder, hidden_states, target[0]):
+-        if getattr(attn, "_h143_mma_state", None) is None:
+-            if torch.cuda.is_current_stream_capturing():
+-                return False
+-            attn._h143_mma_state = _MmaState(attn, decoder)
+-            logger.info("H143 MMA draft attention enabled for SM103 TP4, first batch %d", rows)
+-        _install_norm_bypass(decoder)
+-        attn._h143_mma = attn._h143_on = True
+-        return True
+-    if rows != 1:
++    if _kv_target(attn, forward_batch) is None:
+@@ -264,3 +205,0 @@ def front_a(attn, hidden_states) -> torch.Tensor:
+-    byp = bool(getattr(attn, "_h143_byp", False))
+-    if attn._h143_mma:
+-        return attn._h143_mma_state.df.front_a(hidden_states, byp)
+@@ -267,0 +207 @@ def front_a(attn, hidden_states) -> torch.Tensor:
++    byp = bool(getattr(attn, "_h143_byp", False))
+@@ -280,12 +219,0 @@ def qprep(attn, latent, forward_batch, prev_topk_indices):
+-    if attn._h143_mma:
+-        st = attn._h143_mma_state
+-        m = latent.shape[0]
+-        buf, loc = _kv_target(attn, forward_batch, m)
+-        st.df.qprep(st.qout, buf, loc, st.qnope, st.kvn)
+-        q_nope, q_pe = st.qnope[:m].split([256, 0], dim=-1)
+-        cache = latent[:, 1536:]
+-        k_pe = cache[:, 512:].unsqueeze(1)
+-        attn._kv_cache_saved_early = True
+-        topk = maybe_capture_indexer_topk(attn.layer_id, prev_topk_indices)
+-        return (q_nope, q_pe, k_pe, st.kvn[:m],
+-                st.qout[:m].view(torch.float8_e4m3fn), topk, cache)
+diff --git a/python/sglang/srt/models/deepseek_common/h143_mma.py b/python/sglang/srt/models/deepseek_common/h143_mma.py
+deleted file mode 100644
+index 0445a5a40c30476121b8e64c2c77a3722c7a275a..0000000000000000000000000000000000000000
+--- a/python/sglang/srt/models/deepseek_common/h143_mma.py
++++ /dev/null
+@@ -1,413 +0,0 @@
+-# SPDX-License-Identifier: Apache-2.0
+-"""TP4 draft decode on SM103. Two launches across one to four requests.
+-
+-Weights are prepacked once in the MMA A-fragment order. RMS norms use the
+-serving decode reduction tree. Both projections round at the BF16 boundaries
+-before writing raw FP8 cache and query bytes. The split-K order differs from
+-the scalar GEMV implementation and requires a native acceptance check.
+-"""
+-
+-import ctypes
+-from functools import lru_cache
+-
+-import torch
+-
+-SOURCE = r"""
+-using u16 = unsigned short;
+-using u32 = unsigned int;
+-using u8 = unsigned char;
+-
+-__device__ __forceinline__ u32 addr(const void* p) {
+-    return (u32)__cvta_generic_to_shared(p);
+-}
+-__device__ __forceinline__ void wait_input() {
+-    asm volatile("griddepcontrol.wait;" ::: "memory");
+-}
+-__device__ __forceinline__ void start_next() {
+-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+-}
+-__device__ __forceinline__ void prefetch(u8* sm, const u8* weights, u32 bars) {
+-    // 128 KiB of immutable weights per CTA, both kernels. No ring wrap.
+-    if (threadIdx.x == 0) {
+-        #pragma unroll
+-        for(int i=0;i<8;++i) {
+-            asm volatile("mbarrier.init.shared::cta.b64 [%0],1;"::"r"(bars+8*i):"memory");
+-        }
+-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+-        #pragma unroll
+-        for(int i=0;i<8;++i) {
+-            const int off=i*16384;
+-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],16384;"
+-                         "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+-                         "[%1],[%2],16384,[%0];"
+-                         ::"r"(bars+i*8),"r"(addr(sm)+off),
+-                           "l"(weights+blockIdx.x*131072+off):"memory");
+-        }
+-    }
+-}
+-__device__ __forceinline__ void wait_tile(u32 bar){
+-    u32 done;
+-    do {
+-        asm volatile("{.reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p,[%1],0;"
+-                     "selp.u32 %0,1,0,p;}" : "=r"(done) : "r"(bar) : "memory");
+-    } while (!done);
+-}
+-__device__ __forceinline__ float fp(u16 a) {return __uint_as_float((u32)a<<16);}
+-__device__ __forceinline__ u16 bf(float a) {
+-    u16 x;
+-    asm("cvt.rn.bf16.f32 %0,%1;" : "=h"(x) : "f"(a));
+-    return x;
+-}
+-__device__ __forceinline__ u16 e4pair(u16 a, u16 b) {
+-    u16 x;
+-    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(x) : "f"(fp(b)),"f"(fp(a)));
+-    return x;
+-}
+-__device__ __forceinline__ void combine(float4& a, float4 b) {
+-    a.x+=b.x; a.y+=b.y; a.z+=b.z; a.w+=b.w;
+-}
+-__device__ __forceinline__ uint4 a_frag(u32 p) {
+-    uint4 a;
+-    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3},[%4];":
+-                 "=r"(a.x),"=r"(a.y),"=r"(a.z),"=r"(a.w):"r"(p));
+-    return a;
+-}
+-__device__ __forceinline__ uint2 b_frag(u32 p) {
+-    uint2 b;
+-    asm volatile("ld.shared.u32 %0,[%2]; ld.shared.u32 %1,[%2+16];":
+-                 "=&r"(b.x),"=r"(b.y):"r"(p));
+-    return b;
+-}
+-__device__ __forceinline__ void mma(float4& d, uint4 a, uint2 b){
+-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+-                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+-                 :"+f"(d.x),"+f"(d.y),"+f"(d.z),"+f"(d.w)
+-                 :"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b.x),"r"(b.y));
+-}
+-
+-// Rows are processed in pairs by two 128-thread groups. For Q/KV the
+-// fourth warp of each group instead normalizes KV independently.
+-template<int V>
+-struct Vec {
+-    union { uint4 v[2*V]; u16 x[16*V]; };
+-    __device__ __forceinline__ void load(const u16* p) {
+-        #pragma unroll
+-        for(int i=0;i<2*V;i++)
+-            v[i]=*reinterpret_cast<const uint4*>(p+(i/2)*2048+(i&1)*8);
+-    }
+-    __device__ __forceinline__ void store(u16* p) {
+-        #pragma unroll
+-        for(int i=0;i<2*V;i++)
+-            *reinterpret_cast<uint4*>(p+(i/2)*2048+(i&1)*8)=v[i];
+-    }
+-    __device__ __forceinline__ float sumsq() {
+-        float a=0, b=0;
+-        #pragma unroll
+-        for(int i=0;i<16*V;i+=2) {
+-            float r=fp(x[i]), s=fp(x[i+1]);
+-            a=fmaf(r,r,a); b=fmaf(s,s,b);
+-        }
+-        float out=a+b;
+-        #pragma unroll
+-        for(int i=16;i>0;i>>=1) out+=__shfl_xor_sync(0xffffffffu,out,i);
+-        return out;
+-    }
+-    __device__ __forceinline__ void norm(const Vec& g, float inv) {
+-        #pragma unroll
+-        for(int i=0;i<16*V;i++) x[i]=bf((fp(x[i])*fp(g.x[i]))*inv);
+-    }
+-};
+-constexpr int W=131072, XP=8208, QP=3088, BAR=W+4096;
+-constexpr int XBASE=BAR+128, BN=XBASE+4*QP;
+-
+-extern "C" __global__ __launch_bounds__(256,1)
+-void draft_a(const u16* x, const u16* gain, const u8* packed,
+-             u16* out, float eps, int m, int apply_norm) {
+-    extern __shared__ __align__(128) u8 sm[];
+-    int t=threadIdx.x, w=t/32, l=t%32, pair=t/128, off=(t%128)*16;
+-    float4* partial=reinterpret_cast<float4*>(sm+W);
+-    float* tmp=reinterpret_cast<float*>(partial);
+-    u32 base=addr(sm), bars=base+BAR;
+-    prefetch(sm,packed,bars);
+-    Vec<2> g;
+-    g.load(gain+off);
+-    start_next();
+-    wait_input();
+-    for(int i=0;i<m;i+=2) {
+-        int row=i+pair;
+-        Vec<2> a;
+-        if (row<m) a.load(x+row*4096+off);
+-        if (apply_norm) {
+-            if(row<m) {
+-                float s=a.sumsq();
+-                if(!l) tmp[w]=s;
+-            }
+-            __syncthreads();
+-            if(row<m) {
+-                float* r=tmp+pair*4;
+-                a.norm(g,rsqrtf((((r[0]+r[1])+r[2])+r[3])*(1.f/4096.f)+eps));
+-            }
+-        }
+-        if(row<m) a.store(reinterpret_cast<u16*>(sm+XBASE+row*XP)+off);
+-        __syncthreads();
+-    }
+-    // Each warp owns a K=512 stripe. The extra MMA columns alias row 0.
+-    const u32 xp=base+XBASE+((l>>2)<m?(l>>2):0)*XP+w*1024+(l&3)*4;
+-    float4 d=make_float4(0,0,0,0);
+-    #pragma unroll
+-    for(int j=0;j<8;++j) {
+-        wait_tile(bars+8*j);
+-        uint4 a[4]; uint2 b[4];
+-        #pragma unroll
+-        for(int u=0;u<4;++u) {
+-            a[u]=a_frag(base+j*16384+((w*4+u)*32+l)*16);
+-            b[u]=b_frag(xp+(4*j+u)*32);
+-        }
+-        #pragma unroll
+-        for(int u=0;u<4;++u) mma(d,a[u],b[u]);
+-    }
+-    partial[t]=d;
+-    __syncthreads();
+-    if(w==0) {
+-        #pragma unroll
+-        for(int i=1;i<8;++i) combine(d,partial[i*32+l]);
+-        const int r=(l&3)*2, col=blockIdx.x*16+(l>>2);
+-        if(r<m) {
+-            out[r*2048+col]=bf(d.x);
+-            out[r*2048+col+8]=bf(d.z);
+-        }
+-        if(r+1<m) {
+-            out[(r+1)*2048+col]=bf(d.y);
+-            out[(r+1)*2048+col+8]=bf(d.w);
+-        }
+-    }
+-}
+-
+-extern "C" __global__ __launch_bounds__(256,1)
+-void draft_b(const u16* x, const u16* qgain, const u16* kgain, const u8* packed,
+-             u16* qnope, u16* kn, u8* qout, u8* kv, const long long* loc,
+-             float epsq, float epsk, int m, int loc32) {
+-    extern __shared__ __align__(128) u8 sm[];
+-    int t=threadIdx.x, w=t/32, l=t%32, pair=t/128, off=(t%128)*16;
+-    int h=blockIdx.x/8;
+-    u32 rank;
+-    asm volatile("mov.u32 %0, %%cluster_ctarank;":"=r"(rank));
+-    float4* partial=reinterpret_cast<float4*>(sm+W);
+-    float* tmp=reinterpret_cast<float*>(partial);
+-    u32 base=addr(sm), bars=base+BAR;
+-    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+-    prefetch(sm,packed,bars);
+-    const bool is_kv=(w&3)==3;
+-    Vec<1> g;
+-    if (!is_kv) g.load(qgain+off);
+-    else if (!blockIdx.x) g.load(kgain+l*16);
+-#if EARLY_B
+-    start_next();
+-#endif
+-    wait_input();
+-    for(int i=0;i<m;i+=2) {
+-        int row=i+pair;
+-        Vec<1> a;
+-        if (row<m && !is_kv) {
+-            a.load(x+row*2048+off);
+-            float s=a.sumsq();
+-            if(!l) tmp[w]=s;
+-        }
+-        __syncthreads();
+-        if(row<m && !is_kv) {
+-            float* r=tmp+pair*4;
+-            a.norm(g,rsqrtf(((r[0]+r[1])+r[2])*(1.f/1536.f)+epsq));
+-            a.store(reinterpret_cast<u16*>(sm+XBASE+row*QP)+off);
+-        } else if(row<m && !blockIdx.x) {
+-            a.load(x+row*2048+off);
+-            a.norm(g,rsqrtf(a.sumsq()*(1.f/512.f)+epsk));
+-            a.store(kn+row*512+l*16);
+-            long long slot=loc32?((const int*)loc)[row]:loc[row];
+-            if(slot!=0) {
+-                union { u16 v[8]; uint4 u; } bytes;
+-                #pragma unroll
+-                for(int j=0;j<8;j++) bytes.v[j]=e4pair(a.x[2*j],a.x[2*j+1]);
+-                *reinterpret_cast<uint4*>(kv+slot*512+l*16)=bytes.u;
+-            }
+-        }
+-        __syncthreads();
+-    }
+-    // Phase 1 has two 16-column MMA tiles, each split across four warps.
+-    const int mt=w%2, kt=w/2;
+-    const u32 qp=base+XBASE+((l>>2)<m?(l>>2):0)*QP+(l&3)*4;
+-    float4 d=make_float4(0,0,0,0);
+-    #pragma unroll
+-    for(int j=0;j<6;++j) {
+-        wait_tile(bars+8*j);
+-        uint4 a[4]; uint2 b[4];
+-        #pragma unroll
+-        for(int u=0;u<4;++u) {
+-            int s=16*j+kt+4*u;
+-            a[u]=a_frag(base+((s*2+mt)*32+l)*16);
+-            b[u]=b_frag(qp+s*32);
+-        }
+-        #pragma unroll
+-        for(int u=0;u<4;++u) mma(d,a[u],b[u]);
+-    }
+-    partial[t]=d;
+-    __syncthreads();
+-    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+-    if(kt==0) {
+-        #pragma unroll
+-        for(int j=1;j<4;++j) combine(d,partial[t+64*j]);
+-        const int g=l/4, tq=l%4, col=rank*32+mt*16+g;
+-        u32 y[4]={bf(d.x),bf(d.y),bf(d.z),bf(d.w)};
+-        #pragma unroll
+-        for(int i=0;i<2;i++) {
+-            int row=tq*2+i;
+-            if(row<m) {
+-                qnope[(row*16+h)*256+col]=y[i];
+-                qnope[(row*16+h)*256+col+8]=y[i+2];
+-            }
+-            // Pair adjacent K values. Broadcast each packed fragment to
+-            // eight SMs, distributing the exchanges between both lanes.
+-            u32 lo=y[i], hi=y[i+2];
+-            u32 lo2=__shfl_xor_sync(0xffffffffu,lo,4);
+-            u32 hi2=__shfl_xor_sync(0xffffffffu,hi,4);
+-            u32 v0=(g&1)?lo2|(lo<<16):lo|(lo2<<16);
+-            u32 v1=(g&1)?hi2|(hi<<16):hi|(hi2<<16);
+-            u32 off=base+BN+((rank*2+mt)*32+row*4+g/2)*8;
+-            #pragma unroll
+-            for(int j=0;j<4;j++) {
+-                u32 dst;
+-                asm volatile("mapa.shared::cluster.u32 %0,%1,%2;":"=r"(dst):"r"(off),"r"(4*(g&1)+j));
+-                asm volatile("st.shared::cluster.v2.u32 [%0],{%1,%2};"::"r"(dst),"r"(v0),"r"(v1):"memory");
+-            }
+-        }
+-    }
+-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+-    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+-
+-    // Phase 2 consumes the BF16 intermediate from every CTA in the cluster.
+-    const int nt=w%4, kt2=w/4;
+-    float4 c=make_float4(0,0,0,0);
+-    #pragma unroll
+-    for(int j=0;j<2;++j) {
+-        wait_tile(bars+8*(6+j));
+-        uint4 a[4]; uint2 b[4];
+-        #pragma unroll
+-        for(int u=0;u<4;++u) {
+-            int s=8*j+kt2+2*u;
+-            a[u]=a_frag(base+98304+((s*4+nt)*32+l)*16);
+-            b[u]=*reinterpret_cast<uint2*>(sm+BN+(s*32+l)*8);
+-        }
+-        #pragma unroll
+-        for(int u=0;u<4;++u) mma(c,a[u],b[u]);
+-    }
+-    partial[t]=c;
+-    __syncthreads();
+-    if(kt2==0) {
+-        combine(c,partial[t+128]);
+-        const int col=rank*64+nt*16+l/4, row=2*(l%4);
+-        if(row<m) {
+-            u8* out=qout+(row*16+h)*512+col;
+-            out[0]=(u8)e4pair(bf(c.x),0);
+-            out[8]=(u8)e4pair(bf(c.z),0);
+-        }
+-        if(row+1<m) {
+-            u8* out=qout+((row+1)*16+h)*512+col;
+-            out[0]=(u8)e4pair(bf(c.y),0);
+-            out[8]=(u8)e4pair(bf(c.w),0);
+-        }
+-    }
+-#if !EARLY_B
+-    start_next();
+-#endif
+-}
+-"""
+-
+-
+-@lru_cache(None)
+-def kernels(early_b):
+-    from sgl_nvidia_mega.common import jit
+-
+-    settings = ("-std=c++17", f"-DEARLY_B={int(early_b)}")
+-    cubin = jit.compile_source(SOURCE, f"h143_mma_{int(early_b)}", "sm_103a", settings)
+-    xbase = 131072 + 4096 + 128
+-    return (
+-        jit.load(cubin, "draft_a", (256, 1, 1), xbase + 4 * 8208),
+-        jit.load(cubin, "draft_b", (256, 1, 1), xbase + 4 * 3088 + 4096),
+-    )
+-
+-
+-def pack_a(w):
+-    """A lane owns one uint4, in the order required by mma.m16n8k16."""
+-    assert w.shape == (2048, 4096)
+-    return (
+-        w.reshape(128, 2, 8, 8, 8, 4, 2, 4, 2)
+-        .permute(0, 4, 3, 5, 2, 7, 6, 1, 8)
+-        .contiguous()
+-    )
+-
+-
+-def pack_b(q, k):
+-    """Pack [head, cta, K-step, N-tile, lane, A-register, pair]."""
+-    assert q.shape == (4096, 1536) and k.shape == (16, 256, 512)
+-
+-    def phase(w, nt, steps):
+-        return (
+-            w.reshape(128, nt, 2, 8, steps, 2, 4, 2)
+-            .permute(0, 4, 1, 3, 6, 5, 2, 7)
+-            .reshape(128, -1)
+-        )
+-
+-    return torch.cat([phase(q, 2, 96), phase(k.transpose(1, 2), 4, 16)], dim=1)
+-
+-
+-class Front:
+-    def __init__(self, gain, wa, gq, gk, wq, wk, eps, epsq, epsk, early_b=False):
+-        self.ka, self.kb = kernels(early_b)
+-        self.gain, self.wa = gain.contiguous(), pack_a(wa)
+-        self.qgain, self.kgain = gq.contiguous(), gk.contiguous()
+-        self.wb = pack_b(wq, wk)
+-        self.eps, self.epsq, self.epsk = map(ctypes.c_float, (eps, epsq, epsk))
+-        self.lat = wa.new_empty((4, 2048))
+-
+-    def front_a(self, x, donorm):
+-        from sgl_nvidia_mega.common import jit
+-
+-        m = x.shape[0]
+-        assert 1 <= m <= 4 and x.shape == (m, 4096) and x.dtype == torch.bfloat16
+-        assert x.is_contiguous() and not (x.data_ptr() % 16)
+-        args = [jit.pointer(t) for t in (x, self.gain, self.wa, self.lat)]
+-        args += [self.eps, ctypes.c_int(m), ctypes.c_int(int(donorm))]
+-        jit.launch(self.ka, (128, 1, 1), args, torch.cuda.current_stream().cuda_stream)
+-        return self.lat[:m]
+-
+-    def qprep(self, qout, kv, loc, qnope, kn):
+-        from sgl_nvidia_mega.common import jit
+-
+-        m = loc.numel()
+-        assert 1 <= m <= 4 and loc.dtype in (torch.int32, torch.int64)
+-        args = [
+-            jit.pointer(t)
+-            for t in (
+-                self.lat,
+-                self.qgain,
+-                self.kgain,
+-                self.wb,
+-                qnope,
+-                kn,
+-                qout,
+-                kv,
+-                loc,
+-            )
+-        ]
+-        args += [
+-            self.epsq,
+-            self.epsk,
+-            ctypes.c_int(m),
+-            ctypes.c_int(loc.dtype == torch.int32),
+-        ]
+-        jit.launch(
+-            self.kb,
+-            (128, 1, 1),
+-            args,
+-            torch.cuda.current_stream().cuda_stream,
+-            cluster=(8, 1, 1),
+-        )
+diff --git a/python/sglang/srt/models/deepseek_common/h146_abs6.py b/python/sglang/srt/models/deepseek_common/h146_abs6.py
+index d8f5e113942a537901c52bd40d1c41b4496fe93f..6002f23bd8631035260710347cad67ad7788b81f 100644
+--- a/python/sglang/srt/models/deepseek_common/h146_abs6.py
++++ b/python/sglang/srt/models/deepseek_common/h146_abs6.py
+@@ -26,0 +27 @@ ENABLED = os.environ.get("SGLANG_OPT_DSA_VERIFY_ABSORB_ONE_LAUNCH", "0").strip()
++_DRAFT_EXTEND = os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_ABSORB_ONE_LAUNCH", "0") == "1"
+@@ -51 +52 @@ class _State:
+-def _static_ok(attn) -> bool:
++def _static_ok(attn, *, draft=False) -> bool:
+@@ -53 +54,7 @@ def _static_ok(attn) -> bool:
+-        if not getattr(attn, "use_dsa", False) or getattr(attn, "is_nextn", False):
++        if not getattr(attn, "use_dsa", False) or bool(getattr(attn, "is_nextn", False)) != draft:
++            return False
++        if draft and (
++            not getattr(attn, "dsa_absorb_under_indexer_draft_extend", False)
++            or attn.num_local_heads != 16
++            or attn.alt_stream is None
++        ):
+@@ -93,0 +101,21 @@ def prepare_model(model) -> int:
++def prepare_nextn(model) -> None:
++    """Pack the draft weights after the loader has materialized w_kc.
++
++    The extend graph has one row per candidate including the bonus token.
++    Retain every KV write, including the rejected suffix used for padding.
++    Repacking on refit prevents a stale copy of either projection.
++    """
++    if not (ENABLED and _DRAFT_EXTEND):
++        return
++    attn = getattr(getattr(model.model, "decoder", None), "self_attn", None)
++    if attn is None:
++        return
++    attn._h146_state = None
++    if not _static_ok(attn, draft=True):
++        return
++    if not attn.w_kc.is_cuda or torch.cuda.get_device_capability(attn.w_kc.device) != (10, 3):
++        return
++    attn._h146_state = _State(attn)
++    logger.info("H146 ABS6 prepared TP4 draft extend")
++
++
+@@ -149 +177,7 @@ def try_run(attn, q, k_nope, latent_cache, forward_batch, alt_stream=None):
+-    if not fm.is_target_verify() or not get_is_capture_mode():
++    draft = getattr(attn, "is_nextn", False)
++    if draft:
++        if not (_DRAFT_EXTEND and fm.is_draft_extend_v2() and q.shape[0] == 6):
++            return None
++    elif not fm.is_target_verify():
++        return None
++    if not get_is_capture_mode():
+@@ -182 +216 @@ def try_run(attn, q, k_nope, latent_cache, forward_batch, alt_stream=None):
+-        logger.info("H146 ABS6 active on layer %s (M=%d, %d heads)", getattr(attn, "layer_id", "?"), m, st.nh)
++        logger.info("H146 ABS6 active on layer %s (M=%d, %d heads) draft=%s", getattr(attn, "layer_id", "?"), m, st.nh, draft)
+diff --git a/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py b/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py
+index 95f6f6b7ee9b02ad330f51a62ebe7bf3ec819b94..673d0c983c5c1a6fc69c58f52c584e3a309c2957 100644
+--- a/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py
++++ b/python/sglang/srt/models/deepseek_common/h146_abs6_kernels.py
+@@ -20,0 +21 @@ import functools
++import os
+@@ -24,0 +26 @@ QA, KVA, DN = 1536, 512, 256
++PAIR_CAST = os.environ.get("SGLANG_OPT_DSA_ABSORB_PAIR_CAST", "0") == "1"
+@@ -131,0 +134,10 @@ static __device__ __forceinline__ u32 f2e4m3(float f) {
++#if PAIR_CAST
++// PTX packs the first operand high and the second operand low. Both
++// epilogues receive rounded BF16 values, including in the absorbed Q path.
++static __device__ __forceinline__ u32 pack_fp8(u32 lo, u32 hi) {
++  u16 pair;
++  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(pair) : "f"(bf2f(hi)), "f"(bf2f(lo)));
++  return (u32)pair;
++}
++#endif
++
+@@ -140,0 +153,3 @@ static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
++#if PAIR_CAST
++      e[j] = pack_fp8(o[2*j], o[2*j] >> 16) | (pack_fp8(o[2*j+1], o[2*j+1] >> 16) << 16);
++#else
+@@ -142,0 +158 @@ static __device__ __forceinline__ void kv_rows(const PX& p, int M, int l) {
++#endif
+@@ -377,0 +394,12 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
++#if PAIR_CAST
++      for (int i = 0; i < 2; ++i) {
++        // One m16n8 fragment puts two columns of the same query in a lane.
++        const int col = rk * CB + (ct0 + 8 * c) * 16 + g, n = 2 * tq + i;
++        if (n < M) {
++          const u32 pair = pack_fp8(f2bf(acc2[c][i]), f2bf(acc2[c][i+2]));
++          u8* dst = p.qout + (n * p.nh + h) * 512 + col;
++          dst[0] = (u8)pair;
++          dst[8] = (u8)(pair >> 8);
++        }
++      }
++#else
+@@ -381,0 +410 @@ extern "C" __global__ void __launch_bounds__(NT, 1) h146_abs6(const PX p) {
++#endif
+@@ -413,0 +443,3 @@ def _kernels(cph: int, nst: int, evf: int = 1, wkreg: int = 0, qfirst: int = 1):
++    if PAIR_CAST:
++        name += "_pair"
++        opts += ("-DPAIR_CAST=1",)
+diff --git a/python/sglang/srt/models/deepseek_common/qa6.py b/python/sglang/srt/models/deepseek_common/qa6.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..066c8c0e9741320eb7eefca2f794f65c25231ecc
+--- /dev/null
++++ b/python/sglang/srt/models/deepseek_common/qa6.py
+@@ -0,0 +1,275 @@
++"""Six-token NoPE verify Q/KV projection and RMS normalization for SM103."""
++from __future__ import annotations
++
++import ctypes
++from functools import lru_cache
++
++import torch
++
++
++SOURCE = r"""
++using u16 = unsigned short;
++using u32 = unsigned int;
++using u64 = unsigned long long;
++
++// Four warps compute four contiguous K=1024 stripes. Every MMA and
++// the final four-way addition use the serving fused_a order.
++__device__ __forceinline__ u32 addr(const void* ptr) {
++    return (u32)__cvta_generic_to_shared(ptr);
++}
++__device__ __forceinline__ void init(u32 b) {
++    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"::"r"(b):"memory");
++}
++__device__ __forceinline__ void expect(u32 b, int bytes) {
++    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"::"r"(b),"r"(bytes):"memory");
++}
++__device__ __forceinline__ void wait(u32 b) {
++    asm volatile("{.reg .pred p; WM: mbarrier.try_wait.parity.shared::cta.b64 p,[%0],0; @!p bra WM;}"
++                 ::"r"(b):"memory");
++}
++__device__ __forceinline__ void load_tx(u32 dst, const void *src, int n, u32 bar) {
++    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0],[%1],%2,[%3];"
++                 ::"r"(dst),"l"(src),"r"(n),"r"(bar):"memory");
++}
++__device__ __forceinline__ u16 bfloat(float x) {
++    u16 r; asm("cvt.rn.bf16.f32 %0,%1;":"=h"(r):"f"(x)); return r;
++}
++__device__ __forceinline__ float f32(u16 x) {
++    return __uint_as_float(((u32)x)<<16);
++}
++__device__ __forceinline__ void pdl_wait() {
++    asm volatile("griddepcontrol.wait;":::"memory");
++}
++__device__ __forceinline__ void pdl_done() {
++    asm volatile("griddepcontrol.launch_dependents;":::"memory");
++}
++__device__ __forceinline__ float4 mma(uint4 a, uint2 b, float4 d) {
++    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
++                 :"+f"(d.x),"+f"(d.y),"+f"(d.z),"+f"(d.w)
++                 :"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b.x),"r"(b.y));
++    return d;
++}
++constexpr int A_BYTES = 131072, B_PITCH = 8208;
++constexpr int B_BYTES = B_PITCH * 8, RED_BYTES = 4 * 32 * 16;
++constexpr int STEPS = 64 / UK, GROUP_BYTES = 512 * UK * 4;
++
++extern "C" __global__ __launch_bounds__(160,1)
++void qa6_tma(const u16* __restrict__ x, const unsigned char* __restrict__ packed,
++             u16* __restrict__ out) {
++    extern __shared__ __align__(128) unsigned char sm[];
++    int t = threadIdx.x, w = t>>5, l = t&31;
++    u32 base = addr(sm), bars = base+A_BYTES+B_BYTES+RED_BYTES;
++    u32 xbar = bars+STEPS*8;
++    if (t==128) {
++        init(xbar);
++        #pragma unroll
++        for (int j=0;j<STEPS;++j) init(bars+8*j);
++        asm volatile("fence.proxy.async.shared::cta;":::"memory");
++    }
++    __syncthreads();
++    if (w==4) {
++        if (l==0) {
++            // Preload the packed stripe weights under the preceding all-reduce.
++            const unsigned char* src=packed+blockIdx.x*A_BYTES;
++            #pragma unroll
++            for (int j=0;j<STEPS;++j) {
++                expect(bars+8*j,GROUP_BYTES);
++                load_tx(base+j*GROUP_BYTES,src+j*GROUP_BYTES,GROUP_BYTES,bars+8*j);
++            }
++            pdl_wait();
++            expect(xbar,6*8192);
++            #pragma unroll
++            for (int j=0;j<6;++j) load_tx(base+A_BYTES+j*B_PITCH,x+j*4096,8192,xbar);
++        }
++        return;
++    }
++
++    // Each A fragment is one 16-byte vector per lane. Each thread reads
++    // 2 + 2 BF16 values. The two unused MMA columns alias valid rows.
++    const u32 xb = base + A_BYTES + ((l>>2)%6)*B_PITCH + w*2048 + (l&3)*4;
++    float4 d = make_float4(0.f,0.f,0.f,0.f);
++    wait(xbar);
++    #pragma unroll
++    for(int j=0;j<STEPS;++j) {
++        uint4 a[UK];
++        uint2 b[UK];
++        wait(bars+j*8);
++        #pragma unroll
++        for(int u=0;u<UK;++u){
++            u32 ptr = base+j*GROUP_BYTES+((w*UK+u)*32+l)*16;
++            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];":
++                "=r"(a[u].x),"=r"(a[u].y),"=r"(a[u].z),"=r"(a[u].w):"r"(ptr));
++            u32 q = xb+(j*UK+u)*32;
++            asm volatile("ld.shared.u32 %0,[%2]; ld.shared.u32 %1,[%2+16];":
++                "=&r"(b[u].x),"=r"(b[u].y):"r"(q));
++        }
++        #pragma unroll
++        for(int u=0;u<UK;++u) d=mma(a[u],b[u],d);
++    }
++    float4* red = reinterpret_cast<float4*>(sm+A_BYTES+B_BYTES);
++    red[t]=d;
++    asm volatile("bar.sync 1,128;":::"memory");
++    if (w==0) {
++        #pragma unroll
++        for(int i=1;i<4;++i) {
++            float4 v=red[32*i+l];
++            d.x+=v.x; d.y+=v.y; d.z+=v.z; d.w+=v.w;
++        }
++        const int col=blockIdx.x*16+(l>>2);
++        const int row=2*(l&3);
++        if(row<6) {
++            u16* dest=out+col+row*2048;
++            dest[0]=bfloat(d.x); dest[2048]=bfloat(d.y);
++            dest[8]=bfloat(d.z); dest[2056]=bfloat(d.w);
++        }
++    }
++    pdl_done();
++}
++
++// Each warp covers 512 columns. Warps 0-2 cooperate on Q, warp 3
++// normalizes KV independently. Both outputs stay dense as expected
++// by the low-M GEMMs and H146.
++extern "C" __global__ __launch_bounds__(128)
++void qa6_norm(const u16* __restrict__ raw, const u16* __restrict__ qw,
++              const u16* __restrict__ kw, u16* __restrict__ q,
++              u16* __restrict__ k, float epsq, float epsk) {
++    __shared__ float partial[3];
++    const int t=threadIdx.x, w=t>>5, l=t&31, r=blockIdx.x;
++    const bool kv=w==3;
++    const int col=(kv ? l:t)*16;
++    const u16* weights = (kv ? kw:qw)+col;
++    u16* out = kv ? k+r*512+col : q+r*1536+col;
++    union B {uint4 v[2]; u16 h[16];};
++    B g, a, y;
++    g.v[0]=*reinterpret_cast<const uint4*>(weights);
++    g.v[1]=*reinterpret_cast<const uint4*>(weights+8);
++    pdl_wait();
++    const u16* x=raw+r*2048+t*16;
++    a.v[0]=*reinterpret_cast<const uint4*>(x);
++    a.v[1]=*reinterpret_cast<const uint4*>(x+8);
++    float s0=0.f,s1=0.f;
++    #pragma unroll
++    for(int j=0;j<16;j+=2) {
++        float x0=f32(a.h[j]),x1=f32(a.h[j+1]);
++        s0=fmaf(x0,x0,s0); s1=fmaf(x1,x1,s1);
++    }
++    float s=s0+s1;
++    #pragma unroll
++    for(int i=16;i>0;i>>=1) s+=__shfl_xor_sync(0xffffffffu,s,i);
++    if(!kv && l==0) partial[w]=s;
++    __syncthreads();
++    if(!kv) s=(partial[0]+partial[1])+partial[2];
++    float inv=rsqrtf(s*(kv? 1.f/512.f:1.f/1536.f)+(kv ? epsk:epsq));
++    #pragma unroll
++    for(int j=0;j<16;++j) y.h[j]=bfloat(f32(a.h[j])*f32(g.h[j])*inv);
++    reinterpret_cast<uint4*>(out)[0]=y.v[0];
++    reinterpret_cast<uint4*>(out)[1]=y.v[1];
++    pdl_done();
++}
++"""
++
++
++def pack(w, uk):
++    assert w.shape == (2048,4096) and w.dtype == torch.bfloat16
++    # [block,im,il,w,step,u,kh,kl,pair] -> [block,step,w,u,il,kl,kh,im,pair].
++    # il/kl select the lane, kh/im the 32-bit MMA source register.
++    return w.view(128,2,8,4,64//uk,uk,2,4,2).permute(0,4,3,5,2,7,6,1,8).contiguous()
++
++
++@lru_cache(None)
++def kernels(uk):
++    from sgl_nvidia_mega.common import jit
++    assert uk in (4,8,16)
++    settings = ("-std=c++17",f"-DUK={uk}")
++    cubin=jit.compile_source(SOURCE,f"qa6_tma_{uk}","sm_103a",settings)
++    size=131072+8208*8+2048+8*(64//uk+1)
++    return (jit.load(cubin,"qa6_tma",(160,1,1),size),
++            jit.load(cubin,"qa6_norm",(128,1,1),0))
++
++
++def raw_tma(x, blob, uk):
++    from sgl_nvidia_mega.common import jit
++    out=x.new_empty((6,2048))
++    jit.launch(kernels(uk)[0], (128,1,1), [jit.pointer(t) for t in (x,blob,out)],
++               torch.cuda.current_stream().cuda_stream)
++    return out
++
++
++def pair_norm(raw, qw, kw, epsq=1e-6, epsk=1e-6):
++    from sgl_nvidia_mega.common import jit
++    q=raw.new_empty((6,1536))
++    k=raw.new_empty((6,512))
++    jit.launch(kernels(8)[1],(6,1,1),[jit.pointer(t) for t in (raw,qw,kw,q,k)]
++               +[ctypes.c_float(epsq),ctypes.c_float(epsk)],torch.cuda.current_stream().cuda_stream)
++    return q,k
++
++
++def _norm_ok(norm, size, device):
++    from sglang.srt.layers.layernorm import RMSNorm
++    return (
++        type(norm) is RMSNorm
++        and norm.has_weight
++        and norm.use_jit_rmsnorm
++        and not norm.cast_x_before_out_mul
++        and getattr(norm, "_quant_linear", None) is None
++        and norm.variance_size_override is None
++        and norm.override_orig_dtype is None
++        and norm.weight.dtype == torch.bfloat16
++        and norm.weight.device == device
++        and norm.weight.shape == (size,)
++        and norm.weight.is_contiguous()
++        and norm.weight.data_ptr() % 16 == 0
++    )
++
++
++def prepare_model(model, mode):
++    """Build packed weight copies once, after checkpoint load and before capture."""
++    import logging
++    from sglang.srt.runtime_context import get_exec, get_parallel
++    if mode not in ("norm", "4", "8", "16"):
++        return
++    if get_exec().deterministic.enable_deterministic_inference:
++        return
++    p = get_parallel()
++    if (p.attn_tp_size, p.attn_dcp_size) != (4, 1):
++        return
++    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
++        return
++    count = 0
++    for layer in getattr(getattr(model, "model", model), "layers", []):
++        a = getattr(layer, "self_attn", None)
++        if a is None or not getattr(a, "use_dsa", False):
++            continue
++        a._qa6_state = None
++        if (
++            getattr(a, "is_nextn", False)
++            or not getattr(a, "dsa_decode_absorb_under_indexer", False)
++            or getattr(a, "fused_a_gemm_backend", "auto") not in ("auto", "jit")
++            or (a.q_lora_rank, a.kv_lora_rank, a.qk_rope_head_dim) != (1536, 512, 0)
++            or a.rotary_emb is not None
++        ):
++            continue
++        projection = getattr(a, "fused_qkv_a_proj_with_mqa", None)
++        weight = getattr(projection, "weight", None)
++        if (
++            weight is None
++            or weight.dtype != torch.bfloat16
++            or weight.shape != (2048, 4096)
++            or not weight.is_cuda
++            or not weight.is_contiguous()
++            or getattr(projection, "bias", None) is not None
++            or getattr(projection, "set_lora", False)
++            or not _norm_ok(a.q_a_layernorm, 1536, weight.device)
++            or not _norm_ok(a.kv_a_layernorm, 512, weight.device)
++        ):
++            continue
++        kernels(8)
++        uk = 0 if mode == "norm" else int(mode)
++        if uk:
++            kernels(uk)
++        a._qa6_state = (weight.data_ptr(), uk, pack(weight.detach(), uk) if uk else None)
++        count += 1
++    logging.getLogger(__name__).warning(
++        "GLM SM103 verify projection mode %s prepared on %d target layers", mode, count
++    )
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index 0067d629ebb11b560b9d13d9ba589316da6d9fd7..0dc9c46c081bd1704413ac5529bcc03682531a91 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -1150,3 +1149,0 @@ class DeepseekV2MoE(nn.Module):
+-        self._nextn_max_rows = (
+-            4 if os.environ.get("SGLANG_OPT_NEXTN_TP4_BATCH") == "1" else 1
+-        )
+@@ -1214 +1211 @@ class DeepseekV2MoE(nn.Module):
+-        logger.info("Prepared GLM-5.3-Flash TP4 BF16 draft MoE")
++        logger.info("Prepared GLM-5.3-Flash TP4 BF16 single-row draft MoE")
+@@ -1245,4 +1242 @@ class DeepseekV2MoE(nn.Module):
+-        logger.info_once(
+-            "Running NextN TP4 BF16 MoE with deferred terminal reduction, "
+-            f"rows={x.shape[0]}"
+-        )
++        logger.info_once("Running NextN TP4 BF16 MoE with deferred terminal reduction")
+@@ -1259 +1253 @@ class DeepseekV2MoE(nn.Module):
+-            m=x.shape[0],
++            m=1,
+@@ -1329,3 +1323 @@ class DeepseekV2MoE(nn.Module):
+-            and hidden_states.ndim == 2
+-            and hidden_states.shape[1] == 4096
+-            and 1 <= hidden_states.shape[0] <= self._nextn_max_rows
++            and hidden_states.shape == (1, 4096)
+@@ -2986,0 +2979,16 @@ class DeepseekV2AttentionMLA(
++            state = getattr(self, "_qa6_state", None)
++            if (
++                state is not None
++                and state[1]
++                and forward_batch.forward_mode.is_target_verify()
++                and isinstance(hidden_states, torch.Tensor)
++                and hidden_states.shape == (6, 4096)
++                and hidden_states.dtype == torch.bfloat16
++                and hidden_states.is_contiguous()
++                and hidden_states.device == state[2].device
++                and hidden_states.data_ptr() % 16 == 0
++                and self.fused_qkv_a_proj_with_mqa.weight.data_ptr() == state[0]
++                and not getattr(self.fused_qkv_a_proj_with_mqa, "set_lora", False)
++            ):
++                from sglang.srt.models.deepseek_common import qa6
++                return qa6.raw_tma(hidden_states, state[2], state[1])
+diff --git a/python/sglang/srt/models/glm5_next.py b/python/sglang/srt/models/glm5_next.py
+index fa1386a21e7ee609abf537cb634292924519afe6..7faa6712b000eb8f327e32519fea3adda2ddc7e1 100644
+--- a/python/sglang/srt/models/glm5_next.py
++++ b/python/sglang/srt/models/glm5_next.py
+@@ -2160,3 +2160,3 @@ class Glm5NextForConditionalGeneration(nn.Module):
+-            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
+-                from sglang.srt.models.deepseek_common import glm_batch_norm
+-                glm_batch_norm.prepare_model(self)
++            if mode := os.environ.get("SGLANG_OPT_DSA_TP4_QA6"):
++                from sglang.srt.models.deepseek_common import qa6
++                qa6.prepare_model(self, mode)
+@@ -2179,3 +2179,3 @@ class Glm5NextForConditionalGeneration(nn.Module):
+-            if os.environ.get("SGLANG_OPT_DSA_TP4_BATCH_PAIR", "0") == "1":
+-                from sglang.srt.models.deepseek_common import glm_batch_norm
+-                glm_batch_norm.prepare_model(self)
++            if mode := os.environ.get("SGLANG_OPT_DSA_TP4_QA6"):
++                from sglang.srt.models.deepseek_common import qa6
++                qa6.prepare_model(self, mode)
+diff --git a/python/sglang/srt/models/glm5_next_nextn.py b/python/sglang/srt/models/glm5_next_nextn.py
+index fd4c483b34c82580017ec34fa517cbefd463a13c..c8669eea3d75dd70362419d0519a5a2cc23e2c0a 100644
+--- a/python/sglang/srt/models/glm5_next_nextn.py
++++ b/python/sglang/srt/models/glm5_next_nextn.py
+@@ -103 +103 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+-        return Glm5NextForConditionalGeneration.load_weights(
++        result = Glm5NextForConditionalGeneration.load_weights(
+@@ -105,0 +106,5 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
++        if os.environ.get("SGLANG_OPT_DSA_DRAFT_EXTEND_ABSORB_ONE_LAUNCH") == "1":
++            from sglang.srt.models.deepseek_common.h146_abs6 import prepare_nextn
++
++            prepare_nextn(self)
++        return result
+diff --git a/python/sglang/srt/speculative/chain_topp_sampling.py b/python/sglang/srt/speculative/chain_topp_sampling.py
+index 55b1af73157686c1b7a790788eeb94e9df5f708f..e2ee98ec9a36cc9b921228715fc2d245f7b15c77 100644
+--- a/python/sglang/srt/speculative/chain_topp_sampling.py
++++ b/python/sglang/srt/speculative/chain_topp_sampling.py
+@@ -131,3 +131 @@ class ChainCommit:
+-        rows, v = logits.shape
+-        n = verify_input.draft_token_num
+-        bs = seq_lens.numel()
++        n, v = logits.shape
+@@ -143,4 +141 @@ class ChainCommit:
+-            or not 1 <= bs <= min(16, envs.SGLANG_OPT_SPEC_CHAIN_TOPP_MAX_BATCH.get())
+-            or rows != n * bs
+-            or temperatures.shape != (bs, 1)
+-            or (top_ps is not None and top_ps.shape != (bs,))
++            or verify_input.draft_token_num != n
+@@ -150,2 +145,2 @@ class ChainCommit:
+-            or any(t.shape != (bs, n) for t in tree)
+-            or seq_lens.shape != (bs,)
++            or any(t.shape != (1, n) for t in tree)
++            or seq_lens.shape != (1,)
+@@ -182,3 +177,2 @@ class ChainCommit:
+-            f"finish_{bs}_{n}",
+-            "Fused chain top-p, EAGLE acceptance and commit preparation for %d requests of %d rows.",
+-            bs,
++            "finish",
++            "Fused chain top-p, EAGLE acceptance and commit preparation on (%d rows).",
+diff --git a/python/sglang/srt/speculative/eagle_worker_v2.py b/python/sglang/srt/speculative/eagle_worker_v2.py
+index 44f165dd761113200fbc66aeb9652c2f241d4112..3b5724cbbcaa03a84afaefb22df33c7fcf2593ab 100644
+--- a/python/sglang/srt/speculative/eagle_worker_v2.py
++++ b/python/sglang/srt/speculative/eagle_worker_v2.py
+@@ -2,0 +3 @@ import logging
++import os
+@@ -13,0 +15 @@ from sglang.kernels.ops.speculative.topk1 import (
++    try_topk1_argmax_with_seed,
+@@ -158,0 +161 @@ logger = logging.getLogger(__name__)
++_FUSE_DRAFT_DSA_SEED = os.environ.get("SGLANG_OPT_FUSE_DRAFT_DSA_SEED") == "1"
+@@ -1667,6 +1670,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
+-            dsa_seed_topk_indices = (
+-                dsa_extend_topk_capture.index_select(0, select_index)
+-                if envs.SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT.get()
+-                and select_index.dim() == 1
+-                else dsa_extend_topk_capture[select_index]
+-            )
++            def gather_seed():
++                return (
++                    dsa_extend_topk_capture.index_select(0, select_index)
++                    if envs.SGLANG_OPT_DSA_SEED_ROWS_INDEX_SELECT.get()
++                    and select_index.dim() == 1
++                    else dsa_extend_topk_capture[select_index]
++                )
++
++            if not _FUSE_DRAFT_DSA_SEED or draft_logits_output.next_token_argmax_partials is None:
++                dsa_seed_topk_indices = gather_seed()
+@@ -1691,0 +1699 @@ class EagleDraftWorker(EagleDraftWorkerBase):
++            nonlocal dsa_seed_topk_indices
+@@ -1692,0 +1701,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
++                if _FUSE_DRAFT_DSA_SEED and self.seed_dsa_topk_from_draft_extend:
++                    pair = try_topk1_argmax_with_seed(
++                        draft_logits_output.next_token_argmax_partials,
++                        dsa_extend_topk_capture,
++                        select_index,
++                        self.speculative_num_draft_tokens,
++                    )
++                    if pair is not None:
++                        ret_topk_p, ret_topk_index, dsa_seed_topk_indices = pair
++                        return None, ret_topk_p, ret_topk_index
+@@ -1756,0 +1775,3 @@ class EagleDraftWorker(EagleDraftWorkerBase):
++            if dsa_seed_topk_indices is None:
++                # Captured extension or an unsupported layout used the stock output.
++                dsa_seed_topk_indices = gather_seed()
+diff --git a/python/sglang/srt/speculative/h137_glue.py b/python/sglang/srt/speculative/h137_glue.py
+index 2132fe6cd364d3c54a51748e7eb4c1529ccb812d..3fb62705d71625e34ded01982e489cfe9f9e2c2e 100644
+--- a/python/sglang/srt/speculative/h137_glue.py
++++ b/python/sglang/srt/speculative/h137_glue.py
+@@ -570,161 +569,0 @@ def check_prelude(fold_at, static_inputs) -> None:
+-
+-
+-@triton.jit
+-def _pd_stage_kernel(
+-    sources, destinations, lengths, rows, static_lengths, live_lengths,
+-    scalar, encoded, mapping, requests, slot_positions, track,
+-    WIDTH: tl.constexpr, SIZES: tl.constexpr, STARTS: tl.constexpr,
+-    BITS: tl.constexpr, STRIDE: tl.constexpr, HAS_SCALAR: tl.constexpr,
+-    HAS_TRACK: tl.constexpr, BLOCK: tl.constexpr,
+-):
+-    """Stage a small decode batch. Block zero handles the per-request metadata."""
+-    pid = tl.program_id(0)
+-    if pid == 0:
+-        lane = tl.arange(0, 8)
+-        active = lane < WIDTH
+-        row = tl.load(rows + lane, active, 0).to(tl.int64)
+-        value = tl.load(lengths + row, active, 0)
+-        tl.store(static_lengths + lane, value, active)
+-        tl.store(live_lengths + lane, value, active)
+-        if HAS_SCALAR:
+-            tl.store(scalar, encoded >> 4)
+-        if HAS_TRACK:
+-            for i in tl.static_range(WIDTH):
+-                pos = slot_positions[i] >> 4
+-                req = tl.load(requests + i).to(tl.int64)
+-                offset = req * STRIDE[0] + tl.maximum(pos, 0).to(tl.int64) * STRIDE[1]
+-                v = tl.load(mapping + offset)
+-                tl.store(track + i, tl.where(pos >= 0, v, tl.zeros_like(v)))
+-    # Each contiguous tile is assigned exactly once, including partial tiles.
+-    for i in tl.static_range(len(SIZES)):
+-        if (pid >= STARTS[i]) & (pid < STARTS[i + 1]):
+-            offsets = (pid - STARTS[i]) * BLOCK + tl.arange(0, BLOCK)
+-            src, dst = sources[i], destinations[i]
+-            # Reinterpret equal-width copies to preserve NaNs and signed zero.
+-            # BITS[i] == 0 is a checked integer cast.
+-            if BITS[i] == 8:
+-                src = src.to(tl.pointer_type(tl.uint8))
+-                dst = dst.to(tl.pointer_type(tl.uint8))
+-            elif BITS[i] == 16:
+-                src = src.to(tl.pointer_type(tl.uint16))
+-                dst = dst.to(tl.pointer_type(tl.uint16))
+-            elif BITS[i] == 32:
+-                src = src.to(tl.pointer_type(tl.uint32))
+-                dst = dst.to(tl.pointer_type(tl.uint32))
+-            elif BITS[i] == 64:
+-                src = src.to(tl.pointer_type(tl.uint64))
+-                dst = dst.to(tl.pointer_type(tl.uint64))
+-            values = tl.load(src + offsets, offsets < SIZES[i], 0)
+-            tl.store(dst + offsets, values, offsets < SIZES[i])
+-
+-
+-def try_pd_stage(static, live, folds, pending, int_dsts, int_values) -> bool:
+-    """Fold seq lengths, token widening and optional track slots into wide input staging.
+-
+-    Return False before dispatch for unsupported cases. The caller still owns
+-    all deferred inputs and the single optional simulated-length draw.
+-    """
+-    from sglang.srt.speculative import h44_glue, h79_glue
+-
+-    if CHECK or h44_glue.CHECK or h79_glue.CHECK or len(static) != len(live) or len(folds) > 2:
+-        return False
+-    if len(int_values) > 1 or (int_values and len(int_values[0]) != 1):
+-        return False
+-    # Missing or repeated destinations must take the standard flush path.
+-    by_id = {id(f.out): f for f in folds}
+-    if len(by_id) != len(folds) or (pending is not None and id(pending.out) in by_id):
+-        return False
+-    track = None
+-    gather = None
+-    dsts, srcs = [], []
+-    for dst, src in zip(static, live):
+-        if pending is not None and src is pending.out:
+-            if track is not None:
+-                return False
+-            track = dst
+-            continue
+-        f = by_id.get(id(src))
+-        if f is None:
+-            dsts.append(dst)
+-            srcs.append(src)
+-        elif f.idx is None:
+-            dsts.extend((dst, f.out))
+-            srcs.extend((f.src, f.src))
+-        elif gather is None:
+-            gather = f.src, f.idx, dst, f.out
+-        else:
+-            return False
+-    if gather is None or any(sum(x is f.out for x in live) != 1 for f in folds):
+-        return False
+-    lengths, rows, static_lens, live_lens = gather
+-    n = rows.numel()
+-    if (
+-        not 0 < n <= 8
+-        or not all(_fold_ok(x) and x.device == rows.device for x in gather)
+-        or static_lens.shape != rows.shape
+-        or live_lens.shape != rows.shape
+-        or static_lens.dtype != lengths.dtype
+-        or live_lens.dtype != lengths.dtype
+-        or not all(x.is_contiguous() and x.device == rows.device for x in (*dsts, *srcs))
+-    ):
+-        return False
+-    reads = [*srcs, lengths, rows]
+-    writes = [*dsts, *int_dsts, static_lens, live_lens]
+-    if pending is not None:
+-        mapping, req = pending.mapping, pending.req_pool_indices
+-        if (
+-            track is None
+-            or len(pending.positions) != n
+-            or not _fold_ok(track)
+-            or not _fold_ok(req)
+-            or track.shape != rows.shape
+-            or req.shape != rows.shape
+-            or mapping.ndim != 2
+-            or mapping.dtype != track.dtype
+-            or any(t.device != rows.device for t in (mapping, req, track))
+-            or any(p >= mapping.shape[1] for p in pending.positions)
+-        ):
+-            return False
+-        positions = tuple(16 * int(p) + 3 for p in pending.positions)
+-        strides = mapping.stride()
+-        reads.extend((mapping, req))
+-        writes.append(track)
+-    else:
+-        # Dead arguments when the decode worker has no tracked state.
+-        mapping, req, track = lengths, rows, live_lens
+-        positions, strides = (), (0, 0)
+-    args = h79_glue._h44_args(dsts, srcs, int_dsts, int_values, max_field=32768)
+-    if args is None:
+-        return False
+-    sizes, _, _, _, bits, encoded, _ = args
+-    # Ranges are half-open. Every write must be disjoint from all reads and
+-    # all other writes. Multiple reads from a shared source are safe.
+-    spans = sorted([(*_ranges(t), False) for t in reads if t.numel()]
+-                   + [(*_ranges(t), True) for t in writes if t.numel()])
+-    read_end = write_end = 0
+-    for lo, hi, writer in spans:
+-        if lo < write_end or (writer and lo < read_end):
+-            return False
+-        if writer:
+-            write_end = hi
+-        else:
+-            read_end = max(read_end, hi)
+-
+-    block = 128
+-    starts = [1]
+-    for size in sizes:
+-        starts.append(starts[-1] + (size + block - 1) // block)
+-    _pd_stage_kernel[(starts[-1],)](
+-        tuple(srcs), tuple(dsts), *gather,
+-        int_dsts[0] if encoded else static_lens, encoded[0][0] if encoded else 3,
+-        mapping, req, positions, track, n, tuple(sizes), tuple(starts), tuple(bits),
+-        tuple(strides), bool(encoded), pending is not None, block, num_warps=1,
+-    )
+-    key = n, pending is not None, bool(encoded)
+-    if key not in _pd_staged:
+-        _pd_staged.add(key)
+-        logger.info("PD fused stage rows=%d track=%s scalar=%s fields=%d", *key, len(sizes))
+-    return True
+-
+-
+-_pd_staged = set()
+diff --git a/python/sglang/srt/speculative/h53_glue.py b/python/sglang/srt/speculative/h53_glue.py
+index 3fdb1273745dc66f1ba47a54314304b1df7ccf39..b4441e421367aacfa1d8606201cb70f3bc29fd5f 100644
+--- a/python/sglang/srt/speculative/h53_glue.py
++++ b/python/sglang/srt/speculative/h53_glue.py
+@@ -45 +44,0 @@ B1_STAGE = _on("SGLANG_OPT_DSA_B1_STAGE")
+-BATCH_STAGE = _on("SGLANG_OPT_DSA_BATCH_STAGE")
+@@ -449 +448 @@ def _build(mode, backends, mds, bs, seq_lens, req_pool_indices, acc, add) -> Tup
+-        page_ctas=PAGE_CTAS, b1_stage=int(B1_STAGE) | (int(BATCH_STAGE) << 1),
++        page_ctas=PAGE_CTAS, b1_stage=int(B1_STAGE),
+diff --git a/python/sglang/srt/speculative/h79_glue.py b/python/sglang/srt/speculative/h79_glue.py
+index 250fa0392bac4f0c272aec151b0897e72a84f372..1d2f4e467599841bac1336f47bd93aacd311de44 100644
+--- a/python/sglang/srt/speculative/h79_glue.py
++++ b/python/sglang/srt/speculative/h79_glue.py
+@@ -290 +290 @@ def prelude(dsts, srcs, int_dsts, int_values, pending: PendingGather, gather_dst
+-def _h44_args(dsts, srcs, int_dsts, int_values, *, max_field=8192):
++def _h44_args(dsts, srcs, int_dsts, int_values):
+@@ -312 +312 @@ def _h44_args(dsts, srcs, int_dsts, int_values, *, max_field=8192):
+-            or dst.numel() > max_field
++            or dst.numel() > 8192
+diff --git a/python/sglang/srt/speculative/h98_hop.py b/python/sglang/srt/speculative/h98_hop.py
+index f9d0068af3ffb68ed70c40af55289ac1fb1a3677..a727821927917d57217dbe19c5a9ad53a78dc7cb 100644
+--- a/python/sglang/srt/speculative/h98_hop.py
++++ b/python/sglang/srt/speculative/h98_hop.py
+@@ -114,0 +115,7 @@ def state_for(model) -> Optional[object]:
++                if tp4_shard and os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1":
++                    st.prepare_table(
++                        eh.h98_full_weight, emb.weight, model.enorm.weight,
++                        model.enorm.variance_epsilon, st.vocab,
++                    )
++                    del eh.h98_full_weight
++                    _log_once("table", "using TP4 projected embedding table for one-row draft decode")
+@@ -122,0 +130,4 @@ def state_for(model) -> Optional[object]:
++        # A rank-local fallback during table setup would enter a different
++        # collective than its peers. Fail before capturing any graph.
++        if os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1":
++            raise
