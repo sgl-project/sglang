@@ -2033,6 +2033,12 @@ def _view_pool_buffer_by_modality(raw_buffer, embedding_data, dtype):
 
 
 class MMReceiverBase(ABC):
+    shard_consensus_groups: Optional[List] = None
+    selective_waiting_list: Optional[List] = None
+    selective_by_rid: Optional[Dict] = None
+    selective_by_part_key: Optional[Dict] = None
+    _selective_ready_since_last_check: bool = False
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -2057,15 +2063,40 @@ class MMReceiverBase(ABC):
         )
         self.recv_timeout = envs.SGLANG_ENCODER_RECV_TIMEOUT.get()
         self.host = get_local_ip_auto(get_serving().host)
-        # A scheduler-side receiver works across its TP group; the tokenizer
-        # side has no placement.
+        # A scheduler-side receiver works across its request-sharing shard:
+        # attn_tp x attn_cp under DP attention, else the TP group.
         parallel = get_parallel()
         self.tp_rank = parallel.tp_rank if scheduler is not None else None
-        self.tp_size = parallel.tp_size
-        self.tp_group = parallel.tp_group if scheduler is not None else None
+        if scheduler is not None and parallel.attn_dp_enabled:
+            self.tp_size = parallel.attn_tp_size * parallel.attn_cp_size
+            self.shard_consensus_groups = [
+                g
+                for g in (
+                    parallel.attn_tp_group if parallel.attn_tp_size > 1 else None,
+                    parallel.attn_cp_group if parallel.attn_cp_size > 1 else None,
+                )
+                if g is not None
+            ]
+            self.tp_group = (
+                self.shard_consensus_groups[0] if self.shard_consensus_groups else None
+            )
+        else:
+            self.tp_size = parallel.tp_size
+            self.tp_group = parallel.tp_group if scheduler is not None else None
+            self.shard_consensus_groups = (
+                [self.tp_group]
+                if scheduler is not None
+                and self.tp_size > 1
+                and self.tp_group is not None
+                else []
+            )
         self.hostname = get_local_ip_auto()
         self.waiting_list: List[WaitingMMRequestBase] = []
         self.waiting_by_rid: Dict[str, WaitingMMRequestBase] = {}
+        self.selective_waiting_list = []
+        self.selective_by_rid = {}
+        self.selective_by_part_key = {}
+        self._selective_ready_since_last_check = False
         self.registration_runner = None
         self.scheduler_embedding_port = None
         self.scheduler_recv_socket = None
@@ -2202,6 +2233,179 @@ class MMReceiverBase(ABC):
     def process_waiting_requests(self, recv_reqs):
         pass
 
+    def _consensus_groups(self) -> List:
+        if self.shard_consensus_groups is not None:
+            return self.shard_consensus_groups
+        if self.tp_group is not None:
+            return [self.tp_group]
+        return []
+
+    def _gather_shard_errors(self, local_error: Optional[str]) -> List[Optional[str]]:
+        groups = self._consensus_groups()
+        if not groups or self.tp_size <= 1:
+            return [local_error]
+        errors: List[Optional[str]] = [local_error]
+        for group in groups:
+            gathered = gather_errors(group, local_error)
+            first = next((err for err in gathered if err is not None), None)
+            local_error = first
+            errors = gathered
+        return errors
+
+    def _all_reduce_shard_status(self, local_status: torch.Tensor) -> None:
+        for group in self._consensus_groups():
+            torch.distributed.all_reduce(
+                local_status,
+                op=torch.distributed.ReduceOp.MIN,
+                group=group.cpu_group,
+            )
+
+    def consume_selective_ready_signal(self) -> bool:
+        ready = self._selective_ready_since_last_check
+        self._selective_ready_since_last_check = False
+        return ready
+
+    def _unregister_selective(self, waiting_req) -> None:
+        self.selective_by_rid.pop(waiting_req.rid, None)
+        for key in waiting_req.part_keys:
+            if self.selective_by_part_key.get(key) is waiting_req:
+                self.selective_by_part_key.pop(key, None)
+
+    def _selective_waiting_spec(self):
+        from sglang.srt.disaggregation.encoder.selective_receiver import (
+            WaitingSelectiveRDMARequest,
+            WaitingSelectiveZmqRequest,
+        )
+
+        if self.encoder_transfer_backend == "mooncake":
+            return WaitingSelectiveRDMARequest, {
+                "embeddings_engine": self.embeddings_engine,
+                "dtype": self.dtype,
+                "device_type": self.device_type,
+                "gpu_id": self.gpu_id,
+                "embedding_pool": self.embedding_pool,
+            }
+        return WaitingSelectiveZmqRequest, {
+            "embedding_pool": self.embedding_pool,
+            "registration_runner": self.registration_runner,
+        }
+
+    def start_selective_receive(self, req, handoff_items) -> Optional[str]:
+        """Start async per-item embedding receive for a queued request."""
+        if not handoff_items:
+            return None
+        waiting_cls, extra_kwargs = self._selective_waiting_spec()
+        waiting_req = None
+        local_error = None
+        try:
+            waiting_req = waiting_cls(
+                req=req,
+                handoff_items=handoff_items,
+                host_name=self.hostname,
+                receive_count=self.tp_size,
+                zmq_context=(
+                    None
+                    if self.scheduler_recv_socket is not None
+                    else self.scheduler_context
+                ),
+                embedding_port=self.scheduler_embedding_port,
+                **extra_kwargs,
+            )
+            self.selective_by_rid[waiting_req.rid] = waiting_req
+            for key in waiting_req.part_keys:
+                self.selective_by_part_key[key] = waiting_req
+            waiting_req.start_receive()
+        except Exception as error:
+            local_error = f"{type(error).__name__}: {error}"
+            logger.exception(
+                "Failed to start selective multimodal receive for rid=%s", req.rid
+            )
+
+        rank_errors = self._gather_shard_errors(local_error)
+        failed_ranks = [
+            rank for rank, error in enumerate(rank_errors) if error is not None
+        ]
+        if failed_ranks:
+            details = "; ".join(
+                f"rank {rank}: {rank_errors[rank]}" for rank in failed_ranks
+            )
+            error_msg = f"Failed to start selective multimodal receive ({details})"
+            logger.error(error_msg)
+            if waiting_req is not None:
+                waiting_req.release_resources()
+                waiting_req.close_recv_socket()
+                self._unregister_selective(waiting_req)
+            return error_msg
+
+        self.selective_waiting_list.append(waiting_req)
+        req.pending_mm_handoff = True
+        return None
+
+    def poll_selective_receives(self) -> None:
+        if not self.selective_waiting_list:
+            return
+
+        self._drain_scheduler_embeddings()
+        current_time = time.time()
+        local_status = []
+        for waiting_req in self.selective_waiting_list:
+            waiting_req.try_recv_mm_data()
+            if (
+                waiting_req.status == WaitingMMRequestStatus.PENDING
+                and current_time - waiting_req.start_time > self.recv_timeout
+            ):
+                waiting_req.status = WaitingMMRequestStatus.TIMEOUT
+                waiting_req.release_resources()
+                waiting_req.close_recv_socket()
+            local_status.append(waiting_req.status)
+
+        status_tensor = torch.tensor(local_status, device="cpu", dtype=torch.int32)
+        self._all_reduce_shard_status(status_tensor)
+
+        remaining = []
+        for i, waiting_req in enumerate(self.selective_waiting_list):
+            status_value = status_tensor[i].item()
+            if status_value == WaitingMMRequestStatus.SUCCESS:
+                waiting_req._mm_finalizer = None
+                waiting_req.req.pending_mm_handoff = False
+                self._selective_ready_since_last_check = True
+            elif status_value == WaitingMMRequestStatus.FAIL:
+                self._sync_fail_info_across_tp(waiting_req)
+                logger.error(
+                    "Selective waiting request %s failed: %s (code=%s)",
+                    waiting_req.rid,
+                    waiting_req.error_msg,
+                    waiting_req.error_code,
+                )
+                waiting_req.release_resources()
+                waiting_req.req.pending_mm_handoff = False
+                if self.scheduler is not None:
+                    self.scheduler.abort_selective_mm_request(
+                        waiting_req.req,
+                        waiting_req.error_msg or "Selective multimodal receive failed",
+                        waiting_req.error_code,
+                    )
+            elif status_value == WaitingMMRequestStatus.TIMEOUT:
+                logger.error(
+                    "Timed out waiting for selective embeddings for request %s",
+                    waiting_req.rid,
+                )
+                waiting_req.release_resources()
+                waiting_req.req.pending_mm_handoff = False
+                if self.scheduler is not None:
+                    self.scheduler.abort_selective_mm_request(
+                        waiting_req.req,
+                        f"Timeout waiting for image embedding after {self.recv_timeout}s",
+                        HTTPStatus.REQUEST_TIMEOUT,
+                    )
+            else:
+                remaining.append(waiting_req)
+                continue
+            waiting_req.close_recv_socket()
+            self._unregister_selective(waiting_req)
+
+        self.selective_waiting_list = remaining
+
     def abort_waiting_requests(self, recv_req) -> None:
         """Mark matching waiting requests FAIL and free their resources; the
         next process_waiting_requests tick reports the abort through the
@@ -2217,6 +2421,19 @@ class MMReceiverBase(ABC):
                 waiting_req._fail_and_release("Aborted by user", error_code=400)
                 waiting_req.release_resources()
                 logger.info(f"Abort waiting mm request. rid={waiting_req.rid}")
+        if self.selective_waiting_list:
+            for waiting_req in self.selective_waiting_list:
+                if not recv_req.matches(waiting_req.rid):
+                    continue
+                if waiting_req.status in (
+                    WaitingMMRequestStatus.PENDING,
+                    WaitingMMRequestStatus.SUCCESS,
+                ):
+                    waiting_req._fail_and_release("Aborted by user", error_code=400)
+                    waiting_req.release_resources()
+                    logger.info(
+                        "Abort selective waiting mm request. rid=%s", waiting_req.rid
+                    )
 
     async def recv_mm_data(
         self, request_obj, mm_processor, prompt, need_wait_for_mm_inputs=True
@@ -2399,28 +2616,28 @@ class MMReceiverBase(ABC):
             obj.need_wait_for_mm_inputs = False
             return None
 
-    def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
-        """Share encoder error fields across TP ranks before abort.
+    def _sync_fail_info_across_tp(self, waiting_req) -> None:
+        """Share encoder error fields across shard ranks before abort.
 
-        The encoder sends ZMQ error signals to each TP rank's receive socket,
+        The encoder sends ZMQ error signals to each shard rank's receive socket,
         but they can arrive at different times. ``all_reduce`` on status makes
         every rank enter FAIL together while only some ranks have populated
-        ``error_msg`` / ``error_code``. attn_tp_rank 0 streams the abort to the
+        ``error_msg`` / ``error_code``. Shard rank 0 streams the abort to the
         client, so merge the best-known payload from all ranks first.
         """
-        if self.tp_size <= 1 or self.tp_group is None:
+        groups = self._consensus_groups()
+        if not groups or self.tp_size <= 1:
             return
 
-        gathered = gather_errors(
-            self.tp_group, (waiting_req.error_msg, waiting_req.error_code)
-        )
         best_msg = waiting_req.error_msg
         best_code = waiting_req.error_code
-        for msg, code in gathered:
-            if msg is not None:
-                best_msg = msg
-            if code is not None:
-                best_code = code
+        for group in groups:
+            gathered = gather_errors(group, (best_msg, best_code))
+            for msg, code in gathered:
+                if msg is not None:
+                    best_msg = msg
+                if code is not None:
+                    best_code = code
         waiting_req.error_msg = best_msg
         waiting_req.error_code = best_code
 
@@ -2446,6 +2663,13 @@ class MMReceiverBase(ABC):
                     error,
                 )
                 continue
+            if self.selective_by_part_key:
+                selective_req = self.selective_by_part_key.get(
+                    (recv_obj.req_id, recv_obj.part_idx)
+                )
+                if selective_req is not None:
+                    selective_req.consume_parts(parts, recv_obj=recv_obj)
+                    continue
             rid = _resolve_embedding_part_request_id(recv_obj)
             if rid is None:
                 continue
@@ -2527,13 +2751,9 @@ class MMReceiverBase(ABC):
                         "Failed to start multimodal receive for rid=%s", recv_req.rid
                     )
 
-                # The status all-reduce below requires every TP rank to append
+                # The status all-reduce below requires every shard rank to append
                 # exactly the same requests. Agree on startup before appending.
-                rank_errors = (
-                    [local_error]
-                    if self.tp_size <= 1
-                    else gather_errors(self.tp_group, local_error)
-                )
+                rank_errors = self._gather_shard_errors(local_error)
                 failed_ranks = [
                     rank for rank, error in enumerate(rank_errors) if error is not None
                 ]
@@ -2572,6 +2792,7 @@ class MMReceiverBase(ABC):
                 new_recv_reqs.append(recv_req)
 
         if len(self.waiting_list) == 0:
+            self.poll_selective_receives()
             return new_recv_reqs
 
         self._drain_scheduler_embeddings()
@@ -2591,12 +2812,7 @@ class MMReceiverBase(ABC):
             local_status.append(waiting_req.status)
 
         local_status = torch.tensor(local_status, device="cpu", dtype=torch.int32)
-
-        torch.distributed.all_reduce(
-            local_status,
-            op=torch.distributed.ReduceOp.MIN,
-            group=self.tp_group.cpu_group,
-        )
+        self._all_reduce_shard_status(local_status)
 
         new_waiting = []
         for i, waiting_req in enumerate(self.waiting_list):
@@ -2636,6 +2852,7 @@ class MMReceiverBase(ABC):
             self.waiting_by_rid.pop(waiting_req.rid, None)
 
         self.waiting_list = new_waiting
+        self.poll_selective_receives()
         return new_recv_reqs
 
     def _run_encode_in_thread(

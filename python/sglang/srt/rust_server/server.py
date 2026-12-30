@@ -29,6 +29,9 @@ import msgspec
 import numpy as np
 import psutil
 
+from sglang.srt.disaggregation.encoder.handoff import (
+    parse_encoder_handoff,
+)
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
@@ -39,7 +42,6 @@ from sglang.srt.managers.utils import (
     msgpack_decode_explained,
 )
 from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
-from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.request_dump import (
     CRASH_DUMP_GRACE_SECS,
     crash_dump_hostname,
@@ -172,20 +174,6 @@ class AdmissionAbortError(Exception):
     def __init__(self, finished_reason: dict):
         super().__init__(finished_reason.get("message"))
         self.finished_reason = finished_reason
-
-
-class EncoderHandoffPart(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    modality: str
-    items: int
-
-
-class EncoderHandoff(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """The ``encoder_handoff`` request field. The router has sent this encoder
-    one native encode request per part, under request ids
-    ``{rid}_local_part_{index}``, with ``num_parts=len(parts)``."""
-
-    encoder_url: str
-    parts: list[EncoderHandoffPart]
 
 
 def _is_loopback(host: str) -> bool:
@@ -612,12 +600,14 @@ class RustServer:
         listen_addr = NetworkAddress(get_serving().host, listen_port).to_host_port_str()
 
         external_encoder = envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get()
-        if external_encoder and (
-            get_disagg().encoder_transfer_backend != "zmq_to_scheduler"
+        if external_encoder and get_disagg().encoder_transfer_backend not in (
+            "zmq_to_scheduler",
+            "mooncake",
         ):
             raise RuntimeError(
                 "External encoder handoff requires --encoder-transfer-backend "
-                f"zmq_to_scheduler, got {get_disagg().encoder_transfer_backend}."
+                "zmq_to_scheduler or mooncake, "
+                f"got {get_disagg().encoder_transfer_backend}."
             )
         # The router's encoder owns the media, so this worker starts no pipeline.
         rust_mm = scheduler.model_config.is_multimodal and not external_encoder
@@ -1200,35 +1190,27 @@ class RustServer:
         return mm_inputs
 
     def _attach_encoder_handoff(self, obj, handoff) -> None:
-        """Point the scheduler's receiver at the encoder a router already asked
-        to encode this request, as the tokenizer does for a native dispatch."""
+        """Point the scheduler's receiver at the encoder(s) a router already asked
+        to encode this request, in legacy or per-item selective mode."""
         if not self._external_encoder:
             raise ValueError(
                 "encoder_handoff requires SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1"
             )
-        selected = msgspec.json.decode(memoryview(handoff), type=EncoderHandoff)
-        url = selected.encoder_url.rstrip("/")
-        if self._allowed_encoder_urls and url not in self._allowed_encoder_urls:
-            raise ValueError("encoder_handoff names an encoder outside --encoder-urls")
-        limits = get_mm().limit_mm_data_per_request or {}
-        assigned = {}
-        for part in selected.parts:
-            modality = Modality.from_str(part.modality)
-            if part.items <= 0 or modality in assigned:
-                raise ValueError("encoder_handoff parts must be nonempty and distinct")
-            limit = limits.get(modality.name.lower())
-            if limit is not None and part.items > limit:
-                raise ValueError(
-                    f"{modality.name.lower()} count exceeds --limit-mm-data-per-request"
-                )
-            # One entry per encoder in encoder_urls, in the order the router
-            # numbered its encode parts.
-            assigned[modality] = [part.items]
-        if not assigned:
-            raise ValueError("encoder_handoff names no media")
-        obj.need_wait_for_mm_inputs = True
-        obj.num_items_assigned = assigned
-        obj.encoder_urls = [url]
+        parsed = parse_encoder_handoff(
+            handoff,
+            allowed_encoder_urls=self._allowed_encoder_urls,
+            limits=get_mm().limit_mm_data_per_request,
+        )
+        if parsed.is_selective:
+            obj.need_wait_for_mm_inputs = False
+            obj.num_items_assigned = None
+            obj.encoder_urls = None
+            obj.encoder_handoff_items = list(parsed.items)
+        else:
+            obj.need_wait_for_mm_inputs = True
+            obj.num_items_assigned = parsed.num_items_assigned
+            obj.encoder_urls = [parsed.encoder_url]
+            obj.encoder_handoff_items = None
 
     def push_control_output(self, recv_req, output) -> None:
         """Push a control-request response through the egress ring to the waiting

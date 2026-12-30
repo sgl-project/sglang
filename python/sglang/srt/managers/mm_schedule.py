@@ -126,18 +126,34 @@ def _get_precomputed_embedding(
 
         items_per_req = items[items_size[i] : items_size[i + 1]]
         extend_len = extend_length[i] if i < len(extend_length) else 0
+        extend_start = prefix_length[i]
+        extend_end = extend_start + extend_len
 
-        if any(item.precomputed_embeddings is None for item in items_per_req):
+        active_items = [
+            item
+            for item in items_per_req
+            if not (
+                item.precomputed_embeddings is None
+                and item.model_specific_data.get("metadata_only")
+                and item.offsets is not None
+                and all(
+                    end < extend_start or start >= extend_end
+                    for start, end in item.offsets
+                )
+            )
+        ]
+
+        if any(item.precomputed_embeddings is None for item in active_items):
             chunk = None
         else:
             chunk = [
                 get_embedding_chunk(
                     item.precomputed_embeddings,
-                    prefix_length[i],
+                    extend_start,
                     extend_len,
                     item.offsets,
                 )[0]
-                for item in items_per_req
+                for item in active_items
             ]
 
         if chunk is None and len(items_per_req) > 1:
@@ -153,6 +169,8 @@ def _get_precomputed_embedding(
         precomputed_embeddings = [
             tensor for chunks in precomputed_embeddings for tensor in chunks
         ]
+        if not precomputed_embeddings:
+            return None
         # Normalize device across chunks before concat.
         target_device = next(
             (t.device for t in precomputed_embeddings if t.is_cuda),

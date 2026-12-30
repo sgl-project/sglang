@@ -790,6 +790,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         for item in output.mm_items:
             embedding = item.precomputed_embeddings
+            if embedding is None and item.model_specific_data.get("metadata_only"):
+                continue
             if not isinstance(embedding, torch.Tensor):
                 raise RuntimeError(
                     "EPD multimodal items must contain tensor embeddings; "

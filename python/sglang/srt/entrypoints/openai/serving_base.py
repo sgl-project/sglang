@@ -10,6 +10,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from sglang.srt.constants import ROUTING_KEY_HEADER
+from sglang.srt.disaggregation.encoder.handoff import AbortHTTPException
 from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
 from sglang.srt.entrypoints.openai.protocol import ErrorResponse, OpenAIServingRequest
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
@@ -158,6 +159,13 @@ class OpenAIServingBase(ABC):
                 return await self._handle_non_streaming_request(
                     adapted_request, processed_request, raw_request
                 )
+        except AbortHTTPException as e:
+            return self.create_error_response(
+                message=e.detail,
+                err_type=e.err_type or str(e.status_code),
+                status_code=e.status_code,
+                extra_fields=e.error_details,
+            )
         except HTTPException as e:
             return self.create_error_response(
                 message=e.detail, err_type=str(e.status_code), status_code=e.status_code
@@ -245,6 +253,7 @@ class OpenAIServingBase(ABC):
         err_type: str = "BadRequestError",
         status_code: int = 400,
         param: Optional[str] = None,
+        extra_fields: Optional[dict[str, Any]] = None,
     ) -> ORJSONResponse:
         """Create an error response"""
         # TODO: remove fastapi dependency in openai and move response handling to the entrypoint
@@ -255,7 +264,10 @@ class OpenAIServingBase(ABC):
             param=param,
             code=status_code,
         )
-        return ORJSONResponse(content=error.model_dump(), status_code=status_code)
+        content = error.model_dump()
+        if extra_fields:
+            content.update(extra_fields)
+        return ORJSONResponse(content=content, status_code=status_code)
 
     def create_streaming_error_response(
         self,

@@ -82,6 +82,7 @@ from sglang.srt.configs.model_config import (
     load_pointer_head,
 )
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.disaggregation.encoder.handoff import AbortHTTPException
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -700,8 +701,13 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
             content={"error": nested_error}, status_code=exc.status_code
         )
 
+    err_type = (
+        exc.err_type
+        if isinstance(exc, AbortHTTPException) and exc.err_type
+        else str(exc.status_code)
+    )
     chat_error = _chat_route_error_response(
-        request, str(exc.detail), str(exc.status_code), exc.status_code
+        request, str(exc.detail), err_type, exc.status_code
     )
     if chat_error is not None:
         return chat_error
@@ -709,10 +715,13 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
     error = ErrorResponse(
         object="error",
         message=exc.detail,
-        type=str(exc.status_code),
+        type=err_type,
         code=exc.status_code,
     )
-    return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)
+    content = error.model_dump()
+    if isinstance(exc, AbortHTTPException) and exc.error_details:
+        content.update(exc.error_details)
+    return ORJSONResponse(content=content, status_code=exc.status_code)
 
 
 @app.exception_handler(Exception)
@@ -1042,11 +1051,21 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
-                    event = b"data: " + dumps_json(out) + b"\n\n"
+                    finish_reason = out["meta_info"]["finish_reason"]
                     if (
-                        getattr(obj, "is_single", False)
-                        and out["meta_info"]["finish_reason"] is not None
+                        not done_sent
+                        and obj.encoder_handoff is not None
+                        and isinstance(finish_reason, dict)
+                        and finish_reason.get("type") == "abort"
+                        and finish_reason.get("status_code") == HTTPStatus.CONFLICT
                     ):
+                        raise AbortHTTPException(
+                            status_code=int(finish_reason["status_code"]),
+                            detail=finish_reason.get("message", "Generation aborted."),
+                            err_type=finish_reason.get("err_type"),
+                        )
+                    event = b"data: " + dumps_json(out) + b"\n\n"
+                    if getattr(obj, "is_single", False) and finish_reason is not None:
                         event += b"data: [DONE]\n\n"
                         done_sent = True
                     yield event
@@ -1073,8 +1092,24 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             if not done_sent:
                 yield b"data: [DONE]\n\n"
 
+        if obj.encoder_handoff is not None:
+            gen = stream_results()
+            first_event = await gen.__anext__()
+
+            async def prepend_first_event() -> AsyncIterator[bytes]:
+                try:
+                    yield first_event
+                    async for event in gen:
+                        yield event
+                finally:
+                    await gen.aclose()
+
+            stream_body = prepend_first_event()
+        else:
+            stream_body = stream_results()
+
         return StreamingResponse(
-            stream_results(),
+            stream_body,
             media_type="text/event-stream",
             background=_global_state.tokenizer_manager.create_abort_task(obj),
         )

@@ -6722,14 +6722,34 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
     def test_external_encoder_handoff_allows_language_only_on_the_rust_server(self):
         with envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.override(True):
             self._resolve(["--language-only"])
+            self._resolve(["--language-only"], rust_server=False)
             self._resolve(
                 ["--language-only", "--encoder-transfer-backend", "zmq_to_scheduler"]
             )
+            self._resolve(["--language-only", "--encoder-transfer-backend", "mooncake"])
+            self._resolve(
+                [
+                    "--language-only",
+                    "--encoder-transfer-backend",
+                    "mooncake",
+                    "--dp-size",
+                    "2",
+                ]
+            )
+            self._resolve(
+                [
+                    "--language-only",
+                    "--encoder-transfer-backend",
+                    "mooncake",
+                    "--dp-size",
+                    "2",
+                ],
+                rust_server=False,
+            )
             for flags, rust, error in (
                 ([], True, "requires --language-only"),
-                (["--language-only"], False, "requires --language-only"),
+                ([], False, "requires --language-only"),
                 (["--language-only", "--pp-size", "2"], True, "PP=1"),
-                (["--language-only", "--dp-size", "2"], True, "one DP rank"),
                 (
                     [
                         "--language-only",
@@ -6737,7 +6757,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
                         "zmq_to_tokenizer",
                     ],
                     True,
-                    "zmq_to_scheduler",
+                    "zmq_to_scheduler or mooncake",
                 ),
                 (
                     ["--language-only", "--enable-adaptive-dispatch-to-encoder"],

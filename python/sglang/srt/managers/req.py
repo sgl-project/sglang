@@ -461,6 +461,7 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        encoder_handoff_items: Optional[List[Any]] = None,
         *,
         bidir_prefix_len: int = -1,
     ):
@@ -807,6 +808,10 @@ class Req(ReqDllmMixin):
         self.disagg_prefill_dp_rank: Optional[int] = disagg_prefill_dp_rank
         # Orchestrator KV hints, forwarded to the HiCache storage backends.
         self.kv_hints: Optional[KvHintsEnvelope] = kv_hints
+        # External encoder selective handoff items (None = not selective handoff;
+        # [] = all cached; non-empty = subset to pull via E->P RDMA/ZMQ).
+        self.encoder_handoff_items: Optional[List[Any]] = encoder_handoff_items
+        self.pending_mm_handoff: bool = False
 
         # the start index of the sent kv cache
         # We want to send it chunk by chunk for chunked prefill.

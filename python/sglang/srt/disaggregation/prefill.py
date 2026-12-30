@@ -1532,8 +1532,11 @@ class SchedulerDisaggregationPrefillMixin:
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
     def _should_retry_disagg_prefill_batch(self: Scheduler) -> bool:
-        """Return True to clear skip_batch_creation when a time-deferred batch becomes eligible."""
-        return False
+        """Return True to clear skip_batch_creation when a deferred batch becomes eligible."""
+        return (
+            self.mm_receiver is not None
+            and self.mm_receiver.consume_selective_ready_signal()
+        )
 
     def _yield_gil_if_needed(self: Scheduler) -> None:
         if self.dp_tp_group.world_size == 1:

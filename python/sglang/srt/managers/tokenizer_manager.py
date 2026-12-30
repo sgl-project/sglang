@@ -80,6 +80,11 @@ from sglang.srt.configs.nemotron_decision import (
     validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
+from sglang.srt.disaggregation.encoder.handoff import (
+    AbortHTTPException,
+    parse_encoder_handoff,
+    validate_handoff_items_against_mm_inputs,
+)
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
@@ -1317,6 +1322,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Encoder Disaggregation
         self.encoder_bootstrap_server = None
+        self.encoder_urls: List[str] = []
         self.mm_needs_remote_encoder = (
             get_disagg().language_only
             and is_encoderless_language_only_model(
@@ -2841,6 +2847,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     hidden_size=self.model_config.hidden_size,
                 )
 
+            encoder_handoff_items = None
+            if obj.encoder_handoff is not None:
+                if not envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+                    raise ValueError(
+                        "encoder_handoff requires SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1"
+                    )
+                if not get_disagg().language_only:
+                    raise ValueError("encoder_handoff requires --language-only")
+                allowed_urls = frozenset(
+                    url.rstrip("/") for url in get_disagg().encoder_urls
+                )
+                parsed_handoff = parse_encoder_handoff(
+                    obj.encoder_handoff,
+                    allowed_encoder_urls=allowed_urls,
+                    limits=get_mm().limit_mm_data_per_request,
+                )
+                if parsed_handoff.is_selective:
+                    validate_handoff_items_against_mm_inputs(
+                        parsed_handoff.items,
+                        mm_inputs.mm_items if mm_inputs is not None else None,
+                    )
+                    obj.need_wait_for_mm_inputs = False
+                    obj.num_items_assigned = None
+                    obj.encoder_urls = None
+                    encoder_handoff_items = list(parsed_handoff.items)
+                else:
+                    obj.need_wait_for_mm_inputs = True
+                    obj.num_items_assigned = parsed_handoff.num_items_assigned
+                    obj.encoder_urls = [parsed_handoff.encoder_url]
+
             tokenized_obj = self.tokenized_generate_req_type(
                 input_text=input_text,
                 input_ids=input_ids_arr,
@@ -2892,6 +2928,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                encoder_handoff_items=encoder_handoff_items,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -3836,8 +3873,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not is_stream:
             if status_code == HTTPStatus.BAD_REQUEST:
                 raise ValueError(finish_reason["message"])
-            raise fastapi.HTTPException(
-                status_code=status_code, detail=finish_reason["message"]
+            raise AbortHTTPException(
+                status_code=int(status_code),
+                detail=finish_reason["message"],
+                err_type=finish_reason.get("err_type"),
             )
         return out
 
@@ -6559,6 +6598,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ):
         """Handle EPD-disaggregation mode encoding request."""
+        if isinstance(obj, GenerateReqInput) and obj.encoder_handoff is not None:
+            return
         if isinstance(obj, GenerateReqInput) and obj.contains_mm_input():
             # dispatch to encoder by default
             should_dispatch = True

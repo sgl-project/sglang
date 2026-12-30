@@ -1424,12 +1424,13 @@ class TestRustServerExtension(CustomTestCase):
                 RustServer.launch(scheduler)
             extension.Server.assert_not_called()
 
-            disagg.encoder_transfer_backend = "zmq_to_scheduler"
-            instance = RustServer.launch(scheduler)
-            self.assertFalse(instance._multimodal_enabled)
-            self.assertEqual(instance._allowed_encoder_urls, {"http://e1:30000"})
-            instance.server.start_mm_workers.assert_not_called()
-            resolve_mm.assert_not_called()
+            for backend in ("zmq_to_scheduler", "mooncake"):
+                disagg.encoder_transfer_backend = backend
+                instance = RustServer.launch(scheduler)
+                self.assertFalse(instance._multimodal_enabled)
+                self.assertEqual(instance._allowed_encoder_urls, {"http://e1:30000"})
+                instance.server.start_mm_workers.assert_not_called()
+                resolve_mm.assert_not_called()
 
     def test_encoder_handoff_selects_the_receivers_encoder(self):
         from sglang.srt.multimodal.modality import Modality
@@ -1481,6 +1482,44 @@ class TestRustServerExtension(CustomTestCase):
                 attach({**handoff, **change}, limits)
         with self.assertRaises(server_module.msgspec.ValidationError):
             attach({**handoff, "extra": 1})
+
+        # Selective per-item format (empty = all cached; subset = multi-encoder)
+        server._allowed_encoder_urls = frozenset({"http://e1:30000", "http://e2:30000"})
+        obj_empty = attach({"items": []})
+        self.assertIs(obj_empty.need_wait_for_mm_inputs, False)
+        self.assertEqual(obj_empty.encoder_handoff_items, [])
+
+        obj_selective = attach(
+            {
+                "items": [
+                    {
+                        "item_index": 2,
+                        "encoder_url": "http://e2:30000/",
+                        "req_id": "enc_2",
+                        "part_idx": 0,
+                        "modality": "IMAGE",
+                    },
+                    {
+                        "item_index": 0,
+                        "encoder_url": "http://e1:30000",
+                        "req_id": "enc_0",
+                        "part_idx": 1,
+                        "modality": "image",
+                    },
+                ]
+            }
+        )
+        self.assertIs(obj_selective.need_wait_for_mm_inputs, False)
+        self.assertEqual(
+            [
+                (it.item_index, it.encoder_url, it.req_id, it.part_idx)
+                for it in obj_selective.encoder_handoff_items
+            ],
+            [
+                (0, "http://e1:30000", "enc_0", 1),
+                (2, "http://e2:30000", "enc_2", 0),
+            ],
+        )
 
         server._external_encoder = False
         with self.assertRaisesRegex(ValueError, "EXTERNAL_ENCODER_HANDOFF"):

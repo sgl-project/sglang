@@ -228,17 +228,17 @@ def rust_server_refusal(offending: List[str], separator: str = ", ") -> ValueErr
 
 
 def _validate_external_encoder_handoff(cfg: Any) -> None:
-    if not cfg.language_only or not envs.SGLANG_RUST_SERVER.get():
+    if not cfg.language_only:
         raise ValueError(
-            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only and "
-            "SGLANG_RUST_SERVER=1."
+            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only."
         )
-    if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
-        raise ValueError("External encoder handoff requires PP=1 and one DP rank.")
-    if cfg.encoder_transfer_backend not in ("auto", "zmq_to_scheduler"):
+    if cfg.pp_size != 1:
+        raise ValueError("External encoder handoff requires PP=1.")
+    if cfg.encoder_transfer_backend not in ("auto", "zmq_to_scheduler", "mooncake"):
         raise ValueError(
             "External encoder handoff requires --encoder-transfer-backend "
-            f"zmq_to_scheduler, got {cfg.encoder_transfer_backend}."
+            "zmq_to_scheduler or mooncake, "
+            f"got {cfg.encoder_transfer_backend}."
         )
     if cfg.enable_adaptive_dispatch_to_encoder:
         raise ValueError(

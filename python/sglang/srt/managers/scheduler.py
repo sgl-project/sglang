@@ -116,6 +116,15 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
+from sglang.srt.disaggregation.encoder.handoff import (
+    MM_EMBEDDING_MISSING_CACHE_MISS,
+    find_missing_mm_item_indices,
+    format_mm_missing_cache_miss_message,
+    is_metadata_only_mm_item,
+    resolve_mm_replay_window,
+    select_handoff_items_to_fetch,
+    validate_handoff_items_against_mm_inputs,
+)
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
@@ -2063,6 +2072,10 @@ class Scheduler(
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
         # Init mm receiver for EPD disaggregation mode
+        self.mm_replay_window = resolve_mm_replay_window(
+            self.model_config.hf_config.model_type,
+            enable_encoder_swa_bounded_replay=get_exec().features.enable_encoder_swa_bounded_replay,
+        )
         if get_disagg().language_only and get_disagg().encoder_transfer_backend in [
             "zmq_to_scheduler",
             "mooncake",
@@ -4298,6 +4311,7 @@ class Scheduler(
                 token_indices_to_pool=recv_req.token_indices_to_pool,
                 decision_layout=recv_req.decision_layout,
                 filler_seed=recv_req.filler_seed,
+                encoder_handoff_items=recv_req.encoder_handoff_items,
             )
             req.tokenizer = self.tokenizer
 
@@ -4610,6 +4624,20 @@ class Scheduler(
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
+
+        if req.encoder_handoff_items is not None:
+            try:
+                validate_handoff_items_against_mm_inputs(
+                    req.encoder_handoff_items,
+                    (
+                        req.multimodal_inputs.mm_items
+                        if req.multimodal_inputs is not None
+                        else None
+                    ),
+                )
+            except ValueError as error:
+                self._reject_bad_request(req, str(error))
+                return
 
         if self._reject_over_mm_patch_budget(req):
             return
@@ -5057,6 +5085,8 @@ class Scheduler(
             if self._abort_on_queued_limit(req):
                 return
             self._prefetch_kvcache(req)
+            if not is_retracted and not self._init_selective_mm_handoff(req):
+                return
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
             elif not self.uocr_runtime.enqueue(
@@ -5067,6 +5097,8 @@ class Scheduler(
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
+            if not is_retracted and not self._init_selective_mm_handoff(req):
+                return
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
             )
@@ -5140,6 +5172,128 @@ class Scheduler(
                 message="Using priority is disabled for this server. Please send a new request without a priority.",
             )
             return False
+        return True
+
+    def _abort_request_with_status(
+        self,
+        req: Req,
+        *,
+        message: str,
+        status_code: HTTPStatus,
+        err_type: Optional[str] = None,
+    ) -> None:
+        reason = FINISH_ABORT(message, status_code=status_code, err_type=err_type)
+        self.request_retirer.abort(
+            req,
+            reason=reason,
+            finished_reason=reason.to_json(),
+        )
+        req.time_stats.trace_ctx.abort(abort_info={"reason": message})
+
+    def _abort_mm_missing_cache_miss(
+        self,
+        req: Req,
+        missing_item_indices: List[int],
+        *,
+        prefix_len: int,
+        seq_len: int,
+    ) -> None:
+        message = format_mm_missing_cache_miss_message(
+            missing_item_indices,
+            prefix_len=prefix_len,
+            replay_window=self.mm_replay_window,
+            seq_len=seq_len,
+        )
+        self._abort_request_with_status(
+            req,
+            message=message,
+            status_code=HTTPStatus.CONFLICT,
+            err_type=MM_EMBEDDING_MISSING_CACHE_MISS,
+        )
+
+    def abort_selective_mm_request(
+        self, req: Req, error_msg: str, error_code: Optional[int]
+    ) -> None:
+        if req.finished() or isinstance(req.to_finish, FINISH_ABORT):
+            return
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self.release_prefill_sender(req, abort_sender=True)
+        if error_code is None:
+            status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+        elif isinstance(error_code, HTTPStatus):
+            status_code = error_code
+        else:
+            status_code = HTTPStatus(int(error_code))
+        self._abort_request_with_status(
+            req,
+            message=error_msg,
+            status_code=status_code,
+        )
+
+    def _init_selective_mm_handoff(self, req: Req) -> bool:
+        """Start selective E->P receive overlapping KV prefetch, or fast-fail on L1 miss."""
+        if req.encoder_handoff_items is None:
+            return True
+        mm_items = (
+            req.multimodal_inputs.mm_items if req.multimodal_inputs is not None else []
+        )
+        seq_len = len(req.origin_input_ids)
+        has_async_prefetch = (
+            self.enable_hicache_storage
+            or self.enable_lmcache
+            or self.enable_unified_cache_external_linker
+        )
+        if not has_async_prefetch:
+            req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
+        matched_len = req.prefix_len + req.host_hit_length
+
+        if not has_async_prefetch and mm_items:
+            missing = find_missing_mm_item_indices(
+                mm_items,
+                prefix_len=matched_len,
+                replay_window=self.mm_replay_window,
+                seq_len=seq_len,
+                handoff_items=req.encoder_handoff_items,
+            )
+            if missing:
+                self._abort_mm_missing_cache_miss(
+                    req,
+                    missing,
+                    prefix_len=matched_len,
+                    seq_len=seq_len,
+                )
+                return False
+
+        items_to_fetch = select_handoff_items_to_fetch(
+            mm_items,
+            req.encoder_handoff_items,
+            prefix_len=matched_len,
+            replay_window=self.mm_replay_window,
+            seq_len=seq_len,
+        )
+        if not items_to_fetch:
+            return True
+        if self.mm_receiver is None:
+            self._abort_request_with_status(
+                req,
+                message=(
+                    "encoder_handoff requires --language-only with "
+                    "--encoder-transfer-backend zmq_to_scheduler or mooncake"
+                ),
+                status_code=HTTPStatus.BAD_REQUEST,
+                err_type="BadRequestError",
+            )
+            return False
+        if get_parallel().pp_rank == 0:
+            error_msg = self.mm_receiver.start_selective_receive(req, items_to_fetch)
+            if error_msg is not None:
+                self._abort_request_with_status(
+                    req,
+                    message=error_msg,
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    err_type="InternalServerError",
+                )
+                return False
         return True
 
     def _abort_unavailable(self, req: Req, *, message: str) -> None:
@@ -6126,6 +6280,7 @@ class Scheduler(
             )
         )
         uncovered_released_mm: Optional[List[Req]] = None
+        missing_mm_embeddings: Optional[List[tuple[Req, List[int], int]]] = None
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
@@ -6188,6 +6343,11 @@ class Scheduler(
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
 
+            if req.pending_mm_handoff:
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
+
             with scan.match(req) as scope:
                 if streaming_sessions_enabled:
                     mm_inputs = getattr(req, "multimodal_inputs", None)
@@ -6217,6 +6377,31 @@ class Scheduler(
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
+
+                if (
+                    self.disaggregation_mode != DisaggregationMode.DECODE
+                    and req.multimodal_inputs is not None
+                    and (
+                        req.encoder_handoff_items is not None
+                        or any(
+                            is_metadata_only_mm_item(item)
+                            for item in req.multimodal_inputs.mm_items
+                        )
+                    )
+                ):
+                    missing_indices = find_missing_mm_item_indices(
+                        req.multimodal_inputs.mm_items,
+                        prefix_len=req.prefix_len,
+                        replay_window=self.mm_replay_window,
+                        seq_len=len(req.origin_input_ids),
+                    )
+                    if missing_indices:
+                        if missing_mm_embeddings is None:
+                            missing_mm_embeddings = []
+                        missing_mm_embeddings.append(
+                            (req, missing_indices, req.prefix_len)
+                        )
+                        continue
 
                 outcome = adder.add_one_req(
                     req,
@@ -6274,6 +6459,17 @@ class Scheduler(
                         "prefix no longer covers historical media whose features "
                         "were released."
                     ),
+                )
+
+        if missing_mm_embeddings is not None:
+            for req, missing_indices, matched_prefix_len in missing_mm_embeddings:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self._abort_mm_missing_cache_miss(
+                    req,
+                    missing_indices,
+                    prefix_len=matched_prefix_len,
+                    seq_len=len(req.origin_input_ids),
                 )
 
     def _compatible_prefill_candidate(
