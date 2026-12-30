@@ -393,10 +393,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _filter_topk = False
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
-    sm_count: int | None = None
-    paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM
-    skip_rope: bool = False
-    rotary_emb = None
 
     def __init__(
         self,
@@ -481,6 +477,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 pp_size > 1 and not get_parallel().pp_group.is_last_rank
             )
         else:
+            self.sm_count = None
             self.logits_with_pp_recv = False
 
         self.wq_b = ReplicatedLinear(
@@ -2105,6 +2102,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )
                 return topk_result
 
+        attn_meta = getattr(metadata, "attn_metadata", None)
+        plan_ok = False
         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
         if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(
             forward_batch, q_fp8, block_tables, page_size, q_offset, B, next_n, dcp_size
@@ -2147,11 +2146,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 and num_units <= 1024
                 and get_platform().is_sm100
             )
-            max_units_backend = (
-                self.sm_count
-                if (uses_deepgemm and _is_cuda and not dcp_sm100_ok)
-                else None
-            )
+            sm_count = getattr(self, "sm_count", None)
+            max_units_backend = sm_count if (uses_deepgemm and _is_cuda and not dcp_sm100_ok) else None  # fmt: skip
             device_index = q_fp8.device.index or 0
 
             def _paged_budget_bytes() -> int:
@@ -2165,7 +2161,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     return min(b, MQA_LOGITS_CAPTURE_MAX_BYTES) if in_cap else b
                 return self._get_mqa_logits_budget_bytes(device_index)
 
-            attn_meta = getattr(metadata, "attn_metadata", None)
             plan_ok = (
                 getattr(attn_meta, "paged_mqa_chunk_resolved", False)
                 and getattr(attn_meta, "paged_mqa_is_flashinfer", False)
@@ -2230,7 +2225,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )  # fmt: skip
                 c2d = seqlens_32_2d[u0:u1] if use_dg_native else seqlens_32_2d[r0:r1]
                 cs = (
-                    resolve_paged_mqa_logits_metadata_fn()(c2d, blocksize, self.sm_count)
+                    resolve_paged_mqa_logits_metadata_fn()(c2d, blocksize, sm_count)
                     if (_is_cuda and ps is None)
                     else ps
                 )  # fmt: skip
@@ -2244,9 +2239,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if chunk_units is None:
                 logits = _compute_paged_logits_chunk(0, num_units, is_chunked=False)
 
-        chunk_plans = getattr(
-            getattr(metadata, "attn_metadata", None), "topk_v2_chunk_plans", None
-        )
+        raw_chunk_plans = getattr(attn_meta, "topk_v2_chunk_plans", None)
+        chunk_plans = raw_chunk_plans if plan_ok else None
 
         def _select_paged_topk_chunk(
             logits_chunk: torch.Tensor,
@@ -2256,26 +2250,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             chunk_idx: int = 0,
         ) -> torch.Tensor:
             if dcp_size > 1:
-                full_plan = getattr(metadata.attn_metadata, "topk_v2_plan", None)
+                full_plan = getattr(attn_meta, "topk_v2_plan", None)
                 cplan = (
                     (chunk_plans[chunk_idx] if chunk_plans is not None else None)
                     if is_chunked
                     else full_plan
                 )
                 ll, gl = seqlens_32_2d.view(-1)[r0:r1], seqlens_32.view(-1)[r0:r1]
-                if is_chunked and cplan is None and full_plan is not None:
+                if cplan is None and (full_plan is not None or raw_chunk_plans is not None):  # fmt: skip
                     from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 
                     cplan = plan_topk_v2(ll)
                 cbt = block_tables[r0:r1] if is_chunked else block_tables
-                dlen = metadata.attn_metadata.dcp_topk_length[r0:r1]
+                dlen = attn_meta.dcp_topk_length[r0:r1]
                 return dcp_local_topk(
                     logits_chunk[: r1 - r0], ll, gl, cbt,
                     self.index_topk, page_size, cplan, dlen,
                 )  # fmt: skip
-            lengths_chunk = seqlens_32[r0:r1] if is_chunked else seqlens_32
+            replan = not plan_ok and getattr(attn_meta, "topk_v2_plan", None) is None and raw_chunk_plans is not None  # fmt: skip
+            lengths_chunk = seqlens_32[r0:r1] if (is_chunked or replan) else seqlens_32
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk)
-            if is_chunked:
+            if is_chunked or replan:
                 cplan = chunk_plans[chunk_idx] if chunk_plans is not None else None
                 return metadata.topk_transform(
                     logits_chunk, self.index_topk, ke_offset=lengths_chunk,

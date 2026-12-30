@@ -781,14 +781,15 @@ def _build_paged_mqa_schedules_and_plans(
         not fi and is_cuda() and tv and nn >= 2 and ctx_2d is not None and ctx_2d.shape == (bs, nn)
     )  # fmt: skip
     u_rows, n_units = (nn, bs) if (dg_nat or (fi and tv and nn >= 2)) else (1, q_off)
-    dcp_ok = be.attn_dcp_size > 1 and u_rows <= 8 and n_units <= 1024 and get_platform().is_sm100  # fmt: skip
+    dcp = DeepseekSparseAttnBackend._effective_index_k_dcp(be)
+    dcp_ok = dcp > 1 and u_rows <= 8 and n_units <= 1024 and get_platform().is_sm100  # fmt: skip
     max_u = resolve_num_sms() if (dg and is_cuda() and not dcp_ok) else None
     dev = exp_lens.device.index or 0
 
     def _budget() -> int:
-        if in_graph or be.attn_dcp_size > 1:
+        if in_graph or dcp > 1:
             b = mqa_logits_static_budget_bytes(device_index=dev)
-            return min(b, MQA_LOGITS_CAPTURE_MAX_BYTES) if (in_graph and be.attn_dcp_size == 1) else b  # fmt: skip
+            return min(b, MQA_LOGITS_CAPTURE_MAX_BYTES) if in_graph else b  # fmt: skip
         c = getattr(be, "_mqa_logits_budget_bytes", None)
         if c is None:
             c = be._mqa_logits_budget_bytes = {}
@@ -1035,27 +1036,6 @@ class DeepseekSparseAttnBackend(
         DSAPagedMQALogitsBackend.DEEPGEMM
     )
     _paged_mqa_num_heads: int | None = None
-    _is_draft_worker: bool = False
-    _skip_prefill: bool = False
-    _verify_mask: Optional[VerifyMask] = None
-    speculative_num_draft_tokens: int = 0
-    physical_page_size: int = 1
-    real_page_span: int = 1
-    dsa_index_kpool: int = 1
-    dsa_index_topk: int | None = None
-    dsa_topk_backend: DSATopKBackend = DSATopKBackend.TORCH
-    use_fused_topk: bool = False
-    dsa_drop_wide_page_table: bool = False
-    hisparse_coordinator = None
-    dsa_shards_index_k: bool = False
-    attn_dcp_size: int = 1
-    attn_dcp_rank: int = 0
-    attn_dp_size: int = 1
-    device_capability: tuple[int, int] = (0, 0)
-    max_kv_len: int = 0
-    device: torch.device | str = "cpu"
-    _trtllm_fused_q: bool = False
-    _flashmla_kv_pad_q_in_place: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -1224,16 +1204,6 @@ class DeepseekSparseAttnBackend(
             or not callable(getattr(model, "modules", None))
             or any(isinstance(m, (Indexer, IndexerKPool)) for m in model.modules())
         )
-        use_fp4_idx = get_exec().kernel.enable_fp4_indexer or getattr(
-            hf_config, "use_fp4_indexer", False
-        )
-        self._paged_mqa_logits_backend = (
-            DSAPagedMQALogitsBackend.DEEPGEMM
-            if use_fp4_idx
-            else DSAPagedMQALogitsBackend.resolve(
-                get_exec().kernel.dsa_paged_mqa_logits_backend
-            )
-        )
         self._paged_mqa_num_heads: int | None = None
         if model is not None and callable(getattr(model, "modules", None)):
             first_indexer = next(
@@ -1242,6 +1212,9 @@ class DeepseekSparseAttnBackend(
             if first_indexer is not None:
                 self._paged_mqa_num_heads = first_indexer.n_heads
                 self._paged_mqa_logits_backend = first_indexer.paged_mqa_logits_backend
+        if self._paged_mqa_num_heads is None:
+            fp4 = not _is_hip and (get_exec().kernel.enable_fp4_indexer or getattr(self.token_to_kv_pool, "use_fp4_indexer", False))  # fmt: skip
+            self._paged_mqa_logits_backend = DSAPagedMQALogitsBackend.DEEPGEMM if fp4 else DSAPagedMQALogitsBackend.resolve(get_exec().kernel.dsa_paged_mqa_logits_backend)  # fmt: skip
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         self._trtllm_fused_q = (
             _is_cuda
@@ -1771,12 +1744,15 @@ class DeepseekSparseAttnBackend(
             ctx_lens.dtype
         )
 
+    def _effective_index_k_dcp(self) -> int:
+        return self.attn_dcp_size if getattr(self, "dsa_shards_index_k", False) else 1
+
     def _uses_flashinfer_paged_mqa_logits(self, forward_mode: ForwardMode) -> bool:
         return (
             self._uses_paged_mqa_indexer
             and self._paged_mqa_logits_backend.is_flashinfer()
             and not forward_mode.is_draft_extend_v2()
-            and self.attn_dcp_size == 1
+            and self._effective_index_k_dcp() == 1
         )
 
     def _compute_flashinfer_paged_mqa_schedule(
@@ -2705,7 +2681,7 @@ class DeepseekSparseAttnBackend(
             and self.hisparse_coordinator is None
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
-            and self.use_fused_topk
+            and getattr(self, "use_fused_topk", False)
             and self.dsa_topk_backend.should_use_topk_v2()
             and self.dsa_index_topk is not None
             and 0 < self.dsa_index_topk <= 2048
@@ -6081,7 +6057,7 @@ class DeepseekSparseAttnBackend(
     def _is_sm90_cp_interleave(self, forward_batch: ForwardBatch) -> bool:
         return (
             get_platform().is_cuda
-            and self.device_capability == (9, 0)
+            and getattr(self, "device_capability", None) == (9, 0)
             and can_dsa_prefill_cp_interleave(forward_batch)
         )
 
