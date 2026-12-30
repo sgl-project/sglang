@@ -60,7 +60,7 @@ def _copy_kda_conv_tile(
     if (step >= 0) & (step < NUM_STEPS) & (slot >= 0) & (slot < NUM_SLOTS):
         dst_tile = dst + slot * stride_slot
         src_tile = src + step * stride_step
-        # Each of 16 programs owns 1152 contiguous elements in a [3, 6144] row.
+        # Each head owns 1152 contiguous elements of a [3, 384 * HV] row.
         first = tl.arange(0, 1024)
         tail = 1024 + tl.arange(0, 128)
         tl.store(dst_tile + first, tl.load(src_tile + first))
@@ -131,7 +131,7 @@ def kda_replayssm_exact_fold_kernel(
     i_layer = (i_hvl // HV).to(tl.int64)
     i_hv = i_hvl % HV
     if CONV_STEPS > 0:
-        tl.static_assert(HV == 16)
+        tl.static_assert((HV == 16) or (HV == 8) or (HV == 4))
         # One extra CTA per head. Conv rollback uses positional scratch row 0,
         # independent of both the request ring and the SSM fold's early exits.
         if i_v == tl.cdiv(V, BV):
@@ -475,7 +475,7 @@ def commit_kda_replayssm_spec_all_layers(
     )
 
 
-def _tp4_conv_commit(
+def _glm_conv_commit(
     state, slots, last_steps, track_slots, track_steps, src_indices_raw
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Dense single-request KDA scratch. Preserve the optional CUDA fold."""
@@ -490,17 +490,21 @@ def _tp4_conv_commit(
     ):
         return None
     h = state.temporal
+    if h.ndim != 5 or h.shape[2] not in (16, 8, 4):
+        return None
+    heads = h.shape[2]
+    channels = heads * 3 * 128  # Q, K and V per local head.
     dst, src = state.conv[0], state.intermediate_conv_window[0]
     if not (
         h.is_cuda
         and h.dtype == torch.float32
-        and h.shape[2:] == (16, 128, 128)
-        and state.replayssm_rawk.shape[2] == 16
+        and h.shape[3:] == (128, 128)
+        and state.replayssm_rawk.shape[2] == heads
         and src.device == dst.device == h.device
         and src.dtype == dst.dtype == torch.bfloat16
         and src.shape[0] == dst.shape[0] == h.shape[0]
-        and src.shape[3:] == dst.shape[2:] == (3, 6144)
-        and src.stride()[-2:] == dst.stride()[-2:] == (6144, 1)
+        and src.shape[3:] == dst.shape[2:] == (3, channels)
+        and src.stride()[-2:] == dst.stride()[-2:] == (channels, 1)
         and src.shape[1] > 0
         and src.shape[2] > 0
         and torch.cuda.get_device_capability(h.device) == (10, 3)
@@ -575,7 +579,7 @@ def commit_kda_replayssm_after_verify(
                 check_freed_slots=True,
             )
     else:
-        conv_commit = _tp4_conv_commit(
+        conv_commit = _glm_conv_commit(
             spec_state,
             state_batch_indices,
             last_correct_step_indices,

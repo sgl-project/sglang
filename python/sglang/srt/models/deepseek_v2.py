@@ -1028,6 +1028,15 @@ class DeepseekV2MoE(nn.Module):
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
+            if (
+                self.tp_size == 8
+                and not self.is_nextn
+                and not _shared_expert_use_tp1
+                and config.hidden_size == 4096
+                and intermediate_size == 2048
+                and os.environ.get("SGLANG_OPT_GLM_TP8_SHARED_M6_ADAPTIVE") == "1"
+            ):
+                self.shared_experts.down_proj._glm_tp8_shared_down = True
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.
@@ -1142,10 +1151,16 @@ class DeepseekV2MoE(nn.Module):
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
-        self._nextn_bf16_tp4 = (
+        self._nextn_bf16_enabled = (
             is_nextn
-            and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get()
-            and self._prepare_nextn_bf16_tp4()
+            and (
+                (self.tp_size == 4 and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get())
+                or (
+                    self.tp_size in (8, 16)
+                    and os.environ.get("SGLANG_OPT_NEXTN_BF16_MOE_WIDE") == "1"
+                )
+            )
+            and self._prepare_nextn_bf16()
         )
 
         if get_moe_runner_backend().is_gluon():
@@ -1161,7 +1176,7 @@ class DeepseekV2MoE(nn.Module):
 
             bind_gluon_moe_backend(self, GlmMxfp4GluonMoeBackend())
 
-    def _prepare_nextn_bf16_tp4(self) -> bool:
+    def _prepare_nextn_bf16(self) -> bool:
         from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
         c = self.config
@@ -1170,7 +1185,7 @@ class DeepseekV2MoE(nn.Module):
             _is_cuda
             and torch.cuda.get_device_capability() == (10, 3)
             and getattr(c, "model_type", None) == "glm5_next_text"
-            and self.tp_size == 4
+            and self.tp_size in (4, 8, 16)
             and self.moe_ep_size == 1
             and not self.reduce_results
             and not self._enable_a2a_moe
@@ -1202,13 +1217,13 @@ class DeepseekV2MoE(nn.Module):
             and not get_exec().moe.ep_num_redundant_experts
             and get_exec().moe.ep_dispatch_algorithm not in ("fake", "lp")
         ):
-            logger.warning("NextN BF16 TP4 fusion unavailable for this configuration")
+            logger.warning("NextN BF16 TP%d fusion unavailable for this configuration", self.tp_size)
             return False
 
         from sglang.kernels.ops.moe.nextn_bf16 import prepare_nextn_bf16
 
-        prepare_nextn_bf16()
-        logger.info("Prepared GLM-5.3-Flash TP4 BF16 single-row draft MoE")
+        prepare_nextn_bf16(2048 // self.tp_size)
+        logger.info("Prepared GLM-5.3-Flash TP%d BF16 single-row draft MoE", self.tp_size)
         return True
 
     def _nextn_bf16_forward(self, x, allocator):
@@ -1222,12 +1237,18 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj.weight,
             self.shared_experts.down_proj.weight,
         )
-        shapes = ((288, 64, 1024, 64), (288, 8, 4096, 64), (1024, 4096), (4096, 512))
+        width = 2048 // self.tp_size
+        shapes = (
+            (288, 64, 2 * width, 64),
+            (288, width // 64, 4096, 64),
+            (2 * width, 4096),
+            (4096, width),
+        )
         if any(
             w.shape != shape or w.dtype != torch.bfloat16 or not w.is_contiguous()
             for w, shape in zip(weights, shapes)
         ):
-            logger.warning_once("NextN BF16 TP4 fusion skipped for weight layout")
+            logger.warning_once("NextN BF16 TP%d fusion skipped for weight layout", self.tp_size)
             return None
         logits = self.gate(x, allocator)
         op = NextNBf16MoE(
@@ -1239,7 +1260,7 @@ class DeepseekV2MoE(nn.Module):
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
         )
-        logger.info_once("Running NextN TP4 BF16 MoE with deferred terminal reduction")
+        logger.info_once("Running NextN TP%d BF16 MoE with deferred terminal reduction", self.tp_size)
         rows, weights, indices, shared = op(x, logits)
         raw = FlashInferTrtllmDeferredFinalizeOutput(
             gemm2_out=rows,
@@ -1317,7 +1338,7 @@ class DeepseekV2MoE(nn.Module):
             )
 
         if (
-            self._nextn_bf16_tp4
+            self._nextn_bf16_enabled
             and not (skip_shared_experts or return_moe_output or leave_output_sum)
             and isinstance(hidden_states, torch.Tensor)
             and hidden_states.shape == (1, 4096)
@@ -2976,6 +2997,22 @@ class DeepseekV2AttentionMLA(
         if self._use_min_latency_fused_a_gemm and not prefer_bf16_splitk_over_fused_a(
             x=hidden_states, weight=self.fused_qkv_a_proj_with_mqa.weight
         ):
+            state = getattr(self, "_qa6_state", None)
+            if (
+                state is not None
+                and state[1]
+                and forward_batch.forward_mode.is_target_verify()
+                and isinstance(hidden_states, torch.Tensor)
+                and hidden_states.shape == (6, 4096)
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and hidden_states.device == state[2].device
+                and hidden_states.data_ptr() % 16 == 0
+                and self.fused_qkv_a_proj_with_mqa.weight.data_ptr() == state[0]
+                and not getattr(self.fused_qkv_a_proj_with_mqa, "set_lora", False)
+            ):
+                from sglang.srt.models.deepseek_common import qa6
+                return qa6.raw_tma(hidden_states, state[2], state[1])
             return linear_with_fused_a_gemm(
                 self.fused_qkv_a_proj_with_mqa,
                 hidden_states,

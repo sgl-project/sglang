@@ -803,6 +803,79 @@ def _bf16_low_m_autotune(
     return output.view(*x.shape[:-1], weight.shape[0]) if taken else None
 
 
+def _glm_tp8_shared_down(layer, x, bias, out=None):
+    """Change only the output tile of a tuned shared projection during graph capture."""
+    if (
+        not _use_glm_tp4_tactics
+        or _mm_bf16 is None
+        or not getattr(layer, "_glm_tp8_shared_down", False)
+        or bias is not None
+        or torch.compiler.is_compiling()
+        or x.ndim != 2
+        or x.shape != (6, 256)
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+    ):
+        return None
+    weight = layer.weight
+    if (
+        weight.shape != (4096, 256)
+        or weight.device != x.device
+        or weight.dtype != torch.bfloat16
+        or weight.requires_grad
+        or not weight.is_contiguous()
+        or (out is not None and (
+            out.shape != (6, 4096)
+            or out.device != x.device
+            or out.dtype != torch.bfloat16
+            or not out.is_contiguous()
+        ))
+    ):
+        return None
+    if _flashinfer_autotuner.is_tuning_mode:
+        layer._glm_tp8_down_choice = None
+        return None
+    if not get_is_capture_mode() or is_in_prefill_graph_scope():
+        return None
+
+    def run(inp, result, k):
+        tactic = _warp_splitk_tactic(32, 8, k, 256 // k, 2)
+        _run_warp_splitk_dense(inp, weight.T, result, True, tactic, None)
+        return result
+
+    k = getattr(layer, "_glm_tp8_down_choice", None)
+    if k is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        # Warmup rows can be all zero. Exercise the same weight on three
+        # nonconstant inputs as well. Do not consume any sampling RNG.
+        index = torch.arange(6 * 256, device=x.device, dtype=torch.float32).view(6, 256)
+        inputs = [x]
+        for scale in (0.037, 0.593, 2.137):
+            inputs.append(torch.sin(index * scale).to(torch.bfloat16))
+        possible = []
+        for inp in inputs:
+            ref = _mm_bf16(inp, weight.T, None, pdl=True, out=None, backend="cute-dsl")
+            finite = torch.isfinite(ref).all()
+            trials = []
+            for tile in (128, 256):
+                candidate = run(inp, torch.empty_like(ref), tile)
+                trials.append(finite & (candidate.view(torch.int16) == ref.view(torch.int16)).all())
+            possible.append(torch.stack(trials))
+        # A single synchronization during eager warmup only. If both
+        # groupings agree, the probe has not distinguished their K order.
+        a, b = torch.stack(possible).all(dim=0).tolist()
+        k = (128 if a else 256) if a != b else 0
+        layer._glm_tp8_down_choice = k
+        logger.info("TP8 shared BF16 down M6 output tile 32, K tile %d (0 keeps tuned)", k)
+    if not k:
+        return None
+    if out is None:
+        out = x.new_empty((6, 4096))
+    return run(x, out, k)
+
+
 def _glm_tp4_splitk(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1366,6 +1439,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 # opaque op resolves it at runtime with concrete shapes,
                 # keeping the per-shape kernel choice.
                 return bf16_gemm_dispatch(x, layer.weight, bias)
+            if getattr(layer, "_glm_tp8_shared_down", False):
+                result = _glm_tp8_shared_down(layer, x, bias)
+                if result is not None:
+                    return result
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
 
         # SM12x auto path; hopper_bf16_gemv is the opt-in gemv backend's 1-row kernel.
@@ -1404,6 +1481,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if getattr(layer, "_glm_tp8_shared_down", False):
+            result = _glm_tp8_shared_down(layer, x, bias, output)
+            if result is not None:
+                return result
         if (
             _use_glm_tp4_tactics
             and x.ndim == 2

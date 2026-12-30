@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Optional
 
@@ -9,6 +11,45 @@ if TYPE_CHECKING:
     import torch
 
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+_PAD_SEED = os.environ.get("SGLANG_OPT_DSA_PAD_MTP_SEED") == "1"
+_logged_pad_seed = False
+
+
+def _pad_mtp_seed(seed, batch, dsa):
+    """Prepare the current round's GLM-5.3-Flash draft seed once, before Q/KV.
+
+    The seed is a borrowed buffer. Attach the no-RoPE table only to a view
+    scoped to this call of mtp_iteration. The captured pad operation reads
+    the live seed on every replay. Replacing the seed drops this association.
+    """
+    import torch
+
+    if not (
+        dsa._DSA_NOPE_PT_FUSED
+        and batch.forward_mode.is_decode()
+        and seed.is_cuda
+        and seed.dtype == torch.int32
+        and seed.ndim == 2
+        and seed.size(1) == 2051  # 2048 pooled tokens and up to 3 tail slots
+        and 1 <= seed.size(0) <= 8
+        and seed.stride(1) == 1
+        and getattr(seed, "_h26_pt", None) is None
+    ):
+        return seed
+
+    view = seed.view_as(seed)
+    view._h26_pt = dsa.pad_trtllm_nope_sparse_page_table(
+        view, dsa._padded_sparse_top_k(view.size(1))
+    )
+    global _logged_pad_seed
+    if not _logged_pad_seed:
+        logging.getLogger(__name__).info(
+            "Prepared one padded DSA seed table per MTP round, rows=%d", view.size(0)
+        )
+        _logged_pad_seed = True
+    return view
 
 
 class IndexTopKShareState:
@@ -89,6 +130,10 @@ class IndexTopKShareState:
         # H124: the round scope of the padded top-k table reuse (no-op unless SGLANG_OPT_DSA_DRAFT_PAD_PAGE_TABLE_REUSE=1).
         _dsa.h124_pad_round(object() if _dsa._H124_PAD_REUSE else None)
         try:
+            if _PAD_SEED and spec_info.dsa_topk_indices is not None:
+                spec_info.dsa_topk_indices = _pad_mtp_seed(
+                    spec_info.dsa_topk_indices, forward_batch, _dsa
+                )
             yield cls.from_mtp_carry(forward_batch)
         finally:
             _dsa.h124_pad_round(None)

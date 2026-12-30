@@ -38,6 +38,8 @@ try:
 except ValueError:
     pass
 _MAX_BLOCKS = 32
+_tp8_verify = __import__("os").environ.get("SGLANG_OPT_TP8_VERIFY_GATHER_BLOCKS", "")
+_TP8_VERIFY_BLOCKS = int(_tp8_verify) if _tp8_verify in ("8", "12", "16", "24") else 0
 
 
 # ------------------------------------------------------------------------------
@@ -547,6 +549,8 @@ def all_gather_inner(
     tp_hidden_dim: int,
     skip_entry_sync: bool = False,
     safe: bool = True,
+    *,
+    tp8_verify: bool = False,
 ) -> torch.Tensor:
     """Gather ``[T, H/TP]`` shards into ``[T, H]`` along the hidden dim.
 
@@ -584,7 +588,11 @@ def all_gather_inner(
     num_blocks, block_size, num_warps, numel_per_thread = _launch_config(
         total_tokens * local_hidden
     )
-    if state.push_epoch is not None and skip_entry_sync:
+    if tp8_verify and _TP8_VERIFY_BLOCKS:
+        num_blocks = _TP8_VERIFY_BLOCKS
+    if state.push_epoch is not None and skip_entry_sync and (
+        not _TP8_VERIFY_BLOCKS or tp8_verify
+    ):
         _h145_all_gather_push_kernel[(_H145_AGP_BLOCKS, 1, 1)](
             input_ptr=hidden_states,
             multicast_ptr=symm_mem_hdl.multicast_ptr,
@@ -723,7 +731,9 @@ class MultimemAllGatherer:
                 )
                 self._state = None
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self, x: torch.Tensor, *, target_verify: bool = False
+    ) -> torch.Tensor:
         state = self._state
         if state is self._UNINIT:
             state = self._build(x)
@@ -745,6 +755,14 @@ class MultimemAllGatherer:
                 tp_hidden_dim=x.shape[-1] * state.world_size,
                 skip_entry_sync=self._skip_entry_sync,
                 safe=False,
+                tp8_verify=bool(
+                    _TP8_VERIFY_BLOCKS
+                    and target_verify
+                    and self._skip_entry_sync
+                    and state.world_size == 8
+                    and x.shape == (6, 19360)
+                    and state.hidden_dim == 154880
+                ),
             )
         # Lazy import avoids a module-load dependency on the distributed facade.
         from sglang.srt.distributed import tensor_model_parallel_all_gather

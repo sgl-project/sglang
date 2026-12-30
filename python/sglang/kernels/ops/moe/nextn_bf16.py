@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 single-token BF16 NextN MoE. Emit deferred rows for the TP4 fused all-reduce."""
+"""SM103 single-token BF16 NextN MoE. Emit deferred rows for fused all-reduce."""
 
 from __future__ import annotations
+
+import os
 
 import torch
 
@@ -9,7 +11,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 
 
 @cache_once
-def _verify_layout() -> None:
+def _verify_layout(width: int) -> None:
     """Check the installed FlashInfer packing on CPU before relying on its row order."""
     from flashinfer.fused_moe.core import (
         _maybe_get_cached_w3_w1_permute_indices,
@@ -17,32 +19,40 @@ def _verify_layout() -> None:
     )
 
     with torch.device("cpu"):
-        gu = torch.empty((1024, 8192), dtype=torch.uint8)
-        down = torch.empty((4096, 1024), dtype=torch.uint8)
+        gu = torch.empty((2 * width, 8192), dtype=torch.uint8)
+        down = torch.empty((4096, 2 * width), dtype=torch.uint8)
         p13 = _maybe_get_cached_w3_w1_permute_indices(
             {}, gu, 128, is_gated_act_gemm=True
         )
         p2 = get_w2_permute_indices_with_cache({}, down, 128)
         row = torch.arange(4096)
         dst = (row & ~31) + (row & 3) * 8 + ((row & 31) >> 2)
-        interleaved = (row[:1024] >> 1) + (row[:1024] & 1) * 512
+        first = row[: 2 * width]
+        interleaved = (first >> 1) + (first & 1) * width
         if not (
-            torch.equal(p13[dst[:1024]], interleaved) and torch.equal(p2[dst], row)
+            torch.equal(p13[dst[: 2 * width]], interleaved) and torch.equal(p2[dst], row)
         ):
             raise RuntimeError("Unsupported FlashInfer BF16 MoE weight permutation")
 
 
 @cache_once
-def prepare_nextn_bf16():
-    _verify_layout()
+def prepare_nextn_bf16(width=512):
+    if width not in (512, 256, 128):
+        raise ValueError("Expected a GLM-5.3-Flash TP4, TP8 or TP16 BF16 expert shard")
+    _verify_layout(width)
+    flags = ["--use_fast_math"]
+    if width != 512 or os.environ.get("SGLANG_OPT_NEXTN_TP4_M1_SCHEDULE") == "1":
+        flags.append("-DSGL_NEXTN_TP4_M1_SCHEDULE")
+    if width != 512:
+        flags.append(f"-DSGL_NEXTN_BF16_INTERMEDIATE={width}")
     return load_jit(
-        "nextn_bf16_deferred",
+        "nextn_bf16_deferred" if width == 512 else f"nextn_bf16_deferred_i{width}",
         cuda_files=["moe/nextn_bf16.cuh"],
         cuda_wrappers=[
             ("route", "NextNBf16Kernel::route"),
             ("run", "NextNBf16Kernel::run"),
         ],
-        extra_cuda_cflags=["--use_fast_math"],
+        extra_cuda_cflags=flags,
         cuda_arch_policy="specific",
     )
 
@@ -55,7 +65,8 @@ class NextNBf16MoE:
     """
 
     def __init__(self, w13, w2, shared_w13, shared_w2, bias, scale):
-        self.module = prepare_nextn_bf16()
+        self.width = shared_w2.shape[1]
+        self.module = prepare_nextn_bf16(self.width)
         self.weights = w13, w2, shared_w13, shared_w2
         self.bias = bias
         self.scale = float(scale)
@@ -69,7 +80,7 @@ class NextNBf16MoE:
     def __call__(self, x, logits):
         ids = logits.new_empty((2, 8), dtype=torch.int32)
         weights = logits.new_empty((1, 8))
-        act = x.new_empty((9, 512))
+        act = x.new_empty((9, self.width))
         out = x.new_empty((9, 4096))
         self.module.run(
             x,

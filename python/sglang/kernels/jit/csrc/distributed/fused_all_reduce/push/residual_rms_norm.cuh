@@ -5,8 +5,17 @@
 
 #include "launch.cuh"
 #include <cstdint>
+#include <cstdlib>
 
 namespace sglang::host::distributed::push {
+
+// Small draft rows can use the push plane's existing symmetric multicast mapping.
+// Keep the same slot, local rank-ordered poll, BF16 rounding and epoch advancement.
+inline bool use_nextn_mcast(const CommunicatorRef& comm, const TensorView& residual) {
+  if (residual.size(0) != 1 || comm.get()->get_push_obj().mc_workspace == nullptr) return false;
+  const char* opt = std::getenv("SGLANG_OPT_NEXTN_H86_MULTICAST");
+  return opt && opt[0] == '1' && opt[1] == 0;
+}
 
 // The partial is the `partial` tensor.
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
@@ -24,6 +33,12 @@ void all_reduce_residual_norm(
   CallShape shape;
   const auto pro = Pro::make_params(shape, partial, kHiddenSize);
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps);
+  if constexpr (!kTwoShot && (kWorldSize == 8 || kWorldSize == 16) && kHiddenSize == 4096) {
+    if (use_nextn_mcast(comm, residual)) {
+      Launcher::template launch<ONE_WAVE | MULTICAST, Pro, Epi>(comm, shape, pro, epi);
+      return;
+    }
+  }
   Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
 }
 
@@ -51,6 +66,13 @@ void moe_finalize_all_reduce_residual_norm(
   using Epi = ResidualRMSNorm<kHiddenSize>;
   CallShape shape;
   const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps);
+  if constexpr (!kTwoShot && (kWorldSize == 8 || kWorldSize == 16) && kHiddenSize == 4096) {
+    if (use_nextn_mcast(comm, residual)) {
+      launch_finalize<Launcher, ONE_WAVE | MULTICAST, kHiddenSize, kTopK, WeightT, Epi>(
+          comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi);
+      return;
+    }
+  }
   launch_finalize<Launcher, ONE_WAVE, kHiddenSize, kTopK, WeightT, Epi>(
       comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi);
 }

@@ -175,6 +175,19 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
                 pf[2 * i], pf[2 * i + 1] = t.data_ptr(), t.numel() * t.element_size()
     core_flags = FLAGS
     if (
+        _TP8_DIRECT_R6 and nh == 8 and rows == 6 and tok == 256 and splits == 9
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
+    ):
+        core_flags |= 4194304
+        if "direct-r6" not in _PACKED_LOGGED:
+            _PACKED_LOGGED.add("direct-r6")
+            logger.info("H67 TP8 direct gather rows=6 splits=9 tokens=256")
+    if (
+        _TP8_PACKED_MUV and nh == 8 and rows == 1 and tok == 128 and splits == 17
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
+    ):
+        core_flags |= 4194304
+    if (
         _DIRECT and FLAGS == 609 and rows in (1, 6) and splits == 17 and nh == 16
         and tok == 128 and WARPS == 8 and torch.cuda.get_device_capability(q.device) == (10, 3)
     ):
@@ -220,7 +233,36 @@ def forward(q, kv_cache, page_table, lens, bmm1_scale, bmm2_scale=1.0):
     return out
 
 
-def consume(attn_output, w_vc, out):
+_PACKED_MUV = (
+    os.environ.get("SGLANG_OPT_DSA_TP4_PACKED_MUV", "0") == "1"
+    and MUV_VS == 64 and FLAGS == 609
+)
+_TP8_PACKED_MUV = (
+    os.environ.get("SGLANG_OPT_DSA_TP8_PACKED_MUV", "0") == "1"
+    and FLAGS == 609 and MUV_VS == 64 and WARPS == 8
+)
+_TP8_DIRECT_R6 = _TP8_PACKED_MUV and os.environ.get("SGLANG_OPT_DSA_TP8_DIRECT_R6", "0") == "1"
+_PACKED_LOGGED = set()
+
+
+def pack_muv_weight(w):
+    """One extra 256 KiB per local head, built before graph capture."""
+    if (
+        not w.is_cuda or w.dtype != torch.bfloat16
+        or len(w.shape) != 3 or w.shape[1:] != (512, 256)
+        or not ((_PACKED_MUV and w.shape[0] == 16) or (_TP8_PACKED_MUV and w.shape[0] == 8))
+        or w.stride() != (131072, 1, 512)
+        or torch.cuda.get_device_capability(w.device) != (10, 3)
+    ):
+        return None
+    return (
+        w.detach().transpose(1, 2).view(w.shape[0], 32, 8, 16, 4, 4, 2)
+        .permute(0, 1, 3, 2, 5, 4, 6).contiguous()
+        .view(w.shape[0], 256, 512).transpose(1, 2)
+    )
+
+
+def consume(attn_output, w_vc, out, packed_w_vc=None):
     """In project_mla_values: if the backend deferred the merge of ``attn_output``, run merge + W_UV into ``out``
     [rows, 16*256] BF16 and return True."""
     pend = _PENDING[0]
@@ -251,7 +293,35 @@ def consume(attn_output, w_vc, out):
             and torch.cuda.get_device_capability(out.device) == (10, 3)
         ):
             flags |= 32768 if warp_merge else (_MUV_ROWS - 1) * 8192
-        _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, flags, MUV_VS)
+        if (
+            _PACKED_MUV and packed_w_vc is not None and rows in (1, 6) and splits == 17
+            and packed_w_vc.device == w_vc.device == out.device
+            and w_vc.dtype == packed_w_vc.dtype == torch.bfloat16
+            and w_vc.shape == packed_w_vc.shape == (16, 512, 256)
+            and w_vc.stride() == packed_w_vc.stride() == (131072, 1, 512)
+            and torch.cuda.get_device_capability(out.device) == (10, 3)
+        ):
+            flags = FLAGS | 2097152
+            w_vc = packed_w_vc
+            if rows not in _PACKED_LOGGED:
+                _PACKED_LOGGED.add(rows)
+                logger.info("H67 TP4 packed MUV active at %d row(s)", rows)
+        vs = MUV_VS
+        if (
+            _TP8_PACKED_MUV and packed_w_vc is not None
+            and ((rows == 1 and splits == 17) or (rows == 6 and splits == 9))
+            and w_vc.shape == packed_w_vc.shape == (8, 512, 256)
+            and packed_w_vc.device == w_vc.device == out.device
+            and w_vc.dtype == packed_w_vc.dtype == torch.bfloat16
+            and w_vc.stride() == packed_w_vc.stride() == (131072, 1, 512)
+            and torch.cuda.get_device_capability(out.device) == (10, 3)
+        ):
+            vs = 64 if rows == 1 else 32
+            flags, w_vc = FLAGS | 4194304, packed_w_vc
+            if (rows, splits) not in _PACKED_LOGGED:
+                _PACKED_LOGGED.add((rows, splits))
+                logger.info("H67 TP8 packed MUV rows=%d splits=%d slice=%d", rows, splits, vs)
+        _module().muv(partial, stats, w_vc, out, rows, splits, bmm2, sl, flags, vs)
         return True
     _module().mvc(partial, stats, w_vc, out, rows, splits, bmm2, sl, FLAGS, 0)
     return True

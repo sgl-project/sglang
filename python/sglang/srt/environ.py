@@ -1927,10 +1927,15 @@ class Envs:
     SGLANG_OPT_SPEC_CHAIN_TOPP_FINISH = EnvBool(False)
     SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK = EnvBool(False)
     SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE = EnvBool(False)
+    # GLM TP8, one BF16 draft row. Nonzero selects the exchange CTA count.
+    SGLANG_OPT_TP8_DRAFT_TOP1 = EnvInt(0)
     SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
     SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
     # SM103 TP4 greedy draft. Zero disables the fused exchange, else CTA count.
     SGLANG_OPT_TP4_DRAFT_TOP1 = EnvInt(0)
+    # Optional GB300 draft head. Both zero leaves projection and caching unchanged.
+    SGLANG_OPT_TP4_DRAFT_PACK_WARPS = EnvInt(0)
+    SGLANG_OPT_TP4_DRAFT_L2_MIB = EnvInt(0)
     SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
     # H77 (port of #56648 + #53004 onto the base's argmax exchange): the draft-extend
     # CUDA graph runs under draft_argmax_only (vocab-shard partials + one-shot AR

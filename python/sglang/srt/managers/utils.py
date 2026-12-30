@@ -222,6 +222,9 @@ class GenerationBatchResult:
     # ForwardObserver output, copied together with the sampling observer's.
     forward_auxiliary_output: Optional[DeviceAuxiliaryOutput] = None
     auxiliary_host_output: Optional[HostAuxiliaryOutput] = None
+    # (contiguous ring row, token view, length view). A detached or replaced
+    # result must copy its own tensors rather than a reused graph slot.
+    packed_readback: Optional[tuple] = None
 
     @property
     def has_sampled_token_ids(self) -> bool:
@@ -262,10 +265,21 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
-
-        if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+        packed = self.packed_readback
+        if (
+            packed is not None
+            and self.next_token_ids is packed[1]
+            and self.accept_lens is packed[2]
+        ):
+            host = _async_d2h(packed[0])
+            n = self.next_token_ids.numel()
+            self.next_token_ids = host[:n]
+            self.accept_lens = host[n:]
+        else:
+            self.next_token_ids = _async_d2h(self.next_token_ids)
+            if self.accept_lens is not None:
+                self.accept_lens = _async_d2h(self.accept_lens)
+        self.packed_readback = None
 
         if self.block_accept_lens is not None:
             self.block_accept_lens = _async_d2h(self.block_accept_lens)

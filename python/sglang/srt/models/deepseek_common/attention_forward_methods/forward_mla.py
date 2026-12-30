@@ -570,10 +570,9 @@ class DeepseekMLAForwardMixin:
                 prev_topk_indices,
             )
         elif self.q_lora_rank is not None:
+            qa_input = get_attn_tp_context().fetch_qkv_latent()
             q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
+                qa_input.split(
                     [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                     dim=-1,
                 )
@@ -583,7 +582,28 @@ class DeepseekMLAForwardMixin:
             # overlap qk norm
             h89_kvn_ev = None
             h89_qn_ev = None
-            if self.alt_stream is not None and get_is_capture_mode():
+            if (
+                getattr(self, "_qa6_state", None) is not None
+                and self.alt_stream is not None
+                and get_is_capture_mode()
+                and forward_batch.forward_mode.is_target_verify()
+                and not _h89_iq.norm_enabled()
+                and qa_input.shape == (6, 2048)
+                and qa_input.dtype == torch.bfloat16
+                and qa_input.is_contiguous()
+                and qa_input.device == self.q_a_layernorm.weight.device
+                and qa_input.data_ptr() % 16 == 0
+            ):
+                from sglang.srt.models.deepseek_common import qa6
+                q, k_nope = qa6.pair_norm(
+                    qa_input,
+                    self.q_a_layernorm.weight,
+                    self.kv_a_layernorm.weight,
+                    float(self.q_a_layernorm.variance_epsilon),
+                    float(self.kv_a_layernorm.variance_epsilon),
+                )
+                self.alt_stream.wait_stream(torch.cuda.current_stream())
+            elif self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 iqn = (
@@ -1472,7 +1492,7 @@ class DeepseekMLAForwardMixin:
                 device=attn_output.device,
             )
             if _h67_smla.MVC and _h67_smla.consume(
-                attn_output, self.w_vc, attn_bmm_output
+                attn_output, self.w_vc, attn_bmm_output, getattr(self, "w_vc_h67", None)
             ):
                 return attn_bmm_output
             torch.bmm(
