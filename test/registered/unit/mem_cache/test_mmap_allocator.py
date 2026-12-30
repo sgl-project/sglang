@@ -11,9 +11,43 @@ import mmap
 import unittest
 import unittest.mock
 
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache.storage.mmap import mmap_allocator
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
     _mmap_prefaulted,
 )
+from sglang.test.test_utils import CustomTestCase
+
+
+class TestScopedPrefault(CustomTestCase):
+    def test_explicit_zero_overrides_pool_default_and_scope_unwinds(self):
+        size = 2 * mmap.PAGESIZE
+        threads = envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS
+
+        def first_byte(n=size):
+            return mmap_allocator.alloc_mmap((n,), torch.uint8)[0].item()
+
+        with (
+            threads.override(""),
+            envs.SGLANG_HUGEPAGE_MODE.override("off"),
+            unittest.mock.patch.object(mmap_allocator, "HUGEPAGE_BYTES_1GB", size),
+            unittest.mock.patch.object(
+                mmap_allocator,
+                "_mmap_private_parallel_prefaulted",
+                side_effect=lambda n, workers: bytearray([workers]) * n,
+            ),
+        ):
+            with mmap_allocator.default_prefault_threads(2):
+                self.assertEqual(first_byte(), 2)
+                self.assertEqual(first_byte(mmap.PAGESIZE), 0)
+                with threads.override(0):
+                    self.assertEqual(first_byte(), 0)
+                with threads.override(3):
+                    self.assertEqual(first_byte(), 3)
+                self.assertEqual(first_byte(), 2)
+            self.assertEqual(first_byte(), 0)
 
 
 class TestMmapAllocator(unittest.TestCase):

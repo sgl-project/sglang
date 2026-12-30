@@ -8,6 +8,8 @@ import os
 import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -273,6 +275,18 @@ def tensor_uses_hugepage(tensor) -> bool:
     return untyped_storage().data_ptr() in _hugepage_storage_keys
 
 
+_prefault_threads = ContextVar("prefault_threads", default=0)
+
+
+@contextmanager
+def default_prefault_threads(threads: int):
+    token = _prefault_threads.set(threads)
+    try:
+        yield
+    finally:
+        _prefault_threads.reset(token)
+
+
 def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     """Allocate a host tensor via anonymous mmap.
 
@@ -331,6 +345,11 @@ def alloc_mmap(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     # torch.frombuffer keeps a reference to mm inside the tensor storage, so mm
     # stays alive until the tensor is freed and mmap.mmap.__del__ calls munmap.
     num_threads = envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.get()
+    if (
+        not envs.SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS.is_set()
+        and alloc_bytes >= HUGEPAGE_BYTES_1GB
+    ):
+        num_threads = _prefault_threads.get()
     if num_threads > 0:
         try:
             mm = _mmap_private_parallel_prefaulted(alloc_bytes, num_threads)
