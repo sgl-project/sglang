@@ -74,20 +74,21 @@ is never loaded. `requires` and `model_disable_reasons` are checked against the
 target only, so `build` must validate the draft model itself.
 
 SGLang runs the spec's `register_hooks` before loading weights, then installs the
-target and the draft through the same path. If any tensor-parallel rank fails to
-load or build the provider, or the ranks build different widths or entries,
-startup fails on all of them. A spec with a `prepare` hook is refused, and so is
-`--use-ray`, whose workers do not load plugins.
-
-For breakable prefill graphs, a target sets `prefill_graph=True`, implements
+target and the draft through the same path. A provider that needs a different KV
+pool or attention backend changes SGLang's choice from `register_hooks`. For
+breakable prefill graphs, a target sets `prefill_graph=True`, implements
 `SupportsPrefillBody` and calls its transformer module from the outer forward.
-A provider that needs a different KV pool or attention backend changes SGLang's
-choice from `register_hooks`. A draft that captures a prefill graph, as EAGLE and
-DMTP drafts do, is refused.
 
-After the decode graphs are captured, the log lists the batch sizes that run the
-provider. Startup fails if none do, unless a draft offers only entries such as
-`draft_sampler`.
+Startup logs the decode graph batch sizes that run the provider. It fails if:
+
+- any tensor-parallel rank cannot load or build the provider, or the ranks build
+  different widths or entries;
+- the spec has a `prepare` hook;
+- `--use-ray` is set, because its workers do not load plugins;
+- a prefill graph would run SGLang's layers: the target has no prefill body, or
+  the draft captures its own graph, as EAGLE and DMTP drafts do;
+- no decode graph runs the provider, unless a draft offers only entries such as
+  `draft_sampler`.
 
 A target can name a DSpark runtime to supply its own graph runners, and a draft
 can supply `draft_sampler`. SGLang verifies and commits the drafts as long as the

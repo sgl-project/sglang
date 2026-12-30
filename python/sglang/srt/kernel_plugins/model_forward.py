@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 class _ModelForwardBinding:
-    """A named model forward reads the ForwardBatch itself: it needs no step views."""
+    """Passes the provider the ``ForwardBatch`` itself instead of step views."""
 
     def prefill_view(self) -> None:
         return None
@@ -46,7 +46,7 @@ class _ModelForwardBinding:
         return forward_batch
 
     def assert_live(self) -> None:
-        """It holds no buffers that could change after a graph captured them."""
+        """No captured buffers to check."""
 
 
 def install_model_forward(
@@ -57,13 +57,13 @@ def install_model_forward(
     is_draft: bool,
     server_args: Any,
 ) -> None:
-    """Install the --model-forward-backend spec on the target or its draft."""
+    """Collective: every TP rank installs the provider, or every rank raises."""
 
     def select():
         spec = load_selected_oot_megakernel(server_args)
         if spec.prepare is not None:
             raise ValueError(f"{spec.name} has a prepare hook, which would not run")
-        # The spec's checks describe the target; its build validates the draft.
+        # the spec's checks describe the target; its build validates the draft
         if not is_draft:
             reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
             reasons += _model_disable_reasons(
@@ -81,22 +81,23 @@ def install_model_forward(
             and graph is not None
             and graph.prefill.backend in (Backend.BREAKABLE, Backend.FULL)
         ):
-            # They capture the layer module, which would still run SGLang's layers.
+            # these capture the layer module, which runs SGLang's layers
             raise ValueError(f"prefill graphs require a prefill body from {spec.name}")
         deadline = deadline_s(get_device().watchdog_timeout)
         return spec.build(model, hf_config, BuildContext(widths, tokens, deadline))
 
     spec = _on_every_rank(select)
     tokens = _tokens_per_request()
+    # an anchor-sampling draft runs one row fewer than the target verifies
     if (
         is_draft
         and get_spec().speculative_algorithm == "DSPARK"
         and get_dspark_sample_from_anchor(hf_config)
     ):
-        tokens -= 1  # as ModelRunner.decode_num_tokens_per_req
+        tokens -= 1
     widths = tuple(range(tokens, spec.max_rows + 1, tokens))
     built = _on_every_rank(build)
-    # A draft may offer a sampler alone and leave its forward to SGLang.
+    # a draft may supply only a sampler
     entries_only = is_draft and not built.widths and bool(_offered_entries(built))
     check_build(spec, built, widths, entries_only=entries_only)
     binding = _ModelForwardBinding()
@@ -118,7 +119,7 @@ def install_model_forward(
 
 
 def _on_every_rank(stage: Callable[[], Any]) -> Any:
-    """Run a local stage, then stop every TP rank if it failed on any."""
+    """Run ``stage``, then raise on every TP rank if it failed on any."""
     value = failure = None
     try:
         value = stage()

@@ -593,7 +593,7 @@ class TestModelForwardInstall(CustomTestCase):
         draft_config=None,
         **spec,
     ):
-        """Install the target, or a DSpark draft when given its config."""
+        """Install the target, or a DSpark draft if given ``draft_config``."""
         graphs = _fakes.default_cuda_graph_config()
         if prefill_backend is not None:
             graphs.prefill.backend = prefill_backend
@@ -670,7 +670,6 @@ class TestModelForwardInstall(CustomTestCase):
         def no_sampler_on_rank_1(value):
             return [value, ()] if value == ("draft_sampler",) else [value]
 
-        # the message names the flag the user passed, not --enable-megakernel
         with self.assertRaisesRegex(
             RuntimeError, "--model-forward-backend: the ranks' entries fake offers"
         ):
@@ -693,7 +692,7 @@ class TestModelForwardInstall(CustomTestCase):
         with patch.object(
             cuda_graph_setup, "check_cuda_graph_backend", return_value=False
         ):
-            self.assertIsNone(capture())  # DSpark: its worker never forces one
+            self.assertIsNone(capture())  # DSpark never forces one
             with self.assertRaisesRegex(ValueError, "draft prefill graph"):
                 capture(force_for_draft_worker=True)
 

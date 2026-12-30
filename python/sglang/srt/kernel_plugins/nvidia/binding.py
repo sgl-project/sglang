@@ -1605,8 +1605,8 @@ def check_build(
     *,
     entries_only: bool = False,
 ) -> None:
-    """Refuse a build that differs across TP ranks or, unless it may offer
-    ``entries_only``, covers none of ``widths``."""
+    """Refuse a build that differs across TP ranks, or that covers none of
+    ``widths`` unless it is ``entries_only``."""
     # Different widths would leave ranks waiting in different collectives, and
     # different entries would run different code around them.
     megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
@@ -2066,7 +2066,7 @@ def _install_prefill_body(
 
 class _CaptureCheck:
     """Once every decode graph is captured, log the ones that run the megakernel and
-    refuse a runner none of whose graphs do."""
+    refuse a runner none of whose graphs do, unless the build is ``entries_only``."""
 
     def __init__(
         self,
@@ -2076,7 +2076,6 @@ class _CaptureCheck:
         entries_only: bool = False,
     ):
         self.spec, self.dispatch = spec, dispatch
-        # the build may leave every step to the standard forward
         self.entries_only = entries_only
         self.is_done = False
 
@@ -2143,7 +2142,7 @@ def _gather_reasons(reasons: list[str]) -> list[str]:
 
 
 def active_flag() -> str:
-    """The flag this server selected its provider with, for messages."""
+    """The flag that selected this server's provider."""
     return "--model-forward-backend" if model_forward_enabled() else FLAG
 
 
