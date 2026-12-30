@@ -84,11 +84,7 @@ def test_eos_preserves_delimiters_and_custom_framing(model, text, expected):
     )
     eos = {"type": "stop", "matched": 2}
     assert parser.parse_non_stream(text, eos) == expected
-    reasoning, content = "", ""
-    for chunk in text:
-        r, c = parser.parse_stream_chunk(chunk)
-        reasoning += r
-        content += c
+    reasoning, content = _stream_chunks(parser, text)
     r, c = parser.parse_stream_end(eos)
     assert (reasoning + r, content + c) == expected
 
