@@ -9,7 +9,11 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 
-from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
+from sglang.multimodal_gen.runtime.layers.attention import autotune
+from sglang.multimodal_gen.runtime.layers.attention.layer import (
+    USPAttention,
+    apply_attention_backend_override,
+)
 from sglang.multimodal_gen.runtime.layers.attention.parallel import usp as usp_module
 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _merge_attention_partials,
@@ -95,7 +99,7 @@ class RingReplicatedBase(unittest.TestCase):
             ),
             patch(
                 f"{_LAYER}.ring_attn",
-                side_effect=lambda q, k, v, impl, return_softmax_lse: (
+                side_effect=lambda q, k, v, impl, return_softmax_lse, **_kw: (
                     _ring_pair_via_impl(impl, q, k, v)
                 ),
             ),
@@ -243,6 +247,172 @@ class _RealLseAttnImpl:
         return out.to(q.dtype), lse
 
 
+def _forbid_all_gather(*_args, **_kwargs):
+    raise AssertionError("ring_attn must use P2P rotation, not all_gather")
+
+
+def _forbid_all_reduce(*_args, **_kwargs):
+    raise AssertionError("fused-ring agreement must be cached after settling")
+
+
+def _check_fused_ring_agreement_lifecycle(rank: int, world_size: int, sp_group) -> None:
+    scale = 128**-0.5
+    fa_impl = _RealLseAttnImpl(scale)
+    sage_impl = _RealLseAttnImpl(scale)
+    torch.manual_seed(202)
+    q_full = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
+    k_full = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
+    v_full = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
+    ql = q_full.chunk(world_size, dim=1)[rank].contiguous()
+    kl = k_full.chunk(world_size, dim=1)[rank].contiguous()
+    vl = v_full.chunk(world_size, dim=1)[rank].contiguous()
+    ref, ref_lse = _sdpa_with_lse(ql, k_full, v_full, scale)
+
+    orig_all_reduce = dist.all_reduce
+    orig_all_gather_into_tensor = dist.all_gather_into_tensor
+
+    def _call_layer(layer, **kwargs):
+        return ring_attn(
+            ql,
+            kl,
+            vl,
+            layer.attn_impl,
+            agreement_cache=layer._ring_fused_cache,
+            agreement_key=layer._ring_backend_override,
+            **kwargs,
+        )
+
+    # 1. Mixed-rank disagreement: rank 0 supports fused all-gather, rank 1 does
+    # not. Both must vote once, agree on P2P, and reuse the cached decision.
+    votes = 0
+
+    def _count_votes(*args, **kwargs):
+        nonlocal votes
+        votes += 1
+        return orig_all_reduce(*args, **kwargs)
+
+    with (
+        torch.no_grad(),
+        patch.object(usp_module, "get_sp_group", return_value=sp_group),
+        patch.object(usp_module, "_FUSED_RING_MIN_SEQ_LEN", 4),
+        patch.object(
+            usp_module, "_local_fused_ring_supported", return_value=(rank == 0)
+        ),
+        patch.object(dist, "all_gather_into_tensor", side_effect=_forbid_all_gather),
+    ):
+        with patch.object(dist, "all_reduce", side_effect=_count_votes):
+            out_mix, lse_mix = ring_attn(ql, kl, vl, fa_impl, return_softmax_lse=True)
+        with patch.object(dist, "all_reduce", side_effect=_forbid_all_reduce):
+            out_mix_cached = ring_attn(ql, kl, vl, fa_impl, return_softmax_lse=False)
+
+    assert votes == 1, f"expected one agreement vote, got {votes}"
+    assert torch.equal(out_mix, out_mix_cached)
+    torch.testing.assert_close(out_mix.float(), ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse_mix, ref_lse, atol=2e-2, rtol=2e-2)
+
+    # 2. Autotune divergence: both ranks start with pending autotune on FA4;
+    # rank 0 switches to Sage while rank 1 keeps FA4. Call 1 must not cache
+    # before autotune settles, and Call 2 must agree on P2P across ranks.
+    tuned_layer = SimpleNamespace(
+        attn_impl=fa_impl,
+        backend=AttentionBackendEnum.FA,
+        _ring_fused_cache={},
+        _ring_backend_override=None,
+    )
+    autotune.install(tuned_layer)
+    votes = 0
+
+    def _choose_split(_layer, _args, _kwargs):
+        return (sage_impl, AttentionBackendEnum.SAGE_ATTN) if rank == 0 else None
+
+    with (
+        torch.no_grad(),
+        patch.object(usp_module, "get_sp_group", return_value=sp_group),
+        patch.object(usp_module, "_FUSED_RING_MIN_SEQ_LEN", 4),
+        patch.object(autotune, "_MIN_TUNE_NUMEL", 1),
+        patch.object(autotune, "_choose", side_effect=_choose_split),
+        patch.object(
+            usp_module,
+            "_local_fused_ring_supported",
+            side_effect=lambda cur_impl, _dev: cur_impl is fa_impl,
+        ),
+        patch.object(dist, "all_gather_into_tensor", side_effect=_forbid_all_gather),
+    ):
+        with patch.object(dist, "all_reduce", side_effect=_count_votes):
+            out_t1 = _call_layer(tuned_layer)
+        assert not tuned_layer._ring_fused_cache
+        assert (tuned_layer.attn_impl is sage_impl) == (rank == 0)
+
+        with patch.object(dist, "all_reduce", side_effect=_count_votes):
+            out_t2 = _call_layer(tuned_layer)
+        with patch.object(dist, "all_reduce", side_effect=_forbid_all_reduce):
+            out_t3 = _call_layer(tuned_layer)
+
+    assert votes == 2, f"expected unsettled + settled votes, got {votes}"
+    assert torch.equal(out_t1, out_t2) and torch.equal(out_t2, out_t3)
+    torch.testing.assert_close(out_t2.float(), ref, atol=2e-2, rtol=2e-2)
+
+    # 3. Backend override isolation: a SageAttention request must not poison
+    # fused FA4 when switching back to the default FA backend.
+    override_layer = SimpleNamespace(
+        attn_impl=fa_impl,
+        backend=AttentionBackendEnum.FA,
+        _default_attn_backend=AttentionBackendEnum.FA,
+        _required_attention_backend=None,
+        _attn_impl_by_backend={
+            AttentionBackendEnum.FA: fa_impl,
+            AttentionBackendEnum.SAGE_ATTN: sage_impl,
+        },
+        _ring_fused_cache={},
+        _ring_backend_override=None,
+    )
+    fused_all_gathers = 0
+
+    def _count_all_gather(*args, **kwargs):
+        nonlocal fused_all_gathers
+        fused_all_gathers += 1
+        return orig_all_gather_into_tensor(*args, **kwargs)
+
+    with (
+        torch.no_grad(),
+        patch.object(usp_module, "get_sp_group", return_value=sp_group),
+        patch.object(usp_module, "_FUSED_RING_MIN_SEQ_LEN", 4),
+        patch.object(
+            usp_module,
+            "_local_fused_ring_supported",
+            side_effect=lambda cur_impl, _dev: cur_impl is fa_impl,
+        ),
+    ):
+        apply_attention_backend_override(override_layer, AttentionBackendEnum.SAGE_ATTN)
+        with patch.object(
+            dist, "all_gather_into_tensor", side_effect=_forbid_all_gather
+        ):
+            out_sage = _call_layer(override_layer)
+
+        apply_attention_backend_override(override_layer, None)
+        with patch.object(
+            dist, "all_gather_into_tensor", side_effect=_count_all_gather
+        ):
+            out_fa = _call_layer(override_layer)
+
+        # Subsequent switches hit both cached scopes with zero re-voting.
+        with (
+            patch.object(dist, "all_reduce", side_effect=_forbid_all_reduce),
+            patch.object(dist, "all_gather_into_tensor", side_effect=_count_all_gather),
+        ):
+            apply_attention_backend_override(
+                override_layer, AttentionBackendEnum.SAGE_ATTN
+            )
+            _call_layer(override_layer)
+            apply_attention_backend_override(override_layer, None)
+            out_fa_cached = _call_layer(override_layer)
+
+    assert fused_all_gathers == 2, f"expected 2 fused FA calls, got {fused_all_gathers}"
+    torch.testing.assert_close(out_sage.float(), ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_fa.float(), ref, atol=2e-2, rtol=2e-2)
+    assert torch.equal(out_fa, out_fa_cached)
+
+
 def _ring_p2p_worker(rank: int, world_size: int, init_file: str) -> None:
     dist.init_process_group(
         backend="gloo",
@@ -264,9 +434,6 @@ def _ring_p2p_worker(rank: int, world_size: int, init_file: str) -> None:
         q_local = q_full.chunk(world_size, dim=1)[rank].contiguous()
         k_local = k_full.chunk(world_size, dim=1)[rank].contiguous()
         v_local = v_full.chunk(world_size, dim=1)[rank].contiguous()
-
-        def _forbid_all_gather(*_args, **_kwargs):
-            raise AssertionError("ring_attn must use P2P rotation, not all_gather")
 
         with (
             patch.object(usp_module, "get_sp_group", return_value=sp_group),
@@ -293,57 +460,7 @@ def _ring_p2p_worker(rank: int, world_size: int, init_file: str) -> None:
         torch.testing.assert_close(out_only, ref_out, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
 
-        # Mixed-rank fused-ring disagreement: rank 0 supports fused all-gather,
-        # rank 1 does not. Both must agree on P2P once, skip all-gather, and
-        # reuse the cached vote without another all_reduce.
-        scale_128 = 128**-0.5
-        impl_128 = _RealLseAttnImpl(scale_128)
-        torch.manual_seed(202)
-        q_mix = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
-        k_mix = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
-        v_mix = torch.randn(1, 8, 40, 128, dtype=torch.bfloat16)
-        ql_mix = q_mix.chunk(world_size, dim=1)[rank].contiguous()
-        kl_mix = k_mix.chunk(world_size, dim=1)[rank].contiguous()
-        vl_mix = v_mix.chunk(world_size, dim=1)[rank].contiguous()
-        ref_mix, ref_mix_lse = _sdpa_with_lse(ql_mix, k_mix, v_mix, scale_128)
-
-        orig_all_reduce = dist.all_reduce
-        votes = 0
-
-        def _count_all_reduce(*args, **kwargs):
-            nonlocal votes
-            votes += 1
-            return orig_all_reduce(*args, **kwargs)
-
-        def _forbid_all_reduce(*_args, **_kwargs):
-            raise AssertionError("fused-ring agreement must be cached after first vote")
-
-        with (
-            torch.no_grad(),
-            patch.object(usp_module, "get_sp_group", return_value=sp_group),
-            patch.object(usp_module, "_FUSED_RING_MIN_SEQ_LEN", 4),
-            patch.object(
-                usp_module,
-                "_local_fused_ring_supported",
-                return_value=(rank == 0),
-            ),
-            patch.object(
-                dist, "all_gather_into_tensor", side_effect=_forbid_all_gather
-            ),
-        ):
-            with patch.object(dist, "all_reduce", side_effect=_count_all_reduce):
-                out_mix, lse_mix = ring_attn(
-                    ql_mix, kl_mix, vl_mix, impl_128, return_softmax_lse=True
-                )
-            with patch.object(dist, "all_reduce", side_effect=_forbid_all_reduce):
-                out_mix_cached = ring_attn(
-                    ql_mix, kl_mix, vl_mix, impl_128, return_softmax_lse=False
-                )
-
-        assert votes == 1, f"expected one agreement vote, got {votes}"
-        assert torch.equal(out_mix, out_mix_cached)
-        torch.testing.assert_close(out_mix.float(), ref_mix, atol=2e-2, rtol=2e-2)
-        torch.testing.assert_close(lse_mix, ref_mix_lse, atol=2e-2, rtol=2e-2)
+        _check_fused_ring_agreement_lifecycle(rank, world_size, sp_group)
 
         # Varlen tail-pad: test both partial second chunk and fully-padded second chunk.
         chunk_len = 6

@@ -1,7 +1,6 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import contextlib
-import logging
 import math
 from typing import TYPE_CHECKING
 
@@ -23,6 +22,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 _cp_options.enable_load_balance = False
 SHM_ALLTOALL_MAX_BYTES = 32 * 1024 * 1024
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
         AttentionImpl,
     )
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 
 _A2A_STAGING_BUFFERS: dict[tuple[str, torch.dtype, int], torch.Tensor] = {}
@@ -509,30 +509,40 @@ def _usp_exchange_prepacked_qkv(
 _GROUP_AGREEMENT: dict[tuple, bool] = {}
 
 
-def _group_agrees(
-    key, local_ok: bool, group: dist.ProcessGroup, device: torch.device
+def group_agrees(
+    key,
+    local_ok: bool,
+    group: dist.ProcessGroup,
+    device: torch.device,
+    *,
+    cache: dict[tuple, bool] | None = None,
+    settled: bool = True,
 ) -> bool:
-    cache_key = (key, group, device)
-    agreed = _GROUP_AGREEMENT.get(cache_key)
-    if agreed is None:
-        if (
-            device.type in _A2A_DEVICE_TYPES
-            and torch.get_device_module(device).is_current_stream_capturing()
-        ):
-            return False
-        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
-        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
-        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
-    return agreed
+    """Whether ``local_ok`` holds on every rank in ``group``.
 
-
-def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
-    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
-
-    For a rank-local answer (device capability in a mixed group) that decides
-    whether the ranks enter a collective together.
+    Votes once via ``MIN`` all-reduce and caches the result once every rank
+    reports ``settled=True``. While any rank has ``settled=False`` (e.g.
+    pending per-layer autotuning), returns ``False`` without caching so all
+    ranks re-vote together once settled.
     """
-    return _group_agrees(key, local_ok, get_sp_group().ulysses_group, device)
+    store = _GROUP_AGREEMENT if cache is None else cache
+    cache_key = (key, group, device)
+    agreed = store.get(cache_key)
+    if agreed is not None:
+        return agreed
+    if (
+        device.type in _A2A_DEVICE_TYPES
+        and torch.get_device_module(device).is_current_stream_capturing()
+    ):
+        return False
+    vote = torch.tensor(
+        [int(local_ok and settled), int(settled)], dtype=torch.int32, device=device
+    )
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+    all_ok = bool(vote[0].item())
+    if bool(vote[1].item()):
+        store[cache_key] = all_ok
+    return all_ok
 
 
 def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
@@ -1085,7 +1095,51 @@ def _local_fused_ring_supported(impl, device: torch.device) -> bool:
     )
 
 
-def _try_fused_ring(query, key, value, impl, group):
+def _fused_ring_agreed(
+    impl,
+    group: dist.ProcessGroup,
+    device: torch.device,
+    *,
+    agreement_cache: dict[tuple, bool] | None = None,
+    agreement_key=None,
+) -> bool:
+    vote_key = ("fused_ring", agreement_key)
+    store = _GROUP_AGREEMENT if agreement_cache is None else agreement_cache
+    cache_key = (vote_key, group, device)
+    agreed = store.get(cache_key)
+    if agreed is not None:
+        return agreed
+
+    from sglang.multimodal_gen.runtime.layers.attention import autotune
+
+    settled = not autotune.is_pending(impl)
+    local_ok = _local_fused_ring_supported(impl, device)
+    agreed = group_agrees(
+        vote_key,
+        local_ok,
+        group,
+        device,
+        cache=store,
+        settled=settled,
+    )
+    if local_ok and settled and not agreed and cache_key in store:
+        logger.info_once(
+            "Disabling fused ring attention because not all ring ranks "
+            "support FA4 on Blackwell; falling back to P2P."
+        )
+    return agreed
+
+
+def _try_fused_ring(
+    query,
+    key,
+    value,
+    impl,
+    group,
+    *,
+    agreement_cache: dict[tuple, bool] | None = None,
+    agreement_key=None,
+):
     if (
         torch.compiler.is_compiling()
         or torch.is_grad_enabled()
@@ -1109,11 +1163,14 @@ def _try_fused_ring(query, key, value, impl, group):
         return None
 
     # All ranks must agree on all-gather vs P2P before issuing either collective.
-    local_ok = _local_fused_ring_supported(impl, query.device)
-    if not _group_agrees("fused_ring", local_ok, group, query.device) or not local_ok:
+    if not _fused_ring_agreed(
+        impl,
+        group,
+        query.device,
+        agreement_cache=agreement_cache,
+        agreement_key=agreement_key,
+    ):
         return None
-
-    from sglang.kernels.ops.attention.ring_merge import ring_merge
 
     # Stack [K, V] in BHSD; FA4 accepts the transposed gathered views directly.
     rank = dist.get_rank(group)
@@ -1130,8 +1187,10 @@ def _try_fused_ring(query, key, value, impl, group):
         block_out, block_lse = impl.forward(
             query, k, v, attn_metadata=None, return_softmax_lse=True
         )
-        out, lse = ring_merge(out, lse, block_out, block_lse, final=step == world - 1)
-    return out, lse
+        out, lse = _merge_ring_step(
+            out, lse, block_out, block_lse, is_final_step=step == world - 1
+        )
+    return out.to(query.dtype), lse
 
 
 def _merge_attention_pair(
@@ -1358,6 +1417,9 @@ def ring_attn(
     is_causal: bool = False,
     dropout_p: float = 0.0,
     return_softmax_lse: bool = False,
+    *,
+    agreement_cache: dict[tuple, bool] | None = None,
+    agreement_key=None,
 ):
     """Ring attention over [B, S, H, D] shards; returns out or (out, [B, H, S] fp32 lse)."""
     ring_pg = get_sp_group().ring_group
@@ -1365,7 +1427,15 @@ def ring_attn(
 
     effective_causal = is_causal or bool(getattr(attn_impl, "causal", False))
     if not effective_causal and dropout_p == 0.0:
-        result = _try_fused_ring(query, key, value, attn_impl, ring_pg)
+        result = _try_fused_ring(
+            query,
+            key,
+            value,
+            attn_impl,
+            ring_pg,
+            agreement_cache=agreement_cache,
+            agreement_key=agreement_key,
+        )
         if result is not None:
             return result if return_softmax_lse else result[0]
 
