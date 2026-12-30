@@ -1,16 +1,23 @@
 """Replicated-token paths under ring parallelism: dispatch, merge, KV order."""
 
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
 
 from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.parallel import usp as usp_module
 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _merge_attention_partials,
+    _ring_attention_varlen,
+    ring_attn,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.test.test_utils import fork_ranks
 
 _LAYER = "sglang.multimodal_gen.runtime.layers.attention.layer"
 
@@ -201,6 +208,130 @@ class TestMergePartials(unittest.TestCase):
 
         ref, _ = part(k, v)
         torch.testing.assert_close(merged, ref, atol=1e-6, rtol=1e-6)
+
+
+def _sdpa_with_lse(q, k, v, scale):
+    if q.shape[-2] != k.shape[-2]:
+        repeat = q.shape[-2] // k.shape[-2]
+        k = k.repeat_interleave(repeat, dim=-2)
+        v = v.repeat_interleave(repeat, dim=-2)
+    is_3d = q.ndim == 3
+    if is_3d:
+        q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
+    logits = torch.einsum("bshd,bthd->bhst", q.float(), k.float()) * scale
+    lse = torch.logsumexp(logits, dim=-1)  # [B, H, S]
+    out = torch.einsum("bhst,bthd->bshd", torch.softmax(logits, dim=-1), v.float())
+    if is_3d:
+        return out.squeeze(0), lse.squeeze(0)
+    return out, lse
+
+
+class _RealLseAttnImpl:
+    """Minimal real attention impl supporting dense forward and varlen ring chunks."""
+
+    def __init__(self, scale: float):
+        self.scale = scale
+        self.causal = False
+
+    def forward(self, q, k, v, attn_metadata=None, return_softmax_lse=False):
+        out, lse = _sdpa_with_lse(q, k, v, self.scale)
+        out = out.to(q.dtype)
+        return (out, lse) if return_softmax_lse else out
+
+    def forward_ring_kv_chunk(self, q, k, v):
+        out, lse = _sdpa_with_lse(q, k, v, self.scale)
+        return out.to(q.dtype), lse
+
+
+def _ring_p2p_worker(rank: int, world_size: int, init_file: str) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        pg = dist.new_group(list(range(world_size)))
+        sp_group = SimpleNamespace(ring_group=pg)
+        scale = 8**-0.5
+        impl = _RealLseAttnImpl(scale)
+
+        torch.manual_seed(101)
+        # B=2, S_q != S_kv, GQA (4 Q heads / 2 KV heads)
+        q_full = torch.randn(2, 10, 4, 8)
+        k_full = torch.randn(2, 12, 2, 8)
+        v_full = torch.randn(2, 12, 2, 8)
+        q_local = q_full.chunk(world_size, dim=1)[rank].contiguous()
+        k_local = k_full.chunk(world_size, dim=1)[rank].contiguous()
+        v_local = v_full.chunk(world_size, dim=1)[rank].contiguous()
+
+        def _forbid_all_gather(*_args, **_kwargs):
+            raise AssertionError("ring_attn must use P2P rotation, not all_gather")
+
+        with (
+            patch.object(usp_module, "get_sp_group", return_value=sp_group),
+            patch.object(dist, "all_gather", side_effect=_forbid_all_gather),
+            patch.object(
+                dist, "all_gather_into_tensor", side_effect=_forbid_all_gather
+            ),
+            patch.object(
+                dist._functional_collectives,
+                "all_gather_tensor",
+                side_effect=_forbid_all_gather,
+            ),
+        ):
+            out, lse = ring_attn(
+                q_local, k_local, v_local, impl, return_softmax_lse=True
+            )
+            out_only = ring_attn(
+                q_local, k_local, v_local, impl, return_softmax_lse=False
+            )
+
+        ref_out, ref_lse = _sdpa_with_lse(q_local, k_full, v_full, scale)
+        assert lse.shape == (2, 4, 5) and lse.dtype == torch.float32
+        torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out_only, ref_out, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
+
+        # Varlen tail-pad: test both partial second chunk and fully-padded second chunk.
+        chunk_len = 6
+        for real_seq_len in (chunk_len + 2, chunk_len - 1):
+            q_pad = torch.randn(world_size * chunk_len, 4, 8)
+            k_pad = torch.randn(world_size * chunk_len, 2, 8)
+            v_pad = torch.randn(world_size * chunk_len, 2, 8)
+            # Fill pad KV with NaNs so attending past real_seq_len immediately fails.
+            k_pad[real_seq_len:] = float("nan")
+            v_pad[real_seq_len:] = float("nan")
+            ql = q_pad[rank * chunk_len : (rank + 1) * chunk_len].contiguous()
+            kl = k_pad[rank * chunk_len : (rank + 1) * chunk_len].contiguous()
+            vl = v_pad[rank * chunk_len : (rank + 1) * chunk_len].contiguous()
+            with patch.object(usp_module, "get_sp_group", return_value=sp_group):
+                out_v = _ring_attention_varlen(
+                    ql,
+                    kl,
+                    vl,
+                    attn_impl=impl,
+                    real_seq_len=real_seq_len,
+                    ring_ws=world_size,
+                )
+            ref_v, _ = _sdpa_with_lse(
+                ql, k_pad[:real_seq_len], v_pad[:real_seq_len], scale
+            )
+            torch.testing.assert_close(out_v, ref_v, atol=1e-5, rtol=1e-5)
+    finally:
+        dist.destroy_process_group()
+
+
+class TestRingP2PAttention(unittest.TestCase):
+    def test_ring_attn_uses_p2p_and_matches_full_gqa_with_lse_and_varlen(self):
+        """Non-causal ring_attn must P2P-rotate KV natively and match full GQA output+LSE."""
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            init_file = tf.name
+        try:
+            fork_ranks(_ring_p2p_worker, args=(2, init_file), nprocs=2)
+        finally:
+            if os.path.exists(init_file):
+                os.unlink(init_file)
 
 
 if __name__ == "__main__":
