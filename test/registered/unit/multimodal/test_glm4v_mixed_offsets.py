@@ -56,11 +56,6 @@ def test_glm4v_get_mm_data_slices_precomputed_embeddings_per_image(monkeypatch):
         ),
     )
 
-    class _Item:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
-
-    monkeypatch.setattr(glm4v_module, "MultimodalDataItem", _Item)
     monkeypatch.setattr(
         glm4v_module.MRotaryEmbedding,
         "get_rope_index_glm4v",
@@ -101,11 +96,6 @@ def test_glm4v_get_mm_data_accepts_precomputed_embeddings(monkeypatch):
         lambda prompt, **kwargs: ([1, 99, 2], [(1, 1)], [Modality.IMAGE]),
     )
 
-    class _Item:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
-
-    monkeypatch.setattr(glm4v_module, "MultimodalDataItem", _Item)
     monkeypatch.setattr(
         glm4v_module.MRotaryEmbedding,
         "get_rope_index_glm4v",
