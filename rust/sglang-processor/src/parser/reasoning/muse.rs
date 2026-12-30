@@ -36,7 +36,7 @@ impl Muse {
             parser.consume(previous, false);
             // A marker may span the continuation boundary. Never echo the prompt.
             parser.prefix = parser.buffer.len();
-            parser.seen_reasoning = false;
+            parser.seen_reasoning = parser.channel == Channel::Reasoning;
             if let Some(held) = &mut parser.held_reasoning {
                 held.clear();
             }
@@ -154,4 +154,27 @@ fn read_header(text: &str) -> Option<(Channel, usize)> {
         }
     }
     Some((Channel::Raw, 0))
+}
+
+#[test]
+fn continuation_separates_reasoning_blocks_without_echoing_the_prompt() {
+    use super::{ReasoningStreamSplitter, split_reasoning};
+
+    let options = ReasoningOptions {
+        previous_content: Some(" to=self<|message|>R1".into()),
+        ..Default::default()
+    };
+    let first = " more<|eom|>";
+    let next =
+        "<|start|>assistant to=self<|message|>R2<|eom|><|start|>assistant to=user<|message|>A";
+    let mut parser = ReasoningStreamSplitter::new(Some("muse"), options.clone());
+    assert_eq!(
+        parser.split::<u32>(first, &[]),
+        (" more".into(), String::new())
+    );
+    assert_eq!(parser.split::<u32>(next, &[]), ("\nR2".into(), "A".into()));
+    assert_eq!(
+        split_reasoning::<u32>(Some("muse"), &options, &format!("{first}{next}"), &[]),
+        (" more\nR2".into(), "A".into())
+    );
 }
