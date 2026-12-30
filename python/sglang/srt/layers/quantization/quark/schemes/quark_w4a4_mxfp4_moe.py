@@ -1617,6 +1617,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 self.w13_triton_weight, self.w13_precision_config = swizzle(
                     "w13", interleave=True
                 )
+                if self._w13_bias is not None:
+                    self._w13_bias = _interleave_gate_up(self._w13_bias)
             else:
                 logger.warning_once(
                     "triton_kernels has no swiglu module; the W4A16 MoE runs the clamped "

@@ -119,6 +119,8 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
         for intermediate in (2880, 1440, 720):
             scheme, layer, weights = self._layer(intermediate)
             self.assertTrue(layer._derived_weight_cache_error)
+            if importlib.util.find_spec("triton_kernels.swiglu"):
+                self.assertIsNotNone(scheme._w4a16._w4a16_fused_act)
             for tokens in (1, 33, 600):
                 with self.subTest(intermediate=intermediate, tokens=tokens):
                     g = torch.Generator(device="cuda").manual_seed(tokens)
