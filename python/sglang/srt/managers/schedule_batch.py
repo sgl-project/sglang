@@ -578,6 +578,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Diffusion LLM
     dllm_config: Optional[DllmConfig] = None
+    # True only when the dLLM scheduler selected the pure-prefill phase.
+    is_dllm_prefill: bool = False
 
     # === Host metadata crossing to ForwardBatch (CPU lists / mirrors) ===
     seq_lens_cpu: torch.Tensor = None  # shape: [b], int64
@@ -651,6 +653,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         spec_algorithm: SpeculativeAlgorithm,
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
+        is_dllm_prefill: bool = False,
         has_bidir_reqs: Optional[bool] = None,
         *,
         device: Union[str, torch.device],
@@ -685,6 +688,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 model_config.token_id_vocab_size,
             ),
             dllm_config=dllm_config,
+            is_dllm_prefill=is_dllm_prefill,
         )
         return batch
 
@@ -1547,6 +1551,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         return ScheduleBatch(
             reqs=self.reqs[:],
             dllm_config=self.dllm_config,
+            is_dllm_prefill=self.is_dllm_prefill,
             launched_reqs=self.launched_reqs,
             prefix_step=self.prefix_step,
             chunked_req=self.chunked_req,

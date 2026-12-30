@@ -18,6 +18,7 @@ def _config(*, block_size=3, fdfo=False, **algorithm_config):
         algorithm="Gemma4Renoise",
         algorithm_config=algorithm_config,
         block_size=block_size,
+        prefill_block_size=block_size,
         mask_id=-1,
         max_running_requests=8,
         first_done_first_out_mode=fdfo,
@@ -122,13 +123,20 @@ class TestGemma4Renoise(unittest.TestCase):
             max_running_requests=1,
             max_prefill_tokens=255,
             dllm_algorithm_config=None,
+            dllm_prefill_block_size=None,
             dllm_fdfo=True,
         )
         with self.assertRaisesRegex(ValueError, "Gemma4Renoise.*max_prefill_tokens"):
             DllmConfig.from_server_args(args)
 
         args.max_prefill_tokens = 256
-        self.assertEqual(DllmConfig.from_server_args(args).block_size, 256)
+        config = DllmConfig.from_server_args(args)
+        self.assertEqual(config.block_size, 256)
+        self.assertEqual(config.prefill_block_size, 256)
+
+        args.dllm_prefill_block_size = 512
+        with self.assertRaisesRegex(ValueError, "encodes context separately"):
+            DllmConfig.from_server_args(args)
 
     def test_overlap_preserves_renoise_state_across_reorder_and_early_exit(self):
         # Row a runs once, row b joins it, then a finishes one step before b.

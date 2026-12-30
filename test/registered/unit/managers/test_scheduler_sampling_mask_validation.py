@@ -197,6 +197,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         enter_scope(self, published_topology())
         req = SimpleNamespace(
             bootstrap_host=None,
+            return_logprob=False,
             return_sampling_mask=True,
             sampling_params=SamplingParams(top_p=0.7),
         )

@@ -138,6 +138,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
             max_prefill_tokens=max_prefill_tokens,
             max_total_tokens=max_total_tokens,
             dllm_algorithm_config=dllm_algorithm_config,
+            dllm_prefill_block_size=None,
             dllm_fdfo=True,
         )
         return model_config, args
@@ -1464,6 +1465,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
+            is_dllm_prefill=False,
             reqs=requests,
             prefill_stats=None,
             dp_cooperation_info=None,

@@ -136,6 +136,17 @@ def run_overlap(
     if algorithm.requires_separate_context_encoding:
         return algorithm.run_overlap(model_runner, forward_batch, batch)
 
+    if batch.is_dllm_prefill:
+        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
+        for req in batch.reqs:
+            req.dllm_block = DllmBlock(done=True)
+        return GenerationBatchResult(
+            logits_output=out.logits_output,
+            next_token_ids=forward_batch.input_ids.new_empty(0),
+            dllm_blocks=(),
+            can_run_cuda_graph=out.can_run_graph,
+        )
+
     state = algorithm.gather_device_state(
         forward_batch,
         [req.dllm_block.state if req.dllm_block else None for req in batch.reqs],

@@ -5,6 +5,30 @@ from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.server_args import ServerArgs
 
 
+def _require_positive_int(name: str, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"dLLM {name} must be a positive integer, got {value!r}")
+
+
+def uses_multi_block_prefill(config: Any) -> bool:
+    return (
+        not config.requires_separate_context_encoding
+        and config.prefill_block_size > config.block_size
+    )
+
+
+def _validate_multi_block_prefill_backend(
+    *, block_size: int, prefill_block_size: int, prefill_attention_backend: str
+) -> None:
+    if prefill_block_size > block_size and prefill_attention_backend != "flashinfer":
+        raise ValueError(
+            "dLLM multi-block prefill currently requires the FlashInfer "
+            "prefill attention backend: "
+            f"{prefill_block_size=}, {block_size=}, "
+            f"{prefill_attention_backend=}"
+        )
+
+
 class DllmConfig:
     def __init__(
         self,
@@ -18,10 +42,14 @@ class DllmConfig:
         capture_input_preparation: bool = False,
         delete_token_id: int | None = None,
         split_token_id: int | None = None,
+        prefill_block_size: int | None = None,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
         self.block_size = block_size
+        self.prefill_block_size = (
+            block_size if prefill_block_size is None else prefill_block_size
+        )
         self.mask_id = mask_id
         self.max_running_requests = max_running_requests
         self.first_done_first_out_mode = first_done_first_out_mode
@@ -29,6 +57,10 @@ class DllmConfig:
         self.capture_input_preparation = capture_input_preparation
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
+
+    @property
+    def uses_multi_block_prefill(self) -> bool:
+        return uses_multi_block_prefill(self)
 
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls
@@ -177,17 +209,39 @@ class DllmConfig:
             # Parse common algorithm configurations
             block_size = algorithm_config.get("block_size", block_size)
 
-        if algorithm_cls.requires_separate_context_encoding:
-            algorithm_cls.validate_block_size(block_size)
-            # Context can span passes, but a denoising canvas must fit in one.
-            if (
-                cfg.max_prefill_tokens is not None
-                and block_size > cfg.max_prefill_tokens
-            ):
-                raise ValueError(
-                    f"{cfg.dllm_algorithm} block_size ({block_size}) exceeds "
-                    f"max_prefill_tokens ({cfg.max_prefill_tokens})"
-                )
+        algorithm_cls.validate_block_size(block_size)
+
+        # Preserve the previous fixed-block behavior unless the user explicitly
+        # opts into larger prefill chunks.
+        prefill_block_size = algorithm_config.get("prefill_block_size", block_size)
+        if cfg.dllm_prefill_block_size is not None:
+            prefill_block_size = cfg.dllm_prefill_block_size
+        _require_positive_int("prefill_block_size", prefill_block_size)
+        if prefill_block_size < block_size or prefill_block_size % block_size != 0:
+            raise ValueError(
+                "dllm prefill_block_size must be a positive multiple of block_size "
+                f"and no smaller than it: {prefill_block_size=}, {block_size=}"
+            )
+        # Separate context encoding prefills the whole unaligned context in one
+        # causal pass, bounded only by the prefill token budget, so a
+        # block-multiple prefill size has nothing to configure.
+        if (
+            algorithm_cls.requires_separate_context_encoding
+            and prefill_block_size != block_size
+        ):
+            raise ValueError(
+                f"{cfg.dllm_algorithm} encodes context separately and does not "
+                f"support a dLLM prefill_block_size: {prefill_block_size=}, "
+                f"{block_size=}"
+            )
+
+        # Each dLLM step needs one complete block, so reject smaller budgets
+        # to avoid unschedulable requests and scheduler livelock.
+        if cfg.max_prefill_tokens is not None and block_size > cfg.max_prefill_tokens:
+            raise ValueError(
+                f"{cfg.dllm_algorithm} block_size ({block_size}) exceeds "
+                f"max_prefill_tokens ({cfg.max_prefill_tokens})"
+            )
 
         if arch == "NemotronLabsDiffusionModel":
             min_capacity = block_size + 8
@@ -233,4 +287,5 @@ class DllmConfig:
             ),
             delete_token_id=delete_token_id,
             split_token_id=split_token_id,
+            prefill_block_size=prefill_block_size,
         )

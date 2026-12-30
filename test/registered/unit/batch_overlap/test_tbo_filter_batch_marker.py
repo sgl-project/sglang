@@ -99,6 +99,28 @@ class TestTboFilterBatchMarker(CustomTestCase):
         child = _filter(parent, lo=0, hi=4)
         self.assertTrue(child.out_cache_loc_is_physical)
 
+    def test_filter_batch_resets_plan_marker_on_children(self):
+        child = _filter(_make_target_verify_batch(8), lo=0, hi=4)
+        self.assertEqual(child.batch_size, 4)
+        self.assertFalse(child.forward_metadata_ready)
+        self.assertIsNone(child.forward_metadata_planned_bs)
+        self.assertIsNone(child.forward_metadata_planned_num_tokens)
+        self.assertFalse(child.forward_metadata_replan_equivalent)
+        # A default ``False`` is still a valued dataclass field and must be
+        # explicitly propagated through TBO filtering.
+        self.assertFalse(child.is_dllm_prefill)
+
+    def test_dllm_fields_are_propagated_to_children(self):
+        parent = _make_target_verify_batch(8)
+        dllm_config = object()
+        parent.dllm_config = dllm_config
+        parent.is_dllm_prefill = True
+
+        child = _filter(parent, lo=0, hi=4)
+
+        self.assertIs(child.dllm_config, dllm_config)
+        self.assertTrue(child.is_dllm_prefill)
+
     def test_pre_planned_parent_does_not_leak_ready_into_children(self):
         parent = _make_target_verify_batch(8)
         parent.mark_forward_metadata_ready(replan_equivalent=True)

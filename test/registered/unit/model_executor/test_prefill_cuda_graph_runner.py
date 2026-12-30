@@ -784,6 +784,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                         multimodal_inputs=mm_inputs,
                         reqs=[],
                         has_bidir_reqs=False,
+                        dllm_config=None,
                     )
                     self.assertEqual(
                         _local_prefill_cuda_graph_vote(
@@ -824,6 +825,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             contains_mm_inputs=lambda: False,
             return_logprob=False,
             extend_prefix_lens_cpu=[8],
+            dllm_config=None,
             bidir_blocks=None,
         )
 
@@ -899,6 +901,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             reqs=[SimpleNamespace(bidir_prefix_len=2)],
             has_bidir_reqs=True,
             decoding_reqs=None,
+            dllm_config=None,
         )
         self.assertFalse(
             _local_prefill_cuda_graph_vote(
