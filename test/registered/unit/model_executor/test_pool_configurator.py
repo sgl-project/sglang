@@ -1734,6 +1734,9 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         import torch
 
         from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+            DecodeTokenEstimator,
+        )
         from sglang.srt.managers.scheduler_components.prefill_admission import (
             AddReqResult,
             PrefillAdder,
@@ -1860,7 +1863,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                         tree_cache=cache,
                         token_to_kv_pool_allocator=alloc,
                         running_batch=SimpleNamespace(reqs=[]),
-                        new_token_ratio=0.7,
+                        estimator=DecodeTokenEstimator.fixed(0.7),
                         rem_input_tokens=16_384,
                         rem_chunk_tokens=chunk,
                         max_running_requests=16,
