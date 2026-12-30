@@ -174,6 +174,12 @@ def configure_kv_cache_dtype(
         kv_cache_dtype = torch.float8_e4m3fn
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
         kv_cache_dtype = torch.bfloat16
+    elif server_args_kv_cache_dtype == "hif8":
+        if not current_platform.is_npu():
+            raise ValueError("--kv-cache-dtype hif8 requires Ascend 950")
+        from sglang.srt.hardware_backend.npu.kv_capability import resolve_hif8_kv_dtype
+
+        kv_cache_dtype = resolve_hif8_kv_dtype(model_config, model_dtype)
     elif server_args_kv_cache_dtype == "int8":
         # Startup and backend checks allow int8 KV caching for DSA on Ascend A2
         # and for MHA, GQA and MLA on Cambricon MLU.
@@ -265,6 +271,7 @@ def resolve_indexer_quant_mode(
     indexer_kv_cache_dtype: Optional[str],
     main_kv_cache_dtype: torch.dtype,
     *,
+    main_kv_cache_dtype_str: Optional[str] = None,
     kpool_compressed: bool = False,
 ) -> Optional[int]:
     """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
@@ -274,7 +281,8 @@ def resolve_indexer_quant_mode(
     the default block-32 MXFP8 indexer (quant_mode 3) -- or the token-wise
     FP8 indexer (quant_mode 1) when kpool_compressed, because the
     kpool-compressed DSA indexer (pool_key_indexer) supports only the
-    token-wise recipes; an INT8 main KV cache resolves to the INT8 indexer
+    token-wise recipes. HiF8 KPool also uses token-wise FP8 keys.
+    An INT8 main KV cache resolves to the INT8 indexer
     (quant_mode 0) in the pool itself; any other main dtype leaves the
     quantized indexer disabled (the DSA indexer then runs the legacy bf16
     lightning-indexer path).
@@ -288,6 +296,9 @@ def resolve_indexer_quant_mode(
     models, which the kpool-compressed indexer cannot read.
     """
     if indexer_kv_cache_dtype is None:
+        # HiF8 stores the main latent as bytes, but KPool still uses FP8 keys.
+        if kpool_compressed and main_kv_cache_dtype_str == "hif8":
+            return QUANT_MODE_TOKEN_FP8
         if main_kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             return QUANT_MODE_TOKEN_FP8 if kpool_compressed else QUANT_MODE_MXFP8
         return None
