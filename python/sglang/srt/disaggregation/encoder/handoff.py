@@ -308,7 +308,6 @@ def select_handoff_items_to_fetch(
         entry
         for entry in handoff_items
         if entry.item_index in required
-        and entry.item_index < len(mm_items)
         and mm_items[entry.item_index] is not None
         and is_missing_mm_embedding(mm_items[entry.item_index])
     ]

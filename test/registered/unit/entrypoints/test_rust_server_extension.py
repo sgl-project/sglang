@@ -1439,8 +1439,8 @@ class TestRustServerExtension(CustomTestCase):
         server._external_encoder = True
         server._allowed_encoder_urls = frozenset()
 
-        def attach(handoff, limits=None):
-            obj = SimpleNamespace()
+        def attach(handoff, limits=None, mm_inputs=None):
+            obj = SimpleNamespace(mm_inputs=mm_inputs)
             with patch.object(
                 server_module,
                 "get_mm",
@@ -1489,26 +1489,31 @@ class TestRustServerExtension(CustomTestCase):
         self.assertIs(obj_empty.need_wait_for_mm_inputs, False)
         self.assertEqual(obj_empty.encoder_handoff_items, [])
 
-        obj_selective = attach(
-            {
-                "items": [
-                    {
-                        "item_index": 2,
-                        "encoder_url": "http://e2:30000/",
-                        "req_id": "enc_2",
-                        "part_idx": 0,
-                        "modality": "IMAGE",
-                    },
-                    {
-                        "item_index": 0,
-                        "encoder_url": "http://e1:30000",
-                        "req_id": "enc_0",
-                        "part_idx": 1,
-                        "modality": "image",
-                    },
-                ]
-            }
+        selective_payload = {
+            "items": [
+                {
+                    "item_index": 2,
+                    "encoder_url": "http://e2:30000/",
+                    "req_id": "enc_2",
+                    "part_idx": 0,
+                    "modality": "IMAGE",
+                },
+                {
+                    "item_index": 0,
+                    "encoder_url": "http://e1:30000",
+                    "req_id": "enc_0",
+                    "part_idx": 1,
+                    "modality": "image",
+                },
+            ]
+        }
+        with self.assertRaisesRegex(ValueError, "requires multimodal metadata"):
+            attach(selective_payload)
+
+        mm_inputs = SimpleNamespace(
+            mm_items=[SimpleNamespace(modality=Modality.IMAGE) for _ in range(3)]
         )
+        obj_selective = attach(selective_payload, mm_inputs=mm_inputs)
         self.assertIs(obj_selective.need_wait_for_mm_inputs, False)
         self.assertEqual(
             [

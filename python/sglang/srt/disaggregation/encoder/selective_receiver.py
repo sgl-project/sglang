@@ -191,9 +191,7 @@ class WaitingSelectiveRequestBase(ABC):
         """Return one 2D ``[num_tokens, hidden_dim]`` tensor per handoff slot."""
 
     def _attach_selective_embeddings(self) -> bool:
-        if (
-            callable(getattr(self.req, "finished", None)) and self.req.finished()
-        ) or getattr(self.req, "finished_reason", None) is not None:
+        if self.req.finished():
             self._fail_and_release(
                 "Request already finished before selective embedding attach",
                 int(HTTPStatus.BAD_REQUEST),
@@ -245,6 +243,7 @@ class WaitingSelectiveRequestBase(ABC):
     def _bind_pool_slot(self, mm_inputs, updated_items) -> bool:
         if (
             mm_inputs is None
+            or not updated_items
             or self._pool_slot_id is None
             or self.embedding_pool is None
         ):
@@ -252,12 +251,9 @@ class WaitingSelectiveRequestBase(ABC):
         lease = self.embedding_pool.acquire_lease(self._pool_slot_id)
         # Attach to items only (not MultimodalInputs) so release_features()
         # returns the pool slot immediately after prefill finishes.
-        if updated_items:
-            for item in updated_items:
-                item.set_embedding_pool_lease(lease)
-                item.keep_device_embedding = True
-        else:
-            mm_inputs.__dict__["_embedding_pool_lease"] = lease
+        for item in updated_items:
+            item.set_embedding_pool_lease(lease)
+            item.keep_device_embedding = True
         self._mm_finalizer = lease._finalizer
         self._pool_slot_id = None
         self.embeddings_buffer = None

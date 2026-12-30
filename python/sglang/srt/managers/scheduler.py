@@ -6389,9 +6389,7 @@ class Scheduler(
                         )
                     )
                 ):
-                    effective_prefix_len = req.prefix_len + getattr(
-                        req, "host_hit_length", 0
-                    )
+                    effective_prefix_len = req.prefix_len + req.host_hit_length
                     missing_indices = find_missing_mm_item_indices(
                         req.multimodal_inputs.mm_items,
                         prefix_len=effective_prefix_len,

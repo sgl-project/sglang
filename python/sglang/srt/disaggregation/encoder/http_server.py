@@ -277,16 +277,15 @@ async def _drain_health_encode(
 
 @app.post("/encode")
 async def handle_encode_request(request: dict):
-    if isinstance(request, dict):
-        request = dict(request)
-        if request.get("req_id") is None:
-            request["req_id"] = f"ext_enc_{uuid.uuid4().hex}"
-        if request.get("modality") is None:
-            request["modality"] = "image"
-        if request.get("num_parts") is None:
-            request["num_parts"] = 1
-        if request.get("part_idx") is None:
-            request["part_idx"] = 0
+    request = dict(request)
+    if request.get("req_id") is None:
+        request["req_id"] = f"ext_enc_{uuid.uuid4().hex}"
+    if request.get("modality") is None:
+        request["modality"] = "image"
+    if request.get("num_parts") is None:
+        request["num_parts"] = 1
+    if request.get("part_idx") is None:
+        request["part_idx"] = 0
     if err := validate_encode_request(request):
         return ORJSONResponse(
             status_code=HTTPStatus.BAD_REQUEST,

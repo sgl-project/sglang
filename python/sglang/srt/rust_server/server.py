@@ -31,6 +31,7 @@ import psutil
 
 from sglang.srt.disaggregation.encoder.handoff import (
     parse_encoder_handoff,
+    validate_handoff_items_against_mm_inputs,
 )
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
@@ -1202,6 +1203,10 @@ class RustServer:
             limits=get_mm().limit_mm_data_per_request,
         )
         if parsed.is_selective:
+            validate_handoff_items_against_mm_inputs(
+                parsed.items,
+                obj.mm_inputs.mm_items if obj.mm_inputs is not None else None,
+            )
             obj.need_wait_for_mm_inputs = False
             obj.num_items_assigned = None
             obj.encoder_urls = None
