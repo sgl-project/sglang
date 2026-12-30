@@ -904,6 +904,9 @@ class _FakeResolvedArgs:
     speculative_adaptive_config: A[str | None, Arg(help="c"), NS("spec")] = None
     load_format: A[str, Arg(help="lf"), NS("model")] = "auto"
     remote_instance_weight_loader_backend: A[str, Arg(help="rb"), NS("model")] = "nccl"
+    remote_instance_weight_loader_start_seed: A[bool, Arg(help="rss"), NS("model")] = (
+        False
+    )
     remote_instance_weight_loader_start_seed_via_transfer_engine: A[
         bool, Arg(help="rs"), NS("model")
     ] = False
@@ -1668,6 +1671,13 @@ class TestDerivedPredicatesAgreeAcrossTiers(_IsolatedServerArgs):
     def test_remote_instance_transfer_engine_matches_the_record(self):
         from sglang.srt.arg_groups.overrides import remote_instance_transfer_engine_of
         from sglang.srt.runtime_context import remote_instance_transfer_engine_enabled
+
+        args = _FakeResolvedArgs(
+            remote_instance_weight_loader_start_seed=True,
+            remote_instance_weight_loader_backend="transfer_engine",
+        )
+        get_context().set_server_args(args)
+        self.assertTrue(remote_instance_transfer_engine_enabled())
 
         backends = ("nccl", "transfer_engine", "modelexpress")
         transports = (None, '{"transport": "transfer_engine"}', '{"transport": "nixl"}')

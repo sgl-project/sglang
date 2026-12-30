@@ -236,7 +236,22 @@ def handle_load_format(server_args: Any):
     if cfg.custom_weight_loader is None:
         declare_resolution(server_args, "_handle_load_format", custom_weight_loader=[])
 
-    if cfg.load_format == "remote_instance":
+    if cfg.remote_instance_weight_loader_start_seed:
+        if cfg.remote_instance_weight_loader_start_seed_via_transfer_engine:
+            raise ValueError(
+                "Choose either a snapshot seed or a legacy TransferEngine seed"
+            )
+        if cfg.weight_cache_mode != "off" or cfg.startup_weight_load_mode == "overlap":
+            raise ValueError("Remote snapshots cannot use local IPC or startup overlap")
+        if cfg.load_format != "auto" or cfg.nnodes != 1:
+            raise ValueError("A snapshot seed requires --load-format auto on one node")
+        if cfg.remote_instance_weight_loader_backend != "transfer_engine":
+            raise ValueError("Select transfer_engine for the snapshot seed")
+        if not validate_transfer_engine(server_args):
+            raise ValueError(
+                "Snapshot seeds require Mooncake with memory saver disabled"
+            )
+    elif cfg.load_format == "remote_instance":
         if cfg.remote_instance_weight_loader_backend != "modelexpress" and (
             cfg.remote_instance_weight_loader_seed_instance_ip is None
             or cfg.remote_instance_weight_loader_seed_instance_service_port is None

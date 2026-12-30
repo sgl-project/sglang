@@ -3713,7 +3713,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         logger.info("Loading weights from remote instance ...")
         load_config = self.load_config
 
-        assert load_config.load_format == LoadFormat.REMOTE_INSTANCE, (
+        assert load_config.load_format in (
+            LoadFormat.REMOTE_INSTANCE,
+            RemoteInstanceModelLoader,
+        ), (
             f"Model loader {self.load_config.load_format} is not supported for "
             f"load format {load_config.load_format}"
         )
@@ -4917,6 +4920,22 @@ def get_model_loader(
         return RemoteModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.REMOTE_INSTANCE:
+        if (
+            load_config.remote_instance_weight_loader_backend
+            == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE
+        ):
+            from sglang.srt.weight_cache.snapshot_loader import WeightSnapshotLoader
+            from sglang.srt.weight_cache.sources.peer import PeerSource
+
+            # Only a TransferEngine seed without a snapshot endpoint can serve
+            # the legacy named-parameter protocol. Never fall back to disk.
+            source = PeerSource(load_config, required=True, allow_legacy=True)
+            return WeightSnapshotLoader(
+                dataclasses.replace(
+                    load_config, fallback_load_format=RemoteInstanceModelLoader
+                ),
+                sources=(source,),
+            )
         return RemoteInstanceModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.PRIVATE:

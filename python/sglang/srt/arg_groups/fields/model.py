@@ -460,8 +460,12 @@ class Model(msgspec.Struct):
     ] = None
     remote_instance_weight_loader_backend: A[
         Literal["transfer_engine", "nccl", "modelexpress"],
-        "The backend for loading weights from remote instance. Can be 'transfer_engine', 'nccl', or 'modelexpress'. Default is 'nccl'.",
+        "Backend for remote_instance loading. Snapshots use transfer_engine (Mooncake).",
     ] = "nccl"
+    remote_instance_weight_loader_start_seed: A[
+        bool,
+        "Publish a weight snapshot for remote_instance readers using the selected backend.",
+    ] = False
     remote_instance_weight_loader_start_seed_via_transfer_engine: A[
         bool,
         "Start seed server via transfer engine backend for remote instance weight loader.",
