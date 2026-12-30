@@ -755,6 +755,7 @@ def draft_extend_for_decode(
     *,
     draft_runner: ModelRunner,
     cuda_graph_runner_for_draft_extend: Optional[BaseRunner],
+    cuda_graph_runner: Optional[BaseRunner] = None,
     speculative_num_draft_tokens: int,
     topk: int,
     device: str,
@@ -873,8 +874,26 @@ def draft_extend_for_decode(
             )
         else:
             dsa_extend_topk_capture = forward_batch.spec_info.dsa_seed_topk_capture
-        # Fancy indexing returns a fresh tensor (detached from the buffer).
-        dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
+        dst_seed = (
+            cuda_graph_runner.buffers.dsa_seed_topk
+            if (
+                can_run_decode_cuda_graph
+                and cuda_graph_runner_for_draft_extend.keep_hidden_in_place
+                and cuda_graph_runner is not None
+            )
+            else None
+        )
+        if dst_seed is not None and select_index.shape[0] <= dst_seed.shape[0]:
+            dsa_seed_topk_indices = dst_seed[: select_index.shape[0]]
+            torch.index_select(
+                dsa_extend_topk_capture,
+                0,
+                select_index,
+                out=dsa_seed_topk_indices,
+            )
+        else:
+            # Fancy indexing returns a fresh tensor (detached from the buffer).
+            dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
     if not can_run_decode_cuda_graph:
         if draft_logits_output.next_token_logits is not None:

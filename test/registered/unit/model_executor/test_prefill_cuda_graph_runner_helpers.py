@@ -14,11 +14,14 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     build_prefill_registry,
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
+    _resolve_transformer_layer_model,
     get_prefill_num_tokens_to_capture,
 )
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -152,6 +155,7 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
                         SimpleNamespace(
                             moe_num_token_non_padded=lambda: None,
                             moe_dp_real_rows=lambda: None,
+                            forward_mode=ForwardMode.EXTEND,
                         ),
                         num_tokens=4,
                         raw_num_tokens=2,
@@ -300,6 +304,96 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             buffers.pp_proxy_tensors["hidden_states"][:3],
             hidden_only_proxy["hidden_states"],
         )
+
+    def test_nextn_layer_resolution_and_draft_input_embeds_slot_clamping(self):
+        nb = SimpleNamespace(decoder=SimpleNamespace(self_attn=object()))
+        self.assertIs(_resolve_transformer_layer_model(SimpleNamespace(model=nb)), nb)
+        with self.assertRaises(RuntimeError):
+            _resolve_transformer_layer_model(
+                SimpleNamespace(model=SimpleNamespace(decoder=object()))
+            )
+        emb = torch.nn.Embedding.from_pretrained(
+            torch.tensor([[10.0, 10.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+        )
+        buf = torch.full((5, 2), 99.0)
+        slot = SimpleNamespace(slice_for=lambda _b, n: buf[:n])
+        mr = SimpleNamespace(
+            is_draft_worker=True,
+            model=SimpleNamespace(get_input_embeddings=lambda: emb),
+        )
+        r = SimpleNamespace(
+            _input_embeds_arg_idx=3,
+            buffer_registry=SimpleNamespace(get_slot=lambda _: slot),
+            model_runner=mr,
+        )
+        fill = PrefillCudaGraphRunner._fill_input_embeds_slot
+        fill(r, (torch.tensor([2, -5, 10**12, 999, -999]),), {}, 5, 3)
+        torch.testing.assert_close(
+            buf, torch.tensor([[2.0] * 2, [10.0] * 2, [10.0] * 2, [0.0] * 2, [0.0] * 2])
+        )
+        mm = torch.tensor([[5.0, 6.0], [7.0, 8.0], [0.0, 0.0]])
+        fb = SimpleNamespace(
+            mm_input_embeds=mm,
+            forward_mode=ForwardMode.EXTEND,
+            contains_mm_inputs=lambda: True,
+            extend_start_loc=torch.tensor([0]),
+            extend_seq_lens=torch.tensor([3]),
+        )
+        fill(r, (torch.tensor([10**12, 10**12 + 1, 2, 999, 999]),), {}, 5, 3, fb)
+        torch.testing.assert_close(
+            buf,
+            torch.tensor([[5.0, 6.0], [7.0, 8.0], [2.0, 2.0], [0.0, 0.0], [0.0, 0.0]]),
+        )
+
+    def test_cuda_graph_backend_precedence_and_warnings(self):
+        import logging
+
+        import msgspec
+
+        from sglang.srt.arg_groups.cuda_graph_hook import parse_cuda_graph_config
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.model_executor.cuda_graph_config import Backend as B
+
+        p0, d0 = (
+            {"disable_prefill_cuda_graph": True},
+            {"disable_decode_cuda_graph": True},
+        )
+        d1 = {**d0, "cuda_graph_backend_decode": B.FULL}
+        for fields, phase, exp, warn_s in (
+            (p0, "prefill", B.DISABLED, None),
+            (
+                {**p0, "cuda_graph_backend_prefill": B.BREAKABLE},
+                "prefill",
+                B.BREAKABLE,
+                "--cuda-graph-backend-prefill=breakable",
+            ),
+            (
+                {**d1, "cuda_graph_config": {"decode": {"backend": B.DISABLED}}},
+                "decode",
+                B.DISABLED,
+                None,
+            ),
+            (
+                {**d0, "cuda_graph_config": {"decode": {"backend": B.FULL}}},
+                "decode",
+                B.FULL,
+                "--cuda-graph-config decode.backend=full",
+            ),
+        ):
+            sa = ServerArgs(model_path="dummy")
+            for k, v in fields.items():
+                msgspec.Struct.__setattr__(sa, k, v)
+            if warn_s is None:
+                parse_cuda_graph_config(sa)
+            else:
+                with self.assertLogs(
+                    "sglang.srt.arg_groups.cuda_graph_hook", level=logging.WARNING
+                ) as cm:
+                    parse_cuda_graph_config(sa)
+                self.assertTrue(any(warn_s in m for m in cm.output))
+            self.assertEqual(
+                getattr(resolution_result(sa, "cuda_graph_config"), phase).backend, exp
+            )
 
 
 if __name__ == "__main__":

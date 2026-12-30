@@ -22,7 +22,11 @@ from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    PPProxyTensors,
+    draft_input_position_shift,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
@@ -333,13 +337,23 @@ def prepare_for_draft_extend(
     # gpu_only emits device tensors to skip H2D.
     fused_lengths = gpu_only and batch.seq_lens.is_cuda
     extend_position_info = None
+    draft_extend_mode = (
+        ForwardMode.IDLE
+        if batch.forward_mode.is_idle()
+        else ForwardMode.DRAFT_EXTEND_V2
+    )
+    extend_pos_shift = 0
     if fused_lengths and not widen and draft_extend_input.positions is None:
+        extend_pos_shift = draft_input_position_shift(
+            draft_model_runner, draft_extend_mode
+        )
         batch.prefix_lens, batch.extend_lens, post_seq_lens, extend_position_info = (
             prepare_draft_extend_layout(
                 batch.seq_lens,
                 num_draft_tokens,
                 draft_model_runner.model_config.model_is_mrope
                 and all(x is None for x in batch.multimodal_inputs),
+                position_shift=extend_pos_shift,
             )
         )
     elif fused_lengths:
@@ -362,17 +376,15 @@ def prepare_for_draft_extend(
         if draft_model_runner.spec_algorithm.is_standalone()
         else CaptureHiddenMode.FULL
     )
-    batch.forward_mode = (
-        ForwardMode.IDLE
-        if batch.forward_mode.is_idle()
-        else ForwardMode.DRAFT_EXTEND_V2
-    )
+    batch.forward_mode = draft_extend_mode
     forward_batch = ForwardBatch.init_new(
         batch,
         draft_model_runner,
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=return_hidden_states_before_norm,
         extend_position_info=extend_position_info,
+        draft_position_shift_applied=extend_position_info is not None
+        and extend_pos_shift != 0,
         iteration_ids=None if widen else iteration_ids,
     )
     # Forward sees post-write length (draft extend writes num_draft_tokens
@@ -423,6 +435,7 @@ def prepare_for_draft(
     ``num_steps`` columns; that plan is returned, else None."""
     prepared_positions = None
     prepared_mrope_positions = None
+    draft_pos_shift = 0
     iteration_ids = None
     if not batch.forward_mode.is_idle():
         bs = len(batch.seq_lens)
@@ -447,6 +460,9 @@ def prepare_for_draft(
             )
             if batch.seq_lens.is_cuda and topk == 1:
                 prepared_positions = torch.empty_like(batch.seq_lens)
+                draft_pos_shift = draft_input_position_shift(
+                    draft_model_runner, batch.forward_mode
+                )
                 if draft_model_runner.model_config.model_is_mrope and all(
                     x is None for x in batch.multimodal_inputs
                 ):
@@ -463,6 +479,7 @@ def prepare_for_draft(
                 window_cols,
                 positions=prepared_positions,
                 mrope=prepared_mrope_positions,
+                position_shift=draft_pos_shift,
             )
             if plans_window:
                 iteration_ids = target_translator.plan(
@@ -532,6 +549,8 @@ def prepare_for_draft(
         capture_hidden_mode=capture_mode,
         return_hidden_states_before_norm=False,
         spec_mrope_positions=prepared_mrope_positions,
+        draft_position_shift_applied=prepared_positions is not None
+        and draft_pos_shift != 0,
         iteration_ids=iteration_ids,
         write_cols=None if iteration_ids is None else slice(0, num_steps),
     )

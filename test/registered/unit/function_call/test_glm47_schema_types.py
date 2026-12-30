@@ -434,6 +434,65 @@ class TestGlm47SchemaTypes(CustomTestCase):
         }
         self.check_arguments(schema, {"meta": "1, 2", "kind": "a"})
 
+    def test_forced_and_named_tool_choice_ebnf(self):
+        from xgrammar import Grammar
+        from xgrammar.testing import _is_grammar_accept_string as accept
+
+        from sglang.srt.entrypoints.openai.protocol import (
+            ToolChoice,
+            ToolChoiceFuncName,
+        )
+        from sglang.srt.function_call.function_call_parser import FunctionCallParser
+        from sglang.srt.function_call.glm4_moe_detector import (
+            GlmSpecialTokenConfig,
+            generate_glm_grammar,
+        )
+
+        mk = lambda n, p: Tool(type="function", function=Function(name=n, parameters=p))
+        t1 = mk(
+            "ping",
+            {
+                "type": "object",
+                "properties": {"x": {"type": "string"}},
+                "required": ["x"],
+            },
+        )
+        t2 = mk("noop", {"type": "object"})
+        parser = FunctionCallParser([t1, t2], "glm47")
+        call = (
+            "<tool_call>ping<arg_key>x</arg_key><arg_value>ok</arg_value></tool_call>"
+        )
+        named = ToolChoice(type="function", function=ToolChoiceFuncName(name="ping"))
+        for ch, bad in (
+            (named, "P</think><tool_call>noop</tool_call>"),
+            ("required", "P</think>hi"),
+        ):
+            g = Grammar.from_ebnf(parser.get_structure_constraint(ch, False, True)[1])
+            self.assertEqual(
+                [accept(g, s) for s in ("P</think>" + call, "P</think>hi" + call, bad)],
+                [True, False, False],
+            )
+        ga = Grammar.from_ebnf(parser.get_structure_constraint("auto", True, True)[1])
+        self.assertTrue(accept(ga, "P</think>hi" + call))
+        kw = dict(
+            functions=[t1.function],
+            special_tokens=GlmSpecialTokenConfig(),
+            required=True,
+        )
+        ebnf = generate_glm_grammar(
+            True,
+            chat_template_version="glm45",
+            accommodate_chat_template=True,
+            allow_multiple_assistant_turns=False,
+            **kw,
+        )
+        g45 = Grammar.from_ebnf(ebnf)
+        c45 = "\n<tool_call>ping\n<arg_key>x</arg_key>\n<arg_value>ok</arg_value>\n</tool_call>"
+        self.assertEqual(
+            [accept(g45, "\n<think>P</think>" + s) for s in (c45, "\nhi" + c45)],
+            [True, False],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

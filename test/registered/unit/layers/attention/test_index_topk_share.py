@@ -164,5 +164,80 @@ def test_invalid_ragged_indices_are_not_clamped(invalid, path):
         _capture(torch.tensor([[invalid, -1]], dtype=torch.int32), path=path)
 
 
+@pytest.mark.parametrize("flattened", [True, False])
+def test_cp_interleave_ragged_seed_translates_before_gather_and_empty_shard(flattened):
+    from types import MethodType
+
+    i32 = lambda v: torch.tensor(v, dtype=torch.int32)
+    gm = Mock(return_value=TopkTransformMethod.RAGGED)
+
+    def _mk(t, lens):
+        fl = (
+            (torch.cat([t[i, :n] for i, n in enumerate(lens)]) if lens else i32([]))
+            if flattened
+            else None
+        )
+        md = SimpleNamespace(
+            page_table_1=t, page_table_1_flattened=fl, indexer_seq_lens_cpu=i32(lens)
+        )
+        b = SimpleNamespace(
+            use_fused_topk=True, get_topk_transform_method=gm, forward_metadata=md
+        )
+        b.resolve = lambda _: b
+        b.prepare_mtp_seed_indices = MethodType(
+            DeepseekSparseAttnBackend.prepare_mtp_seed_indices, b
+        )
+        return b
+
+    bs = [
+        _mk(i32([[10, 11, 0], [30, 31, 32]]), [2, 3]),
+        _mk(i32([[20, 21, 22, 23, 24], [30, 31, 32, 0, 0]]), [5, 3]),
+    ]
+    ls = [
+        i32([[1, 0, -1], [4, 2, -1], [-1, -1, -1]]),
+        i32([[4, 0, -1], [7, 5, -1], [-1, -1, -1]]),
+    ]
+    tr = [b.prepare_mtp_seed_indices(x, ForwardMode.EXTEND) for b, x in zip(bs, ls)]
+    for r, (b, lk) in enumerate(zip(bs, ls)):
+        cap, sent = torch.full((4, 3), -99, dtype=torch.int32), []
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reuse_dsa_topk_indices=False,
+            spec_info=SimpleNamespace(
+                dsa_seed_topk_capture=cap, dsa_seed_topk_select=i32([0, 1, 3]).long()
+            ),
+        )
+        g = lambda x, _f, r=r: (
+            sent.append(x.clone())
+            or torch.stack([x[:2] if i == r else tr[i][:2] for i in (0, 1)], 1).reshape(
+                4, -1
+            )
+        )
+        with (
+            patch.object(index_topk_share, "get_attn_backend", lambda: b),
+            patch.object(index_topk_share, "is_cp_active", lambda _: True),
+            patch.object(index_topk_share, "cp_gather_after_forward", g),
+        ):
+            st = IndexTopKShareState.from_mtp_carry(fb)
+            st.update(lk)
+            assert not sent
+            st.publish()
+        torch.testing.assert_close(sent[0], tr[r])
+        torch.testing.assert_close(
+            cap[:-1], i32([[11, 10, -1], [24, 20, -1], [32, 30, -1]])
+        )
+    eb, z0 = (
+        _mk(torch.empty((0, 0), dtype=torch.int32), []),
+        torch.empty((0, 3), dtype=torch.int32),
+    )
+    assert eb.prepare_mtp_seed_indices(z0, ForwardMode.EXTEND).shape == (0, 3)
+    pad = torch.full((2, 3), -1, dtype=torch.int32)
+    torch.testing.assert_close(
+        eb.prepare_mtp_seed_indices(pad, ForwardMode.EXTEND), pad
+    )
+    with pytest.raises(IndexError):
+        eb.prepare_mtp_seed_indices(i32([[0, -1, -1]]), ForwardMode.EXTEND)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

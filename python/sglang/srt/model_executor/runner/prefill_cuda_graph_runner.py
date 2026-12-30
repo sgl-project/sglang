@@ -276,6 +276,13 @@ def _resolve_transformer_layer_model(model: torch.nn.Module) -> torch.nn.Module:
         seen.add(obj_id)
         layer_model = layer_model.model
 
+    # A DeepSeek-style MTP draft (DeepseekModelNextN) holds its single block as
+    # ``decoder``; its forward is the transformer body the graph captures.
+    if not hasattr(layer_model, "layers") and hasattr(
+        getattr(layer_model, "decoder", None), "self_attn"
+    ):
+        return layer_model
+
     if not hasattr(layer_model, "layers"):
         raise RuntimeError(
             f"could not resolve inner layer_model on {type(model).__name__}; "
@@ -2680,8 +2687,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if received_rows < captured_rows:
                 buffer[received_rows:captured_rows].zero_()
 
-    def _fill_input_embeds_slot(self, args, layer_kwargs, static_num_tokens: int):
+    def _fill_input_embeds_slot(
+        self,
+        args,
+        layer_kwargs,
+        static_num_tokens: int,
+        raw_num_tokens: int,
+        forward_batch: Optional[ForwardBatch] = None,
+    ):
         """A text-only batch would otherwise replay the captured input_embeds."""
+        slot = self.buffer_registry.get_slot("input_embeds").slice_for(
+            1, static_num_tokens
+        )
         ie_idx = self._input_embeds_arg_idx
         ie = layer_kwargs.get("input_embeds")
         if ie is None:
@@ -2693,16 +2710,47 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             if input_ids is None and len(args) > 0:
                 input_ids = args[0]
             embed = getattr(self.model_runner.model, "get_input_embeddings", None)
-            assert input_ids is not None and embed is not None, (
-                "prefill CUDA graph replay needs input_embeds for the static "
-                "slot, and the model exposes no get_input_embeddings()"
+
+            def _embed_clamped(ids: torch.Tensor) -> torch.Tensor:
+                assert input_ids is not None and embed is not None, (
+                    "prefill CUDA graph replay needs input_embeds for the static "
+                    "slot, and the model exposes no get_input_embeddings()"
+                )
+                embed_tokens = embed()
+                vocab = getattr(embed_tokens, "num_embeddings", None)
+                if vocab is not None:
+                    ids = ids.masked_fill((ids < 0) | (ids >= vocab), 0)
+                return embed_tokens(ids)
+
+            mm_embeds = (
+                getattr(forward_batch, "mm_input_embeds", None)
+                if getattr(self.model_runner, "is_draft_worker", False)
+                else None
             )
-            ie = embed()(input_ids)
-        slot_slice = self.buffer_registry.get_slot("input_embeds").slice_for(
-            1, static_num_tokens
-        )[: ie.shape[0]]
+            if mm_embeds is not None:
+                ie = mm_embeds[:raw_num_tokens]
+                slot[: ie.shape[0]].copy_(ie)
+                if (
+                    forward_batch.forward_mode.is_extend()
+                    and forward_batch.contains_mm_inputs()
+                    and not forward_batch.forward_mode.is_draft_extend_v2()
+                ):
+                    last = (
+                        forward_batch.extend_start_loc
+                        + forward_batch.extend_seq_lens
+                        - 1
+                    ).long()
+                    slot[last] = _embed_clamped(input_ids[last]).to(slot.dtype)
+                if ie.shape[0] < static_num_tokens:
+                    slot[ie.shape[0] :].zero_()
+                return
+            # Clamp uninitialized pad rows in static/draft-extend input_ids before lookup.
+            ie = _embed_clamped(input_ids[:raw_num_tokens])
+        slot_slice = slot[: ie.shape[0]]
         if slot_slice.data_ptr() != ie.data_ptr():
             slot_slice.copy_(ie)
+        if ie.shape[0] < static_num_tokens:
+            slot[ie.shape[0] :].zero_()
 
     def _pack_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
@@ -2749,7 +2797,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.pp_group.is_first_rank
                 and self.buffer_registry.has_slot("input_embeds")
             ):
-                self._fill_input_embeds_slot(args, layer_kwargs, static_num_tokens)
+                self._fill_input_embeds_slot(
+                    args,
+                    layer_kwargs,
+                    static_num_tokens,
+                    raw_num_tokens,
+                    forward_batch=forward_batch,
+                )
             if self.buffer_registry.has_slot("input_deepstack_embeds"):
                 _refresh_deepstack_replay_slot(
                     slot=self.buffer_registry.get_slot(

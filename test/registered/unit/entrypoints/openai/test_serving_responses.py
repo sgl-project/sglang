@@ -1734,6 +1734,38 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
+def test_empty_prompt_guard_rejects_empty_text_only_request():
+    from types import SimpleNamespace as NS
+
+    from sglang.srt.managers.io_struct import GenerateReqInput
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+    from sglang.test.test_utils import published_topology
+
+    class _TM(TokenizerManager):
+        def __init__(self):
+            self.model_config = NS(
+                is_encoder_decoder=False, joint_head_config=None, pointer_head=None
+            )
+            self.is_single_token_read = self.validate_total_tokens = False
+            self.allow_auto_truncate = False
+            self.max_req_input_len = self.max_req_len = 4096
+            self.num_reserved_tokens = 0
+
+    vtm = _TM()
+    with published_topology():
+        with pytest.raises(ValueError, match="empty"):
+            vtm._validate_one_request(GenerateReqInput(text="", sampling_params={}), [])
+        for kw in (
+            {"input_embeds": [[0.1]]},
+            {"text": "", "need_wait_for_mm_inputs": True},
+            {"text": "", "session_params": {"id": "s"}},
+        ):
+            mm = "need_wait_for_mm_inputs" in kw
+            vtm._validate_one_request(
+                GenerateReqInput(sampling_params={}, **kw), [], is_multimodal=mm
+            )
+
+
 class _FakeBrowserTool(Tool):
     """Records the browser calls a response actually dispatched."""
 

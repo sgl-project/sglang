@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
@@ -25,6 +26,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_platform,
     process_model_config,
 )
 from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_mlu, is_musa, is_npu
@@ -709,23 +711,29 @@ def resolve_fp8_mqa_logits_fn():
 
 
 def use_bf16_indexer_logits() -> bool:
-    return envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get() and is_cuda()
+    return (
+        envs.SGLANG_DSA_INDEXER_BF16_LOGITS.get()
+        and is_cuda()
+        and get_platform().is_sm100
+    )
 
 
-def fp8_mqa_logits_bf16(q_fp8, kv_fp8, weights, ks, ke):
+def fp8_mqa_logits_bf16(q_fp8, kv_fp8, weights, ks, ke, *, alloc_ctx=None):
     import deep_gemm
 
     schedule_meta = deep_gemm.get_mqa_logits_metadata_legacy(
         ks, ke, kv_fp8[0].shape[0], q_fp8.shape[1]
     )
-    return deep_gemm.fp8_fp4_mqa_logits_legacy(
-        q_fp8,
-        kv_fp8,
-        weights.to(torch.bfloat16),
-        ks,
-        ke,
-        False,
-        0,
-        torch.bfloat16,
-        schedule_meta,
-    )
+    weights_bf16 = weights.to(torch.bfloat16)
+    with alloc_ctx if alloc_ctx is not None else nullcontext():
+        return deep_gemm.fp8_fp4_mqa_logits_legacy(
+            q_fp8,
+            kv_fp8,
+            weights_bf16,
+            ks,
+            ke,
+            False,
+            0,
+            torch.bfloat16,
+            schedule_meta,
+        )

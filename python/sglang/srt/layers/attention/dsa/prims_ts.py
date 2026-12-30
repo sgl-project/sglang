@@ -15,6 +15,8 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.layers.attention.dsa.dsa_dcp import SPARSE_MLA_MAX_ROWS_PER_LAUNCH
+
 logger = logging.getLogger(__name__)
 
 # Each row count up to this gets its own kept plan, for graph shapes and eager
@@ -150,15 +152,40 @@ class PrimsTSSparseMLA:
         lengths: torch.Tensor,
         sm_scale: float,
         kv_scale: float,
+        out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """q [rows, H, 576] E4M3; kv_cache raw rows viewable as [N, 576] E4M3;
         indices [rows, K] int32 cache rows (-1 holes); lengths [rows] int32 <= K.
         Returns BF16 [rows, H, 512] and natural-log LSE [rows, H] (-inf, zero
         output for a row with no keys)."""
         rows, heads, head_dim = q.shape
-        out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
+        if out is None:
+            out = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=q.device)
+        elif (
+            out.shape != (rows, heads, 512)
+            or out.dtype != torch.bfloat16
+            or out.device != q.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                f"Prims-TS output buffer must be contiguous bfloat16 {(rows, heads, 512)} "
+                f"on {q.device}; got {tuple(out.shape)} {out.dtype} on {out.device}"
+            )
         lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
         if rows == 0:
+            return out, lse
+        if rows > SPARSE_MLA_MAX_ROWS_PER_LAUNCH:
+            for s in range(0, rows, SPARSE_MLA_MAX_ROWS_PER_LAUNCH):
+                e = min(s + SPARSE_MLA_MAX_ROWS_PER_LAUNCH, rows)
+                _, lse[s:e] = self.forward(
+                    q=q[s:e],
+                    kv_cache=kv_cache,
+                    indices=indices[s:e],
+                    lengths=lengths[s:e],
+                    sm_scale=sm_scale,
+                    kv_scale=kv_scale,
+                    out=out[s:e],
+                )
             return out, lse
         width = indices.shape[1]
         wrapper, qo_indptr = self._wrapper(rows=rows, heads=heads, width=width)

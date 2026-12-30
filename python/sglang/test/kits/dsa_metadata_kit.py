@@ -41,6 +41,7 @@ def make_backend(mode, seq, req, *, fusion=True, index_kpool=POOL, drop_wide=Fal
     backend.dsa_index_topk = TOPK
     backend.dsa_index_kpool = index_kpool
     backend.speculative_num_draft_tokens = NEXT_N
+    backend.draft_decode_len = 0
     backend.dsa_drop_wide_page_table = drop_wide
     backend.dsa_decode_impl = "fa3"
     backend.dsa_prefill_impl = "fa3"

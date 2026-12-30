@@ -450,6 +450,69 @@ class TestDSABackendDPPadding(CustomTestCase):
                 if buf is not None:
                     self.assertTrue(torch.all(buf == 0))
 
+    def test_trtllm_live_row_and_per_token_planning(self):
+        i32 = lambda v: torch.tensor(v, dtype=torch.int32)
+        mod = "sglang.srt.layers.attention.dsa_backend"
+        lyr = SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
+        )
+        for pre, pt in ((False, False), (True, False), (True, True)):
+            cs = [12] if pt else ([8, 12, 0, 0] if pre else [8, 12])
+            md = SimpleNamespace(
+                cache_seqlens_int32=i32(cs),
+                page_table_1=torch.zeros((2, 12), dtype=torch.int32),
+                max_seq_len_k=12,
+            )
+            b = _trtllm_backend(md, dsa_index_topk=2, use_fused_topk=pre)
+            b._get_fused_topk_page_table = lambda idx: idx
+            fb = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND if pre else ForwardMode.DECODE,
+                _attn_output=None if pre else torch.full((4, 4), -7.0),
+            )
+            nq, sl = (
+                (2 if (pre and not pt) else 4),
+                (i32([9, 10, 11, 12]) if pt else md.cache_seqlens_int32),
+            )
+            fi, fid, cap = ModuleType("flashinfer"), ModuleType("flashinfer.decode"), {}
+            fid.trtllm_batch_decode_with_kv_cache_mla = lambda **kw: (
+                cap.update(kw)
+                or torch.ones((kw["query"].shape[0], 1, 2, 2), dtype=torch.bfloat16)
+            )
+            fi.decode = fid
+            with (
+                patch.dict("sys.modules", {"flashinfer": fi, "flashinfer.decode": fid}),
+                patch(
+                    f"{mod}.transform_index_page_table_decode",
+                    lambda **_: torch.zeros((2, 2), dtype=torch.int32),
+                ),
+                patch(f"{mod}.dsa_use_prefill_cp", lambda _: False),
+                patch(
+                    f"{mod}.grow_multi_ctas_kv_counter_buffer_if_needed",
+                    return_value=None,
+                ),
+                patch(
+                    f"{mod}.dsa_cache_seqlens_may_be_padded", lambda _: pre and not pt
+                ),
+            ):
+                kv = torch.empty((4, 1, 2))
+                kw = dict(
+                    save_kv_cache=False,
+                    topk_indices=torch.zeros((nq, 2), dtype=torch.int32),
+                    is_prefill=pre,
+                )
+                out = DeepseekSparseAttnBackend._forward_trtllm(
+                    b, torch.ones((nq, 2, 3)), kv, kv, lyr, fb, sl, **kw
+                )
+            eq = 4 if pt else 2
+            self.assertEqual(
+                (cap["query"].shape, cap["seq_lens"].tolist()),
+                ((eq, 1, 2, 3), [9, 10, 11, 12] if pt else [8, 12]),
+            )
+            self.assertEqual(out.shape, (4 if pt or not pre else 2, 1, 2, 2))
+            self.assertTrue(torch.all(out[:eq] == 1) and torch.all(out[eq:] == 0))
+            if not pre:
+                self.assertTrue(torch.all(fb._attn_output == -7))
+
 
 class TestDSADeterministicPrefillPath(CustomTestCase):
     def test_deterministic_never_takes_the_dense_one_shot_prefill(self):

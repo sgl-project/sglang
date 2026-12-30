@@ -6,6 +6,8 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING
 
+import torch
+
 from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_decode_metadata,
     fused_dsa_draft_extend_metadata,
@@ -26,6 +28,21 @@ if TYPE_CHECKING:
 _is_hip = is_hip()
 
 logger = logging.getLogger(__name__)
+
+
+def _set_paged_mqa_ctx_lens_2d(
+    metadata: DSAMetadata, seqlens_32_2d: torch.Tensor
+) -> None:
+    dst = metadata.paged_mqa_ctx_lens_2d
+    if dst is None:
+        object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
+    elif not (
+        dst.data_ptr() == seqlens_32_2d.data_ptr()
+        and dst.shape == seqlens_32_2d.shape
+        and dst.stride() == seqlens_32_2d.stride()
+        and dst.dtype == seqlens_32_2d.dtype
+    ):
+        dst.copy_(seqlens_32_2d)
 
 
 def kpool_metadata_fusion_supported(kpool, page_size, topk):
@@ -77,7 +94,6 @@ class DSAMetadataManagementMixin:
         # Track whether fused kernel succeeded
         fused_kernel_succeeded = False
 
-        # Use fused CUDA kernel for all copy operations
         if is_cuda() or _is_hip:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
@@ -272,10 +288,7 @@ class DSAMetadataManagementMixin:
             # the exact refresh the recompute path performs -- it is a single
             # small view/copy, not part of the duplicated derived work.
             seqlens_32_2d = metadata.cache_seqlens_int32.contiguous().view(bs, 1)
-            if metadata.paged_mqa_ctx_lens_2d is None:
-                object.__setattr__(metadata, "paged_mqa_ctx_lens_2d", seqlens_32_2d)
-            else:
-                metadata.paged_mqa_ctx_lens_2d.copy_(seqlens_32_2d)
+            _set_paged_mqa_ctx_lens_2d(metadata, seqlens_32_2d)
 
         self._copy_kpool_metadata_from_sibling(metadata, src_metadata)
 
