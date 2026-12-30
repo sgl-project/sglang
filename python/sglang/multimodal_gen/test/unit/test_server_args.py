@@ -4459,21 +4459,40 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertFalse(args.sp_split_auto)
         self.assertEqual(args.ulysses_degree, 4)
 
-    def test_higher_sp_keeps_heads_whole_when_ulysses_cannot_split_them(self):
-        # Z-Image's 30 heads do not split over 4 or 8 Ulysses ranks
-        for num_gpus in (4, 8):
-            with self.subTest(num_gpus=num_gpus):
+    def test_higher_sp_auto_factors_non_divisible_heads_via_gcd(self):
+        # Non-divisible TP-local query heads auto-factor via u = gcd(local_q, sp):
+        # 2D U x K when u > 1, 1D K=sp when u == 1.
+        odd_cfg = PipelineConfig()
+        odd_cfg.dit_config.arch_config.num_attention_heads = 15
+        cases = (
+            # Z-Image 30H on 4 GPUs -> gcd(30, 4) = 2 -> U=2 x K=2
+            (ZImagePipelineConfig(), 4, 1, 4, 2, 2),
+            # Z-Image 30H on 8 GPUs -> gcd(30, 8) = 2 -> U=2 x K=4
+            (ZImagePipelineConfig(), 8, 1, 8, 2, 4),
+            # SANA-WM 20H on 8 GPUs -> gcd(20, 8) = 4 -> U=4 x K=2
+            (SanaWMPipelineConfig(), 8, 1, 8, 4, 2),
+            # MiniMax-H3 56H with tp=4 -> local_q=14, sp=4 -> gcd(14, 4)=2 -> U=2 x K=2
+            (MiniMaxH3PipelineConfig(), 16, 4, 4, 2, 2),
+            # Odd 15H on 4 GPUs -> gcd(15, 4) = 1 -> 1D U=1 x K=4
+            (odd_cfg, 4, 1, 4, 1, 4),
+        )
+        for cfg, num_gpus, tp_size, exp_sp, exp_u, exp_k in cases:
+            with self.subTest(
+                cfg=type(cfg).__name__, num_gpus=num_gpus, tp_size=tp_size
+            ):
                 args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
                         "num_gpus": num_gpus,
+                        "tp_size": tp_size,
                         "performance_mode": "manual",
                     },
-                    ZImagePipelineConfig(),
+                    cfg,
                 )
 
-                self.assertEqual(args.sp_degree, num_gpus)
-                self.assertEqual(args.kv_gather_degree, num_gpus)
+                self.assertEqual(args.sp_degree, exp_sp)
+                self.assertEqual(args.ulysses_degree, exp_u)
+                self.assertEqual(args.kv_gather_degree, exp_k)
                 self.assertTrue(args.sp_split_auto)
                 self.assertEqual(args.ring_degree, 1)
 
@@ -4543,19 +4562,46 @@ class TestKVGatherDegree(unittest.TestCase):
         self.assertTrue(args.use_fsdp_inference)
         self.assertEqual(args.kv_gather_degree, 2)
 
-    def test_kv_gather_does_not_compose_yet(self):
-        for extra in ({"ulysses_degree": 2}, {"ring_degree": 2}):
-            with self.assertRaisesRegex(ValueError, "does not compose"):
-                _from_dict_without_model_resolution(
+    def test_kv_gather_composes_with_ulysses_and_rejects_ring(self):
+        for num_gpus, ulysses, kv_gather in ((4, 2, 2), (8, 4, 2)):
+            with self.subTest(num_gpus=num_gpus, ulysses=ulysses, kv_gather=kv_gather):
+                args = _from_dict_without_model_resolution(
                     {
                         "model_path": "/fake",
-                        "num_gpus": 4,
-                        "sp_degree": 4,
-                        "kv_gather_degree": 2,
+                        "num_gpus": num_gpus,
+                        "ulysses_degree": ulysses,
+                        "kv_gather_degree": kv_gather,
                         "performance_mode": "manual",
-                        **extra,
                     }
                 )
+                self.assertEqual(args.sp_degree, num_gpus)
+                self.assertEqual(args.ulysses_degree, ulysses)
+                self.assertEqual(args.kv_gather_degree, kv_gather)
+                self.assertEqual(args.ring_degree, 1)
+                self.assertFalse(args.sp_split_auto)
+
+        with self.assertRaisesRegex(ValueError, "must equal"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 2,
+                    "ulysses_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "does not compose with ring_degree"):
+            _from_dict_without_model_resolution(
+                {
+                    "model_path": "/fake",
+                    "num_gpus": 4,
+                    "sp_degree": 4,
+                    "ring_degree": 2,
+                    "kv_gather_degree": 2,
+                    "performance_mode": "manual",
+                }
+            )
 
 
 class TestFSDPShardConditions(unittest.TestCase):

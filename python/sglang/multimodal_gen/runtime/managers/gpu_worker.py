@@ -49,6 +49,8 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
     get_classifier_free_guidance_world_size,
+    get_kv_gather_parallel_rank,
+    get_kv_gather_parallel_world_size,
     get_pp_group,
     get_ring_parallel_rank,
     get_ring_parallel_world_size,
@@ -548,6 +550,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             cfg_degree=self.server_args.cfg_parallel_degree or 1,
             ulysses_degree=self.server_args.ulysses_degree,
             ring_degree=self.server_args.ring_degree,
+            kv_gather_degree=self.server_args.kv_gather_degree,
             sp_size=self.server_args.sp_degree,
             dp_size=self.server_args.dp_size,
             distributed_init_method=(
@@ -580,6 +583,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if get_ring_parallel_world_size() != 1:
                 r_rank = get_ring_parallel_rank()
                 suffix += f"_R{r_rank}"
+            if get_kv_gather_parallel_world_size() != 1:
+                kv_rank = get_kv_gather_parallel_rank()
+                suffix += f"_KV{kv_rank}"
             if get_classifier_free_guidance_world_size() != 1:
                 c_rank = get_classifier_free_guidance_rank()
                 suffix += f"_C{c_rank}"

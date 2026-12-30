@@ -1857,8 +1857,10 @@ class ServerArgs(DisaggServerArgsMixin):
         # adjust sp_degree: allocate all remaining GPUs after TP, PP and DP
         if self.sp_degree is None:
             if current_platform.is_cpu():
-                # CPU supports Ulysses / KV-Gather SP.
-                self.sp_degree = self.ulysses_degree or self.kv_gather_degree or 1
+                # CPU supports Ulysses / KV-Gather SP (including 2D composition).
+                self.sp_degree = (self.ulysses_degree or 1) * (
+                    self.kv_gather_degree or 1
+                )
             else:
                 num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
                 if self.enable_cfg_parallel:
@@ -1875,26 +1877,46 @@ class ServerArgs(DisaggServerArgsMixin):
             and self.sp_degree != 1
         ):
             if self.sp_degree == 2:
-                # measured-win zone for the K/V-gather exchange; layers whose
-                # calls the gather path cannot take fall back to Ulysses
+                # measured-win zone for the K/V-gather exchange; alias
+                # ulysses_degree=2 so layers/DiTs that cannot take K/V gather
+                # fall back seamlessly to Ulysses over the 2-rank SP group
                 self.kv_gather_degree = 2
+                self.ulysses_degree = 2
                 self.sp_split_auto = True
                 logger.info(
                     "Automatically set kv_gather_degree=sp_degree=2; set "
                     "--ulysses-degree explicitly to keep the Ulysses exchange"
                 )
-            elif self._dit_num_attention_heads() % self.sp_degree:
-                # Ulysses splits attention heads across the SP ranks and fails
-                # at the first all-to-all; K/V gather keeps every head local
-                self.kv_gather_degree = self.sp_degree
-                self.sp_split_auto = True
-                logger.info(
-                    "Automatically set kv_gather_degree=sp_degree=%d: the DiT's "
-                    "%d attention heads do not divide across %d Ulysses ranks",
-                    self.sp_degree,
-                    self._dit_num_attention_heads(),
-                    self.sp_degree,
-                )
+            elif (
+                local_q_heads := self._dit_local_attention_heads()
+            ) > 0 and local_q_heads % self.sp_degree != 0:
+                u = math.gcd(local_q_heads, self.sp_degree)
+                if u > 1:
+                    self.ulysses_degree = u
+                    self.kv_gather_degree = self.sp_degree // u
+                    self.sp_split_auto = True
+                    logger.info(
+                        "Automatically set 2D SP ulysses_degree=%d, "
+                        "kv_gather_degree=%d (sp_degree=%d): the DiT's %d "
+                        "TP-local query heads share gcd=%d with sp_degree",
+                        self.ulysses_degree,
+                        self.kv_gather_degree,
+                        self.sp_degree,
+                        local_q_heads,
+                        u,
+                    )
+                else:
+                    # No common factor with sp_degree: keep every head local
+                    self.kv_gather_degree = self.sp_degree
+                    self.sp_split_auto = True
+                    logger.info(
+                        "Automatically set kv_gather_degree=sp_degree=%d: the "
+                        "DiT's %d TP-local query heads share no factor with %d "
+                        "Ulysses ranks",
+                        self.sp_degree,
+                        local_q_heads,
+                        self.sp_degree,
+                    )
             else:
                 self.ulysses_degree = self.sp_degree
                 logger.info(
@@ -1906,12 +1928,15 @@ class ServerArgs(DisaggServerArgsMixin):
         if self.kv_gather_degree is None:
             self.kv_gather_degree = 1
 
-        if self.kv_gather_degree > 1:
-            if (self.ulysses_degree or 1) != 1 or (self.ring_degree or 1) != 1:
-                raise ValueError(
-                    "kv_gather_degree does not compose with ulysses_degree or "
-                    "ring_degree yet; set exactly one of them above 1"
-                )
+        if self.ring_degree is None:
+            self.ring_degree = 1
+            logger.debug(f"Ring degree not set, using default value {self.ring_degree}")
+
+        if self.kv_gather_degree > 1 and self.ring_degree > 1:
+            raise ValueError(
+                "kv_gather_degree does not compose with ring_degree; "
+                "both occupy the outer sequence-sharding slot"
+            )
 
         if self.ulysses_degree is None:
             self.ulysses_degree = 1
@@ -1919,16 +1944,6 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"Ulysses degree not set, using default value {self.ulysses_degree}"
             )
 
-        if self.ring_degree is None:
-            self.ring_degree = 1
-            logger.debug(f"Ring degree not set, using default value {self.ring_degree}")
-
-        if self.kv_gather_degree > 1:
-            # K/V-gather rows occupy the contiguous inner SP dimension; the
-            # process groups are built from ulysses_degree, so alias it until
-            # gather gets a first-class dimension (needed only once it
-            # composes with Ulysses).
-            self.ulysses_degree = self.kv_gather_degree
         if current_platform.is_cpu():
             # On CPU, the number of GPUs is determined by the TP and SP degrees.
             self.num_gpus = self.tp_size * self.sp_degree
@@ -1938,6 +1953,14 @@ class ServerArgs(DisaggServerArgsMixin):
         dit_config = getattr(self.pipeline_config, "dit_config", None)
         arch_config = getattr(dit_config, "arch_config", None)
         return getattr(arch_config, "num_attention_heads", 0) or 0
+
+    def _dit_local_attention_heads(self) -> int:
+        """TP-local query head count from the DiT arch config, or 0 if unset."""
+        q_heads = self._dit_num_attention_heads()
+        tp_size = self.tp_size or 1
+        if q_heads <= 0 or tp_size < 1 or q_heads % tp_size != 0:
+            return 0
+        return q_heads // tp_size
 
     def _model_default_uses_cfg(self) -> bool:
         """
@@ -2791,12 +2814,14 @@ class ServerArgs(DisaggServerArgsMixin):
             help=(
                 "Sequence-parallel degree that splits rows inside attention "
                 "and exchanges with one K/V all-gather (queries stay local) "
-                "instead of Ulysses all-to-all. Non-causal attention only; "
-                "does not compose with --ulysses-degree/--ring-degree yet. "
-                "When no SP degree is set explicitly, sp_degree=2 defaults to "
-                "kv_gather_degree=2 (its measured-win zone); higher degrees "
-                "default to Ulysses when the DiT's attention heads divide by "
-                "sp_degree, and to K/V gather otherwise."
+                "instead of ring rotation. Non-causal attention only; composes "
+                "with --ulysses-degree as 2D SP (sp_degree = ulysses_degree * "
+                "kv_gather_degree), and is mutually exclusive with "
+                "--ring-degree. When no SP degree is set explicitly, "
+                "sp_degree=2 defaults to kv_gather_degree=2 (its measured-win "
+                "zone); higher degrees default to Ulysses when TP-local query "
+                "heads divide by sp_degree, or auto-factor into 2D "
+                "ulysses=gcd(local_q_heads, sp_degree) x kv_gather otherwise."
             ),
         )
         parser.add_argument(
@@ -4562,11 +4587,14 @@ class ServerArgs(DisaggServerArgsMixin):
     def _validate_parallelism(self):
         if self.kv_gather_degree < 1:
             raise ValueError("kv_gather_degree must be >= 1")
-        if self.kv_gather_degree > 1 and self.sp_degree != self.kv_gather_degree:
+        if self.ulysses_degree < 1:
+            raise ValueError("ulysses_degree must be >= 1")
+        if self.ring_degree < 1:
+            raise ValueError("ring_degree must be >= 1")
+        if self.kv_gather_degree > 1 and self.ring_degree > 1:
             raise ValueError(
-                f"kv_gather_degree ({self.kv_gather_degree}) must equal "
-                f"sp_degree ({self.sp_degree}); check how many GPUs remain for "
-                "sequence parallelism after dp/tp/cfg"
+                "kv_gather_degree does not compose with ring_degree; "
+                "both occupy the outer sequence-sharding slot"
             )
 
         if self.nnodes < 1:
@@ -4653,11 +4681,22 @@ class ServerArgs(DisaggServerArgsMixin):
                 f") = {num_gpus_per_group}"
             )
         if current_platform.is_cpu() and self.ring_degree != 1:
-            raise ValueError("CPU currently supports Ulysses SP only")
-        if self.sp_degree != self.ring_degree * self.ulysses_degree:
+            raise ValueError("CPU currently supports Ulysses and K/V-gather SP only")
+        is_1d_auto_kv_alias = (
+            self.sp_split_auto
+            and self.kv_gather_degree == self.sp_degree
+            and self.ulysses_degree == self.sp_degree
+            and self.ring_degree == 1
+        )
+        effective_sp_product = (
+            self.ulysses_degree * self.ring_degree * self.kv_gather_degree
+        )
+        if not is_1d_auto_kv_alias and self.sp_degree != effective_sp_product:
             raise ValueError(
-                f"sp_degree ({self.sp_degree}) must equal ring_degree * ulysses_degree "
-                f"({self.ring_degree} * {self.ulysses_degree} = {self.ring_degree * self.ulysses_degree})"
+                f"sp_degree ({self.sp_degree}) must equal "
+                f"ulysses_degree * ring_degree * kv_gather_degree "
+                f"({self.ulysses_degree} * {self.ring_degree} * "
+                f"{self.kv_gather_degree} = {effective_sp_product})"
             )
 
     def _validate_cfg_parallel(self):
