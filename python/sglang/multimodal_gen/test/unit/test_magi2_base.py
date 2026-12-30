@@ -115,6 +115,46 @@ def test_nvfp4_gate_up_scale_alignment():
     assert torch.equal(dest[:, 1::2], (scale * 0.75).bfloat16())
 
 
+@pytest.mark.parametrize("ep_size", [1, 2])
+def test_nvfp4_expert_shards(tmp_path, ep_size):
+    """Expert partitions must preserve each packed weight and both scales."""
+    if ep_size > 1 and not torch.cuda.is_available():
+        pytest.skip("Multi-rank NVFP4 loading moves expert shards to CUDA")
+
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_packed import (
+        Magi2PackedCheckpoint,
+    )
+
+    path = tmp_path / "experts.safetensors"
+    prefix = "block.layers.1.mlp.moe_mlp.W_down"
+    gen = torch.Generator().manual_seed(17)
+    tensors = {
+        "weight": torch.randint(256, (4, 128, 32), dtype=torch.uint8, generator=gen),
+        "weight_scale": torch.randint(
+            1, 120, (4, 128, 4), dtype=torch.uint8, generator=gen
+        ).view(torch.float8_e4m3fn),
+        "weight_scale_2": torch.arange(1, 5, dtype=torch.float32),
+    }
+    weights = {f"{prefix}.{k}": v for k, v in tensors.items()}
+    weights[f"{prefix}.comfy_quant"] = torch.tensor(
+        list(b'{"format":"nvfp4","num_experts":4}'), dtype=torch.uint8
+    )
+    save_file(weights, str(path))
+    files = dict.fromkeys(weights, str(path))
+    for rank in range(ep_size):
+        shard = loader.Magi2ExpertShard(
+            ep_size=ep_size, ep_rank=rank, num_heads=2, num_experts=2
+        )
+        reader = Magi2PackedCheckpoint(files, shard, torch.device("cuda"))
+        with reader.stack:
+            packed = reader._projection(prefix, 128, 64, expert=True)
+            for actual, source in zip(packed, tensors.values(), strict=True):
+                expected = source.chunk(ep_size)[rank]
+                assert torch.equal(
+                    actual.view(torch.uint8).cpu(), expected.view(torch.uint8)
+                )
+
+
 def test_base_meta_contract():
     with torch.device("meta"):
         model = Magi2BaseDiT(Magi2BaseConfig())
@@ -139,6 +179,8 @@ def test_base_sharded_load(tmp_path, rank, parallel, monkeypatch):
         patch.object(
             loader, "_load_cpu_read_plan", wraps=loader._load_cpu_read_plan
         ) as cpu_read,
+        # The simulated EP ranks do not belong to the suite's live process group.
+        patch.object(torch.distributed, "is_initialized", return_value=False),
         patch.object(torch.distributed, "get_world_size", return_value=2),
         patch.object(torch.distributed, "get_rank", return_value=rank),
     ):
