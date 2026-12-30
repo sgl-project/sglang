@@ -8,6 +8,7 @@ import os
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
+    has_routed_experts,
     model_config_of,
     record_of,
     resolved_view,
@@ -626,9 +627,7 @@ def validate_mlu_moe_config(view: Any) -> dict:
         and view.moe_runner_backend in ("auto", "mlu")
         and (view.enable_lora or (view.enable_lora is None and view.lora_paths))
     ):
-        from sglang.srt.arg_groups.lora_hook import _has_routed_experts
-
-        if _has_routed_experts(model_config_of(view)):
+        if has_routed_experts(model_config_of(view)):
             raise NotImplementedError("The MLU MoE runner does not support LoRA.")
     if moe_a2a_backend != "mlu":
         return {}

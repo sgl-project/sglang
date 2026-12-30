@@ -1629,7 +1629,6 @@ def _block_fp8_tp_shard_aligned(
 def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
     import torch
 
-    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
@@ -1644,7 +1643,7 @@ def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
         return False
     if model_config.is_fp4_experts:
         return False
-    if not _has_routed_experts(model_config):
+    if not has_routed_experts(model_config):
         return False
     if model_config.dtype != torch.bfloat16:
         return False
@@ -1662,7 +1661,6 @@ def _is_auto_bi_moe_candidate_model(view: Any) -> bool:
 
 
 def _needs_triton_det_fp8_fallback(view: Any) -> bool:
-    from sglang.srt.arg_groups.lora_hook import _has_routed_experts
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
@@ -1675,7 +1673,7 @@ def _needs_triton_det_fp8_fallback(view: Any) -> bool:
         mc = model_config_of(view)
     except Exception:
         return False
-    if mc.is_fp4_experts or not _has_routed_experts(mc):
+    if mc.is_fp4_experts or not has_routed_experts(mc):
         return False
     if effective_quant == "modelopt_fp8":
         return True

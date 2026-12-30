@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -19,11 +20,15 @@ from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
-from sglang.srt.arg_groups.model_override_base import register_model_override
+from sglang.srt.arg_groups.model_override_base import (
+    ResolvedView,
+    register_model_override,
+)
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     _mla_backend_page_constraints,
+    _moe_runner_backend_quant_constraints,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -3396,6 +3401,83 @@ class TestErgoServingBundle(CustomTestCase):
         self.assertEqual(resolution_result(sa, "moe_a2a_backend"), "none")
 
 
+# Re-homed from test_mxfp8_moe_runner_backend.py, a ROCm-side file that
+# #53964 removed from the tree as a 90-line deletion. The gate under test lives in arg_groups/overrides.py
+# alongside the passes this file already covers.
+
+
+@contextlib.contextmanager
+def _platform(*, is_hip: bool, is_gfx95: bool = False, arch: str = "none"):
+    """gfx95 is read straight from utils.device, not through the platform
+    probes, so it is patched where overrides.py imported it.
+
+    Every case pins the Blackwell probes rather than letting them answer from
+    the runner's machine: `override_platform` only replaces the facts it is
+    given, so an unpinned case would resolve flashinfer_trtllm on a CPU runner
+    and be refused on a consumer-Blackwell host.
+    """
+    facts = {"is_hip": is_hip, "is_npu": False, "is_cuda": not is_hip}
+    facts.update(_ARCHES[arch])
+    with override_platform(**facts):
+        with patch(
+            "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+            return_value=is_gfx95,
+        ):
+            yield
+
+
+# The platform answers this pass reads. device_sm is major*10+minor, the same
+# number nvidia-smi prints as a compute capability (12.0 -> 120). "none" is any
+# device outside the Blackwell families, which is what ROCm answers too.
+_ARCHES = {
+    "none": dict(is_sm100=False, is_sm110=False, is_sm120=False, device_sm=0),
+    "sm90": dict(is_sm100=False, is_sm110=False, is_sm120=False, device_sm=90),
+    "sm100": dict(is_sm100=True, is_sm110=False, is_sm120=False, device_sm=100),
+    "sm103": dict(is_sm100=True, is_sm110=False, is_sm120=False, device_sm=103),
+    "sm107": dict(is_sm100=True, is_sm110=False, is_sm120=False, device_sm=107),
+    "sm110": dict(is_sm100=False, is_sm110=True, is_sm120=False, device_sm=110),
+    "sm120": dict(is_sm100=False, is_sm110=False, is_sm120=True, device_sm=120),
+    "sm121": dict(is_sm100=False, is_sm110=False, is_sm120=True, device_sm=121),
+}
+
+
+def _resolve(
+    backend: str,
+    quantization: str = "mxfp8",
+    *,
+    experts: int = 256,
+    text_config: Optional[dict] = None,
+) -> str:
+    """Run the pass and return the backend it resolves to. The pass declares
+    only what it changes, so an empty declaration means the request survived.
+
+    moe_a2a_backend is "none" throughout: the pass reads it to pick the default
+    (flashinfer_megamoe a2a forces a matching runner), and that interaction is
+    out of scope here.
+
+    The device gate asks `has_routed_experts` about the checkpoint, so the fixture
+    supplies the configuration a resolved record carries. `experts=0` is a dense
+    checkpoint; `text_config` replaces the text config outright for the families
+    that declare experts another way.
+    """
+    if text_config is None:
+        text_config = {} if experts == 0 else {"num_experts": experts}
+    if isinstance(text_config, dict):
+        text_config = SimpleNamespace(**text_config)
+    hf_text_config = text_config
+    view = ResolvedView(
+        SimpleNamespace(
+            moe_runner_backend=backend,
+            quantization=quantization,
+            moe_a2a_backend="none",
+            _model_config=SimpleNamespace(
+                hf_text_config=hf_text_config, hf_config=hf_text_config
+            ),
+        )
+    )
+    declared = _moe_runner_backend_quant_constraints(view)
+    return declared.get("moe_runner_backend", backend)
+
 
 class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
     """flashinfer's trtllm-gen MoE dispatches no cubin on consumer Blackwell, so on
@@ -3598,11 +3680,33 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
 
     def test_non_trtllm_backends_keep_working_on_consumer_blackwell(self):
         # The gate fires on the resolved backend, not on the device: asking for a
-        # runner that is not trtllm-gen must stay untouched on SM120.
-        for backend in ("cutlass", "deep_gemm"):
+        # runner that is not trtllm-gen must stay untouched on SM120. The names come
+        # from the same list this pass consults, because it moves: #60094 dropped
+        # "cutlass" from it and added two entries, and a hard-coded pair drifted the
+        # day that landed.
+        from sglang.srt.arg_groups.choices import MXFP8_MOE_RUNNER_BACKEND_CHOICES
+
+        others = [
+            name
+            for name in MXFP8_MOE_RUNNER_BACKEND_CHOICES
+            if not name.startswith("flashinfer_trtllm")
+        ]
+        self.assertTrue(others)
+        for backend in others:
             with self.subTest(backend=backend):
                 with _platform(is_hip=False, arch="sm120"):
                     self.assertEqual(_resolve(backend), backend)
+
+    def test_a_dropped_choice_redirects_into_the_refused_runner(self):
+        # What #60094 made worse: "cutlass" is no longer in the MXFP8 choices, so an
+        # explicit request for it is not rejected as a bad name -- the pass overrides
+        # it to the mxfp8 default, which on CUDA is flashinfer_trtllm. On consumer
+        # Blackwell that lands the run on a runner with no cubin, so this gate turns a
+        # silent redirect into a startup refusal naming what was asked for.
+        with _platform(is_hip=False, arch="sm120"):
+            with self.assertRaises(ValueError) as ctx:
+                _resolve("cutlass")
+        self.assertIn("flashinfer_trtllm", str(ctx.exception))
 
     def test_megamoe_default_is_untouched_on_consumer_blackwell(self):
         # moe_a2a_backend == flashinfer_megamoe selects a different default
