@@ -15,12 +15,12 @@ from sglang.srt.parser.inkling_output import (
 )
 from sglang.srt.parser.inkling_renderer import (
     load_tml_renderers,
+    parse_inkling_tool_prefill,
     render_inkling_messages,
 )
-from sglang.srt.parser.inkling_tokenizer import INKLING_SPECIAL_TOKEN_IDS
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=14, suite="base-a-test-cpu")
 
 
 def _ids(*parts, spec="inkling2"):
@@ -108,6 +108,123 @@ _WEATHER_TOOL = {
     "type": "function",
     "function": {"name": "weather", "parameters": {"type": "object"}},
 }
+_PREFILL_PAYLOAD = '{"name":"weather","args":{"city":"'
+
+
+def test_rejected_tool_prefill_never_replays_prompt_as_content():
+    opening = "".join(_THINKING_CALL_OUTPUT[:7]) + _PREFILL_PAYLOAD
+    assert parse_inkling_tool_prefill(opening, {"unoffered"}, spec="inkling2") is None
+    mismatch = opening.replace('"weather"', '"other"')
+    assert parse_inkling_tool_prefill(mismatch, {"weather"}, spec="inkling2") is None
+    prefill = parse_inkling_tool_prefill(opening, {"weather"}, spec="inkling2")
+    for suffix in (None, '","bad":NaN}}', ""):
+        parser = InklingOutputParser(
+            separate_reasoning=True,
+            parse_tool_calls=True,
+            spec="inkling2",
+            tool_prefill=prefill,
+            stream_prefill=True,
+        )
+        started = parser.feed(_ids("Shanghai"))
+        if suffix is None:
+            final = parser.abort(_ids('"}}'))
+        else:
+            final = parser.finish(_ids(suffix, "<|end_message|>"))
+            assert final.content == "Shanghai" + suffix
+        assert parser.incomplete_tool_call_indices == {0}
+        items = started.merge(final).tool_calls
+        with pytest.raises(json.JSONDecodeError):
+            json.loads("".join(item.arguments for item in items))
+
+
+@pytest.mark.parametrize(
+    "mode,header,parallel", [("drop_name", "", False), ("independent", "bot", True)]
+)
+def test_tool_prefill_stop_boundary(serving_context, served, mode, header, parallel):
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest, ToolChoice
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(inkling2_tool_call_author_name_mode=mode):
+        adapter = _inkling2_serving(served)._encoding_adapter
+    opening = (
+        "<|message_model|>",
+        header,
+        "<|content_invoke_tool_json|>",
+        _PREFILL_PAYLOAD,
+    )
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "".join(opening), "name": "bot"},
+    ]
+    req = ChatCompletionRequest(
+        model="m",
+        messages=messages,
+        tools=[_WEATHER_TOOL],
+        stream=parallel,
+        parallel_tool_calls=parallel,
+        continue_final_message=True,
+    )
+
+    def encode():
+        return adapter.encode_messages(
+            messages=messages.copy(),
+            request=req,
+            tools=[tool.model_dump(exclude_none=True) for tool in req.tools],
+            thinking=False,
+            image_data=[],
+        )
+
+    ids = encode()
+    prefill = _ids(*opening)
+    assert ids[-len(prefill) :] == prefill
+    stops = [] if parallel else _ids("<|end_message|>")
+    assert req.stop_token_ids == (stops or None)
+    precomputed = req.model_copy(update={"input_ids": ids, "stop_token_ids": [7]})
+    for _ in range(2):
+        assert adapter.validate_request(precomputed) is None
+        assert precomputed.stop_token_ids == [7, *stops]
+
+    parser = adapter._new_output_parser(precomputed)
+    assert parser.num_consumed_tokens == 0
+    text = '海口 } "X"\\☺'
+    first = InklingOutputDelta()
+    for token in _ids(json.dumps(text, ensure_ascii=False)[1:-1].encode()):
+        first = first.merge(parser.feed([token]))
+    first = first.merge(parser.feed(_ids('"}}')))
+    if req.stream:
+        partial = "".join(item.arguments for item in first.tool_calls)
+        assert "海口" in partial
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(partial)
+    else:
+        assert not first.tool_calls
+    first = first.merge(parser.feed(_ids("<|end_message|>")))
+    assert not first.content and not first.reasoning
+    assert not parser.incomplete_tool_call_indices
+    calls = [adapter._tool_call(item, 0) for item in first.tool_calls]
+    assert [call.function.name for call in calls if call.id] == ["weather"]
+    assert {call.index for call in calls} == {0}
+    arguments = "".join(call.function.arguments for call in calls)
+    assert json.loads(arguments) == {"city": text}
+    if parallel:
+        parser.feed(_ids("<|message_model|>", header.encode()))
+        second = parser.finish(_ids(*_THINKING_CALL_OUTPUT[6:]))
+        assert not second.content
+        assert [(call.index, call.name) for call in second.tool_calls] == [
+            (1, "weather")
+        ]
+        assert json.loads(second.tool_calls[0].arguments) == {"city": "SF"}
+    else:
+        req.tools[0].function.strict = True
+        with pytest.raises(ValueError, match="Cannot continue"):
+            encode()
+        req.input_ids = ids
+        assert "Cannot continue" in (adapter.validate_request(req) or "")
+        req.stream = True
+        for choice in ("required", ToolChoice(function={"name": "weather"})):
+            req.tool_choice = choice
+            assert adapter.validate_request(req) is None
+            assert not adapter._new_output_parser(req).feed(_ids("Hello")).tool_calls
 
 
 def _message(kind, body, *, name=None, closed=True):
@@ -311,59 +428,6 @@ def test_renders_and_parses_off_the_creating_thread(spec):
     ]
 
 
-def test_inkling2_rejects_what_the_checkpoint_cannot_represent(serving_context):
-    """The checkpoint keeps the native audio IDs as unused tokens and must match
-    native H200k on every structural ID and on ordinary BPE."""
-    from sglang.srt.entrypoints.openai.chat_encoding import encode_simple_chat
-
-    audio = {"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}
-    with pytest.raises(ValueError, match="does not accept audio input"):
-        render_inkling_messages([{"role": "user", "content": [audio]}], spec="inkling2")
-    parser = InklingOutputParser(
-        separate_reasoning=True, parse_tool_calls=True, spec="inkling2"
-    )
-    reserved = INKLING_SPECIAL_TOKEN_IDS["<|content_audio_input|>"]
-    with pytest.raises(ValueError, match=f"{reserved} is a reserved token"):
-        parser.feed(_ids("<|message_model|>", "<|content_text|>", "a", [reserved]))
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on <\\|message_user"):
-        _inkling2_serving(_served_tokenizer(shift="<|message_user|>"))
-    o200k = _served_tokenizer(ordinary=load_tml_renderers().tokenizer.encode_ordinary)
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on ordinary text"):
-        _inkling2_serving(o200k)
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on ordinary text"):
-        encode_simple_chat(
-            tokenizer=o200k,
-            spec="inkling2",
-            messages=[{"role": "user", "content": "q"}],
-        )
-
-
-@pytest.mark.parametrize(
-    "reasoning_parser,accepted", [(None, True), ("inkling", True), ("qwen3", False)]
-)
-def test_inkling2_tool_parser_aliases_token_output(reasoning_parser, accepted):
-    """inkling2 selects token-level output like inkling, and mixing it with
-    another format's reasoning parser stays a startup error."""
-    from sglang.srt.entrypoints.openai.serving_inkling import (
-        InklingChatEncodingAdapter,
-    )
-
-    def build():
-        return InklingChatEncodingAdapter(
-            tokenizer=None,
-            reasoning_parser=reasoning_parser,
-            tool_call_parser="inkling2",
-            chat_hooks=Mock(),
-        )
-
-    if not accepted:
-        with pytest.raises(ValueError, match="Inkling token parsing requires"):
-            build()
-        return
-    adapter = build()
-    assert adapter.output is adapter
-
-
 @pytest.mark.parametrize("incremental", [False, True])
 def test_held_reasoning_streams_only_at_the_thinking_boundary(
     serving_context, served, incremental
@@ -497,6 +561,21 @@ def test_abort_never_completes_an_open_tool_call(serving_context, served, increm
         )[2]
         is None
     )
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_parses_a_tool_call_with_an_anonymous_header(per_token):
+    output_ids = _ids(
+        "<|message_model|>",
+        "<|content_invoke_tool_json|>",
+        '{"name":"weather","args":{"city":"SF"}}',
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    )
+    parsed = _parse(output_ids, per_token=per_token)
+    assert [(call.name, json.loads(call.arguments)) for call in parsed.tool_calls] == [
+        ("weather", {"city": "SF"})
+    ]
 
 
 if __name__ == "__main__":

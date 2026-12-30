@@ -27,6 +27,7 @@ from sglang.srt.beam_search.trie_config import (
     get_beam_trie_config,
 )
 from sglang.srt.utils import is_cpu, is_npu
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -175,7 +176,7 @@ def _project_lm_head(
 
 
 def _transform_logits(processor: LogitsProcessor, logits: torch.Tensor) -> torch.Tensor:
-    if processor.logit_scale is not None:
+    if processor.logit_scale is not None and processor.logit_scale != 1.0:
         logits.mul_(processor.logit_scale)
     softcap = processor.final_logit_softcapping
     if softcap is None:
@@ -210,11 +211,7 @@ def build_trie_row_levels(
             level = min(entry.group.num_generated, max_level)
             row_levels.extend([level] * (entry.end - entry.start))
         assert len(row_levels) == len(batch.seq_lens)
-        return torch.tensor(
-            row_levels,
-            dtype=torch.int64,
-            device=batch.device,
-        )
+        return async_h2d(row_levels, dtype=torch.int64, device=batch.device)
     return None
 
 
@@ -302,9 +299,10 @@ class BeamTrieOutputHead:
                 row_log_sum = chunk_log_sum
             else:
                 next_max = torch.maximum(row_max, chunk_max)
+                # Shift the maxima before adding small log sums.
                 row_log_sum = torch.logaddexp(
-                    row_log_sum + row_max - next_max,
-                    chunk_log_sum + chunk_max - next_max,
+                    row_log_sum + (row_max - next_max),
+                    chunk_log_sum + (chunk_max - next_max),
                 )
                 row_max = next_max
 

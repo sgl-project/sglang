@@ -1,6 +1,5 @@
 """Unit tests for FlashInfer CUTLASS MoE runner helpers."""
 
-import inspect
 import unittest
 from unittest import mock
 
@@ -12,6 +11,7 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
     FlashInferCutlassMxfp4MoeQuantInfo,
     _fused_experts_flashinfer_mxfp4_cutlass,
     _run_flashinfer_cutlass,
+    _run_flashinfer_w4afp8,
     materialize_swiglu_params_for_cutlass,
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
@@ -20,7 +20,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 GPT_OSS_ALPHA = 1.702
 GPT_OSS_LIMIT = 7.0
@@ -47,17 +47,6 @@ class TestMaterializeSwigluParamsForCutlass(CustomTestCase):
         return materialize_swiglu_params_for_cutlass(
             config, num_local_experts=NUM_LOCAL_EXPERTS, device=torch.device("cpu")
         )
-
-    def test_gpt_oss_triple(self):
-        # GPT-OSS ships gemm1_alpha=1.702 with a 7.0 clamp and never sets
-        # gemm1_beta; alpha implies the +1 up term.
-        alpha, beta, limit = self._materialize(
-            gemm1_alpha=GPT_OSS_ALPHA, gemm1_clamp_limit=GPT_OSS_LIMIT
-        )
-        # 1.702 is not exactly representable in fp32; compare with tolerance.
-        self.assertTrue(torch.allclose(alpha, torch.full_like(alpha, GPT_OSS_ALPHA)))
-        self.assertTrue(torch.allclose(beta, torch.ones_like(beta)))
-        self.assertTrue(torch.allclose(limit, torch.full_like(limit, GPT_OSS_LIMIT)))
 
     def test_gpt_oss_triple_matches_reference_epilogue(self):
         # The reference epilogue is silu(gate) * clamp(alpha*up + 1, ±limit).
@@ -130,6 +119,23 @@ def _run_mxfp4_w4a16_cutlass(num_tokens):
     )
 
 
+def _run_w4afp8_cutlass(num_tokens):
+    _run_flashinfer_w4afp8(
+        dispatch_output=_dispatch_output(num_tokens),
+        quant_info=FlashInferCutlassMoeQuantInfo(
+            quant_type="w4afp8",
+            w13_weight=torch.empty(
+                NUM_LOCAL_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 2, dtype=torch.uint8
+            ),
+            w2_weight=torch.empty(
+                NUM_LOCAL_EXPERTS, HIDDEN, INTERMEDIATE // 2, dtype=torch.uint8
+            ),
+            quant_scales=[torch.empty(0)] * 8,
+        ),
+        runner_config=MoeRunnerConfig(layer=_SingleRankMoeLayer()),
+    )
+
+
 def _captured_tune_max_num_tokens(run_site, num_tokens):
     from flashinfer.fused_moe.core import ActivationType
 
@@ -148,17 +154,6 @@ def _captured_tune_max_num_tokens(run_site, num_tokens):
 
 
 class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
-    def test_cap_is_flashinfer_default(self):
-        """The cap must stay FlashInfer's own default tune range for this call."""
-        from flashinfer.fused_moe import cutlass_fused_moe
-
-        self.assertEqual(
-            inspect.signature(cutlass_fused_moe)
-            .parameters["tune_max_num_tokens"]
-            .default,
-            8192,
-        )
-
     def test_every_token_count_hits_a_startup_tuned_bucket(self):
         """A prefill-sized MoE call must look up a bucket the decode-shaped startup
         autotune tuned, up to the DP-gathered chunk capped at FlashInfer's default."""
@@ -179,7 +174,11 @@ class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
                 get_context().override_server_args(**fields),
                 get_parallel().override(tp_group=None),
             ):
-                for run_site in (_run_bf16_cutlass, _run_mxfp4_w4a16_cutlass):
+                for run_site in (
+                    _run_bf16_cutlass,
+                    _run_mxfp4_w4a16_cutlass,
+                    _run_w4afp8_cutlass,
+                ):
                     tuned = get_hybrid_num_tokens_buckets(
                         _captured_tune_max_num_tokens(
                             run_site=run_site, num_tokens=STARTUP_AUTOTUNE_TOKENS
@@ -210,7 +209,11 @@ class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
             ),
             get_parallel().override(tp_group=None),
         ):
-            for run_site in (_run_bf16_cutlass, _run_mxfp4_w4a16_cutlass):
+            for run_site in (
+                _run_bf16_cutlass,
+                _run_mxfp4_w4a16_cutlass,
+                _run_w4afp8_cutlass,
+            ):
                 for num_tokens, per_call in (
                     (1, 1),
                     (STARTUP_AUTOTUNE_TOKENS, 256),

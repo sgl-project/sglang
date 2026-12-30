@@ -12,6 +12,8 @@ from typing import Any, Callable, Dict, Optional
 
 import requests
 
+from sglang.srt.utils.auth import admin_auth_headers
+
 # Server-supplied names used to build a local path for a downloaded video.
 _SAFE_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]+")
 _VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".mkv")
@@ -52,6 +54,11 @@ class SGLDiffusionServerAPI:
         self.headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
+        }
+        # LoRA loading needs the server's --admin-api-key, read from SGLANG_ADMIN_API_KEY.
+        self.admin_headers = {
+            "Content-Type": "application/json",
+            **admin_auth_headers(),
         }
 
     def get_model_info(self) -> Dict[str, Any]:
@@ -246,6 +253,8 @@ class SGLDiffusionServerAPI:
         extra_fields: Optional[Dict[str, Any]] = None,
         progress_callback: Optional[Callable[[int], None]] = None,
         check_interrupt: Optional[Callable[[], None]] = None,
+        audio_wav: Optional[bytes] = None,
+        reference_image_paths: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
         """
         Generate a video using SGLang Diffusion API and wait for completion.
@@ -270,6 +279,8 @@ class SGLDiffusionServerAPI:
             enable_teacache: Enable TEA cache acceleration
             generator_device: Device for random generator ("cuda" or "cpu")
             input_reference: Path to input reference image for image-to-video
+            reference_image_paths: Ordered local reference images to upload.
+            audio_wav: WAV bytes for an audio-conditioned video.
             video_path: Source clip for video-to-video. A local file is
                 uploaded; a URL or server-side path is sent as is
             extra_fields: Model-specific request fields merged into the payload
@@ -328,7 +339,11 @@ class SGLDiffusionServerAPI:
         # endpoint already does this for image_path). The server takes an
         # uploaded source clip as `video_reference`.
         string_fields: Dict[str, Any] = {}
-        uploads: Dict[str, str] = {}
+        if reference_image_paths and input_reference:
+            raise ValueError("Supply either input_reference or reference_image_paths")
+        uploads = [
+            ("reference_image_files", path) for path in reference_image_paths or ()
+        ]
         for form_key, json_key, path in (
             ("input_reference", "input_reference", input_reference),
             ("video_reference", "video_path", video_path),
@@ -336,12 +351,17 @@ class SGLDiffusionServerAPI:
             if not path:
                 continue
             if self._is_local_file(path):
-                uploads[form_key] = path
+                uploads.append((form_key, path))
             else:
                 string_fields[json_key] = path
 
         try:
-            if uploads:
+            if uploads or audio_wav is not None:
+                # Multipart accepts an image location under reference_url.
+                if "input_reference" in string_fields:
+                    string_fields["reference_url"] = string_fields.pop(
+                        "input_reference"
+                    )
                 # JSON, not repr: the server json-decodes form values, so a
                 # nested dict or False must not arrive as Python's repr
                 data = {
@@ -351,14 +371,21 @@ class SGLDiffusionServerAPI:
                     for key, value in {**fields, **string_fields}.items()
                 }
                 with contextlib.ExitStack() as stack:
-                    files = {
-                        form_key: (
-                            os.path.basename(path),
-                            stack.enter_context(open(path, "rb")),
-                            self._get_content_type(path),
+                    files = [
+                        (
+                            form_key,
+                            (
+                                os.path.basename(path),
+                                stack.enter_context(open(path, "rb")),
+                                self._get_content_type(path),
+                            ),
                         )
-                        for form_key, path in uploads.items()
-                    }
+                        for form_key, path in uploads
+                    ]
+                    if audio_wav is not None:
+                        files.append(
+                            ("audio_reference", ("audio.wav", audio_wav, "audio/wav"))
+                        )
                     response = requests.post(
                         f"{self.base_url}/videos",
                         files=files,
@@ -620,7 +647,7 @@ class SGLDiffusionServerAPI:
             response = requests.post(
                 f"{self.base_url}/set_lora",
                 json=payload,
-                headers=self.headers,
+                headers=self.admin_headers,
                 timeout=30,
             )
             response.raise_for_status()
@@ -650,7 +677,7 @@ class SGLDiffusionServerAPI:
             response = requests.post(
                 f"{self.base_url}/unmerge_lora_weights",
                 json=payload,
-                headers=self.headers,
+                headers=self.admin_headers,
                 timeout=30,
             )
             response.raise_for_status()
