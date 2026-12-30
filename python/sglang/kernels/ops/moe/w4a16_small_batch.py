@@ -75,7 +75,7 @@ def _scale_codes(
 ):
     """The E8M0 codes of K groups g0 .. g0 + G - 1 of each row, int32 [N, G]."""
     if SHUFFLED:
-        # AITER's shuffle_scale keeps 32 rows x 256 K in 64 dwords: a dword has K
+        # AITER's e8m0_shuffle keeps 32 rows x 256 K in 64 dwords: a dword has K
         # groups q and q + 4 of rows r and r + 16, in bytes 0 and 2, 1 and 3.
         tl.static_assert(G % 8 == 0)
         PAIRS: tl.constexpr = (K_BYTES + 127) // 128
@@ -336,8 +336,9 @@ def w4a16_small_batch(
 
 
 def _shuffled_launch_config(rows: int, hidden: int, inter: int) -> dict:
-    # Fastest on MI300X for Qwen3.8-Flash-Next's experts in AITER's layout, where a
-    # 128-byte cache line has 8 rows, so blocks of 8 and 16 rows read whole lines.
+    # Tuned on MI300X for Qwen3.8-Flash-Next's experts in AITER's layout. A 128-byte
+    # cache line has 8 weight rows, so blocks of 8 and 16 read whole lines. The fewest
+    # tokens take smaller blocks, for more programs.
     if inter > 160:
         block_h = 4 if rows == 1 else 8 if rows == 2 else 16
         block_n = 8 if rows <= 2 else 16

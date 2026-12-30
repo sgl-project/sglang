@@ -4,8 +4,8 @@ from one copy of the weights in AITER's preshuffled layout.
 Batches run in AITER's BF16 x MXFP4 grouped GEMMs (``moe_2stage_a16wmix``); the few
 rows of a small decode step run in ``w4a16_small_batch``, which reads the same layout.
 The GEMMs take intermediate columns in multiples of 128, so a rank's columns are
-padded with zero weights: 160 to 256 at TP4 (1.6x the expert weights, about 9 GiB more
-a rank for Qwen3.8-Flash-Next) and 320 to 384 at TP2 (1.2x, about 6 GiB). The
+padded with zero weights: 160 to 256 at TP4 (1.6x the expert weights, about 9 GB more
+a rank for Qwen3.8-Flash-Next) and 320 to 384 at TP2 (1.2x, about 7 GB). The
 small-batch kernel skips the padding.
 """
 
@@ -32,8 +32,8 @@ class _Shape(msgspec.Struct, frozen=True):
 
 
 # (hidden, intermediate a rank) of Qwen3.8-Flash-Next at TP4 and TP2, with 513 experts
-# and 11 experts a token. Do not add a down tile of 384 K with 128 tile
-# rows: its results are wrong.
+# and 11 experts a token.
+# Do not add a down tile of 384 K with 128 tile rows: its results are wrong.
 _SHAPES = {
     (2560, 160): _Shape(
         padded=256,
@@ -151,7 +151,6 @@ def build(layer: W4a16GroupedExperts, top_k: int) -> None:
     key = (device, layer.num_experts, layer.shape, layer.small_rows, top_k)
     if key in _built:
         return
-    _built.add(key)
     sizes = [1 << n for n in range(layer.small_rows.bit_length())]
     sizes += [layer.small_rows + 1] + [t[0] + 1 for t in layer.shape.tiles[:-1]]
     for rows in sizes:
@@ -160,9 +159,10 @@ def build(layer: W4a16GroupedExperts, top_k: int) -> None:
         weights = torch.ones(ids.shape, dtype=torch.float32, device=device)
         x = torch.zeros((rows, layer.hidden), dtype=torch.bfloat16, device=device)
         w4a16_grouped_experts(layer, x, ids, weights)
+    _built.add(key)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _sum_pairs_kernel(
     pairs_ptr,
     weights_ptr,

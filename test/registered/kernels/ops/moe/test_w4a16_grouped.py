@@ -77,7 +77,7 @@ def _assert_close(got, ref):
 
 # Both sides of every switch: small-batch kernel, then each tile of _SHAPES.
 @pytest.mark.parametrize("inter", [160, 320])
-@pytest.mark.parametrize("rows", [1, 2, 4, 5, 12, 13, 64, 256, 257, 1537])
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 12, 13, 64, 256, 257, 1536, 1537])
 def test_matches_float64_reference(inter, rows):
     experts = _experts(inter, seed=rows)
     layer = w4a16_grouped.prepare(**experts)
