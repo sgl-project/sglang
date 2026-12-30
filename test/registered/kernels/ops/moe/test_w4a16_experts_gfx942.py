@@ -27,7 +27,7 @@ EXPERTS, MAX_EXPERTS, HIDDEN, TOP_K = 8, 128, 6144, 4
 INTERS = (384, 768, 1536)  # MiniMax-M3.1 at TP8, TP4 and TP2
 # The layers whose larger batches run in AITER's GEMMs: (intermediate columns, SwiGLU).
 # SwiGLU-OAI is MiniMax-M3.1's activation, plain SwiGLU Mistral-Large-4's (768, TP8).
-GROUPED = [(768, "oai"), (1536, "oai")]
+GROUPED = [(768, "oai"), (1536, "oai"), (768, "plain")]
 # (intermediate columns, whether the weights are in AITER's preshuffled layout, SwiGLU)
 SHAPES = [(inter, False, "oai") for inter in INTERS] + [(768, False, "plain")]
 SHAPES += [(inter, True, swiglu) for inter, swiglu in GROUPED]
@@ -519,7 +519,7 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
 @pytest.fixture(scope="module", params=GROUPED, ids=str)
 def grouped_experts(request):
     inter, swiglu = request.param
-    if not grouped.covers(inter, ALPHA):
+    if not grouped.covers(inter, ALPHA, LIMIT if swiglu == "oai" else None):
         pytest.skip("this AITER has no BF16 x MXFP4 grouped GEMMs")
     return _experts(
         seed=3,

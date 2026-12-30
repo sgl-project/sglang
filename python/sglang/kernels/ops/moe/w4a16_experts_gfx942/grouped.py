@@ -12,6 +12,7 @@ before the top-k sum.
 
 import functools
 import importlib.util
+from typing import Optional
 
 import torch
 
@@ -51,8 +52,10 @@ def aiter_has_grouped_gemms() -> bool:
         return False
 
 
-def covers(inter: int, alpha: float) -> bool:
-    return inter in _TILES and alpha == SWIGLU_ALPHA and aiter_has_grouped_gemms()
+# limit None is plain SwiGLU, measured on Mistral-Large-4 at TP8 alone.
+def covers(inter: int, alpha: float, limit: Optional[float]) -> bool:
+    measured = inter == 768 if limit is None else alpha == SWIGLU_ALPHA
+    return inter in _TILES and measured and aiter_has_grouped_gemms()
 
 
 def preshuffle(weight: torch.Tensor, scale: torch.Tensor):
@@ -93,7 +96,7 @@ def _tile(inter: int, rows: int):
     return next(tile for tile in _TILES[inter] if rows <= tile[0])[1:]
 
 
-def build(layer: W4a16Experts, num_experts: int, limit: float) -> None:
+def build(layer: W4a16Experts, num_experts: int, limit: Optional[float]) -> None:
     """Build every kernel a batch can take, or the first requests wait for the compiler."""
     device = layer.owners[0].device
     rows = MAX_ROWS + 1
@@ -115,13 +118,14 @@ def grouped_experts_gfx942(
     topk_weights: torch.Tensor,
     *,
     num_experts: int,
-    limit: float,
+    limit: Optional[float],
 ) -> torch.Tensor:
     """The routed experts' output, BF16 ``[S, 6144]``, for any number of rows.
 
     x: BF16 ``[S, 6144]``. topk_ids and topk_weights: ``[S, 4]``; a pair whose index is
     negative or whose weight is zero adds nothing. A row must not route to an expert
-    twice: AITER's sort keeps one pair an expert. Captures into a CUDA graph."""
+    twice: AITER's sort keeps one pair an expert. Without a limit the experts are plain
+    SwiGLU, silu(gate) * up. Captures into a CUDA graph."""
     from aiter.fused_moe import moe_sorting
     from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
         flydsl_a16w4_gemm1,
@@ -154,7 +158,8 @@ def grouped_experts_gfx942(
     flydsl_a16w4_gemm1(
         a_bf16=x, w1_u8=w13, w1_scale_u8=s13.view(-1), m_indices=sorted_ids,
         inter_sorted_bf16=act, n_tokens=rows, tile_n=n1, tile_k=k1,
-        act="swiglu", swiglu_limit=limit, **common,
+        act="silu" if limit is None else "swiglu",
+        swiglu_limit=float("inf") if limit is None else limit, **common,
     )  # fmt: skip
     # A weighted row a pair. AITER's other epilogue adds them up in place by atomics,
     # in an order that changes from run to run.

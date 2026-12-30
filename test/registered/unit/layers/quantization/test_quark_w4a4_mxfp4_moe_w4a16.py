@@ -435,7 +435,7 @@ class TestQuarkMxfp4MoeW4A16Preshuffled(TestQuarkMxfp4MoeW4A16SmallBatchKernel):
         cls.grouped = importlib.import_module(
             "sglang.kernels.ops.moe.w4a16_experts_gfx942.grouped"
         )
-        if not cls.grouped.covers(cls.COVERED_INTERMEDIATE, 1.702):
+        if not cls.grouped.covers(cls.COVERED_INTERMEDIATE, 1.702, 7.0):
             raise unittest.SkipTest("this AITER has no BF16 x MXFP4 grouped GEMMs")
 
     def setUp(self):

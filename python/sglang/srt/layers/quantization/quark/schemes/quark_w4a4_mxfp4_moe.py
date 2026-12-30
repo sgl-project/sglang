@@ -1548,8 +1548,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             return False
         from sglang.kernels.ops.moe.w4a16_experts_gfx942 import grouped
 
-        limit = self._w4a16_clamp_limit
-        if not limit or not grouped.covers(self.intermediate_size, self._w4a16_alpha):
+        limit = self._w4a16_clamp_limit or None  # none: plain SwiGLU
+        if not grouped.covers(self.intermediate_size, self._w4a16_alpha, limit):
             return False
         experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows, preshuffle=True
@@ -1640,7 +1640,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 topk_ids,
                 topk_weights,
                 num_experts=self.num_experts,
-                limit=self._w4a16_clamp_limit,
+                limit=self._w4a16_clamp_limit or None,
             )
         return out.to(x.dtype)
 
