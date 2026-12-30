@@ -35,9 +35,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 from sglang.srt.hardware_backend.npu.dsv4 import (
     dsv4_memory_pool,
 )
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
-    NPUDSV4KVLayout,
-)
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     DSV41NPUSingleKVPool,
@@ -54,6 +52,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     get_dsv4_indexer_bytes_per_token,
 )
 from sglang.srt.mem_cache.dsv41_request_window import RequestWindowSpec, WindowLayout
+from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -748,20 +747,26 @@ class TestCompact1d(CustomTestCase):
 class TestWindowIndices(CustomTestCase):
     @staticmethod
     def _request_window(dtype):
+        width = 4 * dtype.itemsize
+        layout = SimpleNamespace(
+            kv_dtype=dtype,
+            bytes_per_token=width,
+            data_bytes=width,
+            scale_bytes=0,
+            page_bytes=lambda page_size: page_size * width,
+            row_addressing=lambda page_size: (width, width, width),
+        )
         spec = RequestWindowSpec.create(
             num_slots=4,
             layers=1,
             page_size=4,
             capacity=16,
             workspace_rows=124,
-            kv_layout=NPUDSV4KVLayout.V41_SWA_FP8,
-            flat_row_bytes=4 * dtype.itemsize,
+            kv_layout=layout,
         )
         return NPURequestWindowMemory(spec, dtype=dtype, device="cpu").view
 
     def test_default_request_window_keeps_padded_page_size(self):
-        from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
-
         layout = KVLayout.V41
         spec = RequestWindowSpec.create(
             num_slots=2,
@@ -771,42 +776,24 @@ class TestWindowIndices(CustomTestCase):
             workspace_rows=124,
             kv_layout=layout,
         )
-        memory_cls, dtype, row_bytes = DeepSeekV4TokenToKVPool._request_window_config(
-            SimpleNamespace(),
-            layout,
-            torch.uint8,
-        )
-        self.assertIsNone(row_bytes)
-        memory = memory_cls(spec, dtype=dtype, device="cpu")
-        self.assertIs(type(memory), RequestWindowMemory)
+        memory = RequestWindowMemory(spec, dtype=torch.uint8, device="cpu")
         self.assertEqual(memory.view.state.kv_cache_total_dim, layout.bytes_per_token)
         self.assertEqual(memory.view.state.kv_buffer[0].shape[-1], layout.page_bytes(4))
         self.assertEqual(memory.view.state.dtype, torch.uint8)
 
     def test_packed_window_shares_rows_and_exports_only_state(self):
-        for layout, nope, dtype, width in (
-            (NPUDSV4KVLayout.V41_SWA_FP8, 448, torch.float8_e4m3fn, 544),
-            (NPUDSV4KVLayout.V41_SWA_FP8, 512, torch.float8_e4m3fn, 640),
-            (NPUDSV4KVLayout.V41_BF16, 448, torch.bfloat16, 512),
-            (NPUDSV4KVLayout.V41_BF16, 512, torch.bfloat16, 576),
+        for layout, dtype, width in (
+            (NPUDSV4KVLayout.V41_SWA_FP8, torch.float8_e4m3fn, 544),
+            (NPUDSV4KVLayout.V41_BF16, torch.bfloat16, 512),
         ):
             pool = SimpleNamespace(
                 num_req_slots=3,
                 sliding_window=128,
-                qk_nope_head_dim=nope,
-                qk_rope_head_dim=64,
                 compress_state_pools=[],
                 indexer_compress_state_pools=[],
             )
-            with self.subTest(layout=layout, nope=nope):
-                memory_cls, storage_dtype, row_bytes = (
-                    DSV4NPUTokenToKVPool._request_window_config(
-                        pool, layout, torch.uint8
-                    )
-                )
-                self.assertEqual(
-                    layout.page_bytes(128, nope, 64), 128 * width * dtype.itemsize
-                )
+            with self.subTest(layout=layout):
+                self.assertEqual(layout.page_bytes(128), 128 * width * dtype.itemsize)
                 spec = RequestWindowSpec.create(
                     num_slots=pool.num_req_slots,
                     layers=2,
@@ -814,10 +801,11 @@ class TestWindowIndices(CustomTestCase):
                     capacity=pool.sliding_window,
                     workspace_rows=256,
                     kv_layout=layout,
-                    flat_row_bytes=row_bytes,
                 )
-                memory = memory_cls(spec, dtype=storage_dtype, device="cpu")
+                memory_cls = DSV4NPUTokenToKVPool._request_window_memory_cls
+                memory = memory_cls(spec, dtype=torch.bfloat16, device="cpu")
                 window = memory.view
+                self.assertIs(window.state.kv_layout, layout)
                 self.assertEqual(memory.nbytes, memory.spec.nbytes)
                 self.assertEqual(
                     window.state.kv_cache_total_dim, width * dtype.itemsize
@@ -920,8 +908,8 @@ class TestWindowIndices(CustomTestCase):
                     self.assertEqual(commit_dst.unique().numel(), 18)
                     valid = layout.history_valid
                     src = layout.history_src[valid]
-                    byte_state = window.state.kv_buffer[0].view(-1, 4)
-                    width = byte_state.shape[-1]
+                    width = window.state.kv_cache_total_dim
+                    byte_state = window.state.kv_buffer[0].view(-1, width)
                     history = (
                         layout.history_pos[valid].byte()[:, None].expand(-1, width)
                     )
@@ -966,26 +954,15 @@ class TestWindowIndices(CustomTestCase):
             layout = window.build_extend_layout(req, pos, counts=counts, window=8)
             self.assertEqual(layout.commit_mask.tolist(), [False] * 4 + [True] * 18)
             window.activate(layout)
-            data = torch.arange(22, dtype=torch.uint8)[:, None].expand(-1, 4)
+            width = window.state.kv_cache_total_dim
+            data = torch.arange(22, dtype=torch.uint8)[:, None].expand(-1, width)
             window.buffer(0).view(torch.uint8)[layout.write_loc.long()] = data
             window.commit(0)
             dst = window.row_loc(layout.req[4:], pos[4:])
             self.assertTrue(
-                torch.equal(window.state.kv_buffer[0].view(-1, 4)[dst], data[4:])
+                torch.equal(window.state.kv_buffer[0].view(-1, width)[dst], data[4:])
             )
             self.assertTrue(torch.equal(window.tags[0, dst], pos[4:]))
-
-    def test_incompatible_commit_does_not_modify_layout(self):
-        window = self._request_window(torch.float8_e4m3fn)
-        req, pos = torch.tensor([1, 2]), torch.arange(24)
-        layout = window.build_extend_layout(req, pos, counts=[12, 12], window=8)
-        other = window.build_extend_layout(
-            req.flip(0), pos + 1, counts=[20, 4], window=8
-        )
-        before = layout.req.clone()
-        with self.assertRaisesRegex(ValueError, "commit geometry"):
-            layout.copy_(other)
-        self.assertTrue(torch.equal(layout.req, before))
 
     def test_buffers_are_reused_when_the_row_count_matches(self):
         backend = _low_ratio_backend(window=4)
@@ -1042,20 +1019,22 @@ class TestWindowIndices(CustomTestCase):
             for name in layout.__struct_fields__
             if torch.is_tensor(getattr(layout, name))
         }
-        refreshed = window.build_direct_layout(
-            torch.tensor([2, 3, 0]),
-            torch.cat(
-                (
-                    torch.arange(20, 23),
-                    torch.arange(40, 43),
-                    torch.zeros(3, dtype=torch.int64),
-                )
-            ),
-            tokens_per_req=3,
-            window=8,
-            live=torch.tensor([True] * 6 + [False] * 3),
+        new_req = torch.tensor([2, 3, 0])
+        new_pos = torch.cat(
+            (
+                torch.arange(20, 23),
+                torch.arange(40, 43),
+                torch.zeros(3, dtype=torch.int64),
+            )
         )
-        layout.copy_(refreshed)
+        new_live = torch.tensor([True] * 6 + [False] * 3)
+        refreshed = window.build_direct_layout(
+            new_req, new_pos, tokens_per_req=3, window=8, live=new_live
+        )
+        updated = window.build_direct_layout(
+            new_req, new_pos, tokens_per_req=3, window=8, live=new_live, out=layout
+        )
+        self.assertIs(updated, layout)
         for name, address in pointers.items():
             self.assertEqual(getattr(layout, name).data_ptr(), address)
             self.assertTrue(
@@ -1185,7 +1164,9 @@ class TestWindowIndices(CustomTestCase):
             tail_fm = SimpleNamespace()
             controller.init_forward(tail_fm, tail_fb)
             self.assertIs(window.layout, fm.request_window_layout)
-            tail_fm.late_layer_tail = SimpleNamespace(positions=tail_fb.positions)
+            tail_fm.late_layer_tail = SimpleNamespace(
+                positions=tail_fb.positions, cp_metadata=None
+            )
             tail_fm.full_out_cache_loc = tail_fb.out_cache_loc
             backend.enable_decoder_swa_bounded_replay = True
             backend._build_npu_forward_metadata = MagicMock(return_value=fm)
@@ -1265,14 +1246,48 @@ class TestWindowIndices(CustomTestCase):
             self.assertEqual(
                 fm.swa_page_table.shape, (3, window.capacity // window.page_size)
             )
-            incompatible = window.build_direct_layout(
-                torch.tensor([1, 2, 3]),
-                fb.positions,
-                tokens_per_req=width,
-                window=7,
-            )
             with self.assertRaisesRegex(ValueError, "geometry"):
-                graph_layout.copy_(incompatible)
+                window.build_direct_layout(
+                    torch.tensor([1, 2, 3]),
+                    fb.positions,
+                    tokens_per_req=width,
+                    window=7,
+                    out=graph_layout,
+                )
+
+    def test_store_cache_slices_padded_rows_for_request_window(self):
+        window = self._request_window(torch.bfloat16)
+        layout = window.build_extend_layout(
+            torch.tensor([1]), torch.arange(3), counts=[3], window=8
+        )
+        backend = _low_ratio_backend(window=8)
+        backend.request_window = window
+        layout.bind(backend.forward_metadata)
+        pool = SimpleNamespace(
+            request_window=window,
+            _swa_local_layer_id=lambda layer_id: layer_id,
+            _window_kv_layout=lambda: NPUDSV4KVLayout.V41_BF16,
+            _dead_rows_to_sink=DSV4NPUTokenToKVPool._dead_rows_to_sink,
+        )
+        pool.set_swa_buffer = lambda *args, **kwargs: (
+            DSV4NPUTokenToKVPool.set_swa_buffer(pool, *args, **kwargs)
+        )
+        backend.token_to_kv_pool = pool
+        window.activate(layout)
+        buf = window.buffer(0)
+        buf.fill_(7)
+        batch = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.EXTEND,
+            out_cache_loc=torch.tensor([128, 129, 130, 0, 0]),
+        )
+        kv = torch.arange(1, 6, dtype=torch.bfloat16)[:, None].expand(5, 4)
+        backend.store_cache(layer_id=0, swa_k=kv, forward_batch=batch)
+        expected = torch.full_like(buf, 7)
+        expected[layout.write_loc.long()] = kv[:3]
+        torch.testing.assert_close(buf, expected)
+        # The memory pool keeps a strict 1-to-1 slot/row contract.
+        with self.assertRaises(RuntimeError):
+            pool.set_swa_buffer(0, layout.write_loc, kv, all_valid=True)
 
 
 class TestCompressedTopkLength(CustomTestCase):

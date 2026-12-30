@@ -24,6 +24,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -36,14 +37,6 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
-
-
-def _is_npu_arch35() -> bool:
-    if not get_platform().is_npu:
-        return False
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-    return is_npu_arch35()
 
 
 def _attention_is_tensor_parallel(cfg) -> bool:
@@ -386,7 +379,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 not (
                     get_platform().is_cuda
                     or (get_platform().is_hip and is_gfx95_supported())
-                    or _is_npu_arch35()
+                    or is_npu_arch35()
                 ),
             ),
             (
@@ -475,7 +468,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "both servers use the same block size and target/draft KV layout."
             )
 
-    if cfg.enable_decoder_swa_bounded_replay and is_npu() and not _is_npu_arch35():
+    if cfg.enable_decoder_swa_bounded_replay and is_npu() and not is_npu_arch35():
         if (
             cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
             or cfg.enable_prefill_cp
@@ -508,6 +501,10 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             lora and (cfg.enable_prefill_cp or cfg.attn_cp_size != 1),
         ),
         (
+            "zigzag prefill CP",
+            is_npu() and cfg.enable_prefill_cp and cfg.cp_strategy == "zigzag",
+        ),
+        (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
             and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
@@ -523,9 +520,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and not (
                 cfg.attn_dp_size == cfg.tp_size
                 and cfg.attn_cp_size == 1
-                and (
-                    get_platform().is_cuda or get_platform().is_hip or _is_npu_arch35()
-                )
+                and (get_platform().is_cuda or get_platform().is_hip or is_npu())
                 and (
                     cfg.moe_a2a_backend == "none"
                     or (
@@ -540,10 +535,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                         and cfg.moe_a2a_backend == "megamoe"
                         and not is_gfx1250_supported()
                     )
-                    or (
-                        _is_npu_arch35()
-                        and cfg.moe_a2a_backend in ("deepep", "ascend_ops")
-                    )
+                    or (is_npu() and cfg.moe_a2a_backend in ("deepep", "ascend_ops"))
                 )
             ),
         ),
