@@ -1268,9 +1268,8 @@ class Envs:
     # Qwen4-Exp HC sites with <= 128 rows on gfx950: fold the per-branch norm and the
     # inject GEMV into a FlyDSL mix. Off by default: not bit-exact (~1 bf16 ulp).
     SGLANG_ROCM_OPT_QWEN4_FUSED_HC = EnvBool(False)
-    # Run QSA sparse attention (prefill and decode) on the gfx950 Gluon kernel instead of
-    # the trtllm/FlyDSL path. It pays off with an FP8 KV cache; output can differ from the
-    # default path by bf16 rounding.
+    # Run QSA sparse decode with an FP8 KV cache on the gfx950 Gluon kernel instead of
+    # FlyDSL. Output can differ from FlyDSL by bf16 rounding.
     SGLANG_ROCM_GFX950_QSA_ATTN = EnvBool(False)
     SGLANG_USE_AITER_AG = EnvBool(True)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded

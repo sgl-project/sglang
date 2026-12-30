@@ -376,8 +376,7 @@ def _gfx950_attention_supported(q, k_buffer, v_buffer) -> bool:
     return (
         q.is_cuda
         and q.dtype == torch.bfloat16
-        and k_buffer.dtype in (torch.bfloat16, torch.float8_e4m3fn)
-        and v_buffer.dtype == k_buffer.dtype
+        and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
         and k_buffer.dim() == 3
         and q.shape[1] % k_buffer.shape[1] == 0
     )
@@ -2101,42 +2100,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         prefix_lens = [
             sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
         ]
-        has_prefix = any(prefix_lens)
-        gfx950_attention = _resolve_gfx950_sparse_attention()
-        # Skip Gluon when KV-sharded (scratch rows vs global slots) or on a
-        # fresh FP8-cache prompt (keep the direct BF16 k/v path below).
-        if (
-            save_kv_cache
-            and layout is None
-            and self._kv_shard_pool is None
-            and gfx950_attention is not None
-        ):
-            # The current chunk's K/V was stored above, so every selected token is in the pool.
-            pool = self.token_to_kv_pool
-            k_buffer = pool.layer_router.read(layer.layer_id).key()
-            v_buffer = pool.layer_router.read(layer.layer_id).value()
-            if _gfx950_attention_supported(q, k_buffer, v_buffer) and (
-                has_prefix or k_buffer.dtype == torch.bfloat16
-            ):
-                metadata = self._resolve_metadata(forward_batch)
-                sequence_ids = metadata.token_to_batch_idx
-                output = gfx950_attention(
-                    q.contiguous(),
-                    k_buffer,
-                    v_buffer,
-                    topk_indices,
-                    self.req_to_token_pool.req_to_token,
-                    metadata.row_req_pool_indices.index_select(0, sequence_ids),
-                    metadata.sequence_lengths.index_select(0, sequence_ids),
-                    scale=layer.scaling,
-                    max_seqlen_q=0,
-                    metadata_capacity_rows=None,
-                    k_scale=1.0,
-                    v_scale=1.0,
-                )
-                return self._pad_extend_output(
-                    output.reshape(q.shape[0], -1), num_output_rows
-                )
         cu_seqlens_q = F.pad(
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
@@ -2145,6 +2108,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
         max_seqlen = max(sequence_lens, default=1)
+        has_prefix = any(prefix_lens)
         # Only a fresh, unpadded SM120 prefill of more than 512 rows takes the kernel.
         is_fresh_unpadded = (
             not has_prefix
