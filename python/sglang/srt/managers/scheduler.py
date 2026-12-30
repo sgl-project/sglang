@@ -6839,18 +6839,15 @@ class Scheduler(
         batch.prepare_for_decode()
         return batch
 
-    def record_batch_in_overlap(self, batch: ScheduleBatch):
-        # FIXME(lsyin): hacky way to keep a reference to avoid GPU tensors being freed by torch GC
-        # NOTE: More Reliable: record all tensors into the forward stream
-        # NOTE: - for all future tensors, we shall always read from future map
-        #       - for all non-future tensors (produced only by schedule stream),
-        #       we shall keep its reference not being release during all the forwarding pass
-        # Snapshot all fields: spec V2 rebinds seq_lens / spec_info mid-forward.
-        attr_snapshot = schedule_batch_field_values(batch)
+    def record_batch_in_overlap(self, batch: ScheduleBatch, *, snapshot=None):
+        # Pin the pre-forward values for two iterations, even if the forward
+        # rebinds fields. Speculative forwards already snapshot them for restore.
+        if snapshot is None:
+            snapshot = batch.__dict__.copy()
         self.batch_record_ct = (self.batch_record_ct + 1) % 2
         # List (not tuple) so that workers can register additional refs via
         # GenerationBatchResult.extra_keep_alive_refs after forward returns.
-        self.batch_record_buf[self.batch_record_ct] = [batch, attr_snapshot]
+        self.batch_record_buf[self.batch_record_ct] = [batch, snapshot]
 
     @contextmanager
     def _forward_isolation(self, batch: ScheduleBatch, *, overlap: bool):
@@ -6880,7 +6877,7 @@ class Scheduler(
 
         # 2. pin for 2-iter tensor lifetime (overlap path only)
         if overlap:
-            self.record_batch_in_overlap(batch)
+            self.record_batch_in_overlap(batch, snapshot=sched_snapshot)
 
         try:
             yield

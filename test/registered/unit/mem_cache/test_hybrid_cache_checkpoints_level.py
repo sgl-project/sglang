@@ -534,7 +534,7 @@ class _SpecRequest:
         self.prefill()
         device_seq_len = len(self.prompt)
         self.scheduler = SimpleNamespace(
-            record_batch_in_overlap=lambda batch: None,
+            record_batch_in_overlap=lambda batch, *, snapshot: None,
             require_mlp_sync=False,
             is_mixed_chunk=False,
         )
