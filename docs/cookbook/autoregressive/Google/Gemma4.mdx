@@ -291,8 +291,7 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-<details>
-<summary>Example Output</summary>
+<Accordion title="Example Output">
 
 ```text Output
 The fundamental difference between **TCP (Transmission Control Protocol)** and **UDP (User Datagram
@@ -326,7 +325,7 @@ Protocol)** lies in how they prioritize data integrity versus speed.
 | **Speed** | Slower (High overhead) | Faster (Low overhead) |
 ```
 
-</details>
+</Accordion>
 
 ### 4.2 Vision Input
 
@@ -365,8 +364,7 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-<details>
-<summary>Example Output</summary>
+<Accordion title="Example Output">
 
 ```text Output
 A vertical, full shot shows a girl and a boy standing in front of a giant teddy bear. The boy, who
@@ -381,7 +379,7 @@ On the right side of the image, there is a green leafy plant. The floor is a dar
 lighting is bright and even.
 ```
 
-</details>
+</Accordion>
 
 ### 4.3 Reasoning (Thinking Mode)
 
@@ -431,8 +429,7 @@ for chunk in response:
 print()
 ```
 
-<details>
-<summary>Example Output</summary>
+<Accordion title="Example Output">
 
 ```text Output
 =============== Thinking =================
@@ -466,7 +463,7 @@ Distance = 60 km/h × 2.5 hours
 **Final Answer: The train travels 150 km.**
 ```
 
-</details>
+</Accordion>
 
 ### 4.4 Tool Calling
 
@@ -543,8 +540,7 @@ for chunk in response:
 print()
 ```
 
-<details>
-<summary>Example Output</summary>
+<Accordion title="Example Output">
 
 ```text Output
 =============== Tool Calls ================
@@ -552,7 +548,7 @@ Tool Call: get_weather
    Arguments: {"location": "Tokyo"}
 ```
 
-</details>
+</Accordion>
 
 ### 4.5 Audio Input
 
@@ -585,14 +581,13 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-<details>
-<summary>Example Output</summary>
+<Accordion title="Example Output">
 
 ```text Output
 Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel.
 ```
 
-</details>
+</Accordion>
 
 For best ASR quality, use the recommended transcription prompt structure:
 
@@ -622,7 +617,9 @@ curl http://localhost:30000/v1/audio/transcriptions \
 - Hardware: H200
 - SGLang Version: gemma4 branch
 
-#### gemma-4-E2B-it (1x H200, TP=1)
+<AccordionGroup>
+
+<Accordion title="gemma-4-E2B-it (1x H200, TP=1)" id="gemma-4-e2b-it-1x-h200-tp=1">
 
 Server Launch Command:
 ```bash Command
@@ -743,7 +740,9 @@ Median ITL (ms):                         5.68
 ==================================================
 ```
 
-#### gemma-4-E4B-it (1x H200, TP=1)
+</Accordion>
+
+<Accordion title="gemma-4-E4B-it (1x H200, TP=1)" id="gemma-4-e4b-it-1x-h200-tp=1">
 
 Server Launch Command:
 ```bash Command
@@ -836,7 +835,9 @@ Median ITL (ms):                         8.64
 ==================================================
 ```
 
-#### gemma-4-31B-it (2x H200, TP=2)
+</Accordion>
+
+<Accordion title="gemma-4-31B-it (2x H200, TP=2)" id="gemma-4-31b-it-2x-h200-tp=2">
 
 Server Launch Command:
 ```bash Command
@@ -929,7 +930,9 @@ Median ITL (ms):                         26.81
 ==================================================
 ```
 
-#### gemma-4-26B-A4B-it (MoE, 1x H200, TP=1)
+</Accordion>
+
+<Accordion title="gemma-4-26B-A4B-it (MoE, 1x H200, TP=1)" id="gemma-4-26b-a4b-it-moe-1x-h200-tp=1">
 
 Server Launch Command:
 ```bash Command
@@ -1024,7 +1027,9 @@ Median ITL (ms):                         19.08
 ==================================================
 ```
 
-#### gemma-4-31B-it (1x MI300X, TP=1)
+</Accordion>
+
+<Accordion title="gemma-4-31B-it (1x MI300X, TP=1)" id="gemma-4-31b-it-1x-mi300x-tp=1">
 
 Server Launch Command:
 ```bash Command
@@ -1087,7 +1092,9 @@ Median ITL (ms):                         63.45
 ==================================================
 ```
 
-#### gemma-4-26B-A4B-it (MoE, 1x MI300X, TP=1)
+</Accordion>
+
+<Accordion title="gemma-4-26B-A4B-it (MoE, 1x MI300X, TP=1)" id="gemma-4-26b-a4b-it-moe-1x-mi300x-tp=1">
 
 Server Launch Command:
 ```bash Command
@@ -1148,7 +1155,9 @@ Median ITL (ms):                         29.31
 ==================================================
 ```
 
-#### gemma-4-12B-it (1x H200, TP=1)
+</Accordion>
+
+<Accordion title="gemma-4-12B-it (1x H200, TP=1)" id="gemma-4-12b-it-1x-h200-tp=1">
 
 Server Launch Command:
 ```bash Command
@@ -1256,7 +1265,9 @@ Median ITL (ms):                         19.16
 ==================================================
 ```
 
-#### gemma-4-12B-it (1x B200, TP=1)
+</Accordion>
+
+<Accordion title="gemma-4-12B-it (1x B200, TP=1)" id="gemma-4-12b-it-1x-b200-tp=1">
 
 Server Launch Command:
 ```bash Command
@@ -1343,6 +1354,10 @@ Median ITL (ms):                         15.11
 
 > **Performance tuning**: On B200, raising `--scheduler-recv-interval` to 16 lifted text throughput from 5497 to 5673 tok/s output (≈ +3%) at concurrency 100 with no accuracy change, by reducing the scheduler's per-step Python overhead. It is a safe, low-risk knob for high-concurrency serving.
 
+</Accordion>
+
+</AccordionGroup>
+
 ### 5.2 Accuracy Benchmark
 
 **Test Environment:**
@@ -1350,7 +1365,9 @@ Median ITL (ms):                         15.11
 - Hardware: H200
 - SGLang Version: gemma4 branch
 
-#### MMLU
+<AccordionGroup>
+
+<Accordion title="MMLU" id="mmlu">
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1415,7 +1432,9 @@ Median ITL (ms):                         15.11
   </tbody>
 </table>
 
-#### GSM8K
+</Accordion>
+
+<Accordion title="GSM8K" id="gsm8k">
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1475,7 +1494,9 @@ Median ITL (ms):                         15.11
 
 > **Note**: These GSM8K numbers use the raw few-shot completion harness (now removed). `gemma-4-12B-it` is reasoning-oriented and is under-elicited by raw few-shot prompting; with the chat template it scores **0.950** on the same 1319 GSM8K test questions (also measured before the sgl-eval migration).
 
-#### gemma-4-12B-it with sgl-eval
+</Accordion>
+
+<Accordion title="gemma-4-12B-it with sgl-eval" id="gemma-4-12b-it-with-sgl-eval">
 
 `gemma-4-12B-it` is reasoning-oriented and answers verbosely (step-by-step) rather than emitting a terse final line. Strict last-line `Answer: $LETTER` extraction (as in `sglang.test.run_eval`) therefore undercounts its correct answers. [sgl-eval](https://github.com/sgl-project/sgl-eval) — sgl-project's evaluation CLI, which uses robust answer extraction — gives a faithful score on the served model:
 
@@ -1499,7 +1520,9 @@ sgl-eval run mmlu  --base-url http://localhost:30000/v1 --num-examples 2000
 
 The command above uses sgl-eval. Historical scores from other harnesses are not directly comparable; rerun this command for a matching result.
 
-#### MMMU
+</Accordion>
+
+<Accordion title="MMMU" id="mmmu">
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1536,8 +1559,7 @@ The command above uses sgl-eval. Historical scores from other harnesses are not 
   </tbody>
 </table>
 
-<details>
-<summary>MMMU detailed scores (per domain)</summary>
+<Accordion title="MMMU detailed scores (per domain)">
 
 **gemma-4-E2B-it**
 
@@ -1568,9 +1590,11 @@ The command above uses sgl-eval. Historical scores from other harnesses are not 
 ```json Config
 {"Overall-Art and Design": {"num": 120, "acc": 0.717}, "Art": {"num": 30, "acc": 0.733}, "Art_Theory": {"num": 30, "acc": 0.833}, "Design": {"num": 30, "acc": 0.867}, "Music": {"num": 30, "acc": 0.433}, "Overall-Business": {"num": 150, "acc": 0.493}, "Accounting": {"num": 30, "acc": 0.533}, "Economics": {"num": 30, "acc": 0.533}, "Finance": {"num": 30, "acc": 0.333}, "Manage": {"num": 30, "acc": 0.5}, "Marketing": {"num": 30, "acc": 0.567}, "Overall-Science": {"num": 150, "acc": 0.473}, "Biology": {"num": 30, "acc": 0.633}, "Chemistry": {"num": 30, "acc": 0.367}, "Geography": {"num": 30, "acc": 0.533}, "Math": {"num": 30, "acc": 0.267}, "Physics": {"num": 30, "acc": 0.567}, "Overall-Health and Medicine": {"num": 150, "acc": 0.62}, "Basic_Medical_Science": {"num": 30, "acc": 0.767}, "Clinical_Medicine": {"num": 30, "acc": 0.533}, "Diagnostics_and_Laboratory_Medicine": {"num": 30, "acc": 0.433}, "Pharmacy": {"num": 30, "acc": 0.7}, "Public_Health": {"num": 30, "acc": 0.667}, "Overall-Humanities and Social Science": {"num": 120, "acc": 0.758}, "History": {"num": 30, "acc": 0.8}, "Literature": {"num": 30, "acc": 0.833}, "Sociology": {"num": 30, "acc": 0.733}, "Psychology": {"num": 30, "acc": 0.667}, "Overall-Tech and Engineering": {"num": 210, "acc": 0.376}, "Agriculture": {"num": 30, "acc": 0.633}, "Architecture_and_Engineering": {"num": 30, "acc": 0.367}, "Computer_Science": {"num": 30, "acc": 0.533}, "Electronics": {"num": 30, "acc": 0.167}, "Energy_and_Power": {"num": 30, "acc": 0.367}, "Materials": {"num": 30, "acc": 0.367}, "Mechanical_Engineering": {"num": 30, "acc": 0.2}, "Overall": {"num": 900, "acc": 0.549}}
 ```
-</details>
+</Accordion>
 
-#### ASR
+</Accordion>
+
+<Accordion title="ASR" id="asr">
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1621,7 +1645,9 @@ The command above uses sgl-eval. Historical scores from other harnesses are not 
   </tbody>
 </table>
 
-#### FLEUR (EN_US)
+</Accordion>
+
+<Accordion title="FLEUR (EN_US)" id="fleur-en_us">
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1671,6 +1697,10 @@ The command above uses sgl-eval. Historical scores from other harnesses are not 
     </tr>
   </tbody>
 </table>
+
+</Accordion>
+
+</AccordionGroup>
 
 ### 5.3 Logits correctness validation
 
