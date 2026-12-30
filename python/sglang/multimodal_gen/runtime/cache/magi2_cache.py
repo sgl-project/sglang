@@ -681,8 +681,15 @@ class _Magi2AsymCacheController:
         ids_nv = modality[v_len:valid]
         rope_nv = f["rope_fn"](coords[v_len:valid], f["bands"])
         if ids_nv.numel() > 1 and bool((ids_nv[1:] < ids_nv[:-1]).any().item()):
-            perm_nv = ids_nv.argsort(stable=True)
-            inv_perm_nv = perm_nv.argsort()
+            # Modality IDs are small integers ({0, 1, 2}); sorting in float32 on
+            # NPU runs on AiCore instead of falling back to AiCPU, and the
+            # inverse permutation is built in O(N) via scatter.
+            sort_key = ids_nv.float() if ids_nv.device.type == "npu" else ids_nv
+            perm_nv = sort_key.argsort(stable=True)
+            inv_perm_nv = torch.empty_like(perm_nv)
+            inv_perm_nv[perm_nv] = torch.arange(
+                perm_nv.numel(), device=perm_nv.device, dtype=perm_nv.dtype
+            )
         else:
             perm_nv = inv_perm_nv = slice(None)
         ids_nv_sorted = ids_nv[perm_nv]

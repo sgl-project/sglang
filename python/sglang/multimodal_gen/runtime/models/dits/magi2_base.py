@@ -1986,6 +1986,33 @@ class _Attention(nn.Module):
             o_n, lse_n = self.impl.forward(q_nv, k_nv, v_nv, return_softmax_lse=True)
             return _merge_two_lse_with_sink(o_v, lse_v, o_n, lse_n, sink)
 
+        if (
+            q_nv.device.type == "npu"
+            and q_nv.dtype == torch.bfloat16
+            and q_nv.size(1) > 0
+            and (k_vid.size(1) + k_nv.size(1)) > 0
+        ):
+            import torch_npu
+
+            k_all = torch.cat((k_vid, k_nv), dim=1).contiguous()
+            v_all = torch.cat((v_vid, v_nv), dim=1).contiguous()
+            out, smax, ssum, *_ = torch_npu.npu_fusion_attention(
+                q_nv.contiguous(),
+                k_all,
+                v_all,
+                head_num=q_nv.size(2),
+                input_layout="BSND",
+                scale=scale,
+                sparse_mode=0,
+            )
+            lse = smax[..., 0].float() + torch.log(ssum[..., 0].float())
+            s_scale = (
+                torch.sigmoid(lse - sink.float().view(1, -1, 1))
+                .transpose(1, 2)
+                .unsqueeze(-1)
+            )
+            return (out.float() * s_scale).to(q_nv.dtype)
+
         # Portable CPU exact FP32 attention with sink (for CPU unit tests).
         k_all = torch.cat((k_vid, k_nv), dim=1)
         v_all = torch.cat((v_vid, v_nv), dim=1)
