@@ -3662,8 +3662,7 @@ class SchedulerDisaggregationDecodeMixin:
             if get_exec().features.enable_watermark:
                 seed_pd_watermark(
                     self.tp_worker.model_runner.watermark,
-                    batch.reqs,
-                    self.sampling_params_pool.watermark_candidates_host,
+                    self.sampling_params_pool.watermark_candidates(batch.reqs),
                 )
             batch.process_prebuilt(self.future_map)
         if nonblocking:
