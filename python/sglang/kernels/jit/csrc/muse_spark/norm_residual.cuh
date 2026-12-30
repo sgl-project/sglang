@@ -15,11 +15,12 @@
 
 #include <sgl_kernel/cta.cuh>
 #include <sgl_kernel/math.cuh>
-#include <sgl_kernel/mbarrier.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
+
+#include <sgl_kernel/ptx/barrier.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/optional.h>
@@ -79,11 +80,19 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kCommon,
+    int kGroup,
+    bool kStreamReady = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
   using namespace device::norm_residual;
+  constexpr int kVec = kGroup;
+  constexpr int kPairs = kGroup / 2;
+  constexpr int kFVec = kGroup < static_cast<int>(kMaxVecBytes / 4) ? kGroup : static_cast<int>(kMaxVecBytes / 4);
+  constexpr int kFParts = kGroup / kFVec;
+  constexpr int kFPairs = kFVec / 2;
 
   constexpr int kPacks = kHidden / (kNumThreads * kVec);
   constexpr int kNumWarps = kNumThreads / kWarpThreads;
@@ -108,9 +117,9 @@ __global__ void __launch_bounds__(kNumThreads)
   // areas; separate areas keep the second reduction free of a WAR barrier.
   __shared__ float smem[kNumWarps == 1 ? 1 : 2 * kNumWarps];
 
-  const bool channel_wise = kGate && params.gate_channel_wise;
-  const bool has_pre_weight = params.has_pre_weight;
-  const bool pre_bf16 = params.pre_norm_bf16;
+  const bool channel_wise = kGate && (kCommon || params.gate_channel_wise);
+  const bool has_pre_weight = kCommon || params.has_pre_weight;
+  const bool pre_bf16 = !kCommon && params.pre_norm_bf16;
 
   fp32x2_t vals[kPacks][kPairs];
   fp32x2_t post_w[kPostWeight ? kPacks : 1][kPairs];
@@ -118,17 +127,29 @@ __global__ void __launch_bounds__(kNumThreads)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
+  // SM90 launch (kGroup 4): one wave or less starts the next kernel early.
+  if constexpr (kGroup == 4)
+    if (gridDim.x <= 96) PDLTriggerSecondary<kUsePDL>();
 
-  float sum_sq = 0.0f;
+  fp32x2_t gate_a = {1.0f, 1.0f};
+  fp32x2_t gate_b = {1.0f, 1.0f};
+  if constexpr (kGate) {
+    if (!channel_wise) {
+      gate_a.x = gate_a.y = *alpha_ptr;
+      gate_b.x = gate_b.y = *beta_ptr;
+    }
+  }
+
+  // Pre-wait loads: weights are static; stream is hoisted only when the caller
+  // confirms its producer is >=2 kernels back (kStreamReady).
 #pragma unroll
   for (int p = 0; p < kPacks; ++p) {
     const int idx = threadIdx.x + p * kNumThreads;
-    BF16Vec branch_v;
-    branch_v.load(branch, idx);
+    if constexpr (kStreamReady) {
 #pragma unroll
-    for (int j = 0; j < kFParts; ++j)
-      stream_v[p][j].load(stream, idx * kFParts + j);
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
+    }
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[p].load(pre_weight, idx);
       if constexpr (kGate) {
@@ -148,6 +169,21 @@ __global__ void __launch_bounds__(kNumThreads)
       for (int q = 0; q < kPairs; ++q)
         post_w[p][q] = cast<fp32x2_t>(weight_v[q]);
     }
+  }
+
+  PDLWaitPrimary<kUsePDL>();
+
+  float sum_sq = 0.0f;
+#pragma unroll
+  for (int p = 0; p < kPacks; ++p) {
+    const int idx = threadIdx.x + p * kNumThreads;
+    if constexpr (!kStreamReady) {
+#pragma unroll
+      for (int j = 0; j < kFParts; ++j)
+        stream_v[p][j].load(stream, idx * kFParts + j);
+    }
+    BF16Vec branch_v;
+    branch_v.load(branch, idx);
 #pragma unroll
     for (int q = 0; q < kPairs; ++q) {
       auto v = cast<fp32x2_t>(branch_v[q]);
@@ -165,14 +201,8 @@ __global__ void __launch_bounds__(kNumThreads)
   sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
   const float post_rstd = math::rsqrt(sum_sq / kHidden + params.post_eps);
 
-  fp32x2_t gate_a = {1.0f, 1.0f};
-  fp32x2_t gate_b = {1.0f, 1.0f};
-  if constexpr (kGate) {
-    if (!channel_wise) {
-      gate_a.x = gate_a.y = *alpha_ptr;
-      gate_b.x = gate_b.y = *beta_ptr;
-    }
-  }
+  // Trigger secondary launch before global stores, matching the cluster path.
+  PDLTriggerSecondary<kUsePDL>();
 
   float pre_sum_sq = 0.0f;
 #pragma unroll
@@ -267,8 +297,6 @@ __global__ void __launch_bounds__(kNumThreads)
         router_v[j].store(router, idx * kFParts + j);
     }
   }
-
-  PDLTriggerSecondary<kUsePDL>();
 }
 
 // Multi-CTA path partitions each row and exchanges FP32 partials through DSM.
@@ -411,7 +439,8 @@ template <
     bool kPostNormIsInputScale,
     bool kHasRouter,
     bool kPostWeight,
-    bool kGate>
+    bool kGate,
+    bool kStreamReady = false>
 __global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_cluster(const __grid_constant__ NormResidualParams params) {
   using namespace device;
@@ -458,8 +487,6 @@ __global__ void __launch_bounds__(kNumThreads)
   fp32x2_t beta_values[kPacks][kPairs];
   BF16Vec pre_w_pf[kPreSlots];
 
-  PDLWaitPrimary<kUsePDL>();
-
   float branch_sum = 0.0f;
   float residual_sum = 0.0f;
   float cross_sum = 0.0f;
@@ -472,15 +499,16 @@ __global__ void __launch_bounds__(kNumThreads)
       gate_b.x = gate_b.y = *beta_ptr;
     }
   }
+
+  // Pre-wait loads: weights are static; stream is hoisted only when the caller
+  // confirms its producer is >=2 kernels back (kStreamReady).
 #pragma unroll
   for (int pack = 0; pack < kPacks; ++pack) {
     const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
-    BF16Vec branch_values;
     BF16Vec post_weights;
     F32Vec stream_values[kFParts];
     F32Vec alpha_values[kFParts];
     F32Vec beta_vector[kFParts];
-    branch_values.load(branch, index);
     if constexpr (kPostWeight) post_weights.load(post_weight, index);
     if constexpr (kPrefetchWeights) {
       if (has_pre_weight) pre_w_pf[pack].load(pre_weight, index);
@@ -488,7 +516,9 @@ __global__ void __launch_bounds__(kNumThreads)
 #pragma unroll
     for (int part = 0; part < kFParts; ++part) {
       const int float_index = index * kFParts + part;
-      stream_values[part].load(stream, float_index);
+      if constexpr (kStreamReady) {
+        stream_values[part].load(stream, float_index);
+      }
       if constexpr (kGate) {
         if (channel_wise) {
           alpha_values[part].load(alpha_ptr, float_index);
@@ -496,28 +526,13 @@ __global__ void __launch_bounds__(kNumThreads)
         }
       }
     }
-
 #pragma unroll
     for (int pair = 0; pair < kPairs; ++pair) {
       const int part = pair / kFPairs;
       const int lane = pair % kFPairs;
-      auto value = cast<fp32x2_t>(branch_values[pair]);
       if constexpr (kPostWeight) {
-        const auto weight = cast<fp32x2_t>(post_weights[pair]);
-        post_w[pack][pair] = weight;
-        if constexpr (kPostNormIsInputScale) {
-          value.x *= weight.x;
-          value.y *= weight.y;
-          value = round_bf16(value);
-        }
+        post_w[pack][pair] = cast<fp32x2_t>(post_weights[pair]);
       }
-      auto moment_value = value;
-      if constexpr (!kPostNormIsInputScale && kPostWeight) {
-        const auto weight = post_w[pack][pair];
-        moment_value.x *= weight.x;
-        moment_value.y *= weight.y;
-      }
-      const auto stream_value = stream_values[part][lane];
       auto alpha_value = gate_a;
       auto beta_value = gate_b;
       if constexpr (kGate) {
@@ -526,21 +541,74 @@ __global__ void __launch_bounds__(kNumThreads)
           beta_value = beta_vector[part][lane];
         }
       }
-      const fp32x2_t residual = {
-          alpha_value.x * stream_value.x,
-          alpha_value.y * stream_value.y,
-      };
+      beta_values[pack][pair] = beta_value;
+      if constexpr (kStreamReady) {
+        const auto stream_value = stream_values[part][lane];
+        const fp32x2_t residual = {
+            alpha_value.x * stream_value.x,
+            alpha_value.y * stream_value.y,
+        };
+        residual_terms[pack][pair] = residual;
+        residual_sum = fmaf(residual.x, residual.x, residual_sum);
+        residual_sum = fmaf(residual.y, residual.y, residual_sum);
+      } else {
+        // Stash alpha_value until stream is safely loaded after PDLWaitPrimary.
+        residual_terms[pack][pair] = alpha_value;
+      }
+    }
+  }
+
+  PDLWaitPrimary<kUsePDL>();
+
+#pragma unroll
+  for (int pack = 0; pack < kPacks; ++pack) {
+    const int index = cluster_rank * kNumThreads + threadIdx.x + pack * kTotalThreads;
+    BF16Vec branch_values;
+    F32Vec stream_values[kFParts];
+    if constexpr (!kStreamReady) {
+#pragma unroll
+      for (int part = 0; part < kFParts; ++part) {
+        stream_values[part].load(stream, index * kFParts + part);
+      }
+    }
+    branch_values.load(branch, index);
+#pragma unroll
+    for (int pair = 0; pair < kPairs; ++pair) {
+      if constexpr (!kStreamReady) {
+        const int part = pair / kFPairs;
+        const int lane = pair % kFPairs;
+        const auto alpha_value = residual_terms[pack][pair];
+        const auto stream_value = stream_values[part][lane];
+        const fp32x2_t residual = {
+            alpha_value.x * stream_value.x,
+            alpha_value.y * stream_value.y,
+        };
+        residual_terms[pack][pair] = residual;
+        residual_sum = fmaf(residual.x, residual.x, residual_sum);
+        residual_sum = fmaf(residual.y, residual.y, residual_sum);
+      }
+      auto value = cast<fp32x2_t>(branch_values[pair]);
+      if constexpr (kPostWeight && kPostNormIsInputScale) {
+        const auto weight = post_w[pack][pair];
+        value.x *= weight.x;
+        value.y *= weight.y;
+        value = round_bf16(value);
+      }
+      auto moment_value = value;
+      if constexpr (!kPostNormIsInputScale && kPostWeight) {
+        const auto weight = post_w[pack][pair];
+        moment_value.x *= weight.x;
+        moment_value.y *= weight.y;
+      }
+      const auto residual = residual_terms[pack][pair];
+      const auto beta_value = beta_values[pack][pair];
       const fp32x2_t scaled_branch = {
           beta_value.x * moment_value.x,
           beta_value.y * moment_value.y,
       };
       values[pack][pair] = value;
-      residual_terms[pack][pair] = residual;
-      beta_values[pack][pair] = beta_value;
       branch_sum = fmaf(value.x, value.x, branch_sum);
       branch_sum = fmaf(value.y, value.y, branch_sum);
-      residual_sum = fmaf(residual.x, residual.x, residual_sum);
-      residual_sum = fmaf(residual.y, residual.y, residual_sum);
       cross_sum = fmaf(residual.x, scaled_branch.x, cross_sum);
       cross_sum = fmaf(residual.y, scaled_branch.y, cross_sum);
       scaled_branch_sum = fmaf(scaled_branch.x, scaled_branch.x, scaled_branch_sum);
@@ -615,10 +683,12 @@ template <
     bool kUsePDL,
     bool kPrefetchWeights,
     int kClusterSize,
+    int kGroup,
     bool kPostNormIsInputScale,
     bool kHasRouter>
 struct MuseSparkNormResidual {
   static_assert(kClusterSize == 1 || kClusterSize == 2 || kClusterSize == 4 || kClusterSize == 8 || kClusterSize == 16);
+  static_assert(kGroup == 8 || (kGroup == 4 && kClusterSize == 1));
 
   static void
   run(const tvm::ffi::TensorView branch,
@@ -632,7 +702,8 @@ struct MuseSparkNormResidual {
       const tvm::ffi::Optional<tvm::ffi::TensorView> beta,
       double post_eps,
       double pre_eps,
-      bool pre_norm_bf16) {
+      bool pre_norm_bf16,
+      bool stream_ready) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -692,20 +763,36 @@ struct MuseSparkNormResidual {
 
     if constexpr (kClusterSize > 1) RuntimeCheck(!pre_norm_bf16, "Cluster path requires FP32 pre-norm input");
 
-    const auto launch = [&]<bool kHasPostWeight, bool kHasGate>() {
+    const auto launch = [&]<bool kHasPostWeight, bool kHasGate, bool kStreamReady>() {
       if constexpr (kClusterSize == 1) {
-        LaunchKernel(num_rows, kNumThreads, device)
-            .config({.use_pdl = kUsePDL})(
-                muse_spark_norm_residual_kernel<
-                    kHidden,
-                    kNumThreads,
-                    kUsePDL,
-                    kPrefetchWeights,
-                    kPostNormIsInputScale,
-                    kHasRouter,
-                    kHasPostWeight,
-                    kHasGate>,
-                params);
+        auto kernel = muse_spark_norm_residual_kernel<
+            kHidden,
+            kNumThreads,
+            kUsePDL,
+            kPrefetchWeights,
+            kPostNormIsInputScale,
+            kHasRouter,
+            kHasPostWeight,
+            kHasGate,
+            false,
+            kGroup,
+            kStreamReady>;
+        // SM90 launch: the model's flags as constants
+        if constexpr (kHasGate && kGroup == 4)
+          if (gate_channel_wise && pre_weight.has_value() && !pre_norm_bf16)
+            kernel = muse_spark_norm_residual_kernel<
+                kHidden,
+                kNumThreads,
+                kUsePDL,
+                kPrefetchWeights,
+                kPostNormIsInputScale,
+                kHasRouter,
+                kHasPostWeight,
+                kHasGate,
+                true,
+                kGroup,
+                kStreamReady>;
+        LaunchKernel(num_rows, kNumThreads, device).config({.use_pdl = kUsePDL})(kernel, params);
       } else {
         constexpr auto kernel = muse_spark_norm_residual_cluster<
             kHidden,
@@ -716,7 +803,8 @@ struct MuseSparkNormResidual {
             kPostNormIsInputScale,
             kHasRouter,
             kHasPostWeight,
-            kHasGate>;
+            kHasGate,
+            kStreamReady>;
         [[maybe_unused]] static const bool cluster_configured = [kernel] {
           if constexpr (kClusterSize > 8) {
             RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -742,16 +830,26 @@ struct MuseSparkNormResidual {
       }
     };
 
+    const auto dispatch = [&]<bool kHasPostWeight, bool kHasGate>() {
+      if constexpr (kUsePDL) {
+        if (stream_ready) {
+          launch.template operator()<kHasPostWeight, kHasGate, true>();
+          return;
+        }
+      }
+      launch.template operator()<kHasPostWeight, kHasGate, false>();
+    };
+
     if (post_weight.has_value()) {
       if (gate)
-        launch.template operator()<true, true>();
+        dispatch.template operator()<true, true>();
       else
-        launch.template operator()<true, false>();
+        dispatch.template operator()<true, false>();
     } else {
       if (gate)
-        launch.template operator()<false, true>();
+        dispatch.template operator()<false, true>();
       else
-        launch.template operator()<false, false>();
+        dispatch.template operator()<false, false>();
     }
   }
 };

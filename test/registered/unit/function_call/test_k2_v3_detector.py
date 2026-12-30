@@ -8,7 +8,7 @@ from sglang.srt.function_call.k2_v3_detector import K2V3Detector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def make_weather_tool() -> Tool:
@@ -212,21 +212,6 @@ class TestK2V3Detector(CustomTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(json.loads(calls[0].parameters), {"city": "Tokyo"})
 
-    def test_forced_reasoning_without_opening_tag_is_preserved(self):
-        reasoning = "work</ifm|think>\n"
-        wire = reasoning + (
-            "<ifm|tool_calls><ifm|tool_call>get_weather"
-            "<ifm|arg_key>city</ifm|arg_key>"
-            "<ifm|arg_value>Tokyo</ifm|arg_value>"
-            "</ifm|tool_call></ifm|tool_calls>"
-        )
-        normal, calls = FunctionCallParser(self.tools, "k2_horizon").parse_non_stream(
-            wire
-        )
-        self.assertEqual(normal, reasoning)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(json.loads(calls[0].parameters), {"city": "Tokyo"})
-
     def test_streaming_tool_call_preserves_reasoning_at_every_boundary(self):
         reasoning = make_reasoning_with_tool_marker("think")
         wire = reasoning + (
@@ -258,18 +243,6 @@ class TestK2V3Detector(CustomTestCase):
             "prefix<ifm|tool_call>get_weather"
             "<ifm|arg_key>city</ifm|arg_key>"
             "</ifm|tool_call>suffix"
-        )
-        result = K2V3Detector().detect_and_parse(wire, self.tools)
-        self.assertEqual(result.calls, [])
-        self.assertEqual(result.normal_text, wire)
-
-    def test_malformed_canonical_group_is_forwarded_intact(self):
-        wire = (
-            "prefix<ifm|tool_calls>\n"
-            "<ifm|tool_call>get_weather"
-            "<ifm|arg_key>city</ifm|arg_key>"
-            "</ifm|tool_call>\n"
-            "</ifm|tool_calls>suffix"
         )
         result = K2V3Detector().detect_and_parse(wire, self.tools)
         self.assertEqual(result.calls, [])

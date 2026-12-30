@@ -30,14 +30,17 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
-from dataclasses import dataclass, fields, is_dataclass, replace
+import weakref
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, ClassVar
 
+import msgspec
 import torch
 import torch.nn as nn
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
+    get_request_lora_graph_key,
     replay_token_scope,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
@@ -53,15 +56,20 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 logger = logging.getLogger(__name__)
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
+def in_warmup_forward() -> bool:
     try:
-        return int(raw)
-    except ValueError:
-        logger.warning("[BCG] ignoring invalid integer %s=%r", name, raw)
-        return default
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            get_forward_context,
+        )
+
+        forward_batch = get_forward_context().forward_batch
+    except Exception:
+        return False
+    return bool(getattr(forward_batch, "is_warmup", False))
+
+
+def _is_frozen_msgspec_struct(obj: Any) -> bool:
+    return isinstance(obj, msgspec.Struct) and bool(obj.__struct_config__.frozen)
 
 
 def _map_tensors(obj, fn):
@@ -70,7 +78,8 @@ def _map_tensors(obj, fn):
     if torch.is_tensor(obj):
         return fn(obj)
     if isinstance(obj, tuple):
-        return tuple(_map_tensors(o, fn) for o in obj)
+        mapped = [_map_tensors(o, fn) for o in obj]
+        return type(obj)(*mapped) if hasattr(obj, "_fields") else tuple(mapped)
     if isinstance(obj, list):
         return [_map_tensors(o, fn) for o in obj]
     if isinstance(obj, dict):
@@ -81,6 +90,14 @@ def _map_tensors(obj, fn):
             **{
                 field.name: _map_tensors(getattr(obj, field.name), fn)
                 for field in fields(obj)
+            },
+        )
+    if _is_frozen_msgspec_struct(obj):
+        return msgspec.structs.replace(
+            obj,
+            **{
+                name: _map_tensors(getattr(obj, name), fn)
+                for name in obj.__struct_fields__
             },
         )
     return obj
@@ -100,6 +117,13 @@ def _flatten_tensors(obj, out: list):
     elif is_dataclass(obj) and not isinstance(obj, type):
         for field in fields(obj):
             _flatten_tensors(getattr(obj, field.name), out)
+    elif _is_frozen_msgspec_struct(obj):
+        for name in obj.__struct_fields__:
+            _flatten_tensors(getattr(obj, name), out)
+
+
+# not a valid kwarg name, so it cannot collide with a captured input
+_REQUEST_LORA_KEY = "<request_lora>"
 
 
 def _flatten_kwargs(kwargs: dict[str, Any]) -> list[torch.Tensor]:
@@ -129,6 +153,16 @@ def _signature_leaf(obj: Any) -> Any:
             tuple(
                 (field.name, _signature_leaf(getattr(obj, field.name)))
                 for field in fields(obj)
+            ),
+        )
+    if _is_frozen_msgspec_struct(obj):
+        return (
+            "msgspec_struct",
+            type(obj).__module__,
+            type(obj).__qualname__,
+            tuple(
+                (name, _signature_leaf(getattr(obj, name)))
+                for name in obj.__struct_fields__
             ),
         )
     if obj is None or isinstance(obj, (bool, int, float, str)):
@@ -173,7 +207,7 @@ def _signature_summary_leaf(sig: Any, *, depth: int = 0) -> Any:
         if len(items) > 4:
             preview += (("...", len(items) - 4),)
         return (tag, len(items), preview)
-    if tag == "dataclass":
+    if tag in ("dataclass", "msgspec_struct"):
         items = sig[3]
         preview = tuple(
             (name, _signature_summary_leaf(value, depth=depth + 1))
@@ -191,26 +225,6 @@ def _signature_summary(key: tuple) -> tuple:
     )
 
 
-def _clone_output(out: Any) -> Any:
-    if torch.is_tensor(out):
-        return out.clone()
-    if isinstance(out, tuple):
-        return tuple(_clone_output(o) for o in out)
-    if isinstance(out, list):
-        return [_clone_output(o) for o in out]
-    if isinstance(out, dict):
-        return {k: _clone_output(v) for k, v in out.items()}
-    if is_dataclass(out) and not isinstance(out, type):
-        return replace(
-            out,
-            **{
-                field.name: _clone_output(getattr(out, field.name))
-                for field in fields(out)
-            },
-        )
-    return out
-
-
 @dataclass
 class _CaptureEntry:
     graph: BreakableCUDAGraph
@@ -221,6 +235,12 @@ class _CaptureEntry:
     static_leaves: list[torch.Tensor]
     output: Any
     num_segments: int
+    offload_keepalive: list[Any] = field(default_factory=list)
+    # Static buffer id -> last request tensor (weak), version and data address.
+    # The model must own the source and never write to the captured buffer.
+    readonly: dict[int, tuple[weakref.ReferenceType, int, int] | None] = field(
+        default_factory=dict
+    )
 
 
 class _CaptureRejected(RuntimeError):
@@ -248,6 +268,7 @@ class BaseBreakableCudaGraphRunner:
 
     # Graphs captured in this process across all runners; read after warmup.
     num_captures: ClassVar[int] = 0
+    _miss_logged = False
 
     def __init__(
         self,
@@ -268,11 +289,8 @@ class BaseBreakableCudaGraphRunner:
         # Signatures we have given up capturing (capture raised); run eager.
         self._blocked: set[tuple] = set()
         self._disabled_reason: str | None = None
-        self.max_entries = max(0, _env_int("SGLANG_DIFFUSION_BCG_MAX_ENTRIES", 32))
-        # LTX-2 dual-tower blocks carry 6 attention break points each
-        # (video/audio self, video/audio prompt-cross, a2v, v2a), so 48 blocks
-        # capture ~289 segments; keep headroom above that.
-        self.max_segments = max(0, _env_int("SGLANG_DIFFUSION_BCG_MAX_SEGMENTS", 512))
+        self.max_entries = max(0, envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES)
+        self.max_segments = max(0, envs.SGLANG_DIFFUSION_BCG_MAX_SEGMENTS)
 
     def __getattr__(self, name: str) -> Any:
         # Only reached for attributes the runner itself does not define; proxy
@@ -296,7 +314,8 @@ class BaseBreakableCudaGraphRunner:
         signature afterwards (already captured or newly captured), ``False``
         when capture is disabled/blocked or failed (the caller then runs eager).
         """
-        if self._disabled_reason is not None:
+        # graphs belong to the server's own adapters; request adapters run eager
+        if self._disabled_reason is not None or get_request_lora_graph_key():
             return False
         key = self._signature(kwargs)
         if key in self._blocked:
@@ -313,6 +332,10 @@ class BaseBreakableCudaGraphRunner:
                 e,
             )
             self._blocked.add(key)
+            if not self.entries:
+                # Reusing a pool handle whose owning graphs were all dropped
+                # trips NPU allocator use_count > 0 assertions on next capture.
+                self._pool = None
             return False
         self.entries[key] = entry
         self._evict_entries_if_needed()
@@ -351,7 +374,8 @@ class BaseBreakableCudaGraphRunner:
 
     def _log_signature_miss(self, key: tuple) -> None:
         """One-shot diagnostic: serving signature missed every captured graph."""
-        if getattr(self, "_miss_logged", False) or not self.entries:
+        # warmup captures only the server's own adapters; request adapters run eager
+        if self._miss_logged or not self.entries or dict(key)[_REQUEST_LORA_KEY]:
             return
         self._miss_logged = True
         key_d = dict(key)
@@ -442,14 +466,42 @@ class BaseBreakableCudaGraphRunner:
             # Structure changed under a matching shape key — should not happen;
             # fall back to eager rather than copy mismatched buffers.
             return self.transformer(**kwargs)
-        for buf, live in zip(entry.static_leaves, live_leaves):
-            buf.copy_(live, non_blocking=True)
+        if not entry.readonly:
+            for buf, live in zip(entry.static_leaves, live_leaves):
+                buf.copy_(live, non_blocking=True)
+        else:
+            for buf, live in zip(entry.static_leaves, live_leaves):
+                if id(buf) not in entry.readonly:
+                    # A host scalar is consumed immediately by an eager break.
+                    buf.copy_(live, non_blocking=buf.device.type != "cpu")
+                    continue
+                owned = not live.is_inference() and self.transformer._bcg_owns_input(
+                    live
+                )
+                previous = entry.readonly[id(buf)]
+                if (
+                    owned
+                    and previous is not None
+                    and previous[0]() is live
+                    and previous[1] == live._version
+                    and previous[2] == live.data_ptr()
+                ):
+                    continue
+                # A failed refresh must not leave the previous owner valid.
+                entry.readonly[id(buf)] = None
+                buf.copy_(live, non_blocking=True)
+                if owned:
+                    entry.readonly[id(buf)] = (
+                        weakref.ref(live),
+                        live._version,
+                        live.data_ptr(),
+                    )
         with replay_token_scope():
             entry.graph.replay()
         # Clone so the caller can hold the result across the next replay / the
         # other CFG branch (which shares this static output buffer when shapes
         # match). The clone is one cheap DtoD copy relative to the full DiT.
-        return _clone_output(entry.output)
+        return _map_tensors(entry.output, torch.Tensor.clone)
 
     # ------------------------------------------------------------------ #
     # Internals
@@ -463,7 +515,9 @@ class BaseBreakableCudaGraphRunner:
         objects are keyed by identity to avoid replaying a graph whose eager
         break points still reference a previous request's state object.
         """
-        return _signature_kwargs(kwargs)
+        return _signature_kwargs(kwargs) + (
+            (_REQUEST_LORA_KEY, get_request_lora_graph_key()),
+        )
 
     @contextlib.contextmanager
     def _tp_graph_capture(self):
@@ -495,7 +549,9 @@ class BaseBreakableCudaGraphRunner:
         entry.graph._segments.clear()
         entry.static_kwargs.clear()
         entry.static_leaves.clear()
+        entry.readonly.clear()
         entry.output = None
+        entry.offload_keepalive.clear()
 
     def reset(self, *, disabled_reason: str | None = None) -> None:
         for entry in self.entries.values():
@@ -528,7 +584,25 @@ class BaseBreakableCudaGraphRunner:
                 _signature_summary(evicted_key),
                 self.max_entries,
             )
+        if not self.entries:
+            self._pool = None
         self._empty_cache()
+
+    def _input_policy(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        # Only opt in on the declaring class. Hooks may change or consume inputs.
+        model = self.transformer
+        declared = vars(type(model))
+        host = declared.get("_bcg_host_inputs", ())
+        readonly = declared.get("_bcg_readonly_inputs", ())
+        if (
+            not readonly
+            or "_bcg_owns_input" not in declared
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or any(m._forward_hooks or m._forward_pre_hooks for m in model.modules())
+        ):
+            return (), ()
+        return host, readonly
 
     def _capture(self, kwargs: dict[str, Any], key: tuple) -> _CaptureEntry:
         if self._pool is None:
@@ -549,28 +623,55 @@ class BaseBreakableCudaGraphRunner:
             buf.copy_(t)
             return buf
 
+        host, readonly = self._input_policy()
+        if not any(torch.is_tensor(kwargs.get(name)) for name in readonly):
+            host = ()
         static_kwargs = {
-            name: _map_tensors(v, _to_static) for name, v in kwargs.items()
+            name: (
+                value.clone()
+                if name in host
+                and torch.is_tensor(value)
+                and value.device.type == "cpu"
+                else _map_tensors(value, _to_static)
+            )
+            for name, value in kwargs.items()
         }
         static_leaves = _flatten_kwargs(static_kwargs)
 
         # Warm up on the capture stream so cuBLAS/cuDNN/Triton workspaces and
         # any lazy JIT are materialized before capture (mirrors the LLM runner
-        # and torch.cuda.make_graphed_callables).
+        # and torch.cuda.make_graphed_callables). The BCG flag makes the warmup
+        # take the branches the capture records.
         self.device_module.synchronize()
-        with self.device_module.stream(self._capture_stream):
+        with (
+            self.device_module.stream(self._capture_stream),
+            enable_breakable_cuda_graph(),
+        ):
             for _ in range(2):
                 self.transformer(**static_kwargs)
         self._capture_stream.synchronize()
         self.device_module.synchronize()
 
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+            capture_layerwise_offload,
+        )
+        from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+            request_gc,
+        )
+
         graph = BreakableCUDAGraph()
-        with self._tp_graph_capture():
-            with enable_breakable_cuda_graph():
-                with BreakableCUDAGraphCapture(
-                    cuda_graph=graph, pool=self._pool, stream=self._capture_stream
-                ):
-                    output = self.transformer(**static_kwargs)
+        with request_gc.defer():
+            with capture_layerwise_offload(
+                self.transformer, self._capture_stream
+            ) as offload_keepalive:
+                with self._tp_graph_capture():
+                    with enable_breakable_cuda_graph():
+                        with BreakableCUDAGraphCapture(
+                            cuda_graph=graph,
+                            pool=self._pool,
+                            stream=self._capture_stream,
+                        ):
+                            output = self.transformer(**static_kwargs)
         self.device_module.synchronize()
 
         logger.info(
@@ -586,6 +687,12 @@ class BaseBreakableCudaGraphRunner:
             static_leaves=static_leaves,
             output=output,
             num_segments=len(graph._segments),
+            offload_keepalive=offload_keepalive,
+            readonly={
+                id(static_kwargs[name]): None
+                for name in readonly
+                if torch.is_tensor(static_kwargs.get(name))
+            },
         )
         limit_reason = self._capture_limit_reason(entry)
         if limit_reason is not None:
@@ -606,12 +713,4 @@ class DiffusionBreakableCudaGraphRunner(BaseBreakableCudaGraphRunner):
     """
 
     def _should_capture_on_call(self, key) -> bool:
-        try:
-            from sglang.multimodal_gen.runtime.managers.forward_context import (
-                get_forward_context,
-            )
-
-            forward_batch = get_forward_context().forward_batch
-        except Exception:
-            return False
-        return bool(getattr(forward_batch, "is_warmup", False))
+        return in_warmup_forward()

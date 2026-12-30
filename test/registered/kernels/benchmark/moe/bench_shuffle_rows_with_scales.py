@@ -11,7 +11,7 @@ from sglang.kernels.ops.moe.shuffle_rows_with_scales import shuffle_rows_with_sc
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
-    est_time=15, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
+    est_time=15, stage="base-b-kernel-benchmark", runner_config="1-gpu-small"
 )
 
 GROUP_SIZE = 128
@@ -30,8 +30,8 @@ SHAPES = get_benchmark_range(
         x_names=["k", "tokens"],
         x_vals=SHAPES,
         line_arg="provider",
-        line_vals=["fused", "two_launches"],
-        line_names=["Fused gather", "Two shuffle_rows"],
+        line_vals=["fused", "torch"],
+        line_names=["Fused gather", "Torch index_select"],
         styles=[("blue", "-"), ("red", "--")],
         ylabel="us",
         plot_name="shuffle-rows-with-scales-performance",
@@ -39,8 +39,6 @@ SHAPES = get_benchmark_range(
     )
 )
 def benchmark(k: int, tokens: int, topk: int, provider: str):
-    from sgl_kernel import shuffle_rows
-
     rows = tokens * topk
     q = torch.randint(
         0, 256, (tokens, k), dtype=torch.uint8, device=DEFAULT_DEVICE
@@ -58,8 +56,8 @@ def benchmark(k: int, tokens: int, topk: int, provider: str):
         fn = lambda: shuffle_rows_with_scales(q, scale, dst2src, rows)
     else:
         fn = lambda: (
-            shuffle_rows(q, dst2src, (rows, k)),
-            shuffle_rows(scale, dst2src, (rows, k // GROUP_SIZE)),
+            q.view(torch.uint8).index_select(0, dst2src).view(q.dtype),
+            scale.index_select(0, dst2src),
         )
 
     return run_benchmark(fn)

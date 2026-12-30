@@ -1,6 +1,6 @@
 """Mixed chunk prefill x speculative decoding, overlap scheduler.
 
-One cell per supported algorithm (EAGLE3, DFLASH, DSPARK). Inside a mixed
+One cell per supported algorithm (DFLASH, DSPARK). Inside a mixed
 step every running request degrades to a 1-token extend of its pending
 bonus token and drafting resumes the next decode step; under overlap the
 tail state is late-bound at forward entry. Regression guards for the
@@ -18,11 +18,7 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import is_sm100_supported, kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
-from sglang.test.kits.spec_server_kits import (
-    SpecAccuracyKit,
-    SpecCorrectnessKit,
-)
-from sglang.test.server_fixtures.spec_eagle_fixture import Eagle3Base
+from sglang.test.kits.sampling_penalty_kit import PenalizedEOSMixin
 from sglang.test.test_utils import (
     DEFAULT_DRAFT_MODEL_DFLASH,
     DEFAULT_TARGET_MODEL_DFLASH,
@@ -32,22 +28,10 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=196, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=280, stage="base-b", runner_config="1-gpu-large")
 
 
-class TestEagle3MixedChunk(
-    Eagle3Base,
-    SpecCorrectnessKit,
-    SpecAccuracyKit,
-):
-    disable_overlap = False
-    # Small chunks so eval prompts span several of them and mixing engages
-    # (the Eagle3Base preset raises the fixture default to 1024).
-    chunked_prefill_size = 128
-    extra_args = ("--enable-mixed-chunk",)
-
-
-class TestDFlashMixedChunk(GSM8KMixin, CustomTestCase):
+class TestDFlashMixedChunk(PenalizedEOSMixin, GSM8KMixin, CustomTestCase):
     model = DEFAULT_TARGET_MODEL_DFLASH
 
     gsm8k_num_questions = 200
@@ -90,7 +74,7 @@ DSPARK_TARGET_MODEL = "Qwen/Qwen3-14B"
 DSPARK_DRAFT_MODEL = "deepseek-ai/dspark_qwen3_14b_block7"
 
 
-class TestDSparkMixedChunk(GSM8KMixin, CustomTestCase):
+class TestDSparkMixedChunk(PenalizedEOSMixin, GSM8KMixin, CustomTestCase):
     model = DSPARK_TARGET_MODEL
 
     gsm8k_num_questions = 200

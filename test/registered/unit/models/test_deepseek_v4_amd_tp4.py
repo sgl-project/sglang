@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.arg_groups.engram_config import EngramConfig, EngramLookup
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -23,7 +24,7 @@ from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
 
-register_amd_ci(est_time=60, stage="stage-c", runner_config="large-8-gpu-amd-mi35x")
+register_amd_ci(est_time=60, stage="base-c", runner_config="large-8-gpu-amd-mi35x")
 pytestmark = pytest.mark.skipif(
     not is_hip() or "LOCAL_RANK" not in os.environ,
     reason="run through the four-GPU entry point",
@@ -89,6 +90,7 @@ def _layer(group):
     norm_weight = torch.ones(5120, device="cuda", dtype=torch.bfloat16)
     layer = SimpleNamespace(
         config=SimpleNamespace(model_type="deepseek_v41"),
+        boundary_reduction="rsv",
         dsa_enable_prefill_cp=False,
         hc_pre_from_prev_sublayer=False,
         hc_cfg=mhc.HcConfig(
@@ -157,7 +159,9 @@ def _replay_fused_and_unfused(group, run, check, *, residual, pre):
             graph = torch.cuda.CUDAGraph()
             with group.graph_capture() as capture:
                 run()
-                with torch.cuda.graph(graph, stream=capture.stream):
+                with torch.cuda.graph(
+                    graph, stream=capture.stream, capture_error_mode="thread_local"
+                ):
                     output = run()
             check(enabled)
             graphs.append((graph, output, eager))
@@ -175,7 +179,7 @@ def _replay_fused_and_unfused(group, run, check, *, residual, pre):
     "rows,verify", [(1, False), (8, True)], ids=["decode", "verify"]
 )
 def test_model_handoff_and_graph_replay(group, rows, verify):
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.models.deepseek_v4_platform_stage import (
         forward_hc_pre_from_prev_fused_boundary,
     )
@@ -220,6 +224,7 @@ def _moe_stub(rank, *, dual, shared_tp1):
         return x
 
     experts.quant_method = None
+    experts.supports_routed_deferred_finalize = False
     experts.moe_runner_config = SimpleNamespace(inplace=False)
     gate.rocm_router_max_tokens = -1  # the split-K router never serves the fake gate
     moe = DeepseekV2MoE.__new__(DeepseekV2MoE)
@@ -228,11 +233,13 @@ def _moe_stub(rank, *, dual, shared_tp1):
         tp_size=4,
         reduce_results=True,
         is_deepseek_v4=True,
+        shared_experts=None,
         _shared_expert_tp1=shared_tp1,
         layer_id=0,
         is_nextn=False,
         is_hash=False,
         _fuse_shared_experts_inside_sbo=False,
+        _ml4_sm100_fast_paths=False,
         num_fused_shared_experts=0,
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,
@@ -262,7 +269,7 @@ def _moe_stub(rank, *, dual, shared_tp1):
 )
 def test_moe_model_handoff(group, rows, dual, defer, shared_tp1):
     from sglang.srt.layers.moe import MoeA2ABackend
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.models.deepseek_v4 import (
         DeepseekV4DecoderLayer,
         DeepseekV4PlatformDecoderLayer,
@@ -387,10 +394,7 @@ def _engram_table(rows):
         .flatten(1)
         .to(torch.bfloat16)
     )
-    with (
-        envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.override(False),
-        torch.device("cuda"),
-    ):
+    with torch.device("cuda"):
         # One hash column per rank, so TP4 takes the column-aligned split.
         bounds = tuple(rows * c // 4 for c in range(5))
         embed = EngramEmbedding(rows, 128, layer_id=1, column_bounds=bounds)
@@ -413,7 +417,9 @@ def test_engram_eager_and_graph_reconstruction(group, rows):
     graph = torch.cuda.CUDAGraph()
     with group.graph_capture() as capture:
         embed(ids)
-        with torch.cuda.graph(graph, stream=capture.stream):
+        with torch.cuda.graph(
+            graph, stream=capture.stream, capture_error_mode="thread_local"
+        ):
             output = embed(ids)
     for shift in (1, 3):
         ids.add_(shift).remainder_(rows)
@@ -467,6 +473,65 @@ def test_engram_dp_shard_reconstruction(group, scatter):
         assert torch.equal(
             output.cpu().view(torch.int16), reference[ids.cpu()].view(torch.int16)
         )
+
+
+@pytest.mark.parametrize("backend", ["breakable", "full"])
+@pytest.mark.parametrize("tokens", [1, 4099], ids=["1", "4099"])
+def test_engram_all_gather_matches_all_reduce(group, tokens, backend):
+    """Prefill's all-gather of each rank's own hash columns, sent as fp8, must
+    rebuild the all-reduce's rows bit for bit, eager and replayed with new ids from a
+    graph captured as the breakable or the full prefill backend captures it."""
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        enable_breakable_cuda_graph,
+    )
+
+    per_column, columns = 50, 24
+    bounds = tuple(range(0, per_column * columns + 1, per_column))
+    torch.manual_seed(1399)
+    weight = (torch.randn(bounds[-1], 256) * 4).to(torch.float8_e4m3fn)
+    weight.view(torch.uint8)[:, ::7] = 0x80
+    scale = torch.randint(100, 160, (bounds[-1], 8), dtype=torch.uint8)
+    scale[::5, 0] = 0
+    config = EngramConfig(lookup=EngramLookup.ALL_GATHER)
+    with (
+        torch.device("cuda"),
+        patch("sglang.srt.layers.engram.resolve_engram_config", return_value=config),
+    ):
+        embed = EngramEmbedding(bounds[-1], 256, layer_id=1, column_bounds=bounds)
+    assert embed._all_gather_columns
+    embed.weight.weight_loader(embed.weight, weight)
+    embed.scale.weight_loader(embed.scale, scale.view(torch.float8_e8m0fnu))
+    embed.finish_load(label="test")
+    # each column's ids inside its own segment, as the hash makes them
+    ids = torch.tensor(bounds[:-1]) + torch.randint(0, per_column, (tokens, columns))
+    ids = ids.cuda()
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+    reduced = embed._lookup(ids)
+    gathered = embed(ids, batch)
+    assert torch.equal(gathered.view(torch.int16), reduced.view(torch.int16))
+    full = backend == "full"
+    graph = torch.cuda.CUDAGraph() if full else BreakableCUDAGraph()
+    capture_graph = torch.cuda.graph if full else BreakableCUDAGraphCapture
+    with (
+        patch.object(embed, "_reduce_owned_rows", side_effect=AssertionError),
+        group.graph_capture() as capture,
+        nullcontext() if full else enable_breakable_cuda_graph(),
+    ):
+        embed(ids, batch)
+        with capture_graph(
+            graph, stream=capture.stream, capture_error_mode="thread_local"
+        ):
+            output = embed(ids, batch)
+    for _ in range(2):
+        ids.copy_(
+            torch.tensor(bounds[:-1]) + torch.randint(0, per_column, (tokens, columns))
+        )
+        graph.replay()
+        reduced = embed._lookup(ids)
+        assert torch.equal(output.view(torch.int16), reduced.view(torch.int16))
 
 
 if __name__ == "__main__":

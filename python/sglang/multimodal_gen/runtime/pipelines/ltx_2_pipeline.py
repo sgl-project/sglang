@@ -19,12 +19,14 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     PipelineComponentLoader,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
-    ComponentResidencyStrategy,
     ComponentUse,
     ResidencyState,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    ComponentResidencyStrategy,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
-    FlowMatchEulerDiscreteScheduler,
+    LTX2FlowMatchScheduler,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -287,44 +289,6 @@ def _add_ltx2_decoding_stage(pipeline: ComposedPipelineBase):
     )
 
 
-class LTX2FlowMatchScheduler(FlowMatchEulerDiscreteScheduler):
-    """Override ``_time_shift_exponential`` to use torch f32 instead of numpy f64."""
-
-    def set_timesteps(
-        self,
-        num_inference_steps=None,
-        device=None,
-        sigmas=None,
-        mu=None,
-        timesteps=None,
-    ):
-        if sigmas is not None and timesteps is None and mu is None:
-            sigmas = torch.tensor(sigmas, dtype=torch.float32, device=device)
-            timesteps = sigmas * self.config.num_train_timesteps
-            sigmas = torch.cat([sigmas, torch.zeros(1, device=sigmas.device)])
-            self.num_inference_steps = len(timesteps)
-            self.timesteps = timesteps
-            self.sigmas = sigmas
-            self._step_index = None
-            self._begin_index = None
-            return
-
-        return super().set_timesteps(
-            num_inference_steps=num_inference_steps,
-            device=device,
-            sigmas=sigmas,
-            mu=mu,
-            timesteps=timesteps,
-        )
-
-    def _time_shift_exponential(self, mu, sigma, t):
-        if isinstance(t, np.ndarray):
-            t_torch = torch.from_numpy(t).to(torch.float32)
-            result = math.exp(mu) / (math.exp(mu) + (1 / t_torch - 1) ** sigma)
-            return result.numpy()
-        return math.exp(mu) / (math.exp(mu) + (1 / t - 1) ** sigma)
-
-
 class _BaseLTX2Pipeline(LoRAPipeline):
     _required_config_modules = [
         "transformer",
@@ -403,7 +367,7 @@ class _BaseLTX2Pipeline(LoRAPipeline):
             except (OSError, ValueError):
                 return False
         else:
-            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            from sglang.multimodal_gen.runtime.loader.weights.hub import (
                 maybe_download_model_index,
             )
 
@@ -415,6 +379,18 @@ class _BaseLTX2Pipeline(LoRAPipeline):
         entry = model_index.get(component_name)
         # model_index.json records absent optional components as [null, null].
         return bool(entry) and entry[0] is not None
+
+    def create_comfyui_stages(self, server_args: ServerArgs) -> None:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.comfyui_step import (
+            LTX2ComfyUIStepStage,
+        )
+
+        self.add_stage(
+            LTX2ComfyUIStepStage(
+                transformer=self.get_module("transformer"),
+                model_path=server_args.model_path,
+            )
+        )
 
     def initialize_pipeline(self, server_args: ServerArgs):
         orig = self.get_module("scheduler")
@@ -506,13 +482,14 @@ class LTX2TwoStageResidencyStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if not preferred:
             self.finish_use(module, use, state)
-            return
+            return False
         phase = self._phase(use)
         if phase != self.manager._active_phase:
             self.enter_phase(phase)
+        return phase == self.manager._active_phase
 
     def enter_phase(self, phase: str) -> bool:
         return False
@@ -546,7 +523,7 @@ class LTX2ResidentResidencyStrategy(LTX2TwoStageResidencyStrategy):
         self._ensure_on_gpu("transformer")
         self._ensure_on_gpu("transformer_2")
         logger.info(
-            "Using resident LTX-2.3 two-stage transformers mode (both DiTs stay on GPU)"
+            "Using resident LTX-2 two-stage transformers mode (both DiTs stay on GPU)"
         )
         self.manager._active_phase = "stage1"
         self.manager._sync_refinement_stage_transformer("stage1")
@@ -607,14 +584,15 @@ class LTX2TwoStageResidencyController:
 
     @property
     def should_use_premerged(self) -> bool:
-        """Whether to keep a pre-merged stage-2 DiT for LTX-2.3 two-stage.
+        """Whether to keep a second DiT with the distilled LoRA merged in for stage 2.
 
-        We only enable this optimization for resident native LTX-2.3 two-stage
-        and when users did not explicitly provide a stage-1 LoRA path
+        Resident mode keeps both DiTs on the GPU, so stage 2 runs merged weights
+        like the official two-stage pipelines instead of a per-layer dynamic LoRA;
+        it needs the distilled LoRA and no user-provided stage-1 LoRA
         """
         return (
             self.mode == "resident"
-            and self.pipeline._should_merge_stage2_distilled_lora(self.server_args)
+            and self.pipeline._distilled_lora_path is not None
             and self.pipeline._stage1_lora_path is None
         )
 
@@ -650,6 +628,8 @@ class LTX2TwoStageResidencyController:
 
 class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
     pipeline_name = "LTX2TwoStagePipeline"
+    # stage 2 mounts its own distilled LoRA
+    supports_request_lora = False
     STAGE_2_DISTILLED_SIGMA_VALUES = list(_SHARED_STAGE_2_DISTILLED_SIGMA_VALUES)
     STAGE_1_DISTILLED_LORA_STRENGTH = 0.0
     STAGE_2_DISTILLED_LORA_STRENGTH = 1.0
@@ -721,7 +701,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
         self._active_lora_signature = None
         self._use_premerged_stage2_transformer = False
         # set when original mode merges stage-1 distilled LoRA into the DiT base
-        # once at init (see _merge_stage1_distilled_into_base).
+        # once at init (see _maybe_merge_stage1_distilled_into_base).
         self._stage1_distilled_in_base = False
         self._stage1_distilled_base_strength: float | None = None
 

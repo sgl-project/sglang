@@ -12,12 +12,24 @@ from typing import Optional, Tuple
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+from sglang.kernels.arch import current_arch
+
+try:
+    from triton.language.extra.cuda import libdevice
+except Exception:  # noqa: BLE001
+    # ROCm / non-CUDA Triton may not ship the CUDA libdevice shim. libdevice is
+    # only dereferenced under EXPLICIT_ROPE_FMA (constexpr, default False), which
+    # Triton prunes, so a None placeholder keeps the kernel importable on gfx950.
+    libdevice = None
 
 
 def _pdl_supported() -> bool:
     """Check if Programmatic Dependent Launch is supported (NVIDIA SM >= 90)."""
     if not torch.cuda.is_available():
+        return False
+    if getattr(torch.version, "hip", None) is not None:
+        # PDL (gdc_launch_dependents) is NVIDIA Hopper+ only; ROCm has no equivalent.
         return False
     try:
         major, _ = torch.cuda.get_device_capability()
@@ -64,7 +76,9 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     WEIGHT_SHIFT: tl.constexpr = 1.0,
     EXPLICIT_ROPE_FMA: tl.constexpr = False,
 ):
-    token = tl.program_id(0)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    token = tl.program_id(0).to(tl.int64)  # token * stride_qg_t overflows int32
     head = tl.program_id(1)
     is_k = head >= NUM_Q_HEADS
     local_head = tl.where(is_k, head - NUM_Q_HEADS, head)
@@ -199,6 +213,8 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     rot_half_block = triton.next_power_of_2(half_rotary)
 
     grid = (T, num_q_heads + num_kv_heads)
+    use_pdl = current_arch().supports_pdl
+    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     _fused_qk_rmsnorm_rope_gate_kernel[grid](
         q_gate,
         k,
@@ -229,7 +245,8 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         HAS_PASS=rotary_dim < head_dim,
         HAS_GATE=has_gate,
         MROPE=mrope,
-        ENABLE_PDL=_ENABLE_PDL,
+        ENABLE_PDL=use_pdl,
+        **pdl_kwargs,
     )
 
     return q_out, k_out, gate_out if has_gate else None

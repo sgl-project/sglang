@@ -1,12 +1,11 @@
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
 from sglang.test.kits.kl_divergence_kit import KLDivergenceMixin
 from sglang.test.kits.prefix_cache_branching_kit import PrefixCacheBranchingMixin
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -15,7 +14,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=318, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=438, stage="weekly", runner_config="2-gpu-large")
 
 KIMI_LINEAR_MODEL = "moonshotai/Kimi-Linear-48B-A3B-Instruct"
 
@@ -37,15 +36,7 @@ class TestKimiLinear(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"{metrics=}")
         self.assertGreater(metrics["score"], 0.88)
@@ -82,7 +73,7 @@ class TestKimiLinearUnifiedMemory(
     GSM8KMixin, PrefixCacheBranchingMixin, DefaultServerBase
 ):
     """BUG REGRESSION. The unified pool must keep GSM8K at the static-pool bar;
-    a wrapper backend that drops `kv_index_translator` silently skips the MLA
+    a wrapper backend that drops `runner_ids` silently skips the MLA
     prefix translation and the model reads the wrong KV."""
 
     model = KIMI_LINEAR_MODEL
@@ -96,6 +87,23 @@ class TestKimiLinearUnifiedMemory(
         "--chunked-prefill-size",
         "2048",
         "--enable-unified-memory",
+    ]
+
+
+class TestKimiLinearPrefillCP(GSM8KMixin, DefaultServerBase):
+    model = KIMI_LINEAR_MODEL
+    gsm8k_num_examples = 200
+    gsm8k_num_threads = 1
+    gsm8k_score_threshold = 0.88
+    other_args = [
+        "--trust-remote-code",
+        "--tp-size",
+        "2",
+        "--enable-prefill-cp",
+        "--attn-cp-size",
+        "2",
+        "--cp-strategy",
+        "zigzag",
     ]
 
 

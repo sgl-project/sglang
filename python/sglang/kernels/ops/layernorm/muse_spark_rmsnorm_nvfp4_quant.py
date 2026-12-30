@@ -1,7 +1,7 @@
-"""Fused RMS norm + per-token NVFP4 quantization for MuseSpark v1.2.
+"""Fused RMS norm + (per-token) NVFP4 quantization for MuseSpark v1.2.
 
 Byte-exact with FlashInfer's per-token ``layout_linear`` CuTe-DSL quantizer on
-the same bf16 row.
+the same bf16 row. The static-scale mode matches FlashInfer's CUDA ``fp4_quantize``.
 """
 
 from __future__ import annotations
@@ -48,9 +48,16 @@ def _jit_module(hidden_size: int, num_threads: int) -> Module:
         *args,
         cuda_files=["muse_spark/norm_fp4_quant.cuh"],
         cuda_wrappers=[
-            ("run_quant", f"MuseSparkNormFp4Quant<{args}, true, false>::run"),
-            ("run_quant_normed", f"MuseSparkNormFp4Quant<{args}, true, true>::run"),
-            ("run_normed", f"MuseSparkNormFp4Quant<{args}, false, true>::run"),
+            ("run_quant", f"MuseSparkNormFp4Quant<{args}, true, false, false>::run"),
+            (
+                "run_quant_normed",
+                f"MuseSparkNormFp4Quant<{args}, true, true, false>::run",
+            ),
+            ("run_normed", f"MuseSparkNormFp4Quant<{args}, false, true, false>::run"),
+            (
+                "run_quant_static",
+                f"MuseSparkNormFp4Quant<{args}, true, false, true>::run",
+            ),
         ],
     )
 
@@ -99,7 +106,7 @@ def _fused_norm_fp4_quant_jit(
         fn = module.run_quant
     else:
         fn = module.run_normed
-    fn(x, weight, normed, fp4, sf, pts, float(eps), float(global_scale_inv))
+    fn(x, weight, normed, fp4, sf, pts, None, float(eps), float(global_scale_inv))
     return fp4, sf, pts, normed
 
 
@@ -149,9 +156,8 @@ class _FusedNormFP4Quant(BaseFusedOp):
     """Backend dispatcher for the Muse Spark fused norm/quant boundary."""
 
     op = "layernorm.muse_spark_rmsnorm_nvfp4_quant"
-    priority = (KernelBackend.JIT, KernelBackend.HELION)
+    priority = (KernelBackend.JIT,)
     capabilities = {
-        KernelBackend.HELION: {CapabilityRequirement.CUDA},
         KernelBackend.JIT: {CapabilityRequirement.CUDA},
     }
 
@@ -176,35 +182,7 @@ class _FusedNormFP4Quant(BaseFusedOp):
             want_normed=want_normed,
         ):
             return False
-        if backend is not KernelBackend.HELION:
-            return True
-
-        from sglang.kernels.jit.utils.helion_runtime import (
-            base_package_version,
-            helion_supported,
-            warn_helion_unsupported,
-        )
-
-        if not helion_supported(x):
-            return False
-        flashinfer_version = base_package_version("flashinfer-python")
-        if flashinfer_version != "0.6.17":
-            return warn_helion_unsupported(
-                "NVFP4 quantization requires FlashInfer 0.6.17, found "
-                f"{flashinfer_version or 'not installed'}"
-            )
-        return (
-            x.shape[0] > 0
-            and x.dtype == torch.bfloat16
-            and x.dim() == 2
-            and x.is_contiguous()
-            and x.shape[1] == 4096
-            and quantize
-            and not want_normed
-            and weight is not None
-            and weight.dtype == torch.bfloat16
-            and weight.shape == (x.shape[1],)
-        )
+        return True
 
     def forward_native(
         self,
@@ -254,29 +232,6 @@ class _FusedNormFP4Quant(BaseFusedOp):
             want_normed=want_normed,
         )
 
-    def forward_helion(
-        self,
-        x: torch.Tensor,
-        weight: Optional[torch.Tensor],
-        eps: float,
-        global_scale_inv: float,
-        *,
-        quantize: bool = True,
-        want_normed: bool = False,
-    ):
-        from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant_helion import (
-            fused_norm_fp4_quant_helion,
-        )
-
-        return fused_norm_fp4_quant_helion(
-            x,
-            weight,
-            eps,
-            global_scale_inv,
-            quantize=quantize,
-            want_normed=want_normed,
-        )
-
 
 _FUSED_NORM_FP4_QUANT = _FusedNormFP4Quant()
 
@@ -304,3 +259,31 @@ def fused_norm_fp4_quant(
         quantize=quantize,
         want_normed=want_normed,
     )
+
+
+def fused_norm_fp4_quant_static(
+    x: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float,
+    global_scale: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(fp4, sf)``: RMS norm, then NVFP4 with the static fp32 ``global_scale``.
+
+    ``fp4`` is ``[M, K/2]`` uint8 and ``sf`` is ``[M, K/16]`` uint8 (e4m3 bits,
+    row-major).
+    """
+    assert x.dtype == torch.bfloat16 and x.dim() == 2 and x.is_contiguous()
+    assert global_scale.dtype == torch.float32 and global_scale.numel() == 1
+    m, hidden_size = x.shape
+    if weight is not None:
+        assert weight.dtype == torch.bfloat16 and weight.shape == (hidden_size,)
+        weight = weight.contiguous()
+    fp4 = torch.empty(m, hidden_size // 2, dtype=torch.uint8, device=x.device)
+    sf = torch.empty(m, hidden_size // _BLOCK, dtype=torch.uint8, device=x.device)
+    if m == 0:
+        return fp4, sf
+    module = _jit_module(hidden_size, _num_threads(hidden_size))
+    module.run_quant_static(
+        x, weight, None, fp4, sf, None, global_scale.reshape(1), float(eps), 0.0
+    )
+    return fp4, sf

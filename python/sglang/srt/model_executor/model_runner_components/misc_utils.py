@@ -3,6 +3,9 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
+from sglang.srt.arg_groups.choices import (
+    CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS,
+)
 from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
     is_deepseek_dsa,
@@ -15,7 +18,6 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
-from sglang.srt.server_args import CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -36,10 +38,13 @@ def maybe_disable_chunked_prefix_cache(
         return
     # Chunked prefix cache is a prefill feature: the prefill half decides.
     prefill_backend, _ = attention_backends()
-    if (
-        not use_mla_backend
-        or prefill_backend not in CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS
-    ):
+    supported = prefill_backend in CHUNKED_PREFIX_CACHE_SUPPORTED_ATTENTION_BACKENDS
+    # intel_xpu implements the chunked-prefix branch but is off the list, so
+    # non-DCP XPU keeps its one-shot path. DCP needs it to gather the sharded
+    # prefix latent; the absorbed MLA extend has no cross-rank merge here.
+    if prefill_backend == "intel_xpu" and get_parallel().dcp_enabled:
+        supported = True
+    if not use_mla_backend or not supported:
         if not get_schedule().disable_chunked_prefix_cache:
             get_context().override(
                 "model_runner.chunked_prefix_cache_gate",

@@ -10,11 +10,11 @@ from sglang.kernels.ops.kvcache.hisparse import (
     copy_cache_planned_mla,
     load_cache_to_device_buffer_spec_mla,
 )
-from sglang.srt.utils import is_npu, is_xpu
+from sglang.srt.utils import is_npu, is_xpu, round_up
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or is_npu() or is_xpu(),
@@ -23,6 +23,8 @@ pytestmark = pytest.mark.skipif(
 
 DEVICE = "cuda"
 TOKEN_SCALE = 1_000_003
+HOT_SIZE = 4096
+PAGE_SIZE = 64
 
 
 class _SwapState(NamedTuple):
@@ -48,13 +50,13 @@ def _make_cache_index(num_reqs: int, hot_buffer_size: int) -> torch.Tensor:
 
 def _make_state(
     *,
-    num_reqs: int,
-    hot_buffer_size: int,
-    page_size: int,
-    scratch_size: int,
     seq_len: int,
-    item_words: int,
     metadata_occurrences: int,
+    num_reqs: int = 1,
+    hot_buffer_size: int = HOT_SIZE,
+    page_size: int = PAGE_SIZE,
+    scratch_size: int = HOT_SIZE,
+    item_words: int = 72,
 ) -> _SwapState:
     buffer_size = hot_buffer_size + page_size
     device_buffer_tokens = torch.full(
@@ -97,7 +99,7 @@ def _make_state(
     device_buffer[hot_locs] = host_cache[:hot_buffer_size].to(DEVICE)
 
     scratch_state = torch.full(
-        (num_reqs + 1, max(4 * num_reqs, 5 * metadata_occurrences)),
+        (num_reqs + 1, max(4 * num_reqs, round_up(5 * metadata_occurrences, 2))),
         -1,
         dtype=torch.int32,
         device=DEVICE,
@@ -173,6 +175,30 @@ def _assert_output_matches_tokens(
     torch.testing.assert_close(actual, expected)
 
 
+def _cross_step_inputs(miss_counts: tuple[int, ...], *, seq_len: int):
+    num_steps, top_k = len(miss_counts), 2048
+    state = _make_state(seq_len=seq_len, metadata_occurrences=num_steps * top_k)
+
+    steps = []
+    next_miss = HOT_SIZE
+    for step_idx, miss_count in enumerate(miss_counts):
+        hits = torch.roll(
+            torch.arange(HOT_SIZE, dtype=torch.int32, device=DEVICE),
+            step_idx * 137,
+        )[: top_k - miss_count]
+        misses = torch.arange(
+            next_miss,
+            next_miss + miss_count,
+            dtype=torch.int32,
+            device=DEVICE,
+        )
+        next_miss += miss_count
+        steps.append(torch.cat((hits, misses)))
+    top_k_tokens = torch.stack(steps).unsqueeze(0).contiguous()
+    seq_lens = torch.full((num_steps,), seq_len, dtype=torch.int32, device=DEVICE)
+    return state, top_k_tokens, seq_lens
+
+
 class TestHiSparseSpec(CustomTestCase):
     def test_fixed_width_device_commit_copy_supports_cuda_graph(self) -> None:
         from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
@@ -209,22 +235,13 @@ class TestHiSparseSpec(CustomTestCase):
             torch.testing.assert_close(buf, original)
 
     def test_deduplicates_repeated_misses_and_copies_full_items(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k, item_words = 4, 2048, 72
+        num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=16384,
-            item_words=item_words,
-            metadata_occurrences=total_occurrences,
-        )
+        state = _make_state(seq_len=16384, metadata_occurrences=total_occurrences)
 
         miss_count = 196
         hits = torch.arange(top_k - miss_count, dtype=torch.int32, device=DEVICE)
-        shared_misses = hot_size + torch.arange(
+        shared_misses = HOT_SIZE + torch.arange(
             miss_count, dtype=torch.int32, device=DEVICE
         )
         step = torch.cat((hits, shared_misses))
@@ -240,77 +257,96 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertTrue(torch.all(repeated_miss_locs == repeated_miss_locs[0]).item())
 
     def test_copies_782_cross_step_unique_misses(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k, item_words = 4, 2048, 72
-        total_occurrences = num_steps * top_k
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=16384,
-            item_words=item_words,
-            metadata_occurrences=total_occurrences,
+        state, top_k_tokens, seq_lens = _cross_step_inputs(
+            (196, 196, 195, 195), seq_len=16384
         )
-
-        steps = []
-        next_miss = hot_size
-        for step_idx, miss_count in enumerate((196, 196, 195, 195)):
-            hits = torch.roll(
-                torch.arange(hot_size, dtype=torch.int32, device=DEVICE),
-                step_idx * 137,
-            )[: top_k - miss_count]
-            misses = torch.arange(
-                next_miss,
-                next_miss + miss_count,
-                dtype=torch.int32,
-                device=DEVICE,
-            )
-            next_miss += miss_count
-            steps.append(torch.cat((hits, misses)))
-        top_k_tokens = torch.stack(steps).unsqueeze(0).contiguous()
-        seq_lens = torch.full((num_steps,), 16384, dtype=torch.int32, device=DEVICE)
-        out = _run_swap(
-            top_k_tokens=top_k_tokens,
-            seq_lens=seq_lens,
-            state=state,
-        )
+        out = _run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
         torch.cuda.synchronize()
 
         _assert_output_matches_tokens(state, out, top_k_tokens)
         self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 782)
 
-    def test_records_union_plan_for_shared_layer_io(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k, item_words = 4, 2048, 72
+    def test_disjoint_host_slots_copy_656_byte_rows(self) -> None:
+        # Production slots are private to each request. 82 int64 words is the
+        # Dots MLA row: 512B FP8 nope + 16B scale + 128B BF16 rope.
+        hot_size, page_size = 8192, 64
+        num_steps, top_k, item_words = 4, 2048, 82
+        batch, span = 4, 16384
         total_occurrences = num_steps * top_k
+        n_miss = 328
         state = _make_state(
-            num_reqs=1,
+            num_reqs=batch,
             hot_buffer_size=hot_size,
             page_size=page_size,
             scratch_size=hot_size,
-            seq_len=16384,
+            seq_len=batch * span,
             item_words=item_words,
             metadata_occurrences=total_occurrences,
         )
+        state.host_cache_locs.zero_()
+        state.host_cache_locs[:, :span] = torch.arange(
+            batch, dtype=torch.int64, device=DEVICE
+        ).view(-1, 1) * span + torch.arange(
+            span, dtype=torch.int64, device=DEVICE
+        ).view(1, -1)
+        for req in range(batch):
+            src = state.host_cache_locs[req, :hot_size].to(torch.long).cpu()
+            locs = state.device_buffer_locs[req, :hot_size].to(torch.long)
+            state.device_buffer[locs] = state.host_cache[src].to(DEVICE)
 
-        steps = []
-        next_miss = hot_size
-        for step_idx, step_miss_count in enumerate((196, 196, 195, 195)):
-            hits = torch.roll(
-                torch.arange(hot_size, dtype=torch.int32, device=DEVICE),
-                step_idx * 137,
-            )[: top_k - step_miss_count]
-            misses = torch.arange(
-                next_miss,
-                next_miss + step_miss_count,
-                dtype=torch.int32,
-                device=DEVICE,
+        n_hit = total_occurrences - n_miss
+        ids = torch.empty(total_occurrences, dtype=torch.int32)
+        ids[:n_hit] = torch.arange(n_hit)
+        ids[n_hit:] = torch.arange(hot_size, hot_size + n_miss)
+        top_k_tokens = ids.view(1, num_steps, top_k).repeat(batch, 1, 1).contiguous()
+        top_k_tokens = top_k_tokens.to(DEVICE)
+        seq_lens = torch.full(
+            (batch * num_steps,), span, dtype=torch.int32, device=DEVICE
+        )
+
+        out = _run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
+        torch.cuda.synchronize()
+        for req in range(batch):
+            tokens = top_k_tokens[req].to(torch.long)
+            src = state.host_cache_locs[req, tokens].to(torch.long)
+            torch.testing.assert_close(
+                state.device_buffer[out[req].to(torch.long)],
+                state.host_cache[src.cpu()].to(DEVICE),
             )
-            next_miss += step_miss_count
-            steps.append(torch.cat((hits, misses)))
-        top_k_tokens = torch.stack(steps).unsqueeze(0).contiguous()
-        seq_lens = torch.full((num_steps,), 16384, dtype=torch.int32, device=DEVICE)
+            self.assertEqual(int(state.swap_state.scratch_state[0, req].item()), n_miss)
+
+        out = _run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
+        torch.cuda.synchronize()
+        self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 0)
+        for req in range(batch):
+            tokens = top_k_tokens[req].to(torch.long)
+            src = state.host_cache_locs[req, tokens].to(torch.long)
+            torch.testing.assert_close(
+                state.device_buffer[out[req].to(torch.long)],
+                state.host_cache[src.cpu()].to(DEVICE),
+            )
+
+    def test_copies_cross_step_unique_misses_over_8192_occurrences(self) -> None:
+        # Eight steps of top-2048 span a 16384-slot scratch-union table, so
+        # hash positions need more than 13 bits.
+        num_steps, step_miss_count = 8, 196
+        state, top_k_tokens, seq_lens = _cross_step_inputs(
+            (step_miss_count,) * num_steps, seq_len=32768
+        )
+        out = _run_swap(top_k_tokens=top_k_tokens, seq_lens=seq_lens, state=state)
+        torch.cuda.synchronize()
+
+        _assert_output_matches_tokens(state, out, top_k_tokens)
+        self.assertEqual(
+            int(state.swap_state.scratch_state[0, 0].item()),
+            num_steps * step_miss_count,
+        )
+
+    def test_records_union_plan_for_shared_layer_io(self) -> None:
+        state, top_k_tokens, seq_lens = _cross_step_inputs(
+            (196, 196, 195, 195), seq_len=16384
+        )
+        total_occurrences = top_k_tokens.numel()
         miss_src = torch.full(
             (1, total_occurrences), -1, dtype=torch.int64, device=DEVICE
         )
@@ -350,14 +386,10 @@ class TestHiSparseSpec(CustomTestCase):
         torch.testing.assert_close(shared_layer_buffer[dst], state.device_buffer[dst])
 
     def test_padded_request_clears_stale_plan_count(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
         state = _make_state(
             num_reqs=2,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
             seq_len=8192,
             item_words=1,
             metadata_occurrences=total_occurrences,
@@ -389,28 +421,19 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertEqual(int(miss_count[1].item()), 0)
 
     def test_resolves_all_speculative_extra_page_slots_without_host_io(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
         seq_len = 8192
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=seq_len,
-            item_words=72,
-            metadata_occurrences=total_occurrences,
-        )
+        state = _make_state(seq_len=seq_len, metadata_occurrences=total_occurrences)
 
         draft_tokens = torch.arange(
             seq_len - num_steps, seq_len, dtype=torch.int32, device=DEVICE
         )
         extra_offsets = torch.tensor([0, 7, 31, 63], device=DEVICE)
-        extra_locs = state.device_buffer_locs[0, hot_size + extra_offsets].to(
+        extra_locs = state.device_buffer_locs[0, HOT_SIZE + extra_offsets].to(
             torch.long
         )
-        state.device_buffer_tokens[0, hot_size + extra_offsets] = draft_tokens
+        state.device_buffer_tokens[0, HOT_SIZE + extra_offsets] = draft_tokens
         state.device_buffer[extra_locs] = state.host_cache[
             draft_tokens.to(device="cpu", dtype=torch.long)
         ].to(DEVICE)
@@ -429,21 +452,21 @@ class TestHiSparseSpec(CustomTestCase):
         torch.testing.assert_close(out[0, :, -1].to(torch.long), extra_locs)
         self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 0)
 
-    def test_full_union_overflow_preserves_all_8192_outputs(self) -> None:
-        hot_size, page_size = 4096, 64
-        num_steps, top_k = 4, 2048
+    def test_full_union_overflow_preserves_all_outputs(self) -> None:
+        # KPool tails also exercise collisions in a full non-power-of-two table.
+        for num_steps, top_k in ((4, 2048), (3, 2051)):
+            with self.subTest(num_steps=num_steps, top_k=top_k):
+                self._check_full_union_overflow(num_steps, top_k)
+
+    def _check_full_union_overflow(self, num_steps: int, top_k: int) -> None:
         total_occurrences = num_steps * top_k
         state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=total_occurrences - hot_size,
+            scratch_size=round_up(total_occurrences - HOT_SIZE, PAGE_SIZE),
             seq_len=16384,
-            item_words=72,
             metadata_occurrences=total_occurrences,
         )
         top_k_tokens = (
-            hot_size + torch.arange(total_occurrences, dtype=torch.int32, device=DEVICE)
+            HOT_SIZE + torch.arange(total_occurrences, dtype=torch.int32, device=DEVICE)
         ).view(1, num_steps, top_k)
         seq_lens = torch.full((num_steps,), 16384, dtype=torch.int32, device=DEVICE)
 
@@ -474,18 +497,11 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertTrue(miss_dst.ge(0).all().item())
 
     def test_packed_ring_supports_glm52_native_context_length(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
         seq_len = 1_048_648
         state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=seq_len,
-            item_words=1,
-            metadata_occurrences=total_occurrences,
+            seq_len=seq_len, item_words=1, metadata_occurrences=total_occurrences
         )
         top_k_tokens = torch.arange(top_k, dtype=torch.int32, device=DEVICE).view(
             1, 1, -1
@@ -510,18 +526,9 @@ class TestHiSparseSpec(CustomTestCase):
         self.assertEqual(int(state.swap_state.scratch_state[0, 0].item()), 0)
 
     def test_cuda_graph_replay_preserves_valid_locations(self) -> None:
-        hot_size, page_size = 4096, 64
         num_steps, top_k = 4, 2048
         total_occurrences = num_steps * top_k
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=hot_size,
-            page_size=page_size,
-            scratch_size=hot_size,
-            seq_len=65536,
-            item_words=72,
-            metadata_occurrences=total_occurrences,
-        )
+        state = _make_state(seq_len=65536, metadata_occurrences=total_occurrences)
         top_k_tokens = torch.arange(top_k, dtype=torch.int32, device=DEVICE).repeat(
             num_steps, 1
         )
@@ -560,23 +567,211 @@ class TestHiSparseSpec(CustomTestCase):
         _assert_output_matches_tokens(state, graph_out, top_k_tokens)
         self.assertTrue(graph_out.ge(0).all().item())
 
-    def test_rejects_invalid_step_shape_before_compilation(self) -> None:
-        state = _make_state(
-            num_reqs=1,
-            hot_buffer_size=4096,
-            page_size=64,
-            scratch_size=4096,
-            seq_len=8192,
-            item_words=1,
-            metadata_occurrences=8192,
+    def test_cuda_graph_replay_survives_larger_eager_batch(self) -> None:
+        from sglang.kernels.ops.kvcache.hisparse import (
+            _SPEC_COPY_WORKSPACE,
+            _SPEC_COPY_WORKSPACE_HELD,
         )
-        with self.assertRaisesRegex(ValueError, "2-4 steps"):
+
+        # Keep any previously active workspace alive in _SPEC_COPY_WORKSPACE_HELD
+        # so earlier CUDA-graph tests in the same process never lose their buffers.
+        prev_workspace = _SPEC_COPY_WORKSPACE.pop(DEVICE, None)
+        if prev_workspace is not None:
+            _SPEC_COPY_WORKSPACE_HELD.append(prev_workspace)
+        hot_size, page_size = 4096, 64
+        num_steps, top_k = 4, 2048
+        state = _make_state(
+            num_reqs=2,
+            hot_buffer_size=hot_size,
+            page_size=page_size,
+            scratch_size=hot_size,
+            seq_len=65536,
+            item_words=72,
+            metadata_occurrences=num_steps * top_k,
+        )
+
+        def tokens(batch: int) -> torch.Tensor:
+            top = torch.arange(top_k, dtype=torch.int32, device=DEVICE).repeat(
+                num_steps, 1
+            )
+            for step, miss_count in enumerate((164, 102, 61, 20)):
+                top[step, -miss_count:] = torch.arange(
+                    8192 + step * top_k,
+                    8192 + step * top_k + miss_count,
+                    dtype=torch.int32,
+                    device=DEVICE,
+                )
+            return top.unsqueeze(0).repeat(batch, 1, 1).contiguous()
+
+        small = tokens(1)
+        large = tokens(2)
+        small_lens = torch.tensor(
+            [65533, 65534, 65535, 65536], dtype=torch.int32, device=DEVICE
+        )
+        large_lens = small_lens.repeat(2)
+        _run_swap(top_k_tokens=small, seq_lens=small_lens, state=state)
+        torch.cuda.synchronize()
+        held_before = len(_SPEC_COPY_WORKSPACE_HELD)
+        graph_out = torch.full_like(small, -1)
+        small_reqs = torch.arange(1, dtype=torch.int64, device=DEVICE)
+        small_real = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
             _run_swap(
-                top_k_tokens=torch.zeros(
-                    (1, 1, 2048), dtype=torch.int32, device=DEVICE
-                ),
-                seq_lens=torch.tensor([8192], dtype=torch.int32, device=DEVICE),
+                top_k_tokens=small,
+                seq_lens=small_lens,
                 state=state,
+                out=graph_out,
+                req_pool_indices=small_reqs,
+                num_real_reqs=small_real,
+            )
+
+        _run_swap(top_k_tokens=large, seq_lens=large_lens, state=state)
+        torch.cuda.synchronize()
+        self.assertGreater(len(_SPEC_COPY_WORKSPACE_HELD), held_before)
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_output_matches_tokens(state, graph_out, small)
+        self.assertTrue(graph_out.ge(0).all().item())
+
+
+@pytest.mark.parametrize("item_bytes", [656, 1152])
+@pytest.mark.parametrize("use_graph", [False, True])
+def test_shared_hicache_union_deduplicates_and_preserves_resident_kv(
+    item_bytes, use_graph
+):
+    state = _make_state(
+        num_reqs=3,
+        page_size=1,
+        seq_len=20000,
+        item_words=item_bytes // 8,
+        metadata_occurrences=8192,
+    )
+    storage = torch.empty(
+        (20000, 3, item_bytes // 8), dtype=state.host_cache.dtype, pin_memory=True
+    )
+    host = storage[:, 1]
+    host.copy_(state.host_cache)
+    device = torch.cat(
+        (
+            state.device_buffer,
+            torch.zeros(
+                (12, item_bytes // 8), dtype=state.device_buffer.dtype, device=DEVICE
+            ),
+        )
+    )
+    device_locs = torch.full((3, 20000), -1, dtype=torch.int32, device=DEVICE)
+    for rid in range(3):
+        loc = state.device_buffer.shape[0] + rid
+        device_locs[rid, 7] = loc
+        device[loc] = host[7].to(DEVICE)
+    reqs = torch.tensor([2, 0, 1], dtype=torch.int64, device=DEVICE)
+    real = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    binding = torch.zeros(2, dtype=torch.int64, device=DEVICE)
+    picks = torch.arange(8192, 10240, dtype=torch.int32, device=DEVICE).repeat(3, 4, 1)
+    lengths = torch.tensor(
+        [12000, 20000, 20000, 20000] * 3, dtype=torch.int32, device=DEVICE
+    )
+    output = torch.full_like(picks, -1)
+    miss_src = torch.empty((3, 8192), dtype=torch.int64, device=DEVICE)
+    miss_dst = torch.empty((3, 8192), dtype=torch.int32, device=DEVICE)
+    miss_count = torch.zeros(3, dtype=torch.int32, device=DEVICE)
+
+    def run(topk=picks, seq_lens=lengths, out=output):
+        load_cache_to_device_buffer_spec_mla(
+            top_k_tokens=topk,
+            device_buffer_tokens=state.device_buffer_tokens,
+            host_cache_locs=state.host_cache_locs,
+            device_buffer_locs=state.device_buffer_locs,
+            host_cache=None,
+            device_buffer=device,
+            top_k_device_locs=out,
+            req_pool_indices=reqs,
+            seq_lens=seq_lens,
+            state=state.swap_state,
+            num_real_reqs=real,
+            device_locs=device_locs,
+            host_binding=binding,
+            miss_src=miss_src,
+            miss_dst=miss_dst,
+            miss_count=miss_count,
+        )
+
+    run()
+    graph = None
+    if use_graph:
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            run()
+    binding.copy_(
+        torch.tensor(
+            [host.data_ptr(), host.stride(0) * host.element_size()],
+            dtype=torch.int64,
+            device=DEVICE,
+        )
+    )
+    real.fill_(2)
+    padded_before = state.device_buffer_tokens[1].clone()
+    for overflow in (False, True):
+        if overflow:
+            picks.copy_(
+                torch.arange(8192, 16384, dtype=torch.int32, device=DEVICE)
+                .view(1, 4, 2048)
+                .expand(3, -1, -1)
+            )
+            reqs[:2] = reqs[:2].flip(0)
+        picks[:, :, 0] = 7
+        picks[:, 0, -1] = 15000
+        picks[:, 1, -1] = 15000
+        hot_before = state.device_buffer_tokens[:, :4096].cpu().tolist()
+        expected_misses = []
+        for batch, rid in enumerate(reqs[:2].tolist()):
+            selected = {
+                token
+                for step, row in enumerate(picks[batch].cpu().tolist())
+                for token in row
+                if 0 <= token < int(lengths[batch * 4 + step]) and token != 7
+            }
+            expected_misses.append(len(selected - set(hot_before[rid])))
+        graph.replay() if graph is not None else run()
+        torch.cuda.synchronize()
+        assert miss_count[:2].tolist() == expected_misses
+        assert output[0, 0, -1].item() == -1
+        assert torch.all(output[2] == -1)
+        torch.testing.assert_close(state.device_buffer_tokens[1], padded_before)
+        for batch in range(2):
+            seen = {}
+            for step in range(4):
+                tokens = picks[batch, step].long()
+                valid = tokens < lengths[batch * 4 + step]
+                locs = output[batch, step][valid].long()
+                torch.testing.assert_close(
+                    device[locs].cpu(), host[tokens[valid].cpu()]
+                )
+                for token, loc in zip(tokens[valid].tolist(), locs.tolist()):
+                    assert seen.setdefault(token, loc) == loc
+    for iteration, steps in enumerate((1, 4, 1, 2, 3, 4)):
+        selected = (
+            (
+                (
+                    torch.arange(steps * 2048, dtype=torch.int32, device=DEVICE)
+                    + iteration * 3072
+                )
+                % 20000
+            )
+            .view(1, steps, 2048)
+            .repeat(3, 1, 1)
+        )
+        selected_lens = lengths.view(3, 4)[:, :steps].flatten().contiguous()
+        selected_output = torch.full_like(selected, -1)
+        run(selected, selected_lens, selected_output)
+        torch.cuda.synchronize()
+        for batch in range(2):
+            valid = selected[batch] < selected_lens.view(3, steps)[batch, :, None]
+            torch.testing.assert_close(
+                device[selected_output[batch][valid].long()].cpu(),
+                host[selected[batch][valid].long().cpu()],
             )
 
 

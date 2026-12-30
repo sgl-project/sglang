@@ -331,9 +331,9 @@ class Kandinsky6SRDenoisingStage(DenoisingStage):
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         with self._offload_for_torch_compile_warmup(batch):
-            return self._denoise_tiles(batch, server_args)
+            return self._denoise_tiles(batch)
 
-    def _denoise_tiles(self, batch: Req, server_args: ServerArgs) -> Req:
+    def _denoise_tiles(self, batch: Req) -> Req:
         spec = batch.extra.pop(SR_SAMPLING_SPEC_KEY)
         dit_spec = batch.extra.pop(SR_DIT_SPEC_KEY)
         chunks = batch.extra.pop(SR_CHUNKS_KEY)
@@ -350,6 +350,11 @@ class Kandinsky6SRDenoisingStage(DenoisingStage):
             with self.progress_bar(
                 total=total, batch=batch, desc="Kandinsky6 SR denoising"
             ) as progress:
+
+                def on_step():
+                    self.check_cancelled(batch)
+                    progress.update()
+
                 denoised = denoise_chunks(
                     chunks,
                     transformer,
@@ -360,7 +365,7 @@ class Kandinsky6SRDenoisingStage(DenoisingStage):
                     step_context=lambda step: set_forward_context(
                         current_timestep=step, attn_metadata=None, forward_batch=batch
                     ),
-                    on_step=progress.update,
+                    on_step=on_step,
                 )
         self._finish_active_component_use()
         batch.extra[SR_DENOISED_KEY] = denoised

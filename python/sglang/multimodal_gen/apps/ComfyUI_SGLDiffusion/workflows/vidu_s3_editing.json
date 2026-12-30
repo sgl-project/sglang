@@ -1,0 +1,75 @@
+{
+  "1": {
+    "class_type": "SGLDiffusionServerModel",
+    "inputs": {
+      "base_url": "http://127.0.0.1:30000/v1",
+      "api_key": ""
+    }
+  },
+  "2": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "editing_example_ref_img.png"
+    },
+    "_meta": {
+      "title": "First reference (subject)"
+    }
+  },
+  "3": {
+    "class_type": "LoadVideo",
+    "inputs": {
+      "file": "editing_example_source.mp4"
+    }
+  },
+  "4": {
+    "class_type": "SGLDiffusionGenerateVideo",
+    "inputs": {
+      "sgld_client": [
+        "1",
+        0
+      ],
+      "positive_prompt": "Turn the colored shapes blue.",
+      "image": [
+        "2",
+        0
+      ],
+      "steps": 2,
+      "cfg": 1.0,
+      "width": 832,
+      "height": 1248,
+      "num_frames": 48,
+      "fps": 24,
+      "seconds": 2,
+      "seed": 42,
+      "video": [
+        "3",
+        0
+      ],
+      "reference_image_2": [
+        "6",
+        0
+      ]
+    }
+  },
+  "5": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "4",
+        0
+      ],
+      "filename_prefix": "video/Vidu_S3_Editing",
+      "format": "auto",
+      "codec": "auto"
+    }
+  },
+  "6": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "editing_example_background.png"
+    },
+    "_meta": {
+      "title": "Second reference (background)"
+    }
+  }
+}

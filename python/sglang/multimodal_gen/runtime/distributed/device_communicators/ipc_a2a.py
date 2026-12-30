@@ -22,6 +22,12 @@ import torch.distributed as dist
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    broadcast_values,
+    export_peer_tensor,
+    open_peer_tensor,
+)
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +42,8 @@ def ipc_shareable_zeros(*shape: int, dtype: torch.dtype) -> torch.Tensor:
     Freeing an expandable segment that was exported over IPC breaks the CUDA
     allocator on fabric-handle systems (GB200/GB300): empty_cache raises
     "std::get: wrong index for variant" or "bad optional access" on some ranks,
-    which then diverge and hang the next collective.
+    which then diverge and hang the next collective. Importing an fd-handle
+    segment needs pidfd_getfd, which containers without ptrace rights deny.
     """
     if "expandable_segments:True" not in torch._C._accelerator_getAllocatorSettings():
         return torch.zeros(*shape, dtype=dtype, device="cuda")
@@ -56,7 +63,7 @@ def _peer_cuda_device(group, rank: int, device: int) -> int:
         )
 
     members: list[tuple[str, int] | None] = [None] * world_size
-    dist.all_gather_object(
+    gather_values(
         members,
         (socket.gethostname(), device),
         group=group,
@@ -120,29 +127,18 @@ class IpcA2AState:
         """Exchange `t` with the peer via torch IPC, re-opening the handle in
         the LOCAL device context (the mapping is only dereferenceable from the
         context that opened it)."""
-        from torch.multiprocessing.reductions import reduce_tensor
 
-        fn, args = reduce_tensor(t)
-        mine = [(fn, args)]
+        mine = [export_peer_tensor(t)]
         theirs = [None]
         r0 = dist.get_global_rank(group, 0)
         r1 = dist.get_global_rank(group, 1)
         if self.rank == 0:
-            dist.broadcast_object_list(mine, src=r0, group=group)
-            dist.broadcast_object_list(theirs, src=r1, group=group)
+            broadcast_values(mine, src=r0, group=group)
+            broadcast_values(theirs, src=r1, group=group)
         else:
-            dist.broadcast_object_list(theirs, src=r0, group=group)
-            dist.broadcast_object_list(mine, src=r1, group=group)
-        pf, pa = theirs[0]
-        pa = list(pa)
-        dev = torch.cuda.current_device()
-        for i, v in enumerate(pa):
-            if isinstance(v, torch.device):
-                pa[i] = torch.device(f"cuda:{dev}")
-            elif isinstance(v, int) and i == 6:
-                # rebuild_cuda_tensor positional device index
-                pa[i] = dev
-        return pf(*pa)
+            broadcast_values(theirs, src=r0, group=group)
+            broadcast_values(mine, src=r1, group=group)
+        return open_peer_tensor(theirs[0])
 
     def init(self, group):
         import ctypes
@@ -175,7 +171,11 @@ class IpcA2AState:
                 f"no peer-to-peer access between CUDA devices {dev} and {peer_dev}"
             )
         # kernel-level dereference of peer mappings needs explicit peer access
-        ctypes.CDLL("libcudart.so").cudaDeviceEnablePeerAccess(peer_dev, 0)
+        cudart = ctypes.CDLL("libcudart.so")
+        cudart.cudaDeviceEnablePeerAccess(peer_dev, 0)
+        # access enabled at worker start (worker_bootstrap) leaves
+        # cudaErrorPeerAccessAlreadyEnabled behind; it is not this call's failure
+        cudart.cudaGetLastError()
         self.ops = load_ipc_a2a_sync()
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.my_seq = torch.zeros(1, dtype=torch.int32, device="cuda")
