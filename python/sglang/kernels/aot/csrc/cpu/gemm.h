@@ -72,18 +72,25 @@ enum class CPUActMethod : int {
   silu_and_mul = 0,
   swiglu = 1,
   gelu_and_mul = 2,
+  silu_and_mul_clamp = 3,
+  relu2 = 4,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
-// takes precedence; the name is still validated, so it cannot pass silently.
-inline CPUActMethod act_method_from_string(const std::optional<std::string>& activation, bool has_swiglu_params) {
+// takes precedence; limit alone selects clamped silu_and_mul.
+inline CPUActMethod
+act_method_from_string(const std::optional<std::string>& activation, bool has_alpha, bool has_limit) {
   const bool unnamed_or_silu = !activation.has_value() || activation.value() == "silu";
-  if (has_swiglu_params) {
+  if (has_alpha && has_limit) {
     TORCH_CHECK(
         unnamed_or_silu || activation.value() == "swiglu",
         "Unsupported activation with clamped swiglu parameters: ",
         activation.value());
     return CPUActMethod::swiglu;
+  }
+  if (!has_alpha && has_limit) {
+    TORCH_CHECK(unnamed_or_silu, "Unsupported activation with clamp limit: ", activation.value());
+    return CPUActMethod::silu_and_mul_clamp;
   }
   if (unnamed_or_silu) {
     return CPUActMethod::silu_and_mul;
@@ -91,7 +98,10 @@ inline CPUActMethod act_method_from_string(const std::optional<std::string>& act
   if (activation.value() == "gelu") {
     return CPUActMethod::gelu_and_mul;
   }
-  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
+  if (activation.value() == "relu2") {
+    return CPUActMethod::relu2;
+  }
+  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu, relu2");
 }
 
 enum class CPUQuantMethod : int64_t {
@@ -596,7 +606,9 @@ void shared_expert_fp8_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K);
+    int64_t K,
+    bool has_limit,
+    float limit);
 
 // tinygemm interface
 template <typename scalar_t>
@@ -636,6 +648,16 @@ enum class FP8ScaleMode {
 };
 
 // fp8 weight-only quantization (block-wise, per-channel, or per-tensor)
+template <FP8ScaleMode scale_mode>
+void unpack_fp8_to_bf16(
+    at::BFloat16* __restrict__ Btmp,
+    const at::Float8_e4m3fn* __restrict__ packed_B,
+    const float* __restrict__ scale,
+    int64_t N,
+    int64_t K,
+    int64_t ldb,
+    int64_t ldb_tmp);
+
 template <typename scalar_t, typename out_t = scalar_t, FP8ScaleMode scale_mode = FP8ScaleMode::BlockWise>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
@@ -676,6 +698,12 @@ void tinygemm_kernel(
     bool do_unpack = true);
 
 // mxfp4 w4a8 int8
+void unpack_mxfp4_to_int8(
+    int8_t* __restrict__ Btmp,
+    const uint8_t* __restrict__ packed_B,
+    const uint8_t* __restrict__ group_shifts,
+    int64_t K);
+
 template <typename out_t, bool has_bias>
 void tinygemm_kernel_mxfp4_w4a8(
     const uint8_t* __restrict__ A,
@@ -697,6 +725,14 @@ void tinygemm_kernel_mxfp4_w4a8(
     bool do_unpack = true);
 
 // int4 w4a8 (K-block=512 scale folding + grouped asymmetric uint8 activation)
+template <bool is_sym>
+void unpack_int4_to_int8(
+    int8_t* __restrict__ Btmp,
+    const uint8_t* __restrict__ packed_B,
+    const int8_t* __restrict__ Bmeta,
+    int64_t K,
+    int64_t group_size);
+
 template <typename out_t, bool has_bias, bool is_sym>
 void tinygemm_kernel_int4_w4a8(
     const uint8_t* __restrict__ A,

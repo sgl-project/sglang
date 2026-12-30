@@ -47,6 +47,8 @@ jobs:
             label: mlu-1card
           - suite: extra-test-2-mlu
             label: mlu-2card
+          - suite: extra-test-4-mlu
+            label: mlu-4card
     runs-on:
       group: mlu-ci-runners
       labels: ${{ matrix.label }}
