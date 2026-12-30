@@ -1554,7 +1554,6 @@ class MossVLForConditionalGeneration(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         get_embedding: bool = False,
-        pp_proxy_tensors=None,
     ):
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
