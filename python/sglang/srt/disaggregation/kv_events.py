@@ -742,7 +742,11 @@ class KVCacheShadow:
             return
         if isinstance(event, BlockStored):
             n = len(event.block_hashes)
-            if n > 1 and len(event.token_ids) != event.block_size * n:
+            if (
+                n > 1
+                and event.token_ids
+                and len(event.token_ids) != event.block_size * n
+            ):
                 raise ValueError("BlockStored tokens do not align with its hashes")
             key = self._medium(event.medium)
             where = self._where.setdefault(key, {})
@@ -1020,7 +1024,9 @@ class ZmqEventPublisher(EventPublisher):
         snapshot_min_interval: float = DEFAULT_SNAPSHOT_MIN_INTERVAL,
         snapshot_max_blocks: int = DEFAULT_SNAPSHOT_MAX_BLOCKS,
         local_relay: bool = False,
+        residency_only: bool = False,
     ) -> None:
+        self._residency_only = residency_only
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
         self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
@@ -1087,6 +1093,8 @@ class ZmqEventPublisher(EventPublisher):
     def publish(self, events: EventBatch) -> None:
         if not self._running:
             raise RuntimeError("Publisher is closed")
+        if self._residency_only:
+            events = _strip_event_batch_payload(events)
         if events.attn_dp_rank is None:
             events.attn_dp_rank = self._dp_rank
         self._event_queue.put(events)
@@ -1759,6 +1767,12 @@ class KVEventsConfig(BaseModel):
     and, for requests with mm_routing_labels, mm_routing_spans.
     """
 
+    residency_only: bool = False
+    """When true, BlockStored events emit empty token_ids ([]), session_id=None,
+    and mm_routing_spans=None, and replay/snapshot buffers never retain raw
+    token_ids.
+    """
+
     @model_validator(mode="after")
     def _check_snapshot_format(self) -> "KVEventsConfig":
         # With a snapshot endpoint every batch carries a publisher id as a
@@ -1799,6 +1813,39 @@ def uses_dynamo_format(kv_events_config: Optional[str]) -> bool:
     return KVEventsConfig.from_cli(kv_events_config).format == "dynamo"
 
 
+def uses_residency_only(kv_events_config: Optional[str]) -> bool:
+    if not kv_events_config:
+        return False
+    return KVEventsConfig.from_cli(kv_events_config).residency_only
+
+
+def _strip_event_batch_payload(batch: EventBatch) -> EventBatch:
+    """Strip raw token_ids, session_id, and mm_routing_spans from BlockStored events."""
+    events = batch.events
+    if not any(
+        isinstance(e, BlockStored)
+        and (e.token_ids or e.session_id is not None or e.mm_routing_spans is not None)
+        for e in events
+    ):
+        return batch
+    stripped = [
+        (
+            msgspec.structs.replace(
+                e, token_ids=[], session_id=None, mm_routing_spans=None
+            )
+            if isinstance(e, BlockStored)
+            and (
+                e.token_ids
+                or e.session_id is not None
+                or e.mm_routing_spans is not None
+            )
+            else e
+        )
+        for e in events
+    ]
+    return msgspec.structs.replace(batch, events=stripped)
+
+
 class EventPublisherFactory:
     _registry: dict[str, Callable[..., EventPublisher]] = {
         "null": NullEventPublisher,
@@ -1823,12 +1870,14 @@ class EventPublisherFactory:
         config_dict = config.model_dump()
         # The cache event recorder uses the format. The publisher does not accept it.
         config_dict.pop("format")
+        residency_only = config_dict.pop("residency_only")
 
         kind = config_dict.pop("publisher", "null")
         if kind == "null":
             return NullEventPublisher()
         if kind == "zmq":
             config_dict["local_relay"] = local_relay
+            config_dict["residency_only"] = residency_only
         try:
             constructor = cls._registry[kind]
         except KeyError as exc:

@@ -7,7 +7,10 @@ import msgspec
 
 from sglang.srt.configs.hybrid_arch import uses_ssm_state
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
-from sglang.srt.disaggregation.kv_events import uses_dynamo_format
+from sglang.srt.disaggregation.kv_events import (
+    uses_dynamo_format,
+    uses_residency_only,
+)
 from sglang.srt.disaggregation.utils import decode_offloads_kvcache
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
@@ -460,6 +463,7 @@ def build_tree_cache(
         and parallel.attn_cp_rank == 0
     )
     dynamo_kv_event_format = uses_dynamo_format(observability.kv_events_config)
+    kv_event_residency_only = uses_residency_only(observability.kv_events_config)
     hicache_draft_plan = (
         draft_worker.hicache_draft_plan if draft_worker is not None else None
     )
@@ -561,6 +565,7 @@ def build_tree_cache(
         enable_metrics=observability.enable_metrics,
         enable_kv_cache_events=enable_kv_cache_events,
         dynamo_kv_event_format=dynamo_kv_event_format,
+        kv_event_residency_only=kv_event_residency_only,
         kv_event_lora_names=kv_event_lora_names,
         enable_session_radix_cache=get_memory().enable_session_radix_cache,
         enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,

@@ -337,12 +337,14 @@ class KVCacheEventRecorder:
         page_size: int,
         dynamo_format: bool = False,
         lora_names: Optional[KvEventLoraNames] = None,
+        residency_only: bool = False,
     ):
         self.enabled = enabled
-        if enabled and dynamo_format:
+        if enabled and dynamo_format and not residency_only:
             enable_mm_routing_labels()
         self.page_size = page_size
         self.dynamo_format = dynamo_format
+        self.residency_only = residency_only
         self.lora_names = lora_names if lora_names is not None else KvEventLoraNames()
         self._queue: list = []
 
@@ -353,6 +355,18 @@ class KVCacheEventRecorder:
         here avoids emitting one event per page while preserving ordering and
         the parent-linked store chains consumers use to rebuild the cache tree.
         """
+        if (
+            self.residency_only
+            and isinstance(event, BlockStored)
+            and (
+                event.token_ids
+                or event.session_id is not None
+                or event.mm_routing_spans is not None
+            )
+        ):
+            event = msgspec.structs.replace(
+                event, token_ids=[], session_id=None, mm_routing_spans=None
+            )
         if self._queue:
             tail = self._queue[-1]
 
@@ -475,8 +489,11 @@ class KVCacheEventRecorder:
             end = min(start + self.page_size, logical_len)
             if end <= start:
                 continue
-            # Preserve historical event payload: bigram pages expose tuples.
-            if is_bigram:
+            block_len = end - start
+            if self.residency_only:
+                page_tokens = []
+            elif is_bigram:
+                # Preserve historical event payload: bigram pages expose tuples.
                 page_tokens = [(raw[j], raw[j + 1]) for j in range(start, end)]
             else:
                 page_tokens = list(raw[start:end])
@@ -490,16 +507,16 @@ class KVCacheEventRecorder:
                 block_hashes=[block_hash],
                 parent_block_hash=parent_block_hash,
                 token_ids=page_tokens,
-                block_size=len(page_tokens),
+                block_size=block_len,
                 lora_id=None,
                 medium=medium,
                 cache_salt=node.key.cache_salt,
                 request_cache_salt=request_cache_salt,
-                session_id=session_id,
+                session_id=None if self.residency_only else session_id,
                 lora_name=lora_name,
                 mm_routing_spans=(
-                    mm_routing_spans(page_tokens, len(page_tokens), 1)
-                    if routing_spans and not is_bigram
+                    mm_routing_spans(page_tokens, block_len, 1)
+                    if routing_spans and not is_bigram and not self.residency_only
                     else None
                 ),
             )

@@ -126,6 +126,7 @@ def _kv_event_from_tagged(
     dynamo_format: bool = False,
     *,
     routing_spans: bool = True,
+    residency_only: bool = False,
 ):
     """Build the Python KV cache event for one of the binding's tagged tuples.
 
@@ -153,7 +154,7 @@ def _kv_event_from_tagged(
                 if parent is None
                 else namespaced_block_hash(parent, namespace_seed=seed)
             ),
-            token_ids=event[3],
+            token_ids=[] if residency_only else event[3],
             block_size=event[4],
             lora_id=None,
             medium=StorageMedium(event[5]),
@@ -161,11 +162,11 @@ def _kv_event_from_tagged(
             request_cache_salt=(
                 event[9] if dynamo_format and event[10] else msgspec.UNSET
             ),
-            session_id=event[7],
+            session_id=None if residency_only else event[7],
             lora_name=lora_name,
             mm_routing_spans=(
                 mm_routing_spans(event[3], event[4], len(event[1]))
-                if dynamo_format and routing_spans
+                if dynamo_format and routing_spans and not residency_only
                 else None
             ),
         )
@@ -391,6 +392,7 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         page_size: int,
         lora_names: KvEventLoraNames,
         dynamo_format: bool = False,
+        residency_only: bool = False,
     ):
         self._binding = binding
         super().__init__(
@@ -398,6 +400,7 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
             page_size=page_size,
             dynamo_format=dynamo_format,
             lora_names=lora_names,
+            residency_only=residency_only,
         )
 
     def record_store(self, node, medium=None, *, session_id=None) -> None:
@@ -411,7 +414,12 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
 
     def take(self) -> list:
         events = [
-            _kv_event_from_tagged(event, self.lora_names, self.dynamo_format)
+            _kv_event_from_tagged(
+                event,
+                self.lora_names,
+                self.dynamo_format,
+                residency_only=self.residency_only,
+            )
             for event in self._binding.take_events()
         ]
         events.extend(super().take())
@@ -671,6 +679,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             page_size=params.page_size,
             lora_names=params.kv_event_lora_names,
             dynamo_format=params.dynamo_kv_event_format,
+            residency_only=params.kv_event_residency_only,
         )
         # The default-root empty result, prebuilt once from the binding.
         self._empty_match_result = self._match_result_from_binding(
@@ -964,6 +973,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 self.kv_events.lora_names,
                 self.kv_events.dynamo_format,
                 routing_spans=False,
+                residency_only=self.kv_events.residency_only,
             )
             for event in tagged
         ]
