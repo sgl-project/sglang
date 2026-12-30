@@ -142,6 +142,18 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 
+def _fused_static_accept_tail_enabled(*, dsv41_static: bool) -> bool:
+    if not _is_npu:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return (
+        dsv41_static
+        and envs.SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL.get()
+        and is_npu_arch35()
+    )
+
+
 @runtime_checkable
 class _SupportsDSparkTargetHiddenProjection(Protocol):
     def set_dspark_target_hidden_projector(
@@ -651,6 +663,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 sim_seed_buf=self._sim_seed_buf,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                fused_accept_tail=_fused_static_accept_tail_enabled(
+                    dsv41_static=dsv41_static
+                ),
                 post_fold=(
                     static_epilogue_supported
                     and (

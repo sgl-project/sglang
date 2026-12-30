@@ -1567,6 +1567,9 @@ class Envs:
     # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
     # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
     SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
+    # NPU 950 DSV4.1 static greedy verify: set to 1 to fuse accept
+    # bookkeeping, block lengths and the optional future relay.
+    SGLANG_NPU_DSV41_FUSED_ACCEPT_TAIL = EnvBool(False)
 
     # ===================================================================
     # Quantization
