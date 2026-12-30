@@ -1062,9 +1062,8 @@ def load_model_from_full_model_state_dict(
                 actual_param, sharded_tensor
             )
         else:
-            sharded_sd[target_param_name] = nn.Parameter(
-                sharded_tensor, requires_grad=False
-            )
+            # With assign=True, a Parameter would replace the registered buffer.
+            sharded_sd[target_param_name] = sharded_tensor.detach()
 
     model.reverse_param_names_mapping = reverse_param_names_mapping
 
@@ -1200,7 +1199,8 @@ def load_model_from_full_model_state_dict(
             if cpu_offload:
                 sharded_tensor = sharded_tensor.cpu()
         if stream is None:
-            sharded_sd[new_param_name] = nn.Parameter(sharded_tensor)
+            # Let load_state_dict wrap only destinations registered as parameters.
+            sharded_sd[new_param_name] = sharded_tensor
         else:
             stream.assign(new_param_name, sharded_tensor, actual_param)
 
