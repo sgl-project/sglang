@@ -10,11 +10,12 @@ import os
 import re
 import threading
 import zlib
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
+import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
@@ -95,12 +96,11 @@ def _probe_pool_page_bytes(
 ) -> int:
     """Measure the exact aligned byte footprint of one page for any HostKVCache pool."""
     try:
-        page_size = int(getattr(host_pool, "page_size", 1) or 1)
-        if hasattr(host_pool, "get_page_buffer_meta"):
-            idx = torch.arange(page_size, dtype=torch.int64)
-            _, size_list = host_pool.get_page_buffer_meta(idx)
-            if size_list:
-                return _align_up(int(sum(size_list)), align_bytes)
+        page_size = int(host_pool.page_size)
+        idx = torch.arange(page_size, dtype=torch.int64)
+        _, size_list = host_pool.get_page_buffer_meta(idx)
+        if size_list:
+            return _align_up(int(sum(size_list)), align_bytes)
     except Exception:
         pass
     try:
@@ -136,29 +136,10 @@ def _probe_bounce_spec(
     return aligned, aligned, torch.uint8
 
 
-def _is_rank_replicated(storage_config: HiCacheStorageConfig) -> bool:
-    if hasattr(storage_config, "is_rank_replicated"):
-        return bool(storage_config.is_rank_replicated)
-    return bool(getattr(storage_config, "is_mla_model", False))
-
-
-def _is_storage_writer(storage_config: HiCacheStorageConfig) -> bool:
-    override = getattr(storage_config, "storage_writer_override", None)
-    if override is not None:
-        return bool(override)
-    if hasattr(storage_config, "is_storage_writer"):
-        return bool(storage_config.is_storage_writer)
-    if not _is_rank_replicated(storage_config):
-        return True
-    tp = int(getattr(storage_config, "tp_rank", 0) or 0)
-    dcp = int(getattr(storage_config, "dcp_rank", 0) or 0)
-    return tp == dcp
-
-
 def _storage_tp_rank(storage_config: HiCacheStorageConfig) -> int:
-    if _is_rank_replicated(storage_config):
-        return int(getattr(storage_config, "dcp_rank", 0) or 0)
-    return int(getattr(storage_config, "tp_rank", 0) or 0)
+    if storage_config.is_rank_replicated:
+        return storage_config.dcp_rank
+    return storage_config.tp_rank
 
 
 def _rank_subdir_name(storage_config: HiCacheStorageConfig) -> str:
@@ -169,9 +150,9 @@ def _rank_subdir_name(storage_config: HiCacheStorageConfig) -> str:
     ranks and only the DCP writer rank writes), all ranks in the replicated
     group share `rank_{dcp_rank}` (e.g. `rank_0` when `dcp_size == 1`).
     """
-    dp = int(getattr(storage_config, "dp_rank", 0) or 0)
-    pp = int(getattr(storage_config, "pp_rank", 0) or 0)
-    cp = int(getattr(storage_config, "attn_cp_rank", 0) or 0)
+    dp = storage_config.dp_rank
+    pp = storage_config.pp_rank
+    cp = storage_config.attn_cp_rank
     tp = _storage_tp_rank(storage_config)
     if dp == 0 and pp == 0 and cp == 0:
         return f"rank_{tp}"
@@ -184,20 +165,19 @@ def _normalize_storage_dirs(
     """Resolve one or more mount paths (`storage_dirs` list/CSV or `storage_dir`)."""
     raw = extra.get("storage_dirs")
     if raw is None:
-        env_dirs = os.environ.get("SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS", "")
+        env_dirs = envs.SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS.get()
         if env_dirs:
-            raw = [d.strip() for d in env_dirs.split(",") if d.strip()]
+            raw = [d.strip() for d in env_dirs if d.strip()]
     if isinstance(raw, str):
         raw = [d.strip() for d in raw.split(",") if d.strip()]
     if not raw:
-        single = extra.get(
-            "storage_dir",
-            os.environ.get(
-                "SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR",
-                "/tmp/hicache_nixl_segment",
-            ),
-        )
-        raw = [single]
+        single = extra.get("storage_dir")
+        if not single:
+            single = envs.SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR.get()
+        if single:
+            raw = [d.strip() for d in str(single).split(",") if d.strip()]
+    if not raw:
+        raw = ["/tmp/hicache_nixl_segment"]
     subdir = _rank_subdir_name(storage_config)
     rank_dirs = [os.path.join(d, subdir) for d in raw]
     for d in rank_dirs:
@@ -205,8 +185,7 @@ def _normalize_storage_dirs(
     return rank_dirs
 
 
-@dataclass
-class HiCacheNixlSegmentConfig:
+class HiCacheNixlSegmentConfig(msgspec.Struct):
     """Configurable parameters for `HiCacheNixlSegment` (parsed from `extra_config`)."""
 
     # Storage paths & sizing
@@ -337,14 +316,14 @@ class HiCacheNixlSegmentConfig:
         )
 
 
-@dataclass
-class _HybridPoolCtx:
-    host_pool: HostKVCache
+class _HybridPoolCtx(msgspec.Struct):
+    host_pool: Any
     is_zero_copy: bool
     page_bytes: int
-    bounce_set: Optional[torch.Tensor] = None
-    bounce_get: Optional[torch.Tensor] = None
+    bounce_set: Optional[Any] = None
+    bounce_get: Optional[Any] = None
     bounce_page_bytes: int = 0
     bounce_raw_bytes: int = 0
-    bounce_dtype: torch.dtype = torch.uint8
-    bounce_lock: threading.Lock = field(default_factory=threading.Lock)
+    bounce_dtype: Any = torch.uint8
+    bounce_set_lock: Any = msgspec.field(default_factory=threading.Lock)
+    bounce_get_lock: Any = msgspec.field(default_factory=threading.Lock)

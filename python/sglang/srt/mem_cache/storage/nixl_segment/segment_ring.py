@@ -10,10 +10,14 @@ import errno
 import json
 import logging
 import os
+import sys
 import threading
 import time
-from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+import msgspec
+
+_O_DIRECT = os.O_DIRECT if sys.platform.startswith("linux") else 0
 
 from .config import DEFAULT_ALIGN_BYTES, _align_up, _sanitize_ring_name
 from .wal import (
@@ -30,8 +34,7 @@ from .wal import (
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class _Segment:
+class _Segment(msgspec.Struct):
     seg_id: int
     path: str
     fd: int
@@ -42,7 +45,7 @@ class _Segment:
     write_reg: Any = None
     readers: int = 0
     writers: int = 0
-    keys: List[str] = field(default_factory=list)
+    keys: List[str] = msgspec.field(default_factory=list)
 
 
 class _SegmentRing:
@@ -131,6 +134,8 @@ class _SegmentRing:
         self._wal_ino: Optional[int] = None
         self._wal_read_pos: int = 0
         self._wal_has_crc: bool = True
+        self._follower_resets: int = 0
+        self._retired_segments: List[_Segment] = []
 
         if self.read_only:
             with self._lock:
@@ -146,9 +151,9 @@ class _SegmentRing:
 
     def _open_fd(self, path: str) -> int:
         flags = os.O_RDONLY if self.read_only else (os.O_CREAT | os.O_RDWR)
-        if self.use_direct_io and hasattr(os, "O_DIRECT"):
+        if self.use_direct_io and _O_DIRECT:
             try:
-                return os.open(path, flags | os.O_DIRECT, 0o644)
+                return os.open(path, flags | _O_DIRECT, 0o644)
             except OSError as e:
                 if (
                     self.allow_direct_io_fallback
@@ -243,8 +248,8 @@ class _SegmentRing:
         meta.update(self._extra_meta)
         return meta
 
-    def _fsync_file(self, fh: Any) -> None:
-        if not self.wal_fsync:
+    def _fsync_file(self, fh: Any, *, force: bool = False) -> None:
+        if not force and not self.wal_fsync:
             return
         try:
             os.fsync(fh.fileno())
@@ -521,7 +526,9 @@ class _SegmentRing:
         try:
             self._wal_fh.write(rec)
             self._wal_fh.flush()
-            self._fsync_file(self._wal_fh)
+            # Always fsync WRAP records so O_DIRECT writes to the reused segment
+            # cannot overtake the generation bump on power loss.
+            self._fsync_file(self._wal_fh, force=True)
             self._wal_bytes += len(rec)
             self._wraps_since_compact += 1
             self._maybe_compact_wal_locked()
@@ -562,7 +569,7 @@ class _SegmentRing:
             with open(tmp, "wb") as f:
                 f.write(buf)
                 f.flush()
-                self._fsync_file(f)
+                self._fsync_file(f, force=True)
             os.replace(tmp, self._snap_path)
             self._write_meta()
         except OSError as e:
@@ -644,14 +651,92 @@ class _SegmentRing:
         )
         return consumed
 
+    def _close_segment_locked(self, seg: _Segment, *, unlink: bool = False) -> None:
+        try:
+            if seg.read_reg is not None:
+                with self._read_reg_lock:
+                    self.read_agent.deregister_memory(seg.read_reg)
+        except Exception:
+            pass
+        try:
+            if seg.write_reg is not None:
+                with self._write_reg_lock:
+                    self.write_agent.deregister_memory(seg.write_reg)
+        except Exception:
+            pass
+        try:
+            os.close(seg.fd)
+        except OSError:
+            pass
+        if unlink:
+            try:
+                os.unlink(seg.path)
+            except OSError:
+                pass
+
+    def _retire_or_close_segment_locked(self, seg: _Segment) -> None:
+        if seg.readers == 0 and seg.writers == 0:
+            self._close_segment_locked(seg, unlink=False)
+        else:
+            self._retired_segments.append(seg)
+
+    def _drain_retired_segments_locked(self, *, force: bool = False) -> None:
+        if not self._retired_segments:
+            return
+        still_busy: List[_Segment] = []
+        for seg in self._retired_segments:
+            if force or (seg.readers == 0 and seg.writers == 0):
+                self._close_segment_locked(seg, unlink=False)
+            else:
+                still_busy.append(seg)
+        self._retired_segments = still_busy
+
     def _reload_follower_from_snap_and_wal_locked(self) -> None:
         """Reload full index from snapshot + WAL on initial sync or WAL rotation."""
+        self._drain_retired_segments_locked(force=False)
         self._index.clear()
-        for seg in self._segments:
-            seg.keys.clear()
-            seg.generation = 1
-            seg.write_offset = 0
         self._cur_seg_idx = -1
+
+        # Verify each already-open segment FD still matches the on-disk inode.
+        # If the writer reset/unlinked/recreated segment files after the follower
+        # opened them, reopen and re-register changed segments so reads never hit
+        # stale unlinked files.
+        replaced_any = False
+        kept_segments: List[_Segment] = []
+        for idx, seg in enumerate(self._segments):
+            try:
+                fd_ino = os.fstat(seg.fd).st_ino
+                st = os.stat(seg.path)
+            except OSError:
+                replaced_any = True
+                for drop in self._segments[idx:]:
+                    self._retire_or_close_segment_locked(drop)
+                break
+            if st.st_size < self.segment_bytes:
+                replaced_any = True
+                for drop in self._segments[idx:]:
+                    self._retire_or_close_segment_locked(drop)
+                break
+            if st.st_ino != fd_ino:
+                replaced_any = True
+                try:
+                    new_seg = self._open_and_register_segment(
+                        idx, seg.path, allocate=False
+                    )
+                except OSError:
+                    for drop in self._segments[idx:]:
+                        self._retire_or_close_segment_locked(drop)
+                    break
+                self._retire_or_close_segment_locked(seg)
+                kept_segments.append(new_seg)
+            else:
+                seg.keys.clear()
+                seg.generation = 1
+                seg.write_offset = 0
+                kept_segments.append(seg)
+        self._segments = kept_segments
+        if replaced_any:
+            self._follower_resets += 1
 
         sid = len(self._segments)
         while True:
@@ -734,8 +819,11 @@ class _SegmentRing:
         if not expected:
             return True
         with self._lock:
+            prev_resets = self._follower_resets
             if self.read_only:
                 self._sync_from_wal_locked()
+            if self._follower_resets != prev_resets:
+                return False
             for sid, gen in expected:
                 if sid >= len(self._segments) or self._segments[sid].generation != gen:
                     return False
@@ -923,15 +1011,6 @@ class _SegmentRing:
                 self._inflight_keys.discard(k)
             self._cv.notify_all()
 
-    def pin_reads(
-        self, keys: List[str]
-    ) -> Tuple[
-        List[Optional[Tuple[int, int, int, Tuple[int, ...]]]], List[Tuple[int, int]]
-    ]:
-        """Look up keys and pin their segments against wraparound during I/O."""
-        locations, pinned, _ = self.pin_reads_with_gens(keys)
-        return locations, pinned
-
     def pin_reads_with_gens(
         self, keys: List[str]
     ) -> Tuple[
@@ -970,65 +1049,14 @@ class _SegmentRing:
             return
         with self._lock:
             for seg_id, cnt in pinned_counts:
-                self._segments[seg_id].readers -= cnt
-            self._cv.notify_all()
-
-    def reserve_full_segment_for_demotion(self, byte_len: int) -> Tuple[int, int, int]:
-        """Allocate or FIFO-wrap a clean empty NVMe segment for a full-segment
-        zero-copy demotion from the DRAM victim ring.
-
-        Pins `seg.writers += 1`; callers MUST call `commit_demoted_segment` or
-        `abort_demoted_segment`.
-        """
-        aligned_len = _align_up(byte_len, self.align_bytes)
-        if aligned_len > self.segment_bytes:
-            raise ValueError(
-                f"Demotion length {aligned_len} exceeds segment size {self.segment_bytes}"
-            )
-        with self._lock:
-            if (
-                self._cur_seg_idx >= 0
-                and self._segments[self._cur_seg_idx].write_offset == 0
-                and not self._segments[self._cur_seg_idx].keys
-                and self._segments[self._cur_seg_idx].writers == 0
-            ):
-                seg = self._segments[self._cur_seg_idx]
-            else:
-                seg = self._advance_segment_locked()
-                if seg.write_offset != 0 or seg.keys or seg.writers != 0:
-                    seg = self._advance_segment_locked()
-            seg.write_offset = aligned_len
-            seg.writers += 1
-            return seg.seg_id, seg.fd, seg.generation
-
-    def commit_demoted_segment(
-        self,
-        seg_id: int,
-        generation: int,
-        entries: List[Tuple[str, int, Tuple[int, ...]]],
-    ) -> None:
-        """Atomically publish all keys from a demoted DRAM segment into NVMe index + WAL."""
-        wal_batch: List[Tuple[str, int, int, int, Tuple[int, ...]]] = []
-        with self._lock:
-            seg = self._segments[seg_id]
-            seg.writers -= 1
-            if seg.generation == generation:
-                for k, off, psizes in entries:
-                    self._index[k] = (seg_id, off, generation, psizes)
-                    seg.keys.append(k)
-                    wal_batch.append((k, seg_id, off, generation, psizes))
-                if wal_batch:
-                    self._wal_append_puts_locked(wal_batch)
-            self._cv.notify_all()
-
-    def abort_demoted_segment(self, seg_id: int, generation: int) -> None:
-        """Release writer pin after a failed DRAM->NVMe demotion."""
-        with self._lock:
-            if seg_id < len(self._segments):
-                seg = self._segments[seg_id]
-                seg.writers -= 1
-                if seg.generation == generation and not seg.keys and seg.writers == 0:
-                    seg.write_offset = 0
+                if seg_id < len(self._segments) and self._segments[seg_id].readers >= cnt:
+                    self._segments[seg_id].readers -= cnt
+                else:
+                    for rseg in self._retired_segments:
+                        if rseg.seg_id == seg_id and rseg.readers >= cnt:
+                            rseg.readers -= cnt
+                            break
+            self._drain_retired_segments_locked(force=False)
             self._cv.notify_all()
 
     def has_key(self, key: str) -> bool:
@@ -1041,21 +1069,6 @@ class _SegmentRing:
                 and entry[0] < len(self._segments)
                 and self._segments[entry[0]].generation == entry[2]
             )
-
-    def existing_key_set(self, keys: List[str]) -> set:
-        with self._lock:
-            if self.read_only:
-                self._sync_from_wal_locked()
-            found = set()
-            for k in keys:
-                entry = self._index.get(k)
-                if (
-                    entry is not None
-                    and entry[0] < len(self._segments)
-                    and self._segments[entry[0]].generation == entry[2]
-                ):
-                    found.add(k)
-            return found
 
     def clear(self) -> None:
         """Drop all cached entries in this ring after active I/O drains."""
@@ -1095,28 +1108,11 @@ class _SegmentRing:
                     pass
                 self._wal_fh = None
 
+            self._drain_retired_segments_locked(force=True)
             for seg in self._segments:
-                try:
-                    if seg.read_reg is not None:
-                        with self._read_reg_lock:
-                            self.read_agent.deregister_memory(seg.read_reg)
-                except Exception:
-                    pass
-                try:
-                    if seg.write_reg is not None:
-                        with self._write_reg_lock:
-                            self.write_agent.deregister_memory(seg.write_reg)
-                except Exception:
-                    pass
-                try:
-                    os.close(seg.fd)
-                except OSError:
-                    pass
-                if self.clear_on_close and not self.read_only:
-                    try:
-                        os.unlink(seg.path)
-                    except OSError:
-                        pass
+                self._close_segment_locked(
+                    seg, unlink=(self.clear_on_close and not self.read_only)
+                )
 
             if not self.read_only and (
                 self.clear_on_close or (self.publish_wal and not self.persist_index)

@@ -1050,6 +1050,8 @@ class Envs:
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
+    # Comma-separated list of mount directories for nixl_segment JBOD striping.
+    SGLANG_HICACHE_NIXL_SEGMENT_STORAGE_DIRS = EnvTuple(tuple())
     # NIXL plugin to use when --hicache-storage-backend-extra-config marks none
     # active; "auto" lets NIXL pick by priority and availability.
     SGLANG_HICACHE_NIXL_BACKEND_PLUGIN = EnvStr("auto")

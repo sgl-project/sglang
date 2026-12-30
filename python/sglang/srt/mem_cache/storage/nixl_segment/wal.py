@@ -21,19 +21,14 @@ _WAL_MAGIC_V1 = b"HNXW0001"
 # v2 (default): CRC32 checksum per WAL record & per snapshot file
 _SNAP_MAGIC_V2 = b"HNXS0002"
 _WAL_MAGIC_V2 = b"HNXW0002"
-_SNAP_MAGIC = _SNAP_MAGIC_V2
-_WAL_MAGIC = _WAL_MAGIC_V2
 
 _WAL_OP_PUT = 1
 _WAL_OP_WRAP = 2
-_WAL_OP_MEMFD = 3
 
 # PUT header: <BIIIH  (op=1, seg_id, offset, generation, n_parts) + n_parts*<I + <H key_len + key_bytes [+ <I crc32 in v2]
 _WAL_PUT_HDR = struct.Struct("<BIIIH")
 # WRAP record: <BII   (op=2, seg_id, new_generation) [+ <I crc32 in v2]
 _WAL_WRAP_REC = struct.Struct("<BII")
-# MEMFD record (shared DRAM tier): <BIII (op=3, seg_id, writer_pid, writer_fd) [+ <I crc32 in v2]
-_WAL_MEMFD_REC = struct.Struct("<BIII")
 # Snapshot header: <8sIII  (magic, cur_seg_idx_plus_1, num_segments, num_entries)
 _SNAP_HDR = struct.Struct("<8sIII")
 # Snapshot segment metadata: <III (seg_id, generation, write_offset)
@@ -45,15 +40,6 @@ _CRC_STRUCT = struct.Struct("<I")
 
 def encode_wal_wrap(seg_id: int, new_gen: int, *, checksum: bool = True) -> bytes:
     rec = _WAL_WRAP_REC.pack(_WAL_OP_WRAP, seg_id, new_gen)
-    if checksum:
-        rec += _CRC_STRUCT.pack(_crc32(rec))
-    return rec
-
-
-def encode_wal_memfd(
-    seg_id: int, writer_pid: int, writer_fd: int, *, checksum: bool = True
-) -> bytes:
-    rec = _WAL_MEMFD_REC.pack(_WAL_OP_MEMFD, seg_id, writer_pid, writer_fd)
     if checksum:
         rec += _CRC_STRUCT.pack(_crc32(rec))
     return rec
@@ -97,7 +83,6 @@ def parse_wal_records(
     *,
     on_put: Callable[[str, int, int, int, Tuple[int, ...]], bool],
     on_wrap: Callable[[int, int], bool],
-    on_memfd: Optional[Callable[[int, int, int], bool]] = None,
     ring_name: str = "",
     warn_on_crc_mismatch: bool = False,
 ) -> Tuple[int, int, bool]:
@@ -177,22 +162,6 @@ def parse_wal_records(
                     break
             _, sid, new_gen = _WAL_WRAP_REC.unpack_from(data, pos)
             if not on_wrap(sid, new_gen):
-                break
-            pos = rec_end
-            n_rec += 1
-        elif op == _WAL_OP_MEMFD and on_memfd is not None:
-            payload_end = pos + _WAL_MEMFD_REC.size
-            rec_end = payload_end + (_CRC_STRUCT.size if has_crc else 0)
-            if rec_end > n_data:
-                truncated = True
-                break
-            if has_crc:
-                (expected_crc,) = _CRC_STRUCT.unpack_from(data, payload_end)
-                if _crc32(mv[rec_start:payload_end]) != expected_crc:
-                    truncated = True
-                    break
-            _, sid, wpid, wfd = _WAL_MEMFD_REC.unpack_from(data, pos)
-            if not on_memfd(sid, wpid, wfd):
                 break
             pos = rec_end
             n_rec += 1
