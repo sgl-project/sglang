@@ -71,9 +71,21 @@ def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
     )
 
 
-def init_modelslim_mla_kv(m: "DeepseekV2AttentionMLA", prefix: str):
-    quant_config = m.quant_config
-    if quant_config is None or quant_config.get_name() != "modelslim" or m.use_dsa:
+def init_hif8_nextn_kv(attn, config, quant_config):
+    # A BF16 draft block may still have independently calibrated FA scales.
+    if attn.quant_config is None:
+        init_modelslim_mla_kv(
+            attn,
+            f"model.layers.{config.num_hidden_layers}.self_attn",
+            kv_config=quant_config,
+        )
+
+
+def init_modelslim_mla_kv(m: "DeepseekV2AttentionMLA", prefix: str, *, kv_config=None):
+    quant_config = m.quant_config if kv_config is None else kv_config
+    if quant_config is None or quant_config.get_name() != "modelslim":
+        return
+    if m.use_dsa and getattr(quant_config, "requested_kv_cache_dtype", None) != "hif8":
         return
     scheme = quant_config.init_kv_cache(
         m.attn_mqa,
@@ -83,6 +95,9 @@ def init_modelslim_mla_kv(m: "DeepseekV2AttentionMLA", prefix: str):
     )
     if scheme is not None:
         m.attn_mha.scheme = scheme
+        if m.use_dsa and m.attn_mqa_for_dsa_token_shard is not None:
+            # Token-sharded prefill uses the same layer scales as decode.
+            m.attn_mqa_for_dsa_token_shard.scheme = scheme
 
 
 # region MHA
@@ -216,6 +231,24 @@ def forward_mha_core_npu(
 
 
 # region MLA
+def _dcp_q_mode(m, forward_batch):
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    partial = backend.uses_dcp_partial_attention(forward_batch)
+    replicate = (
+        partial
+        and m.w_kc_qrep is not None
+        and m.is_dcp_q_replicate_phase(forward_batch)
+    )
+    return partial, replicate
+
+
+def _project_q(m, x, replicate):
+    if replicate:
+        return m.q_b_proj_replicated_forward(x)
+    proj = m.q_b_proj if m.q_lora_rank is not None else m.q_proj
+    return proj(x)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+
+
 def forward_mla_prepare_npu(
     m: "DeepseekV2AttentionMLA",
     positions: torch.Tensor,
@@ -226,6 +259,7 @@ def forward_mla_prepare_npu(
 ):
     kv_quant_scheme = getattr(m.attn_mqa, "scheme", None)
     q_descale = None
+    partial, replicate = _dcp_q_mode(m, forward_batch)
     if is_mla_preprocess_enabled():
         if not hasattr(m, "mla_preprocess"):
             m.mla_preprocess = NPUFusedMLAPreprocess(
@@ -301,9 +335,9 @@ def forward_mla_prepare_npu(
             if m.use_dsa:
                 q_lora = q
 
-            q = m.q_b_proj(q)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+            q = _project_q(m, q, replicate)
         else:
-            q = m.q_proj(hidden_states)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+            q = _project_q(m, hidden_states, replicate)
             latent_cache = m.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = latent_cache[..., : m.kv_lora_rank]
             k_nope = m.kv_a_layernorm(k_nope).unsqueeze(1)
@@ -311,7 +345,8 @@ def forward_mla_prepare_npu(
 
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
 
-        q_nope_out = torch.bmm(q_nope.transpose(0, 1), m.w_kc)
+        w_kc = m.w_kc_qrep if replicate else m.w_kc
+        q_nope_out = torch.bmm(q_nope.transpose(0, 1), w_kc)
 
         q_nope_out = q_nope_out.transpose(0, 1)
 
@@ -339,8 +374,7 @@ def forward_mla_prepare_npu(
                 torch.bfloat16
             )
 
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    if backend.uses_dcp_partial_attention(forward_batch):
+    if partial and not replicate:
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
     return (
@@ -434,8 +468,10 @@ def forward_dsa_prepare_npu(
             _dcp_gather_prefetcher_get().prime(m, metadata, metadata.extend_gather_plan)
     mla_preprocess_used = (
         is_mla_preprocess_enabled()
+        and getattr(m.attn_mqa, "scheme", None) is None
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
+    partial, replicate = _dcp_q_mode(m, forward_batch)
     if mla_preprocess_used:
         (
             q_pe,
@@ -448,11 +484,7 @@ def forward_dsa_prepare_npu(
             positions,
             dynamic_scale,
         ) = npu_mla_preprocess(
-            m,
-            hidden_states,
-            positions,
-            forward_batch,
-            zero_allocator,
+            m, hidden_states, positions, forward_batch, zero_allocator
         )
     else:
         fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
@@ -473,10 +505,10 @@ def forward_dsa_prepare_npu(
             if m.alt_stream is not None:
                 m.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(m.alt_stream):
-                    q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+                    q = _project_q(m, q_lora, replicate)
                     q_event = m.alt_stream.record_event()
             else:
-                q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+                q = _project_q(m, q_lora, replicate)
 
             k_nope, k_pe = latent_cache.unsqueeze(1).split(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
@@ -516,11 +548,12 @@ def forward_dsa_prepare_npu(
                     [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
                 )
                 k_nope = m.kv_a_layernorm(k_nope)
-            q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
+            q = _project_q(m, q_lora, replicate)
 
         q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
 
-        q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
+        w_kc = m.w_kc_qrep if replicate else m.w_kc
+        q_nope_out = batch_matmul_transpose(q_nope, w_kc, impl="torch_npu")
 
         # NoPE layers (skip_rope=True, rotary_emb=None) skip rope entirely,
         # mirroring the None guard in forward_mla_prepare_npu.
@@ -547,7 +580,6 @@ def forward_dsa_prepare_npu(
                 latent_cache, forward_batch, k_nope, k_pe
             )
 
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
         topk_indices = m.indexer(
             hidden_states,
@@ -561,7 +593,7 @@ def forward_dsa_prepare_npu(
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
-        if backend.uses_dcp_partial_attention(forward_batch):
+        if partial:
             parallel = runtime_context.get_parallel()
             topk_indices = dcp_layout.remap_dcp_sparse_indices(
                 topk_indices,
@@ -571,7 +603,7 @@ def forward_dsa_prepare_npu(
     else:
         topk_indices = prev_topk_indices
 
-    if backend.uses_dcp_partial_attention(forward_batch):
+    if partial and not replicate:
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
@@ -975,9 +1007,10 @@ def forward_dsa_core_npu(
         # So no later layer or forward reads a stale gather.
         dcp_metadata.extend_kv = None
 
-    attn_bmm_output = batch_matmul_transpose(attn_output, m.w_vc, impl="torch_npu")
-
-    attn_bmm_output = attn_bmm_output.reshape(-1, m.num_local_heads * m.v_head_dim)
+    # DCP may already have projected the partials to the narrower V dimension.
+    if attn_output.shape[-1] == m.kv_lora_rank:
+        attn_output = batch_matmul_transpose(attn_output, m.w_vc, impl="torch_npu")
+    attn_bmm_output = attn_output.reshape(-1, m.num_local_heads * m.v_head_dim)
 
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
@@ -997,20 +1030,29 @@ def npu_mla_preprocess(
 ):
     dynamic_scale = None
     if not hasattr(m, "mla_preprocess"):
+        # Prefill bypasses this helper. Padded IDLE attention only reads the
+        # row count, so it can reuse the decode head layout even on first use.
+        replicate = m.w_kc_qrep is not None
+        # Unquantized replicas store only the weight and reuse local layer metadata.
+        q_b_proj = m.q_b_proj_qrep if m.q_b_proj_qrep is not None else m.q_b_proj
         m.mla_preprocess = NPUFusedMLAPreprocess(
             m.fused_qkv_a_proj_with_mqa,
             m.q_a_layernorm,
             m.kv_a_layernorm,
-            m.q_b_proj,
-            m.w_kc,
+            q_b_proj,
+            m.w_kc_qrep if replicate else m.w_kc,
             m.rotary_emb,
             m.layer_id,
-            m.num_local_heads,
+            m.num_local_heads * m.dcp_size if replicate else m.num_local_heads,
             m.qk_nope_head_dim,
             m.qk_rope_head_dim,
             m.v_head_dim,
             m.quant_config,
+            q_b_proj_qrep_weight=m.q_b_proj_qrep_weight,
         )
+        if replicate and m.mla_preprocess.uses_mlaprolog():
+            # MLAProlog now owns the ND replica until it packs the weight.
+            m.q_b_proj_qrep_weight = None
         if (
             get_disagg().disaggregation_mode == "decode"
             and m.mla_preprocess.uses_mlaprolog()
