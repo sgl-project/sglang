@@ -1452,7 +1452,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.has_bidir_reqs = self.has_bidir_reqs and any(
             req.bidir_prefix_len >= 0 for req in self.reqs
         )
-        self.return_hidden_states_mode = get_batch_return_hidden_states_mode(self.reqs)
+        if self.return_hidden_states_mode != CaptureHiddenMode.NULL:
+            self.return_hidden_states_mode = get_batch_return_hidden_states_mode(
+                self.reqs
+            )
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
         if self.spec_info:

@@ -3,7 +3,7 @@ import types
 import unittest
 from array import array
 from itertools import product
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -565,6 +565,101 @@ class TestPrepareEncoderInfoExtendOutOfPlace(unittest.TestCase):
         self.assertIsNot(batch.extend_lens, extend_before)
         self.assertIsNot(batch.extend_logprob_start_lens, logprob_start_before)
         _assert_snapshot_not_mutated(self, snapshot)
+
+
+class TestFilterBatchReturnHiddenStatesMode(unittest.TestCase):
+    @staticmethod
+    def _make_batch(modes):
+        reqs = [
+            types.SimpleNamespace(
+                rid=f"r{i}",
+                return_logprob=False,
+                grammar=None,
+                bidir_prefix_len=-1,
+                beam_group=None,
+                return_hidden_states_mode=mode,
+            )
+            for i, mode in enumerate(modes)
+        ]
+        batch_mode = max(modes, default=CaptureHiddenMode.NULL)
+        return make_schedule_batch(
+            len(reqs),
+            reqs=reqs,
+            device="cpu",
+            model_config=types.SimpleNamespace(is_encoder_decoder=False),
+            return_logprob=False,
+            has_grammar=False,
+            has_bidir_reqs=False,
+            return_hidden_states_mode=batch_mode,
+            return_hidden_states=batch_mode.need_capture(),
+        )
+
+    def test_null_parent_preserves_null_without_rescanning_reqs(self):
+        batch = self._make_batch(
+            [
+                CaptureHiddenMode.NULL,
+                CaptureHiddenMode.NULL,
+                CaptureHiddenMode.NULL,
+            ]
+        )
+        with patch(
+            "sglang.srt.managers.schedule_batch.get_batch_return_hidden_states_mode",
+            side_effect=AssertionError("NULL batch should not rescan reqs"),
+        ) as mock_get_mode:
+            batch.filter_batch(keep_indices=[0, 1])
+
+        mock_get_mode.assert_not_called()
+        self.assertEqual([r.rid for r in batch.reqs], ["r0", "r1"])
+        self.assertEqual(batch.return_hidden_states_mode, CaptureHiddenMode.NULL)
+        self.assertFalse(batch.return_hidden_states)
+
+    def test_non_null_parent_downgrades_or_retains_mode_on_filter(self):
+        cases = [
+            (
+                "drop_last_to_null",
+                [CaptureHiddenMode.NULL, CaptureHiddenMode.LAST],
+                [0],
+                CaptureHiddenMode.NULL,
+                False,
+            ),
+            (
+                "drop_full_to_null",
+                [CaptureHiddenMode.NULL, CaptureHiddenMode.FULL],
+                [0],
+                CaptureHiddenMode.NULL,
+                False,
+            ),
+            (
+                "drop_full_to_last",
+                [CaptureHiddenMode.LAST, CaptureHiddenMode.FULL],
+                [0],
+                CaptureHiddenMode.LAST,
+                True,
+            ),
+            (
+                "retain_full",
+                [CaptureHiddenMode.FULL, CaptureHiddenMode.NULL],
+                [0],
+                CaptureHiddenMode.FULL,
+                True,
+            ),
+            (
+                "drop_all_to_empty",
+                [CaptureHiddenMode.LAST, CaptureHiddenMode.FULL],
+                [],
+                CaptureHiddenMode.NULL,
+                False,
+            ),
+        ]
+        for name, modes, keep_indices, expected_mode, expected_flag in cases:
+            with self.subTest(case=name):
+                batch = self._make_batch(modes)
+                batch.filter_batch(keep_indices=keep_indices)
+                self.assertEqual(
+                    [r.rid for r in batch.reqs], [f"r{i}" for i in keep_indices]
+                )
+                self.assertEqual(batch.return_hidden_states_mode, expected_mode)
+                self.assertEqual(batch.return_hidden_states, expected_flag)
 
 
 if __name__ == "__main__":
