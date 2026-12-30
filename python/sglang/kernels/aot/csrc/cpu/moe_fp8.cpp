@@ -52,8 +52,9 @@ void fused_experts_fp8_kernel_impl(
   const int64_t stride_e = 2 * N * packed_K;
   const int64_t stride_n = packed_K;
 
+  // see fused_experts_kernel_impl: few tokens on average, many for some experts
   int64_t avg_M = std::max(int64_t(1), M * topk / E);
-  const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(avg_M);
+  const bool use_brgemm_avg = can_use_brgemm<at::Float8_e4m3fn>(avg_M);
 
   const int64_t B_tmp_size_per_thread = moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K);
 
@@ -66,6 +67,7 @@ void fused_experts_fp8_kernel_impl(
       scalar_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
       alignas(64) float C0[BLOCK_M * BLOCK_N];
       alignas(64) float C1[BLOCK_M * BLOCK_N];
+      bool is_brgemm_used = false;
 
       loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const int64_t nb_upper = nb;
@@ -85,6 +87,8 @@ void fused_experts_fp8_kernel_impl(
         const float* __restrict__ B1_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
 
         int64_t m_size = offsets[mb + 1] - offsets[mb];
+        const bool use_brgemm = use_brgemm_avg || can_use_brgemm<at::Float8_e4m3fn>(m_size);
+        is_brgemm_used = is_brgemm_used || use_brgemm;
         if (nb_offset == 0) {
           const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
           for (int64_t m = 0; m < m_size; ++m) {
@@ -136,7 +140,7 @@ void fused_experts_fp8_kernel_impl(
         apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
       });
 
-      if (use_brgemm) {
+      if (is_brgemm_used) {
         at::native::cpublas::brgemm_release();
       }
     });
@@ -157,9 +161,12 @@ void fused_experts_fp8_kernel_impl(
     parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
       alignas(64) float C[BLOCK_M * BLOCK_N];
+      bool is_brgemm_used = false;
 
       loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         int64_t m_size = offsets[mb + 1] - offsets[mb];
+        const bool use_brgemm = use_brgemm_avg || can_use_brgemm<at::Float8_e4m3fn>(m_size);
+        is_brgemm_used = is_brgemm_used || use_brgemm;
         int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
 
         // A ptr from ic1 of [M * topk, N] in sorted order
@@ -205,7 +212,7 @@ void fused_experts_fp8_kernel_impl(
         }
       });
 
-      if (use_brgemm) {
+      if (is_brgemm_used) {
         at::native::cpublas::brgemm_release();
       }
     });
