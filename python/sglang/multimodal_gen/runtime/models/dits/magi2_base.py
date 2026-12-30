@@ -1760,17 +1760,16 @@ class _Attention(nn.Module):
             batch = fc.forward_batch if fc is not None else None
             partition = batch.extra.get("_magi2_ssa2") if batch is not None else None
             if partition is not None:
-                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
-                    video_attention,
+                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2_gqa import (
+                    gqa_video_attention,
                 )
 
                 grid, sparsity = partition
-                sparse = video_attention(
+                sparse = gqa_video_attention(
                     q_valid[0],
                     k_valid[0],
                     v_valid[0],
                     grid=grid,
-                    valid_tokens=valid,
                     sparsity=sparsity,
                     dense=self.impl,
                     sinks=sink,
