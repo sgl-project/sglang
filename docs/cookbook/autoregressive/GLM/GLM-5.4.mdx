@@ -248,7 +248,7 @@ SGLang's `glm_loop` configuration hooks automatically resolve model-specific set
       <td><strong>AMD Instinct MI350X and MI355X</strong></td>
       <td>Single Node (8 GPUs)</td>
       <td>Supported in the selector (Not Verified)</td>
-      <td>MXFP8 on both GPUs. Select <code>TP8</code> with BF16 KV for low latency (65,536 tokens) or <code>DEP8</code> with FP8 KV for throughput (147,456 tokens). Both use MTP <code>3/1/4</code>.</td>
+      <td>MXFP8 on both GPUs. Both strategies use FP8 E4M3 KV and MTP <code>3/1/4</code>. Select <code>TP8</code> for low latency (65,536 tokens) or <code>DEP8</code> for throughput (147,456 tokens).</td>
     </tr>
   </tbody>
 </table>
