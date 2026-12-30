@@ -5411,6 +5411,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             meta_info["input_token_ids_logprobs"] = state.input_token_ids_logprobs
             meta_info["output_token_ids_logprobs"] = state.output_token_ids_logprobs
 
+        # Output logprob rows are appended to the ReqState lists in place while
+        # streaming; each frame keeps the rows up to its own token count.
+        if (
+            not finished
+            and isinstance(state.obj, GenerateReqInput)
+            and state.obj.stream
+        ):
+            for key in (
+                "output_token_logprobs",
+                "output_top_logprobs",
+                "output_token_ids_logprobs",
+            ):
+                if key in meta_info:
+                    meta_info[key] = list(meta_info[key])
+
     def convert_logprob_style(
         self,
         meta_info: dict,
