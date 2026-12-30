@@ -61,6 +61,7 @@ from sglang.srt.model_executor.model_runner_components.capture_state import (
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     attach_flashinfer_managed_autotune_cache,
     autotune_dummy_run_ctx,
+    autotune_fp4_prefill,
     maybe_flashinfer_autotune_extend,
     run_flashinfer_autotune_forward,
     should_run_flashinfer_tuning_pass,
@@ -583,6 +584,7 @@ class BaseRunner(ABC):
                 buffers=buffers,
                 run_ctx=autotune_dummy_run_ctx(mr, buffers),
             )
+            autotune_fp4_prefill(mr, self._decode_autotune_num_tokens(batch_size))
 
         run_flashinfer_autotune_forward(
             self.model_runner, forward_fn, run_lm_head=False
