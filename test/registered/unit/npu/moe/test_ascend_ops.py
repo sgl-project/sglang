@@ -491,6 +491,56 @@ class TestDispatchLowLatency(CustomTestCase):
         self.assertEqual(mc2.call_args.kwargs["padded_bs"], 8)
 
 
+class TestAscendOpsRouting(CustomTestCase):
+    def test_visual_bias_and_padding_on_gate_fallback(self):
+        """Image rows keep their own experts when MegaGate falls back."""
+        from sglang.srt.hardware_backend.npu.moe import topk
+        from sglang.srt.layers.moe.topk import TopKConfig
+
+        config = TopKConfig(
+            top_k=2,
+            scoring_func="sqrtsoftplus",
+            correction_bias=torch.tensor([4.0, 3.0, 0.0, 0.0]),
+            allow_routed_experts_capture=False,
+        )
+        moe = SimpleNamespace(
+            layer_id=0,
+            gate=SimpleNamespace(
+                e_score_correction_bias_vl=config.correction_bias.flip(0)
+            ),
+            config=SimpleNamespace(image_token_id=99),
+            topk=SimpleNamespace(
+                topk_config=config, routing_inputs=lambda: (torch.tensor(2), None)
+            ),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, contains_mm_inputs=lambda: True
+        )
+
+        def gate(*, x, bias, k, **kwargs):
+            ids = (x + bias).topk(k).indices
+            return torch.full_like(ids, 0.5, dtype=torch.float32), ids.int(), None
+
+        with (
+            patch.object(topk, "moe_gating_top_k", gate),
+            patch.object(
+                topk,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(expert_distribution_recorder_mode=None)
+                ),
+            ),
+            get_forward().scoped(npu_moe_valid_topk_ids=False),
+        ):
+            logits = torch.zeros(3, 4)
+            out = topk.ascend_ops_topk(
+                moe, logits, logits, torch.tensor([7, 99, 7]), batch
+            )
+            self.assertTrue(get_forward().npu_moe_valid_topk_ids)
+        self.assertEqual(out.topk_ids.tolist(), [[0, 1], [3, 2], [0, 1]])
+        self.assertEqual(out.topk_weights.tolist(), [[0.5, 0.5], [0.5, 0.5], [0, 0]])
+
+
 class TestMegaMoEStateContract(CustomTestCase):
     def _fused_dispatcher(self):
         d = _dispatcher(ep_size=4, _fused_decode_capacity=8, _fused_buffer_capacity=8)
@@ -820,6 +870,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 return count
 
         batch = _Batch()
+        input_ids = torch.tensor([1, 2, 3])
 
         def run_forward():
             ctx = ForwardContext(
@@ -829,11 +880,14 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             with forward_context(ctx):
                 mask = self.routing.get_active_mask(6, count)
                 self.assertIs(mask, self.routing.get_active_mask(6, count))
-                return mask
+                return mask, self.routing.get_image_mask(3, input_ids, 2)
 
-        first = run_forward()
+        first, first_image = run_forward()
         count.fill_(2)
-        second = run_forward()
+        input_ids[0] = 2
+        second, second_image = run_forward()
+        self.assertEqual(first_image.tolist(), [False, True, False])
+        self.assertEqual(second_image.tolist(), [True, True, False])
         self.assertIsNot(first, second)
         self.assertEqual(first.tolist(), [1, 1, 1, 1, 0, 0])
         self.assertEqual(second.tolist(), [1, 1, 0, 0, 0, 0])

@@ -46,6 +46,8 @@ def _mask_cache_for_current_forward() -> dict[tuple, torch.Tensor] | None:
 
     if not has_forward_context():
         return None
+    # Each forward binds a fresh getter, even when it reuses the same tensors.
+    # Nested contexts within the forward share that getter.
     owner = get_forward_context().moe_num_token_non_padded
     if owner is None:
         return None

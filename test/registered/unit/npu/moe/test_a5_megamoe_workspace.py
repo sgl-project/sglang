@@ -20,7 +20,7 @@ class TestArch35Workspace(CustomTestCase):
         from sglang.srt.layers.moe.token_dispatcher import ascend_ops
 
         self.group = Mock()
-        ep = Mock(device_group=self.group, world_size=8, rank_in_group=0)
+        ep = Mock(device_group=self.group, world_size=8, rank_in_group=3)
         parallel = SimpleNamespace(
             moe_ep_group=ep,
             attn_tp_group=ep,
@@ -147,6 +147,7 @@ class TestArch35Workspace(CustomTestCase):
                     self.model, model_type="glm_moe_dsa", eager_prefill=True
                 )
                 state = dispatch(0).forward_state
+                self.assertEqual(state.padding_expert_start, 96)
                 self.assertEqual(state.buffer_capacity, max(bound, 8192))
                 with self.assertRaisesRegex(ValueError, f"capacity of {bound}"):
                     dispatch(bound + 1)

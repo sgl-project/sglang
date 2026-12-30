@@ -3804,10 +3804,14 @@ class TestV41PrefillAdmission(unittest.TestCase):
         ok = SimpleNamespace(
             forward_mode=SimpleNamespace(is_mixed=lambda: False, is_idle=lambda: False),
             _original_forward_mode=None,
-            seq_lens_cpu=torch.tensor([9], dtype=torch.int32),
+            seq_lens_cpu=None,
         )
-        self.assertTrue(backend.can_run_prefill_cuda_graph(ok))
-        self.assertTrue(backend.vote_prefill_cuda_graph(ok))
+        for lengths in (None, [], [9], [1, 10]):
+            ok.seq_lens_cpu = (
+                None if lengths is None else torch.tensor(lengths, dtype=torch.int32)
+            )
+            self.assertTrue(backend.can_run_prefill_cuda_graph(ok))
+            self.assertTrue(backend.vote_prefill_cuda_graph(ok))
 
 
 if __name__ == "__main__":

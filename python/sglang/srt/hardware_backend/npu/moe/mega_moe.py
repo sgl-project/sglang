@@ -374,7 +374,9 @@ def _pad_inputs(
     return x, ids, weights
 
 
-def _prepare_inputs(x, state: _MegaMoEState, is_arch35: bool):
+def _prepare_inputs(
+    x: torch.Tensor, state: _MegaMoEState, is_arch35: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     rows, topk = state.topk_ids.shape
     ids = state.topk_ids.to(torch.int32).contiguous()
     weights = state.topk_weights.float().contiguous()
