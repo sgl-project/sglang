@@ -213,15 +213,24 @@ def _collect_tool_stream(detector, chunks):
     return "".join(result.normal_text for result in results), parsed_calls
 
 
+def _gemma_reasoning(prefix=PREFIX, **options):
+    return ResponseTemplateReasoningDetector(
+        response_template=GEMMA4_RESPONSE_TEMPLATE, prefix=prefix, **options
+    )
+
+
+def _gemma_tools(**options):
+    return ResponseTemplateToolDetector(
+        response_template=GEMMA4_RESPONSE_TEMPLATE, **options
+    )
+
+
 class TestGemma4ResponseTemplateParity(CustomTestCase):
     def test_non_streaming_reasoning_parity(self):
         for text in ("It will be sunny.", THINKING + "It will be sunny."):
             with self.subTest(text=text):
                 existing = Gemma4ReasoningDetector().detect_and_parse(text)
-                template = ResponseTemplateReasoningDetector(
-                    response_template=GEMMA4_RESPONSE_TEMPLATE,
-                    prefix=PREFIX,
-                ).detect_and_parse(text)
+                template = _gemma_reasoning().detect_and_parse(text)
 
                 self.assertEqual(template.reasoning_text, existing.reasoning_text)
                 self.assertEqual(template.normal_text, existing.normal_text)
@@ -230,10 +239,7 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
         for text in ("Some text before " + TOOL_CALL, TOOL_CALL + TOOL_CALL):
             with self.subTest(text=text):
                 existing = Gemma4ToolDetector().detect_and_parse(text, [_tool()])
-                template = ResponseTemplateToolDetector(
-                    response_template=GEMMA4_RESPONSE_TEMPLATE,
-                    prefix=PREFIX,
-                ).detect_and_parse(text, [_tool()])
+                template = _gemma_tools(prefix=PREFIX).detect_and_parse(text, [_tool()])
 
                 self.assertEqual(template.normal_text, existing.normal_text)
                 self.assertEqual(
@@ -241,10 +247,7 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
                 )
 
     def test_content_between_tool_calls_is_preserved(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX,
-        )
+        detector = _gemma_tools(prefix=PREFIX)
 
         parsed = detector.detect_and_parse(
             TOOL_CALL + " between calls " + TOOL_CALL,
@@ -256,10 +259,7 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
 
     def test_malformed_tool_body_does_not_expose_reasoning(self):
         malformed = TOOL_CALL.replace("<tool_call|>", "unexpected<tool_call|>")
-        parsed = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX,
-        ).detect_and_parse(THINKING + malformed)
+        parsed = _gemma_reasoning().detect_and_parse(THINKING + malformed)
 
         self.assertEqual(parsed.reasoning_text, "I should check the weather.")
         self.assertEqual(parsed.normal_text, malformed)
@@ -316,10 +316,7 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
         for chunk_size in (1, 7, len(text)):
             with self.subTest(chunk_size=chunk_size):
                 existing = Gemma4ReasoningDetector()
-                template = ResponseTemplateReasoningDetector(
-                    response_template=GEMMA4_RESPONSE_TEMPLATE,
-                    prefix=PREFIX,
-                )
+                template = _gemma_reasoning()
                 existing_reasoning = []
                 existing_normal = []
                 template_reasoning = []
@@ -352,10 +349,7 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
         for chunk_size in (1, 7, len(TOOL_CALL)):
             with self.subTest(chunk_size=chunk_size):
                 existing = Gemma4ToolDetector()
-                template = ResponseTemplateToolDetector(
-                    response_template=GEMMA4_RESPONSE_TEMPLATE,
-                    prefix=PREFIX,
-                )
+                template = _gemma_tools(prefix=PREFIX)
                 chunks = _chunks(TOOL_CALL, chunk_size)
 
                 self.assertEqual(
@@ -367,10 +361,7 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
         opening = "<|tool_call>call:get_weather{"
         for detector in (
             Gemma4ToolDetector(),
-            ResponseTemplateToolDetector(
-                response_template=GEMMA4_RESPONSE_TEMPLATE,
-                prefix=PREFIX,
-            ),
+            _gemma_tools(prefix=PREFIX),
         ):
             with self.subTest(detector=type(detector).__name__):
                 parsed = detector.parse_streaming_increment(opening, [_tool()])
@@ -385,7 +376,50 @@ class TestGemma4ResponseTemplateParity(CustomTestCase):
                 )
 
 
+def _template_parser(template):
+    return FunctionCallParser(
+        tools=[_tool()],
+        tool_call_parser="response_template",
+        tokenizer=SimpleNamespace(response_template=template),
+    )
+
+
+def _assistant_detector(template):
+    return ResponseTemplateToolDetector(
+        response_template=template, prefix="<assistant>"
+    )
+
+
 class TestResponseTemplateAdapters(CustomTestCase):
+    def test_reasoning_close_pattern_exposes_consumed_and_lookahead_markers(self):
+        """Qwen3.6-27B consumes </think> but gives <tool_call> to the tool parser."""
+        vocab = {"</think>": 248069, "<tool_call>": 248058}
+        tokenizer = SimpleNamespace(
+            get_added_vocab=lambda: vocab,
+            encode=lambda text, **_: [vocab[text]] if text in vocab else [],
+        )
+        template = copy.deepcopy(REASONING_CONTENT_JOIN_TEMPLATE)
+        field = template["fields"]["reasoning_content"]
+        del field["close"]
+        for pattern, end, ahead in (
+            ("</think>|(?=<tool_call>)", [248069], 248058),
+            ("(?=<tool_call>)|</think>", [248069], 248058),
+            ("</think>", [248069], None),
+            ("</think>|(?=<unregistered>)", [], None),
+            (r"</think>\s*|(?=<tool_call>)", [], None),
+            ("</think>(?=<tool_call>)", [], None),
+            ("(?=<tool_call>)", [], None),
+        ):
+            with self.subTest(pattern=pattern):
+                field["close_pattern"] = pattern
+                detector = ResponseTemplateReasoningDetector(
+                    tokenizer=tokenizer, response_template=template
+                )
+                self.assertEqual(detector.get_think_end_token_ids(tokenizer), end)
+                self.assertEqual(detector.get_think_end_lookahead_id(tokenizer), ahead)
+                if ahead is not None:
+                    self.assertEqual(detector.tool_start_token, "<tool_call>")
+
     def test_repeated_regions_join_in_streaming_and_nonstreaming(self):
         text = (
             "<think>first</think><think>second</think>"
@@ -431,10 +465,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 )
 
     def test_empty_thinking_prefill_routes_generated_content(self):
-        detector = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + "<|channel>thought\n<channel|>",
-        )
+        detector = _gemma_reasoning(prefix=PREFIX + "<|channel>thought\n<channel|>")
 
         parsed = detector.parse_streaming_increment("Hello<turn|>")
         finished = detector.finish()
@@ -443,10 +474,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertEqual(parsed.normal_text + finished.normal_text, "Hello")
 
     def test_open_thinking_prefill_routes_reasoning_and_content(self):
-        detector = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + "<|channel>thought\n",
-        )
+        detector = _gemma_reasoning(prefix=PREFIX + "<|channel>thought\n")
 
         parsed = detector.parse_streaming_increment(
             "Still thinking<channel|>Done<turn|>"
@@ -460,18 +488,11 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertEqual(parsed.normal_text + finished.normal_text, "Done")
 
     def test_nonempty_prefix_content_is_not_replayed(self):
-        reasoning = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + "<|channel>thought\nExisting reasoning",
+        reasoning = _gemma_reasoning(
+            prefix=PREFIX + "<|channel>thought\nExisting reasoning"
         )
-        content = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + "Existing answer",
-        )
-        non_streaming = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + "Existing answer",
-        )
+        content = _gemma_reasoning(prefix=PREFIX + "Existing answer")
+        non_streaming = _gemma_reasoning(prefix=PREFIX + "Existing answer")
 
         reasoning_parsed = reasoning.parse_streaming_increment(
             " continued<channel|>Done<turn|>"
@@ -485,10 +506,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertEqual(non_streaming_parsed.normal_text, " continued")
 
     def test_held_prefix_bytes_are_not_replayed(self):
-        detector = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + "Existing answer <",
-        )
+        detector = _gemma_reasoning(prefix=PREFIX + "Existing answer <")
 
         parsed = detector.parse_streaming_increment("b> tail<turn|>")
 
@@ -577,9 +595,8 @@ class TestResponseTemplateAdapters(CustomTestCase):
     def test_force_nonempty_content_streams_unclosed_reasoning_as_content(self):
         for stream_reasoning in (True, False):
             with self.subTest(stream_reasoning=stream_reasoning):
-                detector = ResponseTemplateReasoningDetector(
+                detector = _gemma_reasoning(
                     stream_reasoning=stream_reasoning,
-                    response_template=GEMMA4_RESPONSE_TEMPLATE,
                     prefix=PREFIX + "<|channel>thought\n",
                     force_nonempty_content=True,
                 )
@@ -595,11 +612,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 self.assertEqual(finished.reasoning_text, "")
 
     def test_force_nonempty_content_keeps_closed_streamed_reasoning(self):
-        detector = ResponseTemplateReasoningDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX,
-            force_nonempty_content=True,
-        )
+        detector = _gemma_reasoning(force_nonempty_content=True)
 
         parsed = [
             detector.parse_streaming_increment(chunk)
@@ -710,10 +723,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             '{"name":"get_forecast","arguments":{"days":"3"}},'
             '{"name":"lookup","arguments":{"code":"123"}}]</calls>'
         )
-        detector = ResponseTemplateToolDetector(
-            response_template=template,
-            prefix="<assistant>",
-        )
+        detector = _assistant_detector(template)
 
         parsed = detector.detect_and_parse(text, tools)
 
@@ -727,10 +737,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             ],
         )
 
-        streaming = ResponseTemplateToolDetector(
-            response_template=template,
-            prefix="<assistant>",
-        )
+        streaming = _assistant_detector(template)
         opened = streaming.parse_streaming_increment(opener, tools)
         closed = streaming.parse_streaming_increment(
             text.removeprefix(opener),
@@ -763,14 +770,10 @@ class TestResponseTemplateAdapters(CustomTestCase):
             (2, "get_weather", {"location": "Rome"}),
         ]
 
-        parsed = ResponseTemplateToolDetector(
-            response_template=TRANSFORM_EACH_RESPONSE_TEMPLATE,
-            prefix="<assistant>",
-        ).detect_and_parse(text, tools)
-        streaming = ResponseTemplateToolDetector(
-            response_template=TRANSFORM_EACH_RESPONSE_TEMPLATE,
-            prefix="<assistant>",
+        parsed = _assistant_detector(TRANSFORM_EACH_RESPONSE_TEMPLATE).detect_and_parse(
+            text, tools
         )
+        streaming = _assistant_detector(TRANSFORM_EACH_RESPONSE_TEMPLATE)
         streamed = streaming.parse_streaming_increment(text, tools).calls
         streamed += streaming.finish(tools).calls
 
@@ -824,18 +827,14 @@ class TestResponseTemplateAdapters(CustomTestCase):
         )
 
         def streamed(chunk_size):
-            detector = ResponseTemplateToolDetector(
-                response_template=template, prefix="<assistant>"
-            )
+            detector = _assistant_detector(template)
             calls = []
             for start in range(0, len(text), chunk_size):
                 chunk = text[start : start + chunk_size]
                 calls += detector.parse_streaming_increment(chunk, tools).calls
             return calls + detector.finish(tools).calls
 
-        parsed = ResponseTemplateToolDetector(
-            response_template=template, prefix="<assistant>"
-        ).detect_and_parse(text, tools)
+        parsed = _assistant_detector(template).detect_and_parse(text, tools)
         for mode, calls in (
             ("non-streaming", parsed.calls),
             ("whole output", streamed(len(text))),
@@ -851,9 +850,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 )
 
     def test_malformed_call_is_dropped(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-        )
+        detector = _gemma_tools()
         malformed = TOOL_CALL.replace("<tool_call|>", "unexpected<tool_call|>")
 
         result = detector.detect_and_parse("hello" + malformed + TOOL_CALL, [_tool()])
@@ -862,9 +859,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertEqual([call.name for call in result.calls], ["get_weather"])
 
     def test_call_cut_off_after_its_opener_is_detected(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-        )
+        detector = _gemma_tools()
         opener = TOOL_CALL.split("{", 1)[0]
 
         self.assertTrue(detector.has_tool_call(opener))
@@ -875,9 +870,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
     def test_cut_off_call_too_deep_to_decode_is_dropped(self):
         """A cut-off call whose arguments nest too deeply to decode is dropped,
         keeping the text before it, instead of failing the response."""
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-        )
+        detector = _gemma_tools()
         text = "hello" + TOOL_CALL.split("{", 1)[0] + "{hours:[[1"
 
         # How deeply JSON must nest to exhaust the decoder depends on the Python version.
@@ -890,9 +883,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertEqual(result.calls, [])
 
     def test_streaming_malformed_call_is_dropped_before_emission(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-        )
+        detector = _gemma_tools()
         malformed = TOOL_CALL.replace("<tool_call|>", "unexpected<tool_call|>")
 
         content = detector.parse_streaming_increment("hello", [_tool()])
@@ -904,9 +895,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertFalse(detector.incomplete_tool_call_indices)
 
     def test_streaming_malformed_call_leaves_emitted_name_incomplete(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-        )
+        detector = _gemma_tools()
         opening, body = TOOL_CALL.split("{", 1)
 
         opened = detector.parse_streaming_increment(opening + "{", [_tool()])
@@ -956,10 +945,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertEqual(detector.incomplete_tool_call_indices, {0})
 
     def test_one_shot_parse_does_not_disturb_active_stream(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX,
-        )
+        detector = _gemma_tools(prefix=PREFIX)
         opening, body = TOOL_CALL.split("{", 1)
 
         opened = detector.parse_streaming_increment(opening + "{", [_tool()])
@@ -993,10 +979,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 },
             },
         }
-        detector = ResponseTemplateToolDetector(
-            response_template=template,
-            prefix="<assistant>",
-        )
+        detector = _assistant_detector(template)
 
         opened = detector.parse_streaming_increment("<call>", [_tool()])
         closed = detector.parse_streaming_increment(
@@ -1016,10 +999,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             "<tool_call|>",
             "unexpected<tool_call|>",
         )
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + opening,
-        )
+        detector = _gemma_tools(prefix=PREFIX + opening)
 
         parsed = detector.parse_streaming_increment(malformed_body, [_tool()])
 
@@ -1028,10 +1008,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
 
     def test_non_streaming_call_opened_in_prefix_is_parsed(self):
         opening, body = TOOL_CALL.split("{", 1)
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + opening,
-        )
+        detector = _gemma_tools(prefix=PREFIX + opening)
 
         parsed = detector.detect_and_parse("{" + body, [_tool()])
 
@@ -1042,10 +1019,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
 
     def test_streaming_call_opened_in_prefix_emits_name_then_arguments(self):
         opening, body = TOOL_CALL.split("{", 1)
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-            prefix=PREFIX + opening,
-        )
+        detector = _gemma_tools(prefix=PREFIX + opening)
 
         parsed = detector.parse_streaming_increment("{" + body, [_tool()])
 
@@ -1057,11 +1031,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
 
     def test_call_without_closer_is_dropped(self):
         def parse(template, text):
-            parser = FunctionCallParser(
-                tools=[_tool()],
-                tool_call_parser="response_template",
-                tokenizer=SimpleNamespace(response_template=template),
-            )
+            parser = _template_parser(template)
             return parser.parse_non_stream("hello" + text)
 
         text, calls = parse(XML_TOOL_TEMPLATE, XML_CALL_WITHOUT_CLOSER + "<|call|>")
@@ -1080,11 +1050,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         template = copy.deepcopy(XML_TOOL_TEMPLATE)
         del template["fields"]["tool_calls"]["close"]
         template["fields"]["tool_calls"]["close_pattern"] = r"(?=<end>)"
-        parser = FunctionCallParser(
-            tools=[_tool()],
-            tool_call_parser="response_template",
-            tokenizer=SimpleNamespace(response_template=template),
-        )
+        parser = _template_parser(template)
 
         text, calls = parser.parse_non_stream(
             "hello<call:get_weather><arg:location>Paris</arg><end>"
@@ -1102,11 +1068,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         text = "hello<call:get_weather><arg:location>Paris</arg>"
 
         def new_parser():
-            return FunctionCallParser(
-                tools=[_tool()],
-                tool_call_parser="response_template",
-                tokenizer=SimpleNamespace(response_template=template),
-            )
+            return _template_parser(template)
 
         normal_text, calls = new_parser().parse_non_stream(text)
         self.assertEqual(normal_text, "hello")
@@ -1138,11 +1100,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
             ),
         ):
             with self.subTest(template=template["start_anchor"]):
-                parser = FunctionCallParser(
-                    tools=[_tool()],
-                    tool_call_parser="response_template",
-                    tokenizer=SimpleNamespace(response_template=template),
-                )
+                parser = _template_parser(template)
 
                 parser.parse_stream_chunk(first_call)
                 streamed_text, streamed_calls = parser.parse_stream_chunk(cut_call)
@@ -1157,9 +1115,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
                 self.assertEqual(parser.detector.incomplete_tool_call_indices, {1})
 
     def test_unknown_tool_is_dropped_when_forwarding_is_disabled(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-        )
+        detector = _gemma_tools()
         unknown = TOOL_CALL.replace("get_weather", "unknown")
 
         result = detector.detect_and_parse(unknown, [_tool()])
@@ -1168,9 +1124,7 @@ class TestResponseTemplateAdapters(CustomTestCase):
         self.assertEqual(result.calls, [])
 
     def test_streaming_unknown_tool_is_not_emitted_early(self):
-        detector = ResponseTemplateToolDetector(
-            response_template=GEMMA4_RESPONSE_TEMPLATE,
-        )
+        detector = _gemma_tools()
         unknown = TOOL_CALL.replace("get_weather", "unknown")
         opening, body = unknown.split("{", 1)
 

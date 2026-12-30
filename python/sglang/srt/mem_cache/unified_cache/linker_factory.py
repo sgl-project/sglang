@@ -41,7 +41,9 @@ def create_unified_cache_linker(
     components: set[ComponentType],
     forward_stream: torch.cuda.Stream | None = None,
 ) -> UnifiedCacheLinker:
-    load_mode, prefetch_policy, backend_config = parse_linker_load_options(config)
+    load_mode, prefetch_policy, prefetch_async_lookup, backend_config = (
+        parse_linker_load_options(config)
+    )
     extra_config = backend_config
     if backend == "dynamic":
         config = UnifiedCacheLinkerConfig.from_dict(
@@ -79,11 +81,28 @@ def create_unified_cache_linker(
         )
 
         linker_cls = UMBPDirectLinker
+    elif backend == "supernode":
+        from sglang.srt.mem_cache.storage.supernode.linker import SupernodeLinker
+
+        linker_cls = SupernodeLinker
     else:
         raise ValueError(f"Unknown unified cache external linker backend: {backend!r}")
-    if backend != "dynamic" and load_mode == "prefetch":
-        # Built-ins may need the mode while constructing their load workers.
-        extra_config["load_mode"] = load_mode
+    default_load_mode = (
+        linker_cls.load_mode if isinstance(linker_cls, type) else "layer_wise"
+    )
+    default_async_lookup = (
+        linker_cls.prefetch_async_lookup if isinstance(linker_cls, type) else False
+    )
+    effective_load_mode = load_mode if load_mode is not None else default_load_mode
+    effective_async_lookup = (
+        prefetch_async_lookup
+        if prefetch_async_lookup is not None
+        else default_async_lookup
+    )
+    if backend != "dynamic" and effective_load_mode == "prefetch":
+        # Built-ins need these options while constructing their workers.
+        extra_config["load_mode"] = effective_load_mode
+        extra_config["prefetch_async_lookup"] = effective_async_lookup
     linker = linker_cls(
         server_args,
         params,
@@ -91,6 +110,9 @@ def create_unified_cache_linker(
         extra_config=deepcopy(extra_config),
         forward_stream=forward_stream,
     )
-    linker.load_mode = load_mode
+    if load_mode is not None or not isinstance(linker_cls, type):
+        linker.load_mode = effective_load_mode
     linker.prefetch_policy = prefetch_policy
+    if prefetch_async_lookup is not None or not isinstance(linker_cls, type):
+        linker.prefetch_async_lookup = effective_async_lookup
     return linker

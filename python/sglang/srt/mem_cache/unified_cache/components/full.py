@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -22,6 +23,8 @@ from sglang.srt.mem_cache.kv.plan import TREE_TOKEN
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     UpdatePendingBackupOnNodeSplit,
+    device_kv_slots,
+    unpack_device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import (
@@ -34,7 +37,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         CacheAction,
@@ -47,6 +50,8 @@ if TYPE_CHECKING:
 class FullComponent(TreeComponent):
     component_type = ComponentType.FULL
     family = TREE_TOKEN
+    # A Full host lock is a segment; its boundary moves with the inserted prefix.
+    split_boundary_keys = ("host_uuid",)
 
     def __init__(self, cache, params, slot):
         super().__init__(cache, params, slot)
@@ -146,31 +151,6 @@ class FullComponent(TreeComponent):
             )
         return result
 
-    def redistribute_on_node_split(
-        self, new_parent: UnifiedTreeNode, child: UnifiedTreeNode
-    ):
-        ct = self.component_type
-        new_parent.component_data[ct].lock_ref = child.component_data[ct].lock_ref
-        new_parent.component_data[ct].session_ref = child.component_data[ct].session_ref
-        child_cd = child.component_data[ct]
-        new_parent.component_data[ct].host_lock_ref = child_cd.host_lock_ref
-        # A Full host lock starts as a one-node segment. Splitting that node
-        # extends the segment through the inserted prefix, so its boundary
-        # moves to the prefix's older edge just like the SWA segment boundary.
-        host_uuid = child_cd.metadata.pop("host_uuid", None)
-        if host_uuid is not None:
-            new_parent.component_data[ct].metadata["host_uuid"] = host_uuid
-        assert new_parent.component_data[ct].session_ids is None
-        split_len = len(new_parent.key)
-        if child_cd.value is not None:
-            new_parent.component_data[ct].value = child_cd.value[:split_len].clone()
-            child_cd.value = child_cd.value[split_len:].clone()
-        if child_cd.host_value is not None:
-            new_parent.component_data[ct].host_value = child_cd.host_value[
-                :split_len
-            ].clone()
-            child_cd.host_value = child_cd.host_value[split_len:].clone()
-
     def evict_component(
         self,
         node: UnifiedTreeNode,
@@ -185,7 +165,9 @@ class FullComponent(TreeComponent):
 
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
-            device_frees[self.component_type].append(cd.value)
+            device_frees[self.component_type].append(
+                device_kv_slots(cd.value, self.tree_core.rotation_phase_of(node.id))
+            )
             # Progress toward an eviction request and the ledger move are
             # both in allocator units (see reclaimable_value_len).
             freed = self.reclaimable_value_len(node)
@@ -518,6 +500,10 @@ class FullComponent(TreeComponent):
             storage, sub_pool = self.storage_and_sub_pool()
             num_tokens = len(keys) * self.cache.page_size
             if not storage.units_fit(sub_pool, num_tokens):
+                if not shares_memory(self.cache.token_to_kv_pool_allocator):
+                    shortfall = num_tokens - storage.available_units(sub_pool)
+                    if shortfall > self.cache.evictable_size():
+                        return None
                 self.cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
             slots = storage.take_units(sub_pool, num_tokens)
             if slots is None:
@@ -555,9 +541,9 @@ class FullComponent(TreeComponent):
             pass
         elif isinstance(action, FreeComponentDeviceSlot):
             storage, sub_pool = self.storage_and_sub_pool()
-            for indices in action.indices:
+            for indices, phase in map(unpack_device_kv_slots, action.indices):
                 # tree values are page-aligned copies of a kv row: page-exact segments
-                storage.free_units(sub_pool, indices)
+                storage.free_units(sub_pool, indices, rotation_base=phase)
         else:
             raise AssertionError(
                 f"FullComponent: unhandled ComponentAction {type(action).__name__}"
