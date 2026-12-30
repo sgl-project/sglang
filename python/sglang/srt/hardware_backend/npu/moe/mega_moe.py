@@ -19,6 +19,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_resources,
+    get_spec,
 )
 from sglang.srt.utils.device import is_npu
 
@@ -63,8 +64,6 @@ def _mega_moe_ops():
 
 
 def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dtype):
-    # Validate every call against the provider's one-buffer-per-group contract.
-    buffers = get_buffer(_BUFFER_NAME, dict)
     geometry = dict(
         num_experts=config.num_experts,
         num_max_tokens_per_rank=capacity,
@@ -75,23 +74,83 @@ def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dt
         dispatch_quant_mode=quant_mode,
         dispatch_quant_out_dtype=quant_dtype,
     )
-    entry = buffers.get(group)
-    if entry is None:
-        _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
-        # The CANN provider looks up an initialized HCCL communicator.
-        backend = group._get_backend(device)
-        rank = torch.distributed.get_rank(group)
-        if not backend.get_hccl_comm_name(rank, init_comm=True):
-            raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(group, **geometry)
-        buffers[group] = (geometry, buffer)
-    else:
+    return _get_mega_moe_buffer(device, group, geometry)
+
+
+def deepgemm_workspace_capacity(capacity: int, decode_capacity: int) -> int:
+    """Tile large prefills without splitting a captured graph across host barriers."""
+    from sglang.srt.hardware_backend.npu.moe.deepgemm import LOW_LATENCY_MAX_ROWS
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.runtime_context import get_exec, get_schedule
+
+    tile_rows = LOW_LATENCY_MAX_ROWS
+    if (get_schedule().chunked_prefill_size or 0) < 2 * tile_rows:
+        return capacity
+    prefill = get_exec().graph.cuda_graph_config.prefill
+    if prefill.backend == Backend.BREAKABLE:
+        tile_rows = max(tile_rows, max(prefill.bs or [prefill.max_bs or 0]))
+    return min(capacity, max(tile_rows, decode_capacity))
+
+
+def _prepare_deepgemm_workspace(provider, device, is_draft):
+    provider.pack_shared_weights()
+    return _get_mega_moe_buffer(
+        device, provider.group, provider.geometry, provider=provider, is_draft=is_draft
+    )
+
+
+def _draft_workspace_base(target, draft):
+    # DSPARK runs draft and verify in sequence. Each needs its own route views.
+    if target is None or get_spec().speculative_algorithm != "DSPARK":
+        return None
+    layout, base = target
+    # Narrower projections can require more ring blocks. Only shrink routing
+    # dimensions within a fixed projection layout.
+    if (
+        draft["hidden"] == layout["hidden"]
+        and draft["intermediate_hidden"] == layout["intermediate_hidden"]
+        and draft["num_shared_experts"] == layout["num_shared_experts"]
+        and draft["num_experts"] <= layout["num_experts"]
+        and draft["num_topk"] <= layout["num_topk"]
+        and draft["num_max_tokens_per_rank"] <= layout["num_max_tokens_per_rank"]
+    ):
+        return base
+    return None
+
+
+def _get_mega_moe_buffer(device, group, geometry, *, provider=None, is_draft=False):
+    """Register each EP workspace once and validate its layout on reuse."""
+    key = group if provider is None else provider.buffer_key(is_draft)
+    buffers = get_buffer(_BUFFER_NAME, dict)
+    entry = buffers.get(key)
+    if entry is not None:
         registered_geometry, buffer = entry
         if geometry != registered_geometry:
             raise ValueError(
                 "MegaMoE layers sharing an EP group require identical symmetric "
                 f"buffer parameters. Registered {registered_geometry}, got {geometry}."
             )
+        return buffer
+
+    if provider is None:
+        _, allocate = _mega_moe_ops()
+    else:
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError(
+                "Warm up DeepGEMM before graph capture to register its EP workspace"
+            )
+        allocate = provider.ops.SymmBuffer
+
+    backend = group._get_backend(device)
+    rank = torch.distributed.get_rank(group)
+    if not backend.get_hccl_comm_name(rank, init_comm=True):
+        raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
+    if provider is not None and is_draft:
+        base = _draft_workspace_base(buffers.get(provider.buffer_key(False)), geometry)
+        buffer = allocate(group, base=base, **geometry)
+    else:
+        buffer = allocate(group, **geometry)
+    buffers[key] = (geometry, buffer)
     return buffer
 
 
@@ -176,7 +235,7 @@ def configure_arch35_prefill_capacity(
 
 
 def prepare_arch35_workspace(model, device) -> None:
-    """Allocate the resident W4A4 EP buffer before profiling free HBM."""
+    """Allocate resident MegaMoE weights and EP buffers before profiling free HBM."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
         get_moe_a2a_backend,
@@ -205,10 +264,17 @@ def prepare_arch35_workspace(model, device) -> None:
     for layer in model.modules():
         dispatcher = getattr(layer, "dispatcher", None)
         if (
-            isinstance(dispatcher, AscendOpsDispatcher)
-            and dispatcher.ep_group is group
-            and isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod)
+            not isinstance(dispatcher, AscendOpsDispatcher)
+            or dispatcher.ep_group is not group
         ):
+            continue
+        if dispatcher.fused_experts is not None:
+            # The EP buffer is shared, but each layer packs its own shared FFN.
+            _prepare_deepgemm_workspace(
+                dispatcher.fused_experts, torch.device(device), is_draft=False
+            )
+            continue
+        if isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod):
             fp4 = _get_float4_e2m1fn_x2_dtype()
             if type(fp4) is not int:
                 raise RuntimeError("MegaMoE MXFP4 requires the torch_npu FP4 enum")
@@ -653,6 +719,12 @@ def _prepare_inputs_fast(
 def run_mega_moe(
     x: torch.Tensor, config: MoeRunnerConfig, state: _MegaMoEState
 ) -> torch.Tensor:
+    if state.deepgemm is not None:
+        buffer = _prepare_deepgemm_workspace(
+            state.deepgemm, x.device, config.layer.is_draft
+        )
+        return state.deepgemm.run(x, buffer, state, state.max_rows)
+
     mega_moe, _ = _mega_moe_ops()
 
     from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (

@@ -1164,10 +1164,16 @@ class ExecMoe(msgspec.Struct):
     moe_ascend_ops_config: A[
         Optional[str],
         (
-            "Configuration for the ascend_ops MoE backend used by the main "
-            "model and/or speculative draft as a JSON object, "
-            'for example {"prefill":"alltoallv","decode":"fused_op"}. '
-            "Either phase can select fused_op to use MegaMoE."
+            "JSON configuration for the 'ascend_ops' MoE backend on Ascend NPUs. "
+            "Applies to the main model, the speculative draft model, or both. "
+            "Prefill defaults to 'alltoallv' and decode to 'low_latency'. "
+            "Set 'prefill', 'decode', or both to 'fused_op' to enable MegaMoE "
+            "with the default provider (CANN). "
+            "DeepGEMM-Ascend requires 'fused_op' for both phases because "
+            "they share packed expert weights. Use '"
+            '{"prefill": "fused_op", "decode": "fused_op", '
+            '"fused_op_provider": "deepgemm"}'
+            "'."
         ),
     ] = None
     elastic_ep_backend: A[

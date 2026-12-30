@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum, IntEnum
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -165,6 +165,8 @@ class AscendOpsConfig:
     - ``decode``: ``low_latency`` (EP MC2 dispatch_v2 -> gmm -> activation ->
       gmm -> combine_v2).
     - Either phase can select ``fused_op`` (MegaMoE dispatch, FFN and combine).
+    - ``fused_op_provider``: defaults to ``cann``. Choose ``deepgemm`` with
+      ``fused_op`` in both phases to share packed weights and fuse the shared FFN.
     - ``ll_dispatch_alg`` / ``ll_combine_alg``: the ``comm_alg`` handed to the
       MC2 dispatch/combine ops of the ``low_latency`` path. The defaults are the
       ones recommended by the operator owners (full-mesh dispatch, default
@@ -173,11 +175,13 @@ class AscendOpsConfig:
 
     PREFILL_CHOICES = ("allgather", "alltoallv", "fused_op")
     DECODE_CHOICES = ("low_latency", "fused_op")
+    FUSED_OP_PROVIDERS = ("cann", "deepgemm")
 
     prefill: str = "alltoallv"
     decode: str = "low_latency"
     ll_dispatch_alg: str = "fullmesh_v1"
     ll_combine_alg: str = ""
+    fused_op_provider: str = "cann"
 
     def __post_init__(self) -> None:
         if self.prefill not in self.PREFILL_CHOICES:
@@ -189,6 +193,19 @@ class AscendOpsConfig:
             raise ValueError(
                 f"invalid moe-ascend-ops-config decode mode {self.decode!r}; "
                 f"expected one of {self.DECODE_CHOICES}"
+            )
+        if self.fused_op_provider not in self.FUSED_OP_PROVIDERS:
+            raise ValueError(
+                f"Invalid fused_op_provider {self.fused_op_provider!r}. "
+                f"Expected one of {self.FUSED_OP_PROVIDERS}"
+            )
+        if self.fused_op_provider == "deepgemm" and (
+            self.prefill != "fused_op" or self.decode != "fused_op"
+        ):
+            raise ValueError(
+                "DeepGEMM requires fused_op for both prefill and decode "
+                f"because they share packed weights. Got prefill={self.prefill!r}, "
+                f"decode={self.decode!r}"
             )
 
     @property
@@ -212,24 +229,14 @@ class AscendOpsConfig:
             raise ValueError(
                 f"moe-ascend-ops-config must be a JSON object, got {type(data).__name__}"
             )
-        unknown = set(data) - {
-            "prefill",
-            "decode",
-            "ll_dispatch_alg",
-            "ll_combine_alg",
-        }
+        allowed = {field.name for field in fields(cls)}
+        unknown = data.keys() - allowed
         if unknown:
             raise ValueError(
                 f"moe-ascend-ops-config has unknown keys {sorted(unknown)}; "
-                "only 'prefill', 'decode', 'll_dispatch_alg' and "
-                "'ll_combine_alg' are supported"
+                f"expected one of {sorted(allowed)}"
             )
-        return cls(
-            prefill=data.get("prefill", cls.prefill),
-            decode=data.get("decode", cls.decode),
-            ll_dispatch_alg=data.get("ll_dispatch_alg", cls.ll_dispatch_alg),
-            ll_combine_alg=data.get("ll_combine_alg", cls.ll_combine_alg),
-        )
+        return cls(**data)
 
 
 class _MoeRunnerBackendPredicates:

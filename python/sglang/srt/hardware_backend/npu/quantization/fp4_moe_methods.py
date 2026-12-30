@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 # MXFP4 group size, fixed at 32 by the msmodelslim export format.
 MXFP4_BLOCK_SIZE = 32
 
+# DeepGEMM Combine uses a uint32 mask for routed and shared inputs.
+_DEEPGEMM_COMBINE_MASK_BITS = 32
+
 
 def _wrap_mxfp4_scale_weight_loader(weight_loader):
     def load_scale(param, loaded_weight, *args, **kwargs):
@@ -130,6 +133,8 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config):
         from sglang.srt.layers.moe.utils import (
             MoeRunnerBackend,
+            get_moe_a2a_backend,
+            get_moe_ascend_ops_config,
             get_moe_runner_backend,
         )
 
@@ -141,6 +146,21 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
                 f"NPU W4A8 MXFP4 requires the Ascend MoE runner, got {backend.value}"
             )
 
+        if (
+            get_moe_a2a_backend().is_ascend_ops()
+            and get_moe_ascend_ops_config().fused_op_provider == "deepgemm"
+        ):
+            from inspect import signature
+
+            from deep_gemm.mega import inference
+
+            # Post-scaling needs one extra bit for the shared FFN. At Top-32
+            # all bits are taken, so scale in Top-K as on older providers.
+            params = signature(inference.fp8_fp4_mega_moe).parameters
+            self.fuse_routed_scaling_factor_in_topk = (
+                "shared_routed_post_scale" not in params
+                or moe_runner_config.top_k == _DEEPGEMM_COMBINE_MASK_BITS
+            )
         self.runner = create_ascend_moe_runner(
             layer,
             moe_runner_config,
@@ -150,6 +170,9 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+        from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
+            AscendOpsDispatcher,
+        )
 
         if layer.w13_weight_scale_inv.data.max() == 0:
             raise RuntimeError(
@@ -164,6 +187,16 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
                 "not match w2_weight_scale_inv."
             )
 
+        dispatcher = getattr(layer, "dispatcher", None)
+        if (
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.fused_experts is not None
+        ):
+            # DeepGEMM interleaves gate/up weights and scales from checkpoint
+            # order and performs its own NZ conversion.
+            dispatcher.fused_experts.pack_routed_weights(layer)
+            return
+
         nz_format = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
         process_npu_fp4_expert_weights(layer, npu_format=nz_format)
         layer.w13_weight_scale_inv = torch.nn.Parameter(
@@ -173,10 +206,8 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
             layer.w2_weight_scale_inv.data, requires_grad=False
         )
 
-        if hasattr(layer, "dispatcher"):
-            layer.dispatcher.set_quant_config(
-                dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG)
-            )
+        if dispatcher is not None:
+            dispatcher.set_quant_config(dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG))
 
     def apply(self, layer: torch.nn.Module, dispatch_output: "DispatchOutput"):
         if self.runner is None:
