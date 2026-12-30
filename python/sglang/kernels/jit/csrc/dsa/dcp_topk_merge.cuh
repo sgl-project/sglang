@@ -302,9 +302,20 @@ SGL_DEVICE int local_len(int L, int q) {
   return max((L - q + kNumRanks - 1) / kNumRanks, 0);
 }
 
+struct MulticastPush {
+  template <int kNumRanks, int kCandK>
+  SGL_DEVICE static void push(const Params& p, int64_t base, const uint64_t* stage) {
+    constexpr int kThreads = 32 * kNumRanks;
+    const int tid = threadIdx.x;
+    uint64_t* const dst = p.multicast_ptr + base + static_cast<int64_t>(p.dcp_rank) * kCandK;
+    for (int e = tid; e < kCandK; e += kThreads)
+      device::ptx::multimem_store_relaxed(dst + e, stage[e]);
+  }
+};
+
 // Buffer layout (uint64_t entries): [2 parities][max_rows][kNumRanks * kCandK + kTopK],
 // the candidate block of every rank, then this rank's full local top-k.
-template <int kNumRanks, int kTopK, int kCandK>
+template <int kNumRanks, int kTopK, int kCandK, typename Push>
 __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
     merge_kernel(const __grid_constant__ Params p) {
   static_assert(
@@ -339,15 +350,13 @@ __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
   // ---- push the best kCandK to every rank; keep the full top-k tagged for peers' fallback reads ----
   bool sel[kPerThread];
   select_at_least(own, select_kth(visit_keys(own), min(n_own, kCandK), s), sel);
-  uint64_t* const dst = p.multicast_ptr + base + static_cast<int64_t>(p.dcp_rank) * kCandK;
   compact<kCandK, kThreads>(
       sel,
       [&](int e, int i) { stage[e] = pack_entry(v[i].x, v[i].y, tag); },
       [&](int e) { stage[e] = pack_entry(0, -1, tag); },
       s);
   __syncthreads();
-  for (int e = tid; e < kCandK; e += kThreads)
-    device::ptx::multimem_store_relaxed(dst + e, stage[e]);
+  Push::template push<kNumRanks, kCandK>(p, base, stage);
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i)
     device::ptx::store_relaxed_sys(p.buffer + full_off + tid + i * kThreads, pack_entry(v[i].x, v[i].y, tag));
@@ -411,9 +420,9 @@ __global__ void __launch_bounds__(32 * kNumRanks, kNumRanks == 8 ? 3 : 1)
 
 }  // namespace dcp_topk_merge
 
-template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK>
+template <int64_t kNumRanks, int64_t kTopK, int64_t kCandK, typename Push = dcp_topk_merge::MulticastPush>
 struct DcpTopKMergeKernel {
-  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK>;
+  static constexpr auto kernel = dcp_topk_merge::merge_kernel<kNumRanks, kTopK, kCandK, Push>;
 
   /// \brief Merges one batch of decode rows; dcp_topk_merge.py holds the contract.
   static void

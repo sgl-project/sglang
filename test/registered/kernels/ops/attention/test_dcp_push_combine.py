@@ -72,7 +72,7 @@ def _setup() -> ps.GroupCoordinator:
     return coord
 
 
-def _reference(coord, v, lse):
+def _reference(coord, v, lse, base_e=True):
     n, rank = coord.world_size, coord.rank_in_group
     hpr = v.shape[1] // n
     all_v = [torch.empty_like(v) for _ in range(n)]
@@ -81,7 +81,11 @@ def _reference(coord, v, lse):
     dist.all_gather(all_lse, lse, group=coord.device_group)
     recv_v = torch.stack([x[:, rank * hpr : (rank + 1) * hpr] for x in all_v])
     recv_lse = torch.stack([x[:, rank * hpr : (rank + 1) * hpr] for x in all_lse])
-    out, _ = dcp_lse_combine_triton(recv_v.contiguous(), recv_lse.contiguous())
+    out, _ = dcp_lse_combine_triton(
+        recv_v.contiguous(),
+        recv_lse.contiguous(),
+        is_lse_base_on_e=base_e,
+    )
     return out.reshape(v.shape[0], -1)
 
 
@@ -138,6 +142,34 @@ def test_cuda_graph_replay():
         v.copy_(torch.randn(v.shape, device="cuda", generator=g).to(torch.bfloat16))
         graph.replay()
         torch.testing.assert_close(out, _reference(coord, v, lse), rtol=2e-2, atol=2e-2)
+
+
+def test_graph_with_changing_batches_and_both_lse_bases():
+    coord = _setup()
+    n, rank = coord.world_size, coord.rank_in_group
+    generator = torch.Generator(device="cuda").manual_seed(211 + rank)
+    for base_e in (True, False):
+        cases = []
+        for batch in (7, 64, 1, 384):
+            v = torch.randn(
+                (batch, H, pc.HEAD_DIM), device="cuda", generator=generator
+            ).bfloat16()
+            lse = torch.randn((batch, H), device="cuda", generator=generator)
+            pc.dcp_push_combine(n, v, lse, is_lse_base_on_e=base_e)
+            cases.append((v, lse))
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = [
+                pc.dcp_push_combine(n, v, lse, is_lse_base_on_e=base_e)
+                for v, lse in cases
+            ]
+        for _ in range(3):
+            graph.replay()
+            for (v, lse), out in zip(cases, outputs):
+                torch.testing.assert_close(
+                    out, _reference(coord, v, lse, base_e), rtol=2e-2, atol=2e-2
+                )
 
 
 if __name__ == "__main__":

@@ -76,6 +76,25 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+# SAIL implements these operators through the CUDA interface. Keep their
+# targets lazy so inventory queries do not load the vendor backends.
+for _module, _name, _backend in (
+    ("indexer", "fused_q_rope_quant", KernelBackend.JIT),
+    ("indexer", "fused_k_norm_rope_store_mxfp4", KernelBackend.JIT),
+    ("mqa_logits", "mqa_logits", KernelBackend.DEEPGEMM),
+    ("mqa_logits", "paged_mqa_logits", KernelBackend.DEEPGEMM),
+    ("topk", "topk_prefill_bf16", KernelBackend.JIT),
+    ("topk", "topk_transform_ragged_bf16", KernelBackend.AOT),
+    ("topk", "topk_transform_paged_slots", KernelBackend.AOT),
+):
+    register_op(
+        f"attention.sail_dsa_{_name}",
+        _backend,
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        target=f"sglang.kernels.ops.attention.dsa.sail.{_module}:{_name}",
+    )
+del _module, _name, _backend
+
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)

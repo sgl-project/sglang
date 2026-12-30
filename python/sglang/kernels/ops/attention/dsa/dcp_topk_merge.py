@@ -55,7 +55,7 @@ def dcp_topk_merge(
     -1), this rank's local top-k. ``global_lens``: [rows] int32 visible keys of
     each row. ``page_table``: [>= rows, pages] int32 widened page ids, row i
     for row i. ``buffer``: the int64 symmetric buffer
-    (``dcp_topk_merge_buffer_numel``), ``multicast_ptr`` its multicast address,
+    (``dcp_topk_merge_buffer_numel``), ``multicast_ptr`` its multicast address or zero for peer writes,
     ``peer_ptrs``: [num_ranks] int64 its address on every rank. ``counters``:
     [max_rows] int64 calls per row slot, zero-initialized together with the
     buffer on every rank. ``union_scratch``: [max_rows, num_ranks * topk] int64
@@ -65,7 +65,14 @@ def dcp_topk_merge(
     certificate failed.
     """
     num_ranks = peer_ptrs.shape[0]
-    module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k)
+    if multicast_ptr == 0:
+        from sglang.kernels.ops.attention.dsa.sail.indexer import (
+            dcp_topk_peer_merge_module,
+        )
+
+        module = dcp_topk_peer_merge_module(num_ranks, candidates.shape[1], cand_k)
+    else:
+        module = _jit_dcp_topk_merge_module(num_ranks, candidates.shape[1], cand_k)
     module.dcp_topk_merge(
         candidates,
         buffer,

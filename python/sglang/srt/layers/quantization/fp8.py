@@ -586,6 +586,13 @@ class Fp8Config(QuantizationConfig):
 
                 return Mxfp8CuteDslMoEMethod(self)
 
+            if _is_sail and self.is_fp4_experts and get_moe_a2a_backend().is_megamoe():
+                from sglang.srt.hardware_backend.sail.quantization.mixed_fp8 import (
+                    SailFp8MoEMethod,
+                )
+
+                return SailFp8MoEMethod(self)
+
             fp8_method = Fp8MoEMethod(self)
 
             if self.is_fp4_experts and self.dequant_fp4_to_fp8:

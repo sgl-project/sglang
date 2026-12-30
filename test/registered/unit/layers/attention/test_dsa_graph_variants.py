@@ -5,6 +5,7 @@ from unittest.mock import patch
 import torch
 
 import sglang.srt.configs.model_config  # noqa: F401 - bind real is_hip before patching
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import graph_variants
 
 # Import before any is_hip patch so dcp.comm captures the real platform flag.
@@ -123,6 +124,7 @@ class TestDsaGraphVariants(CustomTestCase):
                     backend=backend,
                 ),
                 patch("sglang.srt.utils.is_hip", return_value=hip),
+                patch("sglang.srt.utils.is_sail", return_value=False),
                 patch.object(dcp_layout, "dsa_shards_index_k", return_value=sharded),
             ):
                 result = graph_variants.create_attention_graph_variants(
@@ -136,6 +138,44 @@ class TestDsaGraphVariants(CustomTestCase):
                     )
                 else:
                     self.assertIsNone(result)
+
+    def test_sail_dsa_graph_variants(self):
+        """SAIL shares the decode capture gates and excludes its BF16 indexer."""
+        for mode, backend, sharded, kpool, bf16, expected in (
+            (ForwardMode.DECODE, Backend.FULL, False, 1, False, True),
+            (ForwardMode.IDLE, Backend.FULL, False, 1, False, True),
+            (ForwardMode.EXTEND, Backend.FULL, False, 1, False, False),
+            (ForwardMode.TARGET_VERIFY, Backend.FULL, False, 1, False, False),
+            (ForwardMode.DECODE, Backend.BREAKABLE, False, 1, False, False),
+            (ForwardMode.DECODE, Backend.FULL, True, 1, False, False),
+            (ForwardMode.DECODE, Backend.FULL, False, 2, False, False),
+            (ForwardMode.DECODE, Backend.FULL, False, 1, True, False),
+        ):
+            hf_config = SimpleNamespace(
+                architectures=["DeepseekV32ForCausalLM"],
+                index_topk=2048,
+                index_kpool=kpool,
+            )
+            with (
+                self.subTest(
+                    mode=mode, backend=backend, sharded=sharded, kpool=kpool, bf16=bf16
+                ),
+                patch("sglang.srt.utils.is_hip", return_value=False),
+                patch("sglang.srt.utils.is_sail", return_value=True),
+                patch.object(dcp_layout, "dsa_shards_index_k", return_value=sharded),
+                envs.SGLANG_SAIL_BF16_INDEXER.override(bf16),
+            ):
+                result = graph_variants.create_attention_graph_variants(
+                    hf_config,
+                    capture_forward_mode=mode,
+                    decode_graph_backend=backend,
+                )
+                self.assertEqual(
+                    result,
+                    graph_variants.DsaGraphVariants(index_topk=2048)
+                    if expected
+                    else None,
+                )
 
 
 if __name__ == "__main__":

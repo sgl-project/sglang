@@ -18,7 +18,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
 )
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -180,4 +180,8 @@ class Fp4Indexer(Indexer):
 
 
 def dsa_indexer_cls() -> Type[Indexer]:
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention.dsa_indexer import SailIndexer
+
+        return SailIndexer
     return Fp4Indexer if get_exec().kernel.enable_fp4_indexer else Indexer

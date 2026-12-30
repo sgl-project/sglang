@@ -526,6 +526,14 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 return o, lse
             return o
 
+    def _trim_extend_query(self, q, forward_batch):
+        """Let platforms trim fixed-Q padding using real metadata; preserve the layout by default."""
+        return q, forward_batch.batch_size
+
+    def _restore_extend_output(self, output, num_total_tokens):
+        """Preserve the native output layout unless a platform trimmed the query."""
+        return output
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -547,7 +555,12 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                         layer, KVWriteLoc.for_batch(forward_batch), k, v
                     )
 
-            bs = forward_batch.batch_size
+            num_total_tokens = q.shape[0]
+            q, bs = self._trim_extend_query(q, forward_batch)
+            if bs == 0 and num_total_tokens:
+                return q.new_zeros(
+                    (num_total_tokens, layer.tp_q_head_num * layer.v_head_dim)
+                )
             k_cache = self.kv_layers.read(layer.layer_id).key()
 
             if forward_batch.forward_mode.is_draft_extend_v2():
@@ -562,6 +575,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 cache_seqlens = (
                     forward_batch.seq_lens.to(torch.int32) + self.num_draft_tokens
                 )
+            if bs != forward_batch.batch_size:
+                cache_seqlens = cache_seqlens[:bs]
             if self.is_fp8_kvcache:
                 if layer.k_scale is not None:
                     q_scale = layer.k_scale
@@ -607,7 +622,8 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                     softmax_scale=layer.scaling,
                     causal=True,
                 )
-            return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+            output = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+            return self._restore_extend_output(output, num_total_tokens)
 
 
 class FlashMLAMultiStepDraftBackend:

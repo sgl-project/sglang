@@ -212,7 +212,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             seq_lens_topk = ke_offset
         else:
             seq_lens_topk = self.get_seqlens_expanded()
-        return self.topk_backend.topk_transform(
+        return self._topk_transform(
             logits=logits,
             lengths=seq_lens_topk,
             topk=topk,
@@ -224,3 +224,6 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             batch_idx_list=batch_idx_list,
             force_unfused_topk=self.force_unfused_topk,
         )
+
+    def _topk_transform(self, **kwargs) -> torch.Tensor:
+        return self.topk_backend.topk_transform(**kwargs)

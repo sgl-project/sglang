@@ -19,7 +19,7 @@ from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
     selector_walk_triton,
 )
-from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
+from sglang.srt.arg_groups.choices import dflash_mla_only_draft_backends
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
@@ -71,7 +71,12 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    get_spec,
+    process_model_config,
+)
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
@@ -623,20 +628,23 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             draft_attention_backend = resolve_draft_worker_attention_backend(
                 algo_label="DFLASH" if is_dflash else None
             )
-            # triton and ascend honor the per-layer window (ascend via the FIA
-            # band in forward_mtp); the other MLA backends ignore it.
+            # SAIL FlashMLA also honors the per-layer window for causal drafts.
+            mla_backends = dflash_mla_only_draft_backends(
+                is_sail=get_platform().is_sail
+            )
             if sliding_window_size > -1 and draft_attention_backend not in (
                 "triton",
                 "ascend",
-                *DFLASH_MLA_ONLY_DRAFT_BACKENDS,
+                *mla_backends,
             ):
                 raise ValueError(
                     "DFLASH mla sliding_attention layers require "
-                    "--speculative-draft-attention-backend triton, ascend, "
-                    f"trtllm_mla or cutedsl_mla, got {draft_attention_backend!r}."
+                    "--speculative-draft-attention-backend triton, ascend or one of "
+                    f"{mla_backends}, got {draft_attention_backend!r}."
                 )
             if attn_type != AttentionType.DECODER and (
                 draft_attention_backend == "trtllm_mla"
+                or (get_platform().is_sail and draft_attention_backend == "flashmla")
                 or (
                     sliding_window_size > -1
                     and draft_attention_backend == "cutedsl_mla"
@@ -675,6 +683,10 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             self.fused_qkv_a_proj_with_mqa.weight.weight_loader = (
                 self._load_fused_a_proj_shard
             )
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import configure_dflash_mla
+
+            configure_dflash_mla(self)
 
     def _load_fused_a_proj_shard(
         self,
@@ -705,6 +717,8 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
             self.w_kc, w_kc.transpose(1, 2).contiguous().transpose(1, 2)
         )
         self.w_vc = bind_or_assign(self.w_vc, w_vc.contiguous().transpose(1, 2))
+        if self._dcp_v_weights is not None:
+            self._prepare_dcp_v_weights(get_parallel().dcp_group)
 
     def forward(
         self,

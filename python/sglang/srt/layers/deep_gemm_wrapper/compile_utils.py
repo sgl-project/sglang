@@ -734,8 +734,14 @@ def pp_parallel_deep_gemm_warmup(runner) -> None:
     # (the decode runner's max_bs is too small for n_sms*block_m).
     dummy_buffers = runner._alloc_dummy_decode_buffers(max(batch_sizes))
 
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import pp_warmup_stream
+
     t0 = time.perf_counter()
-    with torch.inference_mode():
+    with (
+        torch.inference_mode(),
+        pp_warmup_stream(model_runner.forward_stream) if _is_sail else nullcontext(),
+    ):
         for bs in batch_sizes:
             if run_decode:
                 runner._dummy_run(

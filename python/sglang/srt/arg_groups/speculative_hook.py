@@ -7,8 +7,8 @@ from functools import cache
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from sglang.srt.arg_groups.choices import (
-    DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
+    dflash_mla_only_draft_backends,
 )
 from sglang.srt.arg_groups.mega_moe_hook import (
     a2a_max_running_requests_for_budget,
@@ -1398,7 +1398,9 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
             return current_platform.supports_speculative_draft_attention_backend(
                 "DFLASH", backend
             )
-        if backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+        if backend == "triton":
+            return backend in supported_draft_backends
+        if backend in dflash_mla_only_draft_backends(is_sail=get_platform().is_sail):
             # trtllm_mla has no bidirectional mask: taken only when named.
             if (
                 backend == "trtllm_mla"

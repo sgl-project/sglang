@@ -144,6 +144,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_observability,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
 )
@@ -610,7 +611,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _register_staging_memory(self, ptr: int, size: int) -> None:
         key = self._new_staging_key()
-        self.transport.register(key, ptr, size, self.kv_args.gpu_id)
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.dsa_storage import (
+                register_staging_memory,
+            )
+
+            register_staging_memory(self, key, ptr, size)
+        else:
+            self.transport.register(key, ptr, size, self.kv_args.gpu_id)
         self._staging_keys[ptr] = key
 
     def _register_draft_staging(
@@ -1118,6 +1126,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _import_peer(self, registration: KVArgsRegisterInfo) -> MooncakePeer:
         layout = registration.layout
         dcp_token_item_lens = self._prepare_dcp_layout(layout)
+        pack_buffer_failure = None
+        if dcp_token_item_lens is not None:
+            if get_platform().is_sail:
+                from sglang.srt.hardware_backend.sail.dsa_storage import (
+                    init_dcp_pack_buffers,
+                )
+
+                pack_buffer_failure = init_dcp_pack_buffers(self, layout.dcp_size)
+            else:
+                self._init_dcp_pack_buffers_once(layout.dcp_size, include_draft=True)
         remote = self.transport.import_buffers(
             registration.desc, registration.export_keys
         )
@@ -1129,7 +1147,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             layout=layout,
             has_elided_kv=0 in layout.kv_item_lens,
             dcp_token_item_lens=dcp_token_item_lens,
-            layout_rejection=None,
+            layout_rejection=pack_buffer_failure,
             state_strides_validated=False,
         )
 
@@ -1137,7 +1155,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Keep the layout verdict on the registration used by each room."""
         kv_mismatch = self._kv_layout_mismatch(peer)
         fully_checked, state_mismatch = self._validate_peer_state_layout(peer)
-        mismatch = kv_mismatch or state_mismatch
+        mismatch = peer.layout_rejection or kv_mismatch or state_mismatch
         self.check_peer_aux_buffer_count(peer.session_id, len(peer.keys.aux))
         return msgspec.structs.replace(
             peer,
@@ -1185,13 +1203,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             num_target = num_entries - num_draft
             dst_item_lens = [layout.kv_item_len] * num_target + [None] * num_draft
 
-        token_item_lens = self.prepare_dcp_token_item_lens(
+        return self.prepare_dcp_token_item_lens(
             dst_item_lens,
             layout.dcp_size,
             draft_rows_collapsed=layout.draft_rows_dcp_collapsed,
         )
-        self._init_dcp_pack_buffers_once(layout.dcp_size, include_draft=True)
-        return token_item_lens
 
     def _kv_layout_mismatch(self, peer: MooncakePeer) -> Optional[str]:
         """Reject a decode peer whose KV page stride differs from ours.
@@ -1926,7 +1942,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         value_bytes, scale_bytes = self.kv_args.dsa_index_k_token_bytes
         if (
             page_bytes != page_size * (value_bytes + scale_bytes)
-            or (page_size * value_bytes) % scale_bytes
+            or (scale_bytes and (page_size * value_bytes) % scale_bytes)
+            or (not scale_bytes and not get_platform().is_sail)
         ):
             raise ValueError(
                 f"DSA index-K page of {page_bytes} bytes does not split into "
@@ -1936,6 +1953,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # NOTE(kpham-sgl): a page holds its tokens' keys, then their scales;
         # each part is addressed in units of its own width.
         for width, offset in ((value_bytes, 0), (scale_bytes, page_size * value_bytes)):
+            # BF16 index-K has only a key region, with no scale region.
+            if width == 0:
+                continue
             units_per_page = page_bytes // width
             src_units = (
                 src_rows // page_size * units_per_page
