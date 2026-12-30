@@ -19,7 +19,7 @@ from typing import NamedTuple, Optional
 
 import torch
 
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 # NOTE(yhyang201): under DCP, Kimi-K3.1 shards the DSA index-K cache by token like
 # the MLA KV instead of replicating it; the indexer merges per-rank top-k exactly.
@@ -38,6 +38,12 @@ def dsa_shards_index_k() -> bool:
 
 def is_mla_dcp_lse_base_on_e(attention_backend: Optional[str]) -> bool:
     if attention_backend == "dsa":
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import dsa_dcp_lse_base_on_e
+
+            return dsa_dcp_lse_base_on_e(
+                get_exec().kernel.dsa_decode_backend, dsa_shards_index_k()
+            )
         # trtllm-gen partials carry a base-2 LSE.
         return dsa_shards_index_k() and get_exec().kernel.dsa_decode_backend != "trtllm"
     return attention_backend in {"flashmla", "cutedsl_mla", "aiter", "fa3"}

@@ -126,6 +126,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
@@ -166,6 +167,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_spec,
     linear_attn_parallel_group,
     linear_attn_tp_size,
@@ -178,6 +180,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_npu,
+    is_sail,
 )
 from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
@@ -2024,6 +2027,14 @@ class Glm5NextForConditionalGeneration(nn.Module):
             return "No shared experts are defined in the config."
         if getattr(text_config, "n_shared_experts", None) != 1:
             return "Shared experts fusion requires exactly one shared expert."
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                shared_experts_fusion_disable_reason,
+            )
+
+            reason = shared_experts_fusion_disable_reason(text_config, quant_config)
+            if reason is not None:
+                return reason
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             first_sparse_layer = getattr(text_config, "first_k_dense_replace", 0)
             for layer_id in range(first_sparse_layer, text_config.num_hidden_layers):
@@ -2513,6 +2524,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     is_expert_weight = True
                     name = name.replace(weight_name, param_name)
                     name = maybe_map_fp8_block_scale_name(name)
+                    if get_platform().is_sail and get_moe_a2a_backend().is_megamoe():
+                        name = resolve_expert_param_name(name, params_dict) or name
                     if name not in params_dict:
                         continue
                     param = params_dict[name]

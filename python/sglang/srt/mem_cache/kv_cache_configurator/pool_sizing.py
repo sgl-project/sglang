@@ -83,6 +83,7 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
 )
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    get_dsa_index_bytes_per_token,
     get_minimax_sparse_index_dtype,
 )
 from sglang.srt.mem_cache.page_interleave import compute_page_shard_scratch_bytes
@@ -850,13 +851,16 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         the runner's by default; a draft with its own dtype passes that."""
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
         pool_cls = _get_dsa_pool_cls()
+        index_kpool = get_dsa_index_kpool(kvc.model_config.hf_config)
         indexer_size_per_token = ceil_div(
-            pool_cls.index_bytes_per_token_for(
+            get_dsa_index_bytes_per_token(
+                pool_cls,
                 index_head_dim,
                 get_exec().kernel.enable_fp4_indexer
                 or get_exec().kernel.enable_dsa_fp4_indexer,
+                index_kpool,
             ),
-            get_dsa_index_kpool(kvc.model_config.hf_config),
+            index_kpool,
         )
         element_size = torch._utils._element_size(
             pool_cls.index_k_with_scale_buffer_dtype
@@ -1093,11 +1097,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             if is_deepseek_dsa(model_config.hf_config):
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
                 pool_cls = _get_dsa_pool_cls()
+                index_kpool = get_dsa_index_kpool(model_config.hf_config)
                 index_elements = ceil_div(
-                    pool_cls.index_bytes_per_token_for(
-                        index_head_dim, get_exec().kernel.enable_fp4_indexer
+                    get_dsa_index_bytes_per_token(
+                        pool_cls,
+                        index_head_dim,
+                        get_exec().kernel.enable_fp4_indexer,
+                        index_kpool,
                     ),
-                    get_dsa_index_kpool(model_config.hf_config),
+                    index_kpool,
                 )
                 self._full_per_token += index_elements * torch._utils._element_size(
                     pool_cls.index_k_with_scale_buffer_dtype
@@ -1194,11 +1202,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 if is_deepseek_dsa(draft_mc.hf_config):
                     index_head_dim = get_dsa_index_head_dim(draft_mc.hf_config)
                     pool_cls = _get_dsa_pool_cls()
+                    index_kpool = get_dsa_index_kpool(draft_mc.hf_config)
                     index_el = ceil_div(
-                        pool_cls.index_bytes_per_token_for(
-                            index_head_dim, get_exec().kernel.enable_fp4_indexer
+                        get_dsa_index_bytes_per_token(
+                            pool_cls,
+                            index_head_dim,
+                            get_exec().kernel.enable_fp4_indexer,
+                            index_kpool,
                         ),
-                        get_dsa_index_kpool(draft_mc.hf_config),
+                        index_kpool,
                     )
                     runner_full_per_token += index_el * torch._utils._element_size(
                         pool_cls.index_k_with_scale_buffer_dtype

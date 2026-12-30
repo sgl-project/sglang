@@ -69,6 +69,83 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
         super().tearDown()
 
+    def test_mma_type_follows_layer_w4a4_mode(self):
+        experts = SimpleNamespace(
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+            w13_weight=torch.empty(0, dtype=torch.uint8),
+        )
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xfp4")
+        experts._mega_moe_w4a4 = True
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "mxf4xmxf4")
+
+    def test_mma_type_ignores_platform_specific_override(self):
+        experts = SimpleNamespace(
+            _mega_moe_nvfp4=False,
+            _mega_moe_w4a4=False,
+            _mega_moe_mma_type="mxf4xmxf4",
+            w13_weight=torch.empty(0, dtype=torch.uint8),
+        )
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xfp4")
+        experts._mega_moe_mma_type = "fp8xmxfp4"
+        self.assertEqual(mega_moe._mega_moe_mma_type(experts), "fp8xfp4")
+
+    def test_target_num_sms_preserves_outer_budget(self):
+        for current, maximum, expected in ((131, 130, 130), (129, 130, 128)):
+            with self.subTest(current=current, maximum=maximum):
+                self.max_num_sms.return_value = maximum
+                self.assertEqual(mega_moe._mega_moe_target_num_sms(current), expected)
+        self.max_num_sms.return_value = None
+        self.assertEqual(mega_moe._mega_moe_target_num_sms(131), 131)
+
+    def test_buffer_collection_keeps_generic_allocation_entry(self):
+        buffer = object()
+        allocator = SimpleNamespace(
+            allocate_mega_moe_buffer=MagicMock(return_value=buffer)
+        )
+        empty_allocator = SimpleNamespace(
+            allocate_mega_moe_buffer=MagicMock(return_value=None)
+        )
+        model = SimpleNamespace(modules=lambda: (allocator, empty_allocator, allocator))
+        self.assertEqual(
+            mega_moe._collect_mega_moe_buffers(model), {id(buffer): buffer}
+        )
+        self.assertEqual(allocator.allocate_mega_moe_buffer.call_count, 2)
+        empty_allocator.allocate_mega_moe_buffer.assert_called_once_with()
+
+    def test_shape_check_uses_pinned_fp8_fp4_alignment(self):
+        # Packed SF groups need 128 elements, not a 16-byte token SF row.
+        mega_moe.check_mega_moe_shapes(2048, 768, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(5120, 2304, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp4")
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 128"):
+            mega_moe.check_mega_moe_shapes(2048, 736, "fp8xfp4")
+        with self.assertRaisesRegex(ValueError, "hidden_size.*multiple of 512"):
+            mega_moe.check_mega_moe_shapes(2016, 768, "fp8xfp4")
+        with self.assertRaisesRegex(ValueError, "hidden_size.*multiple of 512"):
+            mega_moe.check_mega_moe_shapes(256, 128, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(4096, 1536, "fp8xfp4")
+        mega_moe.check_mega_moe_shapes(4096, 1024, "mxf4xmxf4")
+        # 768 is a multiple of 256, so the NVFP4 (g16) rule accepts it.
+        mega_moe.check_mega_moe_shapes(2048, 768, "nvfp4xnvfp4")
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 256"):
+            mega_moe.check_mega_moe_shapes(2048, 384, "nvfp4xnvfp4")
+
+    def test_shape_check_preserves_relu2_contract(self):
+        mega_moe.check_mega_moe_shapes(512, 256, "fp8xfp8", relu2=True)
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 256"):
+            mega_moe.check_mega_moe_shapes(512, 128, "fp8xfp8", relu2=True)
+
+    def test_shape_check_mxf4_takes_intermediate_multiples_of_128(self):
+        # The MXFP4 intermediate SFs are MN-major like fp8xfp4's, so DeepSeek-V4.1-Flash's
+        # 2304 (not a multiple of 512) is accepted; the input SF rows still need hidden % 512.
+        mega_moe.check_mega_moe_shapes(5120, 2304, "mxf4xmxf4")
+        mega_moe.check_mega_moe_shapes(512, 128, "mxf4xmxf4")
+        with self.assertRaisesRegex(ValueError, "intermediate_size.*multiple of 128"):
+            mega_moe.check_mega_moe_shapes(5120, 2240, "mxf4xmxf4")
+        with self.assertRaisesRegex(ValueError, "hidden_size.*multiple of 512"):
+            mega_moe.check_mega_moe_shapes(4864, 2304, "mxf4xmxf4")
+
     def test_buffer_allocation_failure_restores_sm_budget(self):
         deep_gemm = self.deep_gemm
         deep_gemm.get_symm_buffer_for_mega_moe = MagicMock(
@@ -621,7 +698,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             patch.object(
                 fused_moe_layer_module,
                 "create_moe_dispatcher",
-                return_value=SimpleNamespace(),
+                return_value=SimpleNamespace(
+                    quant_config={}, set_quant_config=MagicMock()
+                ),
             ),
             get_flags().moe.override(
                 runner_backend=MoeRunnerBackend.AUTO,

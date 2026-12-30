@@ -74,7 +74,7 @@ from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
-from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
+from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import dsa_indexer_kpool_cls
 from sglang.srt.layers.attention.dsa.dsa_token_shard import dsa_token_shard_enabled
 from sglang.srt.layers.attention.dsa.utils import (
     maybe_prefetch_next_full_attention_kv,
@@ -1109,6 +1109,14 @@ class DeepseekV2MoE(nn.Module):
                 ):
                     # For compressed-tensors ptpc model, don't need to check the weight_block_size
                     pass
+                elif _is_sail:
+                    from sglang.srt.hardware_backend.sail.dsa_model import (
+                        shared_fp8_block_size,
+                    )
+
+                    self.shared_experts_weight_block_size = shared_fp8_block_size(
+                        self.shared_experts
+                    )
                 else:
                     assert (
                         self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
@@ -2568,10 +2576,9 @@ class DeepseekV2AttentionMLA(
 
             if not self.skip_topk or is_nextn:
                 is_neox_style = not getattr(config, "indexer_rope_interleave", False)
+                use_kpool = get_dsa_index_kpool(config) > 1
                 indexer_cls = (
-                    IndexerKPool
-                    if get_dsa_index_kpool(config) > 1
-                    else dsa_indexer_cls()
+                    dsa_indexer_kpool_cls() if use_kpool else dsa_indexer_cls()
                 )
                 indexer_kwargs = dict(
                     hidden_size=hidden_size,
@@ -2593,13 +2600,13 @@ class DeepseekV2AttentionMLA(
                     alt_stream=alt_stream,
                     config=config,
                 )
-                if indexer_cls is IndexerKPool:
+                if use_kpool:
                     indexer_kwargs["skip_rope"] = skip_rope
                 # Only when set: IndexerKPool takes no gate and so raises instead of dropping it.
                 if enable_flashindexer:
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
-                if is_glm_moe_dsa(config) and indexer_cls is not IndexerKPool:
+                if is_glm_moe_dsa(config) and not use_kpool:
                     # Reuse Kimi-K3's gfx950 and CUDA row thresholds.
                     if _use_aiter_gfx942:
                         self.indexer.tp_split_min_rows = 64

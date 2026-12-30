@@ -69,8 +69,11 @@ FORWARD_ABSORB_CORE_ATTENTION_BACKENDS = [
     "intel_xpu",
 ]
 if _is_sail:
-    # SailFlashMLABackend takes the absorbed q/k split into nope and rope parts.
-    FORWARD_ABSORB_CORE_ATTENTION_BACKENDS.append("flashmla")
+    from sglang.srt.hardware_backend.sail.attention import (
+        mla_absorb_core_attention_backends,
+    )
+
+    FORWARD_ABSORB_CORE_ATTENTION_BACKENDS.extend(mla_absorb_core_attention_backends())
 
 
 def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:

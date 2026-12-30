@@ -333,6 +333,16 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
         )
         return True
 
+    def _sparse_query_layout(self, num_heads: int, use_small_heads: bool):
+        required = 64 if use_small_heads else self.flashmla_sparse_head_padding
+        if num_heads % required == 0:
+            return num_heads, use_small_heads
+        assert use_small_heads or required % num_heads == 0, (
+            f"num_heads {num_heads} cannot be padded to {required}. "
+            f"TP size may be too large for this model."
+        )
+        return required, use_small_heads
+
     def _forward_flashmla_sparse(
         self,
         q_all: torch.Tensor,
@@ -372,9 +382,10 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
 
         # The compact kernel computes 8 or 32 heads out of a Q64 tile.
         active_heads = 8 if num_heads <= 8 else 32
-        required_padding = 64 if use_small_heads else self.flashmla_sparse_head_padding
-        need_padding = num_heads % required_padding != 0
-        target_heads = required_padding if need_padding else num_heads
+        target_heads, use_small_heads = self._sparse_query_layout(
+            num_heads, use_small_heads
+        )
+        need_padding = num_heads != target_heads
 
         if (
             stash is not None
@@ -383,16 +394,11 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
         ):
             q_input = stash[4]
         elif need_padding:
-            assert use_small_heads or required_padding % num_heads == 0, (
-                f"num_heads {num_heads} cannot be padded to {required_padding}. "
-                f"TP size may be too large for this model."
-            )
-
             device = (q_parts[0] if q_parts is not None else q_all).device
             q_padded = self._acquire_sparse_q_pad_buffer(
                 num_tokens,
                 num_heads,
-                required_padding,
+                target_heads,
                 head_dim,
                 q_dtype,
                 device,
@@ -409,10 +415,10 @@ class DeepseekSparseAttnBackendFusedQPadMixin:
 
         sink_input = attn_sink
         if need_padding and attn_sink is not None:
-            key = (attn_sink.data_ptr(), required_padding)
+            key = (attn_sink.data_ptr(), target_heads)
             sink_input = self._sink_pad_cache.get(key)
             if sink_input is None:
-                sink_input = attn_sink.new_zeros(required_padding)
+                sink_input = attn_sink.new_zeros(target_heads)
                 self._sink_pad_cache[key] = sink_input
             sink_input[:num_heads].copy_(attn_sink)
 

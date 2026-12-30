@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Optional, Protocol
 import torch
 
 from sglang.srt.arg_groups.choices import (
-    DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
+    dflash_mla_only_draft_backends,
 )
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -43,13 +43,16 @@ def select_draft_worker_attention_backend(
     algo_label: Optional[str] = None,
     is_xpu: bool,
     is_hip: bool,
+    is_sail: bool = False,
 ) -> str:
     # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
     platform_fallback = "triton" if (is_xpu or is_hip) else "flashinfer"
     selected = draft_backend if draft_backend is not None else fallback_backend
     if selected is None:
         return platform_fallback
-    if algo_label == "DFLASH" and selected in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+    if algo_label == "DFLASH" and selected in dflash_mla_only_draft_backends(
+        is_sail=is_sail
+    ):
         return selected
     if selected not in DRAFT_ATTENTION_BACKEND_CHOICES:
         if algo_label is not None:
@@ -80,12 +83,14 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     prefill_backend = None
     if draft_backend is None:
         prefill_backend, _ = attention_backends()
+    platform = get_platform()
     return select_draft_worker_attention_backend(
         draft_backend=draft_backend,
         fallback_backend=prefill_backend,
         algo_label=algo_label,
-        is_xpu=get_platform().is_xpu,
+        is_xpu=platform.is_xpu,
         is_hip=bool(torch.version.hip),
+        is_sail=platform.is_sail,
     )
 
 

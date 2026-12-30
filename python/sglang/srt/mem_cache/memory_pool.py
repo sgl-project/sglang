@@ -6158,7 +6158,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
-            cache_k_nope_fp8, cache_k_rope_fp8 = quantize_k_cache_separate(
+            quantize = quantize_k_cache_separate
+            if get_platform().is_sail:
+                from sglang.srt.hardware_backend.sail.attention import (
+                    quantize_dsa_k_cache_separate,
+                )
+
+                quantize = quantize_dsa_k_cache_separate
+            cache_k_nope_fp8, cache_k_rope_fp8 = quantize(
                 cache_k_nope, cache_k_rope, scale_ue8m0=self.kv_scale_ue8m0
             )
 
@@ -6537,20 +6544,45 @@ class RequestTailCache(Protocol):
     def qsa_pending_state_entries(self): ...
 
 
+def get_dsa_index_bytes_per_token(
+    pool_cls: type[DSATokenToKVPool],
+    index_head_dim: int,
+    use_fp4_indexer: bool,
+    index_kpool: int,
+) -> int:
+    # Only SAIL needs the pooling factor to choose the index key format.
+    # Platform overrides may implement the original two-argument interface.
+    if get_platform().is_sail:
+        return pool_cls.index_bytes_per_token_for(
+            index_head_dim, use_fp4_indexer, index_kpool=index_kpool
+        )
+    return pool_cls.index_bytes_per_token_for(index_head_dim, use_fp4_indexer)
+
+
 class DSATokenToKVPool(MLATokenToKVPool):
     quant_block_size = 128
     index_k_with_scale_buffer_dtype = torch.uint8
     rope_storage_dtype = torch.bfloat16  # rope is always stored in bf16
     # The fp8 index-K layout; __init__ sets the instance value.
     use_fp4_indexer = False
+    use_bf16_indexer = False
+    index_k_dtype = torch.float8_e4m3fn
     index_k_fp4 = False
     # Subclasses that skip the DSA constructor have no IndexPool ring.
     _indexpool_ring: Optional[Union[IndexPoolRing, RequestTailCache]] = None
 
     @staticmethod
     def index_bytes_per_token_for(
-        index_head_dim: int, use_fp4_indexer: bool = False
+        index_head_dim: int, use_fp4_indexer: bool = False, *, index_kpool: int = 1
     ) -> int:
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention import (
+                indexer_bytes_per_token,
+            )
+
+            return indexer_bytes_per_token(
+                index_head_dim, index_kpool, fp4_requested=use_fp4_indexer
+            )
         if use_fp4_indexer:
             # Packed E2M1 values and four per-32 UE8M0 exponents.
             return index_head_dim // 2 + index_head_dim // 32
@@ -6560,6 +6592,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def index_key_bytes_per_token(self) -> int:
         """Bytes of one token's index-K values, without its scale."""
         # Packed E2M1 stores two values per byte.
+        if self.use_bf16_indexer:
+            return self.index_head_dim * 2
         return self.index_head_dim // 2 if self.use_fp4_indexer else self.index_head_dim
 
     def __init__(
@@ -6659,14 +6693,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
             and dtype == torch.float8_e4m3fn
             and not self.dsa_kv_cache_store_fp8
         )
-        # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim
         self.use_fp4_indexer = use_fp4_indexer
         if self.use_fp4_indexer and index_kpool != 1:
             raise ValueError("FP4 indexer does not yet support pooled index keys.")
-        self.index_bytes_per_token = self.index_bytes_per_token_for(
-            index_head_dim, self.use_fp4_indexer
+        self.index_bytes_per_token = get_dsa_index_bytes_per_token(
+            type(self), index_head_dim, self.use_fp4_indexer, index_kpool
         )
         self.index_kpool = index_kpool
         self.index_kpool_compress = index_kpool_compress
@@ -6774,6 +6807,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
         )
 
     def _create_index_key_cache(self) -> IndexKeyCache:
+        if get_platform().is_sail:
+            from sglang.srt.hardware_backend.sail.attention.dsa_indexer import (
+                SailIndexKeyCache,
+            )
+
+            return SailIndexKeyCache(self, self.index_buf_size)
         if self.index_k_fp4:
             from sglang.srt.mem_cache.index_key_cache_hip import Fp4IndexKeyCache
 
@@ -6856,11 +6895,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 key_layout=(
                     IndexKeyLayout.PAGED_FP4_KEYS
                     if self.index_k_fp4
-                    else (
-                        IndexKeyLayout.PAGED_FP4_KEYS_WITH_SCALES
-                        if self.use_fp4_indexer
-                        else IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
-                    )
+                    else IndexKeyLayout.PAGED_FP4_KEYS_WITH_SCALES
+                    if self.use_fp4_indexer
+                    else IndexKeyLayout.PAGED_BF16_KEYS
+                    if self.use_bf16_indexer
+                    else IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
                 ),
             ),
         )

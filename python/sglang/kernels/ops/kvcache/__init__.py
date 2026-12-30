@@ -12,10 +12,24 @@ from typing import TYPE_CHECKING, Optional
 from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
     import torch
+
+for _name in (
+    "gather_index_rows",
+    "store_index_rows",
+    "quantize_store_mxfp4",
+    "dequantize_k_cache_paged_fast_dsa",
+):
+    register_op(
+        f"kvcache.sail_dsa_{_name}",
+        KernelBackend.TRITON,
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+        target=f"sglang.kernels.ops.kvcache.sail.dsa:{_name}",
+    )
+del _name
 
 register_op(
     "kvcache.reshape_and_cache_flash",

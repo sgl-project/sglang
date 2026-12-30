@@ -102,6 +102,7 @@ def mla_window_sparse_indices(
     ring_rows_per_req: int = 0,
     min_pos: Optional[torch.Tensor] = None,
     out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    top_k_alignment: int = 4,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Rank-local window indices ``[rows, top_k]`` (int32, -1 padded) and
     counts ``[rows]`` for query ``positions`` (``rows`` = requests x a uniform
@@ -113,6 +114,9 @@ def mla_window_sparse_indices(
     num_reqs = req_pool_indices.shape[0]
     assert num_reqs > 0 and rows % num_reqs == 0, (rows, num_reqs)
     top_k = mla_window_top_k(window_left, dcp_size)
+    # SAIL sparse MLA requires wider index alignment; the actual valid key count is unchanged.
+    assert top_k_alignment > 0 and top_k_alignment % 4 == 0
+    top_k = -(-top_k // top_k_alignment) * top_k_alignment
     if out is None:
         indices = torch.empty((rows, top_k), dtype=torch.int32, device=positions.device)
         counts = torch.empty(rows, dtype=torch.int32, device=positions.device)

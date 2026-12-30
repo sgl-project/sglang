@@ -82,9 +82,16 @@ def create_attention_graph_variants(
         get_dsa_index_topk,
         is_deepseek_dsa,
     )
-    from sglang.srt.utils import is_hip
+    from sglang.srt.utils import is_hip, is_sail
 
-    if is_hip() and is_deepseek_dsa(hf_config):
+    sail_supported = False
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention import (
+            dsa_graph_variants_supported,
+        )
+
+        sail_supported = dsa_graph_variants_supported(hf_config)
+    if (is_hip() or sail_supported) and is_deepseek_dsa(hf_config):
         from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 
         # Skip dual capture whenever dense-skip is inactive; both graphs would match.
