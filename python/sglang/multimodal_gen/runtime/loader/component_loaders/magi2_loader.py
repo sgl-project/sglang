@@ -74,7 +74,10 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_base import (
     resolve_magi2_base_tier,
 )
 from sglang.multimodal_gen.runtime.models.dits.magi2_layers import Magi2ModalityRMSNorm
-from sglang.multimodal_gen.runtime.models.dits.magi2_moe import _PackedExperts
+from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+    Magi2MultiHeadMoE,
+    _PackedExperts,
+)
 from sglang.multimodal_gen.runtime.models.dits.magi2_preview import Magi2PreviewDiT
 from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     Magi2BlockGridAttention,
@@ -167,6 +170,28 @@ class Magi2ExpertShard(msgspec.Struct, frozen=True):
             return None
         rows = (self.num_heads // self.ep_size) * self.num_experts
         return self.ep_rank * rows, (self.ep_rank + 1) * rows
+
+    def load_owned_rows(self, param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        """``weight_loader`` of an expert parameter: a weight update sends the rows of
+        every head, and this rank keeps its own, as the checkpoint load does."""
+        total_rows = self.num_heads * self.num_experts
+        if loaded_weight.shape[0] != total_rows:
+            raise ValueError(
+                f"MAGI-2 expert weight update needs the rows of all {self.num_heads} "
+                f"heads ({total_rows}), got {loaded_weight.shape[0]}; send every "
+                "expert, not one rank's share"
+            )
+        start, end = self.row_range or (0, total_rows)
+        param.data.copy_(loaded_weight[start:end])
+
+
+def _install_expert_weight_loaders(model: nn.Module, shard: Magi2ExpertShard) -> None:
+    """Loading from meta replaced the parameters, so their ``weight_loader`` goes on after it."""
+    for module in model.modules():
+        if isinstance(module, Magi2MultiHeadMoE):
+            experts = module.experts
+            for param in (module.router.gate, experts.w13_weight, experts.w2):
+                param.weight_loader = shard.load_owned_rows
 
 
 def _read_weight_map(checkpoint_dir: str) -> dict[str, str]:
@@ -2558,6 +2583,9 @@ def load_magi2_base_dit(
         model.configure_projection_prefetch()
     if resolved_tier is not None:
         model.apply_tier(resolved_tier, release_bf16=False)
+    # packed experts keep no bf16 parameters for an update to write
+    if not pack_experts:
+        _install_expert_weight_loaders(model, shard)
     elapsed = time.perf_counter() - t0
     logger.info(
         "[magi2] base DiT loaded %d tensors in %.2fs (tier=%s, fast=%s, "
