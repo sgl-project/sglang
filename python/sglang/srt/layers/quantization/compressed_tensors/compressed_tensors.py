@@ -521,8 +521,25 @@ class CompressedTensorsConfig(QuantizationConfig):
             targets = quant_config.get("targets")
             for target in targets:
                 target_scheme_map[target] = {}
+                quant_config_weights = quant_config.get("weights") or {}
+                # llm-compressor's GPTQModifier records actorder="static" (alias of
+                # "weight") on channel/tensor W8A8 weights. Ordering only affects
+                # calibration and leaves the checkpoint unchanged; drop it before
+                # validation so older compressed-tensors accepts the config.
+                if (
+                    quant_config_weights.get("actorder") in ("weight", "static")
+                    and quant_config_weights.get("strategy")
+                    not in (
+                        QuantizationStrategy.GROUP,
+                        QuantizationStrategy.TENSOR_GROUP,
+                    )
+                ):
+                    quant_config_weights = {
+                        **quant_config_weights,
+                        "actorder": None,
+                    }
                 target_scheme_map[target]["weights"] = QuantizationArgs.model_validate(
-                    quant_config.get("weights")
+                    quant_config_weights
                 )
 
                 target_scheme_map[target]["input_activations"] = None
@@ -1328,20 +1345,19 @@ class CompressedTensorsConfig(QuantizationConfig):
             if _is_npu:
                 logger.info_once("Using NPUCompressedTensorsW8A8Int8DynamicMoE")
                 return NPUCompressedTensorsW8A8Int8DynamicMoE(weight_quant, input_quant)
-            elif _is_sail:
-                # SAIL uses the generic Triton/DeepGEMM W8A8 INT8 MoE scheme (the
-                # weight layout matches the NPU scheme, only the runner differs).
-                # Imported here so that no other platform loads the SAIL package.
+            elif _is_sail or _is_hip:
+                # Generic Triton/DeepGEMM W8A8 INT8 MoE scheme; the weight layout
+                # matches the NPU scheme, only the runner differs.
                 from sglang.srt.hardware_backend.sail.quantization.compressed_tensors_w8a8_int8 import (
                     CompressedTensorsW8A8Int8MoE,
                 )
 
-                logger.info_once("Using CompressedTensorsW8A8Int8MoE (SAIL)")
+                logger.info_once("Using CompressedTensorsW8A8Int8MoE (Triton)")
                 return CompressedTensorsW8A8Int8MoE(weight_quant, input_quant)
             else:
                 raise NotImplementedError(
                     "The W8A8Int8 Fused MoE scheme is implemented only for "
-                    "NPU and SAIL for now."
+                    "NPU, SAIL and ROCm for now."
                 )
         elif self._is_wint4afp8(weight_quant, input_quant, scheme_format) and (
             _is_npu or input_quant.type == QuantizationType.FLOAT
