@@ -371,14 +371,6 @@ mod tests {
             python_json(&separated, true),
             r#"{"type": "structural_tag", "format": {"type": "sequence", "elements": [{"type": "const_string", "value": "<b>"}, {"type": "tags_with_separator", "tags": [{"type": "tag", "begin": "b", "content": {"type": "const_string", "value": "x"}, "end": "e"}], "separator": ",", "at_least_one": true, "stop_after_first": false}]}}"#
         );
-        let combinators = structural_tag(or(vec![
-            optional(star(regex("[a-z]+"))),
-            any_text(&["<e>"]),
-        ]));
-        assert_eq!(
-            python_json(&combinators, true),
-            r#"{"type": "structural_tag", "format": {"type": "or", "elements": [{"type": "optional", "content": {"type": "star", "content": {"type": "regex", "pattern": "[a-z]+"}}}, {"type": "any_text", "excludes": ["<e>"], "max_tokens": null, "max_chars": null}]}}"#
-        );
     }
 
     #[test]

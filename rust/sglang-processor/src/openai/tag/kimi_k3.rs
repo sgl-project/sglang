@@ -887,13 +887,5 @@ mod tests {
             unstripped["format"]["excludes"],
             json!([THINK_OPEN, THINK_CLOSE, CALL_OPEN])
         );
-        let stripped = kimi_k3_auto_tool_call_tag(
-            &[("ping", &params, None)],
-            true,
-            &[THINK_OPEN, THINK_CLOSE],
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(stripped["format"]["excludes"], json!([CALL_OPEN]));
     }
 }

@@ -95,6 +95,12 @@ impl Responder {
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
     pub completion_template: Option<String>,
+    /// Worker-side chat template override, when reported by `/server_info`.
+    pub chat_template: Option<String>,
+    /// Named checkpoint template selected by the worker.
+    pub hf_chat_template_name: Option<String>,
+    /// HTTP frontend as advertised by `/server_info` (`python` or `rust`).
+    pub frontend: Option<String>,
     pub constrained_json_disable_any_whitespace: bool,
     pub constrained_json_max_whitespace_cnt: Option<i64>,
     /// `--context-length`; the model's own when unset.

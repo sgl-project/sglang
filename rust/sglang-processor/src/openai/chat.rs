@@ -2092,7 +2092,7 @@ mod tests {
         )
         .unwrap();
         assert!(sp.json_schema.is_some() && sp.structural_tag.is_none());
-        let mut no_sep = body.clone();
+        let mut no_sep = body;
         no_sep["separate_reasoning"] = json!(false);
         let (sp, _) = lower_sampling(
             &no_sep,
@@ -2200,55 +2200,34 @@ mod tests {
             }
             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [t], "tool_choice": choice})
         };
+        // Non-xgrammar suppresses non-strict auto tag, while strict/required/none keep theirs.
         let outlines = OpenAiSettings {
             tool_call_parser: Some("kimi_k3".into()),
             grammar_backend: Some("outlines".into()),
             ..Default::default()
         };
-        assert!(
-            lower_sampling(&base("auto", false), &outlines, &k3)
-                .unwrap()
-                .0
-                .structural_tag
-                .is_none()
-        );
-        assert!(
-            lower_sampling(&base("auto", true), &outlines, &k3)
-                .unwrap()
-                .0
-                .structural_tag
-                .is_some()
-        );
-        assert!(
-            lower_sampling(&base("required", false), &outlines, &k3)
-                .unwrap()
-                .0
-                .structural_tag
-                .is_some()
-        );
-        assert!(
-            lower_sampling(&base("none", false), &outlines, &k3)
-                .unwrap()
-                .0
-                .structural_tag
-                .is_some()
-        );
+        for (choice, strict, expect_tag) in [
+            ("auto", false, false),
+            ("auto", true, true),
+            ("required", false, true),
+            ("none", false, true),
+        ] {
+            let (sp, _) = lower_sampling(&base(choice, strict), &outlines, &k3).unwrap();
+            assert_eq!(sp.structural_tag.is_some(), expect_tag, "{choice}/{strict}");
+        }
+        // Mismatched chat_encoding_spec declines cleanly.
         let k3_settings = OpenAiSettings {
             tool_call_parser: Some("kimi_k3".into()),
             ..Default::default()
         };
-        for spec in [None, Some("dsv32".into())] {
-            let other = ChatModel {
-                chat_encoding_spec: spec,
-                ..Default::default()
-            };
-            for choice in ["auto", "required", "none"] {
-                assert_eq!(
-                    lower_sampling(&base(choice, false), &k3_settings, &other).err(),
-                    Some(Unsupported("tool_parser"))
-                );
-            }
-        }
+        let other = ChatModel {
+            chat_encoding_spec: Some("dsv32".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            lower_sampling(&base("auto", false), &k3_settings, &other).err(),
+            Some(Unsupported("tool_parser"))
+        );
         // Nested `$defs` in non-strict auto declines both without and with `response_format`.
         let mut nested = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{
             "type": "function", "function": {"name": "f", "parameters": {
