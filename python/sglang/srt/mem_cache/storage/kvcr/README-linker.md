@@ -15,11 +15,10 @@ delivered while the forward runs the earlier layers.
 
 ## Requirements
 
-- KVCR main at or after commit `9681c15`, which adds `MemoryRefBatch`
-  deliveries and deposits (#272) and `probe()` (#265). Install it as in
-  [README.md](README.md) (`--no-deps` in the SGLang image). Until the KVCR DRAM
-  pool is page-locked, set `KVCR_LOCAL_CUDA_BATCH=0`: KVCR's CUDA batch copies
-  from pageable memory are slower than its RDMA path.
+- KVCR main at or after commit `196affe`, which adds `MemoryRefBatch`
+  deliveries and deposits (#272), `probe()` (#265) and registers the DRAM
+  pools with CUDA for its batch copies (#278). Install it as in
+  [README.md](README.md) (`--no-deps` in the SGLang image).
 - `load_mode=layer_wise` (the only supported mode).
 - TP above 1 needs rank-replicated pools (MLA models) and
   `--enable-linker-mla-dedup`: each rank then reads 1/TP of the pages and every
