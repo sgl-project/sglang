@@ -341,8 +341,13 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             server_args.component_quantizations.get(comp) is None
             for comp in dit_components
         )
-        residency_ok = not check_residency or all(
-            server_args.residency_mode(comp) != LAYERWISE_OFFLOAD
+        residency_ok = all(
+            (
+                server_args.residency_mode(comp)
+                if check_residency
+                else server_args.explicit_residency_mode(comp)
+            )
+            != LAYERWISE_OFFLOAD
             for comp in dit_components
         )
         return (

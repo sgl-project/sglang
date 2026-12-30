@@ -266,8 +266,8 @@ class PipelineConfig:
         return ()
 
     def auto_resident_weight_savings_gb(self, server_args: Any) -> float:
-        """Per-GPU GiB omitted from resident DiT weights by automatic runtime
-        rebuilds (for example online AdaLN) when the DiT stays resident."""
+        """Per-GPU, per-resident-DiT GiB omitted from resident weights by
+        automatic runtime rebuilds (for example online AdaLN)."""
         del server_args
         return 0.0
 

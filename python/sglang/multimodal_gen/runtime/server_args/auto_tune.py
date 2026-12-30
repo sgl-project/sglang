@@ -7,7 +7,6 @@ from __future__ import annotations
 import math
 import os
 import sys
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 
 from sglang.multimodal_gen import envs
@@ -28,6 +27,7 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
 from sglang.multimodal_gen.runtime.loader.utils import (
     BYTES_PER_GB,
     _normalize_component_type,
+    checkpoint_component_config,
     checkpoint_component_sizes,
     dit_parameter_count,
 )
@@ -254,6 +254,7 @@ class ServerArgsAutoTuner:
         # speed whose weights do not all fit places components like auto
         self._speed_plans_like_auto = False
         self._checkpoint_sizes: object = _UNSET
+        self._checkpoint_configs: dict[str, dict | None] = {}
 
     def _deployment_config(self) -> ModelDeploymentConfig:
         return self.server_args.pipeline_config.get_model_deployment_config()
@@ -1045,35 +1046,90 @@ class ServerArgsAutoTuner:
         return self._checkpoint_sizes
 
     def _resolved_sp_degree(self) -> int:
+        return self.server_args._resolve_cfg_and_sp_degrees().sp_degree
+
+    def _encoder_config_for_component(self, component_name: str):
         args = self.server_args
-        return max(
-            1, args.sp_degree or ((args.ulysses_degree or 1) * (args.ring_degree or 1))
+        if layerwise_component_matches_selection(
+            component_name, LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP
+        ):
+            return args.pipeline_config.image_encoder_config
+        if not layerwise_component_matches_selection(
+            component_name, LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP
+        ):
+            return None
+        from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader import (
+            TextEncoderLoader,
         )
 
-    def _resolved_encoder_ranks(self) -> int:
+        try:
+            index = TextEncoderLoader._extract_encoder_index(component_name)
+        except ValueError:
+            return None
+        configs = args.pipeline_config.text_encoder_configs
+        return configs[index] if index < len(configs) else None
+
+    def _get_checkpoint_component_config(self, component_name: str) -> dict | None:
+        if component_name not in self._checkpoint_configs:
+            args = self.server_args
+            self._checkpoint_configs[component_name] = checkpoint_component_config(
+                args.model_path,
+                component_name,
+                subfolder=self._checkpoint_subfolder(),
+                revision=args.revision,
+            )
+        return self._checkpoint_configs[component_name]
+
+    def _resolved_encoder_ranks(self, component_name: str) -> int:
         args = self.server_args
-        tp_size = args.tp_size or 1
-        replica = max(1, args.num_gpus // max(1, args.dp_size or 1))
-        if replica <= tp_size:
+        resolved = args._resolve_cfg_and_sp_degrees()
+        tp_size = resolved.tp_size
+        mode, fold_group_size = args._proposed_encoder_folding(
+            tp_size=tp_size,
+            dp_size=resolved.dp_size,
+            sp_degree=resolved.sp_degree,
+        )
+        if mode is None or fold_group_size <= tp_size:
+            return tp_size
+        encoder_config = self._encoder_config_for_component(component_name)
+        if encoder_config is None:
             return tp_size
         from sglang.multimodal_gen.runtime.models.encoders.base import (
-            group_has_measured_topology,
+            resolve_encoder_dims_config,
+            should_keep_encoder_folding,
         )
 
-        # TP shards the encoders; the loader folds a (wide) one across the
-        # whole replica only over P2P.
-        folds = args.encoder_parallel == "fold" or (
-            args.encoder_parallel == "auto"
-            and group_has_measured_topology(SimpleNamespace(world_size=replica))
+        dims_config = resolve_encoder_dims_config(
+            encoder_config,
+            self._get_checkpoint_component_config(component_name),
         )
-        return replica if folds else tp_size
+        if should_keep_encoder_folding(
+            dims_config,
+            fold_group_size,
+            policy=args.encoder_parallel,
+            prefer_dp=args.batching_max_size > 1,
+        ):
+            return fold_group_size
+        return tp_size
+
+    def _active_extra_dit_components(
+        self, unloaded: set[str], *, speed: bool
+    ) -> tuple[str, ...]:
+        args = self.server_args
+        return tuple(
+            name
+            for name in args.pipeline_config.extra_dit_components(args)
+            if name not in unloaded
+            and not (
+                speed and args.explicit_residency_mode(name) not in (None, RESIDENT)
+            )
+        )
 
     def _checkpoint_component_resident_gb(
         self, sizes, *, speed: bool
     ) -> dict[str, float]:
         args = self.server_args
         tp_size = args.tp_size or 1
-        encoder_ranks = self._resolved_encoder_ranks()
         encoders = (
             LAYERWISE_OFFLOAD_TEXT_ENCODER_GROUP,
             LAYERWISE_OFFLOAD_IMAGE_ENCODER_GROUP,
@@ -1103,8 +1159,17 @@ class ServerArgsAutoTuner:
             if is_dit_component_name(name):
                 nbytes /= tp_size
             elif layerwise_component_matches_any_selection(name, encoders):
-                nbytes /= encoder_ranks
+                nbytes /= self._resolved_encoder_ranks(name)
             per_component_gb[name] = nbytes / BYTES_PER_GB
+
+        deployment_config = self._deployment_config()
+        for extra_name in self._active_extra_dit_components(unloaded, speed=speed):
+            if extra_name in per_component_gb:
+                continue
+            if deployment_config.dit_weight_gb is not None:
+                per_component_gb[extra_name] = deployment_config.dit_weight_gb / tp_size
+            elif "transformer" in per_component_gb:
+                per_component_gb[extra_name] = per_component_gb["transformer"]
         return per_component_gb
 
     def _vae_fits_resident_in_auto(self) -> bool:
@@ -1334,11 +1399,22 @@ class ServerArgsAutoTuner:
         if available_gb is None:
             return None
         per_component_gb = self._checkpoint_component_resident_gb(sizes, speed=speed)
+        unloaded = set(args.pipeline_config.unloaded_checkpoint_components(args))
+        if any(
+            extra_name not in per_component_gb
+            for extra_name in self._active_extra_dit_components(unloaded, speed=speed)
+        ):
+            return None
         weight_gb = sum(per_component_gb.values())
-        if "transformer" in per_component_gb:
+        resident_dit_count = sum(
+            1 for name in per_component_gb if is_dit_component_name(name)
+        )
+        if resident_dit_count:
             weight_gb = max(
                 0.0,
-                weight_gb - args.pipeline_config.auto_resident_weight_savings_gb(args),
+                weight_gb
+                - resident_dit_count
+                * args.pipeline_config.auto_resident_weight_savings_gb(args),
             )
         if speed:
             dual_expert_can_swap = (

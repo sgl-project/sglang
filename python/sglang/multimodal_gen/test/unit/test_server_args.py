@@ -68,11 +68,15 @@ from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import (
     SanaWMPipelineConfig,
     SanaWMRealtimeConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+    ViduS3PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     FastWan2_2_TI2V_5B_Config,
     TurboWanT2V480PConfig,
     Wan2_2_I2V_A14B_Config,
     Wan2_2_T2V_A14B_Config,
+    Wan2_2_TI2V_5B_Config,
     WanI2V480PConfig,
     WanI2V720PConfig,
     WanT2V480PConfig,
@@ -2674,6 +2678,99 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             shared = self._zimage_turbo(checkpoint_sizes=self.ZIMAGE_TURBO_SIZES)
         self.assertEqual(shared.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
+    _P2P_TOPOLOGY_TARGET = (
+        "sglang.multimodal_gen.runtime.models.encoders.base.group_has_measured_topology"
+    )
+
+    @staticmethod
+    def _gib_sizes(specs: dict[str, tuple[float, int]]) -> dict[str, tuple[int, int]]:
+        gib = 1024**3
+        return {
+            name: (int(gb * gib) // elem_bytes, int(gb * gib))
+            for name, (gb, elem_bytes) in specs.items()
+        }
+
+    def test_auto_encoder_folding_uses_per_encoder_eligibility(self):
+        """2560-wide Qwen3 stays replicated in auto on 2 P2P GPUs, while a cached
+        4096-wide UMT5 folds and a 1280-wide CLIP vision encoder stays replicated."""
+        with patch(self._P2P_TOPOLOGY_TARGET, return_value=True):
+            # 11.5 GiB DiT + 7.5 GiB Qwen3 + 0.3 GiB VAE = ~19.3 GiB -> 2x is ~38.6 GiB.
+            # Without folding, 35 GiB free must keep text_encoder offloaded.
+            auto_args = self._zimage_turbo(
+                memory_gb=40,
+                available_memory_gb=35,
+                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                num_gpus=2,
+            )
+            self.assertEqual(
+                auto_args.residency_mode("text_encoder"), LAYERWISE_OFFLOAD
+            )
+
+            # Explicit --encoder-parallel fold divides 32-head/9728-ffn Qwen3 by 2
+            # (~15.5 GiB per rank -> 2x ~31.0 GiB <= 35 GiB).
+            fold_args = self._zimage_turbo(
+                memory_gb=40,
+                available_memory_gb=35,
+                checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+                num_gpus=2,
+                encoder_parallel="fold",
+            )
+            self.assertEqual(fold_args.residency_mode("text_encoder"), RESIDENT)
+
+            # Mixed-width Wan2.1-I2V checkpoint: 4096-wide UMT5 folds, 1280-wide
+            # CLIP stays replicated (~38.6 GiB total -> fits 2x at 78 GiB, not 76 GiB).
+            with tempfile.TemporaryDirectory() as ckpt_dir:
+                for comp, cfg in (
+                    ("text_encoder", {"d_model": 4096, "num_heads": 64, "d_ff": 10240}),
+                    (
+                        "image_encoder",
+                        {
+                            "hidden_size": 1280,
+                            "num_attention_heads": 16,
+                            "intermediate_size": 5120,
+                        },
+                    ),
+                ):
+                    comp_dir = os.path.join(ckpt_dir, comp)
+                    os.makedirs(comp_dir)
+                    with open(os.path.join(comp_dir, "config.json"), "w") as f:
+                        json.dump(cfg, f)
+                wan_i2v_sizes = {
+                    "transformer": (16_396_000_000, 32_792_000_000),
+                    "text_encoder": (5_680_910_336, 11_361_820_672),
+                    "image_encoder": (632_000_000, 2_528_000_000),
+                    "vae": (126_892_531, 507_591_612),
+                }
+                tight = self._from_dict_with_pipeline_config(
+                    WanI2V720PConfig(),
+                    memory_gb=80,
+                    available_memory_gb=76.0,
+                    checkpoint_sizes=wan_i2v_sizes,
+                    kwargs={
+                        "model_path": ckpt_dir,
+                        "performance_mode": "auto",
+                        "num_gpus": 2,
+                        "ulysses_degree": 2,
+                    },
+                )
+                self.assertEqual(
+                    tight.residency_mode("text_encoder"), LAYERWISE_OFFLOAD
+                )
+                fits = self._from_dict_with_pipeline_config(
+                    WanI2V720PConfig(),
+                    memory_gb=80,
+                    available_memory_gb=78.5,
+                    checkpoint_sizes=wan_i2v_sizes,
+                    kwargs={
+                        "model_path": ckpt_dir,
+                        "performance_mode": "auto",
+                        "num_gpus": 2,
+                        "ulysses_degree": 2,
+                    },
+                )
+                self.assertEqual(fits.residency_mode("text_encoder"), RESIDENT)
+                self.assertEqual(fits.residency_mode("image_encoder"), RESIDENT)
+
     def test_auto_tier_replaces_whole_component_offload_off_cuda(self):
         # off CUDA auto has no layerwise defaults and offloads the encoder whole
         unsized = self._from_dict_with_pipeline_config(
@@ -3155,6 +3252,269 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 self.assertFalse(args.dit_layerwise_offload)
                 self.assertFalse(args.text_encoder_cpu_offload)
                 self.assertIsNone(args.layerwise_offload_components)
+
+    def test_speed_admin_api_key_env_matches_cli_at_adaln_admission_boundary(self):
+        """SGLANG_ADMIN_API_KEY must be resolved before speed sizing so it disables
+        the online AdaLN discount identically to --admin-api-key."""
+        large_vae_sizes = self._gib_sizes(
+            {
+                "transformer": (61.73, 2),
+                "text_encoder": (48.0, 2),
+                "video_vae": (9.8, 4),
+            }
+        )
+        base_kwargs = {
+            "model_path": "MiniMaxAI/MiniMax-H3",
+            "model_variant": "fl2va",
+            "performance_mode": "speed",
+            "num_gpus": 4,
+            "ulysses_degree": 4,
+        }
+
+        def make(extra_kwargs=None, env_key=None):
+            env_patch = {"SGLANG_ADMIN_API_KEY": env_key} if env_key is not None else {}
+            with (
+                patch(self._P2P_TOPOLOGY_TARGET, return_value=True),
+                patch.dict(os.environ, env_patch, clear=False),
+            ):
+                if env_key is None:
+                    os.environ.pop("SGLANG_ADMIN_API_KEY", None)
+                return self._from_dict_with_pipeline_config(
+                    MiniMaxH3PipelineConfig(),
+                    memory_gb=80.0,
+                    available_memory_gb=78.5,
+                    checkpoint_sizes=large_vae_sizes,
+                    kwargs={**base_kwargs, **(extra_kwargs or {})},
+                )
+
+        no_key = make()
+        self.assertTrue(no_key.minimax_h3_adaln_online)
+        self.assertEqual(no_key.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(no_key.residency_mode("text_encoder"), RESIDENT)
+
+        cli_key = make(extra_kwargs={"admin_api_key": "sk-test"})
+        env_key = make(env_key="sk-test")
+        for key_args in (cli_key, env_key):
+            self.assertFalse(key_args.minimax_h3_adaln_online)
+            self.assertEqual(key_args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+        self.assertEqual(self._placement(env_key), self._placement(cli_key))
+
+    def test_speed_dual_expert_resolves_implicit_sp_and_cfg_identically(self):
+        """Equivalent explicit and inferred 8xH100 CFG2+SP4 launches must choose
+        the same all-resident Wan2.2 placement (9 GiB headroom, not 24 GiB)."""
+        variants = (
+            {"num_gpus": 8, "cfg_parallel_degree": 2, "ulysses_degree": 4},
+            {"num_gpus": 8, "cfg_parallel_degree": 2},
+            {"num_gpus": 8},
+            {"num_gpus": 8, "cfg_parallel_degree": 2, "kv_gather_degree": 4},
+        )
+        placements = []
+        for kwargs in variants:
+            with self.subTest(**kwargs):
+                args = self._wan_args(
+                    mode="speed",
+                    available_memory_gb=78.5,
+                    memory_gb=79.1,
+                    **kwargs,
+                )
+                self.assertEqual(args.cfg_parallel_degree, 2)
+                self.assertEqual(args.sp_degree, 4)
+                for comp in ("transformer", "transformer_2", "text_encoder", "vae"):
+                    self.assertEqual(args.residency_mode(comp), RESIDENT)
+                placements.append(self._placement(args))
+        for placement in placements[1:]:
+            self.assertEqual(placement, placements[0])
+
+    def test_speed_activation_headroom_and_sharded_dual_expert_joint_snapshot(self):
+        """Speed mode enforces activation headroom before admitting all-resident
+        and snapshot-offloads experts + text_encoder jointly on 8x24 GiB TP4 CFG2."""
+        # Z-Image-Turbo (~19.3 GiB) on 24 GiB leaves < 6 GiB image headroom -> falls back.
+        zimage_24 = self._zimage_turbo(
+            memory_gb=24.0,
+            available_memory_gb=23.2,
+            checkpoint_sizes=self.ZIMAGE_TURBO_SIZES,
+            performance_mode="speed",
+        )
+        self.assertEqual(zimage_24.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+
+        # Wan2.2-5B (~21.9 GiB) on 32 GiB leaves < 11.5 GiB video headroom -> falls back.
+        wan5b_sizes = self._gib_sizes(
+            {"transformer": (10.0, 2), "text_encoder": (11.4, 2), "vae": (0.5, 4)}
+        )
+        wan5b_32 = self._from_dict_with_pipeline_config(
+            Wan2_2_TI2V_5B_Config(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            checkpoint_sizes=wan5b_sizes,
+            kwargs={
+                "model_path": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                "performance_mode": "speed",
+            },
+        )
+        self.assertEqual(wan5b_32.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
+
+        # Wan2.2-A14B on 8x24 GiB: TP8 keeps everything resident, while TP4+CFG2
+        # snapshot-offloads both experts and idle text_encoder to fit 14 GiB headroom.
+        wan_a14b_28g_sizes = self._gib_sizes(
+            {
+                "transformer": (28.0, 2),
+                "transformer_2": (28.0, 2),
+                "text_encoder": (11.4, 2),
+                "vae": (0.5, 4),
+            }
+        )
+        tp8 = self._wan_args(
+            mode="speed",
+            available_memory_gb=23.2,
+            memory_gb=24.0,
+            sizes=wan_a14b_28g_sizes,
+            num_gpus=8,
+            tp_size=8,
+        )
+        for comp in ("transformer", "transformer_2", "text_encoder", "vae"):
+            self.assertEqual(tp8.residency_mode(comp), RESIDENT)
+
+        tp4_cfg2 = self._wan_args(
+            mode="speed",
+            available_memory_gb=23.2,
+            memory_gb=24.0,
+            sizes=wan_a14b_28g_sizes,
+            num_gpus=8,
+            tp_size=4,
+            cfg_parallel_degree=2,
+        )
+        self.assertEqual(tp4_cfg2.residency_mode("transformer"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(tp4_cfg2.residency_mode("transformer_2"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(tp4_cfg2.residency_mode("text_encoder"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(tp4_cfg2.residency_mode("vae"), RESIDENT)
+
+    def test_auto_sharded_multi_gpu_keeps_fitting_dit_out_of_layerwise(self):
+        """TP>1 auto launches keep a fitting DiT out of layerwise offload while
+        still streaming when unsized."""
+        with patch(self._P2P_TOPOLOGY_TARGET, return_value=True):
+            for num_gpus, tp, ulysses, avail, cap in (
+                (8, 8, 1, 23.2, 24.0),
+                (4, 2, 2, 78.5, 80.0),
+            ):
+                with self.subTest(model="h3", num_gpus=num_gpus, tp=tp):
+                    args = self._from_dict_with_pipeline_config(
+                        MiniMaxH3PipelineConfig(),
+                        memory_gb=cap,
+                        available_memory_gb=avail,
+                        dit_parameter_count=self.H3_FL2VA_SIZES["transformer"][0],
+                        checkpoint_sizes=self.H3_FL2VA_SIZES,
+                        kwargs={
+                            "model_path": "MiniMaxAI/MiniMax-H3",
+                            "model_variant": "fl2va",
+                            "performance_mode": "auto",
+                            "num_gpus": num_gpus,
+                            "tp_size": tp,
+                            **({"ulysses_degree": ulysses} if ulysses > 1 else {}),
+                        },
+                    )
+                    self.assertNotEqual(
+                        args.residency_mode("transformer"), LAYERWISE_OFFLOAD
+                    )
+                    self.assertTrue(args.minimax_h3_adaln_online)
+
+        wan_tp4 = self._from_dict_with_pipeline_config(
+            Wan2_2_T2V_A14B_Config(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            dit_parameter_count=self.WAN22_T2V_A14B_SIZES["transformer"][0],
+            checkpoint_sizes=self.WAN22_T2V_A14B_SIZES,
+            kwargs={
+                "model_path": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+                "performance_mode": "auto",
+                "num_gpus": 8,
+                "tp_size": 4,
+                "cfg_parallel_degree": 2,
+            },
+        )
+        self.assertNotEqual(wan_tp4.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+        wan_unsized = self._wan_args(
+            mode="auto",
+            available_memory_gb=31.2,
+            memory_gb=32.0,
+            sizes=None,
+            num_gpus=8,
+            tp_size=4,
+            cfg_parallel_degree=2,
+        )
+        self.assertEqual(wan_unsized.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+    def test_auto_vae_residency_follows_sized_vram_share(self):
+        """Sized VAEs <=15% of free VRAM stay resident in auto; large fp32 VAEs
+        still stream layerwise on tight cards."""
+        for vae_gib, avail_gib, expected in (
+            (1.5, 23.2, RESIDENT),
+            (9.8, 23.2, LAYERWISE_OFFLOAD),
+            (9.8, 31.2, LAYERWISE_OFFLOAD),
+            (9.8, 78.5, RESIDENT),
+        ):
+            with self.subTest(vae_gib=vae_gib, avail_gib=avail_gib):
+                sizes = {
+                    **self.H3_FL2VA_SIZES,
+                    **self._gib_sizes({"video_vae": (vae_gib, 4)}),
+                }
+                args = self._from_dict_with_pipeline_config(
+                    MiniMaxH3PipelineConfig(),
+                    memory_gb=avail_gib + 1.0,
+                    available_memory_gb=avail_gib,
+                    checkpoint_sizes=sizes,
+                    kwargs={
+                        "model_path": "MiniMaxAI/MiniMax-H3",
+                        "model_variant": "fl2va",
+                        "performance_mode": "auto",
+                    },
+                )
+                self.assertEqual(args.residency_mode("video_vae"), expected)
+
+    def test_vidu_s3_24g_overflow_layerwise_and_variant_realtime_scope(self):
+        """Vidu-S3 editing-mini falls back to DiT layerwise below 28 GiB and is
+        not classified as realtime, while avatar-mini remains realtime."""
+        from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+            has_realtime_model_adapter,
+        )
+
+        vidu_sizes = self._gib_sizes(
+            {
+                "transformer": (15.6, 1),
+                "transformer_2": (15.6, 1),
+                "text_encoder": (17.2, 2),
+                "vae": (0.5, 2),
+            }
+        )
+        editing = self._from_dict_with_pipeline_config(
+            ViduS3PipelineConfig(),
+            memory_gb=24.0,
+            available_memory_gb=23.2,
+            dit_parameter_count=vidu_sizes["transformer"][0],
+            checkpoint_sizes=vidu_sizes,
+            kwargs={
+                "model_path": "GensPI/Vidu-S3",
+                "model_variant": "editing-mini",
+                "performance_mode": "auto",
+            },
+        )
+        self.assertEqual(editing.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+        self.assertEqual(editing.residency_mode("transformer_2"), LAYERWISE_OFFLOAD)
+        self.assertEqual(editing.residency_mode("vae"), RESIDENT)
+        self.assertFalse(has_realtime_model_adapter(editing))
+
+        avatar = self._from_dict_with_pipeline_config(
+            ViduS3PipelineConfig(),
+            memory_gb=32.0,
+            available_memory_gb=31.2,
+            checkpoint_sizes=vidu_sizes,
+            kwargs={
+                "model_path": "GensPI/Vidu-S3",
+                "model_variant": "avatar-mini",
+                "performance_mode": "auto",
+            },
+        )
+        self.assertTrue(has_realtime_model_adapter(avatar))
 
     def test_auto_wan2_2_a14b_keeps_both_experts_resident_above_120gb(self):
         for pipeline_config, model_path in (

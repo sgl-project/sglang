@@ -14,8 +14,6 @@ from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
-    DEFAULT_ONLINE_ADALN_SLAB_GB,
-    DEFAULT_ONLINE_ADALN_WEIGHT_GB,
     MiniMaxH3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
@@ -350,17 +348,11 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
             )
         )
 
-    def auto_resident_weight_savings_gb(self, server_args) -> float:
-        enabled = server_args.minimax_h3_adaln_online is True or (
-            server_args.minimax_h3_adaln_online is None
-            and self._matches_auto_online_adaln_devices(server_args)
-        )
-        if not enabled:
-            return 0.0
-        tp_size = server_args.tp_size or 1
-        return max(
-            0.0, DEFAULT_ONLINE_ADALN_WEIGHT_GB / tp_size - DEFAULT_ONLINE_ADALN_SLAB_GB
-        )
+    def _is_auto_online_adaln_eligible(
+        self, server_args, *, check_residency: bool = True
+    ) -> bool:
+        del check_residency
+        return self._matches_auto_online_adaln_devices(server_args)
 
     def _configure_online_adaln(self, server_args) -> None:
         # Measured H200/B300, GB10 and RTX PRO 6000 Blackwell recipes avoid keeping
