@@ -932,7 +932,13 @@ class DeepseekV2MoE(nn.Module):
                 correction_bias=self.gate.e_score_correction_bias,
                 quant_config=quant_config,
                 routed_scaling_factor=self.routed_scaling_factor,
-                apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+                apply_routed_scaling_factor_on_output=(
+                    self.experts.should_fuse_routed_scaling_factor_in_topk
+                    # Ascend's moe_gating_top_k applies the factor inside the
+                    # gating kernel for sigmoid routing, removing the per-layer
+                    # post-MoE scaling multiply.
+                    or (_is_npu and config.scoring_func == "sigmoid")
+                ),
                 fused_shared_experts_scaling_factor=fused_shared_experts_scaling_factor,
                 # Some Fp4 MoE backends require the output format to be bypassed but the MTP layers are unquantized
                 # and requires the output format to be standard (except trtllm). We use quant_config to determine the output format.
@@ -1342,7 +1348,9 @@ class DeepseekV2MoE(nn.Module):
             routed.topk_output,
             pre_quant_input=GatheredMxfp8Scale(routed.scale),
         )
-        if not (_use_aiter and self.routed_scaling_factor_fused_in_topk):
+        if not (_use_aiter and self.routed_scaling_factor_fused_in_topk) and not (
+            _is_npu and self.routed_scaling_factor_fused_in_topk
+        ):
             final_hidden_states *= self.routed_scaling_factor
         if return_moe_output or leave_output_sum:
             return MoEOutput(
@@ -1513,6 +1521,7 @@ class DeepseekV2MoE(nn.Module):
             not _is_cuda
             and not _is_musa
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+            and not (_is_npu and self.routed_scaling_factor_fused_in_topk)
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -1729,6 +1738,7 @@ class DeepseekV2MoE(nn.Module):
             and not _is_xpu
             and not _is_mlu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+            and not (_is_npu and self.routed_scaling_factor_fused_in_topk)
         ):
             final_hidden_states *= self.routed_scaling_factor
 
