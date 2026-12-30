@@ -365,19 +365,6 @@ def _activation_args(config):
     return {"activation": "swiglu"}
 
 
-def _pad_inputs(
-    x: torch.Tensor,
-    ids: torch.Tensor,
-    weights: torch.Tensor,
-    pad: int,
-    padding_ids: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    x = F.pad(x, (0, 0, 0, pad))
-    ids = torch.cat((ids, padding_ids.expand(pad, -1)), dim=0)
-    weights = F.pad(weights, (0, 0, 0, pad))
-    return x, ids, weights
-
-
 def _prepare_inputs(
     x: torch.Tensor, state: _MegaMoEState, is_arch35: bool, num_experts: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -580,6 +567,19 @@ def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
     return index[:rows]
 
 
+def _pad_inputs(
+    x: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    pad: int,
+    padding_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    x = F.pad(x, (0, 0, 0, pad))
+    ids = torch.cat((ids, padding_ids.expand(pad, -1)), dim=0)
+    weights = F.pad(weights, (0, 0, 0, pad))
+    return x, ids, weights
+
+
 def _mask_cache_for_current_forward() -> Optional[dict]:
     """Mask cache scoped to the active ForwardContext (one per forward and per
     graph-capture run_once())."""
@@ -688,18 +688,21 @@ def _prepare_inputs_fast(
     ids = state.topk_ids.to(torch.int32).contiguous()
     weights = state.topk_weights.float().contiguous()
 
-    if is_arch35:
-        # arch35 rejects x_active_mask; zero padded rows of x instead.
-        active = _get_active_mask(rows, num_token_non_padded, dtype=torch.bool)
-        return torch.where(active[:, None], x, 0).contiguous(), ids, weights, None
-
-    if not compact_index and rows < state.buffer_capacity:
+    if is_arch35 or (not compact_index and rows < state.buffer_capacity):
         padding_ids = get_padding_expert_ids(
             ids.shape[1],
             ids.device,
             expert_start=state.padding_expert_start,
             num_experts=num_experts,
         )
+        if is_arch35:
+            # Without x_active_mask even zero-weight rows count towards dispatch.
+            active = _get_active_mask(rows, num_token_non_padded, dtype=torch.bool)[
+                :, None
+            ]
+            x = torch.where(active, x, 0)
+            ids = torch.where(active, ids, padding_ids)
+            return x.contiguous(), ids, weights, None
         x, ids, weights = _pad_inputs(
             x, ids, weights, state.buffer_capacity - rows, padding_ids
         )

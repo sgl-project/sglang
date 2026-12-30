@@ -89,47 +89,67 @@ class TestFusedTopkSqrtSoftplus(CustomTestCase):
 
     def test_visual_bias_is_independent_of_batch_composition(self):
         """The same model IDs must route identically alone and in mixed batches."""
-        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.layers.moe.topk import TopK
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            prefill_graph_scope,
+        )
 
         config = _cfg(
             scoring_func="sqrtsoftplus",
             correction_bias=torch.tensor([4.0, 3.0, 0.0, 0.0]),
             allow_routed_experts_capture=False,
-        )
-        moe = SimpleNamespace(
-            layer_id=0,
-            gate=SimpleNamespace(
-                e_score_correction_bias_vl=config.correction_bias.flip(0)
-            ),
-            config=SimpleNamespace(image_token_id=99),
-            topk=SimpleNamespace(
-                topk_config=config, routing_inputs=lambda: (torch.tensor(2), None)
-            ),
+            custom_routing_function=None,
         )
 
         def gate(*, x, bias, k, **kwargs):
             ids = (x + bias).topk(k).indices
             return torch.full_like(ids, 0.5, dtype=torch.float32), ids.int(), None
 
+        router = SimpleNamespace(
+            layer_id=0,
+            topk_config=config,
+            _resolve_routing_inputs=lambda count, info: (torch.tensor(2), None),
+        )
+
+        def route(ids):
+            logits = torch.zeros(len(ids), 4)
+            return TopK.forward_npu(
+                router,
+                logits,
+                logits,
+                image_inputs=(ids, 99, config.correction_bias.flip(0)),
+            )
+
+        ids = torch.tensor([7, 7, 7])
         with (
-            patch.object(npu_topk, "moe_gating_top_k", gate),
+            patch.object(npu_topk, "moe_gating_top_k", side_effect=gate) as op,
             get_context().override_server_args(expert_distribution_recorder_mode=None),
             get_forward().scoped(npu_moe_valid_topk_ids=False),
+            forward_context(
+                ForwardContext(attn_backend=None, moe_num_token_non_padded=lambda: None)
+            ),
         ):
-            logits = torch.zeros(3, 4)
-            for has_mm in (True, False):
-                batch = SimpleNamespace(
-                    forward_mode=ForwardMode.EXTEND,
-                    contains_mm_inputs=lambda has_mm=has_mm: has_mm,
-                )
-                out = npu_topk.ascend_ops_topk(
-                    moe, logits, logits, torch.tensor([7, 99, 7]), batch
-                )
-                self.assertEqual(out.topk_ids.tolist(), [[0, 1], [3, 2], [0, 1]])
-                self.assertEqual(
-                    out.topk_weights.tolist(), [[0.5, 0.5], [0.5, 0.5], [0, 0]]
-                )
+            text = route(ids)
             self.assertTrue(get_forward().npu_moe_valid_topk_ids)
+            self.assertEqual(op.call_count, 1)
+            with prefill_graph_scope(full_graph=False):
+                route(ids)
+                self.assertEqual(op.call_count, 3)
+            ids = torch.tensor([7, 99, 7])
+            mixed = route(ids)
+            self.assertEqual(op.call_count, 5)
+            self.assertEqual(mixed.topk_ids.tolist(), [[0, 1], [3, 2], [0, 1]])
+            self.assertEqual(
+                mixed.topk_weights.tolist(), [[0.5, 0.5], [0.5, 0.5], [0, 0]]
+            )
+            torch.testing.assert_close(text.topk_ids[0], mixed.topk_ids[0])
+            torch.testing.assert_close(
+                route(torch.tensor([99])).topk_ids[0], mixed.topk_ids[1]
+            )
 
 
 class TestFusedTopkGroupedPath(CustomTestCase):

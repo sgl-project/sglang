@@ -1876,16 +1876,27 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
         return final_hidden_states
 
-    def _deepep_topk(self, hidden_states, logits, input_ids, forward_batch):
+    def _deepep_topk_kwargs(self, input_ids, forward_batch):
         if self.is_hash:
-            return self.topk(hidden_states, logits, input_ids=input_ids)
-        if _is_npu and self.moe_a2a_backend.is_ascend_ops():
-            from sglang.srt.hardware_backend.npu.moe.topk import ascend_ops_topk
-
-            return ascend_ops_topk(
-                self, hidden_states, logits, input_ids, forward_batch
+            return {"input_ids": input_ids}
+        if (
+            _is_npu
+            and self.moe_a2a_backend.is_ascend_ops()
+            and self.gate.e_score_correction_bias_vl is not None
+            and input_ids is not None
+            and (
+                forward_batch is None
+                or forward_batch.forward_mode.is_extend_without_speculative()
             )
-        return self.topk(hidden_states, logits)
+        ):
+            return {
+                "image_inputs": (
+                    input_ids,
+                    self.config.image_token_id,
+                    self.gate.e_score_correction_bias_vl,
+                )
+            }
+        return {}
 
     def forward_deepep(
         self,
@@ -1921,8 +1932,13 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_output = self._deepep_topk(
-                hidden_states, router_logits, input_ids_global, forward_batch
+            topk_kwargs = self._deepep_topk_kwargs(
+                input_ids=input_ids_global, forward_batch=forward_batch
+            )
+            topk_output = self.topk(
+                hidden_states,
+                router_logits,
+                **topk_kwargs,
             )
         else:
             topk_output = self.topk.empty_topk_output(

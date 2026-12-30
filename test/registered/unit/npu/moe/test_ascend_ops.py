@@ -802,7 +802,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             self.assertGreater(float(kw["x"][:4].abs().sum()), 0.0)
         for forbidden in ("aten.pad", "aten.cat", "aten.all", "aten.any"):
             self.assertFalse(any(forbidden in n for n in names), names)
-        self.assertEqual(sum("aten.where" in n for n in names), 3, names)
+        self.assertEqual(sum("aten.where" in n for n in names), 6, names)
         self.assertEqual(sum("aten.lt" in n for n in names), 1, names)
 
     def test_arch35_falls_back_without_token_count(self):
@@ -815,14 +815,32 @@ class TestMegaMoEFastPrepare(CustomTestCase):
 
     def test_padding_wraps_across_narrow_expert_shards(self):
         # One padded row per rank, 384 experts, EP128, Top-6.
-        ids = torch.stack(
-            [
-                self.mega_mod.get_padding_expert_ids(
-                    6, torch.device("cpu"), expert_start=start, num_experts=384
-                )
-                for start in range(0, 384, 3)
-            ]
-        )
+        x = torch.ones(2, 4)
+        bound = torch.tensor(1, dtype=torch.int32)
+        padding = []
+        for start in range(0, 384, 3):
+            state = _MegaMoEState(
+                "ep",
+                torch.arange(6).repeat(2, 1),
+                torch.tensor([[1.0] * 6, [0.0] * 6]),
+                buffer_capacity=2,
+                valid_topk_ids=True,
+                ep_size=128,
+                padding_expert_start=start,
+            )
+            fast = self.mega_mod._prepare_inputs_fast(
+                x,
+                state,
+                is_arch35=True,
+                compact_index=False,
+                num_experts=384,
+                num_token_non_padded=bound,
+            )
+            regular = self.mega_mod._prepare_inputs(x, state, True, 384)
+            torch.testing.assert_close(fast, regular)
+            self.assertEqual(fast[1][0].tolist(), list(range(6)))
+            padding.append(fast[1][1])
+        ids = torch.stack(padding)
         self.assertEqual(ids[-1].tolist(), [381, 382, 383, 0, 1, 2])
         self.assertEqual(torch.bincount(ids.flatten()).tolist(), [2] * 384)
 
@@ -1059,7 +1077,9 @@ class TestMegaMoEShared(CustomTestCase):
             self.assertGreater(x.shape[0], 0)
             self.assertIsNone(kwargs["x_active_mask"])
             if rows:
-                torch.testing.assert_close(kwargs["topk_ids"], ids)
+                torch.testing.assert_close(kwargs["topk_ids"][:1], ids[:1])
+                self.assertEqual(kwargs["topk_ids"][1:].tolist(), [[2, 3], [2, 3]])
+                torch.testing.assert_close(topk_weights, weights)
             return x * (topk_weights.sum(1, keepdim=True) + shared_l1_weights[0]), None
 
         for rows in (0, 3):
@@ -1068,7 +1088,13 @@ class TestMegaMoEShared(CustomTestCase):
             ids = torch.tensor([[0, 1], [3, 1], [2, 0]], dtype=torch.int32)[:rows]
             weights = torch.full((rows, 2), 1.25)
             state = _MegaMoEState(
-                "ep", ids, weights, buffer_capacity=8, valid_topk_ids=True, ep_size=2
+                "ep",
+                ids,
+                weights,
+                buffer_capacity=8,
+                valid_topk_ids=True,
+                ep_size=2,
+                padding_expert_start=2,
             )
             weights[1:] = 0  # TopK zeroes routing weights for padded rows.
             count = torch.tensor(min(rows, 1))
