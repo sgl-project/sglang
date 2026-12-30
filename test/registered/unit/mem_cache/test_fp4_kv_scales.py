@@ -109,17 +109,24 @@ class TestFP4KVScales(CustomTestCase):
         self.assertEqual(kv_args.state_data_lens[i], [t.nbytes for t in tensors])
         self.assertEqual(kv_args.state_item_lens[i], [SCALE_ROW * PAGE] * len(tensors))
 
-    def test_pd_registers_native_nvfp4_scales_one_page_per_item(self):
-        """Native NVFP4 scales keep one page per row; each item must be one
-        page, or decode reads another page's scales."""
-        pool = _pool(scales=False, native=True)
-        kv_args = KVArgs()
-        setup_state_kv_args(kv_args, _static_storage(pool))
+    def test_pd_registers_only_native_nvfp4_scales_one_page_per_item(self):
+        """Each item must be one page, or decode reads another page's scales. A
+        pool with FP8 prefill also has per-token scales; sending them too would
+        mispair the buffers with a peer that has only native ones."""
+        for scales in (False, True):
+            with self.subTest(per_token_scales=scales):
+                pool = _pool(scales=scales, native=True)
+                kv_args = KVArgs()
+                setup_state_kv_args(kv_args, _static_storage(pool))
 
-        i = kv_args.state_types.index(StateType.BLOCK_SCALE)
-        tensors = pool.native_k_scale_buffer + pool.native_v_scale_buffer
-        self.assertEqual(kv_args.state_data_ptrs[i], [t.data_ptr() for t in tensors])
-        self.assertEqual(kv_args.state_item_lens[i], [PAGE * SCALE_ROW] * len(tensors))
+                i = kv_args.state_types.index(StateType.BLOCK_SCALE)
+                tensors = pool.native_k_scale_buffer + pool.native_v_scale_buffer
+                self.assertEqual(
+                    kv_args.state_data_ptrs[i], [t.data_ptr() for t in tensors]
+                )
+                self.assertEqual(
+                    kv_args.state_item_lens[i], [PAGE * SCALE_ROW] * len(tensors)
+                )
 
     def test_unquantized_pool_registers_no_block_scales(self):
         kv_args = KVArgs()
