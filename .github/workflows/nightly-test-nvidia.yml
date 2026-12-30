@@ -16,7 +16,7 @@ on:
         # A free-text field rather than a choice: `on:` blocks take no
         # expressions, so an options list would be a second copy of the matrix
         # below to keep in sync. Matched in _pr-test-stage.yml.
-        description: 'runner_config to run alone, or "diffusion" (empty or "all" runs every one)'
+        description: 'runner_config to run alone, "diffusion" or "magi2" (empty or "all" runs every one)'
         required: false
         type: string
         default: 'all'
@@ -40,7 +40,7 @@ on:
         type: string
         default: ''
       runner_filter:
-        description: 'Select which runner_config to run (leave empty or "all" to run all)'
+        description: 'Select a runner_config, "diffusion" or "magi2" (leave empty or "all" to run all)'
         required: false
         type: string
         default: 'all'
@@ -187,6 +187,34 @@ jobs:
         if: always()
         run: bash scripts/ci/cuda/ci_cleanup_venv.sh
 
+  # Like the diffusion benchmark, this needs the diffusion install. Only opt
+  # the B200 pool into scheduled runs after mounting the assembled checkpoint.
+  nightly-test-magi2:
+    if: >-
+      github.repository == 'sgl-project/sglang' &&
+      (inputs.runner_filter == 'magi2' ||
+       ((inputs.runner_filter == '' || inputs.runner_filter == 'all') && vars.MAGI2_MODEL_PATH != ''))
+    runs-on: 4-gpu-b200
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_ref || github.sha }}
+          persist-credentials: false
+      - name: Install diffusion dependencies
+        run: bash scripts/ci/cuda/ci_install_dependency.sh diffusion
+      - name: Generate a MAGI-2 Base video with audio
+        env:
+          SGLANG_IS_IN_CI: true
+          HF_HUB_OFFLINE: "1"
+          MAGI2_MODEL_PATH: ${{ vars.MAGI2_MODEL_PATH }}
+        run: |
+          export MAGI2_MODEL_PATH="${MAGI2_MODEL_PATH:-${SGLANG_DIFFUSION_CACHE_ROOT}/MAGI-2}"
+          python3 -m pytest -s -q python/sglang/multimodal_gen/test/server/test_server_magi2_base.py
+      - name: Clean up per-job venv
+        if: always()
+        run: bash scripts/ci/cuda/ci_cleanup_venv.sh
+
   # Consolidate performance metrics from all jobs
   consolidate-metrics:
     if: github.repository == 'sgl-project/sglang' && always()
@@ -236,6 +264,7 @@ jobs:
     needs:
       - nightly-test
       - nightly-test-diffusion
+      - nightly-test-magi2
       - consolidate-metrics
     runs-on: ubuntu-latest
     steps:
