@@ -2,33 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.mega_moe import MegaMoeInput
     from sglang.srt.models.deepseek_v4_mhc import HcSubLayer
-
-
-def bind_mega_moe_input(layer) -> Callable[[torch.Tensor], MegaMoeInput | None] | None:
-    """Bind the target model only. The workspace itself is resolved per batch."""
-    cfg = layer.hc_cfg
-    if (
-        not envs.SGLANG_NPU_DEEPGEMM_MHC_DIRECT.get()
-        or cfg.cp_prefill
-        or cfg.mult != 4
-        or cfg.sinkhorn_iters < 1
-    ):
-        return None
-    experts = layer.mlp.experts
-    if experts.is_draft:
-        return None
-    provider = experts.dispatcher.fused_experts
-    return provider.bind_mhc_input() if provider is not None else None
 
 
 def try_draft_premix(x, pre):

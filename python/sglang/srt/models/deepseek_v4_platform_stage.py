@@ -245,14 +245,6 @@ class NonCudaDecoderMixin:
             accepts_mxfp8=False,
             hc=self.ffn_hc,
         )
-        if self.moe_a2a_backend.is_ascend_ops() and self.local_boundary.norm_fusable:
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import (
-                bind_mega_moe_input,
-            )
-
-            self.local_boundary = self.local_boundary._replace(
-                mega_moe_input=bind_mega_moe_input(self)
-            )
         # MOE[i] -> ATTN[i+1]
         if self._next_layer is not None:
             self.next_boundary = mhc.make_boundary(

@@ -1164,14 +1164,9 @@ class ExecMoe(msgspec.Struct):
     moe_ascend_ops_config: A[
         Optional[str],
         (
-            "AscendOps MoE configuration shared by the main and draft models. "
-            "Prefill defaults to 'alltoallv' and decode to 'low_latency'. "
-            "CANN (default) supports 'fused_op' in either or both phases. "
-            "DeepGEMM-Ascend requires 'fused_op' for both phases because "
-            "they share packed expert weights. Use '"
-            '{"prefill": "fused_op", "decode": "fused_op", '
-            '"fused_op_provider": "deepgemm"}'
-            "'."
+            "AscendOps MoE configuration as JSON. 'fused_op_provider' defaults "
+            "to 'cann'. Selecting 'deepgemm' requires 'fused_op' for both "
+            "prefill and decode."
         ),
     ] = None
     elastic_ep_backend: A[

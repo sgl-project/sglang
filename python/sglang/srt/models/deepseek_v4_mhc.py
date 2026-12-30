@@ -68,7 +68,6 @@ from sglang.srt.utils import (
 _is_cpu = is_cpu() and cpu_has_amx_support()
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
-_is_npu = current_platform.is_npu()
 _model_ops = current_platform.get_dsv4_model_ops()
 _is_xpu = is_xpu()
 
@@ -860,17 +859,6 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     )
 
 
-def _can_use_npu_mega_mhc(
-    next: HcNextBoundary, y: torch.Tensor, residual: torch.Tensor
-) -> bool:
-    return (
-        next.mega_moe_input is not None
-        and y.dtype == residual.dtype == torch.bfloat16
-        and y.is_contiguous()
-        and residual.is_contiguous()
-    )
-
-
 def _post_fusion(
     hc: HcSubLayer,
     y: torch.Tensor,
@@ -887,11 +875,9 @@ def _post_fusion(
         next is not None
         and next.norm_fusable
         and next.hc is not None
+        and next.extend
+        and _can_use_mega_mhc(cfg)
         and y.shape[0] > 0
-        and (
-            (next.extend and _can_use_mega_mhc(cfg))
-            or (_is_npu and _can_use_npu_mega_mhc(next, y, residual))
-        )
     ):
         if _is_hip:
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
@@ -904,8 +890,6 @@ def _post_fusion(
                 flashinfer=deepgemm_pair_takes_flashinfer(),
             )
         elif next.mega_moe_input is not None:
-            # Keep the same residual and normalization kernel even when the
-            # activations must be quantized one tile at a time.
             moe_input = next.mega_moe_input(y)
         updated, normalized, stats = mhc_mega_boundary(
             y,
