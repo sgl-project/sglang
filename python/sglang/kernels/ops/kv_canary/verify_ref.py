@@ -249,6 +249,9 @@ def launch_canary_verify_kernel_torch_reference(
     base_idx = int(
         violation_write_index.new_empty(()).copy_(violation_write_index[0]).item()
     )
+    int32_max = (1 << 31) - 1
+    if base_idx < 0 or base_idx >= int32_max:
+        return
     ring_capacity = int(violation_ring.shape[0])
 
     new_rows = torch.zeros(
@@ -266,7 +269,7 @@ def launch_canary_verify_kernel_torch_reference(
         ]
         violation_ring.copy_(ring_host.to(violation_ring.device))
 
-    violation_write_index[0] = violation_write_index[0] + num_new_violations
+    violation_write_index[0] = min(int32_max, base_idx + num_new_violations)
 
 
 def compute_slot_hash(buf_i64: torch.Tensor, source_slot_idx: int) -> int:

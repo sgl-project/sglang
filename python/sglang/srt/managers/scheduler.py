@@ -7701,8 +7701,11 @@ class Scheduler(
         # O(queue) get_loads for both sinks; the fully-idle publish runs
         # post-flush below.
         fully_idle = self.is_fully_idle()
-        if fully_idle and getattr(self, "_prefix_checker", None) is not None:
-            self._prefix_checker.drain()
+        if fully_idle:
+            if getattr(self, "_prefix_checker", None) is not None:
+                self._prefix_checker.drain()
+            for manager in getattr(self, "_canary_managers", ()):
+                manager.drain()
         if not fully_idle:
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
             now = time.monotonic()
