@@ -1,11 +1,10 @@
 import subprocess
 import unittest
-from types import SimpleNamespace
 
 import requests
 
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import get_rdma_devices_args
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
@@ -21,7 +20,7 @@ register_cuda_ci(
     est_time=189,
     stage="base-c",
     runner_config="4-gpu-h100",
-    disabled="Temporarily disabled until the next Mooncake release includes the PyTorch 2.13 collective forwarding fix.",
+    disabled="Temporarily disabled: Mooncake 0.3.14 EP JIT intermittently fails to spawn nvcc (exit_code=127, kvcache-ai/Mooncake#5316); re-enable once CI bumps to a Mooncake release that includes kvcache-ai/Mooncake#5356.",
 )
 
 ib_devices = get_rdma_devices_args()
@@ -38,6 +37,9 @@ class TestTP(CustomTestCase):
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            # Log each Mooncake EP JIT compile and cache event, to debug the
+            # intermittent nvcc exit_code=127 (kvcache-ai/Mooncake#5316).
+            env={"MOONCAKE_EP_JIT_LOG": "1"},
             other_args=[
                 "--trust-remote-code",
                 "--tp",
@@ -75,15 +77,7 @@ class TestTP(CustomTestCase):
         terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 

@@ -2,54 +2,137 @@
 """SGLang's post-verify CUDA graphs for the EAGLE verify
 (SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH): sampling and acceptance, the commit
 outputs and, on a side stream, the mamba state commit, for every batch a graph can
-reproduce; any other batch runs SGLang's eager path."""
+reproduce; any other batch runs SGLang's eager path.
+
+The side-stream commit may run after the scheduler reused a finished request's
+row, so it writes the verify forward's slots, staged with the round's inputs.
+
+Every capture shares one graph pool, so a capture's temporaries, freed when it ends,
+may back a later capture's tensors, which every replay of the earlier graph then
+rewrites. A round's outputs must outlive the next round's replay: the host copy
+(copy_stream, or the async D2H worker under Confidential Computing) may read them
+after that replay is enqueued. So each slot keeps its outputs in static buffers
+allocated outside the pool, which its graph fills with one grouped copy; only
+temporaries live in the pool."""
 
 from __future__ import annotations
 
+import gc
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_map_only
 
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
+from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative.eagle_utils import eagle_sample
+from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 if TYPE_CHECKING:
+    from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 logger = logging.getLogger(__name__)
 
 # Eager rounds per post-verify key before its graphs are captured.
 _NUM_WARMUP = 2
-# XORed into the server seed so these draws differ from other samplers'.
-_SIM_ACC_LEN_DOMAIN = 0x0F3D6B8C2A915E47
-# Arbitrary bound on post-verify graph sets (key x verify logits buffer); a batch
-# past it runs SGLang's eager path.
-_MAX_POST_VERIFY_STATES = 64
+# Bound on post-verify graph sets (key x verify logits buffer); a batch past it runs
+# SGLang's eager path. Main's 64 while the pool grows per key: not presized, or a
+# capture outgrew the presize.
+_MAX_POST_VERIFY_STATES = 256
+_MAX_UNPRESIZED_POST_VERIFY_STATES = 64
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
 
 
-def simulated_acc_len_generator(seed: int) -> torch.Generator:
-    """The forced acceptance lengths' generator (SGLANG_SIMULATE_ACC_LEN), seeded
-    alike on every rank from the server seed."""
-    return torch.Generator().manual_seed(
-        (int(seed) ^ _SIM_ACC_LEN_DOMAIN) & 0x7FFFFFFFFFFFFFFF
+# Headroom for the body's other large temporaries besides its fp32 vocab-wide buffers.
+_PRESIZE_MARGIN = 64 << 20
+# Device memory left outside the pool after presizing, for the rest of the process.
+_PRESIZE_SPARE = 1 << 30
+
+
+def pool_presize_bytes(
+    *,
+    max_requests: int,
+    tokens_per_request: int,
+    vocab: int,
+    num_buffers: int,
+    reserved: int,
+    free_bytes: Callable[[], int],
+) -> int:
+    """num_buffers fp32 [requests * tokens, vocab] buffers plus a margin; 0 when the
+    largest segment reserved holds them, or (the pool grows per key) without
+    _PRESIZE_SPARE to spare."""
+    nbytes = num_buffers * max_requests * tokens_per_request * vocab * 4
+    nbytes += _PRESIZE_MARGIN
+    if nbytes <= reserved:
+        return 0
+    free_bytes = free_bytes()
+    if free_bytes < nbytes + _PRESIZE_SPARE:
+        logger.warning(
+            "The post-verify graph pool is not presized: %.2f GiB free for %.2f GiB",
+            free_bytes / 2**30,
+            nbytes / 2**30,
+        )
+        return 0
+    logger.info(
+        "The post-verify graph pool is presized to %.2f GiB (%d buffers of %d requests "
+        "x %d tokens, vocab %d)",
+        nbytes / 2**30,
+        num_buffers,
+        max_requests,
+        tokens_per_request,
+        vocab,
     )
+    return nbytes
+
+
+def allocator_keeps_presize_unsplit() -> bool:
+    """Whether PYTORCH_CUDA_ALLOC_CONF / PYTORCH_ALLOC_CONF set expandable segments (the
+    pool already stays small) or max_split_size_mb (the presized block is never split)."""
+    conf = ",".join(
+        os.environ.get(var, "")
+        for var in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+    )
+    conf = conf.replace(" ", "").lower()
+    return "expandable_segments:true" in conf or "max_split_size_mb" in conf
 
 
 class EaglePostVerifyGraphs:
     """The verify's post-section in SGLang's own CUDA graphs, one set per key: batch
     size, sampling mode, forced acceptance, tracking and the verify logits buffer."""
 
-    def __init__(self, *, target_worker: Any, simulated_acc_len_rng: torch.Generator):
+    def __init__(
+        self,
+        *,
+        target_worker: Any,
+        simulated_acc_len_rng: torch.Generator,
+        speculative_runtime_hooks: Any = STOCK_SPECULATIVE_RUNTIME_HOOKS,
+    ):
         self._target_worker = target_worker
+        self._speculative_runtime_hooks = speculative_runtime_hooks
+        # Whether the commit writes recurrent state slots; resolved at first use.
+        self._stages_state_slots: Optional[bool] = None
         self._graphs = _PostVerifyGraphs(
             body=self._body,
             commit=self._commit,
             sim_rng=simulated_acc_len_rng,
         )
+        # A private pool never returns segments: a capture that needs more than the
+        # largest segment reserved takes and frees its largest-batch scratch, so later
+        # keys split that segment.
+        self._graphs.presize = self._pool_presize_bytes
 
     def run(
         self,
@@ -61,9 +144,9 @@ class EaglePostVerifyGraphs:
         max_top_k: Optional[int] = None,
     ) -> Optional[tuple]:
         """(predict, accept_lens, accept_index, new_seq_lens, bonus_tokens,
-        draft-extend inputs) from the post-verify graphs, or None when SGLang's
-        sampling and commit run eagerly. max_top_k: the compact top-k branch's
-        support (compact_verify_max_top_k), None for the dense branch."""
+        draft-extend inputs) from the post-verify graphs, or None when the eager
+        accept runs instead. max_top_k: the compact top-k branch's support
+        (compact_verify_max_top_k), None for the dense branch."""
         self.join()
         key = self._key(
             batch, verify_input, logits_output, can_run_cuda_graph, max_top_k
@@ -72,17 +155,77 @@ class EaglePostVerifyGraphs:
             return None
         return self._graphs.run(
             key=key,
-            inputs=_post_verify_inputs(batch, verify_input),
+            inputs=_post_verify_inputs(
+                batch, verify_input, self._verify_state_slots(batch)
+            ),
             make_slot=lambda staged: self._make_slot(
                 staged, batch, verify_input, logits_output, max_top_k
             ),
             sim_max_len=verify_input.max_tree_depth,
         )
 
+    def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
+        """The verify forward's state slots, which the mamba commit writes; None
+        for a model without recurrent state."""
+        model_runner = self._target_worker.model_runner
+        if self._stages_state_slots is None:
+            self._stages_state_slots = (
+                mambaish_config(model_runner.model_config) is not None
+            )
+        if not self._stages_state_slots:
+            return None
+        return model_runner.attn_backend.forward_state_slots(
+            len(batch.seq_lens), batch.mamba_track_indices
+        )
+
+    def eager_simulated_accept_length(
+        self, *, max_tree_depth: int, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        """A forced acceptance length (SGLANG_SIMULATE_ACC_LEN) for a round these graphs
+        do not replay, drawn from their stream and staged on the device as a replay
+        would, so the eager verify takes the same fused chain; None when off."""
+        return self._graphs.draw_sim_len_on(max_tree_depth, device)
+
     def join(self) -> None:
         """Order the current stream after the last side-stream mamba state commit; the
         worker calls it once the draft extend is enqueued."""
         self._graphs.join()
+
+    def _pool_presize_bytes(self, slot: SimpleNamespace, reserved: int) -> int:
+        if slot.facts.all_greedy or slot.sampled_vocab == 0:
+            return 0
+        # Dense: target_probs and draft_probs. Compact on SM10x: the clusters branch of
+        # flashinfer.top_k(sorted=True), one int32 [rows, 4 * vocab] overflow buffer.
+        if slot.max_top_k is None:
+            num_buffers = 2
+        elif torch.cuda.get_device_capability(slot.device)[0] == 10:
+            num_buffers = 4
+        else:
+            num_buffers = 0  # radix top-k
+        # a sharded body that sampled the vocabulary keeps the fp32 logits it gathered
+        if slot.logits_layout is not None and slot.logits_layout.kind == "vocab":
+            num_buffers += 1
+        if num_buffers == 0:
+            return 0
+        if allocator_keeps_presize_unsplit():
+            print_info_once(
+                "The post-verify graph pool is not presized: allocator config"
+            )
+            return 0
+
+        def free_bytes() -> int:
+            torch.cuda.empty_cache()  # so the free reading counts cached blocks
+            return torch.cuda.mem_get_info()[0]
+
+        graph_sizes = self._target_worker.model_runner.decode_cuda_graph_capture_bs
+        return pool_presize_bytes(
+            max_requests=max([slot.num_requests, *graph_sizes]),
+            tokens_per_request=slot.tokens_per_request,
+            vocab=slot.sampled_vocab,
+            num_buffers=num_buffers,
+            reserved=reserved,
+            free_bytes=free_bytes,
+        )
 
     def _key(
         self,
@@ -95,27 +238,27 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         info = batch.sampling_info
-        watermark = self._target_worker.model_runner.watermark_state
+        logits_layout = logits_output.next_token_logits_layout
+        is_vocab_sharded = logits_layout is not None and logits_layout.kind == "vocab"
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
             or verify_input.topk != 1
-            or batch.has_grammar
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
-            or info.acc_additive_penalties is not None
-            or info.acc_scaling_penalties is not None
-            or info.logit_bias is not None
-            or info.sampling_seed is not None
-            or info.need_min_p_sampling
-            or (watermark is not None and info.has_watermark_candidates)
+            or info.facts.edits_logits
+            # the replayed sampling info carries no seeds and no min-p
+            or info.facts.seeded
+            or info.facts.need_min_p
+            # compute_spec_logprobs reads the gathered logits off logits_output
+            or (batch.return_logprob and is_vocab_sharded)
         ):
             return None
         return (
             len(batch.seq_lens),
-            bool(info.is_all_greedy),
-            bool(info.need_top_k_sampling),
-            bool(info.need_top_p_sampling),
+            bool(info.facts.all_greedy),
+            bool(info.facts.need_top_k),
+            bool(info.facts.need_top_p),
             max_top_k,
             SIMULATE_ACC_LEN > 0,
             batch.mamba_track_indices is not None,
@@ -123,6 +266,8 @@ class EaglePostVerifyGraphs:
             verify_input.max_tree_depth,
             # the graphs read the verify logits in place; a runner may own several
             logits_output.next_token_logits.data_ptr(),
+            # shards borrow the full logits storage, so the pointer alone is ambiguous
+            is_vocab_sharded,
         )
 
     def _make_slot(
@@ -140,11 +285,19 @@ class EaglePostVerifyGraphs:
             num_requests=len(batch.seq_lens),
             tokens_per_request=verify_input.draft_token_num,
             max_tree_depth=verify_input.max_tree_depth,
-            is_all_greedy=bool(info.is_all_greedy),
-            need_top_k=bool(info.need_top_k_sampling),
-            need_top_p=bool(info.need_top_p_sampling),
+            # Only the facts the key holds: a replay never reads the capture
+            # round's any_greedy, npu eligibility, or max_top_k (the slot's own
+            # max_top_k below is the compact target support's bound).
+            facts=SamplingFacts(
+                all_greedy=info.facts.all_greedy,
+                need_top_k=info.facts.need_top_k,
+                need_top_p=info.facts.need_top_p,
+            ),
             max_top_k=max_top_k,
+            unused_sampling_tensor=torch.empty(0, device=batch.device),
+            return_logprob=bool(batch.return_logprob),
             logits=logits_output.next_token_logits,
+            logits_layout=logits_output.next_token_logits_layout,
             staged=staged,
             device=batch.device,
             forward_mode=batch.forward_mode,
@@ -161,7 +314,9 @@ class EaglePostVerifyGraphs:
         post-verify graph."""
         from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 
-        predict, accept_lens, accept_index = _sample(slot)
+        predict, accept_lens, accept_index, slot.sampled_vocab = _sample(
+            slot, self._speculative_runtime_hooks.local_keys
+        )
         new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = (
             prepare_verify_commit_outputs(
                 predict,
@@ -186,13 +341,21 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 
         # the batch fields the commit reads, on the slot's staged copies
+        staged = slot.staged
         batch_view = SimpleNamespace(
             forward_mode=slot.forward_mode,
-            seq_lens=slot.staged["seq_lens"],
-            req_pool_indices=slot.staged["req_pool_indices"],
-            mamba_track_indices=slot.staged.get("track_indices"),
+            seq_lens=staged["seq_lens"],
+            req_pool_indices=staged["req_pool_indices"],
+            mamba_track_indices=staged.get("track_indices"),
             tree_cache=slot.tree_cache,
         )
+        state_slots = None
+        if "state_slots" in staged:
+            state_slots = ForwardStateSlots(
+                staged["state_slots"],
+                staged.get("track_state_slots"),
+                staged.get("request_units"),
+            )
         commit_mamba_states_after_verify(
             self._target_worker,
             batch_view,
@@ -200,36 +363,28 @@ class EaglePostVerifyGraphs:
             outputs[2],
             slot.tokens_per_request,
             prepared_step_indices=outputs[6],
+            state_slots=state_slots,
         )
 
 
-def _sample(slot: SimpleNamespace) -> tuple:
-    """SGLang's eagle_sample over the slot's staged copies, with the injected
-    acceptance length read on the device."""
-    from sglang.srt.speculative.eagle_utils import eagle_sample
-
+def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
+    """eagle_sample over the slot's staged inputs with the hooks' local keys, and the
+    vocabulary width it sampled over."""
     staged = slot.staged
+    unused = slot.unused_sampling_tensor
+    # Only the staged tensors change between replays; the rest stay empty or None
+    # so a stray read fails rather than seeing the capture round's values.
+    assert slot.facts.all_greedy or "temperatures" in staged
     sampling_info = SimpleNamespace(
-        acc_additive_penalties=None,
-        acc_scaling_penalties=None,
+        penalties=None,
         logit_bias=None,
-        sampling_seed=None,
-        has_watermark_candidates=False,
-        is_all_greedy=slot.is_all_greedy,
-        need_top_k_sampling=slot.need_top_k,
-        need_top_p_sampling=slot.need_top_p,
-        need_min_p_sampling=False,
-        temperatures=staged.get("temperatures"),
-        top_ks=staged.get("top_ks"),
-        top_ps=staged.get("top_ps"),
-    )
-    batch_view = SimpleNamespace(
-        device=slot.device,
-        forward_mode=slot.forward_mode,
-        seq_lens=staged["seq_lens"],
-        req_pool_indices=staged["req_pool_indices"],
-        sampling_info=sampling_info,
-        return_logprob=False,
+        sampling_seeds=None,
+        watermark=None,
+        facts=slot.facts,
+        temperatures=staged.get("temperatures", unused),
+        top_ks=staged.get("top_ks", unused),
+        top_ps=staged.get("top_ps", unused),
+        min_ps=unused,
     )
     verify_view = SimpleNamespace(
         draft_token=staged["draft_tokens"],
@@ -240,15 +395,41 @@ def _sample(slot: SimpleNamespace) -> tuple:
         retrieve_next_sibling=staged["retrieve_next_sibling"],
         tree_topk=1,
         draft_probs=None,
+        custom_mask=None,
+        positions=None,
     )
-    return eagle_sample(
+    batch = SimpleNamespace(
+        device=slot.device,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        seq_lens=staged["seq_lens"],
+        sampling_info=sampling_info,
+        req_pool_indices=staged["req_pool_indices"],
+        return_logprob=slot.return_logprob,
+    )
+    logits_output = LogitsProcessorOutput(
+        next_token_logits=slot.logits,
+        next_token_logits_layout=slot.logits_layout,
+    )
+    predict, accept_lens, accept_index = eagle_sample(
         verify_view,
-        batch_view,
-        SimpleNamespace(next_token_logits=slot.logits),
+        batch,
+        logits_output,
+        slot.logits,
+        sampling_info,
+        watermark=False,
         uno_target_max_top_k=slot.max_top_k,
         simulated_acc_len=staged.get("sim_accept_len"),
         sparse_bonus_argmax=slot.max_top_k is not None,
+        local_keys=local_keys,
     )
+    # a sharded body gathers the full vocabulary unless it sampled on the shards (0)
+    layout = logits_output.next_token_logits_layout
+    sampled_vocab = (
+        0
+        if layout is not None and layout.kind == "vocab"
+        else logits_output.next_token_logits.shape[-1]
+    )
+    return predict, accept_lens, accept_index, sampled_vocab
 
 
 class _PostVerifyGraphs:
@@ -262,7 +443,12 @@ class _PostVerifyGraphs:
         # verify draws too; once per round, whatever else uses the global RNG
         self._sim_rng = sim_rng
         self._states: dict[tuple, SimpleNamespace] = {}
+        self._max_states = _MAX_POST_VERIFY_STATES
         self._pool = None
+        # (slot, largest segment reserved) -> bytes of a new segment its capture takes
+        # and frees, 0 when that segment holds the key's buffers
+        self.presize: Optional[Callable] = None
+        self._reserved = 0
         self._side_stream = self._main_done = self._commit_done = None
         self._commit_pending = False
         # The host runs up to ~2 rounds ahead; a pinned slot is rewritten only after
@@ -276,7 +462,10 @@ class _PostVerifyGraphs:
     ) -> Optional[tuple]:
         state = self._states.get(key)
         if state is None:
-            if len(self._states) >= _MAX_POST_VERIFY_STATES:
+            if len(self._states) >= self._max_states:
+                print_warning_once(
+                    f"{len(self._states)} post-verify graph keys: new ones run eagerly"
+                )
                 return None
             state = self._states[key] = SimpleNamespace(
                 warmups=0, turn=0, slots=[None, None]
@@ -292,6 +481,7 @@ class _PostVerifyGraphs:
                 )
             slot = state.slots[turn] = make_slot(staged)
             slot.staged, slot.graph, slot.commit_graph = staged, None, None
+            slot.outputs = None
             slot.load_plan = (
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
@@ -303,6 +493,17 @@ class _PostVerifyGraphs:
                 state.warmups += 1
                 outputs = self._body(slot)
                 self._commit(slot, outputs)
+                if slot.outputs is None:
+                    # the slot's static outputs, outside the graph pool
+                    slot.outputs = tree_map_only(
+                        torch.Tensor,
+                        lambda t: torch.empty_like(
+                            t, memory_format=torch.contiguous_format
+                        ),
+                        outputs,
+                    )
+                # the copy the graph will run, compiled outside the capture
+                _copy_outputs(slot.outputs, outputs)
                 return outputs[:6]
             self._capture(slot)
         slot.graph.replay()
@@ -368,6 +569,16 @@ class _PostVerifyGraphs:
         )
         return host, turn
 
+    def draw_sim_len_on(
+        self, max_len: int, device: torch.device
+    ) -> Optional[torch.Tensor]:
+        sim_len, turn = self._draw_sim_len(max_len)
+        if sim_len is None:
+            return None
+        staged = sim_len.to(device, non_blocking=True)
+        self._record_sim_done(turn)
+        return staged
+
     def _record_sim_done(self, turn: int) -> None:
         if self._sim_done[turn] is None:
             self._sim_done[turn] = torch.cuda.Event()
@@ -380,37 +591,106 @@ class _PostVerifyGraphs:
             self._pool = torch.cuda.graph_pool_handle()
             self._side_stream = torch.cuda.Stream()
             self._main_done, self._commit_done = torch.cuda.Event(), torch.cuda.Event()
-        graph = torch.cuda.CUDAGraph()
-        with graph_capture(stream=torch.cuda.current_stream()) as ctx:
+        # the eager warm-ups allocated the slot's static outputs
+        assert slot.outputs is not None, "post-verify capture before a warm-up"
+        presize = 0
+        # past main's bound the pool grows per key anyway
+        if (
+            self.presize is not None
+            and self._max_states > _MAX_UNPRESIZED_POST_VERIFY_STATES
+        ):
+            presize = self.presize(slot, self._reserved)
+            self._reserved = max(self._reserved, presize)
+        gc_was_enabled = gc.isenabled()
+        # A collection here can destroy an unreachable older graph, which is not
+        # permitted on a capturing stream and aborts the process.
+        gc.disable()
+        try:
+            graph = torch.cuda.CUDAGraph()
+            with graph_capture(stream=torch.cuda.current_stream()) as ctx:
+                with torch.cuda.graph(
+                    graph,
+                    pool=self._pool,
+                    stream=ctx.stream,
+                    capture_error_mode="thread_local",
+                ):
+                    if presize:  # one segment for the largest key; later keys split it
+                        scratch = torch.empty(
+                            presize, dtype=torch.uint8, device=slot.device
+                        )
+                        del scratch
+                    reserved = _large_pool_reserved()
+                    _copy_outputs(slot.outputs, self._body(slot))
+                    grew = _large_pool_reserved() > reserved
+            # Captured after the main graph in the same pool and replayed after it.
+            commit_graph = torch.cuda.CUDAGraph()
+            self._side_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.graph(
-                graph,
+                commit_graph,
                 pool=self._pool,
-                stream=ctx.stream,
+                stream=self._side_stream,
                 capture_error_mode="thread_local",
             ):
-                outputs = self._body(slot)
-        # Captured after the main graph in the same pool and replayed after it.
-        commit_graph = torch.cuda.CUDAGraph()
-        self._side_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.graph(
-            commit_graph,
-            pool=self._pool,
-            stream=self._side_stream,
-            capture_error_mode="thread_local",
+                self._commit(slot, slot.outputs)
+            torch.cuda.current_stream().wait_stream(self._side_stream)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+        # e.g. no presize, a larger adaptive draft, or a padded sharded body's gather
+        if self._max_states > _MAX_UNPRESIZED_POST_VERIFY_STATES and _on_any_tp_rank(
+            grew
         ):
-            self._commit(slot, outputs)
-        torch.cuda.current_stream().wait_stream(self._side_stream)
-        slot.graph, slot.commit_graph, slot.outputs = graph, commit_graph, outputs
+            self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
+        slot.graph, slot.commit_graph = graph, commit_graph
         logger.info(
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
 
 
+def _large_pool_reserved() -> int:
+    return torch.cuda.memory_stats()["reserved_bytes.large_pool.current"]
+
+
+def _on_any_tp_rank(flag: bool) -> bool:
+    """So every TP rank keeps one key bound: a key one rank captures and another runs
+    eagerly hangs the capture's collectives."""
+    from sglang.srt.runtime_context import get_parallel
+
+    if get_parallel().tp_size == 1:
+        return flag
+    flag = torch.tensor([flag], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MAX, group=get_parallel().tp_group.cpu_group
+    )
+    return bool(flag.item())
+
+
+def _copy_outputs(dsts: tuple, srcs: tuple) -> None:
+    """Copy a round's outputs into a slot's static ones of the same structure, shapes
+    and dtypes, as the graph runners fill their static buffers: one grouped copy, a
+    single launch while every output has at most 8192 elements."""
+    from sglang.srt.model_executor.runner_utils.buffers import _grouped_foreach_copy_
+
+    dst_leaves, dst_spec = tree_flatten(dsts)
+    src_leaves, src_spec = tree_flatten(srcs)
+    assert dst_spec == src_spec, "post-verify outputs changed structure"
+    pairs = [(d, s) for d, s in zip(dst_leaves, src_leaves) if s is not None]
+    for d, s in pairs:
+        assert d.shape == s.shape and d.dtype == s.dtype, (
+            f"post-verify output changed: {tuple(s.shape)} {s.dtype}, "
+            f"static buffer {tuple(d.shape)} {d.dtype}"
+        )
+    _grouped_foreach_copy_([d for d, _ in pairs], [s for _, s in pairs])
+
+
 def _post_verify_inputs(
-    batch: ScheduleBatch, verify_input: Any
+    batch: ScheduleBatch,
+    verify_input: Any,
+    state_slots: Optional[ForwardStateSlots] = None,
 ) -> dict[str, torch.Tensor]:
-    """The round's inputs the post-verify graphs read, staged into fixed buffers."""
+    """The round's inputs the post-verify graphs read, staged into fixed buffers.
+    ``state_slots``: the verify forward's own, which the mamba commit writes."""
     info = batch.sampling_info
     inputs = {
         "draft_tokens": verify_input.draft_token,
@@ -420,10 +700,16 @@ def _post_verify_inputs(
         "seq_lens": batch.seq_lens,
         "req_pool_indices": batch.req_pool_indices,
     }
-    if not info.is_all_greedy:
+    if not info.facts.all_greedy:
         inputs.update(
             temperatures=info.temperatures, top_ks=info.top_ks, top_ps=info.top_ps
         )
     if batch.mamba_track_indices is not None:
         inputs["track_indices"] = batch.mamba_track_indices
+    if state_slots is not None:
+        inputs["state_slots"] = state_slots.working
+        if state_slots.track is not None:
+            inputs["track_state_slots"] = state_slots.track
+        if state_slots.request_units is not None:
+            inputs["request_units"] = state_slots.request_units
     return inputs

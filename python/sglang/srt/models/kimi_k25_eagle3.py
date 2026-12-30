@@ -31,6 +31,7 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -39,8 +40,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, DeepseekV2MLP
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BumpAllocator, add_prefix
+from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +124,7 @@ class Eagle3MLADecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("self_attn.fused_qkv_a_proj_with_mqa", prefix),
         )
+        attn.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
         # Recompute fused-proj-dependent flags so they reflect the new input dim.
         attn.has_fused_proj = True
         attn._use_min_latency_fused_a_gemm = False
@@ -322,6 +325,13 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
 
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.SINGLE_GROUP)
 
+    @staticmethod
+    def own_quant_config(hf_config, quant_config):
+        """Like deepseek_nextn: modelopt_fp4 is target-only; the draft is bf16."""
+        if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
+            return None
+        return quant_config
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -330,14 +340,13 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        # Match deepseek_nextn behavior: modelopt_fp4 is target-only and the
-        # bf16 draft must not inherit the FP4 quant method.
-        if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
+        loader_quant_config = quant_config
+        quant_config = self.own_quant_config(config, quant_config)
+        if loader_quant_config is not None and quant_config is None:
             logger.warning(
                 "Overriding Eagle3DeepseekV2ForCausalLM quant config for "
                 "modelopt_fp4 target; draft weights are bf16."
             )
-            quant_config = None
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
 
@@ -411,19 +420,16 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
             return
         del self.model.embed_tokens.weight
         self.model.embed_tokens.weight = embed
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def set_embed_and_head(self, embed: torch.Tensor, head: torch.Tensor) -> None:
         del self.model.embed_tokens.weight
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-
-    def get_hot_token_id(self):
-        return self.hot_token_id
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = dict(self.named_parameters())

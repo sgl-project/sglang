@@ -32,7 +32,7 @@ from sglang.srt.layers.attention.unlimited_dash_ops.page_state import (
 from sglang.srt.layers.attention.unlimited_ocr_v2_backend import (
     UnlimitedOCRV2AttnBackend,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.unlimited_ocr_dash import (
     cos_sin_2d_reference,
     local_union_reference,
@@ -40,7 +40,8 @@ from sglang.test.kernels.unlimited_ocr_dash import (
     torch_decode_page_meta,
 )
 
-register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 BS, IMG, PAGE, MM_PAD = 128, 99, 7, 1_000_000
 NUM_BLOCKS, WIDTH = 64, 12
@@ -85,8 +86,10 @@ def _prefilled_state(prompts, with_marker: bool):
     return page_state, coord_state, bt, lens.to(torch.int32)
 
 
+# Past the block table, and past several 64-column scan chunks of it.
+@pytest.mark.parametrize("max_block", [WIDTH + 3, 3 * 64 + 7])
 @pytest.mark.parametrize("with_marker", [True, False])
-def test_fused_decode_meta_matches_torch_path(with_marker):
+def test_fused_decode_meta_matches_torch_path(with_marker, max_block):
     # Prompt ends land mid-block, exactly on a block edge, and one past it.
     prompts = [_prompt(2, 60, with_marker), _prompt(3, 40, with_marker)]
     prompts.append([1] * (2 * BS - 1))
@@ -116,7 +119,7 @@ def test_fused_decode_meta_matches_torch_path(with_marker):
             page_state=fused_page,
             q_page=q_page,
             seq_lens=seq,
-            max_block=WIDTH + 3,
+            max_block=max_block,
             num_blocks=NUM_BLOCKS,
             block_size=BS,
         )
@@ -128,7 +131,7 @@ def test_fused_decode_meta_matches_torch_path(with_marker):
             seq_lens=seq,
             slot_mapping=slots,
             num_slots=num_slots,
-            max_block=WIDTH + 3,
+            max_block=max_block,
             num_blocks=NUM_BLOCKS,
         )
         assert torch.equal(q_page, ref_q_page)
@@ -227,6 +230,26 @@ def test_page2d_rope_is_bit_identical_to_torch(tokens, heads_x, heads_y, head_di
     assert torch.equal(oy, page2d_rope_reference(y, cos, sin, head_dim))
 
 
+@pytest.mark.parametrize("tokens,heads_x,heads_y,head_dim", [(33, 16, 2, 128)])
+def test_page2d_rope_pair_reads_column_slices(tokens, heads_x, heads_y, head_dim):
+    """q/k slices of a packed projection output are rotated like dense copies."""
+    gen = torch.Generator().manual_seed(tokens)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen).to(torch.bfloat16).cuda()
+
+    width = (heads_x + 2 * heads_y) * head_dim
+    packed = rand(tokens, width)
+    x = packed[:, : heads_x * head_dim]
+    y = packed[:, heads_x * head_dim : (heads_x + heads_y) * head_dim]
+    assert not x.is_contiguous() and not y.is_contiguous()
+    cos, sin = rand(tokens, head_dim), rand(tokens, head_dim)
+    ox, oy = apply_page2d_rope_pair(x, y, cos, sin, head_dim)
+    assert ox.is_contiguous() and oy.is_contiguous()
+    assert torch.equal(ox, page2d_rope_reference(x.contiguous(), cos, sin, head_dim))
+    assert torch.equal(oy, page2d_rope_reference(y.contiguous(), cos, sin, head_dim))
+
+
 def _decode_backend(prompts, page_state, coord_state, bt, *, graph: bool):
     """A backend holding only the decode-metadata state, on a prefilled batch."""
     b = object.__new__(UnlimitedOCRV2AttnBackend)
@@ -236,7 +259,7 @@ def _decode_backend(prompts, page_state, coord_state, bt, *, graph: bool):
     b.buf_width = 4
     b.num_layers = 0
     b.image_bucket_constraint = True
-    b.max_context_len = WIDTH * BS
+    b.model_config = SimpleNamespace(context_len=WIDTH * BS)
     b.max_block_static = WIDTH
     b.model_dtype = torch.float32
     b.page_state, b.coord_state = page_state, coord_state

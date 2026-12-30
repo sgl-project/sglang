@@ -34,7 +34,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=40, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 # Detect the target hardware defensively: a non-ROCm / non-gfx95 (or otherwise
 # broken) environment simply skips this test.

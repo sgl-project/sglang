@@ -223,7 +223,7 @@ void sgl_per_token_group_quant_8bit_v2(
     bool scale_ue8m0,
     bool fuse_silu_and_mul,
     const std::optional<torch::Tensor>& masked_m);
-void sgl_per_token_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor output_s);
+void musa_per_token_quant_fp8(at::Tensor input, at::Tensor output_q, at::Tensor output_s);
 
 /*
  * From csrc/moe
@@ -302,18 +302,6 @@ void apply_shuffle_mul_sum(
     const torch::Tensor& permutation,
     const std::optional<torch::Tensor>& factors);
 
-/*
- * From csrc/elementwise (DeepSeek-V4 indexer rope + hadamard quant)
- */
-void dsv4_fused_q_indexer_rope_hadamard_quant(
-    const at::Tensor& q_input,
-    at::Tensor& q_fp8,
-    const at::Tensor& weight,
-    at::Tensor& weights_out,
-    double weight_scale,
-    const at::Tensor& freqs_cis,
-    const at::Tensor& positions);
-
 void fused_qk_norm_rope(
     torch::Tensor& qkv,
     int64_t num_heads_q,
@@ -335,18 +323,7 @@ void fused_qk_norm_rope(
 /*
  * From csrc/moe/cutlass_moe/w4a8
  */
-void get_cutlass_w4a8_moe_mm_data(
-    const torch::Tensor& topk_ids,
-    torch::Tensor& expert_offsets,
-    torch::Tensor& problem_sizes1,
-    torch::Tensor& problem_sizes2,
-    torch::Tensor& input_permutation,
-    torch::Tensor& output_permutation,
-    const int64_t num_experts,
-    const int64_t n,
-    const int64_t k);
-
-void cutlass_w4a8_moe_mm(
+void cutlass_w4a8_moe_mm_sm90(
     torch::Tensor& d_tensors,
     torch::Tensor const& a_tensors,
     torch::Tensor const& b_tensors,
@@ -643,109 +620,3 @@ void causal_conv1d_fwd(
     const std::optional<at::Tensor>& has_initial_state,
     bool silu_activation,
     int64_t pad_slot_id);
-
-/*
- * From csrc/expert_specialization
- */
-void es_fp8_blockwise_scaled_grouped_mm(
-    torch::Tensor& output,
-    const torch::Tensor& a,
-    const torch::Tensor& b,
-    const torch::Tensor& scales_a,
-    const torch::Tensor& scales_b,
-    const torch::Tensor& stride_a,
-    const torch::Tensor& stride_b,
-    const torch::Tensor& stride_d,
-    const torch::Tensor& problem_sizes,
-    const torch::Tensor& expert_offsets,
-    const torch::Tensor& workspace);
-
-void es_sm100_mxfp8_blockscaled_grouped_mm(
-    const torch::Tensor& a,
-    const torch::Tensor& b,
-    const torch::Tensor& sfa,
-    const torch::Tensor& sfb,
-    torch::Tensor& d,
-    const torch::Tensor& problem_sizes,
-    const torch::Tensor& expert_offsets,
-    const torch::Tensor& blockscale_offsets);
-
-void es_sm100_mxfp8_blockscaled_grouped_quant(
-    const torch::Tensor& input,
-    const torch::Tensor& problem_sizes,
-    const torch::Tensor& expert_offsets,
-    const torch::Tensor& blockscale_offsets,
-    torch::Tensor& quant_output,
-    torch::Tensor& scale_factor);
-
-/*
- * From flashmla
- */
-std::vector<at::Tensor> get_mla_decoding_metadata(
-    at::Tensor& seqlens_k,
-    const int64_t num_q_tokens_per_head_k,
-    const int64_t h_k,
-    const std::optional<int64_t> h_q,
-    const bool is_fp8_kvcache,
-    const std::optional<int64_t> topk);
-
-std::vector<at::Tensor> fwd_kvcache_mla(
-    at::Tensor& q,             // batch_size x seqlen_q x num_heads x head_size
-    const at::Tensor& kcache,  // num_blocks x page_block_size x num_heads_k x head_size (when is_fp8 is False) or
-                               // num_blocks x num_heads_k x (page_block_size*656) (when is_fp8 is True)
-    const int64_t head_size_v,
-    const at::Tensor& seqlens_k,    // batch_size
-    const at::Tensor& block_table,  // batch_size x max_num_blocks_per_seq
-    const double softmax_scale,
-    bool is_causal,
-    const at::Tensor& tile_scheduler_metadata,  // num_sm_parts x TileSchedulerMetaDataSize
-    const at::Tensor& num_splits,               // batch_size + 1
-    const bool& is_fp8,
-    const std::optional<at::Tensor>& indices,  // None, or batch_size x seqlen_q x topk
-    const std::optional<at::Tensor>& attn_sink,
-    const std::optional<at::Tensor>& extra_k_cache,
-    const std::optional<at::Tensor>& extra_indices_in_kvcache,
-    const std::optional<at::Tensor>& topk_length,
-    const std::optional<at::Tensor>& extra_topk_length);
-
-void FMHACutlassSM100FwdRun(
-    at::Tensor workspace_buffer,
-    at::Tensor q,
-    at::Tensor k,
-    at::Tensor v,
-    at::Tensor cumulative_seqlen_q,
-    at::Tensor cumulative_seqlen_kv,
-    at::Tensor o,
-    at::Tensor lse,
-    int64_t mask_mode_code,
-    double softmax_scale,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_kv,
-    bool is_varlen);
-
-std::vector<at::Tensor> sparse_prefill_fwd(
-    const at::Tensor& q,
-    const at::Tensor& kv,
-    const at::Tensor& indices,
-    double sm_scale,
-    int64_t d_v,
-    const std::optional<at::Tensor>& attn_sink,
-    const std::optional<at::Tensor>& topk_length);
-
-std::vector<at::Tensor> fwd_kvcache_mla_fp8(
-    at::Tensor& q,             // batch_size x seqlen_q x num_heads x head_size
-    const at::Tensor& kcache,  // num_blocks x page_block_size x num_heads_k x head_size (when is_fp8 is False) or
-                               // num_blocks x num_heads_k x (page_block_size*656) (when is_fp8 is True)
-    const int64_t head_size_v,
-    const at::Tensor& seqlens_k,    // batch_size
-    const at::Tensor& block_table,  // batch_size x max_num_blocks_per_seq
-    const double softmax_scale,
-    bool is_causal,
-    const at::Tensor& tile_scheduler_metadata,   // num_sm_parts x TileSchedulerMetaDataSize
-    const at::Tensor& num_splits,                // batch_size + 1
-    const std::optional<at::Tensor>& descale_q,  // None or batch_size
-    const std::optional<at::Tensor>& descale_k   // None or batch_size
-);
-
-std::vector<at::Tensor> get_mla_decoding_metadata_dense_fp8(
-    at::Tensor& seqlens_k, const int64_t num_heads_per_head_k, const int64_t num_heads_k);

@@ -134,11 +134,15 @@ class InternVLProcessor(BaseMultimodalProcessor):
 
         self.max_context_len = (
             get_model().context_length
-            or getattr(server_args, "max_context_len", None)
             or getattr(hf_config, "max_position_embeddings", None)
             or getattr(text_cfg, "max_position_embeddings", None)
             or self.CONTEXT_FALLBACK
         )
+
+    def supports_video_input(self) -> bool:
+        # Only LLM archs in `video_token_map` decode video; the InternLM2
+        # branch and unmapped archs drop it.
+        return self.video_token_id is not None
 
     @staticmethod
     def dynamic_preprocess(

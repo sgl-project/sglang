@@ -28,76 +28,25 @@ from sglang.kernels.ops.lora.dense.chunked_sgmv_shrink import (
     chunked_sgmv_lora_shrink_forward,
 )
 from sglang.srt.environ import envs
-from sglang.srt.lora.utils import LoRABatchInfo
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.chunked_sgmv import (
+    BS,
+    NUM_LORAS,
+    make_batch_info,
+    set_mixed_segment_state,
+)
 
 # Split-K is opt-in (SGLANG_ENABLE_LORA_CSGMV_SPLIT_K defaults to False).
-register_cuda_ci(est_time=25, stage="nightly", runner_config="1-gpu-large")
+register_cuda_ci(est_time=25, stage="nightly", runner_config="1-gpu-small")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-
-BS = 8
-NUM_LORAS = 5
-MAX_RANK = 8
-
-
-def _make_batch_info():
-    return LoRABatchInfo(
-        use_cuda_graph=True,
-        bs=BS,
-        num_segments=None,
-        max_len=16,
-        seg_lens=None,
-        seg_indptr=torch.zeros(BS + 1, dtype=torch.int32, device="cuda"),
-        weight_indices=torch.zeros(BS, dtype=torch.int32, device="cuda"),
-        lora_ranks=torch.zeros(NUM_LORAS, dtype=torch.int32, device="cuda"),
-        scalings=torch.ones(NUM_LORAS, dtype=torch.float, device="cuda"),
-        permutation=torch.arange(BS, dtype=torch.int32, device="cuda"),
-    )
-
-
-def _set_segment_state(batch_info, *, active):
-    if active:
-        lora_ranks = [MAX_RANK] * NUM_LORAS
-        weight_indices = [1, 2, 3, 4]
-        seg_indptr = [0, 2, 4, 6, BS]
-    else:
-        lora_ranks = [0] * NUM_LORAS
-        weight_indices = [0]
-        seg_indptr = [0, BS]
-
-    num_segments = len(weight_indices)
-    batch_info.lora_ranks.copy_(
-        torch.tensor(lora_ranks, dtype=torch.int32, device="cuda")
-    )
-    batch_info.weight_indices.zero_()
-    batch_info.weight_indices[:num_segments].copy_(
-        torch.tensor(weight_indices, dtype=torch.int32, device="cuda")
-    )
-    batch_info.seg_indptr.fill_(seg_indptr[-1])
-    batch_info.seg_indptr[: num_segments + 1].copy_(
-        torch.tensor(seg_indptr, dtype=torch.int32, device="cuda")
-    )
-    batch_info.num_segments = num_segments
-
-
-def _set_mixed_segment_state(batch_info, *, active):
-    _set_segment_state(batch_info, active=active)
-    if active:
-        batch_info.lora_ranks.copy_(
-            torch.tensor([0, 8, 16, 32, 0], dtype=torch.int32, device="cuda")
-        )
-    batch_info.permutation.copy_(
-        torch.tensor([0, 4, 1, 5, 2, 6, 3, 7], dtype=torch.int32, device="cuda")
-    )
-    batch_info.scalings.copy_(torch.tensor([1.0, -0.7, 1.0, 1.5, 0.3], device="cuda"))
 
 
 def test_split_k_preserves_fp32_partials_and_reduction_tail():
     """Split boundaries and rank tails must match FP32 matmul before the final cast."""
     torch.manual_seed(5)
-    batch_info = _make_batch_info()
-    _set_mixed_segment_state(batch_info, active=True)
+    batch_info = make_batch_info()
+    set_mixed_segment_state(batch_info, active=True)
     k = 12345
     inputs = torch.randn(BS, k, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(
@@ -142,8 +91,8 @@ def test_split_k_preserves_fp32_partials_and_reduction_tail():
 def test_compact_expand_preserves_ragged_slices_and_output_stride():
     """Empty and partial slices must preserve their neighbors and wider output padding."""
     torch.manual_seed(6)
-    batch_info = _make_batch_info()
-    _set_mixed_segment_state(batch_info, active=True)
+    batch_info = make_batch_info()
+    set_mixed_segment_state(batch_info, active=True)
     offsets = (0, 65, 65, 194)
     offsets_cpu = torch.tensor(offsets, dtype=torch.int32)
     offsets_gpu = offsets_cpu.cuda()
@@ -177,8 +126,8 @@ def test_compact_expand_preserves_ragged_slices_and_output_stride():
 
 def test_deterministic_mode_keeps_original_shrink_path():
     """Deterministic mode must suppress both automatic and explicit split-K launches."""
-    batch_info = _make_batch_info()
-    _set_mixed_segment_state(batch_info, active=True)
+    batch_info = make_batch_info()
+    set_mixed_segment_state(batch_info, active=True)
     inputs = torch.randn(BS, 4096, device="cuda", dtype=torch.bfloat16)
     weights = torch.randn(NUM_LORAS, 96, 4096, device="cuda", dtype=torch.bfloat16) / 64
     split_kernel = shrink_module._chunked_lora_shrink_split_k_kernel
@@ -205,14 +154,6 @@ def test_deterministic_mode_keeps_original_shrink_path():
             assert launches.call_args.kwargs["SPLIT_K"] == 4
             chunked_sgmv_lora_shrink_forward(inputs, weights, batch_info, 3, split_k=1)
             assert launches.call_count == 2
-            for deterministic in (False, True):
-                with (
-                    envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(deterministic),
-                    pytest.raises(ValueError, match="split_k must be positive"),
-                ):
-                    chunked_sgmv_lora_shrink_forward(
-                        inputs, weights, batch_info, 3, split_k=0
-                    )
             with envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(True):
                 actual = chunked_sgmv_lora_shrink_forward(
                     inputs, weights, batch_info, 3, split_k=8

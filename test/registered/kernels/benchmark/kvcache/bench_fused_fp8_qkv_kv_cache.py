@@ -5,7 +5,7 @@ from sglang.kernels.ops.kvcache.fused_fp8_qkv_kv_cache import fused_fp8_qkv_kv_c
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(
-    est_time=6, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
+    est_time=6, stage="base-b-kernel-benchmark", runner_config="1-gpu-b200"
 )
 
 FP8 = torch.float8_e4m3fn
@@ -38,7 +38,7 @@ def benchmark(num_tokens: int, hq: int, hkv: int, impl: str):
     slots = num_tokens + 16
     k_cache = torch.zeros(slots, hkv, D, dtype=FP8, device="cuda")
     v_cache = torch.zeros(slots, hkv, D, dtype=FP8, device="cuda")
-    cache_loc = torch.arange(num_tokens, dtype=torch.int64, device="cuda")
+    cache_loc = torch.arange(1, num_tokens + 1, dtype=torch.int64, device="cuda")
     k_scale = torch.tensor(0.5, dtype=torch.float32, device="cuda")
     v_scale = torch.tensor(0.7, dtype=torch.float32, device="cuda")
     return marker.do_bench(

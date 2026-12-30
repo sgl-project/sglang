@@ -54,9 +54,10 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+    device_kv_slots,
 )
+from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
-    _NUM_COMPONENT_TYPES,
     BASE_COMPONENT_TYPE,
     CacheTransferPhase,
     ComponentData,
@@ -67,6 +68,9 @@ from sglang.srt.mem_cache.unified_cache.components import (
     LRURefreshPhase,
     TreeComponent,
     get_and_increase_time_counter,
+    lru_pointer_slot,
+    node_component_records,
+    windows_stand_alone,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
@@ -91,7 +95,7 @@ from sglang.srt.mem_cache.utils import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
@@ -122,10 +126,11 @@ class UnifiedTreeNode:
         self.parent: UnifiedTreeNode | None = None
         self.key: Optional[RadixKey] = None
         self.component_types = tree_components
-        # list indexed by ComponentType (int enum 0..N-1)
-        self.component_data: list[ComponentData] = [
-            ComponentData() for _ in range(_NUM_COMPONENT_TYPES)
-        ]
+        # Indexed by ComponentType (an int id); the ids the tree lacks share
+        # one empty record that refuses writes.
+        self.component_data: list[ComponentData] = node_component_records(
+            tree_components
+        )
         self.last_access_time = get_and_increase_time_counter()
         self.creation_time = get_and_increase_time_counter()
         self.hash_value = None
@@ -138,15 +143,18 @@ class UnifiedTreeNode:
         self._tlru_history_len = 0
         self.external_cache_stored = False
         self.priority = priority
+        # A device and a host LRU pointer per tree component (`lru_pointer_slot`).
         self.lru_prev: list[UnifiedTreeNode | None] = [None] * (
-            _NUM_COMPONENT_TYPES * 2
+            2 * len(tree_components)
         )
         self.lru_next: list[UnifiedTreeNode | None] = [None] * (
-            _NUM_COMPONENT_TYPES * 2
+            2 * len(tree_components)
         )
         self.id = UnifiedTreeNode.counter
         UnifiedTreeNode.counter += 1
         self.write_through_pending_id: Optional[int] = None
+        # Queued for its demote by the running write-back eviction walk.
+        self.write_back_queued = False
         # Anchor NodeId of an in-flight H->D load-back reading this node's
         # host slots; such host copies must not be reclaimed until the ack.
         self.load_back_pending_id: Optional[int] = None
@@ -271,7 +279,7 @@ class UnifiedLRUList:
         self.component_type = component_type
         # Pointer slot: host LRU uses offset slots so device/host pointers
         # never collide on the same node.
-        self._pt: int = component_type + (_NUM_COMPONENT_TYPES if use_host_ptr else 0)
+        self._pt: int = lru_pointer_slot(component_type, tree_components, use_host_ptr)
         self.head = UnifiedTreeNode(tree_components)
         self.tail = UnifiedTreeNode(tree_components)
         self.head.lru_next[self._pt] = self.tail
@@ -410,6 +418,14 @@ class UnifiedLRUList:
     def in_list(self, node: Optional[UnifiedTreeNode]):
         return node is not None and node.id in self.cache
 
+    def iter_mru(self):
+        """Walk from most to least recent, skipping session sentinels."""
+        node = self.head.lru_next[self._pt]
+        while node is not self.tail:
+            if node is not self.mid and node is not self.cursor:
+                yield node
+            node = node.lru_next[self._pt]
+
     def get_prev_no_lock(self, node: UnifiedTreeNode, check_id: bool = True):
         if check_id:
             assert node.id in self.cache
@@ -467,6 +483,8 @@ class _InsertWalkState(msgspec.Struct):
     overlap_prefix_len: int = 0
     # Emitted actions awaiting the next barrier flush (or the final step).
     pending_actions: list[CacheAction | ComponentAction] = []
+    # The node the walk's last queued backup ended on; later chains stop there.
+    backup_chain_tail: Optional[NodeId] = None
 
 
 class UnifiedTreeCore(UnifiedTreeCoreInterface):
@@ -485,15 +503,18 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Each family's slot id: the tree names a slot by its family, never by
         # a kind (one slot per family; several windows would list more).
         self._family_slot_ids: dict[str, ComponentType] = {}
+        slot_ids = tree_slot_ids(params.tree_slots)
         for slot in params.tree_slots:
-            self._family_slot_ids.setdefault(slot.family, ComponentType[slot.component])
+            self._family_slot_ids.setdefault(slot.family, slot_ids[slot.component])
+        self._independent_windows = windows_stand_alone(params.tree_slots)
         self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
         self.enable_storage = False
-        self.enable_external_cache_linker = False
+        self._enable_external_cache_linker = False
         self.write_through_threshold = 256
         self.is_write_back = False
+        self.mamba_path_cap_counts_host = False
         self.has_swa_host_pool = False
         self.enable_session_radix_cache = params.enable_session_radix_cache
         self.eviction_strategy = get_eviction_strategy(
@@ -523,6 +544,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # The joint_lru policy keeps the joint LRU, on the unified memory pool's
         # Full/SWA trees only (uses_joint_lru).
         self._keeps_joint_lru = uses_joint_lru(params, self.component_types)
+        # The window slot the joint order covers (the tree's one window).
+        self.joint_window_type: Optional[ComponentType] = (
+            self.slot_id(TREE_WINDOW) if self._keeps_joint_lru else None
+        )
 
         self.kv_events = KVCacheEventRecorder(
             enabled=params.enable_kv_cache_events,
@@ -560,6 +585,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._ongoing_insert_walk_state: Optional[_InsertWalkState] = None
         self._tracked_unbacked_tokens = 0
         self._is_tracking_unbacked_tokens = False
+        self._write_back_queued_count = 0
+        # The leaf whose component-only copy this walk is making; host reclaim keeps its Full host copy.
+        self._ongoing_backup_leaf: Optional[NodeId] = None
 
         self.root_node = self._new_node()
         self.root_node.priority = -sys.maxsize
@@ -593,7 +621,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Full KV on both tiers -> redundant host copy, reclaimed first by
         # write_back; insertion-ordered dict keeps victims TP-deterministic.
         self.full_host_duplicates: dict[NodeId, UnifiedTreeNode] = {}
-        # Rolling digest of reclaim victim ids, cross-checked across TP ranks.
+        self.mamba_host_duplicates = 0
+        # Rolling digest of reclaim victims and components, checked across TP ranks.
         self.write_back_duplicate_reclaim_digest: int = 0
 
         self._empty_device_indices = torch.empty(
@@ -613,6 +642,18 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         TODO(Jialin): Make TreeCore-internal after the Unified Radix Cache split.
         """
         return self._node_arena[node_id]
+
+    @property
+    def enable_external_cache_linker(self) -> bool:
+        return self._enable_external_cache_linker
+
+    @enable_external_cache_linker.setter
+    def enable_external_cache_linker(self, value: bool) -> None:
+        # Stored marks describe the store being detached, not the next one.
+        if not value:
+            for node in self._node_arena.values():
+                node.external_cache_stored = False
+        self._enable_external_cache_linker = value
 
     def is_write_through_compatible(self) -> bool:
         for node in self._node_arena.values():
@@ -634,9 +675,18 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Whether the node's KV is already backed up to host."""
         return self._node_arena[node_id].backuped
 
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        """Whether an auxiliary component has device data missing from host."""
+        return self._needs_incremental_component_backup(self.node_by_id(node_id))
+
     def is_root(self, node_id: NodeId) -> bool:
         """Whether the node is the tree root."""
         return self.node_by_id(node_id) is self.root_node
+
+    def get_parent_node_id(self, node_id: NodeId) -> Optional[NodeId]:
+        """The parent node id, or None for the root."""
+        parent = self.node_by_id(node_id).parent
+        return None if parent is None else parent.id
 
     supports_rotation_base = True
     supports_joint_eviction = True
@@ -658,6 +708,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             prefix_len += len(parent.key)
             parent = parent.parent
         return node.rotation_base + prefix_len // self.page_size
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        """Return the rotation of the child that the first page would extend."""
+        child = self.node_by_id(node_id).children.get(key.child_key(self.page_size))
+        return None if child is None else child.rotation_base
 
     def get_last_hash_value(self, node_id: NodeId) -> Optional[str]:
         """The node's last page hash, or None when it was never hashed."""
@@ -696,6 +751,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 extra_key=node.key.extra_key,
                 is_bigram=node.key.is_bigram,
                 cache_salt=node.key.cache_salt,
+                media_identity=node.key.media_identity,
             ),
             prefix_keys=(
                 node.get_prefix_hash_values(parent) if pass_prefix_keys else None
@@ -898,6 +954,30 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return result
 
+    def dec_locks_below_windows(
+        self, node_id: NodeId, params: DecLockRefParams
+    ) -> tuple[DecSwaLockOnlyResult, tuple[ComponentType, ...]]:
+        """Release the locks a request holds on ``node_id`` of the components
+        that rank below the windows in eviction priority (e.g. Mamba), once
+        every window has released its own early; return the result and the
+        components released, for the receipt to skip at the final unlock."""
+        result = DecSwaLockOnlyResult()
+        node = self.node_by_id(node_id)
+        self._assert_receipt_anchor(node, params)
+        window = self.component_of(TREE_WINDOW)
+        if node is self.root_node or window is None:
+            return result, ()
+        window_priority = window.eviction_priority(is_leaf=False)
+        released = []
+        for comp in reversed(self.components):
+            ct = comp.component_type
+            if ct in params.skipped_lock_components:
+                continue
+            if comp.eviction_priority(is_leaf=False) < window_priority:
+                comp.release_component_lock(node, params)
+                released.append(ct)
+        return result, tuple(released)
+
     def dec_swa_lock_only(
         self,
         node_id: NodeId,
@@ -962,7 +1042,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._match_prefix_helper(key, params)
 
     def _create_match_validators(
-        self, params: MatchPrefixParams, match_device_only: bool
+        self, match_device_only: bool
     ) -> tuple[Callable[[UnifiedTreeNode], bool], ...]:
         return tuple(
             comp.create_match_validator(match_device_only=match_device_only)
@@ -987,10 +1067,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         action: Optional[CacheAction | ComponentAction] = None
         separate_device_match = self.enable_hicache
         validators = self._create_match_validators(
-            params, match_device_only=not separate_device_match
+            match_device_only=not separate_device_match
         )
         device_validators = (
-            self._create_match_validators(params, match_device_only=True)
+            self._create_match_validators(match_device_only=True)
             if separate_device_match
             else validators
         )
@@ -1047,7 +1127,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             full_kv_hit_length,
             action,
             last_visited_node_id=node.id if node is not self.root_node else None,
-            device_validators=device_validators,
         )
 
     def _device_prefix_covered_by_match(
@@ -1127,7 +1206,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         full_kv_hit_length: int,
         action: Optional[CacheAction | ComponentAction],
         last_visited_node_id: Optional[NodeId],
-        device_validators: tuple[Callable[[UnifiedTreeNode], bool], ...],
     ) -> MatchResult:
         node_update = best_match_node
         for comp in self.components:
@@ -1471,7 +1549,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             consumed_from = min(consumed_from, comp_consumed_from)
 
         dup_start = max(0, state.params.prev_prefix_len - state.total_prefix_length)
-        if dup_start < consumed_from:
+        if dup_start < consumed_from and self._independent_windows:
+            # Each window component released its duplicate slices or rehomed them.
+            state.pending_actions.append(
+                FreeDeviceKVFullOnly([value_slice[dup_start:consumed_from]])
+            )
+        elif dup_start < consumed_from:
             # Below the request's SWA eviction floor only FULL is still ours.
             dup = value_slice[dup_start:consumed_from]
             abs_start = state.total_prefix_length + dup_start
@@ -1488,7 +1571,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     FreeDeviceKVFullOnly([dup[:swa_already_freed]])
                 )
             if swa_already_freed < dup.numel():
-                state.pending_actions.append(FreeDeviceKV([dup[swa_already_freed:]]))
+                # The duplicates are the request's own pages, allocated under
+                # the insert's rotation base.
+                base = state.params.rotation_base
+                start_page = (abs_start + swa_already_freed) // self.page_size
+                phase = None if base is None else base + start_page
+                state.pending_actions.append(
+                    FreeDeviceKV([device_kv_slots(dup[swa_already_freed:], phase)])
+                )
         self._finish_insert_walk_node(state, node, prefix_len)
 
     def _finish_insert_walk_node(
@@ -1497,7 +1587,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Nodes this request already inserted were counted back then.
         node_end = state.total_prefix_length + prefix_len
         if node_end > state.params.inserted_len and self._inc_hit_count_and_check(node):
-            state.pending_actions.append(self._build_backup_kv_action(node))
+            state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
         state.key = state.key[prefix_len:]
@@ -1585,9 +1675,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         if self._should_backup_after_insert(state):
             state.pending_actions.append(
-                self._build_backup_kv_action(
-                    state.target_node, write_back=self.is_write_back
-                )
+                self._insert_backup_action(state, state.target_node)
             )
 
     def _split_node(
@@ -1647,9 +1735,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             lambda lru, node: lru.insert_after(child, node),
             skip_existing=True,
         )
-        if self.joint_lru is not None and self.lru_lists[ComponentType.SWA].in_list(
-            new_node
-        ):
+        if self.joint_lru is not None and self.lru_lists[
+            self.joint_window_type
+        ].in_list(new_node):
             self.joint_lru.inherit_swa(new_node, child)
         # Other policies count the suffix as just accessed; under joint_lru it
         # keeps its Full recency too.
@@ -1730,7 +1818,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.evictable_device_leaves.discard(node)
 
         if self._is_host_leaf(node):
-            self.evictable_host_leaves.add(node)
+            if node not in self.evictable_host_leaves:
+                self.evictable_host_leaves.add(node)
+                self.components_by_type[BASE_COMPONENT_TYPE].on_host_leaf_added(node)
         else:
             self.evictable_host_leaves.discard(node)
 
@@ -1750,8 +1840,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node is not self.root_node
             and cd.value is not None
             and cd.host_value is not None
-            and node.write_through_pending_id is None
+            and self._is_full_host_value_settled(node)
             and node.load_back_pending_id is None
+        )
+
+    def _is_full_host_value_settled(self, node: UnifiedTreeNode) -> bool:
+        """No in-flight copy writes the node's Full host value (a queued SWA
+        window backup marks ancestors but writes only their SWA slots)."""
+        return not node.write_back_queued and (
+            node.write_through_pending_id is None or self._is_round_write_pending(node)
         )
 
     def _for_each_component_lru(
@@ -1775,23 +1872,25 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 lru_op(lru, node)
 
     def start_joint_eviction(self) -> None:
-        """Begin a joint Full/SWA eviction walk over one heap of eligible Full
-        leaves and SWA entries, ordered by their access times."""
+        """Begin a joint eviction walk over one heap of eligible token leaves
+        and window entries, ordered by their access times."""
         assert self._joint_walk is None, "joint eviction already in progress"
         assert self.joint_lru is not None, "joint eviction needs a joint_lru tree"
-        # SWA victims evict through the SWA walk without collapsing Full leaves.
-        self.components_by_type[ComponentType.SWA].evict_device_start(
+        window = self.joint_window_type
+        # Window victims evict through the window walk without collapsing
+        # token leaves.
+        self.components_by_type[window].evict_device_start(
             2**63 - 1, collapse_leaves=False
         )
         heap = [
             self._joint_eviction_entry(node, BASE_COMPONENT_TYPE, node.id)
             for node in self.evictable_device_leaves
         ]
-        # Equal SWA times (a split's fragments) keep the SWA LRU order.
-        lru = self.lru_lists[ComponentType.SWA]
+        # Equal window times (a split's fragments) keep the window LRU order.
+        lru = self.lru_lists[window]
         node, rank = lru.get_lru_no_lock(), 0
         while node is not None:
-            heap.append(self._joint_eviction_entry(node, ComponentType.SWA, rank))
+            heap.append(self._joint_eviction_entry(node, window, rank))
             node, rank = lru.get_prev_no_lock(node), rank + 1
         heapq.heapify(heap)
         self._joint_walk = _JointEvictionWalk(heap)
@@ -1818,7 +1917,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 self._joint_eviction_entry(parent, BASE_COMPONENT_TYPE, parent.id),
             )
         walk.last_full_parent = None
-        lru = self.lru_lists[ComponentType.SWA]
+        lru = self.lru_lists[self.joint_window_type]
         while walk.heap:
             _, component_type, _, node = heapq.heappop(walk.heap)
             if component_type == BASE_COMPONENT_TYPE:
@@ -1830,12 +1929,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 lru.in_list(node) and node.component_data[component_type].lock_ref == 0
             ):
                 self.components_by_type[component_type]._evict_device_cursor = node
-                return ComponentType.SWA, node.id
+                return component_type, node.id
         return None
 
     def end_joint_eviction(self) -> None:
         assert self._joint_walk is not None, "joint eviction not started"
-        self.evict_device_end(ComponentType.SWA)
+        self.evict_device_end(self.joint_window_type)
         self._joint_walk = None
 
     def evict_device_start(
@@ -1987,8 +2086,29 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def evict_device_end(self, component_type: ComponentType) -> None:
         """Finish a component's device-eviction walk."""
+        assert self._write_back_queued_count == 0, (
+            "a device-eviction walk ended with queued write-back victims not demoted"
+        )
+        self._ongoing_backup_leaf = None
         self.components_by_type[component_type].evict_device_end()
         self._pending_internal_evictions.pop(component_type, None)
+
+    def mark_write_back_queued(
+        self, node_id: NodeId, copied: Sequence[NodeId] = ()
+    ) -> int:
+        node = self.node_by_id(node_id)
+        covered = [self.node_by_id(covered_id) for covered_id in copied]
+        assert not node.write_back_queued and not node.evicted, (
+            f"node {node.id} is not a device-resident victim to queue"
+        )
+        node.write_back_queued = True
+        self._write_back_queued_count += 1
+        if covered:
+            for covered_node in covered:
+                if covered_node is not node:
+                    self._update_duplicate_tracking(covered_node)
+            self.full_host_duplicates.setdefault(node.id, node)
+        return self.components_by_type[BASE_COMPONENT_TYPE].reclaimable_value_len(node)
 
     def evict_device_leaf(
         self, node_id: NodeId, is_write_back: bool
@@ -1998,15 +2118,27 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         the cache to execute and then demote."""
         result = EvictDeviceLeafResult()
         node = self.node_by_id(node_id)
-        assert self._is_device_leaf(node), f"node {node.id} is not a D-leaf"
+        evictable = self._is_device_leaf(
+            node
+        ) or self._is_evictable_after_queued_children(node)
+        assert evictable, f"node {node.id} is not a D-leaf"
+        # Only the running walk's own copies may be in flight; a covered node
+        # joins with a copy of its own, since demoting it would free slots the
+        # pending copy reads.
+        assert node.write_through_pending_id is None or (
+            self._is_round_write_pending(node) and not node.backuped
+        ), f"D-leaf {node.id} has write {node.write_through_pending_id} in flight"
         self._begin_tracking_unbacked_tokens()
         try:
+            if is_write_back and (
+                not node.backuped or self._needs_incremental_component_backup(node)
+            ):
+                if node.backuped:
+                    # Keep this leaf's Full host KV while its component-only backup runs.
+                    self._ongoing_backup_leaf = node.id
+                result.backup_kv = self._build_backup_kv_action(node, write_back=True)
+                return result
             if not node.backuped:
-                if is_write_back:
-                    result.backup_kv = self._build_backup_kv_action(
-                        node, write_back=True
-                    )
-                    return result
                 # Write-through: node has no backup, delete entirely.
                 self._delete_unbacked_device_leaf(
                     node,
@@ -2137,8 +2269,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self, component_type: ComponentType, num_tokens: int
     ) -> DriveHostEvictionResult:
         """Evict a component's host-side resources; no-op if absent. Under
-        write_back, FULL pressure reclaims redundant Full host copies first
-        (skipped if SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM=1)."""
+        write_back, reclaim redundant Full or Mamba copies first. The
+        SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM switch applies to Full."""
         result = DriveHostEvictionResult()
         comp = self.components_by_type.get(component_type)
         if comp is not None:
@@ -2154,6 +2286,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     result.host_frees,
                     cache_actions=result.cache_actions,
                 )
+            elif self.is_write_back and component_type == self._family_slot_ids.get(
+                TREE_STATE
+            ):
+                self._reclaim_mamba_host_duplicates(component_type, num_tokens, result)
             comp.drive_host_eviction(
                 num_tokens,
                 result.tracker,
@@ -2177,6 +2313,45 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             cache_actions=cache_actions,
         )
 
+    def _reclaim_mamba_host_duplicates(
+        self, ct: ComponentType, num_tokens: int, result: DriveHostEvictionResult
+    ) -> None:
+        # Avoid walking the device LRU for every backup into a full host pool.
+        for spare_imminent_demotes in (True, False):
+            remaining = self.mamba_host_duplicates
+            if not remaining or result.tracker[ct] >= num_tokens:
+                return
+            deferred = False
+            for node in self.lru_lists[ct].iter_mru():
+                if not remaining or result.tracker[ct] >= num_tokens:
+                    break
+                cd = node.component_data[ct]
+                if cd.value is None or cd.host_value is None:
+                    continue
+                remaining -= 1
+                # Full load-back pins can cover an ancestor whose state isn't read.
+                if (
+                    cd.host_lock_ref
+                    or node.write_back_queued
+                    or node.write_through_pending_id is not None
+                ):
+                    continue
+                if spare_imminent_demotes and self._is_device_walk_candidate(node):
+                    deferred = True
+                    continue
+                self._evict_component_and_detach_lru(
+                    node,
+                    self.components_by_type[ct],
+                    target=EvictLayer.HOST,
+                    tracker=result.tracker,
+                    device_frees=result.device_frees,
+                    host_frees=result.host_frees,
+                    cache_actions=result.cache_actions,
+                )
+                self._record_duplicate_reclaim(node, ct)
+            if not deferred:
+                return
+
     def _reclaim_full_host_duplicates(
         self,
         num_tokens: int,
@@ -2195,10 +2370,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if tracker[BASE_COMPONENT_TYPE] >= num_tokens:
                     break
                 cd = node.component_data[BASE_COMPONENT_TYPE]
-                if cd.value is None or cd.host_value is None:
+                # Queued victims count as demoted.
+                if cd.value is None or cd.host_value is None or node.write_back_queued:
                     swept_ids.append(node.id)  # stale entry
                     continue
-                if spare_imminent_demotes and node in self.evictable_device_leaves:
+                if spare_imminent_demotes and self._is_device_walk_candidate(node):
                     continue
                 if not self._can_reclaim_full_host_duplicate(node):
                     continue
@@ -2216,8 +2392,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cd = node.component_data[BASE_COMPONENT_TYPE]
         if node is self.root_node or cd.value is None or cd.host_value is None:
             return False
+        if node.id == self._ongoing_backup_leaf:
+            return False
         if (
-            node.write_through_pending_id is not None
+            not self._is_full_host_value_settled(node)
             or node.load_back_pending_id is not None
         ):
             return False
@@ -2244,8 +2422,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
+        self._record_duplicate_reclaim(node, BASE_COMPONENT_TYPE)
+
+    def _record_duplicate_reclaim(
+        self, node: UnifiedTreeNode, ct: ComponentType
+    ) -> None:
+        # Match the native core's fixed Full, SWA and Mamba component ids.
+        event = (node.id + 1) * (ComponentType.MAMBA + 1) + ct
         self.write_back_duplicate_reclaim_digest = (
-            self.write_back_duplicate_reclaim_digest * 1000003 + node.id + 1
+            self.write_back_duplicate_reclaim_digest * 1000003 + event
         ) & _RECLAIM_DIGEST_MASK
 
     def _evict_host_leaf(
@@ -2301,6 +2486,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         assert not node.evicted and node.backuped
+        assert node.write_through_pending_id is None, (
+            f"demoting node {node.id} while write "
+            f"{node.write_through_pending_id} still reads its device slots"
+        )
+        if node.write_back_queued:
+            node.write_back_queued = False
+            self._write_back_queued_count -= 1
         trigger = self.components_by_type[BASE_COMPONENT_TYPE]
         self._evict_component_and_detach_lru(
             node,
@@ -2417,6 +2609,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return True
 
     def _remove_leaf_from_parent(self, node: UnifiedTreeNode):
+        assert not node.write_back_queued, (
+            f"deleting node {node.id} while it is queued for a write-back demote"
+        )
         for component in self.components:
             component.discard_deleted_session_leaf(node)
 
@@ -2461,9 +2656,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Detach from the appropriate LRU list(s)
         ct = comp.component_type
         if (
-            ct == ComponentType.SWA
+            self.joint_lru is not None
+            and ct == self.joint_window_type
             and EvictLayer.DEVICE in target
-            and self.joint_lru is not None
         ):
             self.joint_lru.drop_swa(node)
         for layer, lru_lists in (
@@ -2576,6 +2771,39 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return False
         return True
 
+    def _is_round_write_pending(self, node: UnifiedTreeNode) -> bool:
+        """The node's pending write belongs to the running walk's batch."""
+        if node.write_through_pending_id is None:
+            return False
+        ack_node = self._node_arena.get(node.write_through_pending_id)
+        return ack_node is not None and ack_node.write_back_queued
+
+    def _is_evictable_after_queued_children(self, node: UnifiedTreeNode) -> bool:
+        """D-leaf once the queued victims below it are demoted."""
+        ct = BASE_COMPONENT_TYPE
+        if (
+            node is self.root_node
+            or node.evicted
+            or node.write_back_queued
+            or any(cd.lock_ref > 0 for cd in node.component_data)
+            or (
+                node.write_through_pending_id is not None
+                and not self._is_round_write_pending(node)
+            )
+        ):
+            return False
+        return all(
+            child.component_data[ct].value is None or child.write_back_queued
+            for child in node.children.values()
+        )
+
+    def _is_device_walk_candidate(self, node: UnifiedTreeNode) -> bool:
+        """The Full device walk may take the node: an unqueued D-leaf, or
+        under write_back a parent whose device children are all queued."""
+        if node in self.evictable_device_leaves:
+            return not node.write_back_queued
+        return self.is_write_back and self._is_evictable_after_queued_children(node)
+
     def _is_host_leaf(self, node: UnifiedTreeNode) -> bool:
         """H-leaf: evicted, Full host value present, no children, unlocked on
         both tiers, not root.
@@ -2605,14 +2833,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def set_host_memory_buffer_only(self) -> None:
         self.is_host_memory_buffer_only = True
 
+    def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
+        self.mamba_path_cap_counts_host = enabled
+
     def insert_host(
         self,
         node_id: NodeId,
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
-        """Insert a host-side (backuped) tree path descending from the given node."""
+        """Insert host pages, rejecting sharded pages with a conflicting rotation."""
         node = self.node_by_id(node_id)
         total_len = len(key)
         self._touch_node(node)
@@ -2620,6 +2853,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return InsertResult(prefix_len=0, mamba_exist=True)
 
         child_key = key.child_key(self.page_size)
+        if rotation_base is not None:
+            child = node.children.get(child_key)
+            if child is not None and child.rotation_base != rotation_base:
+                # Load-back draws one cyclic run. Keep the existing chain and
+                # release the arriving pages at the caller.
+                return InsertResult(
+                    prefix_len=0,
+                    total_len=total_len,
+                    host_insert_dropped=True,
+                )
         matched_length = 0
         host_prefix_len = 0
         refilled_host_node = None
@@ -2695,6 +2938,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node = self._new_node(priority=node.priority)
         new_node.parent = node
         new_node.key = key
+        new_node.rotation_base = rotation_base
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value
@@ -2837,16 +3081,29 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return None, None
         return node.key.extra_key, node.key.cache_salt
 
+    def _insert_backup_action(
+        self, state: _InsertWalkState, node: UnifiedTreeNode
+    ) -> BackupKV:
+        """Queued backups already hold the ancestors from the previous walk step."""
+        if self.enable_external_cache_linker:
+            return self._build_backup_kv_action(node)
+        stop_at, state.backup_chain_tail = state.backup_chain_tail, node.id
+        return self._build_backup_kv_action(node, stop_at=stop_at)
+
     def _build_backup_kv_action(
-        self, node: UnifiedTreeNode, write_back: bool = False
+        self,
+        node: UnifiedTreeNode,
+        write_back: bool = False,
+        stop_at: Optional[NodeId] = None,
     ) -> BackupKV:
         """Build the backup action for a node; write-through also chains its
-        unbacked ancestors."""
+        unbacked ancestors below ``stop_at``."""
         chain = [node]
         if not write_back:
             ancestor = node.parent
             while (
                 ancestor is not None
+                and ancestor.id != stop_at
                 and ancestor is not self.root_node
                 and not ancestor.backuped
                 and not ancestor.external_cache_stored
@@ -2975,11 +3232,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         marked: list[tuple[int, NodeId]] = []
         for node_id in node_ids:
             node = self.node_by_id(node_id)
-            assert node.write_through_pending_id in (
-                None,
-                ack_id,
-            ), f"node {node.id} is already pending under a different write-through ack"
-            node.write_through_pending_id = ack_id
+            if node.write_through_pending_id is None:
+                node.write_through_pending_id = ack_id
+            elif node.write_through_pending_id != ack_id:
+                # An earlier copy in the same batch covers the node.
+                assert self._is_round_write_pending(node), (
+                    f"node {node.id} is already pending under a different "
+                    "write-through ack"
+                )
             marked.append((self._depth_from_root(node), node_id))
         marked.sort()
         return [node_id for _, node_id in marked]
@@ -3058,13 +3318,20 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def finish_write_through(self, node_ids: list[NodeId], ack_id: int) -> None:
         """Clear the write-through-pending mark (when it matches ack_id) and record the
         host store event for each acked node."""
+        # mark_write_back_queued already registered a batch's copies.
+        ack_node = self._node_arena.get(ack_id)
+        queued_copy = ack_node is not None and ack_node.write_back_queued
         for node_id in node_ids:
             node = self.node_by_id(node_id)
             if node.write_through_pending_id == ack_id:
                 node.write_through_pending_id = None
-                # The backed-up copy becomes a tracked duplicate only now.
-                self._update_duplicate_tracking(node)
-            self.kv_events.record_store(node, medium=StorageMedium.CPU)
+                if not queued_copy:
+                    # The backed-up copy becomes a tracked duplicate only now.
+                    self._update_duplicate_tracking(node)
+            # A queued SWA backup can cover an ancestor whose settled Full
+            # host copy was reclaimed before this ack. Do not republish it.
+            if node.backuped:
+                self.kv_events.record_store(node, medium=StorageMedium.CPU)
 
     def _walk_span(self, key: RadixKey, end: int):
         """Yield nodes and their matched spans along ``key`` through ``end``."""
@@ -3181,12 +3448,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert component_type != BASE_COMPONENT_TYPE
         node = self.node_by_id(node_id)
         cd = node.component_data[component_type]
+        if component_type == ComponentType.MAMBA and cd.host_value is not None:
+            self.mamba_host_duplicates += 1
         cd.value = value
         host_lru = self.host_lru_lists[component_type]
         if host_lru.in_list(node):
             host_lru.remove_node(node)
         self.lru_lists[component_type].insert_mru(node)
-        if component_type == ComponentType.SWA and self.joint_lru is not None:
+        if self.joint_lru is not None and component_type == self.joint_window_type:
             self.joint_lru.stamp_swa(node)
         # A value materialized under lock is protected; the last release
         # moves it to evictable.
@@ -3267,6 +3536,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         expected_dev_leaves: set[UnifiedTreeNode] = set()
         expected_hst_leaves: set[UnifiedTreeNode] = set()
         expected_duplicates: set[UnifiedTreeNode] = set()
+        expected_mamba_duplicates = 0
         mamba = self.components_by_type.get(ComponentType.MAMBA)
         host_only_mamba = mamba is not None and mamba._mamba_host_only_checkpoint()
 
@@ -3282,6 +3552,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if ct == FCT:
                     continue
                 cd = node.component_data[ct]
+                if (
+                    ct == ComponentType.MAMBA
+                    and cd.value is not None
+                    and cd.host_value is not None
+                ):
+                    expected_mamba_duplicates += 1
                 if cd.value is not None and not full_dev:
                     E(f"node {nid} {ct} device present but Full.value=None")
                 if cd.host_value is not None and not full_hst:
@@ -3347,6 +3623,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 E(f"H-leaf extra: {[n.id for n in list(extra)[:5]]}")
             if missing:
                 E(f"H-leaf missing: {[n.id for n in list(missing)[:5]]}")
+
+        if self.mamba_host_duplicates != expected_mamba_duplicates:
+            E(
+                f"Mamba duplicate count mismatch: {self.mamba_host_duplicates} != {expected_mamba_duplicates}"
+            )
 
         # Lazy deregistration: stale extras are legal; settled duplicates must
         # be tracked and entries must not outlive their node.
@@ -3588,14 +3869,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         slot_id = self._family_slot_ids.get(family)
         return None if slot_id is None else self.components_by_type[slot_id]
 
-    def swa_evictable_size(self) -> int:
-        return self.component_evictable_size_.get(self.slot_id(TREE_WINDOW), 0)
-
     def mamba_evictable_size(self) -> int:
         return self.component_evictable_size_.get(self.slot_id(TREE_STATE), 0)
-
-    def swa_protected_size(self) -> int:
-        return self.component_protected_size_.get(self.slot_id(TREE_WINDOW), 0)
 
     def mamba_protected_size(self) -> int:
         return self.component_protected_size_.get(self.slot_id(TREE_STATE), 0)

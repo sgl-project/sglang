@@ -6,8 +6,11 @@ import logging
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 from sglang.srt.managers.overlap_utils import resolve_forward_inputs
-from sglang.srt.models.unlimited_ocr_v2_support.async_shm import (
-    create_async_shm_materializer,
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    ReqList,
+    move,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import (
     DocPrefetch,
@@ -17,12 +20,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import (
     META_FORCED_TOKENS,
     DocReuse,
     forced_len,
-)
-from sglang.srt.models.unlimited_ocr_v2_support.overlap_release import (
-    DeferredOverlapRelease,
-)
-from sglang.srt.models.unlimited_ocr_v2_support.request_receiver import (
-    UocrRequestReceiver,
+    validate_reuse_request,
 )
 
 if TYPE_CHECKING:
@@ -30,12 +28,10 @@ if TYPE_CHECKING:
 
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.managers.overlap_utils import FutureMap
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-    from sglang.srt.managers.utils import GenerationBatchResult
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-    from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
-        UOCRDecodeGraphIO,
-    )
 
 logger = logging.getLogger(__name__)
 
@@ -71,17 +67,16 @@ class UocrSchedulerRuntime:
         device: torch.device,
         forward_stream: Optional[torch.cuda.Stream],
         tp_size: int,
-        decode_graph_io: Callable[[], Optional[UOCRDecodeGraphIO]],
         crop_transfer,
-        enable_overlap: bool,
+        abort_windows: Callable[..., None],
     ):
         self._crop_transfer = crop_transfer
-        self.overlap_release = DeferredOverlapRelease() if enable_overlap else None
         self._prefetch = DocPrefetch(
             early=early_embeddings,
             device=device,
             forward_stream=forward_stream,
             tp_size=tp_size,
+            abort_windows=abort_windows,
         )
         backend = _v2_backend(attn_backend)
         self._reuse = DocReuse(
@@ -92,31 +87,45 @@ class UocrSchedulerRuntime:
         if backend is not None:
             backend.attach_doc_reuse(self._reuse)
         tree_cache.enable_uocr_doc_reuse(self._reuse)
-        # Resolved per step: a decode-graph recapture replaces the runner's I/O.
-        self._decode_graph_io = decode_graph_io
-        self._last_graph_io: Optional[UOCRDecodeGraphIO] = None
 
     # -- Waiting queue and admission --
 
-    def take_released(self) -> List[Req]:
+    @property
+    def released(self) -> IndexedReqList:
         """Parked windows whose predecessor finished, to queue in this order."""
-        return self._prefetch.take_released()
+        return self._prefetch.released
 
-    def request_lists(self) -> Dict[str, List[Req]]:
-        return {"uocr_parked": self._prefetch.held_reqs()}
+    def request_lists(self) -> Dict[ListKind, ReqList]:
+        return self._prefetch.request_lists()
+
+    def validate_request(self, req: Req) -> Optional[str]:
+        return validate_reuse_request(req)
 
     def on_req_dropped(self, req: Req) -> None:
-        """Release reuse and prefetch state of a request aborted before running."""
+        """Release reuse and prefetch state of a dropped or aborted request."""
         self._reuse.on_req_dropped(req)
         self._prefetch.release_early(req.rid)
+
+    def free_for_admission(self, waiting_queue: IndexedReqList) -> bool:
+        return self._reuse.free_for_admission(waiting_queue)
+
+    def defer_new_document(
+        self, *, req: Req, adder: PrefillAdder, nothing_running: bool
+    ) -> bool:
+        return self._reuse.defer_new_document(
+            req=req, adder=adder, nothing_running=nothing_running
+        )
+
+    def on_no_token(
+        self, *, req: Req, adder: PrefillAdder, nothing_running: bool
+    ) -> bool:
+        return self._reuse.on_no_token(
+            req=req, adder=adder, nothing_running=nothing_running
+        )
 
     def free_for_decode(self, batch: ScheduleBatch) -> None:
         """Evict retained windows before the decode batch would retract."""
         self._reuse.free_for_decode(batch)
-
-    def drop_parked(self, rid_prefix: str) -> List[Req]:
-        """Remove and return the held-off windows an abort names."""
-        return self._prefetch.drop(rid_prefix)
 
     def release_doc(self, doc_id: str) -> None:
         """Free a document's retained window once no follow-up will consume it."""
@@ -146,50 +155,16 @@ class UocrSchedulerRuntime:
 
     # -- Forward --
 
-    def _resolve_graph_io(
-        self, output_tokens_buf: Optional[torch.Tensor]
-    ) -> Optional[UOCRDecodeGraphIO]:
-        io = self._decode_graph_io()
-        if io is not self._last_graph_io:
-            if (
-                io is not None
-                and output_tokens_buf is not None
-                and io.relay.shape == output_tokens_buf.shape
-            ):
-                # A recaptured graph starts from an empty relay; every replay
-                # loads its inputs from it, and the future map holds them all.
-                io.relay.copy_(output_tokens_buf)
-            self._last_graph_io = io
-        return io
-
     def resolve_forward_inputs(
-        self, batch: ScheduleBatch, future_map: FutureMap
-    ) -> bool:
-        """Apply forced decode inputs; True if the decode graph loads the inputs."""
+        self, batch: ScheduleBatch, future_map: Optional[FutureMap]
+    ) -> None:
+        """Apply forced decode inputs before the forward gathers relayed tokens."""
         output_tokens_buf = (
             future_map.output_tokens_buf if future_map is not None else None
         )
-        graph_io = self._resolve_graph_io(output_tokens_buf)
-        # Forced inputs must land before any gather of the relayed tokens.
-        self._reuse.apply_input_overrides(
-            output_tokens_buf=output_tokens_buf,
-            relay=graph_io.relay if graph_io is not None else None,
-        )
+        self._reuse.apply_input_overrides(output_tokens_buf=output_tokens_buf)
         self._reuse.note_prompt_lens(batch)
-        if graph_io is not None and graph_io.can_defer(batch):
-            return True
-        return resolve_forward_inputs(batch, future_map)
-
-    def relay_result(
-        self,
-        batch: ScheduleBatch,
-        batch_result: GenerationBatchResult,
-        future_indices: torch.Tensor,
-    ) -> None:
-        """Seed the graph relay from a result the decode graph did not publish."""
-        graph_io = self._decode_graph_io()
-        if graph_io is not None:
-            graph_io.relay_result(batch, batch_result, future_indices)
+        resolve_forward_inputs(batch, future_map)
 
     def after_forward(
         self, batch: ScheduleBatch, *, chunked_req: Optional[Req]
@@ -199,12 +174,16 @@ class UocrSchedulerRuntime:
 
     # -- Results and accounting --
 
+    def splices_prefill(self, req: Req) -> bool:
+        """Whether the window's first outputs were spliced in, not sampled."""
+        st = req.uocr_doc
+        return st is not None and st.skip_prefill_append
+
     def consume_spliced_prefill(self, req: Req) -> bool:
         """True once for a window whose first outputs were spliced in, not sampled."""
-        st = req.uocr_doc
-        if st is None or not st.skip_prefill_append:
+        if not self.splices_prefill(req):
             return False
-        st.skip_prefill_append = False
+        req.uocr_doc.skip_prefill_append = False
         return True
 
     def forced_tokens(self, req: Req) -> int:
@@ -220,45 +199,27 @@ class UocrSchedulerRuntime:
             META_FORCED_TOKENS: [[n] for n in forced],
         }
 
-    def held_req_count(self) -> int:
-        """Request rows retained windows hold."""
-        return len(self._reuse.held_slots())
-
     def enqueue(
-        self, waiting_queue: List[Req], req: Req, *, is_retracted: bool
+        self,
+        waiting_queue: IndexedReqList,
+        req: Req,
+        *,
+        is_retracted: bool,
     ) -> bool:
         """queue a follow-up in reuse order, or keep it parked until its source finishes"""
         if is_retracted:
             self._reuse.on_retracted(req)
         if not is_retracted and self._prefetch.park(req):
             return False
-        pos = self._reuse.queue_position(waiting_queue, req)
-        if pos is None:
-            waiting_queue.append(req)
-        else:
-            waiting_queue.insert(pos, req)
+        move(
+            [req],
+            waiting_queue,
+            at=self._reuse.queue_position(waiting_queue, req),
+        )
         return True
 
     def close(self) -> None:
         self._crop_transfer.close()
 
-    def create_request_receiver(
-        self, *, parallel, attn_dp_enabled: bool, mm_feature_transport: str, **kwargs
-    ) -> UocrRequestReceiver:
-        materializer = create_async_shm_materializer(
-            max_recv_per_poll=kwargs["max_recv_per_poll"],
-            tp_size=parallel.tp_size,
-            pp_size=parallel.pp_size,
-            dp_size=parallel.num_dp_ranks,
-            attn_cp_size=parallel.attn_cp_size if attn_dp_enabled else 1,
-            nnodes=parallel.nnodes,
-            mm_feature_transport=mm_feature_transport,
-            scripted_runtime=kwargs["scripted_scheduler_hook"] is not None,
-            rust_server=kwargs["rust_server_mode"],
-            is_unlimited_ocr=True,
-        )
-        return UocrRequestReceiver(
-            **kwargs,
-            async_shm_materializer=materializer,
-            submit_crop_prefetch=self._crop_transfer.prefetch_requests,
-        )
+    def prefetch_requests(self, requests: List) -> None:
+        self._crop_transfer.prefetch_requests(requests)

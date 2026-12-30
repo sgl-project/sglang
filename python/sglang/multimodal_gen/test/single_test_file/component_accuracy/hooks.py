@@ -48,10 +48,13 @@ class TransformerHookCompat:
     negate_reference_output: bool = False
     omit_reference_guidance: bool = False
     use_2d_hidden_states: bool = False
+    hunyuanvideo15_inputs: bool = False
 
 
 def _resolve_transformer_hook_compat(case: Any) -> TransformerHookCompat:
     model_path = case.server_args.model_path.lower()
+    if "hunyuanvideo-1.5" in model_path:
+        return TransformerHookCompat(hunyuanvideo15_inputs=True)
     if "z-image" in model_path:
         return TransformerHookCompat(
             normalize_reference_timestep=True,
@@ -455,12 +458,52 @@ def _supports_guidance_embedding(module: nn.Module) -> bool:
     return len(accepted_args) >= 3
 
 
+def _prepare_hunyuanvideo15_call(
+    module: nn.Module, inputs: Inputs, side: str
+) -> HookCall:
+    """The native DiT takes the valid rows of the Qwen2.5-VL and ByT5 outputs as a
+    list; the reference takes padded text with masks plus SigLIP embeddings, which
+    are all masked out here. Both see the same 65-channel latent and timestep."""
+    text = inputs["encoder_hidden_states"]
+    glyph_dim = _read_config_value(
+        module, ["arch_config.text_embed_2_dim", "text_embed_2_dim"], default=1472
+    )
+    if side == "sglang":
+        kwargs = {"encoder_hidden_states": [text, text.new_zeros(1, 0, glyph_dim)]}
+    else:
+        kwargs = {
+            "encoder_hidden_states": text,
+            "encoder_attention_mask": torch.ones(
+                text.shape[:2], device=text.device, dtype=torch.long
+            ),
+            "encoder_hidden_states_2": text.new_zeros(1, 1, glyph_dim),
+            "encoder_attention_mask_2": torch.zeros(
+                1, 1, device=text.device, dtype=torch.long
+            ),
+            "image_embeds": text.new_zeros(
+                1,
+                729,
+                _read_config_value(module, ["image_embed_dim"], default=1152),
+            ),
+            "return_dict": True,
+        }
+    kwargs.update(hidden_states=inputs["hidden_states"], timestep=inputs["timestep"])
+    # step-distilled checkpoints also embed the next timestep
+    if getattr(module, "time_r_in", None) is not None or getattr(
+        getattr(module, "config", None), "use_meanflow", False
+    ):
+        kwargs["timestep_r"] = inputs["timestep"] / 2
+    return HookCall(module=module, kwargs=kwargs)
+
+
 def _prepare_transformer_hook_call(
     module: nn.Module, inputs: Inputs, side: str
 ) -> HookCall:
     param_names = _forward_parameter_names(module)
     signature = inspect.signature(module.forward)
     compat = _get_transformer_hook_compat(inputs)
+    if compat.hunyuanvideo15_inputs:
+        return _prepare_hunyuanvideo15_call(module, inputs, side)
     kwargs: Dict[str, Any] = {}
     negate_output = side == "reference" and compat.negate_reference_output
 

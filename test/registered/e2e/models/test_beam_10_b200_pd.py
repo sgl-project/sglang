@@ -30,7 +30,7 @@ SERVER_LAUNCH_TIMEOUT = 3600
 MOONCAKE_ENV = {
     "MC_INTRANODE_NVLINK": "true",
     "MC_TCP_ENABLE_CONNECTION_POOL": "true",
-    "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "INTRA_NODE_NVLINK",
+    "SGLANG_CUSTOM_MEM_POOL": "INTRA_NODE_NVLINK",
 }
 
 
@@ -90,7 +90,6 @@ class TestBeam10B200PD(SpecDecodingMixin, PDDisaggregationServerBase):
         _wait_for_gpu_idle_in_ci(timeout=120)
 
     def flush_cache_for_spec_benchmark(self):
-        # The mini-LB does not expose flush_cache. Clear both worker caches.
         for url in (self.prefill_url, self.decode_url):
             requests.post(f"{url}/flush_cache", timeout=60).raise_for_status()
 

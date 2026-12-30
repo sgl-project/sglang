@@ -26,11 +26,16 @@ import torch
 from torch import nn
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.backend.base_backend import BaseLoRABackend
-from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_config import (
+    PRESERVED_LORA_TARGET_NAMES,
+    LoRAConfig,
+    get_normalized_target_modules,
+    is_dsv41_lora_config,
+)
 from sglang.srt.model_loader.loader import DefaultModelLoader
-from sglang.srt.utils.hf_transformers_utils import AutoConfig
 
 # Matches both per-expert keys ("...experts.0.<module>...") and shared-outer
 # keys ("...experts.<module>..."), while excluding "shared_experts." (where the
@@ -146,32 +151,41 @@ class LoRAAdapter(nn.Module):
         revision = getattr(self.config.hf_config, "revision", None)
 
         # Get normalized target modules for filtering
+        normalized_target_modules = get_normalized_target_modules(
+            self.config.target_modules, self.base_hf_config
+        )
         for name, loaded_weight in loader._get_weights_iterator(
             DefaultModelLoader.Source(
                 model_path, revision=revision, fall_back_to_pt=True
             )
         ):
-            self._process_weight(name, loaded_weight)
+            self._process_weight(name, loaded_weight, normalized_target_modules)
 
         self._normalize_weights()
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
+        normalized_target_modules = get_normalized_target_modules(
+            self.config.target_modules, self.base_hf_config
+        )
         for name, tensor in tensors.items():
-            self._process_weight(name, tensor)
+            self._process_weight(name, tensor, normalized_target_modules)
 
         self._normalize_weights()
 
-    def _process_weight(self, name: str, loaded_weight: torch.Tensor):
-        from sglang.srt.lora.utils import get_normalized_target_modules
-
-        normalized_target_modules = get_normalized_target_modules(
-            self.config.target_modules
-        )
-
+    def _process_weight(
+        self,
+        name: str,
+        loaded_weight: torch.Tensor,
+        normalized_target_modules: set[str],
+    ):
         # Remap PEFT "unembed_tokens" key to "lm_head" so the weight is
         # recognized and loaded into the correct buffer.
         if "unembed_tokens" in name:
             name = name.replace("unembed_tokens", "lm_head")
+
+        # Miles exports DeepSeek-V4.1 layers.*.attn instead of self_attn.
+        if ".attn." in name and is_dsv41_lora_config(self.base_hf_config):
+            name = name.replace(".attn.", ".self_attn.")
 
         layer_id = get_layer_id(name)
         if layer_id is not None:
@@ -200,8 +214,21 @@ class LoRAAdapter(nn.Module):
             )
 
     def _normalize_weights(self):
+        dsv41 = is_dsv41_lora_config(self.base_hf_config)
         for layer in self.layers:
             weight_names = list(layer.weights.keys())
+            if dsv41:
+                # Check split pairs before C2 fusion can mask a missing factor.
+                for name in weight_names:
+                    if ".self_attn.compressor." not in name:
+                        continue
+                    proj, _, suffix = name.rpartition(".lora_")
+                    ab, _, tail = suffix.partition(".")
+                    if not proj.endswith((".wkv", ".wgate")) or ab not in ("A", "B"):
+                        raise ValueError(f"Unsupported compressor LoRA weight: {name}")
+                    other = "B" if ab == "A" else "A"
+                    if f"{proj}.lora_{other}.{tail}" not in layer.weights:
+                        raise ValueError(f"Missing LoRA {other} for {proj}")
             self.normalize_qkv_proj(weight_names, layer.weights)
             self.normalize_inkling_qkvr_proj(weight_names, layer.weights)
             self._normalize_shared_expert_moe(layer.weights)
@@ -463,6 +490,9 @@ class LoRAAdapter(nn.Module):
         self, weight_names: List[str], weights: Dict[str, torch.Tensor]
     ):
         for weight_name in weight_names:
+            if any(f".{name}." in weight_name for name in PRESERVED_LORA_TARGET_NAMES):
+                # The attention output gate has no up_proj to stack with.
+                continue
             if "gate_proj" in weight_name:
                 up_name = weight_name.replace("gate_proj", "up_proj")
                 gate_up_name = weight_name.replace("gate_proj", "gate_up_proj")
@@ -526,14 +556,3 @@ class LoRAAdapter(nn.Module):
             weights.pop(q_a_name)
             if kv_a_name in weights:
                 weights.pop(kv_a_name)
-
-    def pin_weights_in_cpu(self):
-        for layer in self.layers:
-            for name, weight in layer.weights.items():
-                layer.weights[name] = weight.pin_memory()
-
-        for name, weight in self.embedding_layers.items():
-            self.embedding_layers[name] = weight.pin_memory()
-
-        for name, weight in self.added_tokens_embeddings.items():
-            self.added_tokens_embeddings[name] = weight.pin_memory()

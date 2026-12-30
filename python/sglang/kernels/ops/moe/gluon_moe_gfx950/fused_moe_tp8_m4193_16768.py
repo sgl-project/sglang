@@ -7,10 +7,8 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from .common import _add
 
-@gluon.jit
-def _add(a, b):
-    return a + b
 
 @gluon.jit
 def _maximum(a, b):
@@ -300,8 +298,10 @@ def _store_w2_panel(acc, raw_low, raw_high, code_low, code_high, route_start, ro
         raw = raw_tile.load(ep)
         escape_rows = gl.convert_layout(escaped, gl.SliceLayout(1, ep))
         raw_mask = (rows[:, None] < valid_rows) & escape_rows[:, None]
-        gl.amd.cdna4.buffer_store(stored_value=raw, ptr=raw_low, offsets=global_rows[:, None] * N + columns[None, :], mask=raw_mask & (global_rows[:, None] < route_split), cache='.cs')
-        gl.amd.cdna4.buffer_store(stored_value=raw, ptr=raw_high, offsets=(global_rows[:, None] - route_split) * N + columns[None, :], mask=raw_mask & (global_rows[:, None] >= route_split), cache='.cs')
+        # Each raw half is 3 GiB at M=32768, beyond the 2-GiB window of buffer
+        # stores (bytes past 2^31 are dropped), so use 64-bit global stores.
+        gl.store(raw_low + global_rows[:, None] * N + columns[None, :], raw, raw_mask & (global_rows[:, None] < route_split), cache_modifier='.cs')
+        gl.store(raw_high + (global_rows[:, None] - route_split) * N + columns[None, :], raw, raw_mask & (global_rows[:, None] >= route_split), cache_modifier='.cs')
     gl.barrier()
 
 @gluon.jit
@@ -352,8 +352,8 @@ def _fp4_gemm(X, XScale, W, WScale, Sorted, expert, start_row, column, valid_row
         b_scale_shared: gl.constexpr = gl.SharedLinearLayout(offset_bases=[[16, 0], [0, 4], [1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2], [32, 0], [64, 0], [128, 0]], block_bases=[], alignment=4)
         xa_words = gl.allocate_shared_memory(gl.uint32, (BM, 2), word_shared)
         wb_words = gl.allocate_shared_memory(gl.uint32, (BN // 32, 64), word_shared)
-        xa_tile = xa_words._reinterpret(gl.uint8, (BM, 8), word_shared)
-        wb_tile = wb_words._reinterpret(gl.uint8, (BN, 8), b_scale_shared)
+        xa_tile = xa_words.reinterpret(gl.uint8, (BM, 8), word_shared)
+        wb_tile = wb_words.reinterpret(gl.uint8, (BN, 8), b_scale_shared)
         panel_row = gl.convert_layout(row, gl.SliceLayout(1, a_word_layout))
         ag = gl.arange(0, 2, gl.SliceLayout(0, a_word_layout))
         nt = gl.arange(0, BN // 32, gl.SliceLayout(1, b_word_layout))
@@ -412,18 +412,18 @@ def _fp4_gemm(X, XScale, W, WScale, Sorted, expert, start_row, column, valid_row
         b_shared: gl.constexpr = gl.SharedLinearLayout(offset_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [0, 128], [16, 0], [32, 0], [64, 0]], block_bases=[], alignment=16)
         a_words_shared: gl.constexpr = gl.SwizzledSharedLayout(4, 1, 4, order=[1, 0])
         a_words = gl.allocate_shared_memory(gl.uint32, (BM, BK // 8), a_words_shared)
-        a_tile = a_words._reinterpret(gl.uint8, (BM, BK // 2), a_shared)
+        a_tile = a_words.reinterpret(gl.uint8, (BM, BK // 2), a_shared)
         b_words_shared: gl.constexpr = gl.SharedLinearLayout(offset_bases=[[1, 0], [2, 0], [0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [0, 128], [4, 0], [8, 0], [16, 0]], block_bases=[], alignment=16)
         b_words = gl.allocate_shared_memory(gl.uint32, (BK // 8, BN), b_words_shared)
-        b_tile = b_words._reinterpret(gl.uint8, (BK // 2, BN), b_shared)
+        b_tile = b_words.reinterpret(gl.uint8, (BK // 2, BN), b_shared)
         a_word_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 2], [4, 1], [1, 0])
         b_word_layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [4, 1], [1, 0])
         word_shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
         b_scale_shared: gl.constexpr = gl.SharedLinearLayout(offset_bases=[[16, 0], [0, 4], [1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2], [32, 0], [64, 0], [128, 0]], block_bases=[], alignment=4)
         xa_words = gl.allocate_shared_memory(gl.uint32, (BM, 2), word_shared)
         wb_words = gl.allocate_shared_memory(gl.uint32, (BN // 32, 64), word_shared)
-        xa_tile = xa_words._reinterpret(gl.uint8, (BM, 8), word_shared)
-        wb_tile = wb_words._reinterpret(gl.uint8, (BN, 8), b_scale_shared)
+        xa_tile = xa_words.reinterpret(gl.uint8, (BM, 8), word_shared)
+        wb_tile = wb_words.reinterpret(gl.uint8, (BN, 8), b_scale_shared)
         panel_row = gl.convert_layout(row, gl.SliceLayout(1, a_word_layout))
         ag = gl.arange(0, 2, gl.SliceLayout(0, a_word_layout))
         nt = gl.arange(0, BN // 32, gl.SliceLayout(1, b_word_layout))
@@ -533,9 +533,8 @@ class _Workspace:
 
         def empty(shape, dtype=torch.bfloat16):
             return torch.empty(shape, dtype=dtype, device=x.device)
-        # gfx950 buffer operations have a 4-GiB addressing window.  Split the
-        # FP32 routed partials so each allocation stays below that limit at
-        # M=32768; dense route ids select the half in the kernels.
+        # Each codes half (1.5 GiB at M=32768) fits the 2-GiB Triton buffer-op window;
+        # the FP32 halves (3 GiB) exceed it, so they use global loads and stores.
         self.parts_low = empty((4 * storage_m, h), torch.float32)
         self.parts_high = empty((4 * storage_m, h), torch.float32)
         self.codes_low = empty((4 * storage_m, h + 64), torch.int16)

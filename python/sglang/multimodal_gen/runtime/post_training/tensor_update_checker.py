@@ -8,7 +8,11 @@ from collections.abc import Iterable
 import torch
 from torch.distributed.tensor import DTensor
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    broadcast_values,
+    gather_to_rank,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
 )
 
@@ -26,7 +30,7 @@ def compute_tensor_sha256(tensor: torch.Tensor) -> str:
     hasher = hashlib.sha256()
     hasher.update(str(tensor.dtype).encode("utf-8"))
     hasher.update(repr(tuple(tensor.shape)).encode("utf-8"))
-    hasher.update(tensor.view(torch.uint8).numpy().tobytes())
+    hasher.update(tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
     return hasher.hexdigest()
 
 
@@ -77,7 +81,7 @@ class TensorUpdateChecker:
             gathered_tensors: list[torch.Tensor | None] | None = (
                 [None] * tp_world_size if tp_rank == 0 else None
             )
-            torch.distributed.gather_object(
+            gather_to_rank(
                 (
                     _materialize_local_tensor(local_named_tensors[name])
                     if name in local_named_tensors
@@ -161,7 +165,7 @@ class TensorUpdateChecker:
                 )
 
         final_result_holder = [final_result]
-        torch.distributed.broadcast_object_list(
+        broadcast_values(
             final_result_holder,
             src=tp_root_rank,
             group=tp_cpu_group,

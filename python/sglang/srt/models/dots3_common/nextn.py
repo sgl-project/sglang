@@ -16,6 +16,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -25,8 +26,9 @@ from sglang.srt.models.dots3_common.modeling import (
     Dots3DecoderLayer,
     Dots3LanguageModelForCausalLM,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BumpAllocator, add_prefix
+from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
 
@@ -202,5 +204,5 @@ class Dots3NoteForCausalLMNextN(Dots3LanguageModelForCausalLM):
             logger.info("Keeping the checkpoint's MTP-specific input embedding.")
         del self.lm_head.weight
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()

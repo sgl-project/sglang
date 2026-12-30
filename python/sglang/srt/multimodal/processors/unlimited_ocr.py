@@ -1,6 +1,5 @@
 """Standalone UNLIMITED-OCR processor."""
 
-import hashlib
 import logging
 from typing import List, Union
 
@@ -10,10 +9,14 @@ logger = logging.getLogger(__name__)
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.unlimited_ocr import UnlimitedOCRForCausalLM
+from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
 
 _IMAGE_MODE_PRESETS = {
     "tiny": (512, 512, False),
@@ -63,24 +66,25 @@ class UnlimitedOCRProcessor(BaseMultimodalProcessor):
             image_token="<image>", image_token_id=self._processor.image_token_id
         ).build(_processor)
 
+    def collect_mm_items_from_processor_output(self, data_dict, modality=None):
+        items = super().collect_mm_items_from_processor_output(data_dict, modality)
+        if not _is_npu:
+            return items
+        for item in items:
+            spatial_crop = item.model_specific_data.get("images_spatial_crop")
+            if isinstance(spatial_crop, torch.Tensor):
+                # HF emits [1, pages, 2]. Expose the page axis so the generic
+                # item splitter slices it alongside pixel_values.
+                item.images_spatial_crop = spatial_crop.reshape(-1, 2)
+        return items
+
     @staticmethod
     def _mix_config_into_hash(mm_items, processor_kwargs):
-        """Mix images_config into mm_item hashes so that different configs
-        produce different pad_values, avoiding radix/embedding cache collisions."""
-        from sglang.srt.managers.mm_utils import hash_feature
-
-        config_bytes = str(sorted(processor_kwargs.items())).encode()
+        """Scope finalized identities without reopening transported features."""
         for item in mm_items:
-            if item.feature is not None:
-                base_hash = hash_feature(item.feature)
-            elif item.precomputed_embeddings is not None:
-                base_hash = hash_feature(item.precomputed_embeddings)
-            else:
-                continue
-            combined = hashlib.sha256(
-                base_hash.to_bytes(8, byteorder="big") + config_bytes
-            ).digest()[:8]
-            item.hash = int.from_bytes(combined, byteorder="big", signed=False)
+            item.set_identity(
+                structured_digest(("ocr-config", item.cache_key, processor_kwargs))
+            )
 
     async def process_mm_data_async(
         self, image_data: List[Union[str, bytes]], input_text, *args, **kwargs
