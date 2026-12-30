@@ -467,12 +467,13 @@ sglang serve \
 
 Keep 12 of 40 DiT blocks on each NPU and stream the remaining 28 from host memory. Use the [waterfall request](#ascend-request) for the 250-frame reference.
 
+Leave `SGLANG_MAGI2_BASE_TIER` unset. The measured runs used the BF16 reference path; `bf16_lossless` and `bf16_high` select optimized kernels instead.
+
 ```bash
 OMP_NUM_THREADS=64 \
 HCCL_ALGO=mesh \
 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
 SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT=1 \
-SGLANG_MAGI2_BASE_TIER=bf16 \
 SGLANG_MAGI2_EXPERT_MXFP4=off \
 sglang serve \
   --pipeline-class-name Magi2BasePipeline \
@@ -839,9 +840,9 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 
 ### Ascend 950 Cache-DiT comparison
 
-All six runs used eight Ascend 950 NPUs, the [waterfall request](#ascend-request), seed 42, 250 frames at 1280 × 720 and 25 fps, 16 Euler steps and attention sparsity 0.8. Each measurement covers the first request after a fresh server start with warmup disabled.
+All seven runs used eight Ascend 950 NPUs, the [waterfall request](#ascend-request), seed 42, 250 frames at 1280 × 720 and 25 fps, 16 Euler steps and attention sparsity 0.8. Each measurement covers the first request after a fresh server start with warmup disabled.
 
-**Cache speedup** compares each profile with its own uncached time. **Quality scores** use the same uncached BF16 clip as the reference for all six runs.
+**Cache speedup** compares each profile with its own uncached time. **Quality scores** use the same uncached BF16 clip as the reference for all seven runs.
 
 <table>
   <thead><tr><th>Profile</th><th>Cache-DiT</th><th>Cold time</th><th>Cache speedup</th><th>Peak GiB/NPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
@@ -852,14 +853,52 @@ All six runs used eight Ascend 950 NPUs, the [waterfall request](#ascend-request
     <tr><td>Streamed MXFP8</td><td>On</td><td>128.04 s</td><td>1.63×</td><td>85.59</td><td>20.53 dB</td><td>0.3880</td><td>0.9749</td></tr>
     <tr><td>Resident MXFP8 + MXFP4 ×16</td><td>Off</td><td>166.39 s</td><td>1.00×</td><td>72.50</td><td>20.55 dB</td><td>0.3852</td><td>0.9880</td></tr>
     <tr><td>Resident MXFP8 + MXFP4 ×16</td><td>On</td><td>101.47 s</td><td>1.64×</td><td>88.32</td><td>20.51 dB</td><td>0.3927</td><td>0.9768</td></tr>
+    <tr><td>Resident MXFP8 + MXFP4 ×12</td><td>On, Fast</td><td>91.33 s</td><td>—</td><td>88.48</td><td>20.81 dB</td><td>0.3826</td><td>0.9696</td></tr>
   </tbody>
 </table>
 
 Streamed BF16 kept 12 of 40 DiT blocks on each NPU, streamed MXFP8 kept 30 and mixed precision kept all 40. All runs used Ulysses degree 8 with FP8 communication disabled and component offload for the text encoder and VAEs. Peak memory is reserved memory per NPU.
 
-Both cached quantized runs skipped full computation on **8 of 16 steps**. The cached BF16 run has no recorded skip count.
+All three cached quantized runs skipped full computation on **8 of 16 steps**. The cached BF16 run has no recorded skip count.
+
+**Fast** uses `SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:12` with a more aggressive Cache-DiT request: one always-computed block at each end, one warmup step and a residual threshold of 0.23. It has no uncached counterpart, so it has no cache speedup.
+
+```json Fast Cache-DiT request
+{
+  "enable_cache_dit": true,
+  "cache_dit_params": {
+    "enable_adaptive_rdt": true,
+    "residual_diff_threshold": 0.23,
+    "Fn_compute_blocks": 1,
+    "Bn_compute_blocks": 0,
+    "max_warmup_steps": 1,
+    "enable_taylorseer": true,
+    "taylorseer_order": 2
+  }
+}
+```
 
 We measured global RGB PSNR over all 250 decoded frames, AlexNet LPIPS v0.1 on 25 evenly spaced full-resolution frames and PCM cosine over 10 seconds of aligned 44.1 kHz stereo audio. These scores include MP4 compression. The NVIDIA and AMD scores use outputs before encoding.
+
+#### Ascend 950 at 102 frames
+
+These runs use the same waterfall request with `num_frames` set to 102. Each is a cold first request, and every quality score uses the uncached Streamed BF16 clip as its reference.
+
+<table>
+  <thead><tr><th>Profile</th><th>Cache-DiT</th><th>Cold time</th><th>Peak GiB/NPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
+  <tbody>
+    <tr><td>Streamed BF16</td><td>Off</td><td>314.32 s</td><td>61.27</td><td>Reference</td><td>0</td><td>1</td></tr>
+    <tr><td>Streamed BF16</td><td>On</td><td>178.81 s</td><td>64.12</td><td>32.97 dB</td><td>0.1060</td><td>0.9785</td></tr>
+    <tr><td>Streamed MXFP8</td><td>Off</td><td>100.81 s</td><td>68.95</td><td>28.76 dB</td><td>0.1487</td><td>0.9452</td></tr>
+    <tr><td>Streamed MXFP8</td><td>On</td><td>72.62 s</td><td>68.95</td><td>28.59 dB</td><td>0.1636</td><td>0.9136</td></tr>
+    <tr><td>Resident MXFP8</td><td>Off</td><td>70.97 s</td><td>83.77</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Resident MXFP8</td><td>On</td><td>50.30 s</td><td>84.29</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Resident MXFP8 + MXFP4 ×16</td><td>Off</td><td>63.74 s</td><td>71.68</td><td>25.20 dB</td><td>0.2556</td><td>0.9544</td></tr>
+    <tr><td>Resident MXFP8 + MXFP4 ×16</td><td>On</td><td>44.91 s</td><td>72.77</td><td>25.00 dB</td><td>0.2647</td><td>0.9357</td></tr>
+  </tbody>
+</table>
+
+Streamed MXFP8 kept 30 of 40 DiT blocks on each NPU, and the other two profiles kept all 40. The quantized clips score closer to BF16 at 102 frames than at 250, because a shorter clip leaves less time for error to accumulate. The Resident MXFP8 clips at 102 frames have no quality scores.
 
 <Accordion title="Verify Ascend mixed precision in the server log">
 
