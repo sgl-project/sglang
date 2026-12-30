@@ -317,6 +317,8 @@ class TestCuTeGRPagedAttention(CustomTestCase):
 
     @torch.inference_mode()
     def test_eager_reuses_kernel_across_lengths_with_same_split_count(self):
+        if torch.cuda.get_device_capability() != (9, 0):
+            self.skipTest("This split-KV cache policy is specific to SM90")
         page_size, dim = 128, 64
         backend = make_backend(page_size)
         q = torch.randn(1, 1, 2, dim, device="cuda").bfloat16()

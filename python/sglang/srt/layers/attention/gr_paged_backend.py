@@ -1,6 +1,6 @@
 """GR attention over paged context and a group-owned beam arena.
 
-Prefill reuses FA4; Hopper BF16 decode uses the CuTe paged operator.
+Prefill reuses FA4. SM90 and SM120 use architecture-specific CuTe decode kernels.
 Context plus selected ancestry is one softmax domain during decode.
 """
 
@@ -12,7 +12,10 @@ from math import gcd
 import msgspec
 import torch
 
-from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
+from sglang.kernels.ops.attention.flash_attention_v4 import (
+    flash_attn_varlen_func,
+    flash_attn_with_kvcache,
+)
 from sglang.kernels.ops.attention.gr_paged_decode_attention import (
     gr_paged_decode_attention,
 )
@@ -35,6 +38,7 @@ class _PrefillMetadata(msgspec.Struct, frozen=True):
     block_table: torch.Tensor
     cache_seqlens: torch.Tensor
     cu_seqlens_q: torch.Tensor
+    max_seqlen_k: int
     max_seqlen_q: int | None = None
 
 
@@ -409,6 +413,7 @@ class GRPagedAttentionBackend(AttentionBackend):
                     device=pages.device,
                 ),
                 max_seqlen_q=max(query_lens),
+                max_seqlen_k=max(context_lens),
             )
         elif not batch.forward_mode.is_idle():
             raise ValueError("gr_paged supports prefill and decode only")
@@ -440,10 +445,30 @@ class GRPagedAttentionBackend(AttentionBackend):
     def _prefill_attention(self, q, key_pool, value_pool, meta, scale, out=None):
         kv_heads, head_dim = key_pool.shape[-2:]
         page_size = meta.prefill_page_size
+        k_cache = paged_kv_view(key_pool, page_size, kv_heads, head_dim)
+        v_cache = paged_kv_view(value_pool, page_size, kv_heads, head_dim)
+        if q.is_cuda and torch.cuda.get_device_capability(q.device) == (12, 0):
+            # Without max_seqlen_k, SM120 plans splits for the entire KV pool.
+            # The longest request includes its prefix and is known on the host.
+            return flash_attn_varlen_func(
+                q=q,
+                k=k_cache,
+                v=v_cache,
+                page_table=meta.block_table,
+                seqused_k=meta.cache_seqlens,
+                cu_seqlens_q=meta.cu_seqlens_q,
+                max_seqlen_q=meta.max_seqlen_q or q.shape[0],
+                max_seqlen_k=meta.max_seqlen_k,
+                softmax_scale=scale,
+                causal=True,
+                num_splits=0,
+                return_softmax_lse=False,
+                out=out,
+            )
         return flash_attn_with_kvcache(
             q=q,
-            k_cache=paged_kv_view(key_pool, page_size, kv_heads, head_dim),
-            v_cache=paged_kv_view(value_pool, page_size, kv_heads, head_dim),
+            k_cache=k_cache,
+            v_cache=v_cache,
             page_table=meta.block_table,
             cache_seqlens=meta.cache_seqlens,
             cu_seqlens_q=meta.cu_seqlens_q,
