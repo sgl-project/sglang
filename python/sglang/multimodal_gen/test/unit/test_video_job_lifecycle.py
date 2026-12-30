@@ -20,7 +20,10 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
 from sglang.multimodal_gen.runtime.entrypoints.openai import video_api, video_progress
-from sglang.multimodal_gen.runtime.entrypoints.openai.stores import VideoJobStore
+from sglang.multimodal_gen.runtime.entrypoints.openai.stores import (
+    GenerationJobStore,
+    VideoJobStore,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import select_output_variant
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
@@ -602,6 +605,54 @@ def test_progress_listener_updates_store(monkeypatch, invalid_message):
 
     asyncio.run(run_test())
     assert not os.path.exists(endpoint.removeprefix("ipc://"))
+
+
+def test_progress_listener_routes_image_and_video_jobs(monkeypatch):
+    image_store = GenerationJobStore()
+    video_store = VideoJobStore()
+    image_tracker = video_progress.JobProgressTracker()
+    video_tracker = video_progress.JobProgressTracker()
+    monkeypatch.setattr(video_progress, "IMAGE_STORE", image_store)
+    monkeypatch.setattr(video_progress, "VIDEO_STORE", video_store)
+    monkeypatch.setattr(video_progress, "IMAGE_PROGRESS", image_tracker)
+    monkeypatch.setattr(video_progress, "VIDEO_PROGRESS", video_tracker)
+    endpoint = f"ipc:///tmp/sglang-progress-test-{uuid.uuid4().hex[:8]}"
+
+    async def run_test():
+        await image_store.upsert("image", {"status": "queued", "progress": 0})
+        await video_store.upsert("video", {"status": "queued", "progress": 0})
+        image_tracker.register("image", num_outputs=1)
+        video_tracker.register("video", num_outputs=1)
+        listener = asyncio.create_task(video_progress.run_progress_listener(endpoint))
+        context = zmq.asyncio.Context()
+        push = context.socket(zmq.PUSH)
+        push.connect(endpoint)
+        try:
+            await push.send_json(["image", 3, 4])
+            await push.send_json(["video", 1, 4])
+            for _ in range(200):
+                if (await video_store.get("video"))["progress"] == 25:
+                    break
+                await asyncio.sleep(0.01)
+            # Messages sent from the same socket are ordered, so the video
+            # update also proves the earlier image event was consumed.
+            assert await image_store.get("image") == {
+                "status": "in_progress",
+                "progress": 75,
+            }
+            assert await video_store.get("video") == {
+                "status": "in_progress",
+                "progress": 25,
+            }
+            assert await image_store.get("video") is None
+            assert await video_store.get("image") is None
+        finally:
+            context.destroy(linger=0)
+            listener.cancel()
+            with suppress(asyncio.CancelledError):
+                await listener
+
+    asyncio.run(run_test())
 
 
 def test_progress_reporter_reconnects_after_listener_restart(monkeypatch):

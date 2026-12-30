@@ -38,6 +38,7 @@ SERVED_BY_DIFFUSION = {
     "/v1/actions/sessions/{session_id:path}",
     "/v1/images/edits",
     "/v1/images/generations",
+    "/v1/images/{image_id}",
     "/v1/images/{image_id}/content",
     "/v1/list_loras",
     "/v1/merge_lora_weights",

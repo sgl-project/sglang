@@ -98,6 +98,7 @@
   "/v1/embeddings": "normal",
   "/v1/images/edits": "normal",
   "/v1/images/generations": "normal",
+  "/v1/images/{image_id}": "normal",
   "/v1/images/{image_id}/content": "normal",
   "/v1/list_loras": "normal",
   "/v1/loads": "normal",

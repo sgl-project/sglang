@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     request_media_scope,
     resolve_request_upload,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai.jobs import BackgroundJobs
 from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
     merge_image_input_list,
     save_first_input_image,
@@ -96,31 +97,16 @@ _VIDEO_EXTENSIONS = {
     ".mpg",
     ".webm",
 }
-_VIDEO_JOB_TASKS: dict[str, asyncio.Task[None]] = {}
-
-
-def _discard_video_job_task(job_id: str, task: asyncio.Task[None]) -> None:
-    if _VIDEO_JOB_TASKS.get(job_id) is task:
-        del _VIDEO_JOB_TASKS[job_id]
+_VIDEO_JOBS = BackgroundJobs("video")
+_VIDEO_JOB_TASKS = _VIDEO_JOBS.tasks
 
 
 def _start_video_job(job_id: str, job: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
-    task = asyncio.create_task(job, name=f"video-job-{job_id}")
-    _VIDEO_JOB_TASKS[job_id] = task
-    task.add_done_callback(lambda completed: _discard_video_job_task(job_id, completed))
-    return task
+    return _VIDEO_JOBS.start(job_id, job)
 
 
 async def shutdown_video_jobs() -> None:
-    tasks = list(_VIDEO_JOB_TASKS.values())
-    _VIDEO_JOB_TASKS.clear()
-    # let newly scheduled jobs enter their cleanup scope before cancelling them
-    await asyncio.sleep(0)
-    for task in tasks:
-        task.cancel()
-    for task in tasks:
-        with suppress(asyncio.CancelledError):
-            await task
+    await _VIDEO_JOBS.shutdown()
 
 
 _MULTIPART_EXTRA_FORM_FIELDS = (

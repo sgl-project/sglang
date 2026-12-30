@@ -191,7 +191,7 @@ async def lifespan(app: FastAPI):
     request_watchdog = start_request_watchdog(
         server_args, app.state.worker_processes, async_scheduler_client.mark_failed
     )
-    # 3. Receive per-step progress of video jobs from the replica drivers
+    # 3. Receive per-step progress of generation jobs from the replica drivers
     progress_task = None
     if server_args.progress_endpoint is not None:
         progress_task = asyncio.create_task(
@@ -228,6 +228,7 @@ async def lifespan(app: FastAPI):
 
         # On shutdown
         logger.info("FastAPI app is shutting down...")
+        await image_api.shutdown_image_jobs()
         await video_api.shutdown_video_jobs()
         if app.state.prompt_enhancer is not None:
             await app.state.prompt_enhancer.close()

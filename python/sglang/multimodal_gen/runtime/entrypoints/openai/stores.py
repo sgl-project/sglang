@@ -82,7 +82,18 @@ class AsyncDictStore:
         }
 
 
-class VideoJobStore(AsyncDictStore):
+class GenerationJobStore(AsyncDictStore):
+    async def record_scheduler_progress(self, job_id: str, progress: int) -> None:
+        # The scheduler knows only a server-issued job ID, not the tenant.
+        # Give the listener a progress-only write, never an unscoped record accessor.
+        async with self._lock:
+            entry = self._items.get(job_id)
+            if entry and (job := entry[1]).get("status") in ("queued", "in_progress"):
+                job["status"] = "in_progress"
+                job["progress"] = max(job["progress"], min(progress, 99))
+
+
+class VideoJobStore(GenerationJobStore):
     def __init__(self) -> None:
         super().__init__()
         # job id -> output index -> (step, mime, payload) of its latest preview
@@ -142,16 +153,7 @@ class VideoJobStore(AsyncDictStore):
             entry = self._previews.get(job_id, {}).get(output_index)
             return None if entry is None else entry[1:]
 
-    async def record_scheduler_progress(self, job_id: str, progress: int) -> None:
-        # The internal scheduler knows only a server-issued job ID, not the tenant.
-        # Give the listener a progress-only write, never an unscoped record accessor.
-        async with self._lock:
-            entry = self._items.get(job_id)
-            if entry and (job := entry[1])["status"] in ("queued", "in_progress"):
-                job["status"] = "in_progress"
-                job["progress"] = max(job["progress"], min(progress, 99))
-
 
 VIDEO_STORE = VideoJobStore()
-IMAGE_STORE = AsyncDictStore()
+IMAGE_STORE = GenerationJobStore()
 MESH_STORE = AsyncDictStore()

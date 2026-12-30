@@ -38,6 +38,15 @@ class ImageResponse(BaseModel):
     usage: Optional[ImageUsage] = None
 
 
+class ImageJobResponse(ImageResponse):
+    object: Literal["image"] = "image"
+    status: Literal["queued", "in_progress", "completed", "failed"]
+    progress: int = 0
+    data: List[ImageResponseData] = Field(default_factory=list)
+    completed_at: Optional[int] = None
+    error: Optional[Dict[str, Any]] = None
+
+
 # Keep request schemas limited to OpenAI fields and stable cross-model SGLang
 # extensions. Model-owned controls travel as allowed extras and are interpreted
 # only after the active SamplingParams subclass is resolved; do not add them to
@@ -52,6 +61,7 @@ class ImageGenerationsRequest(BaseModel):
     enhance_prompt: bool = False
     model: Optional[str] = None
     n: Optional[int] = 1
+    async_mode: bool = False
     quality: Optional[str] = "auto"
     response_format: Optional[str] = "url"  # url | b64_json
     size: Optional[str] = "1024x1024"  # e.g., 1024x1024

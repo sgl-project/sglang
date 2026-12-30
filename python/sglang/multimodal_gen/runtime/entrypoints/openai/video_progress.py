@@ -1,5 +1,4 @@
-"""Receives per-step progress and latent previews from the schedulers and
-updates VIDEO_STORE."""
+"""Receives per-step progress and latent previews from the schedulers."""
 
 import json
 import os
@@ -8,7 +7,10 @@ from contextlib import suppress
 import zmq
 import zmq.asyncio
 
-from sglang.multimodal_gen.runtime.entrypoints.openai.stores import VIDEO_STORE
+from sglang.multimodal_gen.runtime.entrypoints.openai.stores import (
+    IMAGE_STORE,
+    VIDEO_STORE,
+)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import PREVIEW_MESSAGE
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     split_output_request_id,
@@ -18,7 +20,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-class VideoProgressTracker:
+class JobProgressTracker:
     def __init__(self) -> None:
         # job id -> completed fraction of each output
         self._jobs: dict[str, list[float]] = {}
@@ -30,7 +32,7 @@ class VideoProgressTracker:
         self._jobs.pop(job_id, None)
 
     def _locate(self, request_id: str) -> tuple[str, range | list[int]] | None:
-        """The video job of a request and the outputs it computes."""
+        """The job of a request and the outputs it computes."""
         if request_id in self._jobs:
             return request_id, range(len(self._jobs[request_id]))
         # a job with n outputs may run as n requests, see expand_request_outputs
@@ -54,7 +56,7 @@ class VideoProgressTracker:
     def update(
         self, request_id: str, completed: float, total: int
     ) -> tuple[str, int] | None:
-        """Record progress of a request; return (job_id, percent), or None if it is not a video job."""
+        """Record request progress and return (job_id, percent) for a registered job."""
         located = self._locate(request_id)
         if located is None:
             return None
@@ -66,12 +68,26 @@ class VideoProgressTracker:
         return job_id, int(100 * sum(fractions) / len(fractions))
 
 
-VIDEO_PROGRESS = VideoProgressTracker()
+VideoProgressTracker = JobProgressTracker
+VIDEO_PROGRESS = JobProgressTracker()
+IMAGE_PROGRESS = JobProgressTracker()
 
 
 async def apply_progress(job_id: str, progress: int) -> None:
     """Mark a queued/running job in_progress; progress only increases and is capped at 99."""
     await VIDEO_STORE.record_scheduler_progress(job_id, progress)
+
+
+async def apply_scheduler_progress(
+    request_id: str, completed: float, total: int
+) -> None:
+    result = VIDEO_PROGRESS.update(request_id, completed, total)
+    if result is not None:
+        await apply_progress(*result)
+        return
+    result = IMAGE_PROGRESS.update(request_id, completed, total)
+    if result is not None:
+        await IMAGE_STORE.record_scheduler_progress(*result)
 
 
 async def apply_preview(header: dict, payload: bytes) -> None:
@@ -119,11 +135,7 @@ async def run_progress_listener(endpoint: str) -> None:
                     or not 0 <= completed <= total
                 ):
                     raise ValueError("invalid progress message")
-                result = VIDEO_PROGRESS.update(
-                    request_id=request_id, completed=completed, total=total
-                )
-                if result is not None:
-                    await apply_progress(job_id=result[0], progress=result[1])
+                await apply_scheduler_progress(request_id, completed, total)
             except (TypeError, ValueError, OverflowError, KeyError) as e:
                 logger.warning("Failed to apply progress update: %s", e)
     finally:
