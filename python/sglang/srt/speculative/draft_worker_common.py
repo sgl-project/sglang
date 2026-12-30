@@ -12,10 +12,16 @@ from sglang.srt.arg_groups.choices import (
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.layers.attention.attention_registry import (
+    NONCAUSAL_DRAFT_ATTENTION_BACKENDS,
+    NonCausalDraftAttention,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import (
     attention_backends,
+    get_exec,
+    get_memory,
     get_platform,
     get_schedule,
     get_spec,
@@ -74,9 +80,20 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     otherwise the process's prefill backend. Both are resolution's answers, so
     they come from the bags. A backend the draft worker does not support falls
     back to the platform default, with a warning when ``algo_label`` names the
-    caller.
+    caller. A backend that declared ``NonCausalDraftAttention`` serves a DSpark
+    draft only when named for it, and a named one that cannot run the draft raises.
     """
     draft_backend = get_spec().speculative_draft_attention_backend
+    noncausal_draft = NONCAUSAL_DRAFT_ATTENTION_BACKENDS.get(draft_backend)
+    if noncausal_draft is not None and _is_dspark() and not _draft_is_compressed_kv():
+        reject_reason = _dspark_draft_reject_reason(noncausal_draft)
+        if reject_reason is not None:
+            raise ValueError(
+                f"--speculative-draft-attention-backend {draft_backend} cannot run "
+                f"this DSpark draft: {reject_reason}. Pass "
+                "--speculative-draft-attention-backend triton instead."
+            )
+        return draft_backend
     prefill_backend = None
     if draft_backend is None:
         prefill_backend, _ = attention_backends()
@@ -86,6 +103,40 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
         algo_label=algo_label,
         is_xpu=get_platform().is_xpu,
         is_hip=bool(torch.version.hip),
+    )
+
+
+def _is_dspark() -> bool:
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    return SpeculativeAlgorithm.from_string(
+        get_spec().speculative_algorithm
+    ).is_dspark()
+
+
+def _draft_is_compressed_kv() -> bool:
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        draft_uses_compressed_kv_attention,
+    )
+
+    return draft_uses_compressed_kv_attention()
+
+
+def _dspark_draft_reject_reason(
+    noncausal_draft: NonCausalDraftAttention,
+) -> Optional[str]:
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        runtime_draft_attention_traits,
+    )
+
+    is_mla, has_sliding_window = runtime_draft_attention_traits()
+    return noncausal_draft.reject_reason(
+        draft_is_mla=is_mla,
+        draft_has_sliding_window=has_sliding_window,
+        enable_unified_memory=get_memory().enable_unified_memory,
+        enable_deterministic_inference=(
+            get_exec().deterministic.enable_deterministic_inference
+        ),
     )
 
 
