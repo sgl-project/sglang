@@ -140,7 +140,7 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
         # The state release_all_cuda_graphs reads.
         scheduler = SimpleNamespace(
             tp_worker=tp_worker,
-            draft_worker=SimpleNamespace(
+            spec_worker=SimpleNamespace(
                 cuda_graph_runners=lambda: ["target decode", None, "draft decode"]
             ),
         )
