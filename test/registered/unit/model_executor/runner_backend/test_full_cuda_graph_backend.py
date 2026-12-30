@@ -97,7 +97,6 @@ class TestFullCudaGraphBackendCaptureOne(CustomTestCase):
                 torch.ones((4, 2)),
                 torch.ones((2, 2)),
                 torch.ones((2, 2)),
-                torch.ones((2, 2)),
             ]
         )
         with mock.patch("torch.cuda.CUDAGraph", side_effect=["GRAPH4", "GRAPH2"]):
@@ -122,7 +121,7 @@ class TestFullCudaGraphBackendCaptureOne(CustomTestCase):
         large_out = (torch.ones((4, 2)), torch.ones((4, 3)))
         small_out = (torch.full((2, 2), 2.0), torch.full((2, 3), 3.0))
         plain_out = torch.full((1, 2), 7.0)
-        outputs = iter([large_out] * 3 + [small_out] * 3 + [plain_out] * 3)
+        outputs = iter([large_out] * 3 + [small_out] * 2 + [plain_out] * 2)
         with mock.patch("torch.cuda.CUDAGraph", side_effect=["G4", "G2", "G1"]):
             backend.capture_one(ShapeKey(size=4), lambda: next(outputs))
             backend.capture_one(ShapeKey(size=2), lambda: next(outputs))
@@ -145,6 +144,152 @@ class TestFullCudaGraphBackendCaptureOne(CustomTestCase):
         # sharing is switched off for the rest of the capture.
         self.assertIs(backend._outputs[ShapeKey(size=1)], plain_out)
         self.assertFalse(backend._reuse_output_buffer)
+
+
+def _construct_backend(runner, *, reuse_output_buffer=False):
+    with (
+        mock.patch.object(
+            full_backend_module,
+            "get_parallel",
+            return_value=SimpleNamespace(
+                tp_group=SimpleNamespace(barrier=mock.Mock(name="barrier"))
+            ),
+        ),
+        mock.patch.object(
+            full_backend_module,
+            "GraphPoolPrecarve",
+            return_value=SimpleNamespace(
+                measure=contextlib.nullcontext, mint=mock.Mock()
+            ),
+        ),
+        mock.patch.object(
+            full_backend_module.TorchMemorySaverAdapter,
+            "create",
+            return_value=None,
+        ),
+    ):
+        return FullCudaGraphBackend(runner, reuse_output_buffer=reuse_output_buffer)
+
+
+class TestCaptureWarmupPolicy(CustomTestCase):
+    def test_reduces_later_warmups_by_default_and_resets_on_cleanup(self):
+        """Subsequent uncompiled shapes run one warmup; persisted restores and cleanup preserve the initial two-warmup pass."""
+        backend = _construct_backend(_make_runner(), reuse_output_buffer=True)
+
+        # A restored persisted graph must not skip the initial two-warmup pass.
+        backend._graphs[ShapeKey(size=8)] = mock.Mock()
+
+        def capture(size, rows):
+            step = [0]
+
+            def forward():
+                step[0] += 1
+                return torch.full((rows, 2), float(step[0]))
+
+            backend.capture_one(ShapeKey(size=size), forward)
+            return step[0], backend._outputs[ShapeKey(size=size)]
+
+        with (
+            mock.patch.object(
+                full_backend_module,
+                "get_foundry_adapter",
+                return_value=SimpleNamespace(enabled=False),
+            ),
+            mock.patch.object(
+                full_backend_module, "sync_graph_pool_reader_events", mock.Mock()
+            ),
+            mock.patch.object(
+                full_backend_module, "release_global_graph_memory_pool", mock.Mock()
+            ),
+            mock.patch("torch.cuda.CUDAGraph", side_effect=lambda: mock.Mock()),
+        ):
+            first_calls, first_out = capture(4, 4)
+            second_calls, second_out = capture(2, 2)
+            self.assertEqual(first_calls, 3)
+            self.assertEqual(second_calls, 2)
+            self.assertEqual(first_out.data_ptr(), second_out.data_ptr())
+            self.assertTrue(torch.equal(second_out, torch.full((2, 2), 2.0)))
+
+            backend.cleanup()
+            recapture_calls, recapture_out = capture(2, 2)
+            self.assertEqual(recapture_calls, 3)
+            self.assertTrue(torch.equal(recapture_out, torch.full((2, 2), 3.0)))
+
+    def test_compiled_forward_keeps_two_warmups_after_uncompiled_shapes(self):
+        """Shapes wrapped by ``prepare_capture_forward(enable_compile=True)`` keep two warmups so the compiled wrapper executes once before capture."""
+        backend = _construct_backend(_make_runner())
+
+        def make_counter_fn(tag):
+            step = [0]
+
+            def fn():
+                step[0] += 1
+                return (tag, step[0])
+
+            return fn
+
+        @contextlib.contextmanager
+        def fake_patch_model(mod, enable_compile, **kwargs):
+            yield make_counter_fn("compiled" if enable_compile else "raw")
+
+        model = SimpleNamespace(forward=None)
+        with (
+            mock.patch(
+                "sglang.srt.compilation.torch_compile_decoration.patch_model",
+                side_effect=fake_patch_model,
+            ),
+            mock.patch.object(
+                full_backend_module,
+                "get_foundry_adapter",
+                return_value=SimpleNamespace(enabled=False),
+            ),
+            mock.patch("torch.cuda.CUDAGraph", side_effect=lambda: mock.Mock()),
+        ):
+            for size, compile_shape in (
+                (128, False),
+                (64, False),
+                (32, True),
+                (16, False),
+            ):
+                with backend.prepare_capture_forward(
+                    model, enable_compile=compile_shape
+                ) as fn:
+                    backend.capture_one(ShapeKey(size=size), fn)
+
+        self.assertEqual(backend._outputs[ShapeKey(size=128)], ("raw", 3))
+        self.assertEqual(backend._outputs[ShapeKey(size=64)], ("raw", 2))
+        self.assertEqual(backend._outputs[ShapeKey(size=32)], ("compiled", 3))
+        self.assertEqual(backend._outputs[ShapeKey(size=16)], ("raw", 2))
+        self.assertFalse(backend._capturing_compiled_forward)
+
+    def test_per_shape_profiler_keeps_capture_in_active_window(self):
+        """Active per-shape profiling keeps two warmups so the capture forward lands on ``wait=2``."""
+        phase = [0]
+        recorded = []
+        runner = _make_runner()
+        runner.enable_profile_cuda_graph = True
+        runner._profiler = SimpleNamespace(
+            step=lambda: phase.__setitem__(0, phase[0] + 1)
+        )
+        backend = _construct_backend(runner)
+        backend._has_warmed_up = True
+        output = object()
+
+        def forward():
+            if phase[0] == 2:
+                recorded.append(output)
+            return output
+
+        with (
+            mock.patch.object(
+                full_backend_module,
+                "get_foundry_adapter",
+                return_value=SimpleNamespace(enabled=False),
+            ),
+            mock.patch("torch.cuda.CUDAGraph", return_value=mock.Mock()),
+        ):
+            backend.capture_one(ShapeKey(size=2), forward)
+        self.assertEqual(recorded, [backend._outputs[ShapeKey(size=2)]])
 
 
 class TestMemorySaverEnv(CustomTestCase):

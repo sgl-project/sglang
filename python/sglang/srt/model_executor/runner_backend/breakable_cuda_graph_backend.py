@@ -103,6 +103,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             )
         self._shared_output_buffer: Optional[Any] = None
         self._precarve = GraphPoolPrecarve()
+        self._has_warmed_up = False
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
         )
@@ -177,13 +178,14 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 self._shared_output_buffer = None
 
         warmup_out = None
-        for _ in range(2):
+        for _ in range(self._num_warmups_before_capture()):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
                 warmup_out = forward_fn()
             if post_warmup_hook is not None:
                 post_warmup_hook()
+        self._has_warmed_up = True
 
         graph, stored = self._capture_body(
             shape_key=shape_key, forward_fn=forward_fn, warmup_out=warmup_out
@@ -373,6 +375,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
     def cleanup(self) -> None:
         sync_graph_pool_reader_events()
         self.close()
+        self._has_warmed_up = False
         if self._graphs and is_cuda_alike():
             # Unverified on other devices, whose graphs are left to the GC.
             for graph in self._graphs.values():

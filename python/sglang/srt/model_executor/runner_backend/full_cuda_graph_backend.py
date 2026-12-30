@@ -165,6 +165,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._tp_group = get_parallel().tp_group
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._precarve = GraphPoolPrecarve()
+        self._has_warmed_up = False
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
@@ -217,28 +218,25 @@ class FullCudaGraphBackend(BaseGraphBackend):
         # With --enable-profile-cuda-graph alone the runner leaves _profiler None
         # (its unscheduled profiler records the whole capture in one pass), so no
         # stepping happens here.
-        runner = self._cuda_graph_runner
-        profiler = (
-            getattr(runner, "_profiler", None)
-            if getattr(runner, "enable_profile_cuda_graph", False)
-            else None
-        )
+        profiler = self._active_per_shape_profiler()
 
-        # Two warmups so kernels are loaded and one-time setup is paid before capture.
+        # Warm up so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
+        num_warmups = self._num_warmups_before_capture()
         warmup_output = None
-        for warmup_step in range(2):
+        for warmup_step in range(num_warmups):
             self._device_module.synchronize()
             self._tp_group.barrier()
             with self._precarve.measure():
                 output = forward_fn()
-            if self._reuse_output_buffer and warmup_step == 1:
+            if self._reuse_output_buffer and warmup_step == num_warmups - 1:
                 warmup_output = output
             del output
             if profiler is not None:
                 profiler.step()
             if post_warmup_hook is not None:
                 post_warmup_hook()
+        self._has_warmed_up = True
 
         if self._reuse_output_buffer and self._output_buffer is None:
             # Prefill captures the largest shape first and replays one shape at
@@ -328,6 +326,7 @@ class FullCudaGraphBackend(BaseGraphBackend):
         for graph in self._graphs.values():
             SKIPPABLE.forget(graph)
             graph.reset()
+        self._has_warmed_up = False
         self._graphs.clear()
         self._outputs.clear()
         self._capture_inputs.clear()

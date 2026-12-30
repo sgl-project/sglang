@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 import torch
@@ -54,6 +55,9 @@ class BaseGraphBackend(ABC):
         backend must retain when its graph records their tensor addresses.
     """
 
+    _has_warmed_up: bool = False
+    _capturing_compiled_forward: bool = False
+
     @property
     def supports_shared_read_events(self) -> bool:
         """Whether the runner publishes shared-buffer read completion events."""
@@ -67,11 +71,39 @@ class BaseGraphBackend(ABC):
         """Whether device-specific replay input preparation is complete."""
         return False
 
+    @contextmanager
     def prepare_capture_forward(self, model, enable_compile, **kwargs):
         """Yield the capture forward callable; restore temporary state on exit."""
         from sglang.srt.compilation import torch_compile_decoration
 
-        return torch_compile_decoration.patch_model(model, enable_compile, **kwargs)
+        prev = self._capturing_compiled_forward
+        self._capturing_compiled_forward = bool(enable_compile)
+        try:
+            with torch_compile_decoration.patch_model(
+                model, enable_compile, **kwargs
+            ) as forward:
+                yield forward
+        finally:
+            self._capturing_compiled_forward = prev
+
+    def _active_per_shape_profiler(self):
+        runner = getattr(self, "_cuda_graph_runner", None)
+        if runner is None or not getattr(runner, "enable_profile_cuda_graph", False):
+            return None
+        return getattr(runner, "_profiler", None)
+
+    def _num_warmups_before_capture(self) -> int:
+        # The first captured shape warms one-time device state and measures
+        # steady-state pool size on its second pass; compiled forwards compile
+        # on pass 1 and run the compiled wrapper once before stream capture;
+        # per-shape profiling uses a wait=2 schedule before its active window.
+        if (
+            not self._has_warmed_up
+            or self._capturing_compiled_forward
+            or self._active_per_shape_profiler() is not None
+        ):
+            return 2
+        return 1
 
     def capture_profile_context(self, options):
         from sglang.srt.model_executor.runner_backend.capture_profile import (

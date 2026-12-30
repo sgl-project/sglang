@@ -136,6 +136,50 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         self.assertIsNot(backend._shared_output_buffer, abandoned[0])
         self.assertEqual(backend._outputs[ShapeKey(size=4)].shape, (4, 2))
 
+    def test_later_shapes_run_one_warmup_until_cleanup(self):
+        """Subsequent native shapes run one warmup while preserving initial warmup after persisted restores, active profiling, and cleanup."""
+        backend = _make_backend()
+
+        # Restoring a persisted shape does not warm up eager state.
+        restored = SimpleNamespace(
+            enabled=True,
+            capture_one_breakable=mock.Mock(return_value=("GRAPH", "OUTPUT")),
+        )
+        self._capture(backend, restored, ShapeKey(size=8), lambda: None)
+
+        def capture_native(size, rows):
+            step = [0]
+
+            def forward():
+                step[0] += 1
+                return torch.full((rows, 2), float(step[0]))
+
+            self._capture(
+                backend, SimpleNamespace(enabled=False), ShapeKey(size=size), forward
+            )
+            return backend._outputs[ShapeKey(size=size)]
+
+        first_out = capture_native(4, 4)
+        second_out = capture_native(2, 2)
+        self.assertEqual(first_out.data_ptr(), second_out.data_ptr())
+        self.assertTrue(torch.equal(second_out, torch.full((2, 2), 2.0)))
+
+        # Active per-shape profiler keeps two warmups before capture.
+        backend._cuda_graph_runner.enable_profile_cuda_graph = True
+        backend._cuda_graph_runner._profiler = object()
+        profiled_out = capture_native(1, 1)
+        self.assertTrue(torch.equal(profiled_out, torch.full((1, 2), 3.0)))
+
+        backend._cuda_graph_runner.enable_profile_cuda_graph = False
+        with (
+            mock.patch.object(backend_module, "sync_graph_pool_reader_events"),
+            mock.patch.object(backend_module, "release_global_graph_memory_pool"),
+            mock.patch.object(backend_module, "is_cuda_alike", return_value=False),
+        ):
+            backend.cleanup()
+        recapture_out = capture_native(4, 4)
+        self.assertTrue(torch.equal(recapture_out, torch.full((4, 2), 3.0)))
+
 
 if __name__ == "__main__":
     unittest.main()
