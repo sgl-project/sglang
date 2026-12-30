@@ -970,6 +970,9 @@ class Envs:
     # Set to "env://" to use an externally-created TCPStore via MASTER_ADDR/MASTER_PORT.
     SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE = EnvStr(None)
     SGLANG_IS_FIRST_RANK_ON_NODE = EnvBool(True)
+    # Seconds a rank waits for its peers while creating a CPU SHM collective group.
+    # Read by kernels/aot/csrc/cpu/shm.cpp, which carries the same default.
+    SGLANG_CPU_SHM_INIT_TIMEOUT_S = EnvFloat(600.0)
     SGLANG_SYNC_TOKEN_IDS_ACROSS_TP = EnvBool(False)
     SGLANG_ENABLE_COLOCATED_BATCH_GEN = EnvBool(False)
     SGLANG_SHARED_EXPERT_TP1 = EnvBool(False)

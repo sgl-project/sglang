@@ -3,8 +3,10 @@ import multiprocessing
 import os
 import traceback
 import unittest
+from collections.abc import Callable
 from multiprocessing import Process
 from pathlib import Path
+from typing import NamedTuple
 
 import sgl_kernel  # noqa: F401
 import torch
@@ -12,10 +14,11 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.distributed.utils import reduce_scatter_single
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, find_available_port
+from sglang.test.test_utils import CustomTestCase, find_available_port, fork_ranks
 
-register_cpu_ci(est_time=43, suite="extra-test-cpu-intel")
+register_cpu_ci(est_time=46, suite="extra-test-cpu-intel")
 
 
 def run_distributed_test(
@@ -46,7 +49,7 @@ def run_distributed_test(
         dist.destroy_process_group()
 
 
-def all_reduce_fn(rank, world_size):
+def all_reduce_fn(rank: int, world_size: int) -> None:
     op = dist.ReduceOp.SUM
     for dtype in [torch.float32, torch.bfloat16, torch.float16]:
         tensor = torch.randn(2, 10, dtype=dtype)
@@ -58,16 +61,24 @@ def all_reduce_fn(rank, world_size):
         torch.testing.assert_close(tensor, tensor_shm)
 
 
-def shared_memory_cleanup_fn(rank, world_size):
+def shared_memory_cleanup_fn(rank: int, world_size: int) -> None:
     dist.barrier()
-    path = Path(
+    prefix = (
         f"/dev/shm/deepspeed_allreduce_buffer_{os.getuid()}_localhost_"
-        f"{os.environ['MASTER_PORT']}_default_{rank}"
+        f"{os.environ['MASTER_PORT']}_default_"
     )
+    path = Path(f"{prefix}{rank}")
     exists = path.exists()
     path.unlink(missing_ok=True)
     assert not exists, f"Shared memory still exists: {path}"
     all_reduce_fn(rank, world_size)
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            target = os.readlink(fd)
+        except FileNotFoundError:
+            # The directory descriptor can close before readlink.
+            continue
+        assert not target.startswith(prefix), f"Open SHM descriptor: {fd} -> {target}"
 
 
 def all_gather_fn(rank, world_size):
@@ -220,8 +231,52 @@ def group_all_to_all_fn(rank, world_size):
         torch.testing.assert_close(output_tensor, output_shm)
 
 
+class StaleWorkspaceCase(NamedTuple):
+    description: str
+    plant_size: int
+    # Substring of the init error each rank must raise, indexed by rank.
+    expected: tuple[str, str]
+
+
+# Each case plants a file at rank 1's workspace name before the ranks start.
+STALE_WORKSPACE_CASES = [
+    StaleWorkspaceCase(
+        description="undersized file: the attaching rank rejects it without waiting",
+        plant_size=4096,
+        expected=("bytes but at least", "File exists"),
+    ),
+    StaleWorkspaceCase(
+        description="full-size file: the attaching rank stops at the init deadline",
+        plant_size=512 << 20,
+        expected=("Timed out initializing", "File exists"),
+    ),
+]
+
+
+def stale_workspace_fn(rank: int, port: int, expected: tuple[str, str]) -> None:
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = "2"
+    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["LOCAL_SIZE"] = "2"
+    dist.init_process_group("gloo", rank=rank, world_size=2)
+    try:
+        torch.ops.sgl_kernel.shm_group_initialize("stale_case", 2, rank)
+    except RuntimeError as e:
+        assert expected[rank] in str(e) and "stale_case" in str(e), str(e)
+    else:
+        raise AssertionError("initialized over a stale workspace")
+    finally:
+        dist.destroy_process_group()
+
+
 class TestComm(CustomTestCase):
-    def _spawn_and_check(self, fn, world_size=2, init_legacy_shm=True):
+    def _spawn_and_check(
+        self,
+        fn: Callable[[int, int], None],
+        world_size: int = 2,
+        init_legacy_shm: bool = True,
+    ) -> None:
         mp.set_start_method("spawn", force=True)
         master_port = find_available_port(23456)
 
@@ -252,8 +307,8 @@ class TestComm(CustomTestCase):
     def test_all_reduce(self):
         self._spawn_and_check(all_reduce_fn, init_legacy_shm=True)
 
-    def test_shared_memory_cleanup(self):
-        """Initialized CPU collectives must not leave named shared memory."""
+    def test_shared_memory_cleanup(self) -> None:
+        """CPU collectives must release SHM names and descriptors after mapping."""
         self._spawn_and_check(shared_memory_cleanup_fn, init_legacy_shm=True)
 
     def test_all_gather(self):
@@ -273,6 +328,29 @@ class TestComm(CustomTestCase):
 
     def test_group_all_to_all(self):
         self._spawn_and_check(group_all_to_all_fn, world_size=4, init_legacy_shm=False)
+
+    def test_stale_workspace_fails_init(self) -> None:
+        """A stale workspace must fail group init on every rank, name the file, and survive."""
+        for case in STALE_WORKSPACE_CASES:
+            with self.subTest(case.description):
+                port = find_available_port(23456)
+                planted = Path(
+                    f"/dev/shm/deepspeed_allreduce_buffer_{os.getuid()}"
+                    f"_localhost_{port}_stale_case_1"
+                )
+                with planted.open("wb") as f:
+                    f.truncate(case.plant_size)
+                try:
+                    # The deadline bounds the full-size case and a regression of the other.
+                    with envs.SGLANG_CPU_SHM_INIT_TIMEOUT_S.override(2.0):
+                        fork_ranks(
+                            stale_workspace_fn, args=(port, case.expected), nprocs=2
+                        )
+                    self.assertTrue(
+                        planted.exists(), "init removed a file it did not create"
+                    )
+                finally:
+                    planted.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
 #endif
 
 #include <ATen/ATen.h>
+#include <c10/util/ScopeExit.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -16,6 +17,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <vector>
 
 // states for collectives
 enum coll_state {
@@ -35,52 +42,6 @@ enum coll_state {
   coll_alt1_reduce_scatter_naive__copy_in_done,
   coll_alt2_reduce_scatter_naive__copy_in_done,
 };
-
-// SHM building blocks
-struct SharedData {
-  const char* name;
-  int descriptor;
-  void* bytes;
-  size_t nbytes;
-};
-
-void shared_open(SharedData* data, const char* name, size_t nbytes) {
-  int d = shm_open(name, O_RDWR, S_IRUSR | S_IWUSR);
-  if (d != -1) {
-    struct stat status;
-    fstat(d, &status);
-    if (status.st_size < static_cast<off_t>(nbytes)) {
-      close(d);
-      data->descriptor = -1;
-      errno = ENOENT;
-      return;
-    }
-    void* bytes = mmap(NULL, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, d, 0);
-    data->name = name;
-    data->descriptor = d;
-    data->bytes = bytes;
-    data->nbytes = nbytes;
-  } else {
-    if (errno != ENOENT) {
-      // don't print if shm can not be found because we want to loop over from
-      // caller again until the other ranks created the shm
-      printf("shared_open %s failed, errno=%d\n", name, errno);
-    }
-    data->descriptor = -1;
-  }
-}
-
-void shared_create(SharedData* data, const char* name, void* bytes, size_t nbytes) {
-  int d = shm_open(name, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
-  if (d != -1) {
-    nbytes = write(d, bytes, nbytes);
-    if (nbytes > 0) {
-      shared_open(data, name, nbytes);
-    }
-  } else {
-    printf("shared_create %s failed\n", name);
-  }
-}
 
 // SHM based allreduce helper functions
 // buffer that holds shm name
@@ -110,8 +71,162 @@ struct allreduce_workspace {
        2 * MAX_BUF_SIZE                 // all_to_all
 
   ];
-  int mapped;
+  int ready_count;
 };
+
+// Returns nullptr while a peer workspace is not yet published; the caller retries.
+static allreduce_workspace* map_workspace(const char* name, bool create) {
+  constexpr size_t nbytes = sizeof(allreduce_workspace);
+  const int fd = shm_open(name, create ? O_CREAT | O_EXCL | O_RDWR : O_RDWR, S_IRUSR | S_IWUSR);
+  if (fd == -1 && !create && errno == ENOENT) {
+    return nullptr;
+  }
+  if (fd == -1) {
+    const int error = errno;
+    TORCH_CHECK(
+        false,
+        "shm_open failed for /dev/shm/",
+        name,
+        ": ",
+        std::strerror(error),
+        create && error == EEXIST ? ". Remove this file only after confirming no active job uses it." : "");
+  }
+  auto close_fd = c10::make_scope_exit([fd] { close(fd); });
+
+  auto unlink_on_error = c10::make_scope_exit([=] {
+    if (create) shm_unlink(name);
+  });
+
+  if (create) {
+    int error;
+    do {
+      error = posix_fallocate(fd, 0, static_cast<off_t>(nbytes));
+    } while (error == EINTR);
+    TORCH_CHECK(error == 0, "Failed to allocate SHM workspace /dev/shm/", name, ": ", std::strerror(error));
+  } else {
+    struct stat status;
+    TORCH_CHECK(fstat(fd, &status) == 0, "fstat failed for /dev/shm/", name, ": ", std::strerror(errno));
+    if (status.st_size < static_cast<off_t>(nbytes)) {
+      // A workspace is published by link(2) only once fully sized, so a
+      // final name that is too small is stale, not a peer mid-creation.
+      TORCH_CHECK(
+          false,
+          "SHM workspace /dev/shm/",
+          name,
+          " is ",
+          status.st_size,
+          " bytes but at least ",
+          nbytes,
+          " are required; a stale or undersized file is blocking this group. "
+          "Remove it after confirming no active job uses it.");
+    }
+  }
+
+  void* bytes = mmap(nullptr, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  TORCH_CHECK(bytes != MAP_FAILED, "mmap failed for /dev/shm/", name, ": ", std::strerror(errno));
+  unlink_on_error.release();
+  return static_cast<allreduce_workspace*>(bytes);
+}
+
+// link(2) is atomic and fails with EEXIST, so peers see a complete workspace or none.
+// It needs paths, which assume shm_open keeps its objects in /dev/shm (glibc and musl do).
+static void publish_workspace(const char* tmp_name, const char* final_name) {
+  char tmp_path[NAME_BUF_SIZE + 16];
+  char final_path[NAME_BUF_SIZE + 16];
+  snprintf(tmp_path, sizeof(tmp_path), "/dev/shm/%s", tmp_name);
+  snprintf(final_path, sizeof(final_path), "/dev/shm/%s", final_name);
+  if (link(tmp_path, final_path) != 0) {
+    const int error = errno;
+    // Don't leave the unpublished buffer behind.
+    shm_unlink(tmp_name);
+    TORCH_CHECK(
+        false,
+        "link ",
+        tmp_path,
+        " to ",
+        final_path,
+        " failed: ",
+        std::strerror(error),
+        error == EEXIST ? ". Remove this file only after confirming no active job uses it." : "");
+  }
+  shm_unlink(tmp_name);
+}
+
+// Default must match SGLANG_CPU_SHM_INIT_TIMEOUT_S in python/sglang/srt/environ.py.
+static std::chrono::steady_clock::time_point shm_init_deadline() {
+  double seconds = 600.0;
+  const char* value = std::getenv("SGLANG_CPU_SHM_INIT_TIMEOUT_S");
+  if (value != nullptr && *value != '\0') {
+    char* end = nullptr;
+    seconds = std::strtod(value, &end);
+    TORCH_CHECK(
+        *end == '\0' && seconds > 0 && seconds <= 1e9,
+        "SGLANG_CPU_SHM_INIT_TIMEOUT_S must be a number of seconds in (0, 1e9], got ",
+        value);
+  }
+  return std::chrono::steady_clock::now() +
+         std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
+}
+
+static void wait_for_peer(
+    std::chrono::steady_clock::time_point deadline,
+    int peer,
+    const char* group,
+    allreduce_workspace* leader,
+    int size) {
+  const bool expired = std::chrono::steady_clock::now() >= deadline;
+  if (leader != nullptr) {
+    auto* count = &leader->ready_count;
+    int ready = __atomic_load_n(count, __ATOMIC_ACQUIRE);
+    TORCH_CHECK(ready >= 0, "Peer aborted initialization of SHM group ", group);
+    // A peer can announce readiness while this rank is still opening workspaces.
+    while (expired && ready >= 0 && ready < size) {
+      if (__atomic_compare_exchange_n(count, &ready, -1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+  }
+  TORCH_CHECK(
+      !expired,
+      "Timed out waiting for rank ",
+      peer,
+      " of SHM group ",
+      group,
+      "; raise SGLANG_CPU_SHM_INIT_TIMEOUT_S if ranks start slowly");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+// The exclusive create gives rank 0 a zero-filled counter. Peers add one after
+// mapping every workspace. Only rank 0 can commit (size), and any rank can abort
+// (-1). A timeout racing the commit must observe the same result as its peers.
+static void finish_initialization(
+    allreduce_workspace* leader,
+    int rank,
+    int size,
+    std::chrono::steady_clock::time_point deadline,
+    const char* group) {
+  auto* count = &leader->ready_count;
+  bool announced = false;
+  while (true) {
+    int ready = __atomic_load_n(count, __ATOMIC_ACQUIRE);
+    TORCH_CHECK(ready >= 0, "Peer aborted initialization of SHM group ", group);
+    if (ready == size) {
+      TORCH_CHECK(announced, "SHM group already initialized: ", group);
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (__atomic_compare_exchange_n(count, &ready, -1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        TORCH_CHECK(false, "Timed out initializing SHM group ", group, " on rank ", rank);
+      }
+      continue;
+    }
+    if (!announced && (rank != 0 || ready == size - 1)) {
+      TORCH_CHECK(rank == 0 || ready < size - 1, "Unexpected peer count for SHM group ", group);
+      announced = __atomic_compare_exchange_n(count, &ready, ready + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+      if (announced && rank == 0) return;
+      continue;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
 
 #define BUFFER0_OFFSET(current_buffer) current_buffer* NAIVE_ALLREDUCE_THRESHOLD
 #define BUFFER1_OFFSET(current_buffer) 2 * NAIVE_ALLREDUCE_THRESHOLD + current_buffer* MAX_BUF_SIZE
@@ -124,40 +239,46 @@ struct allreduce_workspace {
 #define BUFFER5_OFFSET(current_buffer) \
   (2 * NAIVE_ALLREDUCE_THRESHOLD + 8 * MAX_BUF_SIZE + current_buffer * MAX_BUF_SIZE)  // all_to_all
 
+struct WorkspaceDeleter {
+  void operator()(allreduce_workspace* workspace) const noexcept {
+    munmap(workspace, sizeof(*workspace));
+  }
+};
+
 struct shm_context {
-  int group_size;
-  int group_rank;
+  int group_size = 0;
+  int group_rank = 0;
 
-  struct allreduce_workspace** workspace;
+  std::vector<std::unique_ptr<allreduce_workspace, WorkspaceDeleter>> workspace;
 
-  char** symmetric_buffer[2];
-  char** distributed_buffer[2];
-  char** allgather_buffer[2];
-  char** allgather_into_tensor_buffer[2];
-  char** reduce_scatter_buffer[2];
-  char** alltoall_buffer[2];
+  std::vector<char*> symmetric_buffer[2];
+  std::vector<char*> distributed_buffer[2];
+  std::vector<char*> allgather_buffer[2];
+  std::vector<char*> allgather_into_tensor_buffer[2];
+  std::vector<char*> reduce_scatter_buffer[2];
+  std::vector<char*> alltoall_buffer[2];
 
-  int symmetric_current_buffer;
-  int symmetric_state_idx;
+  int symmetric_current_buffer = 0;
+  int symmetric_state_idx = 0;
 
-  int distributed_current_buffer;
-  int distributed_state_idx;
+  int distributed_current_buffer = 0;
+  int distributed_state_idx = 0;
 
-  int allgather_current_buffer;
-  int allgather_state_idx;
+  int allgather_current_buffer = 0;
+  int allgather_state_idx = 0;
 
-  int allgather_into_tensor_current_buffer;
-  int allgather_into_tensor_state_idx;
+  int allgather_into_tensor_current_buffer = 0;
+  int allgather_into_tensor_state_idx = 0;
 
-  int reduce_scatter_current_buffer;
-  int reduce_scatter_state_idx;
+  int reduce_scatter_current_buffer = 0;
+  int reduce_scatter_state_idx = 0;
 
-  int alltoall_current_buffer;
-  int alltoall_state_idx;
+  int alltoall_current_buffer = 0;
+  int alltoall_state_idx = 0;
 };
 
 static struct shm_context* default_shm_context = nullptr;
-static std::vector<struct shm_context*> shm_contexts;
+static std::vector<std::unique_ptr<shm_context>> shm_contexts;
 
 static struct shm_context* get_shm_context(int64_t handle) {
   if (handle == -1) {
@@ -166,7 +287,7 @@ static struct shm_context* get_shm_context(int64_t handle) {
   }
   TORCH_CHECK(handle >= 0 && handle < static_cast<int64_t>(shm_contexts.size()), "Invalid SHM context handle: ");
 
-  auto* ctx = shm_contexts[handle];
+  auto* ctx = shm_contexts[handle].get();
   TORCH_CHECK(ctx != nullptr, "SHM context is null");
   return ctx;
 }
@@ -208,24 +329,24 @@ void reduce_all_buffers(
 }
 
 int64_t shm_initialize(int size, int rank, const char* addr_string, const char* port_string, const char* group_name) {
-  auto* ctx = (struct shm_context*)malloc(sizeof(struct shm_context));
+  TORCH_CHECK(rank >= 0 && rank < size, "Invalid SHM group rank ", rank, " for size ", size);
+  auto ctx = std::make_unique<shm_context>();
   ctx->group_size = size;
   ctx->group_rank = rank;
-  ctx->symmetric_current_buffer = 0;
-  ctx->symmetric_state_idx = 0;
-  ctx->distributed_current_buffer = 0;
-  ctx->distributed_state_idx = 0;
-  ctx->allgather_current_buffer = 0;
-  ctx->allgather_state_idx = 0;
-  ctx->allgather_into_tensor_current_buffer = 0;
-  ctx->allgather_into_tensor_state_idx = 0;
-  ctx->reduce_scatter_current_buffer = 0;
-  ctx->reduce_scatter_state_idx = 0;
-  ctx->alltoall_current_buffer = 0;
-  ctx->alltoall_state_idx = 0;
+  ctx->workspace.resize(size);
+  for (auto buffers :
+       {ctx->symmetric_buffer,
+        ctx->distributed_buffer,
+        ctx->allgather_buffer,
+        ctx->allgather_into_tensor_buffer,
+        ctx->reduce_scatter_buffer,
+        ctx->alltoall_buffer}) {
+    buffers[0].resize(size);
+    buffers[1].resize(size);
+  }
 
   char shm_name_prefix[NAME_BUF_SIZE];
-  char shm_name[NAME_BUF_SIZE];
+  char local_name[NAME_BUF_SIZE];
   snprintf(
       shm_name_prefix,
       NAME_BUF_SIZE,
@@ -235,17 +356,20 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
       addr_string,
       port_string,
       group_name);
-  // create shared workspace for SHM based collectives
-  SharedData allreduce_buffer;
-  // allocate workspace_buf for current rank
-  struct allreduce_workspace* workspace_buf;
-  struct allreduce_workspace* workspace_buf_other;
-  workspace_buf = (struct allreduce_workspace*)malloc(sizeof(struct allreduce_workspace));
-  workspace_buf->mapped = 0;
-  snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
-  shared_create(&allreduce_buffer, shm_name, workspace_buf, sizeof(struct allreduce_workspace));
-  free(workspace_buf);
-  workspace_buf = (struct allreduce_workspace*)allreduce_buffer.bytes;
+  snprintf(local_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
+  const auto deadline = shm_init_deadline();
+  // Create under a private name and publish with link(2) once fully
+  // initialized, so a peer never sees a partially created workspace.
+  char tmp_name[NAME_BUF_SIZE];
+  snprintf(tmp_name, NAME_BUF_SIZE, "%.900s_%d.init", shm_name_prefix, rank);
+  ctx->workspace[rank].reset(map_workspace(tmp_name, /*create=*/true));
+  // The final name is only ours to unlink once publication succeeds; before
+  // that it may belong to a stale file the init must not delete.
+  bool published = false;
+  auto unlink_local = c10::make_scope_exit([&] {
+    if (published) shm_unlink(local_name);
+  });
+  auto* workspace_buf = ctx->workspace[rank].get();
   workspace_buf->states[STATE_GROUP_SYMMETRIC_ALLREDUCE] =
       coll_alt2_allreduce_naive__copy_in_done;                            // symmetric_naive_all_reduce
   workspace_buf->states[STATE_GROUP_DISTRIBUTED_ALLREDUCE] = coll_begin;  // distributed_naive_reduce
@@ -255,36 +379,19 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
   workspace_buf->states[STATE_GROUP_REDUCE_SCATTER] = coll_begin;                           // reduce_scatter
   workspace_buf->states[STATE_GROUP_ALL_TO_ALL] = coll_alt2_allgather_naive__copy_in_done;  // all_to_all
 
-  // create the workspace pointer list
-  ctx->workspace = (struct allreduce_workspace**)malloc(size * sizeof(struct allreduce_workspace*));
-  ctx->symmetric_buffer[0] = (char**)malloc(size * sizeof(char*));
-  ctx->symmetric_buffer[1] = (char**)malloc(size * sizeof(char*));
-  ctx->distributed_buffer[0] = (char**)malloc(size * sizeof(char*));
-  ctx->distributed_buffer[1] = (char**)malloc(size * sizeof(char*));
-  ctx->allgather_buffer[0] = (char**)malloc(size * sizeof(char*));
-  ctx->allgather_buffer[1] = (char**)malloc(size * sizeof(char*));
-
-  ctx->allgather_into_tensor_buffer[0] = (char**)malloc(size * sizeof(char*));
-  ctx->allgather_into_tensor_buffer[1] = (char**)malloc(size * sizeof(char*));
-
-  ctx->reduce_scatter_buffer[0] = (char**)malloc(size * sizeof(char*));
-  ctx->reduce_scatter_buffer[1] = (char**)malloc(size * sizeof(char*));
-
-  ctx->alltoall_buffer[0] = (char**)malloc(size * sizeof(char*));
-  ctx->alltoall_buffer[1] = (char**)malloc(size * sizeof(char*));
+  publish_workspace(tmp_name, local_name);
+  published = true;
 
   // map shm of all ranks
   for (int i = 0; i < size; i++) {
     if (i != rank) {
+      char shm_name[NAME_BUF_SIZE];
       snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, i);
-      // printf("open %s, %d\n", shm_name, rank);
-      do {
-        shared_open(&allreduce_buffer, shm_name, sizeof(struct allreduce_workspace));
-      } while (allreduce_buffer.descriptor == -1 && errno == ENOENT);
-      workspace_buf_other = (struct allreduce_workspace*)allreduce_buffer.bytes;
-      ctx->workspace[i] = workspace_buf_other;
-    } else {
-      ctx->workspace[i] = workspace_buf;
+      while (true) {
+        ctx->workspace[i].reset(map_workspace(shm_name, /*create=*/false));
+        if (ctx->workspace[i] != nullptr) break;
+        wait_for_peer(deadline, i, shm_name_prefix, ctx->workspace[0].get(), size);
+      }
     }
 
     ctx->symmetric_buffer[0][i] = ctx->workspace[i]->buffer + BUFFER0_OFFSET(0);
@@ -306,22 +413,16 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
     ctx->alltoall_buffer[1][i] = ctx->workspace[i]->buffer + BUFFER5_OFFSET(1);
   }
 
-  __atomic_store_n(&workspace_buf->mapped, 1, __ATOMIC_RELEASE);
-  for (int i = 0; i < size; i++) {
-    while (!__atomic_load_n(&ctx->workspace[i]->mapped, __ATOMIC_ACQUIRE)) {
-    }
-  }
-  snprintf(shm_name, NAME_BUF_SIZE, "%.900s_%d", shm_name_prefix, rank);
-  shm_unlink(shm_name);
+  finish_initialization(ctx->workspace[0].get(), rank, size, deadline, shm_name_prefix);
 
   const int64_t handle = static_cast<int64_t>(shm_contexts.size());
-  shm_contexts.push_back(ctx);
+  shm_contexts.push_back(std::move(ctx));
   return handle;
 }
 void shm_default_initialize(int size, int rank, const char* addr_string, const char* port_string) {
   int64_t handle = shm_initialize(size, rank, addr_string, port_string, "default");
 
-  default_shm_context = shm_contexts[handle];
+  default_shm_context = shm_contexts[handle].get();
 }
 
 int64_t shm_group_initialize(const std::string& group_name, int64_t group_size, int64_t group_rank) {
@@ -391,7 +492,7 @@ void symmetric_naive_all_reduce(
 
   // each rank reduce the buffer independently so there is no need for
   // synchronization afterward
-  reduce_all_buffers(0, chunk_el, scalar_type, data_ptr, ctx->symmetric_buffer[current_buffer], ctx->group_size);
+  reduce_all_buffers(0, chunk_el, scalar_type, data_ptr, ctx->symmetric_buffer[current_buffer].data(), ctx->group_size);
 
   // switch buffer
   current_buffer = 1 - current_buffer;
@@ -443,7 +544,7 @@ void distributed_naive_reduce(
       slice_size(chunk_el, ctx->group_rank, ctx->group_size),
       scalar_type,
       ctx->distributed_buffer[current_buffer][ctx->group_rank],
-      ctx->distributed_buffer[current_buffer],
+      ctx->distributed_buffer[current_buffer].data(),
       ctx->group_size);
 
   std::atomic_thread_fence(std::memory_order_release);
@@ -490,7 +591,7 @@ void naive_all_gather(
   int& state_idx =
       STATE_GROUP == STATE_GROUP_ALL_GATHER ? ctx->allgather_state_idx : ctx->allgather_into_tensor_state_idx;
 
-  char*** buffer = nullptr;
+  std::vector<char*>* buffer = nullptr;
   if constexpr (STATE_GROUP == STATE_GROUP_ALL_GATHER) {
     buffer = ctx->allgather_buffer;
   } else if constexpr (STATE_GROUP == STATE_GROUP_ALL_GATHER_INTO_TENSOR) {
@@ -631,7 +732,7 @@ void naive_reduce_scatter(
       chunk_n,
       scalar_type,
       output_ptr - start_el * element_size,
-      ctx->reduce_scatter_buffer[current_buffer],
+      ctx->reduce_scatter_buffer[current_buffer].data(),
       ctx->group_size);
 
   // done
