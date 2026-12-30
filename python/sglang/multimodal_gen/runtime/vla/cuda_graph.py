@@ -23,8 +23,9 @@ from sglang.srt.model_executor.runner_utils.pool import (
 
 logger = init_logger(__name__)
 
-# Arbitrary; only limits how many distinct signatures back a repeat is still recognized.
-_MAX_REPEAT_HISTORY = 256
+# Arbitrary; only limits how many distinct signatures back a failed capture or a
+# repeat is still remembered.
+_MAX_SIGNATURE_HISTORY = 256
 
 
 def _new_device_graph(
@@ -184,6 +185,28 @@ class _BoundedCaptureCache:
         )
 
 
+class _SignatureHistory:
+    """The last ``_MAX_SIGNATURE_HISTORY`` signatures added, oldest dropped first."""
+
+    def __init__(self) -> None:
+        self._signatures: OrderedDict[Any, None] = OrderedDict()
+
+    def __contains__(self, signature: Any) -> bool:
+        return signature in self._signatures
+
+    def __len__(self) -> int:
+        return len(self._signatures)
+
+    def add(self, signature: Any) -> None:
+        self._signatures[signature] = None
+        self._signatures.move_to_end(signature)
+        if len(self._signatures) > _MAX_SIGNATURE_HISTORY:
+            self._signatures.popitem(last=False)
+
+    def clear(self) -> None:
+        self._signatures.clear()
+
+
 def _clone_past_key_values(past_key_values: Any) -> Any:
     return VLADensePrefixCache(
         tuple(
@@ -234,7 +257,7 @@ class VLAPrefixGraphRunner:
         )
         self.max_entries = self._cache.max_entries
         self.enabled = enabled and self.max_entries > 0
-        self._disabled_signatures: set[VLAPrefixGraphSignature] = set()
+        self._disabled_signatures = _SignatureHistory()
         self._capture_stream: torch.cuda.Stream | None = None
         self._graph_pool: Any = None
 
@@ -355,7 +378,7 @@ class VLADenoiseGraphRunner:
         )
         self.max_entries = self._cache.max_entries
         self.enabled = enabled and self.max_entries > 0
-        self._disabled_signatures: set[VLADenoiseGraphSignature] = set()
+        self._disabled_signatures = _SignatureHistory()
         self._capture_stream: torch.cuda.Stream | None = None
         self._graph_pool: Any = None
         self._capacity_warning_emitted = False
@@ -545,10 +568,10 @@ class VLATensorGraphRunner:
         )
         # Capture a signature on its second call, so one-off shapes take no slot.
         self._capture_on_repeat = capture_on_repeat
-        # LRU of signatures seen, capped at _MAX_REPEAT_HISTORY; kept across clear()
-        # so a signature in use before a memory release recaptures on its next call.
-        self._seen_signatures: OrderedDict[Any, None] = OrderedDict()
-        self._disabled_signatures: set[Any] = set()
+        # Both are kept across clear(): after a memory release, a signature in use
+        # recaptures on its next call and one that raised is not retried.
+        self._seen_signatures = _SignatureHistory()
+        self._disabled_signatures = _SignatureHistory()
         self._capture_stream: torch.cuda.Stream | torch.xpu.Stream | None = None
         self._graph_pool: Any = None
 
@@ -564,10 +587,7 @@ class VLATensorGraphRunner:
         if not self._capture_on_repeat:
             return True
         repeated = signature in self._seen_signatures
-        self._seen_signatures[signature] = None
-        self._seen_signatures.move_to_end(signature)
-        if len(self._seen_signatures) > _MAX_REPEAT_HISTORY:
-            self._seen_signatures.popitem(last=False)
+        self._seen_signatures.add(signature)
         return repeated
 
     def _capture(

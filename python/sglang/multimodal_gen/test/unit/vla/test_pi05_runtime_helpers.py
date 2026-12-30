@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.p
 )
 from sglang.multimodal_gen.runtime.vla import cuda_graph
 from sglang.multimodal_gen.runtime.vla.cuda_graph import (
+    _MAX_SIGNATURE_HISTORY,
     VLADenoiseGraphRunner,
     VLADenoiseGraphSignature,
     VLAPrefixGraphRunner,
@@ -178,6 +179,31 @@ def test_zero_denoise_graph_capacity_disables_runner():
     runner = VLADenoiseGraphRunner(enabled=True, max_entries=0)
 
     assert not runner.enabled
+
+
+def test_failed_capture_history_stays_bounded(monkeypatch):
+    """Every signature whose capture raised was remembered for the life of the process."""
+    runner = VLATensorGraphRunner("test", enabled=True, max_entries=1)
+
+    def fail_capture(*_args):
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(runner, "_capture", fail_capture)
+
+    def run(length: int) -> str:
+        fake_cuda_tensor = SimpleNamespace(
+            shape=(1, length), dtype=torch.float32, device=SimpleNamespace(type="cuda")
+        )
+        return runner.run(lambda *_args: ("eager",), (fake_cuda_tensor,))[0]
+
+    lengths = range(2 * _MAX_SIGNATURE_HISTORY)
+    assert all(run(length) == "eager" for length in lengths)
+
+    assert len(runner._disabled_signatures) == _MAX_SIGNATURE_HISTORY
+    assert runner.cache_info().failures == len(lengths)
+    # A signature that just failed runs eager without another capture attempt.
+    assert run(lengths[-1]) == "eager"
+    assert runner.cache_info().failures == len(lengths)
 
 
 class _FakeGraph:
