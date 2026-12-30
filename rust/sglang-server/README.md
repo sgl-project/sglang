@@ -98,10 +98,11 @@ that ends with `DEADLINE_EXCEEDED` as unready until a new stream confirms
 readiness.
 
 A paused listener or an open weight update reports `ready=false` without a
-version. After a failed session finalization, readiness requires a successful
-finalization or a successful full reload from disk. The controller still
-needs the trainer's success result and matching version on every target
-listener. A snapshot gives no guarantee that earlier requests have drained.
+version. If finalization fails, the listener stays unready until every
+affected runner finalizes successfully or a full disk reload succeeds.
+The controller still needs the trainer's success result and matching
+version on every target listener. A snapshot gives no guarantee that
+earlier requests have drained.
 
 ## Chat completions and tokenize rendering (`sglang-processor`)
 

@@ -156,6 +156,16 @@ def _runner(result=(True, "ok")):
     return runner
 
 
+def _engine_state(scheduler, version):
+    controller = SchedulerInternalStateController(scheduler, record_step_time=False)
+    req = GetInternalStateReq(engine_state_only=True)
+    with patch(
+        "sglang.srt.managers.scheduler_components.internal_state.get_serving",
+        return_value=SimpleNamespace(weight_version=version),
+    ):
+        return controller.get_internal_state(req).internal_state
+
+
 def _request(**fields):
     return SimpleNamespace(
         **{
@@ -253,28 +263,19 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
     def test_engine_state_hides_an_unfinished_version(self):
         manager = self._manager(_runner())
         scheduler = SimpleNamespace(weight_updater=manager, pause_state=PauseState())
-        controller = SchedulerInternalStateController(scheduler, record_step_time=False)
-
-        def snapshot():
-            req = GetInternalStateReq(engine_state_only=True)
-            return controller.get_internal_state(req).internal_state
-
         unavailable = {"ready": False, "weight_version": None}
         self.assertTrue(manager.update_weights_from_distributed(_request()).success)
-        with patch(
-            "sglang.srt.managers.scheduler_components.internal_state.get_serving",
-            return_value=SimpleNamespace(weight_version=self.recorded[-1]),
-        ):
-            self.assertEqual(snapshot(), unavailable)
-            self.assertTrue(
-                manager.end_weight_update(EndWeightUpdateReqInput()).success
-            )
-            self.assertEqual(snapshot(), {"ready": True, "weight_version": "v2"})
-            scheduler.pause_state.pause()
-            self.assertEqual(snapshot(), unavailable)
-            scheduler.pause_state.resume()
-            manager.offload_tags.add("weights")
-            self.assertEqual(snapshot(), unavailable)
+        version = self.recorded[-1]
+        self.assertEqual(_engine_state(scheduler, version), unavailable)
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertEqual(
+            _engine_state(scheduler, version), {"ready": True, "weight_version": "v2"}
+        )
+        scheduler.pause_state.pause()
+        self.assertEqual(_engine_state(scheduler, version), unavailable)
+        scheduler.pause_state.resume()
+        manager.offload_tags.add("weights")
+        self.assertEqual(_engine_state(scheduler, version), unavailable)
 
     def test_successful_update_records_the_version(self):
         """A refit that reports success advances the scheduler-side version."""
@@ -432,6 +433,33 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.end_weight_update.assert_called_once()
         self.assertIsNone(manager._session)
 
+    def test_target_update_does_not_clear_draft_failure(self):
+        """A failed draft hides the version until the draft itself finalizes."""
+        draft = _runner()
+        manager = self._manager(_runner(), draft, session=False)
+        scheduler = SimpleNamespace(weight_updater=manager, pause_state=PauseState())
+
+        def update(selector):
+            begin = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector=selector)
+            )
+            self.assertTrue(begin.success, begin.message)
+            return manager.end_weight_update(EndWeightUpdateReqInput()).success
+
+        draft.weight_updater.end_weight_update.return_value = "only one half"
+        self.assertFalse(update("all"))
+        draft.weight_updater.end_weight_update.return_value = None
+        self.assertTrue(update("target"))
+        self.assertEqual(
+            _engine_state(scheduler, "v42"),
+            {"ready": False, "weight_version": None},
+        )
+        self.assertTrue(update("draft"))
+        self.assertEqual(
+            _engine_state(scheduler, "v42"),
+            {"ready": True, "weight_version": "v42"},
+        )
+
     def test_only_successful_disk_reload_clears_failed_finalization(self):
         for loaded, flushed in ((False, True), (True, False), (True, True)):
             with self.subTest(loaded=loaded, flushed=flushed):
@@ -453,11 +481,12 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
 
         with patch(
             "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
-            return_value=[None, "target: only one half", "target: only one half"],
+            return_value=[{}, {"target": "only one half"}, {"target": "only one half"}],
         ):
             output = manager.end_weight_update(EndWeightUpdateReqInput())
 
         self.assertFalse(output.success)
+        self.assertFalse(manager.weights_available)
         self.assertEqual(output.message, "target: only one half")
         self.assertIsNone(manager._session)
 

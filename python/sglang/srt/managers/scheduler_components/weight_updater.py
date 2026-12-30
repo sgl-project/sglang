@@ -145,7 +145,7 @@ class SchedulerWeightUpdaterManager:
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
-    _finalization_failed: bool = False
+    _failed_runners: Set[str] = field(default_factory=set)
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
@@ -156,9 +156,7 @@ class SchedulerWeightUpdaterManager:
     def weights_available(self) -> bool:
         # A tensor update can advance the version before end_weight_update.
         return (
-            self._session is None
-            and not self._finalization_failed
-            and not self.offload_tags
+            self._session is None and not self._failed_runners and not self.offload_tags
         )
 
     @contextmanager
@@ -235,7 +233,7 @@ class SchedulerWeightUpdaterManager:
                     recv_req, success, message
                 )
             if success:
-                self._finalization_failed = False
+                self._failed_runners.clear()
             else:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
@@ -473,22 +471,23 @@ class SchedulerWeightUpdaterManager:
             )
         run_post_load = not self._session.loaded_weights
         self.scheduler.wait_for_launched_forward()
-        errors = []
-        for role, runner in self._select_runners(self._session.selector):
+        runners = self._select_runners(self._session.selector)
+        errors = {}
+        for role, runner in runners:
             error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
             if error is not None:
-                errors.append(f"{role}: {error}")
+                errors[role] = error
+                logger.error("%s: %s", role, error)
         self._session = None
         # Session writes (tensor, distributed, plugin) all land before this point.
         self._refresh_draft_weight_copies()
-        error = " | ".join(errors) or None
-        if error is not None:
-            logger.error(error)
-        # each group's replying rank must carry the outcome of every rank in its group
-        group_errors = [
-            e for e in control_request_all_gather_object(error) if e is not None
-        ]
-        self._finalization_failed = bool(group_errors)
+        # Only selected runners can recover, and every rank must succeed.
+        rank_errors = control_request_all_gather_object(errors)
+        self._failed_runners.difference_update(role for role, _ in runners)
+        group_errors = []
+        for failures in rank_errors:
+            self._failed_runners.update(failures)
+            group_errors.extend(f"{role}: {error}" for role, error in failures.items())
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
