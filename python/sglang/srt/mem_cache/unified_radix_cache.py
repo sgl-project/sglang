@@ -2342,7 +2342,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=insert_params,
             )
 
-        if not req.finished():
+        # Interior resume points lie a window or more below the request's end, out of
+        # the window its next step reads.
+        if not interior and not req.finished():
             effective_cache_len = self._stop_below_shared_window(
                 req, token_ids, effective_cache_len
             )

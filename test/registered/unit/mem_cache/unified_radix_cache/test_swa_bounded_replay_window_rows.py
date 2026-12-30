@@ -9,6 +9,7 @@ read late-layer rows that were never written.
 import unittest
 from unittest import mock
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -96,6 +97,27 @@ class TestBoundedReplayKeepsWindowRows(
         req, _ = self._prefill(list(range(3001, 3801)))
         self.assertEqual(req.kv.cache_protected_len, 768)
         self.assertEqual(len(set(self._window(req, 800)) - self.late), 0)
+        self._finish(req)
+        self.cache.sanity_check()
+
+    def test_interior_resume_points_reach_their_positions(self):
+        """Interior points lie a window or more below the request's end, so they are
+        inserted whole even where the tree already holds their pages."""
+        tokens = self._published()
+        reached = []
+        consume = self.cache._consume_retained_covers
+
+        def record(req, covers, protected):
+            reached.append(protected)
+            return consume(req, covers, protected)
+
+        with (
+            envs.SGLANG_SWA_L1_CHECKPOINT_INTERVAL.override(PAGE),
+            mock.patch.object(self.cache, "_consume_retained_covers", record),
+        ):
+            req, _ = self._prefill(tokens)
+        self.assertEqual(reached, [256, 512, 768])
+        self.assertEqual(len(set(self._window(req, len(tokens))) - self.late), 0)
         self._finish(req)
         self.cache.sanity_check()
 
