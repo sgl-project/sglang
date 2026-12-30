@@ -17,6 +17,7 @@ from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
     token_output_sse_chunks,
 )
 from sglang.srt.entrypoints.openai.protocol import (
+    JSON_RESPONSE_FORMATS,
     Function,
     FunctionResponse,
     Tool,
@@ -51,7 +52,6 @@ DEFAULT_EFFORT_ENVS = {
     "dsv4": envs.SGLANG_DSV4_REASONING_EFFORT,
     "dsv41": envs.SGLANG_DSV41_REASONING_EFFORT,
 }
-JSON_RESPONSE_FORMATS = ("json_object", "json_schema")
 # V4 renders deferred tools up front and never loads one mid-conversation.
 NATIVE_TOOL_LOADING_SPEC = "dsv41"
 NATIVE_EFFORT_FIELDS: dict[str, str] = {
@@ -94,8 +94,9 @@ class DeepSeekRecipeChatEncodingAdapter:
         # recipe parses the output once a DeepSeek parser is configured; other
         # parsers keep the text path.
         reasoning_name, tool_name = ADAPTER_OUTPUT_PARSERS[chat_encoding_spec]
+        self._tool_parser_enabled = tool_call_parser == tool_name
         self._token_output = (
-            reasoning_parser == reasoning_name or tool_call_parser == tool_name
+            reasoning_parser == reasoning_name or self._tool_parser_enabled
         )
         if self._token_output and (
             reasoning_parser not in (None, reasoning_name)
@@ -140,7 +141,8 @@ class DeepSeekRecipeChatEncodingAdapter:
                 wire_messages[-1] = {"role": "user", "content": last["content"]}
             elif request.task is not None:
                 # A task renders its own tail, so the prefix follows it.
-                task_prefix = wire_messages.pop()["content"]
+                wire_messages.pop()
+                task_prefix = last["content"]
                 continue_final = False
             else:
                 wire_messages[-1] = last
@@ -184,16 +186,27 @@ class DeepSeekRecipeChatEncodingAdapter:
         thinking: bool,
         effort: Union[str, int, float, None],
         response_schema: Optional[dict[str, Any]],
+        resolved_input_prefix: int = 0,
     ) -> NativePrompt:
         tier, budget = self._effort(effort)
+        if protocol == "messages":
+            body = {
+                **body,
+                "thinking": {"type": "enabled" if thinking else "disabled"},
+            }
         # recipe reads an effort as a request to think.
         if thinking and tier is not None:
-            body = {**body, NATIVE_EFFORT_FIELDS[protocol]: {"effort": tier}}
-        conversation, namespace_names = self.deepseek_recipe.convert_native(
-            protocol, body, thinking=thinking, response_schema=response_schema
+            field = NATIVE_EFFORT_FIELDS[protocol]
+            body = {**body, field: {**body.get(field, {}), "effort": tier}}
+        conversation, namespace_names, resolved_search_results = (
+            self.deepseek_recipe.convert_native(
+                protocol,
+                body,
+                thinking=thinking,
+                response_schema=response_schema,
+                resolved_input_prefix=resolved_input_prefix,
+            )
         )
-        # recipe's Messages conversion drops `strict`, which SGLang's grammar enforces.
-        strict = {tool.get("name") for tool in body["tools"] if tool.get("strict")}
         tools = [
             Tool(
                 type="function",
@@ -201,7 +214,7 @@ class DeepSeekRecipeChatEncodingAdapter:
                     name=tool.name,
                     description=tool.description,
                     parameters=tool.parameters,
-                    strict=True if tool.name in strict else tool.strict,
+                    strict=tool.strict,
                 ),
             )
             for tool in loaded_tools(conversation)
@@ -216,6 +229,7 @@ class DeepSeekRecipeChatEncodingAdapter:
                 for url in self.deepseek_recipe.image_urls(conversation)
             ],
             namespace_names=namespace_names,
+            resolved_search_results=resolved_search_results,
         )
 
     def _encode(
@@ -348,9 +362,10 @@ class DeepSeekRecipeChatEncodingAdapter:
         finish_reason: Optional[dict[str, Any]],
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> tuple[str, str, list[ToolCallItem]]:
         parser = self._new_responses_parser(
-            request, require_reasoning, separate_reasoning, parse_tool_calls
+            request, require_reasoning, separate_reasoning, parse_tool_calls, tools
         )
         delta = parser.finish(output_ids, finish_reason or {"type": "stop"})
         return delta.reasoning, delta.content, _tool_call_items(whole_tool_calls(delta))
@@ -362,10 +377,11 @@ class DeepSeekRecipeChatEncodingAdapter:
         require_reasoning: bool,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> DeepSeekRecipeResponsesStream:
         return DeepSeekRecipeResponsesStream(
             self._new_responses_parser(
-                request, require_reasoning, separate_reasoning, parse_tool_calls
+                request, require_reasoning, separate_reasoning, parse_tool_calls, tools
             )
         )
 
@@ -379,9 +395,17 @@ class DeepSeekRecipeChatEncodingAdapter:
         if not tools:
             return text, []  # as the text parsers: nothing to call
         delta = parse_output_text(
-            self.deepseek_recipe, text, parse_tool_calls=True, thinking=False
+            self.deepseek_recipe,
+            text,
+            parse_tool_calls=True,
+            thinking=False,
+            callable_names=(
+                None
+                if envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+                else frozenset(tool.function.name for tool in tools)
+            ),
         )
-        # As in chat, a call to a tool outside `tools` is returned, at index -1.
+        # When forwarding is enabled, unknown calls use index -1.
         indices = {tool.function.name: i for i, tool in enumerate(tools)}
         calls = [
             ToolCallItem(
@@ -393,10 +417,31 @@ class DeepSeekRecipeChatEncodingAdapter:
         ]
         return delta.content, calls
 
+    def _suppresses_calls(
+        self, *, tool_choice: Any, has_tools: bool, parse_json_output: bool
+    ) -> bool:
+        """Whether to consume the DSML the model emits although the request disables
+        its declared tools. A JSON answer can contain those spellings as data."""
+        return (
+            self._tool_parser_enabled
+            and tool_choice == "none"
+            and has_tools
+            and not parse_json_output
+        )
+
     def _new_output_parser(
         self, request: ChatCompletionRequest
     ) -> DeepSeekRecipeOutputParser:
         response_format = request.response_format
+        parse_json_output = (
+            response_format is not None
+            and response_format.type in JSON_RESPONSE_FORMATS
+        )
+        suppress_calls = self._suppresses_calls(
+            tool_choice=request.tool_choice,
+            has_tools=bool(self._hooks.effective_tools(request)),
+            parse_json_output=parse_json_output,
+        )
         continued = (
             _trailing_assistant_turn(
                 _null_content_as_empty(
@@ -411,6 +456,17 @@ class DeepSeekRecipeChatEncodingAdapter:
             if request.continue_final_message
             else None
         )
+        parse_tool_calls = request.task is None and (
+            suppress_calls or self._hooks.tool_call_parsing_active(request)
+        )
+        callable_names = None
+        if parse_tool_calls:
+            tools = (
+                (request.tools or [])
+                if request._drops_unlisted_tool_calls
+                else self._hooks.effective_tools(request)
+            )
+            callable_names = _callable_names(tools, request.tool_choice)
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(
@@ -418,18 +474,12 @@ class DeepSeekRecipeChatEncodingAdapter:
                 task=request.task,
                 continued=continued,
             ),
-            parse_tool_calls=request.task is None
-            and self._hooks.tool_call_parsing_active(request),
-            parse_json_output=response_format is not None
-            and response_format.type in JSON_RESPONSE_FORMATS,
+            parse_tool_calls=parse_tool_calls,
+            parse_json_output=parse_json_output,
             separate_reasoning=self._separate_reasoning and request.separate_reasoning,
             stream_reasoning=request.stream_reasoning,
             stop=_stop_strings(request.stop),
-            callable_names=(
-                _native_callable_names(request.tools or [], request.tool_choice)
-                if request._drops_unlisted_tool_calls
-                else None
-            ),
+            callable_names=callable_names,
         )
 
     def _new_responses_parser(
@@ -438,24 +488,25 @@ class DeepSeekRecipeChatEncodingAdapter:
         require_reasoning: bool,
         separate_reasoning: bool,
         parse_tool_calls: bool,
+        tools: list[Tool],
     ) -> DeepSeekRecipeOutputParser:
         native = request._tool_state.chat_tools is not None
+        # A JSON answer must be read as JSON, or a call marker spelled in one of
+        # its strings ends it.
+        parse_json_output = request.has_json_schema_constraint()
+        suppress_calls = not native and self._suppresses_calls(
+            tool_choice=request.tool_choice,
+            has_tools=bool(request.tools),
+            parse_json_output=parse_json_output,
+        )
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(thinking=require_reasoning),
-            parse_tool_calls=parse_tool_calls,
-            # A JSON answer must be read as JSON, or a call marker spelled in one of
-            # its strings ends it.
-            parse_json_output=request.has_json_schema_constraint(),
+            parse_tool_calls=parse_tool_calls or suppress_calls,
+            parse_json_output=parse_json_output,
             separate_reasoning=separate_reasoning,
             stop=_stop_strings(request.stop),
-            callable_names=(
-                _native_callable_names(
-                    request._tool_state.chat_tools, request.tool_choice
-                )
-                if native
-                else None
-            ),
+            callable_names=_callable_names(tools, request.tool_choice),
         )
 
     def _tool_call_id(self, index: int, name: str, history_tool_calls_cnt: int) -> str:
@@ -502,9 +553,16 @@ def _trailing_assistant_turn(
     re-sends as a user turn (as `_handle_last_assistant_message`), without the
     tool calls SGLang discards."""
     last = messages[-1] if messages else None
-    if last and last["role"] == "assistant" and isinstance(last.get("content"), str):
-        return {key: value for key, value in last.items() if key != "tool_calls"}
-    return None
+    if last is None or last["role"] != "assistant":
+        return None
+    content = last.get("content")
+    if isinstance(content, list) and all(part["type"] == "text" for part in content):
+        # As recipe joins text parts.
+        content = "\n\n".join(part["text"] for part in content)
+    if not isinstance(content, str):
+        return None
+    turn = {key: value for key, value in last.items() if key != "tool_calls"}
+    return {**turn, "content": content}
 
 
 def _numeric_effort(
@@ -520,12 +578,9 @@ def _stop_strings(stop: Union[str, list[str], None]) -> list[str]:
     return [stop] if isinstance(stop, str) else stop or []
 
 
-def _native_callable_names(
-    tools: list[Tool], tool_choice: Any
-) -> Optional[frozenset[str]]:
-    """The names of `tools`, all that a natively rendered prompt shows the model;
-    None when calls to other tools are returned. `none`, which a request with no
-    loaded tool resolves to, allows no call at all."""
+def _callable_names(tools: list[Tool], tool_choice: Any) -> Optional[frozenset[str]]:
+    """The names the parser may return, or None to forward unknown calls.
+    `none`, which a request with no loaded tool resolves to, allows no call."""
     if tool_choice == "none" or not tools:
         return frozenset()
     if envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
