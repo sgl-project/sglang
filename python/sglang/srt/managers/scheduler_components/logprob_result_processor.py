@@ -56,8 +56,11 @@ class SchedulerLogprobResultProcessor:
             # Position-based scoring: use all logprobs as-is
             req.logprob.input_token_logprobs_val = input_token_logprobs
         else:
-            # Regular request: add None at start, remove last (sampling token)
-            req.logprob.input_token_logprobs_val = [None] + input_token_logprobs[:-1]
+            # Regular request: add None at start, remove last (sampling token).
+            # Avoid the extra input_token_logprobs[:-1] copy on long prompts.
+            vals = [None] + input_token_logprobs
+            vals.pop()
+            req.logprob.input_token_logprobs_val = vals
 
         # Process logprob indices based on scoring type
         if uses_scoring_positions:
@@ -72,9 +75,9 @@ class SchedulerLogprobResultProcessor:
             input_token_logprobs_idx = req.origin_input_ids[req.logprob_start_len :]
 
         # Clip padded hash values from image tokens to prevent detokenization errors
+        vocab_limit = self.model_config.token_id_vocab_size - 1
         req.logprob.input_token_logprobs_idx = [
-            x if x < self.model_config.token_id_vocab_size - 1 else 0
-            for x in input_token_logprobs_idx
+            x if x < vocab_limit else 0 for x in input_token_logprobs_idx
         ]
 
     def _process_input_top_logprobs(self, req: Req) -> None:
