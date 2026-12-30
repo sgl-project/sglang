@@ -87,7 +87,8 @@ if _HAS_TRITON:
         ACT_TYPE: tl.constexpr,  # 0=none, 1=silu, 2=relu
         PIXELS_PER_CTA: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        zero64 = tl.full((), 0, tl.int64)
+        pid = zero64 + tl.program_id(0)
         p_offs = pid * PIXELS_PER_CTA + tl.arange(0, PIXELS_PER_CTA)
         c_offs = tl.arange(0, BLOCK_C)
         p_mask = p_offs < N_PIXELS
@@ -124,7 +125,8 @@ if _HAS_TRITON:
         BLOCK_C: tl.constexpr,
         PIXELS_PER_CTA: tl.constexpr,
     ):
-        pid_p = tl.program_id(0)
+        zero64 = tl.full((), 0, tl.int64)
+        pid_p = zero64 + tl.program_id(0)
         pid_c = tl.program_id(1)
         p = pid_p * PIXELS_PER_CTA + tl.arange(0, PIXELS_PER_CTA)
         c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -149,7 +151,8 @@ if _HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
-        pid_p = tl.program_id(0)
+        zero64 = tl.full((), 0, tl.int64)
+        pid_p = zero64 + tl.program_id(0)
         pid_c = tl.program_id(1)
         c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
         c_mask = c < HALF_C
@@ -177,17 +180,20 @@ if _HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         HAS_SHORTCUT: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        x = pid % W
-        tmp = pid // W
-        y = tmp % H
-        b = tmp // H
+        zero64 = tl.full((), 0, tl.int64)
+        pid = zero64 + tl.program_id(0)
+        h64 = zero64 + H
+        w64 = zero64 + W
+        x = pid % w64
+        tmp = pid // w64
+        y = tmp % h64
+        b = tmp // h64
 
         c = tl.arange(0, BLOCK_C)
         c_mask = c < C_OUT
         h_base = pid * C_IN
-        row0 = ((b * (2 * H) + (2 * y)) * (2 * W) + (2 * x)) * C_OUT
-        row1 = ((b * (2 * H) + (2 * y + 1)) * (2 * W) + (2 * x)) * C_OUT
+        row0 = ((b * (2 * h64) + (2 * y)) * (2 * w64) + (2 * x)) * C_OUT
+        row1 = ((b * (2 * h64) + (2 * y + 1)) * (2 * w64) + (2 * x)) * C_OUT
 
         v00 = tl.load(out_ptr + row0 + c, mask=c_mask, other=0.0).to(tl.float32)
         v01 = tl.load(out_ptr + row0 + C_OUT + c, mask=c_mask, other=0.0).to(tl.float32)
@@ -233,7 +239,8 @@ if _HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         HAS_SHORTCUT: tl.constexpr,
     ):
-        pid = tl.program_id(0)
+        zero64 = tl.full((), 0, tl.int64)
+        pid = zero64 + tl.program_id(0)
         c = tl.arange(0, BLOCK_C)
         c_mask = c < C_OUT
         v = tl.load(out_ptr + pid * C_OUT + c, mask=c_mask, other=0.0).to(tl.float32)
@@ -256,16 +263,18 @@ if _HAS_TRITON:
         HAS_BIAS: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
-        pid = tl.program_id(0)
-        p = pid * BLOCK_P + tl.arange(0, BLOCK_P)
-        mask = p < N_PIXELS
-        b_idx = p // HW
-        hw_idx = p % HW
+        zero64 = tl.full((), 0, tl.int64)
+        pid = zero64 + tl.program_id(0)
+        p64 = pid * BLOCK_P + tl.arange(0, BLOCK_P)
+        mask = p64 < N_PIXELS
+        hw64 = zero64 + HW
+        b_idx = p64 // hw64
+        hw_idx = p64 % hw64
         for ci in tl.static_range(C):
-            v = tl.load(in_ptr + p * C + ci, mask=mask, other=0.0).to(tl.float32)
+            v = tl.load(in_ptr + p64 * C + ci, mask=mask, other=0.0).to(tl.float32)
             if HAS_BIAS:
                 v += tl.load(b_ptr + ci).to(tl.float32)
-            out_off = (b_idx * C + ci) * HW + hw_idx
+            out_off = (b_idx * C + ci) * hw64 + hw_idx
             tl.store(out_ptr + out_off, v.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
@@ -282,6 +291,7 @@ if _HAS_TRITON:
         N_SPLITS: tl.constexpr,
         ALLOW_TF32: tl.constexpr,
     ):
+        zero64 = tl.full((), 0, tl.int64)
         bh = tl.program_id(0)
         split_id = tl.program_id(1)
         b = bh // H_HEADS
@@ -295,29 +305,37 @@ if _HAS_TRITON:
         kv_acc = tl.zeros((D, D), dtype=tl.float32)
         ksum_acc = tl.zeros((D,), dtype=tl.float32)
 
-        base = b * N * STRIDE_N + h * STRIDE_H
+        stride_n64 = zero64 + STRIDE_N
+        base = (zero64 + b) * N * stride_n64 + (zero64 + h) * STRIDE_H
         for n0 in range(n_start, n_end, BLOCK_N):
             n_offs = n0 + tl.arange(0, BLOCK_N)
             n_mask = n_offs < n_end
+            n_offs64 = zero64 + n_offs
             k = tl.load(
-                qkv_ptr + base + n_offs[:, None] * STRIDE_N + (D + d_offs[None, :]),
+                qkv_ptr + base + n_offs64[:, None] * stride_n64 + (D + d_offs[None, :]),
                 mask=n_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
             k = tl.maximum(k, 0.0)
             v = tl.load(
-                qkv_ptr + base + n_offs[:, None] * STRIDE_N + (2 * D + d_offs[None, :]),
+                qkv_ptr
+                + base
+                + n_offs64[:, None] * stride_n64
+                + (2 * D + d_offs[None, :]),
                 mask=n_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
             kv_acc += tl.dot(tl.trans(k), v, allow_tf32=ALLOW_TF32)
             ksum_acc += tl.sum(k, axis=0)
 
+        bh64 = zero64 + bh
         kv_off = (
-            (bh * N_SPLITS + split_id) * (D * D) + d_offs[:, None] * D + d_offs[None, :]
+            (bh64 * N_SPLITS + split_id) * (D * D)
+            + d_offs[:, None] * D
+            + d_offs[None, :]
         )
         tl.store(kv_part_ptr + kv_off, kv_acc)
-        ks_off = (bh * N_SPLITS + split_id) * D + d_offs
+        ks_off = (bh64 * N_SPLITS + split_id) * D + d_offs
         tl.store(ksum_part_ptr + ks_off, ksum_acc)
 
     @triton.jit
@@ -337,6 +355,7 @@ if _HAS_TRITON:
         BLOCK_N: tl.constexpr,
         ALLOW_TF32: tl.constexpr,
     ):
+        zero64 = tl.full((), 0, tl.int64)
         bh = tl.program_id(0)
         pid_n = tl.program_id(1)
         b = bh // H_HEADS
@@ -345,13 +364,16 @@ if _HAS_TRITON:
         d_offs = tl.arange(0, D)
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = n_offs < N
+        n_offs64 = zero64 + n_offs
 
-        kv = tl.load(kv_ptr + bh * (D * D) + d_offs[:, None] * D + d_offs[None, :])
-        ksum = tl.load(ksum_ptr + bh * D + d_offs)
+        bh64 = zero64 + bh
+        kv = tl.load(kv_ptr + bh64 * (D * D) + d_offs[:, None] * D + d_offs[None, :])
+        ksum = tl.load(ksum_ptr + bh64 * D + d_offs)
 
-        base = b * N * STRIDE_N + h * STRIDE_H
+        stride_n64 = zero64 + STRIDE_N
+        base = (zero64 + b) * N * stride_n64 + (zero64 + h) * STRIDE_H
         q = tl.load(
-            qkv_ptr + base + n_offs[:, None] * STRIDE_N + d_offs[None, :],
+            qkv_ptr + base + n_offs64[:, None] * stride_n64 + d_offs[None, :],
             mask=n_mask[:, None],
             other=0.0,
         ).to(tl.float32)
@@ -361,9 +383,10 @@ if _HAS_TRITON:
         den = tl.sum(q * ksum[None, :], axis=1) + EPS
         out = num / den[:, None]
 
-        out_base = b * N * OUT_STRIDE_N + h * OUT_STRIDE_H
+        out_stride_n64 = zero64 + OUT_STRIDE_N
+        out_base = (zero64 + b) * N * out_stride_n64 + (zero64 + h) * OUT_STRIDE_H
         tl.store(
-            out_ptr + out_base + n_offs[:, None] * OUT_STRIDE_N + d_offs[None, :],
+            out_ptr + out_base + n_offs64[:, None] * out_stride_n64 + d_offs[None, :],
             out.to(out_ptr.dtype.element_ty),
             mask=n_mask[:, None],
         )
