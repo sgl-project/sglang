@@ -4065,11 +4065,10 @@ class DeepseekV4AscendAttnBackend(
         for bad, why in (
             (not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE.get(), "disabled by env"),
             (not is_npu_arch35(), "not arch35"),
-            (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
+            (not self._dsv4_is_v41_model, "not a V4.1 model"),
             (not self._is_dspark_draft_worker, "not the DSpark draft runner"),
             (self._draft_swa_ring_size is None, "no draft SWA ring"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
-            (self.request_window is not None, "a request window"),
             (get_parallel().attn_cp_size != 1, "context parallelism"),
             (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
         ):
@@ -4335,11 +4334,9 @@ class DeepseekV4AscendAttnBackend(
         metadata.draft_metadata_plan = (
             self._build_draft_metadata_plan(metadata, tokens_per_req)
             if envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
-            and self._is_dspark_draft_worker
             and forward_mode.is_target_verify()
             and ragged_layout is None
-            and self._draft_swa_ring_size is not None
-            and getattr(metadata, "request_window_layout", None) is None
+            and not self.glue_draft_metadata()
             else None
         )
 
@@ -5087,9 +5084,7 @@ class DeepseekV4AscendAttnBackend(
         # Draft SWA ring workers carry no compression ratios and refresh
         # swa_page_table directly from the fixed per-request ring table, so
         # neither block_tables nor block_tables_swa is read during replay.
-        need_block_tables = self._draft_swa_ring_size is None or bool(
-            self._dsv4_compress_ratios
-        )
+        need_block_tables = self._draft_swa_ring_size is None
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens_cpu = None
@@ -5217,6 +5212,7 @@ class DeepseekV4AscendAttnBackend(
         if (
             not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
             or self._draft_glue_failed
+            or not self._is_dspark_draft_worker
             or not ctx.graph_mode.is_target_verify()
             or ctx.is_idle_replay
         ):
@@ -5232,7 +5228,7 @@ class DeepseekV4AscendAttnBackend(
             elif positions is None or positions.numel() != ctx.bs * ctx.tokens_per_bs:
                 why = "positions shape mismatch"
         if why:
-            if not self._draft_glue_skip_logged and self._is_dspark_draft_worker:
+            if not self._draft_glue_skip_logged:
                 self._draft_glue_skip_logged = True
                 logger.warning(
                     "SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED=1 skipped (%s); "
@@ -5246,10 +5242,7 @@ class DeepseekV4AscendAttnBackend(
         """One fused launch for the draft replay metadata."""
         fm = ctx.fm
         fb = ctx.forward_batch
-        plan = fm.draft_metadata_plan
-        num_reqs = (
-            int(ctx.bs) if getattr(ctx, "is_capturing_glue", False) else int(ctx.raw_bs)
-        )
+        num_reqs = ctx.bs if ctx.is_capturing_glue else ctx.raw_bs
         final_lens = ctx.final_seq_lens_cpu.to(device=ctx.device, dtype=torch.int32)
         try:
             from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
@@ -5257,7 +5250,7 @@ class DeepseekV4AscendAttnBackend(
             )
 
             build_draft_metadata(
-                plan=plan,
+                plan=fm.draft_metadata_plan,
                 positions=fb.positions.reshape(-1),
                 seq_lens=ctx.live_seq_lens,
                 final_lens=final_lens,
@@ -5276,9 +5269,7 @@ class DeepseekV4AscendAttnBackend(
             )
             return False
 
-        self._refresh_graph_explicit_state_block_tables(ctx)
         self._refresh_graph_kernel_metadata(ctx)
-        self.forward_metadata = fm
         return True
 
     @override

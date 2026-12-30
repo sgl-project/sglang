@@ -67,9 +67,9 @@ def build_draft_metadata(
         swa_loc=plan.swa_loc,
         page_table=plan.page_table,
         num_reqs=int(num_reqs),
-        window=int(plan.window),
-        draft_width=int(plan.draft_width),
-        ring=int(plan.ring),
-        page_size=int(plan.page_size),
+        window=plan.window,
+        draft_width=plan.draft_width,
+        ring=plan.ring,
+        page_size=plan.page_size,
         valid_from=valid_from,
     )
