@@ -2279,14 +2279,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_bidir = isinstance(obj, GenerateReqInput) and (
             obj.bidir_prefix_len not in (None, -1)
         )
+        truncation_disabled = (
+            isinstance(obj, GenerateReqInput) and obj.allow_auto_truncate is False
+        )
+        allow_input_truncation = self.allow_auto_truncate and not truncation_disabled
         error_msg = get_input_length_error(
             input_len=input_len,
             max_req_input_len=self.max_req_input_len,
             is_multimodal=is_multimodal,
             is_bidir=is_bidir,
+            suggest_auto_truncate=not truncation_disabled,
         )
         if error_msg is not None:
-            if is_multimodal or is_bidir or not self.allow_auto_truncate:
+            if is_multimodal or is_bidir or not allow_input_truncation:
                 raise ValueError(error_msg)
             logger.warning(
                 f"The input ({input_len} tokens) is longer than the maximum "
