@@ -18,7 +18,7 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def sizes(*, dp=1, cp=1, tp=1):
@@ -91,37 +91,6 @@ class TestTheProducersUpdateChoosesTheOrder(CustomTestCase):
         )
         with self.assertRaisesRegex(NotImplementedError, "lifetime"):
             bind_exit(edge)
-
-
-class ProbeRead:
-    bind = None
-    reads_before_dp_gather = False
-    completing_fusions = ()
-    gathering_reads = ()
-    """A read that marks what it reads: the input is the residual plus 100.
-    ``is_plain_norm`` says whether it may stand in for a norm."""
-
-    def __init__(self, is_plain_norm):
-        self.is_plain_norm = is_plain_norm
-        self.reads = 0
-
-    def init_residual(self, hidden_states):
-        return hidden_states
-
-    def read(self, residual, norm, quant_format="", post_residual_addition=None):
-        self.reads += 1
-        return residual + 100, residual
-
-    def update_and_read(
-        self,
-        update,
-        hidden_states,
-        residual,
-        norm,
-        quant_format="",
-        post_residual_addition=None,
-    ):
-        return self.read(update.update(hidden_states, residual), norm)
 
 
 class TestCpPolicyBinding(CustomTestCase):

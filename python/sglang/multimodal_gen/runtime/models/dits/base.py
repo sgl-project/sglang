@@ -48,8 +48,6 @@ class BaseDiT(nn.Module, ABC):
         AttentionBackendEnum.VMOBA_ATTN,
         AttentionBackendEnum.SAGE_ATTN_3,
         AttentionBackendEnum.LASER_ATTN,
-        AttentionBackendEnum.BLOCK_SPARSE_ATTN,
-        AttentionBackendEnum.RAIN_FUSION_ATTN,
         AttentionBackendEnum.ASCEND_SPARSE_ATTN,
     }
 
@@ -107,6 +105,10 @@ class BaseDiT(nn.Module, ABC):
     ) -> dict[str, torch.Tensor]:
         """Apply model-specific LoRA transforms after names are normalized."""
         return adapter
+
+    def lora_wrapping_changes_base_path(self) -> bool:
+        """Whether wrapping linears for LoRA changes the output without LoRA."""
+        return False
 
     def validate_weight_update_source(self, *, weights_path: str | None) -> None:
         """Reject a weight update this model cannot stay coherent under.

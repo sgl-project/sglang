@@ -43,7 +43,7 @@ def _fresh_digests():
     cache.clear_digest_cache()
 
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _write(path: pathlib.Path, text: str) -> pathlib.Path:
@@ -445,6 +445,28 @@ def test_build_lock_excludes_a_second_holder(tmp_path):
     first.join(5)
     second.join(5)
     assert contender_entered.is_set(), "never entered after the lock was released"
+
+
+def test_parallel_compile_queries_the_device_before_its_threads(monkeypatch):
+    """Builders probe the GPU, and concurrent first probes abort the process on ROCm,
+    so the calling thread must make the first device query before any builder runs."""
+    import threading
+
+    import torch
+
+    from sglang.kernels.jit.utils.compile.parallel import parallel_compile
+
+    queried_from = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: queried_from.append(threading.current_thread()),
+    )
+
+    seen = parallel_compile([lambda: list(queried_from)] * 2)
+    assert seen == [[threading.current_thread()]] * 2
 
 
 # --------------------------------------------------------------------------

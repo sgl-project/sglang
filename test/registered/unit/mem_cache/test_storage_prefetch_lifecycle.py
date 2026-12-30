@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -51,7 +52,7 @@ def _window_hit(req):
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
 
-register_cpu_ci(est_time=46, suite="base-a-test-cpu")
+register_cpu_ci(est_time=88, suite="base-a-test-cpu")
 
 _REQ = CacheRequestHandle("r", 0)
 
@@ -152,6 +153,7 @@ def _staged_fixture(full_match=2):
         cache_request_handle=_REQ,
         prefix_len=2,
         last_node=1,
+        bidir_prefix_len=-1,
         kv=ReqKvInfo(cache_protected_len=2),
         extra_key=None,
         cache_salt=None,
@@ -237,7 +239,7 @@ def _arm_tick(cache, sync_counts=False):
     live-prefetch digest check runs."""
     cache.pp_size = 1
     cache.enable_storage = True
-    cache._bound_async_work = Mock()
+    cache.pp_sync_send_window = PPSyncSendWindow(rounds=1)
     cache.flush_pending_backups = Mock()
     if sync_counts:
         cc = cache.cache_controller
