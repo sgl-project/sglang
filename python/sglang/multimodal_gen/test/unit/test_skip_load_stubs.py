@@ -591,10 +591,15 @@ def test_magi2_base_skip_load_stubs_and_reference_guards(tmp_path: Path):
         pipeline_config=Magi2BasePipelineConfig(),
         model_paths={},
     )
+    # Preview Turbo VAE still fails closed; Base Turbo VAE skips cleanly.
     with pytest.raises(ComponentCheckpointUnsupportedError, match="encoder_only"):
-        Magi2BaseWanLoader().load(
-            str(tmp_path / "vae"), enc_only_args, "vae", "diffusers"
+        Magi2TurboVAELoader().load(
+            str(tmp_path / "turbo_vae"), enc_only_args, "turbo_vae", "diffusers"
         )
+    turbo_stub, turbo_mem = Magi2BaseTurboLoader().load(
+        str(tmp_path / "turbo_vae"), enc_only_args, "turbo_vae", "diffusers"
+    )
+    assert isinstance(turbo_stub, SkippedVAEStub) and turbo_mem == 0.0
 
     # Skipped audio/video VAEs are excluded from parallel-encode capability checks.
     ref_stage = base_references.Magi2BaseReferenceStage(

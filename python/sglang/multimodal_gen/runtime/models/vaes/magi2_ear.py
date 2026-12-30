@@ -10,6 +10,10 @@ from torch.nn.utils import remove_weight_norm, weight_norm
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR,
+    SkipLoadUnsupportedRequestError,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
 )
@@ -150,20 +154,25 @@ def _ear_encoder() -> nn.Sequential:
 class Magi2EarVAE(nn.Module):
     sample_rate = 44100
 
-    def __init__(self):
+    def __init__(self, *, load_decoder: bool = True):
         super().__init__()
         self.register_buffer("mean", torch.empty(64))
         self.register_buffer("std", torch.empty(64))
-        self.register_buffer("inv_freq", torch.empty(16))
-        self.layers = nn.ModuleList([_EarBlock(), _EarBlock()])
         self.encoder = _ear_encoder()
-        self.decoder = OobleckDecoder(
-            channels=128,
-            input_channels=64,
-            audio_channels=2,
-            upsampling_ratios=[8, 4, 4, 4, 2],
-            channel_multiples=[1, 2, 4, 8, 16],
-        )
+        if load_decoder:
+            self.register_buffer("inv_freq", torch.empty(16))
+            self.layers = nn.ModuleList([_EarBlock(), _EarBlock()])
+            self.decoder = OobleckDecoder(
+                channels=128,
+                input_channels=64,
+                audio_channels=2,
+                upsampling_ratios=[8, 4, 4, 4, 2],
+                channel_multiples=[1, 2, 4, 8, 16],
+            )
+        else:
+            self.inv_freq = None
+            self.register_module("layers", None)
+            self.register_module("decoder", None)
         self._attn_impl_cache: dict[tuple[bool, bool], object] = {}
         self._rocm_warmed_lengths: set[int] = set()
         self._gpu_fast_gate = VaeFastPathGate()
@@ -241,7 +250,7 @@ class Magi2EarVAE(nn.Module):
     @torch.no_grad()
     def warmup_gpu(self, latent_lengths: tuple[int, ...] = (87, 431)) -> None:
         """Warm GPU 1D conv plans and Triton Snake1d kernels for 2s & 10s audio."""
-        if not torch.cuda.is_available():
+        if self.decoder is None or not torch.cuda.is_available():
             return
         if not self.mean.is_cuda or self.mean.is_meta:
             return
@@ -299,6 +308,10 @@ class Magi2EarVAE(nn.Module):
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
         """[A, 64] normalized rows -> [2, A * 1024] stereo samples."""
+        if self.decoder is None or self.layers is None or self.inv_freq is None:
+            raise SkipLoadUnsupportedRequestError(
+                SKIP_VAE_DECODER_LOAD_UNSUPPORTED_REQUEST_ERROR
+            )
         x = latents.to(self.mean) * self.std + self.mean
         positions = torch.arange(x.shape[0], device=x.device, dtype=torch.float32)
         phase = torch.outer(positions, self.inv_freq).repeat(1, 2).unsqueeze(1)

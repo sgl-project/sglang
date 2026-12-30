@@ -461,3 +461,82 @@ def test_autoencoder_kl_wan_accepted_as_encoder_only_vae():
         WanVAEConfig(arch_config=arch, load_encoder=True, load_decoder=True)
     )
     assert not is_encoder_only_vae(wan_full)
+
+
+def test_magi2_base_encoder_only_vaes_and_ear_partial_load(tmp_path: Path):
+    """MAGI-2 Base encoder_only skips Turbo VAE and drops Ear decoder."""
+    from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+        Magi2BasePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_base_vae import (
+        Magi2BaseTurboLoader,
+        Magi2BaseWanLoader,
+        Magi2EarLoader,
+        _ear_state,
+    )
+    from sglang.multimodal_gen.runtime.loader.skipped_component import (
+        SkipLoadUnsupportedRequestError,
+        SkippedVAEStub,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.magi2_ear import Magi2EarVAE
+
+    filtered = _ear_state(
+        {
+            "encoder.layers.0.weight": torch.zeros(2),
+            "decoder.layers.0.weight": torch.zeros(2),
+            "transformers.0.pre_norm.weight": torch.zeros(2),
+            "rotary_pos_emb.inv_freq": torch.zeros(16),
+        },
+        {"mean": torch.zeros(64), "std": torch.ones(64)},
+        load_decoder=False,
+    )
+    assert set(filtered) == {"mean", "std", "encoder.0.weight"}
+
+    full_ear = Magi2EarVAE(load_decoder=True).eval()
+    for param in full_ear.parameters():
+        nn.init.normal_(param, std=0.02)
+    full_ear.mean.zero_()
+    full_ear.std.fill_(1.0)
+    full_ear.inv_freq.fill_(0.1)
+
+    enc_ear = Magi2EarVAE(load_decoder=False).eval()
+    assert enc_ear.decoder is None and enc_ear.layers is None
+    assert enc_ear.inv_freq is None
+    enc_state = {
+        k: v
+        for k, v in full_ear.state_dict().items()
+        if k in ("mean", "std") or k.startswith("encoder.")
+    }
+    enc_ear.load_state_dict(enc_state, strict=True)
+    full_params = sum(p.numel() for p in full_ear.parameters())
+    enc_params = sum(p.numel() for p in enc_ear.parameters())
+    assert 0 < enc_params < full_params
+
+    waveform = torch.randn(2, 2048)
+    with torch.no_grad():
+        assert torch.equal(full_ear.encode(waveform), enc_ear.encode(waveform))
+    with pytest.raises(
+        SkipLoadUnsupportedRequestError, match="encoder_only"
+    ):
+        enc_ear.decode(torch.randn(2, 64))
+
+    ear_loader = Magi2EarLoader()
+    meta_enc = ear_loader._extract_broadcast_meta(enc_ear)
+    meta_full = ear_loader._extract_broadcast_meta(full_ear)
+    assert meta_enc == (0, 0) and meta_full == (1, 0)
+    rebuilt = ear_loader._build_empty_from_meta(*meta_enc, torch.device("cpu"))
+    assert rebuilt.decoder is None and rebuilt.layers is None
+
+    assert Magi2BaseWanLoader.supports_encoder_only_vae_load is True
+    assert Magi2EarLoader.supports_encoder_only_vae_load is True
+    assert Magi2BaseTurboLoader.supports_encoder_only_vae_load is True
+    turbo_args = types.SimpleNamespace(
+        skip_dit_load=True,
+        vae_load_mode=VAELoadMode.ENCODER_ONLY.value,
+        pipeline_config=Magi2BasePipelineConfig(),
+        model_paths={},
+    )
+    turbo_stub, turbo_mem = Magi2BaseTurboLoader().load(
+        str(tmp_path / "turbo_vae"), turbo_args, "turbo_vae", "diffusers"
+    )
+    assert isinstance(turbo_stub, SkippedVAEStub) and turbo_mem == 0.0
