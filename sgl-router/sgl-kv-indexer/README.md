@@ -21,6 +21,10 @@ SGLang worker ── ZMQ PUB ──> bridge ── gRPC ──> in-memory indexe
 - For LoRA, the bridge translates worker block IDs into lookup keys derived
   from tokens, `lora_name`, and `cache_salt`. It tracks each external ID and tier
   independently so removing one adapter load does not revoke another.
+- A worker can cache two copies of a block under one hash, and it publishes a
+  store and a removal for each copy. The bridge counts copies per tier and
+  revokes the block when its last copy is removed. A store that carries
+  `component_types` replaces the component snapshot and is not counted.
 - Placement, worker metadata, reverse holdings, and hit counters live in that
   server process behind a single read/write lock.
 
@@ -44,7 +48,9 @@ liveness TTL, or restart recovery:
 - A worker death is not detected; its last placements remain until revoked or
   until the Indexer restarts.
 - Events published while a bridge is disconnected are not replayed.
-- A publisher sequence gap is logged and otherwise ignored.
+- A publisher sequence gap is logged, and the lost events are not recovered.
+  After a gap or a reconnect the bridge restarts its copy counts, so a block
+  that had two copies before is revoked on the first removal.
 - Redelivered or reordered batches are applied again in arrival order.
 
 Individual report, revoke, and clear mutations are idempotent. A future
