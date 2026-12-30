@@ -13,8 +13,10 @@
 # ==============================================================================
 from __future__ import annotations
 
-from torch import nn
 from collections.abc import Set as AbstractSet
+
+from torch import nn
+
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import is_npu
 

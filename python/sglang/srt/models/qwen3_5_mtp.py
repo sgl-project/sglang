@@ -587,7 +587,6 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                     name_mapped = name.replace(weight_name, param_name)
 
                     # Fused experts: single checkpoint weight contains multiple experts
-                    # Fused experts: single checkpoint weight contains multiple experts
                     if is_fused_expert and num_experts is not None:
                         if (
                             name_mapped.endswith(ignore_suffixes)
