@@ -84,12 +84,11 @@ logger = logging.getLogger(__name__)
 
 def _dsv41_is_capturing() -> bool:
     """Whether the current NPU stream is inside a graph capture."""
-    if hasattr(torch, "npu") and torch.npu.is_available():
-        try:
-            return torch.npu.is_current_stream_capturing()
-        except Exception:
-            return False
-    return False
+    return (
+        hasattr(torch, "npu")
+        and torch.npu.is_available()
+        and torch.npu.is_current_stream_capturing()
+    )
 
 
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
@@ -4063,24 +4062,15 @@ class DeepseekV4AscendAttnBackend(
     def glue_draft_metadata(self) -> str:
         """Accept draft metadata glue-graph capture for A5 V4.1 static DSpark."""
         for bad, why in (
-            (
-                not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE.get(),
-                "disabled by SGLANG_NPU_DSV41_DRAFT_META_GLUE",
-            ),
+            (not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE.get(), "disabled by env"),
             (not is_npu_arch35(), "not arch35"),
             (not getattr(self, "_dsv4_is_v41_model", False), "not a V4.1 model"),
             (not self._is_dspark_draft_worker, "not the DSpark draft runner"),
-            (
-                self._draft_swa_ring_size is None,
-                "no draft SWA ring (requires --enable-encoder-swa-bounded-replay)",
-            ),
+            (self._draft_swa_ring_size is None, "no draft SWA ring"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
             (self.request_window is not None, "a request window"),
             (get_parallel().attn_cp_size != 1, "context parallelism"),
-            (
-                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC,
-                "ragged verify",
-            ),
+            (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
         ):
             if bad:
                 return why
@@ -4341,17 +4331,16 @@ class DeepseekV4AscendAttnBackend(
             metadata.ori_win_left = self._dsv4_sliding_window_size + tokens_per_req - 1
             metadata.ori_win_right = 0
 
-        metadata.draft_metadata_plan = None
-        if (
-            self._is_dspark_draft_worker
+        metadata.draft_metadata_plan = (
+            self._build_draft_metadata_plan(metadata, tokens_per_req)
+            if envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
+            and self._is_dspark_draft_worker
             and forward_mode.is_target_verify()
             and ragged_layout is None
             and self._draft_swa_ring_size is not None
             and getattr(metadata, "request_window_layout", None) is None
-        ):
-            metadata.draft_metadata_plan = self._build_draft_metadata_plan(
-                metadata, tokens_per_req
-            )
+            else None
+        )
 
         if self._is_dsv41_a3_dspark_draft:
             metadata.kernel_metadata["c1a_metadata"].copy_(
@@ -4362,22 +4351,9 @@ class DeepseekV4AscendAttnBackend(
 
     def _build_draft_metadata_plan(self, metadata, draft_width: int):
         """Bind static config and fixed output buffers for fused draft glue."""
-        if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
-            return None
-        try:
-            from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
-                DraftMetadataPlan,
-            )
-        except Exception:
-            if envs.SGLANG_IS_IN_CI.get():
-                raise
-            self._draft_glue_failed = True
-            logger.warning(
-                "DSV4.1 fused draft metadata glue is unavailable on this NPU; "
-                "falling back to the PyTorch chain for the rest of the process.",
-                exc_info=True,
-            )
-            return None
+        from sglang.kernels.ops.speculative.dspark.draft_metadata_glue import (
+            DraftMetadataPlan,
+        )
 
         return DraftMetadataPlan(
             start_pos=metadata.start_pos,
@@ -5238,51 +5214,40 @@ class DeepseekV4AscendAttnBackend(
 
         self.forward_metadata = ctx.fm
 
-    def _log_draft_glue_skip_once(self, reason: str) -> None:
-        if not self._draft_glue_skip_logged and self._is_dspark_draft_worker:
-            self._draft_glue_skip_logged = True
-            logger.warning(
-                "SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED is enabled, but fused "
-                "draft metadata glue is skipped (%s); falling back to the "
-                "unfused PyTorch metadata chain.",
-                reason,
-            )
-
     def _draft_metadata_glue_enabled(self, ctx) -> bool:
         """Whether this replay can use the fused draft metadata launch."""
-        if not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get():
-            return False
-
-        if self._draft_glue_failed:
-            return False
-
-        if not ctx.graph_mode.is_target_verify() or ctx.is_idle_replay:
-            return False
-
-        why = self.glue_draft_metadata()
-        if why:
-            self._log_draft_glue_skip_once(why)
-            return False
-
-        if ctx.ragged_layout is not None:
-            self._log_draft_glue_skip_once("ragged verify layout")
-            return False
-
-        if self._draft_swa_ring_size is None:
-            self._log_draft_glue_skip_once(
-                "draft SWA ring is off (requires --enable-encoder-swa-bounded-replay)"
-            )
-            return False
-
-        if getattr(ctx.fm, "draft_metadata_plan", None) is None:
-            self._log_draft_glue_skip_once("no draft metadata plan")
+        if (
+            not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED.get()
+            or self._draft_glue_failed
+            or not ctx.graph_mode.is_target_verify()
+            or ctx.is_idle_replay
+        ):
             return False
 
         positions = ctx.forward_batch.positions
-        if positions is None or positions.numel() != ctx.bs * ctx.tokens_per_bs:
-            self._log_draft_glue_skip_once("positions shape mismatch")
+        why = (
+            self.glue_draft_metadata()
+            or ("ragged verify layout" if ctx.ragged_layout is not None else "")
+            or (
+                "no draft metadata plan"
+                if getattr(ctx.fm, "draft_metadata_plan", None) is None
+                else ""
+            )
+            or (
+                "positions shape mismatch"
+                if positions is None or positions.numel() != ctx.bs * ctx.tokens_per_bs
+                else ""
+            )
+        )
+        if why:
+            if not self._draft_glue_skip_logged and self._is_dspark_draft_worker:
+                self._draft_glue_skip_logged = True
+                logger.warning(
+                    "SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED=1 skipped (%s); "
+                    "falling back to the unfused PyTorch metadata chain.",
+                    why,
+                )
             return False
-
         return True
 
     def _refresh_draft_metadata_glue(self, ctx) -> bool:
