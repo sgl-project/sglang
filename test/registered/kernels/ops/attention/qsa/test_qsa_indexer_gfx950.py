@@ -8,6 +8,8 @@ Each case checks the same block selection as the in-tree scorer and top-k on the
 import unittest
 
 import torch
+import triton
+from packaging.version import Version
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa import qsa_indexer
@@ -18,6 +20,7 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 _ON_GFX950 = is_hip() and torch.cuda.is_available() and is_gfx95_supported()
+_HAS_TRITON_38 = Version(triton.__version__) >= Version("3.8")
 # Qwen3.8-Flash-Next indexer: 4 index heads of 128, top-512 compressed blocks of 4 tokens,
 # 16 compressed rows per KV page; decode queries arrive padded to 16 heads on gfx950.
 _HEADS, _DIM, _PAGE, _TOPK, _RATIO, _PADDED_HEADS = 4, 128, 16, 512, 4, 16
@@ -86,7 +89,7 @@ def _select(enabled, inputs, rows_per_request):
         )
 
 
-@unittest.skipUnless(_ON_GFX950, "gfx950 GPU required")
+@unittest.skipUnless(_ON_GFX950 and _HAS_TRITON_38, "gfx950 and Triton 3.8 required")
 class TestQSAIndexerGfx950(CustomTestCase):
     def tearDown(self):
         qsa_indexer._gfx950_indexer_enabled.cache_clear()

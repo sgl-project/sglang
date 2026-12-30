@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
@@ -54,11 +55,16 @@ _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 @functools.lru_cache(maxsize=1)
 def _gfx950_indexer_enabled() -> bool:
-    return (
+    if not (
         envs.SGLANG_ROCM_GFX950_QSA_INDEXER.get()
         and torch.version.hip is not None
         and is_gfx95_supported()
-    )
+    ):
+        return False
+    import triton
+
+    # The top-k's shared-memory histogram has no AMD lowering before Triton 3.8.
+    return Version(triton.__version__) >= Version("3.8")
 
 
 def _use_gfx950_indexer(
