@@ -518,26 +518,26 @@ Sol D4 and D2 keep the first four or two steps dense. S6 and S7 joint skip the m
 Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](https://huggingface.co/mesmertech/MAGI-2-NVFP4). In the [command builder](#1-quick-start), choose **Text** and **5s**. Start with **FA + expert prefetch** and **Cache-DiT Off**. For faster generation on one PRO 6000, [install Sol](#try-sol-on-nvidia-gpus) and select **Sol + expert prefetch** with **S6 joint**.
 
 <table>
-  <thead><tr><th>GPU</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Peak host RAM (GiB)</th></tr></thead>
+  <thead><tr><th>GPU</th><th>Weights</th><th>Attention</th><th>Cache-DiT</th><th>Time for 5s at 720p</th><th>Peak VRAM (GiB)</th><th>Tested host RAM limit (GiB)</th></tr></thead>
   <tbody>
-    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>27.75</td><td>12.14 PSS</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>29.27</td><td>17.90 PSS</td></tr>
-    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>12m 11s</td><td>29.90</td><td>45.08 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 29s</td><td>68.22</td><td>50.96 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D4</td><td>S6 joint</td><td>13m 36s</td><td>90.69</td><td>90.82 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>8m 11s</td><td>90.51</td><td>49.98 PSS</td></tr>
-    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>FA</td><td>Off</td><td>30m 10s</td><td>60.68</td><td>300.27 RSS</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>27.75</td><td>32</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>FA</td><td>Off</td><td>32m 30s</td><td>29.27</td><td>16</td></tr>
+    <tr><td>RTX 5090 (32 GiB)</td><td>NVFP4 W4A4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>12m 11s</td><td>29.90</td><td>42</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>FA</td><td>Off</td><td>21m 29s</td><td>68.22</td><td>32 (warm cache)</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D4</td><td>S6 joint</td><td>13m 36s</td><td>90.69</td><td>—</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>INT4 + prefetch</td><td>Sol D2</td><td>S7 joint (experimental)</td><td>8m 11s</td><td>90.51</td><td>—</td></tr>
+    <tr><td>RTX PRO 6000 (96 GiB)</td><td>NVFP4 W4A4</td><td>FA</td><td>Off</td><td>30m 10s</td><td>60.68</td><td>—</td></tr>
   </tbody>
 </table>
 
-VRAM uses NVML. Host RAM shows peak process memory. PSS apportions shared pages and RSS counts them in full. Both include file mappings, so these peaks do not establish minimum system RAM.
+**GPTQ INT4 + FA** completed all 16 steps on both GPUs under a **32 GiB cgroup limit** with swap disabled. The limits apply to the job. A PC with 32 GB of physical RAM remains untested. **—** means no low-memory test.
 
-**GPTQ INT4 with FA.** Both GPUs completed all 16 steps with a 32 GiB cgroup memory limit and swap disabled. Neither test used a PC with 32 GB of physical RAM.
+<Accordion title="Host memory measurements and file caching">
+VRAM uses NVML. Peak process memory includes mapped files. PSS apportions shared pages and RSS counts them in full. PSS can exceed the cgroup limit when another cgroup already accounts for cached pages.
 
-- **RTX 5090** read 4.27 TiB from local NVMe on a 64 GB host (59.2 GiB visible to Linux). The cgroup peaked at 12.77 GiB.
-- **RTX PRO 6000** ran on a 499 GiB host with 271 GiB of weights already cached. The cgroup peaked at 7.41 GiB. PSS includes mapped pages charged to other cgroups.
-
-The RTX 5090 NVFP4 runs used the same 64 GB host with cgroup limits of 16 GiB for FA and 42 GiB for S7.
+- **RTX 5090** used a 64 GB host (59.2 GiB visible to Linux). INT4 + FA read 4.27 TiB from local NVMe and peaked at 12.77 GiB in the cgroup (12.14 GiB PSS). NVFP4 peaked at 17.90 GiB PSS with FA and 45.08 GiB with Sol D2 + S7.
+- **RTX PRO 6000** ran INT4 + FA on a 499 GiB host with 271 GiB of weights already cached. The cgroup peaked at 7.41 GiB (50.96 GiB PSS, including 44.73 GiB of file mappings). The INT4 Sol runs used a 340 GiB limit and peaked at 90.82 GiB PSS with D4 + S6 and 49.98 GiB with D2 + S7. NVFP4 + FA peaked at 300.27 GiB RSS.
+</Accordion>
 
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
 
