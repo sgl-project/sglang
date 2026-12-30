@@ -1354,7 +1354,7 @@ def get_device(device_id: Optional[int] = None) -> str:
         return "mps:{}".format(device_id)
 
     try:
-        return current_platform.get_device(device_id)
+        return str(current_platform.get_device(device_id))
     except Exception:
         raise RuntimeError(
             "No accelerator (CUDA, XPU, HPU, NPU, MUSA, MPS, MLU) or platform plugin is available."
