@@ -310,31 +310,44 @@ For dialogue or multiple references, generate a Reference clip with the same pro
 
 ### Try SSA2 on CUDA
 
-For text-to-video generation with `--quality high`, keep FlashAttention as the
-dense backend. Add these options to the BF16 recipe.
+[SSA2](https://github.com/sgl-project/sglang/pull/61263) speeds up BF16
+text-to-video generation by computing attention on selected video blocks
+and estimating the contribution of the rest. It extends
+[Subblock Sparse Attention](https://github.com/sgl-project/sglang/pull/34148).
+
+**Start with 80% sparsity for speed.** In the
+[ten-prompt MAGI-2 benchmark](https://github.com/sgl-project/sglang/pull/62700#end-to-end-video-generation-against-dense),
+SSA2 delivered **1.45× to 2.24× end-to-end speedup** over dense
+FlashAttention across four eight-GPU nodes (SM90, SM100, SM103 and SM120).
+On each node, SSA2 at 80% was faster than Sol at `tau=1.0` and produced
+video closer to Dense by mean PSNR, SSIM and LPIPS.
+
+**Use 75% sparsity for closer agreement with Dense.** On SM120, lowering
+sparsity from 80% to 75% raised PSNR from 26.28 to 27.42 dB and SSIM from
+0.904 to 0.919, and reduced LPIPS from 0.124 to 0.102. Speedup changed
+from 2.24× to 2.16×. These results measure similarity to the dense output.
+The linked benchmark uses an earlier implementation with different BF16
+rounding for attention sinks.
+
+Add these flags to the BF16 recipe with `--quality high`.
 
 ```bash
 --attention-backend fa \
 --attention-backend-config '{"ssa2":true}'
 ```
 
-[SSA2](https://github.com/sgl-project/sglang/pull/61263) extends
-[Subblock Sparse Attention](https://github.com/sgl-project/sglang/pull/34148).
-By default, SSA2 keeps the first two steps dense and targets 80% sparsity
-on later steps. Set `dense_steps` and `sparsity` in `--attention-backend-config`
-to override these defaults. Each query head selects video blocks and
-estimates the contribution of omitted blocks.
-All frames participate. Only the incomplete final block of video tokens
-stays dense alongside audio and text. For the default 10-second clip, this
-leaves 48 video tokens in the dense suffix. Each learned sink contributes
-once to the normalization.
+SSA2 keeps the first two steps dense by default. To change the tradeoff,
+set `--attention-backend-config '{"ssa2":true,"sparsity":0.75,"dense_steps":2}'`.
+The benchmark used 10-second, 1280 × 720 clips at 25 fps, 16 steps, seed 42
+and Cache-DiT off. Both sparse methods used the same two dense steps.
 
-Use SM90, SM100, SM103 or SM120. SSA2 runs eagerly and requires a BF16
-video prefix with at least 16 spatial tokens per frame and a multiple of
-16 tokens per frame. Unsupported shapes use dense attention. Reference
-conditioning, rollout, `exact` and `lossless` keep the dense path.
-Leave Cache-DiT off when measuring the effect of attention alone. For a
-Sol comparison, use the same prompt, seed, quality and dense step count.
+SSA2 runs eagerly on the four CUDA architectures above. For the benchmark
+shape, all 63 latent frames participate. The last 48 video tokens form an
+incomplete block and stay dense with audio and text. For custom shapes,
+the latent height times width must be divisible by 16 and each query block
+must select at least 12 complete 64-token blocks and omit at least one.
+Ineligible shapes fall back to dense attention. Reference inputs, first-frame
+conditioning, rollout, `exact` and `lossless` also use dense attention.
 
 <a id="try-sol-on-four-nvidia-gpus" />
 
