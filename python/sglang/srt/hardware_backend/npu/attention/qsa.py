@@ -52,10 +52,21 @@ _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
 
 
-_HAS_FUSED_E4M3 = "output_dtype" in signature(qsa_rmsnorm_mrope).parameters
+_NORM_PARAMS = signature(qsa_rmsnorm_mrope).parameters
+_HAS_FUSED_E4M3 = "output_dtype" in _NORM_PARAMS
+_HAS_CACHE_STORE = _HAS_FUSED_E4M3 and {"cache", "cache_slots"} <= _NORM_PARAMS.keys()
 
 
-def try_fused_norm_rope(tensor, rope_positions, norm, rotary, *, output_dtype=None):
+def try_fused_norm_rope(
+    tensor,
+    rope_positions,
+    norm,
+    rotary,
+    *,
+    output_dtype=None,
+    cache=None,
+    cache_slots=None,
+):
     """Normalize and rotate indexer Q or K in one call, or return None to fall back."""
     if not (
         # The fused rotation uses NeoX pairs and interleaves axes for image positions.
@@ -78,6 +89,8 @@ def try_fused_norm_rope(tensor, rope_positions, norm, rotary, *, output_dtype=No
     options = {}
     if _HAS_FUSED_E4M3 and output_dtype == torch.float8_e4m3fn:
         options["output_dtype"] = output_dtype
+        if cache is not None:
+            options.update(cache=cache, cache_slots=cache_slots)
     return qsa_rmsnorm_mrope(
         tensor,
         norm.weight,
@@ -598,6 +611,31 @@ def cast_indexer_input(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         limit = torch.finfo(dtype).max
         x = x.clamp(-limit, limit)
     return x.to(dtype)
+
+
+def try_store_compressed_keys(cache, slots, pooled, positions, norm, rotary):
+    """Write the rotated E4M3 key to its final slot without staging a dense tensor."""
+    if not (
+        _HAS_CACHE_STORE
+        and cache.dtype == torch.float8_e4m3fn
+        and cache.is_contiguous()
+        and pooled.size(1) == 1
+        and slots.numel() == pooled.size(0)
+        and slots.is_contiguous()
+    ):
+        return False
+    return (
+        try_fused_norm_rope(
+            pooled,
+            positions,
+            norm,
+            rotary,
+            output_dtype=cache.dtype,
+            cache=cache,
+            cache_slots=slots.view(-1),
+        )
+        is not None
+    )
 
 
 def store_compressed_keys(cache, slots, keys):

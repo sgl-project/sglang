@@ -312,15 +312,26 @@ class QSAIndexer(MultiPlatformOp):
 
             from sglang.srt.hardware_backend.npu.attention.qsa import (
                 store_compressed_keys,
+                try_store_compressed_keys,
             )
 
             # [NPU QSA block path] Pool each group and cache one key per block.
             pooled, first = qsa_compress_group_slots(
                 source_keys, source_rope, group_locs
             )
+            positions = self._rope_from_matrix(first)
+            if try_store_compressed_keys(
+                compressed_buffer,
+                write_locs,
+                pooled,
+                positions,
+                self.k_layernorm,
+                self.rotary_emb,
+            ):
+                return
             k = self.normalize_compressed_keys(
                 pooled,
-                self._rope_from_matrix(first),
+                positions,
                 output_dtype=compressed_buffer.dtype,
             )
             store_compressed_keys(compressed_buffer, write_locs, k)
