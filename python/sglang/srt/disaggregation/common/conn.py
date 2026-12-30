@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.base.conn import (
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
+    DecodeHandshake,
     DeferredBootstrap,
 )
 from sglang.srt.disaggregation.common.header import (
@@ -1404,6 +1405,12 @@ class CommonKVManager(BaseKVManager):
             return None
         if status != KVPoll.Failed:
             if current != KVPoll.Failed:
+                if (
+                    status == KVPoll.WaitingForInput
+                    and current == KVPoll.Bootstrapping
+                    and self.deferred_bootstrap is not None
+                ):
+                    self.deferred_bootstrap.mark_destination(bootstrap_room)
                 # Failed is terminal and sorts lowest, so max() must not see it.
                 new_status = max(current, status)
                 # Stamp before publishing Success. A chunk still staging
@@ -2405,9 +2412,9 @@ class CommonKVManager(BaseKVManager):
             required_dst_info_num = 1
             required_prefill_response_num = 1
             target_tp_ranks = [target_tp_rank]
-            if info.enable_dsa_cache_layer_split:
-                # Cache layer split: every decode rank needs all prefill CP ranks'
-                # layers.
+            if info.enable_dsa_cache_layer_split and info.enable_cp_tp_group_sharing:
+                # Prefill CP ranks register as TP ranks, and every decode rank
+                # pulls from all of them.
                 required_dst_info_num = self.attn_tp_size
         elif self.attn_tp_size > info.attn_tp_size:
             if not self.is_mla_backend and not self.is_hybrid_mla_backend:
@@ -3290,6 +3297,11 @@ class CommonKVSender(BaseKVSender):
                 self.kv_mgr.deferred_bootstrap.complete(self.bootstrap_room, self),
             )
 
+    def decode_handshake(self) -> Optional[DecodeHandshake]:
+        if self.kv_mgr.deferred_bootstrap is None:
+            return None
+        return self.kv_mgr.deferred_bootstrap.handshake(self.bootstrap_room, self)
+
     def pop_decode_prefix_len(self) -> int:
         decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
             self.bootstrap_room, 0
@@ -3680,6 +3692,8 @@ class CommonKVReceiver(BaseKVReceiver):
     _socket_cache = {}
     _socket_locks = {}
     _global_lock = threading.Lock()
+    _send_cancelled: bool = False
+    bootstrap_infos: Optional[List[dict]] = None
 
     def __init__(
         self,
@@ -3699,6 +3713,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self.init_time: Optional[float] = None
         self._prefill_wait_start: Optional[float] = None
         self.abort_notified: bool = False
+        self._send_cancelled: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
         self._owns_bootstrap_room = not (
@@ -3738,6 +3753,9 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         elif self.kv_mgr.defer_decode_allocation and info.attn_cp_size != 1:
             reason = f"{policy} requires peer attention CP1"
+        elif policy == "just_in_time" and info.attn_tp_size != 1:
+            # Each prefill attention TP rank would pace readiness on its own.
+            reason = "just_in_time requires peer attention TP1"
         elif (
             self.kv_mgr.defer_decode_allocation
             and info.required_prefill_response_num
@@ -3837,7 +3855,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 return KVPoll.Failed
         elif status == KVPoll.WaitingForInput:
             # Observe readiness before evaluating the old compute deadline.
-            # send_metadata starts the transfer timeout using this same clock.
+            # Publishing metadata restarts the timeout for the transfer itself.
             if self._prefill_wait_start is not None:
                 self._prefill_wait_start = None
                 self.init_time = time.time()
@@ -4122,6 +4140,20 @@ class CommonKVReceiver(BaseKVReceiver):
                 return False
         return True
 
+    def _is_send_cancelled(self) -> bool:
+        return (
+            self._send_cancelled
+            or self.conclude_state == KVPoll.Failed
+            or not self._owns_bootstrap_room
+        )
+
+    def _record_async_failure(self, reason: str) -> None:
+        with self._lifecycle_lock:
+            if self._owns_bootstrap_room and not self._send_cancelled:
+                self.kv_mgr.record_failure(self.bootstrap_room, reason)
+                self.conclude_state = KVPoll.Failed
+                self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+
     def _send_bootstrap_message(
         self,
         *,
@@ -4132,14 +4164,15 @@ class CommonKVReceiver(BaseKVReceiver):
         try:
             sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
             with lock:
+                if operation == "send_metadata" and self._is_send_cancelled():
+                    return False
                 sock.send_multipart(message)
         except zmq.ZMQError:
-            self.kv_mgr.record_failure(
-                self.bootstrap_room,
-                f"{operation} to prefill {bootstrap_info.get('rank_ip')}:{bootstrap_info.get('rank_port')} failed",
+            if operation == "send_metadata":
+                self.invalidate_cached_bootstrap_infos()
+            self._record_async_failure(
+                f"{operation} to prefill {bootstrap_info.get('rank_ip')}:{bootstrap_info.get('rank_port')} failed"
             )
-            self.conclude_state = KVPoll.Failed
-            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
             return False
         return True
 
@@ -4151,7 +4184,11 @@ class CommonKVReceiver(BaseKVReceiver):
         decode_prefix_len: Optional[int] = None,
         destination: KVTransferDestination = KVTransferDestination.DEVICE,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        *,
+        timeout_started: bool = False,
     ):
+        if self._is_send_cancelled():
+            return
         if self.bootstrap_infos is None:
             self.kv_mgr.record_failure(
                 self.bootstrap_room,
@@ -4180,6 +4217,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         for bootstrap_info in self.bootstrap_infos:
+            if self._is_send_cancelled():
+                return
             message = self.kv_mgr.build_transfer_frames(
                 version=self.wire_version,
                 bootstrap_room=self.bootstrap_room,
@@ -4196,10 +4235,10 @@ class CommonKVReceiver(BaseKVReceiver):
                 message=message,
                 operation="send_metadata",
             ):
-                self.invalidate_cached_bootstrap_infos()
                 return
 
-        self.init_time = time.time()
+        if not timeout_started:
+            self.init_time = time.time()
 
     def _check_waiting_timeout(self) -> Optional[KVPoll]:
         if self.init_time is None:
@@ -4217,17 +4256,13 @@ class CommonKVReceiver(BaseKVReceiver):
             f"in KVPoll.WaitingForInput",
         )
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        self.conclude_state = KVPoll.Failed
         self.invalidate_cached_bootstrap_infos()
-        # The room bootstrapped and sent, then heard nothing: the peer at this
-        # address may no longer speak the version the cached answer negotiated,
-        # which only a fresh /route can tell. The endpoints alone are not
-        # enough, because the version rides along with that answer.
+        # Bootstrapped and sent, then silence: the peer may no longer speak the
+        # version the cached answer negotiated, and the version rides along
+        # with that answer, so the endpoints alone are not enough.
         self.kv_mgr.note_stale_route(self.bootstrap_addr, self.bootstrap_room)
-        if (
-            not self.abort_notified
-            and hasattr(self, "bootstrap_infos")
-            and self.bootstrap_infos is not None
-        ):
+        if not self.abort_notified and self.bootstrap_infos is not None:
             self._send_abort_notification()
             self.abort_notified = True
         return KVPoll.Failed
@@ -4239,11 +4274,12 @@ class CommonKVReceiver(BaseKVReceiver):
     def _clear(self) -> None:
         if not self._owns_bootstrap_room:
             return
+        self._send_cancelled = True
         if (
             self.kv_mgr.defer_decode_allocation
             and self.kv_mgr.request_status.get(self.bootstrap_room) != KVPoll.Success
             and not self.abort_notified
-            and getattr(self, "bootstrap_infos", None) is not None
+            and self.bootstrap_infos is not None
         ):
             # Preserve the recorded root cause; this is cleanup, not a new abort.
             self._send_abort_notification()
@@ -4302,15 +4338,12 @@ class CommonKVReceiver(BaseKVReceiver):
         """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
         Unlike abort(), does not overwrite the recorded root cause -- callable
         for an already-Failed room whose failure decode did not initiate."""
-        if (
-            not self.abort_notified
-            and hasattr(self, "bootstrap_infos")
-            and self.bootstrap_infos is not None
-        ):
+        if not self.abort_notified and self.bootstrap_infos is not None:
             self._send_abort_notification(force_arm=force_arm)
             self.abort_notified = True
 
     def _send_abort_notification(self, *, force_arm: bool = False):
+        self._send_cancelled = True
         # Both abort() and the waiting timeout reach here. Once metadata is
         # published (init_time set) prefill may be writing, so arm the ACK
         # tracker before the ABORT goes out and an immediate ACK can land.

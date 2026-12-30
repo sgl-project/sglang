@@ -340,6 +340,7 @@ def write_execution_report(
     case_results: dict[str, str] | None = None,
     missing_standalone_estimates: list[str] | None = None,
     standalone_measurements: list[dict] | None = None,
+    disabled_cases: dict[str, str] | None = None,
 ) -> str:
     report = {
         "suite": suite,
@@ -351,6 +352,7 @@ def write_execution_report(
         "case_results": case_results or {},
         "missing_standalone_estimates": missing_standalone_estimates or [],
         "standalone_measurements": standalone_measurements or [],
+        "disabled_cases": disabled_cases or {},
     }
 
     report_filename = f"execution_report_{suite}_{partition_id}.json"
@@ -585,11 +587,17 @@ def _run_partition_assignment(
     case_results: dict[str, str] = {}
     missing_standalone_estimates: list[str] = []
     standalone_measurements: list[dict] = []
+    disabled_cases: dict[str, str] = {}
     overall_exit_code = 0
     failure_summary: list[str] = []
 
     if assignment.case_ids:
         case_id_set = set(assignment.case_ids)
+        disabled_cases = {
+            case.id: case.disabled
+            for case in _get_dynamic_suite_cases(args.suite)
+            if case.disabled and case.id in case_id_set
+        }
         total_est_time += sum(
             get_case_est_time(case_id) for case_id in assignment.case_ids
         )
@@ -698,6 +706,7 @@ def _run_partition_assignment(
         case_results=case_results,
         missing_standalone_estimates=missing_standalone_estimates,
         standalone_measurements=standalone_measurements,
+        disabled_cases=disabled_cases,
     )
     if failure_summary:
         print("\n" + "=" * 24 + " Failed cases and reasons " + "=" * 24, flush=True)

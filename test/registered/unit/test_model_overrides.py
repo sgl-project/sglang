@@ -2058,6 +2058,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 return_value=True,
             ),
             patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.has_flashinfer_bi_moe_quant",
+                return_value=True,
+            ),
+            patch(
                 "sglang.srt.batch_invariant_ops.flashinfer_support.flashinfer_bi_moe_bf16_sm_supported",
                 side_effect=lambda sm: sm in (100, 103, 107),
             ),
@@ -2172,14 +2176,17 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
                 self.assertEqual(self._resolved(sm101, "moe_runner_backend"), "triton")
 
-            # Checkpoint-owned quantization (server_args.quantization left None,
-            # e.g. MiMoV2 FP8 or compressed-tensors FP8) is NOT misclassified as
-            # BF16: it keeps its FP8 runner and rejects explicit
-            # flashinfer_batch_invariant.
+            # Under auto, 128x128 block FP8, MXFP8, and ModelOpt NVFP4 resolve to
+            # flashinfer_batch_invariant; static per-tensor FP8 / modelopt_fp8
+            # stay on deterministic Triton; MXFP4 keeps its configured runner;
+            # and all supported modes accept explicit flashinfer_batch_invariant.
             mimo_fp8_extra = {
                 **moe_extra,
                 "hybrid_layer_pattern": [1, 1],
-                "quantization_config": {"quant_method": "fp8"},
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
             }
             mimo_fp8_det = self._construct(
                 "MiMoV2ForCausalLM",
@@ -2189,10 +2196,195 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
             self.assertEqual(
                 self._resolved(mimo_fp8_det, "moe_runner_backend"),
-                "flashinfer_trtllm",
+                "flashinfer_batch_invariant",
             )
+            # Mixed FP8 + MXFP4-expert checkpoint (is_fp4_experts=True) stays on
+            # flashinfer_mxfp4 under auto and rejects explicit BI.
+            mimo_mixed_fp4_extra = {
+                **moe_extra,
+                "hybrid_layer_pattern": [1, 1],
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "store_dtype": "mxfp4",
+                },
+            }
+            mimo_mixed_det = self._construct(
+                "MiMoV2ForCausalLM",
+                "qwen3_moe",
+                config_extra=mimo_mixed_fp4_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(mimo_mixed_det, "moe_runner_backend"),
+                "flashinfer_mxfp4",
+            )
+            with self.assertRaisesRegex(ValueError, "MXFP4-packed routed experts"):
+                self._construct(
+                    "MiMoV2ForCausalLM",
+                    "qwen3_moe",
+                    config_extra=mimo_mixed_fp4_extra,
+                    enable_deterministic_inference=True,
+                    moe_runner_backend="flashinfer_batch_invariant",
+                )
+
+            for quant_name in ("mxfp8", "modelopt_fp4"):
+                q_det = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    quantization=quant_name,
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(
+                    self._resolved(q_det, "moe_runner_backend"),
+                    "flashinfer_batch_invariant",
+                    quant_name,
+                )
+            # 128x128 block FP8 whose TP shard splits 128-wide blocks (e.g.
+            # moe_intermediate_size=1536 at tp_size=8 -> shard=192) stays on
+            # Triton under auto, while 128-aligned tp_size=4 (shard=384) uses BI.
+            blk_fp8_1536 = {
+                **moe_extra,
+                "moe_intermediate_size": 1536,
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+            }
+            tp4_aligned = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=4,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(tp4_aligned, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            tp8_unaligned = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=8,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(tp8_unaligned, "moe_runner_backend"), "triton"
+            )
+            glm4_tp8_unaligned = self._construct(
+                "Glm4MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=blk_fp8_1536,
+                tp_size=8,
+                enable_deterministic_inference=True,
+            )
+            self.assertNotEqual(
+                self._resolved(glm4_tp8_unaligned, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+
+            # Per-tensor static FP8 and modelopt_fp8 resolve auto -> triton, and
+            # accept explicit flashinfer_batch_invariant.
+            pt_fp8_extra = {
+                **moe_extra,
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "activation_scheme": "static",
+                },
+            }
+            pt_fp8_auto = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=pt_fp8_extra,
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(pt_fp8_auto, "moe_runner_backend"), "triton"
+            )
+            modelopt_fp8_auto = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                quantization="modelopt_fp8",
+                enable_deterministic_inference=True,
+            )
+            self.assertEqual(
+                self._resolved(modelopt_fp8_auto, "moe_runner_backend"), "auto"
+            )
+            from sglang.srt.layers.quantization import QUANTIZATION_METHODS
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+
+            with patch.dict(QUANTIZATION_METHODS, {"mxfp4": Mxfp4Config}):
+                for quant_name in ("modelopt_fp8", "mxfp4"):
+                    q_exp = self._construct(
+                        "Qwen3MoeForCausalLM",
+                        "qwen3_moe",
+                        config_extra=moe_extra,
+                        quantization=quant_name,
+                        enable_deterministic_inference=True,
+                        moe_runner_backend="flashinfer_batch_invariant",
+                    )
+                    self.assertEqual(
+                        self._resolved(q_exp, "moe_runner_backend"),
+                        "flashinfer_batch_invariant",
+                        quant_name,
+                    )
+            # Fused compressed-tensors mxfp4-pack-quantized (e.g. Kimi-K3) delegates
+            # to Mxfp4MoEMethod, so explicit flashinfer_batch_invariant is accepted.
+            ct_mxfp4_extra = {
+                **moe_extra,
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "format": "mxfp4-pack-quantized",
+                    "config_groups": {
+                        "group_0": {
+                            "format": "mxfp4-pack-quantized",
+                            "targets": ["Linear"],
+                            "weights": {"num_bits": 4, "type": "float"},
+                        }
+                    },
+                },
+            }
+            ct_mxfp4_exp = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=ct_mxfp4_extra,
+                enable_deterministic_inference=True,
+                moe_runner_backend="flashinfer_batch_invariant",
+            )
+            self.assertEqual(
+                self._resolved(ct_mxfp4_exp, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            fp8_fp16 = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                dtype="float16",
+                quantization="mxfp8",
+                enable_deterministic_inference=True,
+            )
+            self.assertNotEqual(
+                self._resolved(fp8_fp16, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+            with patch(
+                "sglang.srt.batch_invariant_ops.flashinfer_support.has_flashinfer_bi_moe_quant",
+                return_value=False,
+            ):
+                mxfp8_077 = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    quantization="mxfp8",
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(
+                    self._resolved(mxfp8_077, "moe_runner_backend"), "flashinfer_trtllm"
+                )
             ct_fp8_extra = {**moe_extra, "quantization_config": self._FP8_QUANT}
-            with self.assertRaisesRegex(ValueError, "unquantized bfloat16 MoE only"):
+            with self.assertRaisesRegex(ValueError, "supports quantization in"):
                 self._construct(
                     "Qwen3MoeForCausalLM",
                     "qwen3_moe",
@@ -2251,9 +2443,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 (
                     {
                         "enable_deterministic_inference": True,
-                        "quantization": "fp8",
+                        "quantization": "awq",
                     },
-                    "unquantized bfloat16 MoE only",
+                    "supports quantization in",
                 ),
                 (
                     {

@@ -26,6 +26,7 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
+from sglang.srt.disaggregation.decode import _AsyncMetadataSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
@@ -672,6 +673,48 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "nixl":
                     self.assertEqual(info.state_data_lens, [[512]])
 
+    def test_async_metadata_delivery_and_failure(self):
+        """The sender delivers real transfer frames and isolates a failed room."""
+        ok, sent = self._make_receiver("mooncake")
+        cancelled, cancelled_frames = self._make_receiver("mooncake")
+        failed, _ = self._make_receiver("mooncake")
+        after, after_frames = self._make_receiver("mooncake")
+        failed.kv_mgr.failure_lock = threading.Lock()
+        failed.kv_mgr.failure_records = {}
+        ok.init_time = 1.0
+        cancelled._send_cancelled = True
+
+        def fail_send(_frames):
+            raise RuntimeError("socket send failed")
+
+        failed._connect_to_bootstrap_server = lambda _: (
+            SimpleNamespace(send_multipart=fail_send),
+            threading.Lock(),
+        )
+        args = (np.array([2, 4], dtype=np.int32),)
+        kwargs = {"aux_index": 9}
+        sender = _AsyncMetadataSender()
+        try:
+            for receiver in (failed, cancelled, ok):
+                sender.submit(receiver, args, kwargs)
+        finally:
+            sender.close()
+        self.assertGreater(ok.init_time, 1.0)
+        self.assertIsNone(ok.conclude_state)
+        self.assertEqual(cancelled_frames, [])
+        self.assertIsNone(cancelled.init_time)
+        self.assertEqual(failed.conclude_state, KVPoll.Failed)
+        self.assertIn(
+            "socket send failed", failed.kv_mgr.failure_records[failed.bootstrap_room]
+        )
+        sender.submit(after, args, kwargs)
+        self.assertIsNotNone(after.init_time)
+        for frames_by_port in (sent, after_frames):
+            self.assertEqual([port for port, _ in frames_by_port], [6000, 6001, 6002])
+            transfer = mooncake_legacy.parse_transfer(frames_by_port[0][1])
+            self.assertEqual(transfer.dst_kv_indices.tolist(), [2, 4])
+            self.assertEqual(transfer.dst_aux_index, 9)
+
     def test_metadata_wire_is_preserved_for_all_peers(self):
         for backend in self.backends:
             for states in (None, [], [[3, 5]]):
@@ -731,6 +774,33 @@ class TestReceiverControlMessages(CustomTestCase):
                                 ]
                             )
                         self.assertEqual(frames, expected)
+
+    def test_metadata_publish_restarts_waiting_timeout(self):
+        receiver, _ = self._make_receiver("mooncake")
+        receiver.kv_mgr.waiting_timeout = 5
+        receiver.init_time = 1.0
+        with patch("sglang.srt.disaggregation.common.conn.time.time", return_value=5.0):
+            receiver.send_metadata(np.array([2], dtype=np.int32), aux_index=9)
+        with patch("sglang.srt.disaggregation.common.conn.time.time", return_value=8.0):
+            self.assertIsNone(receiver._check_waiting_timeout())
+
+    def test_cancelled_metadata_send_preserves_cached_bootstrap_infos(self):
+        receiver, _ = self._make_receiver("mooncake")
+        key = "prefill:8998_0_0_0"
+        receiver.kv_mgr.connection_lock = threading.Lock()
+        receiver.kv_mgr.connection_pool = {key: receiver.bootstrap_infos}
+        receiver._connection_pool_entries = dict(receiver.kv_mgr.connection_pool)
+        sock = Mock()
+
+        def connect(_):
+            receiver.conclude_state = KVPoll.Failed
+            return sock, threading.Lock()
+
+        receiver._connect_to_bootstrap_server = connect
+        receiver.send_metadata(np.array([2], dtype=np.int32), aux_index=9)
+
+        sock.send_multipart.assert_not_called()
+        self.assertIs(receiver.kv_mgr.connection_pool[key], receiver.bootstrap_infos)
 
     def test_failed_metadata_send_drops_cached_bootstrap_infos(self):
         """A failed metadata send must make the next request refetch prefill
