@@ -2475,10 +2475,14 @@ class TestShardedHostLeafEviction(_TreeCoreBackendCase):
                 tree._demote(leaf, {ComponentType.FULL: 0})
                 self.assertTrue(core.is_full_device_evicted(leaf))
                 self.assertTrue(core.is_backuped(leaf))
+                match_params = MatchPrefixParams(key=RadixKey(array("q", tokens)))
+                self.assertEqual(
+                    tree.match_prefix(match_params).host_hit_length, N * PS
+                )
 
                 step = core.drive_host_eviction(ComponentType.FULL, PS)
                 self.assertEqual(step.tracker.get(ComponentType.FULL, 0), N * PS)
-                self.assertEqual(_match_len(tree, tokens), 0)
+                self.assertEqual(tree.match_prefix(match_params).host_hit_length, 0)
                 for freed in step.host_frees.pop(ComponentType.FULL, []):
                     host_pool.free(freed)
 

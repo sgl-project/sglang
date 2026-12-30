@@ -259,12 +259,16 @@ class FullComponent(TreeComponent):
             heapq.heapify(self._host_eviction_heap)
         heap = self._host_eviction_heap
         ct = self.component_type
+        persist_heap = (
+            self.is_evict_device_ongoing
+            and not self.tree_core.enable_session_radix_cache
+        )
         try:
             while tracker[ct] < num_tokens and heap:
                 _, x = heapq.heappop(heap)
                 if x not in self.tree_core.evictable_host_leaves:
                     continue
-                self.tree_core._evict_host_leaf(
+                trimmed = self.tree_core._evict_host_leaf(
                     x,
                     tracker,
                     device_frees,
@@ -272,11 +276,10 @@ class FullComponent(TreeComponent):
                     cache_actions=cache_actions,
                     max_tokens=num_tokens - tracker[ct],
                 )
+                if trimmed and persist_heap:
+                    self.on_host_leaf_added(x)
         finally:
-            if not (
-                self.is_evict_device_ongoing
-                and not self.tree_core.enable_session_radix_cache
-            ):
+            if not persist_heap:
                 self._host_eviction_heap = None
 
     def supports_host_tail_trim(self) -> bool:

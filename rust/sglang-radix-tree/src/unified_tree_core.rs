@@ -3497,6 +3497,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Evict a host leaf, trimming only the page-aligned tail when `max_tokens` allows.
+    /// Returns `true` when the leaf is trimmed in place.
     pub(crate) fn evict_host_leaf_up_to_(
         &mut self,
         node_id: NodeIdx_,
@@ -3505,7 +3506,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
-    ) {
+    ) -> bool {
         assert!(
             self.is_evictable_host_leaf_(self.arena.node(node_id)),
             "node {node_id} is not an H-leaf"
@@ -3513,13 +3514,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if let Some(remaining) = max_tokens
             && self.try_trim_host_leaf_tail_(node_id, remaining, tracker, host_frees)
         {
-            if let Some(heap) = self.full_evict_host_heap.as_mut() {
-                let key = self
-                    .eviction_strategy
-                    .get_priority(self.arena.node(node_id));
-                heap.push(Reverse((key, node_id)));
-            }
-            return;
+            return true;
         }
         self.record_remove_event_(node_id, StorageMedium::Cpu);
         for i in 0..self.components.len() {
@@ -3545,6 +3540,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             host_frees,
             cache_actions,
         );
+        false
     }
 
     fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {

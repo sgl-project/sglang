@@ -2442,15 +2442,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cache_actions: list[CacheAction | ComponentAction],
         *,
         max_tokens: Optional[int] = None,
-    ) -> None:
-        """Evict a host leaf, trimming only the page-aligned tail when ``max_tokens`` allows."""
+    ) -> bool:
+        """Evict a host leaf, trimming only the page-aligned tail when ``max_tokens`` allows.
+        Returns ``True`` when the leaf is trimmed in place."""
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
 
         if max_tokens is not None and self._try_trim_host_leaf_tail(
             node, max_tokens, tracker, host_frees
         ):
-            self.components_by_type[BASE_COMPONENT_TYPE].on_host_leaf_added(node)
-            return
+            return True
 
         self.kv_events.record_remove(node, medium=StorageMedium.CPU)
         for comp in self.components:
@@ -2469,6 +2469,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._iteratively_delete_tombstone_leaf(
             node, tracker, device_frees, host_frees, cache_actions=cache_actions
         )
+        return False
 
     def _can_trim_host_leaf_tail(self, node: UnifiedTreeNode) -> bool:
         return (
