@@ -310,9 +310,9 @@ For dialogue or multiple references, generate a Reference clip with the same pro
 
 ### Try SSA2 on CUDA
 
-[SSA2](https://github.com/sgl-project/sglang/pull/61263) speeds up BF16
-text-to-video generation by computing attention on selected video blocks
-and estimating the contribution of the rest. It extends
+[SSA2](https://github.com/sgl-project/sglang/pull/61263) speeds up text-to-video
+generation by computing attention on selected video blocks and estimating
+the contribution of the rest. It extends
 [Subblock Sparse Attention](https://github.com/sgl-project/sglang/pull/34148).
 
 **Start with 80% sparsity for speed.** In the
@@ -329,7 +329,7 @@ from 2.24× to 2.16×. These results measure similarity to the dense output.
 The linked benchmark uses an earlier implementation with different BF16
 rounding for attention sinks.
 
-Add these flags to the BF16 recipe with `--quality high`.
+Use `--quality high` with the following flags.
 
 ```bash
 --attention-backend fa \
@@ -341,14 +341,8 @@ set `--attention-backend-config '{"ssa2":true,"sparsity":0.75,"dense_steps":2}'`
 The benchmark used 10-second, 1280 × 720 clips at 25 fps, 16 steps, seed 42
 and Cache-DiT off. Both sparse methods used the same two dense steps.
 
-SSA2 runs eagerly on the four CUDA architectures above. For the benchmark
-shape, all 63 latent frames participate. The last 48 video tokens form an
-incomplete block and stay dense with audio and text. F sampling uses the original
-token offset, so frame boundaries can fall inside a group of 16. Each
-query block must select at least 12 complete 64-token blocks and omit at
-least one.
-Ineligible shapes fall back to dense attention. Reference inputs, first-frame
-conditioning, rollout, `exact` and `lossless` also use dense attention.
+Reference inputs, first-frame conditioning, rollout, `exact` and `lossless`
+use dense attention.
 
 <a id="try-sol-on-four-nvidia-gpus" />
 
