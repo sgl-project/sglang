@@ -2,9 +2,25 @@ import torch
 from sglang_simulator.hook import BaseHook
 from sglang_simulator.simulation.manager import Envs, StateManager
 from sglang_simulator.simulation.sglang.cache_controller import (
+    _intra_stage_hits_sync_groups,
     _record_req_storage_stat,
     resolve_multi_rank_prefetch_tokens,
 )
+
+
+def _min_reduce_storage_votes(cache, controller, votes: torch.Tensor) -> None:
+    groups = getattr(controller, "prefetch_completion_sync_groups", None)
+    ctrl_reduce = getattr(controller, "_all_reduce", None)
+    if groups and callable(ctrl_reduce):
+        if (
+            getattr(cache, "pp_size", 1) > 1
+            and getattr(cache, "host_memory_mode", "cache") == "buffer_only"
+        ):
+            groups = _intra_stage_hits_sync_groups(controller)
+        if groups:
+            ctrl_reduce(votes, torch.distributed.ReduceOp.MIN, list(groups))
+        return
+    cache._all_reduce_storage_drain(votes)
 
 
 class C_UnifiedRadixCacheHook(BaseHook):
@@ -75,7 +91,7 @@ class C_UnifiedRadixCacheHook(BaseHook):
                             dtype=torch.int64,
                             device="cpu",
                         )
-                        self._all_reduce_storage_drain(votes)
+                        _min_reduce_storage_votes(self, controller, votes)
                         for op, agreed in zip(ops, votes.tolist()):
                             agreed_tokens = (
                                 min(int(op.storage_hit_count), int(agreed))
@@ -83,10 +99,17 @@ class C_UnifiedRadixCacheHook(BaseHook):
                                 * self.page_size
                             )
                             if agreed_tokens < op.storage_hit_count:
+                                agreed_pages = agreed_tokens // self.page_size
                                 op.storage_hit_count = agreed_tokens
-                                op.hash_value = op.hash_value[
-                                    : agreed_tokens // self.page_size
-                                ]
+                                op.hash_value = op.hash_value[:agreed_pages]
+                                query_hits = getattr(op, "query_pool_hit_pages", None)
+                                if query_hits:
+                                    for pool_key, pages in list(query_hits.items()):
+                                        if pages > agreed_pages:
+                                            query_hits[pool_key] = agreed_pages
+                                _record_req_storage_stat(
+                                    op, "recv_storage_hit_len", agreed_tokens
+                                )
                 return original_drain_queues(self, n_storage_hit, *args, **kwargs)
 
             target._drain_storage_control_queues_impl = (
@@ -100,7 +123,7 @@ class C_UnifiedRadixCacheHook(BaseHook):
                 local_tokens = resolve_multi_rank_prefetch_tokens(controller, operation)
                 if local_tokens is not None:
                     vote = torch.tensor([local_tokens], dtype=torch.int64, device="cpu")
-                    self._all_reduce_storage_drain(vote)
+                    _min_reduce_storage_votes(self, controller, vote)
                     agreed_tokens = min(local_tokens, int(vote[0].item()))
                     operation.completed_tokens = agreed_tokens
                     full_kv_tokens = len(operation.hash_value) * self.page_size

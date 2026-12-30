@@ -857,6 +857,18 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     assert sidecar_op.pool_transfers_done is True
     assert sidecar_op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 2}
 
+    partial_sidecar_op = SimpleNamespace(
+        completed_tokens=16,
+        hash_value=["h0", "h1"],
+        sidecar_hash_values=None,
+        sidecar_hit_pages=0,
+        pool_transfers=[swa_transfer],
+        pool_storage_result=PoolTransferResult.empty(),
+        pool_transfers_done=False,
+    )
+    assert _complete_sidecar_prefetch(ctrl, partial_sidecar_op) is None
+    assert partial_sidecar_op.pool_transfers_done is False
+
     sidecar = [PoolTransfer(name=PoolName.SWA, host_indices=torch.arange(16))]
     chunk_op = SimpleNamespace(
         request_id="r_chunk",
@@ -986,9 +998,13 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda g: rank_map[g])
     ctrl.pp_group = pp_pg
     ctrl.prefetch_hits_sync_groups = [tp_pg, pp_pg]
-    assert _intra_stage_hits_sync_groups(ctrl) == [tp_pg]
+    intra_groups = _intra_stage_hits_sync_groups(ctrl)
+    assert intra_groups == [tp_pg]
+    assert _intra_stage_hits_sync_groups(ctrl) is intra_groups
     ctrl.pp_group = None
     ctrl.prefetch_hits_sync_groups = []
+    empty_groups = _intra_stage_hits_sync_groups(ctrl)
+    assert empty_groups == [] and _intra_stage_hits_sync_groups(ctrl) is empty_groups
 
     # OFFLINE UnifiedRadixCache prefetch timeout uses virtual global clock rather
     # than wall-clock PollTimer, while BLOCKING retains native wall-clock timing.
@@ -1071,11 +1087,53 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     assert pp_cache_op.pool_transfers_done is False
     ctrl.ack_prefetch_queue.get_nowait()
 
-    hit_op = SimpleNamespace(storage_hit_count=32, hash_value=["h0", "h1"])
-    ctrl.prefetch_hit_queue.put(hit_op)
-    assert ucache._drain_storage_control_queues_impl(n_storage_hit=1) == 1
-    assert hit_op.storage_hit_count == 16 and hit_op.hash_value == ["h0"]
-    ctrl.prefetch_hit_queue.get_nowait()
+    hit_op = SimpleNamespace(
+        request_id="r_pp_asym",
+        storage_hit_count=32,
+        hash_value=["h0", "h1"],
+        query_pool_hit_pages={PoolName.KV: 2, PoolName.SWA: 2},
+    )
+    # Two-way controller._all_reduce across prefetch_completion_sync_groups clamps
+    # PP0's hit count, query_pool_hit_pages, and recv_storage_hit_len when PP1 misses.
+    ctrl._all_reduce = lambda tensor, _op, _groups: tensor.fill_(0)
+    try:
+        ctrl.prefetch_hit_queue.put(hit_op)
+        assert ucache._drain_storage_control_queues_impl(n_storage_hit=1) == 1
+        assert hit_op.storage_hit_count == 0 and hit_op.hash_value == []
+        assert hit_op.query_pool_hit_pages == {PoolName.KV: 0, PoolName.SWA: 0}
+        assert (
+            request_stats_manager.get_req_stats("r_pp_asym").recv_storage_hit_len == 0
+        )
+        ctrl.prefetch_hit_queue.get_nowait()
+    finally:
+        del ctrl._all_reduce
+
+    # assume_stored=True verifies L3 presence on transfer and fails soft on L3 clear.
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: True)
+    ctrl.ack_prefetch_queue = None
+    ctrl.prefetch_completion_sync_groups = []
+    ctrl.storage_backend.batch_exists = lambda keys: 1
+    assumed_op = SimpleNamespace(
+        request_id="r_assumed",
+        _terminated_flag=False,
+        assume_stored=True,
+        completed_tokens=0,
+        host_indices=torch.arange(32),
+        hash_value=["h0", "h1"],
+        pool_transfers=sidecar,
+        pool_transfers_done=False,
+    )
+    assumed_op.mark_terminate = lambda: setattr(assumed_op, "_terminated_flag", True)
+    StateManager.set_global_clock(20.0)
+    ctrl.prefetch_buffer.put(assumed_op)
+    ctrl.handle_prefetch_operation()
+    StateManager.set_global_clock(22.0)
+    ctrl.handle_prefetch_operation()
+    assert assumed_op.completed_tokens == 16
+    assert assumed_op.pool_transfers_done is False
+    assert released[-1][0].tolist() == list(range(16, 32))
+    assert released[-1][1] is sidecar
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: False)
     StateManager.set_global_clock(0.0)
     ucache._start_storage_prefetch_wait("req_off", 32)
     assert ucache._storage_prefetch_wait["req_off"].timer.started_at == 0.0

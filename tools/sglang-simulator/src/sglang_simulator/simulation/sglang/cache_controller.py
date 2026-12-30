@@ -106,21 +106,26 @@ def _operation_bytes_per_token(controller, operation, storage_hit_count: int) ->
 
 
 def _intra_stage_hits_sync_groups(controller) -> list:
-    groups = list(getattr(controller, "prefetch_hits_sync_groups", None) or ())
-    if not groups:
-        return []
+    raw = getattr(controller, "prefetch_hits_sync_groups", None)
     pp_group = getattr(controller, "pp_group", None)
-    if pp_group is None:
-        return groups
-    import torch.distributed as dist
+    cached = getattr(controller, "_sim_intra_hits_sync_cache", None)
+    if cached is not None and cached[0] is raw and cached[1] is pp_group:
+        return cached[2]
+    groups = list(raw or ())
+    if groups and pp_group is not None:
+        import torch.distributed as dist
 
-    if not dist.is_available() or not dist.is_initialized():
-        return groups
-    pg = getattr(pp_group, "cpu_group", pp_group)
-    if pg is None or dist.get_world_size(pg) <= 1:
-        return groups
-    pp_ranks = tuple(dist.get_process_group_ranks(pg))
-    return [g for g in groups if tuple(dist.get_process_group_ranks(g)) != pp_ranks]
+        if dist.is_available() and dist.is_initialized():
+            pg = getattr(pp_group, "cpu_group", pp_group)
+            if pg is not None and dist.get_world_size(pg) > 1:
+                pp_ranks = tuple(dist.get_process_group_ranks(pg))
+                groups = [
+                    g
+                    for g in groups
+                    if tuple(dist.get_process_group_ranks(g)) != pp_ranks
+                ]
+    controller._sim_intra_hits_sync_cache = (raw, pp_group, groups)
+    return groups
 
 
 def _wrap_storage_hit_query(original_fn):
@@ -166,7 +171,7 @@ def _complete_sidecar_prefetch(
         pool_hits = count_pool_hits(results)
         if mutate_operation:
             operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
-    if mutate_operation:
+    if mutate_operation and full_kv:
         operation.pool_transfers_done = True
     return pool_hits
 
@@ -349,17 +354,17 @@ class C_HiCacheController(BaseHook):
                     "when HiCache L3 storage is enabled"
                 )
 
-            blocking_mode = Envs.simulation_mode() == "BLOCKING"
-            if blocking_mode:
+            if not is_pp_rank_zero():
+                # PP0 paces both wall-clock and virtual-clock prefetches and
+                # gates multi-stage readiness / ACK drains.
+                remain_dur = float("inf")
+            elif Envs.simulation_mode() == "BLOCKING":
                 now_wall = time.monotonic()
                 prev_wall = self.sim_last_prefetch_wall_ts
                 remain_dur = (
                     0.0 if prev_wall is None else max(0.0, now_wall - prev_wall)
                 )
                 self.sim_last_prefetch_wall_ts = now_wall
-            elif not is_pp_rank_zero():
-                # PP0 owns the OFFLINE virtual clock and gates multi-stage ACK drains.
-                remain_dur = float("inf")
             else:
                 now_clock = StateManager.get_global_clock()
                 prev_clock = self.sim_last_prefetch_offline_clock
@@ -539,6 +544,27 @@ class C_HiCacheController(BaseHook):
                     completed_tokens = int(
                         storage_hit_count // self.page_size * self.page_size
                     )
+                    if (
+                        getattr(operation, "assume_stored", False)
+                        and completed_tokens > 0
+                    ):
+                        target_hashes = operation.hash_value[
+                            : completed_tokens // self.page_size
+                        ]
+                        pool_xfers = getattr(operation, "pool_transfers", None)
+                        if pool_xfers and hasattr(
+                            self.storage_backend, "batch_exists_v2"
+                        ):
+                            hit_pages = self.storage_backend.batch_exists_v2(
+                                target_hashes, pool_xfers
+                            ).kv_hit_pages
+                        elif hasattr(self.storage_backend, "batch_exists"):
+                            hit_pages = self.storage_backend.batch_exists(target_hashes)
+                        else:
+                            hit_pages = len(target_hashes)
+                        completed_tokens = min(
+                            completed_tokens, max(0, int(hit_pages)) * self.page_size
+                        )
                     if not multi_rank_sync:
                         operation.completed_tokens = completed_tokens
                     pool_hits = _complete_sidecar_prefetch(
