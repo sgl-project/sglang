@@ -11,7 +11,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 _is_cuda = current_platform.is_cuda()
 _is_hip = current_platform.is_hip()
@@ -19,12 +21,30 @@ _is_npu = current_platform.is_npu()
 _is_xpu = current_platform.is_xpu()
 
 if _is_cuda:
-    from sglang.kernels.ops.activation.activation import silu_and_mul
+    from sglang.kernels.ops.activation.activation import (
+        gelu_tanh_and_mul_with_activation_rounding,
+        silu_and_mul,
+    )
 elif _is_hip or _is_xpu:
     from sgl_kernel import silu_and_mul
 elif _is_npu:
     from sgl_kernel_npu.operators import activation as npu_activation_ops
 
+
+logger = init_logger(__name__)
+
+# The eager ``gelu(tanh)`` and the multiply round the activation to the input
+# dtype before multiplying, while the fused activation kernel multiplies in
+# fp32. The rounding variant restores that boundary, so the fast path is
+# bit-exact; the gate re-checks it on first sight per shape/dtype and disables
+# permanently on a mismatch.
+_GELU_TANH_MUL = BitExactFusionGate(
+    "GeluAndMul tanh-gelu rounding fast path", per_signature=True
+)
+# The JIT act-and-mul kernel requires the per-rank width to be divisible by
+# the vector width (32B on SM100+ -> 16 bf16/fp16 elements; the smaller arch
+# width also divides 16).
+_GELU_TANH_MUL_ALIGN = 16
 
 # TODO (will): remove this dependency
 from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
@@ -85,8 +105,35 @@ class GeluAndMul(CustomOp):
         if approximate not in ("none", "tanh"):
             raise ValueError(f"Unknown approximate mode: {approximate}")
 
-    def forward_cuda(self, *args, **kwargs) -> Any:
-        return self.forward_native(*args, **kwargs)
+    def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        hidden_size = x.shape[-1] // 2
+        if (
+            self.approximate == "tanh"
+            and x.is_cuda
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and x.is_contiguous()
+            and x.shape[-1] % 2 == 0
+            and hidden_size % _GELU_TANH_MUL_ALIGN == 0
+            and x.numel() < 2**31
+        ):
+            sig = (x.shape[-1], x.dtype, x.device)
+            out_shape = x.shape[:-1] + (hidden_size,)
+
+            def fused() -> torch.Tensor:
+                out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+                gelu_tanh_and_mul_with_activation_rounding(x, out)
+                return out
+
+            return _GELU_TANH_MUL.run(
+                fused,
+                lambda: self.forward_native(x),
+                sig=sig,
+                equal=lambda a, b: torch.equal(
+                    a.view(torch.int16), b.view(torch.int16)
+                ),
+                logger=logger,
+            )
+        return self.forward_native(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         y_npu, _ = npu_activation_ops.geglu(

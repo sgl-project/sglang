@@ -221,5 +221,35 @@ def test_situ_tables_are_ready_for_other_streams(monkeypatch):
     assert torch.equal(actual, _situ_reference(hidden, gate))
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("shape", [(1, 300, 18432), (2, 137, 2304)])
+def test_gelu_tanh_and_mul_rounding_is_bit_exact(dtype, shape):
+    # The eager path rounds the tanh-GELU output to the input dtype before the
+    # multiply; the rounding kernel keeps that boundary, so it is bit-exact.
+    from sglang.kernels.ops.activation.activation import (
+        gelu_tanh_and_mul_with_activation_rounding,
+    )
+
+    torch.manual_seed(0)
+    x = torch.randn(*shape, device="cuda", dtype=dtype) * 3
+    d = x.shape[-1] // 2
+    expected = F.gelu(x[..., :d], approximate="tanh") * x[..., d:]
+    actual = torch.empty((*x.shape[:-1], d), device="cuda", dtype=dtype)
+    gelu_tanh_and_mul_with_activation_rounding(x, actual)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_shared_gelu_and_mul_layer_is_bit_exact():
+    # Gemma2/3/4 encoder MLPs run the shared gelu_and_mul layer on CUDA.
+    from sglang.multimodal_gen.runtime.layers.activation import GeluAndMul
+
+    torch.manual_seed(1)
+    x = torch.randn(1, 3, 256, device="cuda", dtype=torch.bfloat16) * 3
+    act = GeluAndMul(approximate="tanh")
+    expected = act.forward_native(x)
+    actual = act(x)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
