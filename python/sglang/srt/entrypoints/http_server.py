@@ -936,6 +936,15 @@ async def model_info():
     return msgspec_to_builtins(result)
 
 
+@app.get("/get_weight_version")
+async def get_weight_version():
+    return {
+        "weight_version": _global_state.tokenizer_manager.config_value(
+            "weight_version"
+        )
+    }
+
+
 @app.get("/server_info")
 async def server_info(request: Request):
     """The startup configuration, plus live scheduler state.

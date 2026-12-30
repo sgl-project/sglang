@@ -299,12 +299,8 @@ class SchedulerWeightUpdaterManager:
         recv_req: UpdateWeightsFromDistributedReqInput,
     ) -> Tuple[bool, str]:
         """Update the online model parameter, fanning out to the selected runners."""
-        if self._session is None:
-            return UpdateWeightsFromDistributedReqOutput(
-                success=False,
-                message="update_weights_from_distributed must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
+        # Slime pauses generation before sending weight buckets. Its update path
+        # skips begin/end_weight_update, so only explicit sessions need bookkeeping.
         if error := self._weight_update_error(
             "update_weights_from_distributed", recv_req.selector
         ):
@@ -329,9 +325,10 @@ class SchedulerWeightUpdaterManager:
                     weights, recv_req.selector
                 )
             if success:
-                self._session = msgspec.structs.replace(
-                    self._session, loaded_weights=True
-                )
+                if self._session is not None:
+                    self._session = msgspec.structs.replace(
+                        self._session, loaded_weights=True
+                    )
                 self.record_weight_version_after_update(recv_req.weight_version)
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
@@ -355,12 +352,8 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
-        if self._session is None:
-            return UpdateWeightsFromTensorReqOutput(
-                success=False,
-                message="update_weights_from_tensor must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
+        # Slime pauses generation before sending weight buckets. Its update path
+        # skips begin/end_weight_update, so only explicit sessions need bookkeeping.
         if error := self._weight_update_error(
             "update_weights_from_tensor", recv_req.selector
         ):
@@ -391,9 +384,10 @@ class SchedulerWeightUpdaterManager:
             # Dropped before the flush, so torch_empty_cache can return their blocks.
             del named_tensors
             if success:
-                self._session = msgspec.structs.replace(
-                    self._session, loaded_weights=True
-                )
+                if self._session is not None:
+                    self._session = msgspec.structs.replace(
+                        self._session, loaded_weights=True
+                    )
                 self.record_weight_version_after_update(recv_req.weight_version)
                 success, message = self.flush_cache_after_weight_update(
                     recv_req, success, message
