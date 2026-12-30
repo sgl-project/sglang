@@ -467,7 +467,7 @@ sglang serve \
 
 Keep 12 of 40 DiT blocks on each NPU and stream the remaining 28 from host memory. Use the [waterfall request](#ascend-request) for the 250-frame reference.
 
-Leave `SGLANG_MAGI2_BASE_TIER` unset. The measured runs used the BF16 reference path; `bf16_lossless` and `bf16_high` select optimized kernels instead.
+Leave `SGLANG_MAGI2_BASE_TIER` unset so the server uses the BF16 reference path.
 
 ```bash
 OMP_NUM_THREADS=64 \
@@ -561,7 +561,7 @@ sglang serve \
 </Tab>
 </Tabs>
 
-The Ascend defaults shard the text encoder across ranks and leave projection prefetch, striped prefetch and shared expert overlap disabled. To change these defaults, pass a JSON file with `--pipeline-config-path`. Set `npu_shard_text` at the top level and `npu_projection_prefetch`, `npu_striped_prefetch` or `npu_shared_expert_overlap` under `dit_config`. Projection prefetch requires BF16 CPU offload on multiple NPUs.
+To change the Ascend defaults, such as sharding the text encoder across ranks or enabling projection prefetch, pass a JSON file with `--pipeline-config-path`. Set `npu_shard_text` at the top level and the prefetch and overlap options under `dit_config`.
 
 Use the [waterfall request](#ascend-request) to reproduce the [Ascend measurements](#ascend-950-cache-dit-comparison).
 
@@ -752,7 +752,7 @@ The `magi2_*` presets require 16 steps. For a different step count, omit the pre
 
 ### Ascend request
 
-Use this request for the three uncached rows in the [Ascend comparison](#ascend-950-cache-dit-comparison). It runs all 16 steps with Cache-DiT disabled. For resident MXFP8, set `num_frames` to `102`.
+Use this request for the uncached rows in the [Ascend comparison](#ascend-950-cache-dit-comparison). It runs all 16 steps with Cache-DiT disabled. For resident MXFP8, set `num_frames` to `102`.
 
 ```bash
 curl -fsS http://127.0.0.1:30000/v1/videos \
@@ -769,7 +769,7 @@ curl -fsS http://127.0.0.1:30000/v1/videos \
   }'
 ```
 
-For the cached rows, merge these fields into the request and restart the server before timing the first request.
+For the cached rows, merge these fields into the request. Restart the server before timing a cold request.
 
 ```json
 {
@@ -840,9 +840,7 @@ On eight MI355Xs, Fast reduced peak allocation from 225.80 to 88.98 GiB per GPU 
 
 ### Ascend 950 Cache-DiT comparison
 
-All seven runs used eight Ascend 950 NPUs, the [waterfall request](#ascend-request), seed 42, 250 frames at 1280 × 720 and 25 fps, 16 Euler steps and attention sparsity 0.8. Each measurement covers the first request after a fresh server start with warmup disabled.
-
-**Cache speedup** compares each profile with its own uncached time. **Quality scores** use the same uncached BF16 clip as the reference for all seven runs.
+Each row is a cold request on eight Ascend 950 NPUs with the [waterfall request](#ascend-request), 250 frames at 1280 × 720 and 25 fps. **Cache speedup** compares each profile with its own uncached time.
 
 <table>
   <thead><tr><th>Profile</th><th>Cache-DiT</th><th>Cold time</th><th>Cache speedup</th><th>Peak GiB/NPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
@@ -857,11 +855,7 @@ All seven runs used eight Ascend 950 NPUs, the [waterfall request](#ascend-reque
   </tbody>
 </table>
 
-Streamed BF16 kept 12 of 40 DiT blocks on each NPU, streamed MXFP8 kept 30 and mixed precision kept all 40. All runs used Ulysses degree 8 with FP8 communication disabled and component offload for the text encoder and VAEs. Peak memory is reserved memory per NPU.
-
-All three cached quantized runs skipped full computation on **8 of 16 steps**. The cached BF16 run has no recorded skip count.
-
-**Fast** uses `SGLANG_MAGI2_EXPERT_MXFP4=gate_up_down:12` with a more aggressive Cache-DiT request: one always-computed block at each end, one warmup step and a residual threshold of 0.23. It has no uncached counterpart, so it has no cache speedup.
+**Fast** is the most aggressive setting: 12 blocks of MXFP4 experts and a more permissive cache. It has no uncached counterpart, so it has no cache speedup.
 
 ```json Fast Cache-DiT request
 {
@@ -878,11 +872,9 @@ All three cached quantized runs skipped full computation on **8 of 16 steps**. T
 }
 ```
 
-We measured global RGB PSNR over all 250 decoded frames, AlexNet LPIPS v0.1 on 25 evenly spaced full-resolution frames and PCM cosine over 10 seconds of aligned 44.1 kHz stereo audio. These scores include MP4 compression. The NVIDIA and AMD scores use outputs before encoding.
-
 #### Ascend 950 at 102 frames
 
-These runs use the same waterfall request with `num_frames` set to 102. Each is a cold first request, and every quality score uses the uncached Streamed BF16 clip as its reference.
+The same profiles at four seconds. Every quality score uses the uncached Streamed BF16 clip as its reference.
 
 <table>
   <thead><tr><th>Profile</th><th>Cache-DiT</th><th>Cold time</th><th>Peak GiB/NPU</th><th>PSNR ↑</th><th>LPIPS ↓</th><th>PCM cosine ↑</th></tr></thead>
@@ -898,7 +890,15 @@ These runs use the same waterfall request with `num_frames` set to 102. Each is 
   </tbody>
 </table>
 
-Streamed MXFP8 kept 30 of 40 DiT blocks on each NPU, and the other two profiles kept all 40. The quantized clips score closer to BF16 at 102 frames than at 250, because a shorter clip leaves less time for error to accumulate. The Resident MXFP8 clips at 102 frames have no quality scores.
+<Accordion title="How the Ascend numbers were measured">
+
+- **Timing** is the first request after a fresh server start, with warmup disabled. All runs used seed 42, 16 Euler steps, Ulysses degree 8 and attention sparsity 0.8, with FP8 communication disabled.
+- **Memory** is reserved memory per NPU.
+- **Profiles** kept 12 of 40 DiT blocks resident for BF16, 30 for streamed MXFP8 and all 40 for the resident profiles.
+- **Cache-DiT** skipped full computation on 8 of 16 steps in the cached quantized runs. The cached BF16 run has no recorded skip count.
+- **Quality** compares against the uncached BF16 clip: global RGB PSNR over every decoded frame, AlexNet LPIPS v0.1 on 25 evenly spaced full-resolution frames, and PCM cosine over the aligned 44.1 kHz stereo audio. These scores include MP4 compression, unlike the NVIDIA and AMD scores.
+
+</Accordion>
 
 <Accordion title="Verify Ascend mixed precision in the server log">
 
