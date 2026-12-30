@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterable, Mapping, Set
 from functools import partial
 from typing import Any, Optional, Union
 
-import msgspec
 from torch import nn
 
 from sglang.srt.model_loader.weight_layout.sources import (
@@ -118,27 +117,14 @@ def choose_weight_layout(
     return layout if layout is not None and layout.applies_to(config) else None
 
 
-class Row(msgspec.Struct, frozen=True):
-    """An entry of a layout for one number in each place of its key."""
-
-    key: str
-    source: Source
-
-
-class _Rules(dict):
-    """What ``names`` says about one part of a path. Any other part keeps its name."""
-
-    def __missing__(self, part: str) -> Source:
-        return Name(part)
-
-
 class LayoutTable:
     """A layout for one model, with a row for every layer that the model has."""
 
     def __init__(self, layout: ModelLayout, model: nn.Module):
         self.keys = layout.weights.keys()
-        self.rules = _Rules(layout.names)
-        self.rows: dict[str, Row] = {}
+        self._names = layout.names
+        # The key and the source of each path that a key names.
+        self.rows: dict[str, tuple[str, Source]] = {}
         self.problems: list[str] = []
         self._found: dict[str, list[dict[str, str]]] = {}
         modules = model.named_modules(remove_duplicate=False)
@@ -152,13 +138,13 @@ class LayoutTable:
         for numbers in self._numbers(key):
             fill = partial(fill_placeholders, numbers)
             path = fill(key.removesuffix("?"))
-            other = self.rows.get(path)
-            others = len(placeholders_in(other.key)) if other else None
+            other, _ = self.rows.get(path, (None, None))
+            others = None if other is None else len(placeholders_in(other))
             if others == count:
-                self.problems.append(f"{path}: {other.key} and {key} both fit")
+                self.problems.append(f"{path}: {other} and {key} both fit")
             elif others is None or count < others:
                 # A number written out is more specific than a placeholder.
-                self.rows[path] = Row(key, source.rename(fill))
+                self.rows[path] = key, source.rename(fill)
 
     def _numbers(self, key: str) -> list[dict[str, str]]:
         """What the placeholders of ``key`` stand for, by the modules up to the last one.
@@ -177,7 +163,7 @@ class LayoutTable:
     def source_of(self, path: str) -> Source:
         """A key decides for its own path. Any other path follows the module above it."""
         if path in self.rows:
-            return self.rows[path].source
+            return self.rows[path][1]
         if not path:
             return Name("")
         above, _, part = path.rpartition(".")
@@ -186,9 +172,13 @@ class LayoutTable:
         except Mismatch as e:
             return Invalid(str(e))
 
+    def rule(self, part: str) -> Source:
+        """What ``names`` says about one part of a path. Any other part keeps its name."""
+        return self._names.get(part) or Name(part)
+
     def plain_name(self, part: str) -> str:
         """What ``part`` is called in the checkpoint, where only a name can stand."""
-        rule = self.rules[part]
+        rule = self.rule(part)
         if not isinstance(rule, Name):
             raise Mismatch(
                 f"the rule for {part} is {rule}, and this needs a plain name"

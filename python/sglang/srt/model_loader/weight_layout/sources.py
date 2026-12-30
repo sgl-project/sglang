@@ -170,7 +170,7 @@ class Name(Source):
     """Another name for the same tensor or module. A layout has it as a plain string."""
 
     def child(self, part, table):
-        return table.rules[part].rename(partial(join, *self.names))
+        return table.rule(part).rename(partial(join, *self.names))
 
     def load_steps(self, param):
         yield param.fill(self.names)

@@ -8,6 +8,7 @@ projection at a time, and stores some wrong tensors without a word. The checks a
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterable
 from functools import partial
 from typing import TYPE_CHECKING, Optional
@@ -38,10 +39,21 @@ _BECOMES_FP4 = {
 
 
 class _ExpertSource(Source):
-    """A source for the experts of a FusedMoE, which are the parameters of that module."""
+    """A source for the experts of a FusedMoE, which are the parameters of that module.
+
+    Its key names the module. ``child`` gives the same source for one parameter, such as
+    ``w13_weight``, which is filled projection by projection.
+    """
+
+    _param = ""
+    _table: Optional[LayoutTable] = None
 
     def child(self, part, table):
-        return _ExpertParameter(self, part, table)
+        if self._param:
+            raise Mismatch(f"{self} has nothing below {self._param}")
+        of_param = copy.copy(self)
+        of_param._param, of_param._table = part, table
+        return of_param
 
     def projection_steps(
         self, projection: str, *, field: str, param: ModelParam, table: LayoutTable
@@ -49,26 +61,20 @@ class _ExpertSource(Source):
         """The steps for w1, w2 or w3 of every expert, into the parameter for ``field``."""
         raise NotImplementedError
 
-
-class _ExpertParameter(Source):
-    """One parameter of a FusedMoE, filled projection by projection."""
-
-    def __init__(self, experts: _ExpertSource, name: str, table: LayoutTable):
-        self.names = experts.names
-        self.experts, self.name, self.table = experts, name, table
-
     def load_steps(self, param):
+        if not self._param:
+            super().load_steps(param)
         if get_exec().moe.enable_paged_experts:
             # Only experts with a slot on the GPU would be read, and the host needs all.
             raise Mismatch("paged experts are not supported")
         gated = param.module.moe_runner_config.is_gated
         projections = {"w13": ("w1", "w3") if gated else ("w1",), "w2": ("w2",)}
-        part, _, field = self.name.partition("_")
+        part, _, field = self._param.partition("_")
         if part not in projections:
-            raise Mismatch(f"{self.experts} fills only w13_* and w2_*")
+            raise Mismatch(f"{self} fills only w13_* and w2_*")
         for projection in projections[part]:
-            yield from self.experts.projection_steps(
-                projection, field=field, param=param, table=self.table
+            yield from self.projection_steps(
+                projection, field=field, param=param, table=self._table
             )
 
 

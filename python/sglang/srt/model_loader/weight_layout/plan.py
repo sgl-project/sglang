@@ -189,16 +189,16 @@ class LoadPlan:
         for path in other_stages:
             self._leave_unread(table.source_of(path), _OTHER_STAGE)
         matched = set()
-        for path, row in table.rows.items():
+        for path, (key, source) in table.rows.items():
             if path not in built:
                 if not other_stages.isdisjoint(_upward(path)):
                     reason = _OTHER_STAGE
-                elif row.key.endswith("?"):
-                    reason = f"are for {row.key[:-1]}, which is off"
+                elif key.endswith("?"):
+                    reason = f"are for {key[:-1]}, which is off"
                 else:
                     continue
-                self._leave_unread(row.source, reason)
-            matched.add(row.key)
+                self._leave_unread(source, reason)
+            matched.add(key)
         self._unmatched = [key for key in table.keys if key not in matched]
 
     def _leave_unread(self, source: Source, reason: str) -> None:
