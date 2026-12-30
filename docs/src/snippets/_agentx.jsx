@@ -190,6 +190,8 @@ export const AgentX = ({ data: input }) => {
   };
   const toSglRouter = (blocks) => {
     const b = blocks.find((x) => x.kind === "sgl-router");
+    // A native block is sgl-router as the submission launched it (srt-slurm's sgl-router frontend).
+    if (b.native) return blocks;
     const worker = blocks.find((w) => w.kind === "worker");
     const model = flag(worker, "--model-path");
     const served = flag(worker, "--served-model-name") || model;
@@ -330,6 +332,7 @@ export const AgentX = ({ data: input }) => {
   const noteText = (S) => ({
     "rename-mamba-strategy": <>Flags are mirrored from the submission image: <code style={S.code}>--mamba-scheduler-strategy</code> is the older spelling of <code style={S.code}>--mamba-radix-cache-strategy</code> (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/28151">#28151</a>). Current SGLang accepts only the new name.</>,
     "rename-megakernel": <>Flags are mirrored from the submission image: <code style={S.code}>--enable-nvidia-megakernel</code> is renamed <code style={S.code}>--enable-megakernel</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/53202">#53202</a>), which accept only the new name.</>,
+    "rename-paged-mqa-logits": <>Flags are mirrored from the submission image: <code style={S.code}>--dsa-paged-mqa-logits-backend cutedsl</code> is <code style={S.code}>--dsa-paged-mqa-logits-backend flashinfer</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/61564">#61564</a> moved the CuTe DSL kernel to FlashInfer), which no longer accept <code style={S.code}>cutedsl</code>.</>,
     "rename-custom-mem-pool": <>Environment variables are mirrored from the submission image: <code style={S.code}>SGLANG_MOONCAKE_CUSTOM_MEM_POOL</code> is renamed <code style={S.code}>SGLANG_CUSTOM_MEM_POOL</code> in the latest nightly images (<a style={S.a} href="https://github.com/sgl-project/sglang/pull/38024">#38024</a>), which still accept the old name as deprecated.</>,
     "hicache-size": <><code style={S.code}>--hicache-size</code> is host DRAM per rank in GB, sized to SemiAnalysis's nodes. Scale it to your host memory.</>,
     efa: <><code style={S.code}>MOONCAKE_PROTOCOL=efa</code> reflects SemiAnalysis's AWS-EFA B300 cluster. Use <code style={S.code}>rdma</code> on InfiniBand.</>,
@@ -348,12 +351,13 @@ export const AgentX = ({ data: input }) => {
       names.has("--mamba-scheduler-strategy") && "rename-mamba-strategy",
       names.has("--enable-nvidia-megakernel") && "rename-megakernel",
       env.SGLANG_MOONCAKE_CUSTOM_MEM_POOL !== undefined && "rename-custom-mem-pool",
+      blocks.some((b) => (b.args || []).some((a) => a[0] === "--dsa-paged-mqa-logits-backend" && a[1] === "cutedsl")) && "rename-paged-mqa-logits",
       names.has("--hicache-size") && "hicache-size",
       env.MOONCAKE_PROTOCOL === "efa" && "efa",
       env.SGLANG_DISAGGREGATION_NIXL_BACKEND === "LIBFABRIC" && "nixl-libfabric",
       env.MOONCAKE_GLOBAL_SEGMENT_SIZE !== undefined && "mooncake-segment",
       text.includes("$IB_DEVICES") && "ib-devices",
-      blocks.some((b) => b.kind === "sgl-router") && "sgl-router",
+      blocks.some((b) => b.kind === "sgl-router" && !b.native) && "sgl-router",
       text.includes("/path/to/shared/engram-group-store") && "engram-group-store",
       text.includes("/path/to/shared/nixl-dram-registry") && "nixl-dram-registry",
     ].filter(Boolean);
