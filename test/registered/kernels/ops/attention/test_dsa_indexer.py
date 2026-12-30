@@ -175,6 +175,9 @@ class MockIndexerMetadata(BaseIndexerMetadata):
         ke_offset: Optional[torch.Tensor] = None,
         batch_idx_list: Optional[torch.Tensor] = None,
         topk_indices_offset_override: Optional[torch.Tensor] = None,
+        row_slice: Optional[slice] = None,
+        topk_v2_plan: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> torch.Tensor:
         """
         Perform topk selection on the logits.

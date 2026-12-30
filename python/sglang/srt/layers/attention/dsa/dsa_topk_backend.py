@@ -493,7 +493,11 @@ def _topk_transform_v2_paged(
         # refreshed in-place under CUDA graph) and reused across layers. A missing or
         # mismatched plan means the caller skipped that preprocessing -- fail loudly
         # rather than silently recompute it per layer.
-        plan = attn_metadata.topk_v2_plan
+        plan = topk_v2_plan if topk_v2_plan is not None else attn_metadata.topk_v2_plan
+        if plan is None and getattr(attn_metadata, "topk_v2_chunk_plans", None) is not None:  # fmt: skip
+            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
+            plan = plan_topk_v2(lengths)
     assert plan is not None and plan.shape[0] == num_rows + 1, (
         "topk_v2_plan must be preprocessed per forward (see DSAMetadata.topk_v2_plan)"
     )

@@ -1250,7 +1250,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # indexer's output itself and therefore expects logical positions, so
         # handing it slots would index the page table with slot ids and corrupt
         # the gather with no error anywhere.
-        if metadata.force_unfused_topk:
+        if getattr(metadata, "force_unfused_topk", False):
             _decline_fused("the top-k transform is forced unfused")
             return None
         # CP gathers K outside the kernel, which this path writes itself.
@@ -1957,7 +1957,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert len(q_fp8.shape) == 3
         # attn_tp_size > 1 or MAX_LEN padding mode can leave padding in the
         # hidden states; q_offset is the real (unpadded) q length.
-        q_offset = sum(metadata.get_dsa_extend_len_cpu())
+        q_offset = min(sum(metadata.get_dsa_extend_len_cpu()), q_fp8.shape[0])
         if _is_mlu and q_offset == 0:
             return torch.full(
                 (q_fp8.shape[0], self.index_topk),
@@ -2174,11 +2174,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     get_budget_bytes=_paged_budget_bytes, rocm=_is_hip,
                     max_units_per_call=max_units_backend,
                 )  # fmt: skip
-            chunk_schedules = (
-                getattr(attn_meta, "paged_mqa_chunk_schedules", None)
-                if plan_ok
-                else None
-            )
+            chunk_schedules = getattr(attn_meta, "paged_mqa_chunk_schedules", None) if plan_ok else None  # fmt: skip
             full_sched = schedule_metadata if (attn_meta is None or plan_ok) else None
 
             def _compute_paged_logits_chunk(
@@ -2267,15 +2263,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     logits_chunk[: r1 - r0], ll, gl, cbt,
                     self.index_topk, page_size, cplan, dlen,
                 )  # fmt: skip
-            replan = not plan_ok and getattr(attn_meta, "topk_v2_plan", None) is None and raw_chunk_plans is not None  # fmt: skip
-            lengths_chunk = seqlens_32[r0:r1] if (is_chunked or replan) else seqlens_32
+            lengths_chunk = seqlens_32[r0:r1] if is_chunked else seqlens_32
             self._mask_init_and_local_tokens(logits_chunk, lengths_chunk)
-            if is_chunked or replan:
+            if is_chunked:
                 cplan = chunk_plans[chunk_idx] if chunk_plans is not None else None
-                return metadata.topk_transform(
-                    logits_chunk, self.index_topk, ke_offset=lengths_chunk,
-                    row_slice=slice(r0, r1), topk_v2_plan=cplan,
-                )  # fmt: skip
+                return metadata.topk_transform(logits_chunk, self.index_topk, ke_offset=lengths_chunk, row_slice=slice(r0, r1), topk_v2_plan=cplan)  # fmt: skip
             return metadata.topk_transform(logits_chunk, self.index_topk)
 
         if chunk_units is None:
@@ -2605,22 +2597,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 row_lo, row_hi = 0, q_offset
             else:
                 row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
-        elem_bytes = (
-            MQA_LOGITS_BF16_BYTES_PER_ELEM if bf16_logits else MQA_LOGITS_BYTES_PER_ELEM
-        )
+        elem_bytes = MQA_LOGITS_BF16_BYTES_PER_ELEM if bf16_logits else MQA_LOGITS_BYTES_PER_ELEM  # fmt: skip
         # Unfused or legacy sgl-kernel top-k casts bf16 logits to fp32 (both live at once).
-        bf16_topk_casts_fp32 = (
-            bf16_logits
-            and metadata.topk_backend.is_sgl_kernel()
-            and (
-                metadata.force_unfused_topk
-                or not envs.SGLANG_DSA_FUSE_TOPK.get()
-                or not metadata.topk_backend.should_use_topk_v2()
-            )
-        )
-        budget_elem_bytes = elem_bytes + (
-            MQA_LOGITS_BYTES_PER_ELEM if bf16_topk_casts_fp32 else 0
-        )
+        tb = getattr(metadata, "topk_backend", None)
+        bf16_topk_casts_fp32 = bool(bf16_logits and tb is not None and tb.is_sgl_kernel() and (getattr(metadata, "force_unfused_topk", False) or not envs.SGLANG_DSA_FUSE_TOPK.get() or not tb.should_use_topk_v2()))  # fmt: skip
+        budget_elem_bytes = elem_bytes + (MQA_LOGITS_BYTES_PER_ELEM if bf16_topk_casts_fp32 else 0)  # fmt: skip
         budget_scale = 2 if (bf16_logits and not bf16_topk_casts_fp32) else 1
         use_cuda_scratch = (
             _is_cuda
@@ -2748,7 +2729,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
                 max_rows = min(max_rows, q_offset)
 
-        global_topk_offset = metadata.attn_metadata.topk_indices_offset
+        global_topk_offset = getattr(getattr(metadata, "attn_metadata", None), "topk_indices_offset", None)  # fmt: skip
         cu_seqlens_q_full = None
         if global_topk_offset is None and not _is_mlu:
             cu_seqlens_q_full = torch.ones(q_offset, dtype=torch.int32, device=device)

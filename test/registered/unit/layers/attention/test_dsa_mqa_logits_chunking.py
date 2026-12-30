@@ -210,8 +210,8 @@ def test_indexer_rope_dcp_effective_width_and_fallback_plans():
                 seq, pt = torch.full((4,), 64, dtype=torch.int32), torch.zeros(4, 2, dtype=torch.int32)  # fmt: skip
                 amd = DSAMetadata(64, seq, 1, 128, seq, seq, None, pt, seq, seq, seq, [1] * 4, seq, paged_mqa_chunk_resolved=True, paged_mqa_is_flashinfer=True, paged_mqa_chunk_units=4, topk_v2_chunk_plans=(torch.zeros(5, dtype=torch.int32),))  # fmt: skip
                 seen, pool = [], NS(index_page_size=64, get_index_k_with_scale_buffer=lambda **_k: torch.zeros(2, 64 * 132, dtype=torch.uint8))  # fmt: skip
-                meta = NS(attn_metadata=amd, paged_mqa_ctx_lens_2d=seq.view(-1, 1), get_page_table_64=lambda: pt, get_seqlens_int32=lambda: seq, get_dsa_extend_len_cpu=lambda: [1] * 4, topk_transform=lambda lg, k, **kw: (seen.append((lg.shape[0], kw.get("row_slice"), kw.get("topk_v2_plan"))), torch.zeros(lg.shape[0], k, dtype=torch.int32))[1])  # fmt: skip
-                for cu_ret, exp_seen in ((2, [(2, slice(0, 2), None), (2, slice(2, 4), None)]), (None, [(4, slice(0, 4), None)])):  # fmt: skip
+                meta = NS(attn_metadata=amd, paged_mqa_ctx_lens_2d=seq.view(-1, 1), get_page_table_64=lambda: pt, get_seqlens_int32=lambda: seq, get_dsa_extend_len_cpu=lambda: [129] * 4, topk_transform=lambda lg, k, **kw: (seen.append((lg.shape[0], "row_slice" in kw, kw.get("row_slice"), kw.get("topk_v2_plan"))), torch.zeros(lg.shape[0], k, dtype=torch.int32))[1])  # fmt: skip
+                for cu_ret, exp_seen in ((2, [(2, True, slice(0, 2), None), (2, True, slice(2, 4), None)]), (None, [(4, False, None, None)])):  # fmt: skip
                     seen.clear()
                     with mock.patch.multiple(dsa_indexer, _is_cuda=False, _is_hip=False, _is_xpu=False, _is_mlu=False, _use_aiter_gfx95=False, get_token_to_kv_pool=lambda: pool, mqa_logits_paged_chunk_units=lambda **_k: cu_ret, deepgemm_paged_mqa_logits_split=lambda *_a, q_offset: torch.zeros(q_offset, 128)):  # fmt: skip
                         assert ri._get_topk_paged(NS(forward_mode=ForwardMode.DECODE), 0, torch.zeros(4, 4, 128), torch.ones(4, 4, 1), meta).shape == (4, 2)  # fmt: skip
