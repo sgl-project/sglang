@@ -1,100 +1,333 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU H.264/AAC output with bounded parallel frame conversion."""
+"""CPU H.264/AAC MP4 encoding in a crash-isolated reusable PyAV subprocess."""
 
+from __future__ import annotations
+
+import atexit
+import importlib.util
+import json
+import os
+import selectors
+import subprocess
+import sys
 import threading
+import time
+import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, suppress
-from fractions import Fraction
-from functools import lru_cache
+from contextlib import suppress
+from multiprocessing import shared_memory
+from typing import Sequence
 
 import numpy as np
 
-from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import X264_PRESET
+from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
+    X264_PRESET,
+    x264_auto_thread_count,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
 from sglang.srt.utils.process import available_cpu_count
-
-try:
-    import av
-except ModuleNotFoundError as exc:
-    if exc.name != "av":
-        raise
-    av = None
-else:
-    from av.codec import Codec
-    from av.video.reformatter import VideoReformatter
 
 logger = init_logger(__name__)
 
 _MAX_CONVERSION_THREADS = 8
 _MAX_PENDING_FRAMES = 16
-_frame_state = threading.local()
+# Bound shared-memory staging per chunk so long high-res clips stay within
+# default 64 MiB container /dev/shm mounts without duplicating the full clip.
+_MAX_SHM_FRAMES_BYTES = 48 * 1024 * 1024
+_ENCODE_TIMEOUT_SECONDS = 120.0
+_STDERR_TAIL_LINES = 64
+_WORKER_SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "_pyav_worker.py"
+)
+
+_worker_lock = threading.Lock()
+_worker: _PyAVWorker | None = None
 
 
-@lru_cache(maxsize=1)
-def _frame_executor() -> ThreadPoolExecutor:
-    return ThreadPoolExecutor(
-        max_workers=min(_MAX_CONVERSION_THREADS, available_cpu_count()),
-        thread_name_prefix="video-yuv",
-    )
+class _PyAVWorker:
+    def __init__(self) -> None:
+        self.process = subprocess.Popen(
+            [sys.executable, _WORKER_SCRIPT],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=local_media_subprocess_env(),
+        )
+        self._stderr_lines: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            name="pyav-worker-stderr",
+            daemon=True,
+        )
+        self._stderr_thread.start()
 
-
-def _prepare_frame(frame: np.ndarray, width: int, height: int):
-    channels = frame.shape[2] if frame.ndim == 3 else 1
-    pixel_format = {1: "gray", 3: "rgb24", 4: "rgba"}[channels]
-    if channels == 1:
-        frame = frame.reshape(frame.shape[:2])
-    source = av.VideoFrame.from_ndarray(
-        np.ascontiguousarray(frame), format=pixel_format
-    )
-    reformatter = getattr(_frame_state, "reformatter", None)
-    if reformatter is None:
-        reformatter = _frame_state.reformatter = VideoReformatter()
-    return reformatter.reformat(
-        source, width=width, height=height, format="yuv420p", interpolation="BICUBIC"
-    )
-
-
-def _iter_prepared_frames(frames: list, width: int, height: int):
-    executor = _frame_executor()
-    pending = deque()
-    shape = np.asarray(frames[0]).shape
-    try:
-        for frame in frames:
-            frame = np.asarray(frame)
-            if frame.shape != shape or frame.dtype != np.uint8:
-                raise ValueError(
-                    "video frames must have matching shapes and uint8 dtype"
+    def _drain_stderr(self) -> None:
+        stderr = self.process.stderr
+        if stderr is None:
+            return
+        try:
+            for raw_line in stderr:
+                self._stderr_lines.append(
+                    raw_line.decode("utf-8", errors="replace").rstrip()
                 )
-            pending.append(executor.submit(_prepare_frame, frame, width, height))
-            if len(pending) == _MAX_PENDING_FRAMES:
-                yield pending.popleft().result()
-        while pending:
-            yield pending.popleft().result()
-    finally:
-        for future in pending:
-            future.cancel()
+        except (OSError, ValueError):
+            pass
+
+    def is_alive(self) -> bool:
+        return self.process.poll() is None
+
+    def request(self, payload: dict, *, timeout: float) -> dict:
+        if self.process.stdin is None or self.process.stdout is None:
+            raise RuntimeError("PyAV worker pipes are closed")
+        line = (json.dumps(payload) + "\n").encode("utf-8")
+        try:
+            self.process.stdin.write(line)
+            self.process.stdin.flush()
+        except OSError as exc:
+            raise RuntimeError(self._crash_message(f"write failed: {exc}")) from exc
+
+        raw = self._read_line(timeout)
+        try:
+            response = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                self._crash_message(f"malformed worker response: {raw!r}")
+            ) from exc
+        if not isinstance(response, dict):
+            raise RuntimeError(
+                self._crash_message(f"unexpected worker response: {response!r}")
+            )
+        return response
+
+    def _read_line(self, timeout: float) -> bytes:
+        stdout = self.process.stdout
+        assert stdout is not None
+        if os.name != "posix":
+            raw = stdout.readline()
+            if not raw:
+                raise RuntimeError(self._crash_message("unexpected EOF"))
+            return raw
+
+        fd = stdout.fileno()
+        deadline = time.monotonic() + timeout
+        buf = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError(
+                        self._crash_message(f"timed out after {timeout:.1f}s")
+                    )
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    raise RuntimeError(self._crash_message("unexpected EOF"))
+                buf.extend(chunk)
+                newline = buf.find(b"\n")
+                if newline != -1:
+                    return bytes(buf[: newline + 1])
+
+    def _crash_message(self, reason: str) -> str:
+        if self.process.poll() is None:
+            with suppress(subprocess.TimeoutExpired):
+                self.process.wait(timeout=0.2)
+        self._stderr_thread.join(timeout=0.2)
+        detail = f"PyAV worker {reason} (returncode={self.process.returncode})"
+        stderr = "\n".join(self._stderr_lines)
+        if stderr:
+            detail = f"{detail}: {stderr}"
+        return detail
+
+    def close(self, *, force: bool = False) -> None:
+        if self.process.stdin is not None:
+            with suppress(OSError):
+                self.process.stdin.close()
+        if force and self.process.poll() is None:
+            with suppress(OSError):
+                self.process.kill()
+        elif self.process.poll() is None:
+            try:
+                self.process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    self.process.terminate()
+                try:
+                    self.process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        self.process.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            self.process.wait(timeout=2.0)
+        for stream in (self.process.stdout, self.process.stderr):
+            if stream is not None:
+                with suppress(OSError):
+                    stream.close()
+        self._stderr_thread.join(timeout=0.5)
 
 
-def _encode_audio(container, audio: np.ndarray, sample_rate: int) -> None:
+def _get_worker() -> _PyAVWorker:
+    global _worker
+    if _worker is None or not _worker.is_alive():
+        if _worker is not None:
+            _worker.close(force=True)
+        _worker = _PyAVWorker()
+    return _worker
+
+
+def _reset_worker(*, force: bool = True) -> None:
+    global _worker
+    worker = _worker
+    _worker = None
+    if worker is not None:
+        worker.close(force=force)
+
+
+def _shutdown_worker() -> None:
+    with _worker_lock:
+        _reset_worker(force=False)
+
+
+def _reset_after_fork() -> None:
+    global _worker, _worker_lock
+    _worker = None
+    _worker_lock = threading.Lock()
+
+
+atexit.register(_shutdown_worker)
+if os.name == "posix":
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
+def _pyav_available() -> bool:
+    return importlib.util.find_spec("av") is not None
+
+
+def _validate_frames(frames: Sequence) -> tuple[list[np.ndarray], tuple[int, ...]]:
+    arrays = [np.asarray(frame) for frame in frames]
+    if not arrays:
+        raise ValueError("video output requires at least one frame")
+    first = arrays[0]
+    if first.ndim not in (2, 3) or first.dtype != np.uint8 or first.size == 0:
+        raise ValueError("video frames must have matching shapes and uint8 dtype")
+    channels = first.shape[2] if first.ndim == 3 else 1
+    if channels not in (1, 3, 4):
+        raise ValueError(f"unsupported video channel count: {channels}")
+    for arr in arrays[1:]:
+        if arr.shape != first.shape or arr.dtype != np.uint8:
+            raise ValueError("video frames must have matching shapes and uint8 dtype")
+    return arrays, first.shape
+
+
+def _prepare_audio(
+    audio: np.ndarray | None,
+    audio_sample_rate: int | None,
+) -> tuple[np.ndarray | None, int | None]:
+    if audio is None:
+        return None, None
     samples = np.asarray(audio, dtype=np.float32)
-    if samples.ndim == 1:
-        samples = samples[:, None]
-    layout = av.AudioLayout(f"{samples.shape[1]}c").name
-    rates = Codec("aac", "w").audio_rates
-    output_rate = min(rates, key=lambda rate: abs(rate - sample_rate))
-    stream = container.add_stream("aac", rate=output_rate)
-    stream.layout = layout
-    frame = av.AudioFrame.from_ndarray(
-        np.ascontiguousarray(samples.T), format="fltp", layout=layout
-    )
-    frame.sample_rate = sample_rate
-    frame.pts = 0
-    frame.time_base = Fraction(1, sample_rate)
-    for packet in stream.encode(frame):
-        container.mux(packet)
-    for packet in stream.encode():
-        container.mux(packet)
+    if samples.size == 0:
+        return None, None
+    if not audio_sample_rate or audio_sample_rate <= 0:
+        logger.warning(
+            "Failed to encode MP4 audio, saving silent video: "
+            "audio output requires a sample rate"
+        )
+        return None, None
+    if samples.ndim not in (1, 2):
+        logger.warning(
+            "Failed to encode MP4 audio, saving silent video: "
+            "unsupported audio shape %s",
+            samples.shape,
+        )
+        return None, None
+    return samples, int(audio_sample_rate)
+
+
+def _copy_audio_to_shm(shm: shared_memory.SharedMemory, audio: np.ndarray) -> None:
+    view = np.ndarray(audio.shape, dtype=np.float32, buffer=shm.buf)
+    try:
+        np.copyto(view, audio)
+    finally:
+        del view
+
+
+def _copy_frames_to_shm(
+    shm: shared_memory.SharedMemory,
+    frames: list[np.ndarray],
+    start: int,
+    count: int,
+    frame_shape: tuple[int, ...],
+) -> None:
+    view = np.ndarray((count, *frame_shape), dtype=np.uint8, buffer=shm.buf)
+    try:
+        for offset in range(count):
+            np.copyto(view[offset], frames[start + offset])
+    finally:
+        del view
+
+
+def _send_checked(worker: _PyAVWorker, payload: dict, *, timeout: float) -> dict:
+    try:
+        response = worker.request(payload, timeout=timeout)
+    except Exception:
+        _reset_worker(force=True)
+        raise
+    if not response.get("ok"):
+        error = response.get("error", "unknown worker error")
+        raise RuntimeError(f"PyAV video encoding failed: {error}")
+    return response
+
+
+def _encode_via_worker(
+    *,
+    shm: shared_memory.SharedMemory,
+    arrays: list[np.ndarray],
+    frame_shape: tuple[int, ...],
+    chunk_frames: int,
+    audio_arr: np.ndarray | None,
+    begin_payload: dict,
+) -> None:
+    with _worker_lock:
+        worker = _get_worker()
+        session_open = False
+        try:
+            if audio_arr is not None:
+                _copy_audio_to_shm(shm, audio_arr)
+            begin_resp = _send_checked(
+                worker,
+                begin_payload,
+                timeout=_ENCODE_TIMEOUT_SECONDS,
+            )
+            session_open = True
+            warning = begin_resp.get("warning")
+            if warning:
+                logger.warning("%s", warning)
+
+            for start in range(0, len(arrays), chunk_frames):
+                count = min(chunk_frames, len(arrays) - start)
+                _copy_frames_to_shm(shm, arrays, start, count, frame_shape)
+                chunk_timeout = max(_ENCODE_TIMEOUT_SECONDS, count * 2.0)
+                _send_checked(
+                    worker,
+                    {"cmd": "frames", "count": count},
+                    timeout=chunk_timeout,
+                )
+
+            _send_checked(
+                worker,
+                {"cmd": "finish"},
+                timeout=_ENCODE_TIMEOUT_SECONDS,
+            )
+            session_open = False
+        except BaseException:
+            if session_open and _worker is worker and worker.is_alive():
+                # Ensure the child releases its shm mapping before we unlink it.
+                try:
+                    worker.request({"cmd": "abort"}, timeout=5.0)
+                except Exception:
+                    _reset_worker(force=True)
+            raise
 
 
 def save_video_pyav(
@@ -107,63 +340,73 @@ def save_video_pyav(
     audio: np.ndarray | None = None,
     audio_sample_rate: int | None = None,
 ) -> None:
-    """Encode uint8 frames and optional sample-major audio directly into an MP4.
+    """Encode uint8 frames and optional sample-major audio into an MP4 via an isolated PyAV subprocess.
 
-    Prepare up to 16 frames ahead, with one reformatter per conversion thread.
-    Encode and mux on the calling thread to preserve frame order.
+    Frames and audio move through bounded shared memory while a reusable child
+    process runs parallel frame conversion and libx264/AAC encoding, keeping
+    C-extension state out of the GPU worker process.
     """
-    if av is None:
+    if not _pyav_available():
         raise ImportError("PyAV video encoding requires the av package")
-
-    if not frames:
-        raise ValueError("video output requires at least one frame")
     if not 1 <= quality <= 10:
         raise ValueError("video quality must be between 1 and 10")
-    height, width = np.asarray(frames[0]).shape[:2]
-    # Preserve the existing output's macroblock alignment.
+    if fps <= 0:
+        raise ValueError("video fps must be positive")
+
+    arrays, frame_shape = _validate_frames(frames)
+    height, width = frame_shape[:2]
     macro_block_size = 16
     output_width = (width + macro_block_size - 1) // macro_block_size * macro_block_size
     output_height = (
         (height + macro_block_size - 1) // macro_block_size * macro_block_size
     )
-    rate = Fraction(str(fps))
-    while True:
-        with ExitStack() as stack:
-            container = stack.enter_context(
-                av.open(save_file_path, mode="w", format="mp4")
-            )
-            video_stream = container.add_stream("libx264", rate=rate)
-            video_stream.width = output_width
-            video_stream.height = output_height
-            video_stream.pix_fmt = "yuv420p"
-            video_stream.options = {
-                "preset": x264_preset or X264_PRESET,
-                "crf": str(int((1 - quality / 10.0) * 51)),
-            }
-            if audio is not None and audio.size:
-                try:
-                    if not audio_sample_rate:
-                        raise ValueError("audio output requires a sample rate")
-                    # Encode audio first so the muxer can interleave video as it arrives.
-                    _encode_audio(container, audio, audio_sample_rate)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to encode MP4 audio, saving silent video: %s", exc
-                    )
-                    # Discard the container, which may already contain AAC packets.
-                    with suppress(av.FFmpegError):
-                        stack.close()
-                    audio = None
-                    continue
 
-            with closing(
-                _iter_prepared_frames(frames, output_width, output_height)
-            ) as prepared:
-                for index, frame in enumerate(prepared):
-                    frame.pts = index
-                    frame.time_base = 1 / rate
-                    for packet in video_stream.encode(frame):
-                        container.mux(packet)
-            for packet in video_stream.encode():
-                container.mux(packet)
-            return
+    audio_arr, selected_sr = _prepare_audio(audio, audio_sample_rate)
+    frame_bytes = arrays[0].nbytes
+    chunk_frames = min(len(arrays), max(1, _MAX_SHM_FRAMES_BYTES // frame_bytes))
+    audio_bytes = audio_arr.nbytes if audio_arr is not None else 0
+    shm_size = max(chunk_frames * frame_bytes, audio_bytes)
+
+    save_abs = os.path.abspath(save_file_path)
+    parent_dir, filename = os.path.split(save_abs)
+    temp_file_path = os.path.join(
+        parent_dir,
+        f".{filename}.pyav.{os.getpid()}.{uuid.uuid4().hex}.tmp.mp4",
+    )
+
+    shm = shared_memory.SharedMemory(create=True, size=shm_size)
+    try:
+        _encode_via_worker(
+            shm=shm,
+            arrays=arrays,
+            frame_shape=frame_shape,
+            chunk_frames=chunk_frames,
+            audio_arr=audio_arr,
+            begin_payload={
+                "cmd": "begin",
+                "shm_name": shm.name,
+                "save_file_path": save_abs,
+                "temp_file_path": temp_file_path,
+                "frame_shape": list(frame_shape),
+                "output_width": output_width,
+                "output_height": output_height,
+                "fps": str(fps),
+                "crf": str(int((1 - quality / 10.0) * 51)),
+                "x264_preset": x264_preset or X264_PRESET,
+                "x264_threads": x264_auto_thread_count(output_height),
+                "conversion_threads": min(
+                    _MAX_CONVERSION_THREADS, available_cpu_count()
+                ),
+                "audio_shape": (
+                    list(audio_arr.shape) if audio_arr is not None else None
+                ),
+                "audio_sample_rate": selected_sr,
+            },
+        )
+    finally:
+        with suppress(OSError):
+            shm.close()
+        with suppress(FileNotFoundError, OSError):
+            shm.unlink()
+        with suppress(FileNotFoundError, OSError):
+            os.unlink(temp_file_path)

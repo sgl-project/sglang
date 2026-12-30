@@ -7,11 +7,15 @@ catches the failure this guards against -- the preset never being passed, and
 ffmpeg silently applying its own default.
 """
 
+import importlib.util
 import json
+import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -25,6 +29,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_materialized_output,
     save_outputs,
 )
+from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
 from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import save_video_pyav
 from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 
@@ -34,12 +39,6 @@ SIZE = 64
 # Options libx264 derives from the preset alone, so a reference encode pins them
 # without hard-coding values that move with the x264 build.
 PRESET_DERIVED_KEYS = ("subme", "ref", "rc_lookahead", "me", "trellis")
-
-
-@pytest.fixture(autouse=True)
-def use_default_video_encoder():
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
-        yield
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fixture uses an executable script")
@@ -232,19 +231,20 @@ def test_materialized_video_uses_ffmpeg(tmp_path, monkeypatch, with_audio, compr
     # non-contiguous RGB and non-macroblock dimensions exercise the raw pipe and scaling
     frames = rng.integers(0, 256, (FRAMES, 30, 34, 3), dtype=np.uint8)[:, :, ::-1]
     saved = tmp_path / "materialized.mp4"
-    save_materialized_output(
-        MaterializedOutput(
-            sample=None,
-            frames=list(frames),
-            audio=np.zeros((32000, 2), dtype=np.float32) if with_audio else None,
-            fps=FPS,
-        ),
-        DataType.VIDEO,
-        str(saved),
-        audio_sample_rate=32000,
-        output_compression=compression,
-        x264_preset="ultrafast",
-    )
+    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
+        save_materialized_output(
+            MaterializedOutput(
+                sample=None,
+                frames=list(frames),
+                audio=np.zeros((32000, 2), dtype=np.float32) if with_audio else None,
+                fps=FPS,
+            ),
+            DataType.VIDEO,
+            str(saved),
+            audio_sample_rate=32000,
+            output_compression=compression,
+            x264_preset="ultrafast",
+        )
     streams = json.loads(
         subprocess.run(
             [
@@ -293,39 +293,39 @@ def test_ffmpeg_failure_is_reported(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
-@pytest.mark.parametrize("with_audio", [False, True])
 @pytest.mark.parametrize("compression", [10, 100])
 @pytest.mark.parametrize("channels", [1, 3, 4])
-@pytest.mark.parametrize("sample_rate", [32000, 13000])
+@pytest.mark.parametrize("sample_rate", [None, 32000, 13000])
 def test_materialized_video_uses_pyav(
-    tmp_path, monkeypatch, with_audio, compression, channels, sample_rate
+    tmp_path, monkeypatch, compression, channels, sample_rate
 ):
-    def reject_imageio(*args, **kwargs):
+    pytest.importorskip("av")
+    with_audio = sample_rate is not None
+
+    def reject_fallback(*args, **kwargs):
         raise AssertionError("video output must use PyAV directly")
 
-    monkeypatch.setattr(output_utils.imageio, "mimsave", reject_imageio)
+    monkeypatch.setattr(output_utils.imageio, "mimsave", reject_fallback)
+    monkeypatch.setattr(x264, "save_video_ffmpeg", reject_fallback)
     rng = np.random.default_rng(3)
     # Exercise non-contiguous RGB input and macroblock-aligned scaling.
     frames = rng.integers(0, 256, (FRAMES, 30, 34, channels), dtype=np.uint8)[
         :, :, ::-1
     ]
     saved = tmp_path / "materialized.mp4"
-    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(True):
-        save_materialized_output(
-            MaterializedOutput(
-                sample=None,
-                frames=list(frames),
-                audio=np.zeros((sample_rate, 2), dtype=np.float32)
-                if with_audio
-                else None,
-                fps=FPS,
-            ),
-            DataType.VIDEO,
-            str(saved),
-            audio_sample_rate=sample_rate,
-            output_compression=compression,
-            x264_preset="ultrafast",
-        )
+    save_materialized_output(
+        MaterializedOutput(
+            sample=None,
+            frames=list(frames),
+            audio=np.zeros((sample_rate, 2), dtype=np.float32) if with_audio else None,
+            fps=FPS,
+        ),
+        DataType.VIDEO,
+        str(saved),
+        audio_sample_rate=sample_rate,
+        output_compression=compression,
+        x264_preset="ultrafast",
+    )
     streams = json.loads(
         subprocess.run(
             [
@@ -361,10 +361,9 @@ def test_materialized_video_uses_pyav(
         assert audio[0]["channels"] == 2
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
 def test_pyav_failure_is_reported(tmp_path):
-    av = pytest.importorskip("av")
-    with pytest.raises(av.error.FFmpegError):
+    pytest.importorskip("av")
+    with pytest.raises(RuntimeError, match="PyAV video encoding failed"):
         save_video_pyav(
             str(tmp_path / "invalid.mp4"),
             [np.zeros((16, 16, 3), dtype=np.uint8)],
@@ -372,3 +371,315 @@ def test_pyav_failure_is_reported(tmp_path):
             quality=5,
             x264_preset="invalid",
         )
+    assert list(tmp_path.iterdir()) == []
+
+
+def _decode_clip(av, path):
+    with av.open(str(path)) as container:
+        frames = [
+            frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)
+        ]
+    with av.open(str(path)) as container:
+        if not container.streams.audio:
+            return frames, None, None
+        stream = container.streams.audio[0]
+        audio = np.concatenate(
+            [frame.to_ndarray() for frame in container.decode(audio=0)], axis=-1
+        )
+        return frames, stream.rate, audio
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@pytest.mark.parametrize(
+    ("sample_rate", "expected_rate", "max_shm_frames"),
+    [(44100, 44100, None), (20000, 22050, 18)],
+)
+def test_pyav_preserves_frame_order_and_resampled_audio_parity(
+    tmp_path, monkeypatch, sample_rate, expected_rate, max_shm_frames
+):
+    """Clips longer than the 16-frame conversion queue (and across shared-memory
+    chunk boundaries) must decode in exact submission order matching ffmpeg, and
+    non-AAC sample rates must resample without duration or pitch drift."""
+    av = pytest.importorskip("av")
+
+    num_frames = 24
+    assert num_frames > pyav_video_encoder._MAX_PENDING_FRAMES
+    frames = [
+        np.full(
+            (SIZE, SIZE, 3),
+            [12 + 10 * idx, 242 - 10 * idx, 128],
+            dtype=np.uint8,
+        )
+        for idx in range(num_frames)
+    ]
+    tone_hz = 440.0
+    t = np.arange(sample_rate, dtype=np.float32) / sample_rate
+    sine = (0.5 * np.sin(2 * np.pi * tone_hz * t)).astype(np.float32)
+    audio = np.stack([sine, sine], axis=1)
+    materialized = MaterializedOutput(sample=None, frames=frames, audio=audio, fps=FPS)
+
+    ffmpeg_saved = tmp_path / f"ffmpeg_{sample_rate}.mp4"
+    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
+        save_materialized_output(
+            materialized,
+            DataType.VIDEO,
+            str(ffmpeg_saved),
+            audio_sample_rate=sample_rate,
+            output_compression=80,
+            x264_preset="ultrafast",
+        )
+
+    if max_shm_frames is not None:
+        monkeypatch.setattr(
+            pyav_video_encoder,
+            "_MAX_SHM_FRAMES_BYTES",
+            max_shm_frames * frames[0].nbytes,
+        )
+    monkeypatch.setattr(
+        x264,
+        "save_video_ffmpeg",
+        lambda *_args, **_kwargs: pytest.fail("PyAV encode should not fall back"),
+    )
+    pyav_saved = tmp_path / f"pyav_{sample_rate}.mp4"
+    save_materialized_output(
+        materialized,
+        DataType.VIDEO,
+        str(pyav_saved),
+        audio_sample_rate=sample_rate,
+        output_compression=80,
+        x264_preset="ultrafast",
+    )
+
+    pyav_rgb, pyav_rate, pyav_audio = _decode_clip(av, pyav_saved)
+    ff_rgb, ff_rate, ff_audio = _decode_clip(av, ffmpeg_saved)
+
+    assert len(pyav_rgb) == len(ff_rgb) == num_frames
+    mean_r = [float(frame[:, :, 0].mean()) for frame in pyav_rgb]
+    mean_g = [float(frame[:, :, 1].mean()) for frame in pyav_rgb]
+    assert all(a < b for a, b in zip(mean_r, mean_r[1:]))
+    assert all(a > b for a, b in zip(mean_g, mean_g[1:]))
+    for idx, (pf, ff) in enumerate(zip(pyav_rgb, ff_rgb)):
+        assert abs(float(pf[:, :, 0].mean()) - (12 + 10 * idx)) < 10.0
+        assert abs(float(pf[:, :, 1].mean()) - (242 - 10 * idx)) < 10.0
+        assert abs(float(pf.mean()) - float(ff.mean())) < 5.0
+
+    assert pyav_audio is not None and ff_audio is not None
+    assert pyav_rate == expected_rate
+    assert pyav_audio.shape[0] == ff_audio.shape[0] == 2
+    pyav_dur = pyav_audio.shape[-1] / pyav_rate
+    ff_dur = ff_audio.shape[-1] / ff_rate
+    assert 0.95 <= pyav_dur <= 1.10
+    assert abs(pyav_dur - ff_dur) < 0.15
+    pyav_rms = float(np.sqrt(np.mean(pyav_audio.astype(np.float64) ** 2)))
+    ff_rms = float(np.sqrt(np.mean(ff_audio.astype(np.float64) ** 2)))
+    assert pyav_rms > 0.25
+    assert abs(pyav_rms - ff_rms) < 0.05
+    # Verify AudioResampler preserved the 440 Hz tone rather than pitch-shifting.
+    mono = pyav_audio[0].astype(np.float64)
+    freqs = np.fft.rfftfreq(len(mono), d=1.0 / pyav_rate)
+    peak_hz = float(freqs[int(np.argmax(np.abs(np.fft.rfft(mono))))])
+    assert abs(peak_hz - tone_hz) < 15.0
+
+
+def test_pyav_audio_failure_saves_silent_video(tmp_path, monkeypatch, caplog):
+    """Non-finite audio must fall back to a silent PyAV video rather than failing."""
+    av = pytest.importorskip("av")
+    monkeypatch.setattr(
+        x264,
+        "save_video_ffmpeg",
+        lambda *_args, **_kwargs: pytest.fail("audio retry should stay on PyAV"),
+    )
+    saved = tmp_path / "silent_retry.mp4"
+    frames = [np.full((SIZE, SIZE, 3), 80, dtype=np.uint8) for _ in range(4)]
+    bad_audio = np.full((8000, 2), np.nan, dtype=np.float32)
+
+    with caplog.at_level(logging.WARNING, logger=pyav_video_encoder.logger.name):
+        save_materialized_output(
+            MaterializedOutput(sample=None, frames=frames, audio=bad_audio, fps=FPS),
+            DataType.VIDEO,
+            str(saved),
+            audio_sample_rate=16000,
+            x264_preset="ultrafast",
+        )
+
+    assert "saving silent video" in caplog.text
+    with av.open(str(saved)) as container:
+        assert sum(1 for _ in container.decode(video=0)) == 4
+        assert len(container.streams.audio) == 0
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_pyav_stamps_x264_preset_and_thread_cap(tmp_path, monkeypatch):
+    """PyAV must pass x264_auto_thread_count and preset into libx264 options."""
+    pytest.importorskip("av")
+    monkeypatch.setattr(pyav_video_encoder, "x264_auto_thread_count", lambda _h: 2)
+    frames = [np.zeros((256, 256, 3), dtype=np.uint8) for _ in range(2)]
+    saved = tmp_path / "capped.mp4"
+    save_video_pyav(
+        str(saved),
+        frames,
+        fps=FPS,
+        quality=5,
+        x264_preset="fast",
+    )
+
+    got = _x264_options(saved)
+    assert got.get("threads") == "2"
+    ref_frames = np.zeros((FRAMES, SIZE, SIZE, 3), dtype=np.uint8)
+    expected = _x264_options(_reference_encode(tmp_path, ref_frames, "fast"))
+    for key in PRESET_DERIVED_KEYS:
+        assert got.get(key) == expected.get(key), f"{key} does not match fast"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses SIGKILL to simulate worker crash")
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_pyav_subprocess_crash_falls_back_and_recovers(tmp_path, monkeypatch, caplog):
+    """A mid-flight PyAV worker SIGKILL must clean up temp files, fall back to
+    ffmpeg for the current clip, and transparently respawn a fresh worker next."""
+    av = pytest.importorskip("av")
+    frames = [np.full((SIZE, SIZE, 3), 40 * (i + 1), dtype=np.uint8) for i in range(4)]
+
+    first = tmp_path / "first.mp4"
+    save_materialized_output(
+        MaterializedOutput(sample=None, frames=frames, fps=FPS),
+        DataType.VIDEO,
+        str(first),
+        x264_preset="ultrafast",
+    )
+    assert pyav_video_encoder._worker is not None
+    first_pid = pyav_video_encoder._worker.process.pid
+
+    # Kill the worker right after `begin` has created the sibling temp MP4.
+    real_request = pyav_video_encoder._PyAVWorker.request
+    killed = False
+
+    def kill_mid_flight(self, payload, *, timeout):
+        nonlocal killed
+        if not killed and payload.get("cmd") == "frames":
+            killed = True
+            os.kill(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=5)
+        return real_request(self, payload, timeout=timeout)
+
+    monkeypatch.setattr(pyav_video_encoder._PyAVWorker, "request", kill_mid_flight)
+    second = tmp_path / "recovered.mp4"
+    with caplog.at_level(logging.WARNING, logger=output_utils.logger.name):
+        save_materialized_output(
+            MaterializedOutput(sample=None, frames=frames, fps=FPS),
+            DataType.VIDEO,
+            str(second),
+            x264_preset="ultrafast",
+        )
+
+    assert killed
+    assert "falling back to ffmpeg" in caplog.text
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["first.mp4", "recovered.mp4"]
+    with av.open(str(second)) as container:
+        assert sum(1 for _ in container.decode(video=0)) == 4
+
+    # Subsequent call must spawn a brand-new PyAV worker and succeed without ffmpeg.
+    monkeypatch.setattr(
+        x264,
+        "save_video_ffmpeg",
+        lambda *_args, **_kwargs: pytest.fail("recovered worker should not use ffmpeg"),
+    )
+    third = tmp_path / "respawned.mp4"
+    save_materialized_output(
+        MaterializedOutput(sample=None, frames=frames, fps=FPS),
+        DataType.VIDEO,
+        str(third),
+        x264_preset="ultrafast",
+    )
+    assert pyav_video_encoder._worker is not None
+    assert pyav_video_encoder._worker.process.pid != first_pid
+    with av.open(str(third)) as container:
+        assert sum(1 for _ in container.decode(video=0)) == 4
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_pyav_missing_package_falls_back_to_ffmpeg(tmp_path, monkeypatch, caplog):
+    """When av is not installed, default video saving falls back cleanly to ffmpeg."""
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args, **kwargs: (
+            None if name == "av" else real_find_spec(name, *args, **kwargs)
+        ),
+    )
+    saved = tmp_path / "no_av.mp4"
+    frames = [np.zeros((SIZE, SIZE, 3), dtype=np.uint8) for _ in range(4)]
+
+    with caplog.at_level(logging.WARNING, logger=output_utils.logger.name):
+        save_materialized_output(
+            MaterializedOutput(sample=None, frames=frames, fps=FPS),
+            DataType.VIDEO,
+            str(saved),
+            x264_preset="ultrafast",
+        )
+
+    assert "falling back to ffmpeg" in caplog.text
+    assert saved.is_file() and _x264_options(saved)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fixture uses an executable script")
+def test_pyav_worker_sanitizes_env_and_isolates_parent_av_import(tmp_path, monkeypatch):
+    """PyAV worker must not inherit parent secrets, and parent encoding must not import av."""
+    pytest.importorskip("av")
+    for key in ("SGLANG_S3_SECRET_ACCESS_KEY", "APP_PRIVATE_FIXTURE"):
+        monkeypatch.setenv(key, "synthetic")
+    monkeypatch.setenv("OMP_THREAD_LIMIT", "2")
+
+    real_worker = pyav_video_encoder._WORKER_SCRIPT
+    marker = tmp_path / "env_checked"
+    wrapper = tmp_path / "pyav_env_wrapper.py"
+    wrapper.write_text(
+        "import os, runpy\n"
+        "assert 'SGLANG_S3_SECRET_ACCESS_KEY' not in os.environ\n"
+        "assert 'APP_PRIVATE_FIXTURE' not in os.environ\n"
+        "assert os.environ['OMP_THREAD_LIMIT'] == '2'\n"
+        f"with open({str(marker)!r}, 'w') as f:\n"
+        "    f.write('ok')\n"
+        f"runpy.run_path({real_worker!r}, run_name='__main__')\n"
+    )
+
+    pyav_video_encoder._shutdown_worker()
+    monkeypatch.setattr(pyav_video_encoder, "_WORKER_SCRIPT", str(wrapper))
+    try:
+        saved = tmp_path / "sanitized.mp4"
+        save_video_pyav(
+            str(saved),
+            [np.zeros((SIZE, SIZE, 3), dtype=np.uint8) for _ in range(2)],
+            fps=FPS,
+            quality=5,
+            x264_preset="ultrafast",
+        )
+        assert marker.read_text() == "ok"
+        assert saved.is_file() and saved.stat().st_size > 0
+    finally:
+        pyav_video_encoder._shutdown_worker()
+
+    # Verify in a clean parent process that save_video_pyav never imports av.
+    isolated_out = tmp_path / "parent_no_av.mp4"
+    python_root = str(Path(pyav_video_encoder.__file__).resolve().parents[4])
+    probe_env = dict(os.environ)
+    probe_env["PYTHONPATH"] = (
+        python_root + os.pathsep + probe_env["PYTHONPATH"]
+        if probe_env.get("PYTHONPATH")
+        else python_root
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, numpy as np\n"
+                "from sglang.multimodal_gen.runtime.postprocess.pyav_video_encoder import save_video_pyav\n"
+                f"save_video_pyav({str(isolated_out)!r}, [np.zeros((32, 32, 3), dtype=np.uint8)], fps=8, quality=5, x264_preset='ultrafast')\n"
+                "assert 'av' not in sys.modules, 'parent process must not import av'\n"
+            ),
+        ],
+        env=probe_env,
+        check=True,
+    )
+    assert isolated_out.is_file() and isolated_out.stat().st_size > 0
