@@ -35,6 +35,8 @@ def update_trtllm_mha_graph_metadata_kernel(
     req_pool_indices_ptr,  # [bs] int
     seq_lens_ptr,  # [bs] int
     req_to_token_ptr,  # [pool_size, req_to_token_stride] int32
+    full_v2p,
+    swa_v2p,
     swa_mapping_ptr,  # [full_size + page_size + 1] int64, or None
     out_cache_loc_ptr,  # [num_out_tokens] int64, or None
     qlens_ptr,  # [bs] int, or None (Q_MODE_CUMSUM only)
@@ -57,21 +59,31 @@ def update_trtllm_mha_graph_metadata_kernel(
     swa_page_table_stride,
     # constexpr
     PAGE_SIZE: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
     HAS_SWA: tl.constexpr,
     HAS_SWA_OUT: tl.constexpr,
     Q_MODE: tl.constexpr,
     PAGE_BLOCK: tl.constexpr,
     BS_BLOCK: tl.constexpr,
     # 1: the page tables are refreshed out-of-graph, so rebuild only the
-    # seqlen metadata. 0 = static pool, full rebuild.
+    # seqlen metadata. Otherwise rebuild live pages from the current rows.
     SKIP_PAGE_TABLE: tl.constexpr = 0,
+    ROW_TILES: tl.constexpr = 1,
 ):
     pid = tl.program_id(axis=0)
+    # The final program is still the prefix sum. Only translated reads
+    # use multiple tiles and they never launch SWA write programs.
+    tile = pid % ROW_TILES
+    pid = pid // ROW_TILES
 
     if pid < bs:
-        # One program per batch row: cache_seqlens + page table row(s).
-        seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
-        tl.store(cache_seqlens_ptr + pid, seqlen)
+        global_seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
+        seqlen = (global_seqlen // DCP_SIZE + (DCP_RANK < global_seqlen % DCP_SIZE)).to(
+            tl.int32
+        )
+        if tile == 0:
+            tl.store(cache_seqlens_ptr + pid, seqlen)
 
         if not SKIP_PAGE_TABLE:
             req_pool_index = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
@@ -84,14 +96,25 @@ def update_trtllm_mha_graph_metadata_kernel(
             # Self-guard on the device-side seqlen: pages past cdiv(cache_seqlen,
             # PAGE_SIZE) keep stale values the attention kernels never read.
             num_live_pages = tl.minimum(tl.cdiv(seqlen, PAGE_SIZE), max_seq_pages)
-            for i in range(tl.cdiv(num_live_pages, PAGE_BLOCK)):
+            for i in range(tile, tl.cdiv(num_live_pages, PAGE_BLOCK), ROW_TILES):
                 page_idx = i * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
                 mask = page_idx < num_live_pages
                 token = tl.load(
-                    row_in + page_idx.to(tl.int64) * PAGE_SIZE, mask=mask, other=0
+                    row_in + page_idx.to(tl.int64) * PAGE_SIZE * DCP_SIZE + DCP_RANK,
+                    mask=mask,
+                    other=0,
                 )
-                tl.store(row_out + page_idx, token // PAGE_SIZE, mask=mask)
-                if HAS_SWA:
+                local_token = token // DCP_SIZE
+                page = local_token // PAGE_SIZE
+                if full_v2p is not None:
+                    # Row zero and unbound virtual pages read the sink.
+                    virtual = tl.maximum(page, 0)
+                    page = tl.maximum(tl.load(full_v2p + virtual, mask, 0), 0)
+                    if HAS_SWA:
+                        window = tl.maximum(tl.load(swa_v2p + virtual, mask, 0), 0)
+                        tl.store(swa_row_out + page_idx, window, mask)
+                tl.store(row_out + page_idx, page, mask=mask)
+                if HAS_SWA and full_v2p is None:
                     token64 = token.to(tl.int64)
                     # Real req_to_token slots are >=0; the token>=0 guard + other=-1 mirror
                     # the swa_out_cache_loc -1 sentinel (uniform handling, no wrap).
@@ -104,8 +127,13 @@ def update_trtllm_mha_graph_metadata_kernel(
         # Single program: cu_seqlens_k (+ optional cu_seqlens_q) cumsum.
         offs = tl.arange(0, BS_BLOCK)
         mask = offs < bs
-        seqlens = (tl.load(seq_lens_ptr + offs, mask=mask, other=0)).to(tl.int32)
-        seqlens = tl.where(mask, seqlens + seqlen_offset, 0)
+        global_seqlens = (
+            tl.load(seq_lens_ptr + offs, mask=mask, other=0) + seqlen_offset
+        ).to(tl.int32)
+        seqlens = (
+            global_seqlens // DCP_SIZE + (DCP_RANK < global_seqlens % DCP_SIZE)
+        ).to(tl.int32)
+        seqlens = tl.where(mask, seqlens, 0)
         tl.store(cu_seqlens_k_ptr + 1 + offs, tl.cumsum(seqlens, axis=0), mask=mask)
         if Q_MODE == 1:  # Q_MODE_CUMSUM
             qlens = tl.load(qlens_ptr + offs, mask=mask, other=0).to(tl.int32)
@@ -151,7 +179,11 @@ def update_trtllm_mha_graph_metadata(
     qlens=None,
     q_stride: int = 0,
     q_mode: int = Q_MODE_NONE,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
     skip_page_table: bool = False,
+    full_v2p=None,
+    swa_v2p=None,
 ):
     """Launch the fused metadata update (one kernel for the whole replay init).
 
@@ -159,10 +191,9 @@ def update_trtllm_mha_graph_metadata(
     page_table / swa_page_table row is (re)written; the tail keeps stale values
     across replays, so consumers must bound reads by cache_seqlens.
 
-    ``skip_page_table=True`` (the unified memory pool): the seqlen metadata is
-    still rebuilt in one launch, but the page-table writes are compiled out --
-    the bound tables are capture-stable read tables the `RunnerIds`
-    refreshes out-of-graph. ``page_table`` may then be None.
+    For unified decode, full_v2p and optional swa_v2p map virtual pages
+    independently. Writes still use the iteration's prepared locations.
+    skip_page_table leaves tables built outside the graph untouched.
     """
     if bs == 0:
         return
@@ -178,6 +209,9 @@ def update_trtllm_mha_graph_metadata(
         swa_page_table = None
     has_swa = swa_page_table is not None
     has_swa_out = swa_out_cache_loc is not None
+    if full_v2p is not None:
+        assert not has_swa_out and full_v2p.stride(0) == 1
+        assert not has_swa or (swa_v2p is not None and swa_v2p.stride(0) == 1)
 
     swa_out_len = swa_out_cache_loc.shape[0] if has_swa_out else 0
     if has_swa_out and out_cache_loc is not None:
@@ -189,12 +223,19 @@ def update_trtllm_mha_graph_metadata(
         out_cache_loc = swa_out_cache_loc
 
     grid_extra = triton.cdiv(swa_out_len, PAGE_BLOCK) if has_swa_out else 0
-    grid = (bs + 1 + grid_extra,)
+    # Parallelize dependent token and mapping loads on long rows. Bound the
+    # number of idle programs when short requests replay a wide capture.
+    row_tiles = 1
+    if full_v2p is not None:
+        row_tiles = max(1, min(triton.cdiv(max_seq_pages, PAGE_BLOCK), 1024 // bs))
+    grid = (bs * row_tiles + 1 + grid_extra,)
 
     update_trtllm_mha_graph_metadata_kernel[grid](
         req_pool_indices,
         seq_lens,
         req_to_token,
+        full_v2p,
+        swa_v2p,
         swa_mapping,
         out_cache_loc,
         qlens,
@@ -214,12 +255,15 @@ def update_trtllm_mha_graph_metadata(
         page_table.stride(0),
         swa_page_table.stride(0) if has_swa else 0,
         PAGE_SIZE=page_size,
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
         HAS_SWA=has_swa,
         HAS_SWA_OUT=has_swa_out,
         Q_MODE=q_mode,
         PAGE_BLOCK=PAGE_BLOCK,
         BS_BLOCK=triton.next_power_of_2(bs),
         SKIP_PAGE_TABLE=1 if skip_page_table else 0,
+        ROW_TILES=row_tiles,
     )
 
 

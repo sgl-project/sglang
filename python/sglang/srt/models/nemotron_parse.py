@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Nemotron 3.5 Parse: RADIO vision with a causal visual-prefix mBART decoder."""
+"""Nemotron 3.5 Parse: RADIO vision and a causal mBART decoder with DFlash2."""
 
 import math
 from array import array
@@ -283,12 +283,23 @@ class NemotronParseDecoder(nn.Module):
             ]
         )
         self.layer_norm = nn.LayerNorm(config.d_model)
+        self.capture_layer_ids: tuple[int, ...] = ()
 
     def forward(self, input_embeds, forward_batch):
         hidden_states = self.layernorm_embedding(input_embeds)
-        for layer in self.layers:
+        if not self.capture_layer_ids:
+            for layer in self.layers:
+                hidden_states = layer(hidden_states, forward_batch)
+            return self.layer_norm(hidden_states), None
+
+        captured = {}
+        for layer_id, layer in enumerate(self.layers):
             hidden_states = layer(hidden_states, forward_batch)
-        return self.layer_norm(hidden_states)
+            if layer_id in self.capture_layer_ids:
+                captured[layer_id] = hidden_states
+        # The draft projector expects the features in checkpoint order.
+        aux_hidden_states = [captured[layer_id] for layer_id in self.capture_layer_ids]
+        return self.layer_norm(hidden_states), aux_hidden_states
 
 
 class RadioMBartPrefixForCausalLM(nn.Module):
@@ -310,6 +321,9 @@ class RadioMBartPrefixForCausalLM(nn.Module):
     def get_embed_and_head(self):
         return self.decoder.embed_tokens.weight, self.lm_head.weight
 
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self.decoder.capture_layer_ids = tuple(layer_ids)
+
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
@@ -327,9 +341,9 @@ class RadioMBartPrefixForCausalLM(nn.Module):
                 multimodal_model=self,
                 positions=positions,
             )
-        hidden_states = self.decoder(input_embeds, forward_batch)
+        hidden_states, aux_hidden_states = self.decoder(input_embeds, forward_batch)
         return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
 
     def load_weights(self, weights):

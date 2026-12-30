@@ -8,8 +8,11 @@ models raised ``AttributeError``.
 
 import asyncio
 import gc
+import threading
 import unittest
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -138,6 +141,140 @@ class TestQwenVLCpuFallback(CustomTestCase):
             "sglang.srt.multimodal.serving_preprocessing.platforms",
             SimpleNamespace(current_platform=SimpleNamespace(empty_cache=empty_cache)),
         )
+
+    def test_async_cuda_decode_uses_io_worker_and_retries_on_cpu(self):
+        """An indexed CUDA reader must use the GPU-aware I/O pool before CPU retry."""
+        from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+        from sglang.srt.runtime_context import get_resources
+
+        vr = self._make_cuda_vr(device="cuda:1")
+        other = self._make_cuda_vr(device="cpu")
+        other._fps = 4.0
+
+        def decode(indices):
+            self.assertIs(threading.current_thread(), io_worker)
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+        def on_cpu():
+            self.assertIs(threading.current_thread(), cpu_worker)
+            return _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+
+        vr.get_frames_as_tensor = decode
+        vr.on_cpu = on_cpu
+        with (
+            ThreadPoolExecutor(max_workers=1) as io_executor,
+            ThreadPoolExecutor(max_workers=1) as cpu_executor,
+            get_resources().override(cpu_video_executor=cpu_executor),
+        ):
+            io_worker = io_executor.submit(threading.current_thread).result(timeout=3)
+            cpu_worker = cpu_executor.submit(threading.current_thread).result(timeout=3)
+            [(frames, metadata), (_, other_metadata)] = asyncio.run(
+                preprocess_video(
+                    [vr, other],
+                    io_executor,
+                    video_config={"nframes": 4},
+                    retry_on_cpu_after_gpu_oom=True,
+                )
+            )
+
+        self.assertEqual(frames.shape[0], 4)
+        self.assertEqual(metadata["total_num_frames"], 16)
+        self.assertEqual((metadata["fps"], other_metadata["fps"]), (8.0, 4.0))
+
+    def test_async_cpu_retry_keeps_original_sampling(self):
+        """A new FPS or frame count on reopen must not change frames or timestamps."""
+        from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+
+        io_executor = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        for count, fps in ((16, 4.0), (20, 8.0)):
+            with self.subTest(count=count, fps=fps):
+                vr = self._make_cuda_vr()
+                vr.get_frames_as_tensor = Mock(
+                    side_effect=torch.cuda.OutOfMemoryError()
+                )
+                vr.on_cpu = partial(_InMemoryVideo, _frames(count, 28, 56), fps=fps)
+                expected_frames, expected_metadata = self._run(vr, True)
+                [(frames, metadata)] = asyncio.run(
+                    preprocess_video(
+                        [vr],
+                        io_executor,
+                        video_config={},
+                        retry_on_cpu_after_gpu_oom=True,
+                    )
+                )
+
+                self.assertEqual((len(frames), metadata["duration"]), (4, 2.0))
+                self.assertEqual(
+                    (metadata["total_num_frames"], metadata["fps"]), (16, 8.0)
+                )
+                np.testing.assert_array_equal(
+                    metadata["frames_indices"], [0, 5, 10, 15]
+                )
+                np.testing.assert_equal(metadata, expected_metadata)
+                self.assertTrue(torch.equal(frames, expected_frames))
+
+    def test_cancel_cpu_retries_queued_behind_regular_decodes(self):
+        """CUDA failures must wait for CPU capacity and stay cancellable while queued."""
+        from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
+        from sglang.srt.runtime_context import get_resources
+
+        release = threading.Event()
+        cpu_started = threading.Barrier(3, timeout=5)
+        queued = threading.Event()
+        retry_started = threading.Event()
+
+        def busy_decode(indices):
+            cpu_started.wait()
+            if not release.wait(5):
+                raise TimeoutError("CPU decode was not released")
+            return torch.from_numpy(_frames(len(indices), 28, 56))
+
+        def on_cpu():
+            retry_started.set()
+            return _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+
+        cpu = [self._make_cuda_vr(device="cpu") for _ in range(2)]
+        for vr in cpu:
+            vr.get_frames_as_tensor = busy_decode
+        cuda = [self._make_cuda_vr() for _ in range(4)]
+        for vr in cuda:
+            vr.get_frames_as_tensor = Mock(side_effect=torch.cuda.OutOfMemoryError())
+            vr.on_cpu = on_cpu
+
+        async def run():
+            executor = get_resources().cpu_video_executor
+            submit = executor.submit
+            retries = []
+
+            def track_retry(*args, **kwargs):
+                future = submit(*args, **kwargs)
+                retries.append(future)
+                if len(retries) == len(cuda):
+                    queued.set()
+                return future
+
+            normal = asyncio.create_task(preprocess_video(cpu, pool, video_config={}))
+            try:
+                await asyncio.to_thread(cpu_started.wait)
+                with patch.object(executor, "submit", track_retry):
+                    fallback = asyncio.create_task(
+                        preprocess_video(
+                            cuda, pool, video_config={}, retry_on_cpu_after_gpu_oom=True
+                        )
+                    )
+                    self.assertTrue(await asyncio.to_thread(queued.wait, 2))
+                self.assertFalse(retry_started.is_set())
+                fallback.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(fallback, 2)
+                self.assertTrue(all(future.cancelled() for future in retries))
+            finally:
+                release.set()
+                await normal
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            asyncio.run(run())
+        self.assertFalse(retry_started.is_set())
 
     def test_decode_error_retries_on_cpu(self):
         """Retry fires for both OOM spellings and the NVDEC creation failure,
@@ -411,55 +548,94 @@ class TestQwenVLCpuFallback(CustomTestCase):
         empty_cache.assert_called()
 
     def test_float_cast_oom_falls_back_to_cpu(self):
-        """A cast OOM redoes the cast on the CPU copy of the resized frames."""
+        """A cast OOM redoes the cast on the CPU copy of the resized frames,
+        also when the OOM comes as a plain RuntimeError from a CUDA call."""
         import torchvision.transforms.functional as TF
 
         from sglang.srt.multimodal.qwen_vl_media_processing import (
             preprocess_qwen3_vl_video_sync,
         )
 
-        vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
-        gpu_resized = Mock(
-            spec=torch.Tensor,
-            device=torch.device("cuda"),
-            shape=(4, 3, 224, 224),
-        )
-        cpu_frames = Mock(spec=torch.Tensor, device=torch.device("cpu"))
-        gpu_resized.cpu.return_value = cpu_frames
-        gpu_resized.float.side_effect = torch.cuda.OutOfMemoryError(
-            "CUDA out of memory"
-        )
-        final = torch.zeros(4, 3, 224, 224, dtype=torch.float32)
-        cpu_frames.float.return_value = final
-        resize_inputs = []
-
-        def fake_resize(tensor, size, **kw):
-            resize_inputs.append(tensor)
-            return gpu_resized
-
-        empty_cache = Mock()
-        with (
-            patch.object(TF, "resize", side_effect=fake_resize),
-            self._platforms_with_empty_cache(empty_cache),
+        for error in (
+            torch.cuda.OutOfMemoryError("CUDA out of memory"),
+            RuntimeError("CUDA error: out of memory"),
         ):
-            video, metadata = preprocess_qwen3_vl_video_sync(
-                vr,
-                image_factor=28,
-                video_config={},
-                retry_on_cpu_after_gpu_oom=True,
-            )
+            with self.subTest(error=type(error).__name__):
+                vr = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
+                gpu_resized = Mock(
+                    spec=torch.Tensor,
+                    device=torch.device("cuda"),
+                    shape=(4, 3, 224, 224),
+                )
+                cpu_frames = Mock(spec=torch.Tensor, device=torch.device("cpu"))
+                gpu_resized.cpu.return_value = cpu_frames
+                gpu_resized.float.side_effect = error
+                final = torch.zeros(4, 3, 224, 224, dtype=torch.float32)
+                cpu_frames.float.return_value = final
+                resize_inputs = []
 
-        # The resize ran once on the decoded frames; the float cast
-        # OOM'd on GPU and the helper redid it on the CPU copy of the
-        # resized frames.
-        self.assertEqual(len(resize_inputs), 1)
-        self.assertEqual(resize_inputs[0].device.type, "cpu")
-        gpu_resized.float.assert_called()
-        gpu_resized.cpu.assert_called_once_with()
-        cpu_frames.float.assert_called_once_with()
-        self.assertIs(video, final)
-        self.assertEqual(metadata["fps"], 8.0)
-        self.assertTrue(empty_cache.called)
+                def fake_resize(tensor, size, **kw):
+                    resize_inputs.append(tensor)
+                    return gpu_resized
+
+                empty_cache = Mock()
+                with (
+                    patch.object(TF, "resize", side_effect=fake_resize),
+                    self._platforms_with_empty_cache(empty_cache),
+                ):
+                    video, metadata = preprocess_qwen3_vl_video_sync(
+                        vr,
+                        image_factor=28,
+                        video_config={},
+                        retry_on_cpu_after_gpu_oom=True,
+                    )
+
+                # The resize ran once on the decoded frames; the float cast
+                # OOM'd on GPU and the helper redid it on the CPU copy of the
+                # resized frames.
+                self.assertEqual(len(resize_inputs), 1)
+                self.assertEqual(resize_inputs[0].device.type, "cpu")
+                gpu_resized.float.assert_called()
+                gpu_resized.cpu.assert_called_once_with()
+                cpu_frames.float.assert_called_once_with()
+                self.assertIs(video, final)
+                self.assertEqual(metadata["fps"], 8.0)
+                self.assertTrue(empty_cache.called)
+
+    def test_gpu_video_resizes_a_chunk_of_frames_at_a_time(self):
+        """A long GPU video resizes in chunks to the same frames; a CPU one whole."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal import qwen_vl_media_processing
+        from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
+
+        chunk_frames = qwen_vl_media_processing._GPU_RESIZE_CHUNK_FRAMES
+        frames = torch.randint(
+            0, 256, (2 * chunk_frames + 5, 3, 40, 56), dtype=torch.uint8
+        )
+        gpu_video = Mock(
+            spec=torch.Tensor, device=torch.device("cuda"), shape=frames.shape
+        )
+        gpu_video.split.side_effect = frames.split
+        kwargs = dict(interpolation=TF.InterpolationMode.BICUBIC, antialias=True)
+        expected = TF.resize(frames, [28, 42], **kwargs)
+        real_resize = TF.resize
+        batch_sizes = []
+
+        def recording_resize(tensor, size, **kw):
+            batch_sizes.append(tensor.shape[0])
+            return real_resize(tensor, size, **kw)
+
+        with patch.object(TF, "resize", side_effect=recording_resize):
+            for video, sizes in (
+                (gpu_video, [chunk_frames, chunk_frames, 5]),
+                (frames, [len(frames)]),
+            ):
+                batch_sizes.clear()
+                with self.subTest(device=video.device.type):
+                    result = _resize_frames(video, [28, 42], True, **kwargs)
+                    self.assertTrue(torch.equal(result, expected))
+                    self.assertEqual(batch_sizes, sizes)
 
     def test_resize_oom_flag_off(self):
         """Without the flag an OOM propagates: no CPU copy, no empty_cache."""
@@ -486,6 +662,23 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         video.cpu.assert_not_called()
         empty_cache.assert_not_called()
+
+    def test_token_space_strategy_enables_retry(self):
+        """The strategy passes a live flag down, not a getattr that defaults off."""
+        from sglang.srt.multimodal.token_space_mm_process.models.qwen_vl import (
+            QwenTokenSpaceProcessStrategy,
+        )
+
+        hf_config = SimpleNamespace(
+            model_type="qwen3_vl",
+            image_token_id=151655,
+            video_token_id=151656,
+            vision_start_token_id=151652,
+            vision_end_token_id=151653,
+            vision_config=SimpleNamespace(temporal_patch_size=2, spatial_merge_size=2),
+        )
+        strategy = QwenTokenSpaceProcessStrategy(hf_config, SimpleNamespace())
+        self.assertTrue(strategy.retry_on_cpu_after_gpu_oom)
 
 
 if __name__ == "__main__":

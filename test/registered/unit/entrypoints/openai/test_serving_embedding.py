@@ -100,6 +100,10 @@ class _MockTemplateManager:
         self.jinja_template_may_reorder_tool_results = False
 
 
+def _float_request(inputs):
+    return EmbeddingRequest(model="test-model", input=inputs, encoding_format="float")
+
+
 class ServingEmbeddingTestCase(unittest.TestCase):
     def setUp(self):
         """Set up test fixtures."""
@@ -112,45 +116,25 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         self.request = Mock(spec=Request)
         self.request.headers = {}
 
-        self.basic_req = EmbeddingRequest(
-            model="test-model",
-            input="Hello, how are you?",
-            encoding_format="float",
-        )
-        self.list_req = EmbeddingRequest(
-            model="test-model",
-            input=["Hello, how are you?", "I am fine, thank you!"],
-            encoding_format="float",
-        )
-        self.multimodal_req = EmbeddingRequest(
-            model="test-model",
-            input=[
+        self.basic_req = _float_request("Hello, how are you?")
+        self.list_req = _float_request(["Hello, how are you?", "I am fine, thank you!"])
+        self.multimodal_req = _float_request(
+            [
                 MultimodalEmbeddingInput(text="Hello", image="base64_image_data"),
                 MultimodalEmbeddingInput(text="World", image=None),
-            ],
-            encoding_format="float",
+            ]
         )
-        self.image_only_multimodal_req = EmbeddingRequest(
-            model="test-model",
-            input=[
-                MultimodalEmbeddingInput(text=None, image="base64_image_data"),
-            ],
-            encoding_format="float",
+        self.image_only_multimodal_req = _float_request(
+            [MultimodalEmbeddingInput(text=None, image="base64_image_data")]
         )
-        self.video_multimodal_req = EmbeddingRequest(
-            model="test-model",
-            input=[
+        self.video_multimodal_req = _float_request(
+            [
                 MultimodalEmbeddingInput(
                     text="Describe", image=None, video="base64_video_data"
-                ),
-            ],
-            encoding_format="float",
+                )
+            ]
         )
-        self.token_ids_req = EmbeddingRequest(
-            model="test-model",
-            input=[1, 2, 3, 4, 5],
-            encoding_format="float",
-        )
+        self.token_ids_req = _float_request([1, 2, 3, 4, 5])
 
     def test_convert_single_string_request(self):
         """Test converting single string request to internal format."""
