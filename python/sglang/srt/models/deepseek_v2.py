@@ -1154,14 +1154,10 @@ class DeepseekV2MoE(nn.Module):
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
 
-        provider = (
-            self.experts.dispatcher.fused_experts
-            if _is_npu and self.moe_a2a_backend.is_ascend_ops()
-            else None
-        )
-        self._combine_includes_shared = provider is not None
-        if provider is not None:
-            provider.configure_layer(self)
+        self._combine_includes_shared = False
+        if _is_npu and self.moe_a2a_backend.is_ascend_ops():
+            dispatcher = self.experts.dispatcher
+            self._combine_includes_shared = dispatcher.bind_shared_experts(self)
 
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.

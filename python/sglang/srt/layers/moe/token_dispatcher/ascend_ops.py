@@ -274,6 +274,13 @@ class AscendOpsDispatcher(BaseDispatcher):
         ) // width
         self._update_fused_buffer_capacity()
 
+    def bind_shared_experts(self, moe) -> bool:
+        """Return whether Combine owns the shared FFN and routed scaling."""
+        if self.fused_experts is None:
+            return False
+        self.fused_experts.configure_layer(moe)
+        return True
+
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
 

@@ -8,6 +8,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
+from sglang.srt.layers.moe import mega_gate
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -142,6 +143,22 @@ def fused_topk_npu(
         expert_location_dispatch_info=expert_location_dispatch_info,
         layer_id=layer_id,
     )
+
+
+def mega_gate_route_slots(moe, rows, dispatch_info):
+    provider = moe.experts.dispatcher.fused_experts
+    if (
+        provider is None
+        or (
+            dispatch_info is not None
+            and dispatch_info.ep_dispatch_algorithm != "static"
+        )
+        or (not moe.is_hash and routing_simulation_enabled())
+        or mega_gate._captures_routed_experts(moe)
+        or get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
+        return None
+    return provider.route_slots(moe.experts.is_draft, rows)
 
 
 def _finalize_topk_npu(
