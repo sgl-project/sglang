@@ -218,6 +218,7 @@ def _build_replay_batch(*, batch, runner, rows):
     replay.sampling_info = None
     replay.has_grammar = False
     replay.multimodal_inputs = [None] * len(reqs)
+    replay.cp_bcg_mm_replay_verified = False
     replay.engram_history = _engram_history(reqs=reqs, starts=starts, runner=runner)
     _set_execution_counts(batch=replay, scheduled=batch)
     return replay
@@ -273,6 +274,7 @@ def _fold_batch(*, batch, runner, rows) -> FoldedExtend:
     folded.prefix_lens = pre
     folded.extend_lens = new_ext
     folded.extend_num_tokens = fold_off
+    folded.cp_bcg_mm_replay_verified = False
     if batch.extend_logprob_start_lens is not None:
         folded.extend_logprob_start_lens = [
             x + r for x, r in zip(batch.extend_logprob_start_lens, replay)

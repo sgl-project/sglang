@@ -852,6 +852,7 @@ class TboForwardBatchPreparer:
                 temperature=None,
                 top_p=None,
                 mm_inputs=None,
+                cp_bcg_mm_replay_verified=False,
                 top_logprobs_nums=None,
                 input_candidate_selectors=None,
                 token_ids_logprobs=None,

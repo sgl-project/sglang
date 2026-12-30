@@ -910,6 +910,37 @@ class TestDeepseekV41ModelEPD(CustomTestCase):
                 self.assertFalse(runner.can_run_graph(_forward_batch([12], [8], [img])))
                 self.assertEqual(scan_count, 4)
 
+                # Decode / prefill-disabled / text-only votes skip CP MM flag writes.
+                for batch_kwargs, vote_kwargs in (
+                    (
+                        dict(mode=ForwardMode.DECODE),
+                        dict(coordinated_prefill=False, breakable_prefill=False),
+                    ),
+                    (
+                        dict(mode=ForwardMode.EXTEND),
+                        dict(coordinated_prefill=False, breakable_prefill=False),
+                    ),
+                    (
+                        dict(mode=ForwardMode.EXTEND, mm_inputs=None),
+                        dict(coordinated_prefill=True, breakable_prefill=True),
+                    ),
+                ):
+                    text_sb = _schedule_batch(
+                        [16],
+                        [8],
+                        batch_kwargs.get("mm_inputs", [img]),
+                        mode=batch_kwargs["mode"],
+                    )
+                    _local_prefill_cuda_graph_vote(
+                        local_batch=text_sb,
+                        num_tokens=8,
+                        prefill_graph_runner=runner,
+                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                        model_config=None,
+                        **vote_kwargs,
+                    )
+                    self.assertFalse(hasattr(text_sb, "cp_bcg_mm_replay_verified"))
+
             # Log-once check: non-overlapping and oversized batches emit 0 logs;
             # repeated eligible overlapping chunks emit INFO exactly once.
             dsv4_bcg.logger.info_once.cache_clear()

@@ -503,8 +503,6 @@ def _local_prefill_cuda_graph_vote(
     its 1-token-extend view, so the vote and post-sync conversion agree.
     num_tokens is the rows this rank gathers, encoder replay rows folded in,
     which an extend replay runs."""
-    if local_batch is not None:
-        local_batch.cp_bcg_mm_replay_verified = False
     if local_batch is None or local_batch.forward_mode.is_idle():
         return True
     if not coordinated_prefill:
@@ -602,12 +600,11 @@ def _local_prefill_cuda_graph_vote(
         and _has_bidir_prefill_reqs(local_batch),
     )
     if (
-        can_replay
-        and mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         and contains_mm_inputs
         and getattr(prefill_graph_runner, "enable_cp_bcg_capture", False)
     ):
-        local_batch.cp_bcg_mm_replay_verified = True
+        local_batch.cp_bcg_mm_replay_verified = can_replay
     return can_replay
 
 
