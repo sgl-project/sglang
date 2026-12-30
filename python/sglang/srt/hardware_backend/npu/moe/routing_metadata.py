@@ -1,4 +1,4 @@
-"""Routing metadata shared by MegaGate and MegaMoE on NPU."""
+"""NPU routing masks and physical padding IDs."""
 
 from __future__ import annotations
 
@@ -16,12 +16,16 @@ from sglang.srt.utils.device import is_npu
 
 @functools.cache
 def get_padding_expert_ids(
-    topk: int, device: torch.device, *, expert_start: int
+    topk: int, device: torch.device, *, expert_start: int, num_experts: int
 ) -> torch.Tensor:
     # Dispatch needs distinct physical IDs even for zero-weight rows.
-    return torch.arange(
+    ids = torch.arange(
         expert_start, expert_start + topk, dtype=torch.int32, device=device
     )
+    # When a shard is narrower than Top-K, wrap the last rank onto rank zero.
+    if expert_start + topk > num_experts:
+        ids.remainder_(num_experts)
+    return ids
 
 
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}

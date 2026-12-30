@@ -492,8 +492,8 @@ class TestDispatchLowLatency(CustomTestCase):
 
 
 class TestAscendOpsRouting(CustomTestCase):
-    def test_visual_bias_and_padding_on_gate_fallback(self):
-        """Image rows keep their own experts when MegaGate falls back."""
+    def test_visual_bias_is_independent_of_batch_composition(self):
+        """The same model IDs must route identically alone and in mixed batches."""
         from sglang.srt.hardware_backend.npu.moe import topk
         from sglang.srt.layers.moe.topk import TopKConfig
 
@@ -513,9 +513,6 @@ class TestAscendOpsRouting(CustomTestCase):
                 topk_config=config, routing_inputs=lambda: (torch.tensor(2), None)
             ),
         )
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND, contains_mm_inputs=lambda: True
-        )
 
         def gate(*, x, bias, k, **kwargs):
             ids = (x + bias).topk(k).indices
@@ -533,12 +530,19 @@ class TestAscendOpsRouting(CustomTestCase):
             get_forward().scoped(npu_moe_valid_topk_ids=False),
         ):
             logits = torch.zeros(3, 4)
-            out = topk.ascend_ops_topk(
-                moe, logits, logits, torch.tensor([7, 99, 7]), batch
-            )
+            for has_mm in (True, False):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    contains_mm_inputs=lambda has_mm=has_mm: has_mm,
+                )
+                out = topk.ascend_ops_topk(
+                    moe, logits, logits, torch.tensor([7, 99, 7]), batch
+                )
+                self.assertEqual(out.topk_ids.tolist(), [[0, 1], [3, 2], [0, 1]])
+                self.assertEqual(
+                    out.topk_weights.tolist(), [[0.5, 0.5], [0.5, 0.5], [0, 0]]
+                )
             self.assertTrue(get_forward().npu_moe_valid_topk_ids)
-        self.assertEqual(out.topk_ids.tolist(), [[0, 1], [3, 2], [0, 1]])
-        self.assertEqual(out.topk_weights.tolist(), [[0.5, 0.5], [0.5, 0.5], [0, 0]])
 
 
 class TestMegaMoEStateContract(CustomTestCase):
@@ -862,6 +866,19 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         names = self._op_names(recorder)
         self.assertTrue(any("aten.all" in n for n in names), names)
 
+    def test_padding_wraps_across_narrow_expert_shards(self):
+        # One padded row per rank, 384 experts, EP128, Top-6.
+        ids = torch.stack(
+            [
+                self.routing.get_padding_expert_ids(
+                    6, torch.device("cpu"), expert_start=start, num_experts=384
+                )
+                for start in range(0, 384, 3)
+            ]
+        )
+        self.assertEqual(ids[-1].tolist(), [381, 382, 383, 0, 1, 2])
+        self.assertEqual(torch.bincount(ids.flatten()).tolist(), [2] * 384)
+
     def test_mask_cache_is_scoped_to_each_forward_context(self):
         count = torch.tensor(4, dtype=torch.int32)
 
@@ -929,7 +946,12 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         )
         x = torch.randn((6, _HIDDEN), dtype=torch.bfloat16)
         px, pids, pw, mask1 = self.mega_mod._prepare_inputs_fast(
-            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+            x,
+            state,
+            is_arch35=False,
+            compact_index=False,
+            num_experts=128,
+            num_token_non_padded=None,
         )
         self.assertEqual(tuple(px.shape), (512, _HIDDEN))
         self.assertEqual(tuple(pids.shape), (512, 8))
@@ -941,7 +963,12 @@ class TestMegaMoEFastPrepare(CustomTestCase):
         self.assertEqual(int(mask1[6:].sum()), 0)
 
         _, _, _, mask2 = self.mega_mod._prepare_inputs_fast(
-            x, state, is_arch35=False, compact_index=False, num_token_non_padded=None
+            x,
+            state,
+            is_arch35=False,
+            compact_index=False,
+            num_experts=128,
+            num_token_non_padded=None,
         )
         self.assertIs(mask1, mask2)
 
@@ -958,6 +985,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
             state_full,
             is_arch35=False,
             compact_index=False,
+            num_experts=128,
             num_token_non_padded=None,
         )
         self.assertIsNone(mask_full)
@@ -969,6 +997,7 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 state,
                 is_arch35=False,
                 compact_index=False,
+                num_experts=128,
                 num_token_non_padded=None,
             )
         self.assertIsNotNone(mask_cap)

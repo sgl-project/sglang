@@ -375,14 +375,17 @@ def _pad_inputs(
 
 
 def _prepare_inputs(
-    x: torch.Tensor, state: _MegaMoEState, is_arch35: bool
+    x: torch.Tensor, state: _MegaMoEState, is_arch35: bool, num_experts: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     rows, topk = state.topk_ids.shape
     ids = state.topk_ids.to(torch.int32).contiguous()
     weights = state.topk_weights.float().contiguous()
     active = (ids >= 0).all(dim=-1) & (weights != 0).any(dim=-1)
     padding_ids = get_padding_expert_ids(
-        topk, ids.device, expert_start=state.padding_expert_start
+        topk,
+        ids.device,
+        expert_start=state.padding_expert_start,
+        num_experts=num_experts,
     )
     ids = torch.where(active[:, None], ids, padding_ids)
     weights = torch.where(active[:, None], weights, 0)
@@ -570,6 +573,7 @@ def _prepare_inputs_fast(
     *,
     is_arch35: bool,
     compact_index: bool,
+    num_experts: int,
     num_token_non_padded: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     rows = x.shape[0]
@@ -583,7 +587,10 @@ def _prepare_inputs_fast(
 
     if not compact_index and rows < state.buffer_capacity:
         padding_ids = get_padding_expert_ids(
-            ids.shape[1], ids.device, expert_start=state.padding_expert_start
+            ids.shape[1],
+            ids.device,
+            expert_start=state.padding_expert_start,
+            num_experts=num_experts,
         )
         x, ids, weights = _pad_inputs(
             x, ids, weights, state.buffer_capacity - rows, padding_ids
@@ -699,10 +706,11 @@ def run_mega_moe(
             state,
             is_arch35=is_arch35,
             compact_index=compact_index,
+            num_experts=config.num_experts,
             num_token_non_padded=num_token_non_padded,
         )
     else:
-        x, ids, weights, mask = _prepare_inputs(x, state, is_arch35)
+        x, ids, weights, mask = _prepare_inputs(x, state, is_arch35, config.num_experts)
     megamoe_kwargs = dict(
         l1_weights=w13,
         l2_weights=w2,

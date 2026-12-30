@@ -27,9 +27,6 @@ from sglang.srt.layers.moe.topk import (
     select_experts,
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
-from sglang.srt.model_executor.runner_utils.prefill_graph import (
-    is_in_prefill_graph_scope,
-)
 from sglang.srt.runtime_context import get_exec, get_forward
 
 if TYPE_CHECKING:
@@ -122,11 +119,12 @@ def finalize_mega_gate_ids(
     # Dispatch counts zero-weight routes. Choose padding in physical space so
     # expert rebalancing cannot move every rank's padding to the same peer.
     if valid is not None:
-        topk = ids.shape[1]
+        dispatcher = moe.experts.dispatcher
         padding_ids = get_padding_expert_ids(
-            topk,
+            ids.shape[1],
             ids.device,
-            expert_start=moe.experts.dispatcher.padding_expert_start(topk),
+            expert_start=dispatcher.ep_rank * dispatcher.num_local_experts,
+            num_experts=dispatcher.num_experts,
         )
         ids = torch.where(valid[:, None], ids, padding_ids)
     return ids
@@ -159,15 +157,16 @@ def try_mega_gate(
 def _use_visual_bias(moe, input_ids, forward_batch) -> bool:
     if moe.gate.e_score_correction_bias_vl is None or input_ids is None:
         return False
-    # A captured prefill bucket can replay different image positions.
-    return forward_batch is None or (
-        forward_batch.forward_mode.is_extend_without_speculative()
-        and (is_in_prefill_graph_scope() or forward_batch.contains_mm_inputs())
+    # Match vision_topk: normalized image IDs select the visual bias per
+    # row, regardless of batch composition or prefill graph capture.
+    return (
+        forward_batch is None
+        or forward_batch.forward_mode.is_extend_without_speculative()
     )
 
 
 def ascend_ops_topk(moe, hidden_states, logits, input_ids, forward_batch):
-    """Keep visual correction bias when the fused router falls back."""
+    """Select visual correction bias for image rows on AscendOps."""
     if not _use_visual_bias(moe, input_ids, forward_batch):
         return moe.topk(hidden_states, logits)
 
