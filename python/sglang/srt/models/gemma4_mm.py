@@ -52,13 +52,13 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.gemma4_audio import Gemma4AudioEncoder
 from sglang.srt.models.gemma4_causal import (
     Gemma4TextModel,
     load_tied_lm_head,
     pp_filter_load_weight,
 )
-from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.models.gemma_common.gemma4_audio import Gemma4AudioEncoder
+from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.gemma4_validation import (
@@ -162,6 +162,10 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
     vision_weight_prefixes = _VISION_WEIGHT_PREFIXES + _AUDIO_WEIGHT_PREFIXES
     config_class = Gemma4Config
     """Gemma4 multimodal model for conditional generation."""
+
+    # Linear weights are not read or rewritten before process_weights_after_loading
+    # (QuantizationConfig.model_quantize_while_loading).
+    quantize_while_loading = True
 
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [

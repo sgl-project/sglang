@@ -65,6 +65,22 @@ for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
     )
 del _name
 
+register_op(
+    "gemm.fp8_scaled_mm_cpu",
+    KernelBackend.AOT,
+    frozenset({CapabilityRequirement.CPU}),
+    target="sglang.kernels.ops.gemm:fp8_scaled_mm_cpu",
+)
+
+
+def fp8_scaled_mm_cpu(x, weight, scales, block_size, bias, input_scale=None):
+    import sgl_kernel  # noqa: F401
+    import torch
+
+    return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+        x, weight, scales, block_size, bias, x.dtype, True, input_scale
+    )
+
 
 def npu_w8a8_block_fp8_linear(
     input: torch.Tensor,
@@ -485,6 +501,7 @@ __all__ = [
     "dual_gemm_swiglu_fp8",
     "dual_gemm_swiglu_quack",
     "fp8_scaled_mm",
+    "fp8_scaled_mm_cpu",
     "kimi_k3_tiny_gemm",
     "low_latency_mxfp8_linear",
     "low_latency_mxfp8_supported",
@@ -509,6 +526,12 @@ for _op in (
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="dsv4_wo_a")
 del _op
 register_op(
+    "gemm.wo_a_einsum_mxfp8_sm103",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}),
+    module="dsv4_wo_a_einsum_sm103",
+)
+register_op(
     "gemm.hopper_bf16_gemv",
     KernelBackend.JIT,
     capabilities=spec.CUDA_SM90_ONLY | spec.CUDA_SM12X,
@@ -526,6 +549,15 @@ register_op(
     spec.CUDA_SM12X,
     module="sm12x_bf16_gemv",
 )
+# gfx950 DeepSeek-V4 attention block-fp8 GEMM variants over aiter (bit-equal to its dispatch).
+for _fn in ("wqkv_a_split_k_partials", "prefill_tile_gemm"):
+    register_op(
+        f"gemm.dsv4_attn_{_fn}",
+        KernelBackend.AITER,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.gemm.dsv4_attn_blockscale_hip:{_fn}",
+    )
+del _fn
 for _name, _backend, _module in (
     ("nvfp4_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
     ("mxfp8_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
@@ -645,6 +677,16 @@ for _op, _target in (
         target=f"sglang.kernels.ops.gemm.{_target}",
     )
 del _op, _target
+# gfx942: the small-M FP8 block-scale linear with fused activation quant
+# that fp8_utils tries before the aiter quant + CK GEMM pair; registered for inventory.
+register_op(
+    "gemm.smallm_fp8_bs_linear_gfx942",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target=(
+        "sglang.kernels.ops.gemm.smallm_fp8_blockscale_gfx942:try_smallm_fp8_bs_linear"
+    ),
+)
 register_op(
     "gemm.project_active_codebook_logits",
     KernelBackend.TRITON,
@@ -652,6 +694,7 @@ register_op(
     module="codebook_projection",
 )
 register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.blackwell_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM10X)
 register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 
@@ -668,3 +711,24 @@ del _dtype
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn
+
+
+# DeepSeek-V4 gfx950 attention projections, bound per layer at load by
+# srt/models/deepseek_common/amd/deepseek_v4_attn_proj_gfx950.py; each returns None (the
+# caller's aiter chain) outside its tuned rows.
+for _op, _backend, _target in (
+    ("dsv4_wqkv_a_gemm", KernelBackend.TRITON, "dsv4_wqkv_a_gfx950:wqkv_a_gemm"),
+    (
+        "dsv4_wo_a_bmm_preshuffled",
+        KernelBackend.FLYDSL,
+        "dsv4_o_proj_gfx950:wo_a_bmm_preshuffled",
+    ),
+    ("dsv4_wo_b_gemm", KernelBackend.FLYDSL, "dsv4_o_proj_gfx950:wo_b_gemm"),
+):
+    register_op(
+        f"gemm.{_op}",
+        _backend,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.gemm.{_target}",
+    )
+del _op, _backend, _target

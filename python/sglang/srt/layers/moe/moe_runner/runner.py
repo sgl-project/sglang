@@ -79,9 +79,10 @@ class MoeRunner:
             raise ValueError(
                 "--moe-runner-backend hpc_ops was requested, but this MoE "
                 f"layer's quantization method selected the "
-                f"'{runner_backend.value}' runner (hpc_ops only supports FP8 "
-                "blockwise / per-tensor quantized MoE). Remove "
-                "--moe-runner-backend hpc_ops for this model."
+                f"'{runner_backend.value}' runner (hpc_ops supports FP8 "
+                "blockwise / per-tensor MoE on SM90, and SM120 W8A8 / W4A8 "
+                "via fuse_moe_mxfp8). Remove --moe-runner-backend hpc_ops "
+                "for this model."
             )
 
         a2a_backend = get_moe_a2a_backend()
@@ -184,9 +185,14 @@ class MoeRunner:
             runner_backend.is_flashinfer_trtllm()
             or runner_backend.is_flashinfer_trtllm_routed()
             or runner_backend.is_flashinfer_cutedsl()
-            or runner_backend.is_flashinfer_cutlass()
         ):
             self.runner_core = None  # Fused path only.
+        elif runner_backend.is_flashinfer_cutlass():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+                FlashInferCutlassRunnerCore,
+            )
+
+            self.runner_core = FlashInferCutlassRunnerCore(config)
         elif runner_backend.is_flashinfer_batch_invariant():
             if lora_enabled:
                 raise NotImplementedError(
@@ -221,17 +227,28 @@ class MoeRunner:
         elif runner_backend.is_hpc_ops():
             import torch
 
+            from sglang.srt.layers.moe.moe_runner.hpc_ops import (
+                has_hpc_ops_sm120_moe,
+                is_hpc_ops_sm120,
+            )
+
             major, minor = torch.cuda.get_device_capability()
-            if major != 9:
+            if major != 9 and not (is_hpc_ops_sm120() and has_hpc_ops_sm120_moe()):
                 raise ValueError(
                     "--moe-runner-backend hpc_ops requires an SM90 (Hopper) "
-                    "GPU (the HPC-Ops kernels ship sm90a only), got "
+                    "GPU, or SM120 with HPC-Ops fuse_moe_mxfp8, got "
                     f"sm{major}{minor}."
                 )
             self.runner_core = None  # HPC-Ops only supports the fused path
             # Import here (not at module top, to avoid a circular import) to
             # register the hpc_ops fused func before the pool lookup.
             from sglang.srt.layers.moe.moe_runner import hpc_ops  # noqa: F401
+        elif runner_backend.is_mlu():
+            # MLU adapters reach TopK, which needs the MoE package exports.
+            # Defer until package initialization is complete.
+            from sglang.srt.layers.moe.moe_runner.mlu import MLURunnerCore
+
+            self.runner_core = MLURunnerCore(config)
         else:
             raise NotImplementedError(f"Unsupported runner backend: {runner_backend}")
 

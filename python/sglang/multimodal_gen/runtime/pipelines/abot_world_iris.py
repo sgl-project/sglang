@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     initialize_model,
 )
 from sglang.multimodal_gen.runtime.loader.wan_vae_weights import map_wan22_vae_key
+from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
 from sglang.multimodal_gen.runtime.models.dits.abot_world_iris import (
     IrisTransformer3DModel,
 )
@@ -33,7 +34,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.a
     IrisFirstFrameStage,
     IrisInputStage,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 
 
 class ABotWorldIrisPipeline(WanCausalDMDPipeline):
