@@ -28,8 +28,21 @@ def find_violation_in_log(
     return False
 
 
+def protected_tokens_by_runner(
+    log_text: str, *, tp_rank: int | None = None
+) -> dict[str, list[int]]:
+    """Cumulative counts per runner, optionally restricted to one TP rank."""
+    prefix = rf"\bTP{tp_rank}\b.*?" if tp_rank is not None else ""
+    counts: dict[str, list[int]] = {}
+    for runner, count in re.findall(
+        prefix + r"\[canary\] runner=(\S+) step=\d+ protected_tokens=(\d+)", log_text
+    ):
+        counts.setdefault(runner, []).append(int(count))
+    return counts
+
+
 def assert_no_violation_in_log(log_text: str) -> None:
-    if "kv_canary violation:" in log_text:
+    if "kv_canary violation:" in log_text or "kv-canary: prefix error" in log_text:
         raise AssertionError(
             f"Unexpected canary violation found. Log tail:\n{log_text[-2000:]}"
         )

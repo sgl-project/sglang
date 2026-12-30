@@ -50,6 +50,11 @@ def _phase_check_kernel(
 class SimplePhaseChecker:
     """GPU-side state machine for any int-keyed phase sequence."""
 
+    @staticmethod
+    def allocation_bytes() -> int:
+        """The device bytes a checker holds: its phase and its assert flag."""
+        return 2 * torch.int32.itemsize
+
     def __init__(self, *, initial_phase: int | IntEnum, device: torch.device) -> None:
         self._initial_phase = int(initial_phase)
         self._device = device
@@ -66,9 +71,14 @@ class SimplePhaseChecker:
 
     def enable_assert(self) -> None:
         """Reset phase to initial_phase, then enable the device-side assert."""
-        self._reset_to_idle()
+        self.reset_to_idle()
         self._enable_assert_device.fill_(1)
         _host_debug("[SimplePhaseChecker.enable_assert] assert ENABLED")
+
+    def disable_assert(self) -> None:
+        """Disable the device-side assert in place without changing phase."""
+        self._enable_assert_device.fill_(0)
+        _host_debug("[SimplePhaseChecker.disable_assert] assert DISABLED")
 
     def update(
         self,
@@ -93,10 +103,11 @@ class SimplePhaseChecker:
             CALLER_TAG=caller_tag,
         )
 
-    def _reset_to_idle(self) -> None:
+    def reset_to_idle(self) -> None:
+        """Reset phase back to initial_phase without changing assertion mode."""
         self._phase.fill_(self._initial_phase)
         _host_debug(
-            f"[SimplePhaseChecker._reset_to_idle] phase reset to {self._initial_phase}"
+            f"[SimplePhaseChecker.reset_to_idle] phase reset to {self._initial_phase}"
         )
 
     def _resolve_caller_tag(self, caller_name: str) -> int:

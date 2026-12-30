@@ -31,6 +31,8 @@ from unittest import mock
 import torch
 
 from sglang.srt import platforms
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -404,6 +406,48 @@ class TestSkipPrefilledInputs(CustomTestCase):
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
 
 
+class TestKvCanaryReadFence(CustomTestCase):
+    def _read_end(self, declared, *, canary, marker=True):
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(canary_manager=canary),
+            in_graph_metadata_prep_done=object() if marker else None,
+        )
+        backend = SimpleNamespace(shared_read_ends=lambda mode: declared)
+        return DecodeCudaGraphRunner._resolve_shared_read_ends(
+            runner, backend, ForwardMode.DECODE
+        )
+
+    def test_read_end_follows_the_canary_resolve(self):
+        self.assertIs(
+            self._read_end(SharedReadEnds.PRE_REPLAY, canary=None),
+            SharedReadEnds.PRE_REPLAY,
+        )
+        canary = SimpleNamespace(reads_shared_tables_after_forward=False)
+        for declared in (SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY):
+            self.assertIs(
+                self._read_end(declared, canary=canary), SharedReadEnds.IN_REPLAY
+            )
+
+    def test_missing_marker_defers_a_canary_reader_until_replay_ends(self):
+        canary = SimpleNamespace(reads_shared_tables_after_forward=False)
+        for declared in (SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY):
+            self.assertIs(
+                self._read_end(declared, canary=canary, marker=False),
+                SharedReadEnds.POST_REPLAY,
+            )
+
+    def test_a_canary_read_after_the_forward_publishes_no_event(self):
+        canary = SimpleNamespace(reads_shared_tables_after_forward=True)
+        for declared in (
+            SharedReadEnds.PRE_REPLAY,
+            SharedReadEnds.IN_REPLAY,
+            SharedReadEnds.POST_REPLAY,
+        ):
+            self.assertIs(
+                self._read_end(declared, canary=canary), SharedReadEnds.UNKNOWN
+            )
+
+
 class TestInstalledRunnerClass(CustomTestCase):
     def test_an_installed_runner_class_wins(self):
         from sglang.srt.model_executor.model_runner import ModelRunner
@@ -446,6 +490,171 @@ class TestCapturePadsRows(CustomTestCase):
                     padded_replay,
                     f"{capture_bs=} {bs=}",
                 )
+
+
+class TestLateDecodeGraphRecaptureGuard(CustomTestCase):
+    def setUp(self):
+        from sglang.srt import runtime_context as rc
+        from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
+        from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+        from sglang.srt.kv_canary.single_forward_manager.manager import (
+            SingleForwardManager,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.model_executor.model_runner import ModelRunner
+        from sglang.srt.server_args import ServerArgs
+        from sglang.srt.utils.phase_checker import SimplePhaseChecker
+
+        rc.reset_context()
+        self.addCleanup(rc.reset_context)
+        args = ServerArgs(model_path="orig")
+        rc.get_context().set_server_args(args)
+        self.decode = SimpleNamespace(backend=Backend.FULL, bs=[1, 4])
+        rc.get_context().override(
+            "test", cuda_graph_config=SimpleNamespace(decode=self.decode)
+        )
+
+        # Use real assertion flags and phase transitions without CUDA capture.
+        self.phase = SimplePhaseChecker(initial_phase=0, device=torch.device("cpu"))
+        self.chain = torch.zeros(1, dtype=torch.int32)
+
+        class CaptureChecks:
+            suspend_checks_for_graph_capture = (
+                CanaryManager.suspend_checks_for_graph_capture
+            )
+            mark_init_finished = CanaryManager.mark_init_finished
+            decode_graph_capture_refusal = CanaryManager.decode_graph_capture_refusal
+
+        sfm = SimpleNamespace(phase_checker=self.phase)
+        sfm.abort_forward = lambda: SingleForwardManager.abort_forward(sfm)
+        mgr = CaptureChecks()
+        mgr._init_finished = False
+        mgr._single_forward_managers = (sfm,)
+        mgr._device_state = SimpleNamespace(enable_chain_position_assert=self.chain)
+        mgr._launch_capacities = CanaryLaunchCapacities(
+            per_forward_verify_capacity=64,
+            per_forward_write_req_capacity=4,
+            per_forward_write_entry_capacity=4,
+        )
+        mgr.drain = mock.Mock()
+
+        class CaptureRunner:
+            owns_no_decode_graph = ModelRunner.owns_no_decode_graph
+            _canary_capture_guard = ModelRunner._canary_capture_guard
+            init_decode_cuda_graph = ModelRunner.init_decode_cuda_graph
+
+        runner = self.runner = CaptureRunner()
+        runner.canary_manager = mgr
+        runner.model_context = mock.MagicMock()
+        runner.server_args = args
+        runner.model_config = SimpleNamespace(hf_config=None)
+        runner.req_to_token_pool = SimpleNamespace(size=16)
+        runner.is_draft_worker = False
+        runner.decode_num_tokens_per_req = mock.Mock(return_value=1)
+        runner.decode_graph_gather_requirements = lambda: (False, False)
+        runner.eager_runner = object()
+        runner.decode_cuda_graph_runner = object()
+        runner.decode_cuda_graph_captured = True
+        runner.decode_cuda_graph_capture_bs = [1]
+
+    def test_recapture_restores_checks_only_after_startup(self):
+        from sglang.srt.model_executor import model_runner as mr
+
+        mgr = self.runner.canary_manager
+
+        def capture(*, model_runner):
+            self.assertEqual(self.phase._enable_assert_device.item(), 0)
+            self.assertEqual(self.chain.item(), 0)
+            self.phase._phase.fill_(1)
+            return SimpleNamespace(capture_bs=[1, 4])
+
+        for initialized in (False, True):
+            with (
+                self.subTest(initialized=initialized),
+                mock.patch.object(mr, "release_decode_cuda_graph") as release,
+                mock.patch.object(mr, "capture_decode_graph", capture),
+            ):
+                if initialized:
+                    mgr.mark_init_finished()
+                self.runner.init_decode_cuda_graph()
+                release.assert_called_once()
+                self.assertEqual(self.phase._phase.item(), 0)
+                self.assertEqual(self.phase._enable_assert_device.item(), initialized)
+                self.assertEqual(self.chain.item(), initialized)
+                self.assertEqual(mgr.drain.call_count, int(initialized))
+                self.assertEqual(self.runner.decode_cuda_graph_capture_bs, [1, 4])
+                self.assertTrue(self.runner.decode_cuda_graph_captured)
+
+    def test_oversized_graph_preserves_existing_capture(self):
+        """Reject excess requests or speculative tokens before dropping the old graph."""
+        from sglang.srt.model_executor import model_runner as mr
+
+        runner = self.runner
+        old = runner.decode_cuda_graph_runner
+        runner.canary_manager.mark_init_finished()
+        with (
+            mock.patch.object(mr, "release_decode_cuda_graph") as release,
+            mock.patch.object(mr, "capture_decode_graph") as capture,
+        ):
+            for size, width, reason in (
+                (8, 1, "request capacity"),
+                (4, 2, "entry capacity"),
+            ):
+                self.decode.bs = [1, size]
+                runner.decode_num_tokens_per_req.return_value = width
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    runner.init_decode_cuda_graph()
+            for op in (release, capture, runner.canary_manager.drain):
+                op.assert_not_called()
+            self.assertIs(runner.decode_cuda_graph_runner, old)
+            self.assertTrue(runner.decode_cuda_graph_captured)
+            self.assertEqual(runner.decode_cuda_graph_capture_bs, [1])
+
+    def test_reload_checks_capacity_before_loading_unless_draft_owns_no_graph(self):
+        from sglang.srt.model_executor.model_runner_components import (
+            weight_updater as wu,
+        )
+
+        self.decode.bs = [1, 8]
+        runner = self.runner
+        model_cfg = SimpleNamespace(model_path="orig", dtype=torch.bfloat16)
+        updater = wu.WeightUpdater(
+            tp_rank=0,
+            device="cuda",
+            gpu_id=0,
+            model_config=model_cfg,
+            custom_weight_loaders=None,
+            get_model=lambda: SimpleNamespace(),
+            update_model_fields=mock.Mock(),
+            recapture_cuda_graph=mock.Mock(),
+            get_model_runner=lambda: runner,
+            weight_scope=mock.MagicMock(),
+        )
+        with (
+            mock.patch.object(wu, "assert_weight_cache_inactive"),
+            mock.patch.object(
+                wu, "_unsupported_derived_weight_cache_error", return_value=None
+            ),
+            mock.patch.object(wu, "get_available_gpu_memory", return_value=8.0),
+            mock.patch.object(wu, "get_model_loader", return_value=object()) as loader,
+        ):
+            ok, msg = updater.update_weights_from_disk(
+                "new_ckpt", "auto", recapture_cuda_graph=True
+            )
+            self.assertFalse(ok)
+            self.assertIn("request capacity", msg)
+            self.assertEqual(model_cfg.model_path, "orig")
+            loader.assert_not_called()
+            updater.recapture_cuda_graph.assert_not_called()
+
+            runner.is_draft_worker = True
+            runner.decode_cuda_graph_runner = runner.eager_runner
+            ok, msg = updater.update_weights_from_disk(
+                "new_ckpt", "auto", recapture_cuda_graph=True
+            )
+            loader.assert_called_once()
+            self.assertFalse(ok)
+            self.assertIn("Failed to get model loader", msg)
 
 
 if __name__ == "__main__":
