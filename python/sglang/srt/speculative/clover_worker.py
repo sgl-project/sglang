@@ -352,6 +352,7 @@ class CloverWorker(BaseSpecWorker):
                 [0] * bs,
                 [None] * bs,
                 prefix + num_correct_drafts,
+                forward_batch=verify_fb,
             ).to(torch.int64)
             self._sync(bonus_tokens)
             accept_lens = num_correct_drafts + 1
