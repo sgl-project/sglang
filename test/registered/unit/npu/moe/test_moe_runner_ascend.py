@@ -45,17 +45,19 @@ class TestSerializedMXFP8MoE(CustomTestCase):
         args = ServerArgs(model_path="dummy", device="npu", moe_runner_backend="ascend")
         ctx = create_context(args, role="test", ranks=SpawnRanks(world_rank=0))
         with use_context(ctx):
-            layer = FusedMoE(
-                num_experts=2,
-                hidden_size=128,
-                intermediate_size=64,
-                layer_id=0,
-                top_k=1,
-                params_dtype=torch.bfloat16,
-                quant_config=Fp8Config.from_config(
-                    {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
-                ),
+            config = Fp8Config.from_config(
+                {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
             )
+            with patch("sglang.srt.layers.quantization.fp8.is_npu", return_value=True):
+                layer = FusedMoE(
+                    num_experts=2,
+                    hidden_size=128,
+                    intermediate_size=64,
+                    layer_id=0,
+                    top_k=1,
+                    params_dtype=torch.bfloat16,
+                    quant_config=config,
+                )
             gate = (torch.arange(512) % 127).reshape(2, 64, 4).to(torch.uint8)
             up = gate + 31
             down = gate.reshape(2, 128, 2) + 67
@@ -67,7 +69,8 @@ class TestSerializedMXFP8MoE(CustomTestCase):
                 ):
                     param = layer.get_parameter(name)
                     param.weight_loader(param, values[expert], name, shard, expert)
-            layer.quant_method.process_weights_after_loading(layer)
+            with patch("sglang.srt.layers.quantization.unquant._is_npu", True):
+                layer.quant_method.process_weights_after_loading(layer)
 
             expected = torch.cat((gate, up), dim=1)
             torch.testing.assert_close(layer.w13_weight_scale[:, 0], expected[:, :, :2])

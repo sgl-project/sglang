@@ -29,14 +29,15 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
         config = Fp8Config.from_config(
             {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
         )
-        layer = ColumnParallelLinear(
-            96,
-            2,
-            bias=False,
-            quant_config=config,
-            params_dtype=torch.bfloat16,
-            parallel_group="replicated",
-        )
+        with patch("sglang.srt.layers.quantization.fp8.is_npu", return_value=True):
+            layer = ColumnParallelLinear(
+                96,
+                2,
+                bias=False,
+                quant_config=config,
+                params_dtype=torch.bfloat16,
+                parallel_group="replicated",
+            )
         self.assertIsInstance(layer.quant_method, NPUMXFP8LinearMethod)
         weight = torch.arange(192, dtype=torch.uint8).view(2, 96)
         layer.weight.weight_loader(layer.weight, weight.view(torch.float8_e4m3fn))
