@@ -6,13 +6,16 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt import runtime_context as rc
 from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput, SamplingMaskStatus
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.sampling_test_utils import make_sampling_req, publish_sampling_context
 
 register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
@@ -72,9 +75,11 @@ class TestAscendSamplerDispatch(AscendPublicOperatorTest):
 class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
     def setUp(self):
         super().setUp()
-        self.sampler = Sampler.__new__(Sampler)
-        torch.nn.Module.__init__(self.sampler)
-        self.sampler.use_ascend_backend = True
+        publish_sampling_context(self, sampling_backend="ascend")
+        self.enterContext(
+            rc.get_parallel().override(tp_group=SimpleNamespace(device_group=None))
+        )
+        self.sampler = Sampler()
 
     @staticmethod
     def _sample(logits, *, fused=False, export=False, seed=None):
@@ -94,7 +99,6 @@ class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
     def test_cutoff_ties_and_overflow(self):
         # Emulate fused top-k=2 retaining both tokens tied at the cutoff.
         logits = torch.tensor([[3.0, 2.0, 2.0, -float("inf")]])
-        self.sampler.tp_sync_group = self.sampler.cp_sync_group = None
         with patch.object(
             sampler_module,
             "torch_npu",
@@ -103,7 +107,12 @@ class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
             token, weights = self._sample(logits, fused=True, export=True)
         self.assertEqual((weights[0] > 0).nonzero().flatten().tolist(), [0, 1, 2])
         capture = self.sampler._build_ascend_sampling_mask_capture(
-            weights, SimpleNamespace(sampling_mask_batch_indices=torch.tensor([0]))
+            weights,
+            SamplingBatchInfo(
+                vocab_size=4,
+                device="cpu",
+                sampling_mask_batch_indices=torch.tensor([0]),
+            ),
         )
         for cap in (3, 2):
             with self.subTest(cap=cap):
@@ -114,13 +123,11 @@ class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
                 output = LogitsProcessorOutput(
                     next_token_logits=None, sampling_mask_output=packed
                 )
+                req = make_sampling_req(
+                    return_sampling_logprobs=True, return_sampling_mask=True
+                )
                 SchedulerBatchResultProcessor.materialize_sampling_mask_output(
-                    [
-                        SimpleNamespace(
-                            return_sampling_logprobs=True, return_sampling_mask=True
-                        )
-                    ],
-                    output,
+                    [req], output
                 )
                 status = (
                     SamplingMaskStatus.OK if cap == 3 else SamplingMaskStatus.OVERFLOW
@@ -138,7 +145,11 @@ class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
         weights = torch.arange(20, dtype=torch.float32).view(4, 5)
         for rows in ([0, 1, 2, 3], [1, 3]):
             with self.subTest(rows=rows):
-                info = SimpleNamespace(sampling_mask_batch_indices=torch.tensor(rows))
+                info = SamplingBatchInfo(
+                    vocab_size=5,
+                    device="cpu",
+                    sampling_mask_batch_indices=torch.tensor(rows),
+                )
                 capture = self.sampler._build_ascend_sampling_mask_capture(
                     weights, info
                 )

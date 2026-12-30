@@ -1,15 +1,16 @@
+"""SamplingParamsPool slot admission, gather, compaction, seeds, penalties, and watermark rows."""
+
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
-from sglang.srt.sampling.logit_bias import LogitBiasEntries, apply_logit_bias
+from sglang.srt.sampling.logit_bias import apply_logit_bias
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.sampling_test_utils import make_sampling_req, publish_sampling_context
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -17,85 +18,26 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 NUM_ROWS = 8
 VOCAB_SIZE = 8
 DEVICE = "cpu"
-POOL = "sglang.srt.sampling.sampling_params_pool"
-INFO = "sglang.srt.sampling.sampling_batch_info"
 
 
 def _make_pool():
     return SamplingParamsPool(num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE)
 
 
-def _req(
-    slot,
-    temperature=1.0,
-    top_p=1.0,
-    top_k=TOP_K_ALL,
-    min_p=0.0,
-    seed=None,
-    filler_seed=0,
-    penalty_index=None,
-    watermark=None,
-    logit_bias=None,
-):
-    return SimpleNamespace(
-        kv=SimpleNamespace(req_pool_idx=slot),
-        sampling_params=SimpleNamespace(
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            sampling_seed=seed,
-            watermark=watermark,
-            logit_bias=logit_bias,
-            custom_params=None,
-        ),
-        filler_seed=filler_seed,
-        penalty_index=penalty_index,
-        logit_bias_entries=(
-            None if logit_bias is None else LogitBiasEntries.parse(logit_bias)
-        ),
-        grammar=None,
-        custom_logit_processor=None,
-        return_sampling_mask=False,
-        return_sampling_logprobs=False,
-    )
+def _req(slot, seed=None, **kwargs):
+    return make_sampling_req(slot=slot, sampling_seed=seed, **kwargs)
 
 
-def _gather(pool, slots) -> SamplingBatchInfo:
+def _gather(pool, slots, reqs=None) -> SamplingBatchInfo:
     indices = torch.tensor(slots, dtype=torch.int64)
-    return pool.gather([_req(s) for s in slots], indices, indices)
-
-
-def _exec(deterministic=False, watermark_algorithm=None):
-    return SimpleNamespace(
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
-        features=SimpleNamespace(
-            enable_custom_logit_processor=False,
-            enable_watermark=watermark_algorithm is not None,
-            watermark_algorithm=watermark_algorithm,
-            watermark_key="0xfedcba9876543210",
-            watermark_context_window=4,
-            watermark_default_enabled=True,
-            watermark_enforce_all=False,
-        ),
-    )
+    reqs = [_req(s) for s in slots] if reqs is None else reqs
+    return pool.gather(reqs, indices, indices)
 
 
 class _PoolTestCase(CustomTestCase):
-    """Runs each test with the flags the pool reads patched, so it does not
-    depend on a published (or leaked) process context."""
-
     def setUp(self):
         super().setUp()
-        self.exec_ns = _exec()
-        self.spec_ns = SimpleNamespace(speculative_algorithm=None)
-        for module in (POOL, INFO, "sglang.srt.sampling.watermarking.runtime"):
-            exec_patch = patch(f"{module}.get_exec", lambda: self.exec_ns)
-            exec_patch.start()
-            self.addCleanup(exec_patch.stop)
-        spec_patch = patch(f"{POOL}.get_spec", lambda: self.spec_ns)
-        spec_patch.start()
-        self.addCleanup(spec_patch.stop)
+        publish_sampling_context(self)
 
 
 class TestSamplerParams(_PoolTestCase):
@@ -103,7 +45,9 @@ class TestSamplerParams(_PoolTestCase):
         """A top_k past int32 that skipped SamplingParams must not raise
         OverflowError in write() (that killed the scheduler)."""
         pool = _make_pool()
-        pool.write([_req(3, top_k=2**31)])
+        req = _req(3)
+        req.sampling_params.top_k = 2**31
+        pool.write([req])
         self.assertEqual(_gather(pool, [3]).top_ks.flatten().tolist(), [TOP_K_ALL])
 
     def test_gather_reads_each_slot_in_batch_order(self):
@@ -128,7 +72,6 @@ class TestSamplerParams(_PoolTestCase):
         self.assertEqual(params.top_ps.tolist(), torch.tensor([0.5, 0.9]).tolist())
         self.assertEqual(params.top_ks.tolist(), [1, 20])
         self.assertEqual(params.min_ps.tolist(), torch.tensor([0.0, 0.05]).tolist())
-        # The samplers read each field as a contiguous per-row tensor.
         for field in (params.temperatures, params.top_ps, params.top_ks, params.min_ps):
             self.assertTrue(field.is_contiguous())
 
@@ -140,21 +83,6 @@ class TestSamplerParams(_PoolTestCase):
 
         self.assertEqual(table.top_ks(slots).tolist(), [1, TOP_K_ALL])
         self.assertEqual(table.temperatures(slots).tolist(), [1.0, 1.0])
-
-    def test_rewritten_slot_reads_the_new_request(self):
-        """A freed slot that a later admission reuses holds the new request's
-        params, host flags included."""
-        pool = _make_pool()
-        pool.write([_req(3, temperature=0.5, top_p=0.8, top_k=1, min_p=0.2)])
-        pool.write([_req(3, temperature=1.1)])
-
-        params = _gather(pool, [3])
-
-        self.assertAlmostEqual(params.temperatures.item(), 1.1, places=6)
-        self.assertEqual(params.top_ks.tolist(), [TOP_K_ALL])
-        self.assertFalse(params.facts.need_top_p)
-        self.assertFalse(params.facts.need_min_p)
-        self.assertFalse(params.facts.any_greedy)
 
     def test_flags_follow_the_gathered_rows(self):
         # (top_ks, all_greedy, any_greedy, need_top_k, npu eligible, max_top_k)
@@ -206,12 +134,11 @@ class TestSamplerParams(_PoolTestCase):
 class TestSeeds(_PoolTestCase):
     def test_deterministic_mode_seeds_every_row(self):
         """An explicit seed is kept and a missing one defaults to 42."""
-        self.exec_ns = _exec(deterministic=True)
+        publish_sampling_context(self, enable_deterministic_inference=True)
         pool = _make_pool()
         pool.write([_req(1, seed=123), _req(2)])
 
         self.assertEqual(_gather(pool, [1, 2]).sampling_seeds.tolist(), [123, 42])
-        # An idle batch still seeds, with no rows.
         self.assertEqual(_gather(pool, []).sampling_seeds.tolist(), [])
 
     def test_seed_without_deterministic_inference(self):
@@ -223,7 +150,7 @@ class TestSeeds(_PoolTestCase):
         self.assertEqual(_gather(pool, [1]).sampling_seeds.tolist(), [123])
         self.assertIsNone(_gather(pool, [2]).sampling_seeds)
         self.assertIsNone(_gather(pool, []).sampling_seeds)
-        self.spec_ns.speculative_algorithm = "EAGLE"
+        publish_sampling_context(self, speculative_algorithm="EAGLE")
         self.assertIsNone(_gather(pool, [1]).sampling_seeds)
 
     def test_unseeded_row_samples_with_its_filler_seed(self):
@@ -258,22 +185,32 @@ class TestSeeds(_PoolTestCase):
 
 class TestPenaltyIndices(_PoolTestCase):
     def test_penalty_rows_take_the_rows_with_an_index(self):
-        """The gather gives PenaltyRows the penalized rows in batch order and
-        their indices, from the gathered field alone."""
+        """admit allocates penalty indices and gather builds PenaltyRows in batch
+        order for the penalized rows only."""
         pool = _make_pool()
-        pool.penalty_state_pool = SimpleNamespace(kinds=[1, 0, 0, 4])
-        pool.write(
-            [_req(1), _req(2, penalty_index=3), _req(4), _req(5, penalty_index=0)]
-        )
+        reqs = [
+            _req(1),
+            _req(2, frequency_penalty=0.5),
+            _req(4),
+            _req(5, repetition_penalty=1.5),
+        ]
+        pool.admit(reqs)
 
-        step = _gather(pool, [1, 2, 4, 5]).penalties
+        step = _gather(pool, [1, 2, 4, 5], reqs=reqs).penalties
 
         self.assertEqual(step.batch_size, 4)
         self.assertEqual(step.rows.tolist(), [1, 3])
-        self.assertEqual(step.penalty_indices.tolist(), [3, 0])
+        self.assertEqual(
+            step.penalty_indices.tolist(),
+            [reqs[1].penalty_index, reqs[3].penalty_index],
+        )
         self.assertEqual(step.penalty_indices.dtype, torch.int64)
-        self.assertEqual(step.kinds, 5)
-        self.assertIsNone(_gather(pool, [1, 4]).penalties)
+        self.assertEqual(
+            step.kinds,
+            pool.penalty_state_pool.kinds[reqs[1].penalty_index]
+            | pool.penalty_state_pool.kinds[reqs[3].penalty_index],
+        )
+        self.assertIsNone(_gather(pool, [1, 4], reqs=[reqs[0], reqs[2]]).penalties)
 
 
 class TestSlotLifecycle(_PoolTestCase):
@@ -281,34 +218,66 @@ class TestSlotLifecycle(_PoolTestCase):
         """A retraction frees the slot and keeps the penalty index; the
         re-admission writes both to the request's new slot."""
         pool = _make_pool()
-        req = _req(1, seed=7, top_k=20, penalty_index=2)
-        pool.write([req])
+        req = _req(1, seed=7, top_k=20, frequency_penalty=0.5)
+        pool.admit([req])
+        penalty_index = req.penalty_index
         req.kv.req_pool_idx = 6
-        pool.write([req])
-        pool.penalty_state_pool = SimpleNamespace(kinds=[0, 0, 1])
+        pool.admit([req])
 
-        rows = _gather(pool, [6])
+        rows = _gather(pool, [6], reqs=[req])
 
-        self.assertEqual(rows.penalties.penalty_indices.tolist(), [2])
+        self.assertEqual(rows.penalties.penalty_indices.tolist(), [penalty_index])
         self.assertEqual(rows.sampling_seeds.tolist(), [7])
         self.assertEqual(rows.top_ks.tolist(), [20])
 
     def test_reused_slot_reads_only_the_new_request(self):
-        """A finished request leaves its entry behind; the next admission to the
-        slot overwrites every field, host copies included."""
-        self.exec_ns = _exec(watermark_algorithm="synthid")
+        """A finished request leaves its slot entry behind; the next admission to
+        the slot overwrites every field, host copies included."""
+        publish_sampling_context(
+            self,
+            enable_watermark=True,
+            watermark_algorithm="synthid",
+            watermark_default_enabled=True,
+        )
         pool = _make_pool()
-        pool.write([_req(3, seed=5, top_k=50, penalty_index=1)])
-        pool.write([_req(3, top_k=1, filler_seed=11)])
-        pool.penalty_state_pool = SimpleNamespace(kinds=[0, 1])
+        first = _req(
+            3,
+            temperature=0.5,
+            top_p=0.8,
+            top_k=50,
+            min_p=0.2,
+            seed=5,
+            frequency_penalty=0.5,
+            logit_bias={"1": 2.0},
+        )
+        pool.admit([first])
+        pool.release(first)
 
-        rows = _gather(pool, [3])
+        second = _req(3, temperature=1.1, filler_seed=11)
+        pool.admit([second])
 
+        rows = _gather(pool, [3], reqs=[second])
+
+        self.assertAlmostEqual(rows.temperatures.item(), 1.1, places=6)
+        self.assertEqual(rows.top_ks.tolist(), [TOP_K_ALL])
+        self.assertFalse(rows.facts.need_top_k)
+        self.assertFalse(rows.facts.need_top_p)
+        self.assertFalse(rows.facts.need_min_p)
         self.assertIsNone(rows.penalties)
         self.assertIsNone(rows.sampling_seeds)
-        self.assertIsNone(rows.watermark)
+        self.assertIsNone(rows.logit_bias)
         self.assertEqual(pool.table.values[pool.table.PENALTY_INDEX, 3].item(), -1)
+
+        greedy = _req(3, top_k=1)
+        pool.admit([greedy])
+        greedy_rows = _gather(pool, [3], reqs=[greedy])
+        self.assertTrue(greedy_rows.facts.any_greedy)
+        self.assertIsNone(greedy_rows.watermark)
         self.assertEqual(pool.table.values[pool.table.WATERMARK, 3].item(), 0)
+
+        reset = _req(3)
+        pool.admit([reset])
+        self.assertFalse(_gather(pool, [3], reqs=[reset]).facts.any_greedy)
 
 
 BIAS_VOCAB_SIZE = 16
@@ -366,8 +335,6 @@ class TestLogitBias(_PoolTestCase):
             self.assertTrue(
                 torch.equal(_applied_bias(rows), _dense(*(latest[s] for s in slots)))
             )
-        # Compaction drops rewritten runs, so the buffer stays within twice the
-        # largest live total.
         self.assertLessEqual(
             pool.logit_bias_store.buffer.shape[1], 2 * BIAS_VOCAB_SIZE * NUM_ROWS
         )
@@ -377,16 +344,26 @@ class TestWatermarkFields(_PoolTestCase):
     def test_gumbel_rows_read_back_each_request_value(self):
         """Keys (negative ones included) are rebuilt exactly from two int32
         halves; a greedy or disabled row is no candidate."""
-        self.exec_ns = _exec(watermark_algorithm="gumbel")
-        disabled = SimpleNamespace(enabled=False, key=None, context_window=None)
-        own_key = SimpleNamespace(enabled=True, key="0x1234", context_window=2)
+        publish_sampling_context(
+            self,
+            enable_watermark=True,
+            watermark_algorithm="gumbel",
+            watermark_key="0xfedcba9876543210",
+            watermark_context_window=4,
+            watermark_default_enabled=True,
+            watermark_enforce_all=False,
+        )
         pool = _make_pool()
         pool.write(
             [
                 _req(1, top_k=50),
-                _req(2, top_k=50, watermark=own_key),
+                _req(
+                    2,
+                    top_k=50,
+                    watermark={"enabled": True, "key": "0x1234", "context_window": 2},
+                ),
                 _req(3, top_k=1),
-                _req(4, top_k=50, watermark=disabled),
+                _req(4, top_k=50, watermark={"enabled": False}),
             ]
         )
 
