@@ -35,22 +35,25 @@ register_amd_ci(est_time=90, stage="base-a-jit-kernel-benchmark", runner_config=
 
 LAYERS = 10
 HIDDEN = 6144
-# intermediate columns a rank -> (experts, top-k, SwiGLU's alpha and clamp limit)
+# model and tensor-parallel size -> (intermediate columns a rank, experts, top-k,
+# SwiGLU's alpha and clamp limit). Plain SwiGLU has a gate/up kernel of its own.
 SHAPES = {
-    384: (128, 4, 1.702, 7.0),  # MiniMax-M3.1 at TP8
-    768: (128, 4, 1.702, 7.0),  # MiniMax-M3.1 at TP4
-    1536: (128, 4, 1.702, 7.0),  # MiniMax-M3.1 at TP2
-    512: (256, 8, None, None),  # GLM-5.4 at TP4
+    "minimax-m3.1-tp8": (384, 128, 4, 1.702, 7.0),
+    "minimax-m3.1-tp4": (768, 128, 4, 1.702, 7.0),
+    "minimax-m3.1-tp2": (1536, 128, 4, 1.702, 7.0),
+    "mistral-large-4-tp8": (768, 128, 4, None, None),
+    "glm-5.4-tp4": (512, 256, 8, None, None),
 }
 # rows of a step -> the pool its rows draw experts from at top-4, sized for the experts hit;
 # 8, 16 and 32 rows hit 19, 35 and 56, as 1, 2 and 4 recorded steps hit 20, 35, 55.
 POOLS = {1: 4, 2: 16, 4: 24, 8: 26, 16: 46, 32: 64, 64: 128}
 
 
-# LAYERS schemes over random weights of a covered shape: (scheme, layer module).
-@functools.lru_cache(maxsize=1)
-def _layers(intermediate: int):
-    experts, top_k, alpha, limit = SHAPES[intermediate]
+# LAYERS schemes over random weights of a covered shape: (scheme, layer module). A layer
+# on AITER's weight layout keeps nothing for triton_kernels, so each arm builds its own.
+@functools.lru_cache(maxsize=2)
+def _layers(shape: str, provider: str):
+    intermediate, experts, top_k, alpha, limit = SHAPES[shape]
     config = MoeRunnerConfig(
         activation="silu", gemm1_alpha=alpha, gemm1_clamp_limit=limit, top_k=top_k
     )
@@ -84,16 +87,17 @@ def _layers(intermediate: int):
                 name, torch.nn.Parameter(tensor, requires_grad=False)
             )
         scheme.create_moe_runner(layer, config)
+        if provider == "triton":
+            scheme._prepare_w4a16_experts_gfx942 = lambda *args, **kwargs: None
         scheme.process_weights_after_loading(layer)
+        assert (scheme._w4a16_experts is None) == (provider == "triton")
         built.append((scheme, layer))
     return built
 
 
 # A step's input for one layer; steps of different turn draw from disjoint pools.
-def _batch(
-    rows: int, intermediate: int, seed: int, turn: int
-) -> StandardDispatchOutput:
-    experts, top_k, *_ = SHAPES[intermediate]
+def _batch(rows: int, shape: str, seed: int, turn: int) -> StandardDispatchOutput:
+    _, experts, top_k, *_ = SHAPES[shape]
     g = torch.Generator().manual_seed(seed)
     size = POOLS[rows] * top_k // 4
     pool = torch.randperm(experts, generator=g)[turn * size : (turn + 1) * size]
@@ -113,10 +117,10 @@ def _batch(
     )
 
 
-@marker.parametrize("rows", list(POOLS), [1, 8, 32])
-@marker.parametrize("intermediate", list(SHAPES))
+@marker.parametrize("shape", list(SHAPES))
+@marker.parametrize("rows", list(POOLS), [1, 8, 32, 64])
 @marker.benchmark("provider", ["triton", "flydsl"], gate=["flydsl"])
-def benchmark(rows: int, intermediate: int, provider: str):
+def benchmark(shape: str, rows: int, provider: str):
     hip = current_arch().hip
     if hip is None or hip.gcn_arch != "gfx942":
         marker.skip("requires gfx942")
@@ -124,16 +128,11 @@ def benchmark(rows: int, intermediate: int, provider: str):
         import triton_kernels  # noqa: F401
     except ImportError:
         marker.skip("requires triton_kernels")
-    layers = _layers(intermediate)
-    kernels = [scheme._w4a16_experts for scheme, _ in layers]
-    assert all(kernel is not None for kernel in kernels)
-    experts, top_k, *_ = SHAPES[intermediate]
+    layers = _layers(shape, provider)
+    _, experts, top_k, *_ = SHAPES[shape]
     turns = experts // (POOLS[rows] * top_k // 4)
     batches = [
-        [
-            _batch(rows, intermediate, seed=1000 * rows + i, turn=turn)
-            for i in range(LAYERS)
-        ]
+        [_batch(rows, shape, seed=1000 * rows + i, turn=turn) for i in range(LAYERS)]
         for turn in range(turns)
     ]
     calls = itertools.count()
@@ -142,13 +141,7 @@ def benchmark(rows: int, intermediate: int, provider: str):
         for (scheme, layer), batch in zip(layers, batches[next(calls) % turns]):
             scheme.apply_weights(layer, batch)
 
-    try:
-        for (scheme, _), kernel in zip(layers, kernels):
-            scheme._w4a16_experts = kernel if provider == "flydsl" else None
-        return marker.do_bench(step, disable_log_bandwidth=True)
-    finally:
-        for (scheme, _), kernel in zip(layers, kernels):
-            scheme._w4a16_experts = kernel
+    return marker.do_bench(step, disable_log_bandwidth=True)
 
 
 if __name__ == "__main__":

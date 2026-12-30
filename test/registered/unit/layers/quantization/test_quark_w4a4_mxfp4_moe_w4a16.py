@@ -24,6 +24,10 @@ from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4_moe
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    _export_static_state,
+    _import_static_state,
+)
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -219,13 +223,28 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
         self.assertEqual(out.shape, self.hidden_states.shape)
         self.assertTrue(torch.equal(out, torch.zeros_like(out)))
 
-    def test_clamped_swiglu_config_is_rejected(self):
-        # A clamp with no alpha is not the SwiGLU-OAI variant; it must raise
-        # rather than silently apply the (up + 1) OAI bias.
-        clamped = MoeRunnerConfig(activation="silu", gemm1_clamp_limit=7.0)
+    def test_swiglu_limit_without_alpha_is_the_clamped_silu(self):
+        # GLM-5.3-Flash sets swiglu_limit and no alpha: no + 1 as in SwiGLU-OAI, so
+        # a limit no value reaches gives the plain SiLU, and one they reach does not.
+        def run(hidden_states, **config):
+            runner_config = MoeRunnerConfig(activation="silu", **config)
+            rank = _build_rank(self.weights, slice(None), runner_config)
+            return _run(*rank, hidden_states, self.topk_weights, self.topk_ids).float()
 
+        plain = run(self.hidden_states)
+        unreached = run(self.hidden_states, swiglu_limit=1e4)
+        torch.testing.assert_close(unreached, plain, rtol=2e-2, atol=2e-2)
+
+        large = self.hidden_states * 100
+        plain = run(large)
+        clamped = run(large, swiglu_limit=10.0)
+        self.assertGreater(float((clamped - plain).norm() / plain.norm()), 0.1)
+
+    def test_gemm1_clamp_limit_without_alpha_is_rejected(self):
+        # It clamps after the SiLU (Ling-3), which this path does not implement.
+        clamp_after_silu = MoeRunnerConfig(activation="silu", gemm1_clamp_limit=4.0)
         with self.assertRaises(NotImplementedError):
-            _build_rank(self.weights, slice(None), clamped)
+            _build_rank(self.weights, slice(None), clamp_after_silu)
 
     def test_clamped_swiglu_oai_config_is_supported(self):
         # The OpenAI variant (alpha + clamp, e.g. MiniMax-M3 / gpt-oss) is the
@@ -361,6 +380,35 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                     scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
                 )
 
+    def test_the_kernel_gives_the_same_bits_after_the_weights_were_released(self):
+        # Released weights come back at their old addresses with other bytes. The caller
+        # loads the weights again; everything else the kernel reads must be a buffer.
+        for config in ({}, dict(gemm1_alpha=None, gemm1_clamp_limit=None)):
+            with self.subTest(config=config):
+                scheme, layer = self._covered(**config)
+                batch = self._batch(8)
+                want = _run(scheme, layer, **batch)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = _run(scheme, layer, **batch)
+
+                static_state = _export_static_state(layer)
+                experts = scheme._w4a16_experts
+                weights = [owner.clone() for owner in experts.owners]
+                for tensor in (*experts.owners, experts.act_table):
+                    tensor.zero_()
+                for owner, saved in zip(experts.owners, weights):
+                    owner.copy_(saved)
+                _import_static_state(layer, static_state)
+
+                graph.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(replayed, want))
+                self.assertTrue(torch.equal(_run(scheme, layer, **batch), want))
+                # A layer prepared afterwards shares the table.
+                later = self._covered(**config)
+                self.assertTrue(torch.equal(_run(*later, **batch), want))
+
     def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
         # No router does this; the two paths must still agree on what it means.
         scheme, layer = self._covered()
@@ -389,9 +437,14 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         self.assertIsNone(scheme._w4a16_experts)
 
     def test_what_the_kernel_is_not_for_stays_on_triton_kernels(self):
-        # The kernel takes top_k columns alone and is not batch invariant:
-        # its sums follow the batch's routing.
+        # The kernel has no clamped SiLU, takes top_k columns alone, and is not
+        # batch invariant: its sums follow the batch's routing.
         for name, config, deterministic in (
+            (
+                "clamp without alpha",
+                dict(gemm1_alpha=None, gemm1_clamp_limit=None, swiglu_limit=7.0),
+                False,
+            ),
             ("fused shared experts", dict(num_fused_shared_experts=1), False),
             ("deterministic inference", {}, True),
         ):
