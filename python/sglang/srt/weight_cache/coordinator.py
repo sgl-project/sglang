@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -14,10 +16,50 @@ import torch.distributed as dist
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
 
+logger = logging.getLogger(__name__)
+
 T = TypeVar("T", bound=msgspec.Struct)
 
 # Allow the same skew as the runner's original post-load barrier.
-_LOAD_TIMEOUT = timedelta(seconds=480)
+_LOAD_TIMEOUT_S = 480
+_LOAD_TIMEOUT = timedelta(seconds=_LOAD_TIMEOUT_S)
+
+
+def _published_dist_timeout() -> Optional[int]:
+    from sglang.srt.runtime_context import get_parallel
+
+    try:
+        return get_parallel().dist_timeout
+    except ValueError:
+        return None
+
+
+def _resolve_load_timeout() -> timedelta:
+    from sglang.srt.environ import envs
+
+    timeout_s = envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.get()
+    if timeout_s is not None:
+        return timedelta(seconds=timeout_s)
+
+    timeout_s = _LOAD_TIMEOUT_S
+    dist_timeout = _published_dist_timeout()
+    if dist_timeout is not None and dist_timeout > timeout_s:
+        timeout_s = dist_timeout
+    return timedelta(seconds=timeout_s)
+
+
+def _is_barrier_timeout(
+    exc: BaseException,
+    *,
+    elapsed_s: float,
+    timeout_s: float,
+) -> bool:
+    if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+        return True
+    # ProcessGroupGloo(wait_all_ranks=True) raises the same RuntimeError for
+    # both immediate peer disconnects and deadline expirations; only an actual
+    # timeout waits until the configured deadline.
+    return timeout_s > 0 and elapsed_s >= timeout_s - min(1.0, timeout_s * 0.05)
 
 
 class RankMessage(msgspec.Struct, frozen=True, kw_only=True):
@@ -40,7 +82,7 @@ def sync_ranks(
     *,
     group: Optional[GroupCoordinator],
     message: RankMessage,
-    timeout: timedelta = _LOAD_TIMEOUT,
+    timeout: Optional[timedelta] = None,
 ) -> list[RankMessage]:
     """A barrier, then one gather of every rank's message, in rank order.
 
@@ -58,9 +100,37 @@ def sync_ranks(
         if dist.get_backend(group.cpu_group) == "mooncake-cpu":
             group.barrier()  # Mooncake has no monitored barrier.
         else:
-            dist.monitored_barrier(
-                group=group.cpu_group, timeout=timeout, wait_all_ranks=True
-            )
+            effective_timeout = _resolve_load_timeout() if timeout is None else timeout
+            started_at = time.monotonic()
+            try:
+                dist.monitored_barrier(
+                    group=group.cpu_group,
+                    timeout=effective_timeout,
+                    wait_all_ranks=True,
+                )
+            except (RuntimeError, TimeoutError) as exc:
+                if timeout is None:
+                    elapsed_s = time.monotonic() - started_at
+                    timeout_s = effective_timeout.total_seconds()
+                    if _is_barrier_timeout(
+                        exc, elapsed_s=elapsed_s, timeout_s=timeout_s
+                    ):
+                        logger.error(
+                            "Post-load barrier failed after %.1fs (configured "
+                            "timeout: %ss). Consider increasing "
+                            "SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S, or "
+                            "--dist-timeout if the environment variable is unset.",
+                            elapsed_s,
+                            int(timeout_s),
+                        )
+                    else:
+                        logger.error(
+                            "Post-load barrier failed after %.1fs (configured "
+                            "timeout: %ss).",
+                            elapsed_s,
+                            int(timeout_s),
+                        )
+                raise
         messages = group.all_gather_object(message)
 
     # An error can precede the construction of the agreement value.
