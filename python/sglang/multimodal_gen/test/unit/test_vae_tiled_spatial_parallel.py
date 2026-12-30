@@ -42,6 +42,7 @@ def _check_tiled_spatial_decode(
         spatial_parallel_decode_disabled,
     )
     from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
+    from sglang.srt.distributed import parallel_state as srt_parallel_state
 
     init_distributed_environment(
         world_size=world_size,
@@ -52,11 +53,14 @@ def _check_tiled_spatial_decode(
         timeout=60,
     )
     try:
-        initialize_model_parallel(
-            tensor_parallel_degree=world_size,
-            sequence_parallel_degree=1,
-            backend="gloo",
-        )
+        # The SRT groups ignore the platform override and would bind rank N to
+        # GPU N, so a CPU-only check would need one GPU per rank.
+        with patch.object(srt_parallel_state, "is_cuda_alike", return_value=False):
+            initialize_model_parallel(
+                tensor_parallel_degree=world_size,
+                sequence_parallel_degree=1,
+                backend="gloo",
+            )
         assert get_decode_parallel_world_size() == world_size
         config = FluxVAEConfig()
         config.use_parallel_decode = True
