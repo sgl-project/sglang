@@ -215,6 +215,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_mlu,
     _is_musa,
     _is_npu,
+    _is_per_channel_dynamic_fp8,
     _is_xpu,
     is_wint4afp8_or_wint4a16_config,
 )
@@ -3046,8 +3047,14 @@ class DeepseekV2AttentionMLA(
                     self.fused_qkv_a_proj_with_mqa, backend=self.fused_a_gemm_backend
                 )
             )
-        if self._use_min_latency_fused_a_gemm and not prefer_bf16_splitk_over_fused_a(
-            x=hidden_states, weight=self.fused_qkv_a_proj_with_mqa.weight
+        # hidden_states may be a pre-quantized (fp8, x_scale) tuple when the per-token
+        # quant was folded into input_layernorm; fused-a-gemm cannot consume it.
+        if (
+            self._use_min_latency_fused_a_gemm
+            and not isinstance(hidden_states, tuple)
+            and not prefer_bf16_splitk_over_fused_a(
+                x=hidden_states, weight=self.fused_qkv_a_proj_with_mqa.weight
+            )
         ):
             return linear_with_fused_a_gemm(
                 self.fused_qkv_a_proj_with_mqa,
@@ -3071,7 +3078,12 @@ class DeepseekV2AttentionMLA(
                     self.q_b_proj, backend=self.fused_a_gemm_backend
                 )
             )
-        if self._use_min_latency_q_b_gemm:
+        # q_lora may be a pre-quantized (fp8, x_scale) tuple when the per-token
+        # activation quant was folded into the upstream fused q/kv RMSNorm
+        # (see forward_absorb_prepare). The fused-a-gemm fast path reads the
+        # weight directly and cannot consume the tuple, so route the tuple
+        # through the standard proj, whose apply_fp8_linear has a tuple fast path.
+        if self._use_min_latency_q_b_gemm and not isinstance(q_lora, tuple):
             q = linear_with_fused_a_gemm(
                 self.q_b_proj, q_lora, backend=self.fused_a_gemm_backend
             )
@@ -3302,7 +3314,24 @@ class DeepseekV2DecoderLayer(nn.Module):
             weight_scale = getattr(proj, "weight_scale", None)
             if weight_scale is None:
                 return "fp8_pending"
-            return "fp8" if _is_block_scale_fp8(proj) else ""
+            # Block-scale fp8 -> fused RMSNorm + group-128 quant ("fp8").
+            if _is_block_scale_fp8(proj):
+                return "fp8"
+            # Per-channel *dynamic* fp8 -> fused RMSNorm + per-token quant
+            # ("fp8_per_token"): folds the entry-proj activation quant into
+            # input_layernorm so the standalone per-token quant before
+            # fused_qkv_a_proj_with_mqa is eliminated. Gated on the real layout
+            # contract (dynamic, per-channel, preshuffled): per-tensor / static
+            # / non-preshuffled fp8 must keep the bf16 + separate-quant path.
+            if _is_per_channel_dynamic_fp8(proj):
+                return "fp8_per_token"
+            # Not yet eligible. Part of the layout contract (the preshuffled-
+            # weight marker) is set in process_weights_after_loading, which runs
+            # AFTER this proj is first inspected at __init__. Return "fp8_pending"
+            # (not "") so _resolve_gfx95_quant_format re-checks on first forward,
+            # once the marker is set; a genuinely ineligible proj re-resolves to
+            # "" there (see _resolve_gfx95_quant_format).
+            return "fp8_pending"
         return ""
 
     def _resolve_gfx95_quant_format(self) -> str:

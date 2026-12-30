@@ -198,7 +198,13 @@ class CuteDSLFusion:
         return ()
 
     def _finalize_add_norm(
-        self, plan, owed, residual, forward_batch, post_residual_addition
+        self,
+        plan,
+        owed,
+        residual,
+        forward_batch,
+        post_residual_addition,
+        quant_format="",
     ):
         """Finish a deferred MoE finalize with the all-reduce, residual add and
         input norm, when this layer's kernel takes the batch; otherwise the
@@ -214,7 +220,13 @@ class CuteDSLFusion:
         return self.service.finalize(handoff=owed, residual=residual, gamma=gamma)
 
     def _all_reduce_add_norm(
-        self, plan, owed, residual, forward_batch, post_residual_addition
+        self,
+        plan,
+        owed,
+        residual,
+        forward_batch,
+        post_residual_addition,
+        quant_format="",
     ):
         """Complete the all-reduce the previous layer left with the residual add
         and input norm."""

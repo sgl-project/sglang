@@ -31,8 +31,6 @@ _use_aiter = use_aiter()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
 
-    from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import smallm_fp8_gemm_enabled
-
 
 class QuarkW8A8Fp8(QuarkLinearScheme):
     def __init__(
@@ -119,6 +117,13 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
                 layer.weight = Parameter(
                     shuffle_weight(weight, (16, 16)).t(), requires_grad=False
                 )
+                # Explicit layout marker: the per-channel fp8 weight is now
+                # preshuffled for gemm_a8w8_bpreshuffle, so a folded per-token
+                # (fp8, scale[M, 1]) activation tuple may feed it directly. Read
+                # by _is_per_channel_dynamic_fp8 instead of inferring preshuffle
+                # from a global capability flag. Set on the aiter preshuffle path
+                # regardless of ``per_token`` (which only controls scale layout).
+                layer._fp8_weight_preshuffled = True
             else:
                 layer.weight = Parameter(weight.t(), requires_grad=False)
             # required by torch.compile to be torch.nn.Parameter
@@ -144,6 +149,10 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
     ):
         output_size_per_partition = sum(output_partition_sizes)
         layer.logical_widths = output_partition_sizes
+        # Set True in process_weights_after_loading only when the per-channel fp8
+        # weight is preshuffled for the per-token bpreshuffle GEMM (aiter path);
+        # gates the fused-quant fold in _is_per_channel_dynamic_fp8.
+        layer._fp8_weight_preshuffled = False
 
         # WEIGHT
         weight = ModelWeightParameter(
@@ -193,14 +202,19 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # Activations must be a plain bf16 tensor: per-channel FP8 (weight_scale
-        # [N, 1]) is gated off the aiter fused RMSNorm+quant kernel upstream by
-        # _is_block_scale_fp8, so the per-token quant happens in apply_fp8_linear.
-        # The one exception is the per-token (fp8, scale [M, 1]) pair that the
-        # Qwen3.5 producers send to the gfx950 small-M FP8 GEMM (smallm_fp8_gfx950).
+        # Under aiter, per-token producers may send a pre-quantized (fp8, scale
+        # [M, 1]) pair; apply_fp8_linear routes it to the small-M GEMM when that
+        # is enabled, else to gemm_a8w8_bpreshuffle.
         input_scale = layer.input_scale
-        if isinstance(x, tuple) and _use_aiter and smallm_fp8_gemm_enabled():
-            x, input_scale = x
+        pre_quant_output_dtype = None
+        if isinstance(x, tuple) and _use_aiter:
+            # The fused RMSNorm+per-token-quant producer emits (fp8, scale) or
+            # (fp8, scale, orig_dtype); the dtype slot, when present, sets the
+            # GEMM output dtype (matches the native Fp8LinearMethod contract).
+            if len(x) > 2:
+                x, input_scale, pre_quant_output_dtype = x
+            else:
+                x, input_scale = x
             assert (
                 self.per_token
                 and layer.weight_scale is not None
@@ -208,11 +222,9 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
                 and input_scale.dtype == torch.float32
                 and input_scale.numel() == x.shape[0]
             ), "quark W8A8 FP8 only accepts a per-token (fp8, scale) tuple"
-        assert not isinstance(x, tuple), (
-            "quark W8A8 FP8 linear received a pre-quantized tuple; a fused "
-            "RMSNorm+quant producer was not gated off by _is_block_scale_fp8 "
-            "(per-channel FP8 must fall through to the plain bf16 path)."
-        )
+        assert not isinstance(
+            x, tuple
+        ), "quark W8A8 FP8 linear received a pre-quantized tuple without aiter"
         if _is_hip and layer.weight_scale is None:
             # Dequantized at load; weight is [in, out] like the fp8 path's.
             output = torch.matmul(x, layer.weight)
@@ -226,4 +238,5 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
             use_per_token_if_dynamic=self.per_token,
+            pre_quant_output_dtype=pre_quant_output_dtype,
         )

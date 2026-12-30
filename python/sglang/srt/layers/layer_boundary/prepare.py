@@ -403,7 +403,11 @@ def _run_entry(
                 return result
             for fused in carried_fusions:
                 result = fused(
-                    owed, residual, forward_batch, call.get("post_residual_addition")
+                    owed,
+                    residual,
+                    forward_batch,
+                    call.get("post_residual_addition"),
+                    quant_format=call.get("quant_format", ""),
                 )
                 if result is not None:
                     return result
