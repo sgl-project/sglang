@@ -106,19 +106,18 @@ Requests that arrive while the GPU is busy share one prefix pass and one action 
 
 ### 3.3 Ascend NPU Attention
 
-Pi0.5 passes an attention mask only when its prefix has padding: a camera the request marks missing, a batch whose prompts differ in length, or prompt buckets. That mask is a prefix-LM block mask rather than a causal one, so on Ascend the masked attention runs through `torch.nn.functional.scaled_dot_product_attention`. Pi0.5 builds the mask as an additive float, and torch_npu's SDPA is much slower with a float mask than with a boolean one, so the runtime hands SDPA a boolean mask instead. This needs no flag. Measured on A3 in bf16, the boolean mask makes each masked attention call 1.65-2.35x faster on a denoise step and about 3x (batch 1) to 4x (batch 2) faster on a 968-token prefix pass, the longest that three cameras and a 200-token prompt give.
+Pi0.5 passes an attention mask only when its prefix has padding: a camera the request marks missing, a batch whose prompts differ in length, or prompt buckets. That mask is a prefix-LM block mask rather than a causal one, so on Ascend the masked attention runs through `torch.nn.functional.scaled_dot_product_attention`. Pi0.5 builds the mask as an additive float, and torch_npu's SDPA is much slower with a float mask than with a boolean one, so the runtime hands SDPA a boolean mask instead. This needs no flag. Measured on A3 in bf16, the boolean mask makes each masked attention call 1.65-2.35x faster on a denoise step at batch 1 and 2, and 4.7-7.3x faster from batch 8 to batch 32. On a 968-token prefix pass, the longest that three cameras and a 200-token prompt give, it is worth 3.0x at batch 1 and 6.0x at batch 32.
 
 With `--attention-backend fa`, the masked calls go to `npu_fused_infer_attention_score` with the mask attached instead, except where each rank holds as many query heads as KV heads, as on the prefix pass at TP=8. Against the boolean-mask SDPA path, at Pi0.5's 8 query heads over 1 KV head and head dim 256:
 
-| Call | Batch 1 | Batch 2 |
-| --- | ---: | ---: |
-| Denoise step: 50 action tokens against KV=1018 | 1.01-1.17 | 1.10 |
-| Prefix pass: Q=KV=968 | 1.03-1.04 | 0.95 |
-| Longer prefixes: Q=KV=1100-1400 | 1.24-1.34 | 1.14-1.32 |
+| Call | Batch 1 | Batch 8 | Batch 32 |
+| --- | ---: | ---: | ---: |
+| Denoise step: 50 action tokens against KV=1018 | 1.06-1.12 | 1.24-1.25 | 3.33 |
+| Prefix pass: Q=KV=968 | 1.03 | 1.09-1.10 | 1.16 |
 
-On a 968-token prefix the operator is level with SDPA, and it is about 1.1x ahead on each denoise step. Its larger gains, 1.14-1.34x, need a prefix of 1100 tokens or more, which Pi0.5 reaches only with a fourth camera or a longer prompt limit.
+The operator is level with SDPA on the prefix pass and through batch 8 on a denoise step. Its gain comes from batch on the denoise shape, where it also skips the grouped-query head expansion: 1.71-1.73x at batch 16 and 3.33x at batch 32.
 
-These are operator-level figures at batch 1 and 2, from two runs on one A3. Attention is a fraction of each step, so the end-to-end effect is smaller; it has not been measured.
+These are operator-level figures from two runs on one A3, at batch 1 to 32 on Pi0.5's own shapes. Attention is a fraction of each step, so the end-to-end effect is smaller; it has not been measured.
 
 ## 4. API Usage
 
