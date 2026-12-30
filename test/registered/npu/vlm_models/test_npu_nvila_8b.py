@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import unittest
+from itertools import permutations
 from pathlib import Path
 
 import cv2
@@ -19,31 +20,38 @@ register_npu_ci(
 )
 
 
-def _media_url(modality, color):
-    # OpenCV takes BGR. Use the same frames for both input paths.
+_COLORS = ("blue", "green", "red")  # OpenCV uses BGR.
+
+
+def _frame(color):
     frame = np.zeros((256, 256, 3), dtype=np.uint8)
-    frame[:, :, ("blue", "green", "red").index(color)] = 255
-    if modality == "image":
-        ok, data = cv2.imencode(".png", frame)
-        if not ok:
-            raise RuntimeError("Could not encode PNG")
-        mime = "image/png"
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "color.mp4"
-            writer = cv2.VideoWriter(
-                str(path), cv2.VideoWriter_fourcc(*"mp4v"), 4, (256, 256)
-            )
-            if not writer.isOpened():
-                raise RuntimeError("OpenCV needs an MPEG-4 encoder")
-            try:
-                for _ in range(16):
+    frame[:, :, _COLORS.index(color)] = 255
+    return frame
+
+
+def _image_url(color, fmt):
+    ok, data = cv2.imencode(f".{fmt}", _frame(color))
+    if not ok:
+        raise RuntimeError(f"Could not encode {fmt}")
+    return f"data:image/{fmt};base64,{base64.b64encode(data).decode()}"
+
+
+def _video_url(first, last):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "color.mp4"
+        writer = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*"mp4v"), 4, (256, 256)
+        )
+        if not writer.isOpened():
+            raise RuntimeError("OpenCV needs an MPEG-4 encoder")
+        try:
+            for color in (first, last):
+                frame = _frame(color)
+                for _ in range(8):
                     writer.write(frame)
-            finally:
-                writer.release()
-            data = path.read_bytes()
-        mime = "video/mp4"
-    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+        finally:
+            writer.release()
+        return f"data:video/mp4;base64,{base64.b64encode(path.read_bytes()).decode()}"
 
 
 class TestNVILA8B(DefaultServerBase):
@@ -55,6 +63,8 @@ class TestNVILA8B(DefaultServerBase):
         "ascend",
         "--image-processor-backend",
         "pil",
+        "--mm-preprocessing-device",
+        "cpu",
         "--disable-decode-cuda-graph",
         "--disable-prefill-cuda-graph",
         "--mem-fraction-static",
@@ -65,17 +75,16 @@ class TestNVILA8B(DefaultServerBase):
         "1",
     ]
 
-    def _check_colors(self, modality):
+    def _check_colors(self, modality, question, cases):
         key = f"{modality}_url"
         seconds = 0.0
         tokens = 0
-        colors = ("green", "red", "blue")
-        for i, color in enumerate(colors):
+        for i, (url, color) in enumerate(cases):
             content = [
-                {"type": key, key: {"url": _media_url(modality, color)}},
+                {"type": key, key: {"url": url}},
                 {
                     "type": "text",
-                    "text": "What color fills the entire frame? Answer only red, green, or blue.",
+                    "text": f"{question} Answer only red, green, or blue.",
                 },
             ]
             start = time.perf_counter()
@@ -98,14 +107,23 @@ class TestNVILA8B(DefaultServerBase):
                 seconds += elapsed
                 tokens += result["usage"]["completion_tokens"]
         print(
-            f"{modality}: {seconds / (len(colors) - 1):.3f} s/request, {tokens / seconds:.2f} output tokens/s"
+            f"{modality}: {seconds / (len(cases) - 1):.3f} s/request, {tokens / seconds:.2f} output tokens/s"
         )
 
     def test_image(self):
-        self._check_colors("image")
+        self._check_colors(
+            "image",
+            "What color fills the entire frame?",
+            [(_image_url(c, fmt), c) for fmt in ("png", "jpeg") for c in _COLORS],
+        )
 
     def test_video(self):
-        self._check_colors("video")
+        # Reversing a clip changes the answer even though the colors are identical.
+        self._check_colors(
+            "video",
+            "What color fills the last frame of the video?",
+            [(_video_url(a, b), b) for a, b in permutations(_COLORS, 2)],
+        )
 
 
 if __name__ == "__main__":

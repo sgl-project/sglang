@@ -584,3 +584,19 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
 <Note>
 If dispatch still fails with `CamMoeDispatchNormal do tiling failed, ret is -1`, increase the HCCL communication buffer via `DEEPEP_HCCL_BUFFSIZE` (or `HCCL_BUFFSIZE`). See [Environment Variables](/docs/hardware-platforms/ascend-npus/reference/environment_variables#used-in-deepep-ascend) and [Sizing the DeepEP dispatch buffer](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#sizing-the-deepep-dispatch-buffer) for defaults and memory/latency trade-offs.
 </Note>
+
+## 17. NVILA-8B returns `ACLFailure` for JPEG input on A3
+
+If a PNG works but a JPEG request fails with `Error while loading image data`
+and `ACLFailure`, check the decode path. A supported JPEG can go through DVPP
+before the Transformers image processor runs. Selecting the PIL processor
+alone does not change where the JPEG is decoded.
+
+Start the [NVILA-8B server](/docs/hardware-platforms/ascend-npus/reference/support_models#nvila-8b-on-a3)
+with `--mm-preprocessing-device cpu` to decode on the host. The vision tower
+and language model still run on the NPU.
+
+For accuracy comparisons with the publisher's Transformers 4.55.4 setup, also
+pass `--image-processor-backend pil`. If token IDs match but answers differ,
+compare `pixel_values` on the same RGB input. Different resize implementations
+can produce tensors of the same shape with different values.

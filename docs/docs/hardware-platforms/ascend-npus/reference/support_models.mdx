@@ -620,14 +620,14 @@ with the Transformers processor and chat template. The original NVILA-8B release
 stores the language model, vision tower, and projector in separate directories.
 
 Install a C++ compiler such as `g++` for Triton JIT compilation. On one 64 GB A3 NPU,
-start with eager execution and one active request. Use the PIL backend to match
-the image preprocessing in the checkpoint's Transformers 4.55.4 configuration.
+start with eager execution and one active request. Use CPU decoding with the PIL
+image processor to match the checkpoint's Transformers 4.55.4 preprocessing.
 
 ```bash
 sglang serve \
   --model-path Efficient-Large-Model/NVILA-8B-hf \
   --trust-remote-code --enable-multimodal --attention-backend ascend \
-  --image-processor-backend pil \
+  --image-processor-backend pil --mm-preprocessing-device cpu \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph \
   --mem-fraction-static 0.65 --context-length 8192 --max-running-requests 1
 ```
