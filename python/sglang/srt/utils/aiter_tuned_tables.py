@@ -42,6 +42,7 @@ class AiterTable(msgspec.Struct, frozen=True):
     key_cols: tuple
     kernel_cols: tuple
     ck_module: Optional[str] = None  # the aiter module holding the table's CK kernels
+    tuned_file_name: str = ""
 
     @property
     def attr(self) -> str:
@@ -60,12 +61,14 @@ A8W8_BLOCKSCALE_BPRESHUFFLE = AiterTable(
     key_cols=("gfx", "cu_num", "M", "N", "K"),
     kernel_cols=_GEMM_KERNEL_COLS,
     ck_module="module_gemm_a8w8_blockscale_bpreshuffle",
+    tuned_file_name="a8w8_blockscale_bpreshuffle_tuned_gemm",
 )
 A8W8_BPRESHUFFLE = AiterTable(
     name="a8w8_bpreshuffle",
     env="AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE",
     key_cols=("gfx", "cu_num", "M", "N", "K", "q_dtype_w"),
     kernel_cols=_GEMM_KERNEL_COLS,
+    tuned_file_name="a8w8_bpreshuffle_tuned_gemm",
 )
 GEMM_BF16 = AiterTable(
     name="bf16",
@@ -83,6 +86,7 @@ GEMM_BF16 = AiterTable(
         "bpreshuffle",
     ),
     kernel_cols=("libtype", "solidx", "splitK", "kernelName"),
+    tuned_file_name="bf16_tuned_gemm",
 )
 FMOE = AiterTable(
     name="fmoe",
@@ -104,6 +108,7 @@ FMOE = AiterTable(
         "doweight_stage1",
     ),
     kernel_cols=("block_m", "ksplit", "kernelName1", "kernelName2", "run_1stage"),
+    tuned_file_name="tuned_fmoe",
 )
 
 TABLES = (A8W8_BLOCKSCALE_BPRESHUFFLE, A8W8_BPRESHUFFLE, GEMM_BF16, FMOE)
@@ -199,14 +204,34 @@ def uses_flydsl(rows, kernel_cols):
     return flydsl
 
 
-def _unbuilt_ck_kernels(module: str, names: Sequence[str]) -> set:
-    """The CK kernels of ``names`` that the built aiter ``module`` lacks. It holds only those
-    of aiter's own rows for the build targets and raises on any other name. Empty when it is
-    not built yet, since aiter then compiles it with the in-tree rows."""
-    from aiter.jit.core import get_user_jit_dir
+def _aiter_module_origin(module: str) -> Optional[str]:
+    """Return the binary that the same import path used by AITER resolves to.
 
-    path = os.path.join(get_user_jit_dir(), module + ".so")
-    if not os.path.exists(path):
+    Do not use ``get_user_jit_dir`` here: when the package is read-only, AITER can
+    import the packaged module even if its writable cache directory exists but does
+    not contain a copy yet.
+    """
+    import importlib.util
+    import sys
+
+    name = module if "AITER_JIT_DIR" in os.environ else f"aiter.jit.{module}"
+    loaded = sys.modules.get(name)
+    path = getattr(loaded, "__file__", None) if loaded is not None else None
+    if path is None:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            spec = None
+        path = getattr(spec, "origin", None) if spec is not None else None
+    if not path or path in {"built-in", "frozen"} or not os.path.isfile(path):
+        return None
+    return os.path.abspath(path)
+
+
+def _unbuilt_ck_kernels(module: str, names: Sequence[str]) -> set:
+    """Return names missing from the binary AITER actually resolves."""
+    path = _aiter_module_origin(module)
+    if path is None:
         return set()
     with (
         open(path, "rb") as f,
@@ -269,6 +294,18 @@ def intree_out_dir() -> str:
     return os.path.join(tempfile.gettempdir(), f"sglang_aiter_intree_{os.getuid()}")
 
 
+def _upstream_config_file(table: AiterTable) -> str:
+    """Resolve AITER's original inputs without inheriting an SGLang overlay."""
+    from aiter.jit.core import AITER_CONFIGS, AITER_ROOT_DIR, model_config_files
+
+    default = os.path.join(
+        AITER_ROOT_DIR, "aiter", "configs", f"{table.tuned_file_name}.csv"
+    )
+    model_files = model_config_files(table.tuned_file_name)
+    paths = os.pathsep.join([default, *model_files])
+    return AITER_CONFIGS.update_config_files(paths, table.tuned_file_name, table.env)
+
+
 def _write_atomic(df, out_dir: str, stem: str) -> str:
     text = df.to_csv(index=False)
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -291,7 +328,7 @@ def install_intree_table(
     from aiter.jit.core import AITER_CONFIGS
 
     out_dir = out_dir or intree_out_dir()
-    base = getattr(AITER_CONFIGS, table.attr)
+    base = _upstream_config_file(table)
     merged, stats = apply_intree_rows(
         pd.read_csv(base),
         read_intree_rows(table, csvs),

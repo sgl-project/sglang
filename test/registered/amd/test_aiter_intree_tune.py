@@ -210,7 +210,10 @@ class TestInTreeTables(CustomTestCase):
         )
         module = os.path.join(self.tmp, table.ck_module + ".so")
         with (
-            mock.patch("aiter.jit.core.get_user_jit_dir", return_value=self.tmp),
+            mock.patch(
+                "sglang.srt.utils.aiter_tuned_tables._aiter_module_origin",
+                return_value=module,
+            ),
             mock.patch(
                 "aiter.jit.utils.chip_info.get_gfx_runtime", return_value="gfx942"
             ),
