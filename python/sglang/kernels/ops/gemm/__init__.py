@@ -677,8 +677,8 @@ for _op, _target in (
         target=f"sglang.kernels.ops.gemm.{_target}",
     )
 del _op, _target
-# gfx942 / gfx950: the small-M FP8 block-scale linear with fused activation quant
-# that fp8_utils tries before the aiter quant + bpreshuffle GEMM pair; registered for inventory.
+# Distinct ops per CDNA arch (e4m3fnuz 16x16x32 MFMA on gfx942 vs e4m3fn 16x16x128
+# scale-MFMA on gfx950, both JIT) tried by fp8_utils before aiter quant + bpreshuffle.
 for _arch in ("gfx942", "gfx950"):
     register_op(
         f"gemm.smallm_fp8_bs_linear_{_arch}",

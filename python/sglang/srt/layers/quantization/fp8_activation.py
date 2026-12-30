@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from sglang.srt.layers.linear import RowParallelLinear
 
 _is_hip = is_hip()
+_smallm_gfx950 = None
+_is_batch_invariant = None
 
 
 def aiter_takes_fp8_group_input(linear) -> bool:
@@ -52,10 +54,21 @@ def aiter_prefers_bf16_input(linear, num_tokens: int) -> bool:
     """Whether ``linear`` runs ``num_tokens`` rows faster on the gfx950 small-M
     GEMM, which quantizes its bf16 input itself, than on a pre-quantized input;
     a producer then keeps its output in bf16."""
-    from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as smallm
-
+    global _smallm_gfx950, _is_batch_invariant
+    if not (0 < num_tokens <= 64 and linear.bias is None):
+        return False
+    if _smallm_gfx950 is None:
+        from sglang.kernels.ops.gemm import (
+            smallm_fp8_blockscale_gfx950 as _smallm_gfx950,
+        )
     n, k = linear.weight.shape
-    return linear.bias is None and smallm.prefers_bf16_input(num_tokens, n, k)
+    if not _smallm_gfx950.prefers_bf16_input(num_tokens, n, k):
+        return False
+    if _is_batch_invariant is None:
+        from sglang.srt.batch_invariant_ops import (
+            is_batch_invariant_mode_enabled as _is_batch_invariant,
+        )
+    return not _is_batch_invariant()
 
 
 def deepgemm_takes_fp8_group_input(linear) -> bool:

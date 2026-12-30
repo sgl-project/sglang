@@ -427,9 +427,12 @@ def rocm_absorb_v_bmm(
         # _bmm_buf is already (batch, heads, dim) contiguous
         if attn.o_proj.weight.dtype == torch.uint8:
             attn_bmm_output = fused_flatten_mxfp4_quant(_bmm_buf)
-        elif _is_block_scale_fp8(attn.o_proj) and not (
-            aiter_takes_fp8_group_input(attn.o_proj)
-            and aiter_prefers_bf16_input(attn.o_proj, _bmm_buf.shape[0])
+        elif (
+            _is_block_scale_fp8(attn.o_proj)
+            and not is_kv_b_lora_active(attn)
+            and not _prefers_smallm_bf16(
+                attn, "_o_proj_fp8_group_ok", attn.o_proj, _bmm_buf.shape[0]
+            )
         ):
             # No-copy fp8 scale: emit the bpreshuffle scale already transposed and
             # reinterpret it with a stride swap, instead of relaying out a copy.
@@ -457,7 +460,7 @@ def rocm_absorb_v_bmm(
     elif attn.o_proj.weight.dtype == torch.uint8:
         attn_bmm_output = attn_bmm_output.transpose(0, 1)
         attn_bmm_output = fused_flatten_mxfp4_quant(attn_bmm_output)
-    elif _is_block_scale_fp8(attn.o_proj):
+    elif _is_block_scale_fp8(attn.o_proj) and not is_kv_b_lora_active(attn):
         attn_bmm_output = attn_bmm_output.transpose(0, 1)
         # No-copy fp8 scale: emit the bpreshuffle scale already transposed and
         # reinterpret it with a stride swap, instead of relaying out a copy.
@@ -482,6 +485,18 @@ def rocm_absorb_v_bmm(
         attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
 
     return attn_bmm_output
+
+
+def _prefers_smallm_bf16(
+    owner, cache_attr: str, proj: torch.nn.Module, num_tokens: int
+) -> bool:
+    if not aiter_prefers_bf16_input(proj, num_tokens):
+        return False
+    ok = getattr(owner, cache_attr, None)
+    if ok is None:
+        ok = aiter_takes_fp8_group_input(proj)
+        setattr(owner, cache_attr, ok)
+    return ok
 
 
 def _fused_rope_cat_and_cache(
@@ -916,8 +931,10 @@ class DeepseekMLARocmForwardMixin:
                 _use_aiter_gfx95
                 and _is_block_scale_fp8(self.q_b_proj)
                 and not (
-                    aiter_takes_fp8_group_input(self.q_b_proj)
-                    and aiter_prefers_bf16_input(self.q_b_proj, q.shape[0])
+                    q.dtype == torch.bfloat16
+                    and _prefers_smallm_bf16(
+                        self, "_q_b_proj_fp8_group_ok", self.q_b_proj, q.shape[0]
+                    )
                 )
             ):
                 emit_transposed_scale = emit_transposed_bpreshuffle_scale(

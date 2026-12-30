@@ -18,7 +18,9 @@ struct Args {
 };
 
 __device__ __forceinline__ uint16_t f2bf(float f) {
-    uint32_t u = __float_as_uint(f); u += 0x7fffu + ((u >> 16) & 1u); return (uint16_t)(u >> 16);
+    const uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 __device__ __forceinline__ float bf2f(uint32_t h) { return __uint_as_float(h << 16); }
 // two packed bf16 pairs -> 4 fp8 bytes in element order
@@ -106,22 +108,18 @@ __device__ __forceinline__ void gemm_body(const Args& a) {
 #define SMALLM_FP8_BS(MT, NT, STEPS, WAVES)                                                                   \
     extern "C" __global__ void __launch_bounds__(WAVES * 64) smallm_fp8_bs_m##MT##_n##NT##_s##STEPS##_w##WAVES( \
         Args a) { gemm_body<MT, NT, STEPS, WAVES>(a); }
-SMALLM_FP8_BS(1, 1, 2, 4)   // K = 512, NT = 1
-SMALLM_FP8_BS(1, 2, 2, 4)   // K = 512, NT = 2
-SMALLM_FP8_BS(1, 1, 2, 8)   // K = 1024, M <= 16
-SMALLM_FP8_BS(2, 1, 2, 8)   // K = 1024, 17 <= M <= 32
-SMALLM_FP8_BS(1, 2, 2, 12)  // K = 1536, MT = 1
-SMALLM_FP8_BS(2, 2, 2, 12)  // K = 1536, MT = 2
-SMALLM_FP8_BS(1, 1, 4, 8)   // K = 2048, NT = 1, M <= 8
-SMALLM_FP8_BS(1, 1, 2, 16)  // K = 2048, NT = 1
-SMALLM_FP8_BS(2, 1, 4, 8)   // K = 2048, NT = 1, 17 <= M <= 32
-SMALLM_FP8_BS(1, 2, 2, 16)  // K = 2048, NT = 2
-SMALLM_FP8_BS(2, 2, 2, 16)  // K = 2048, NT = 2, 17 <= M <= 32
-SMALLM_FP8_BS(1, 1, 4, 12)  // K = 3072, NT = 1
-SMALLM_FP8_BS(1, 2, 6, 8)   // K = 3072, NT = 2
-SMALLM_FP8_BS(1, 1, 4, 16)  // K = 4096, NT = 1
-SMALLM_FP8_BS(2, 1, 4, 16)  // K = 4096, NT = 1, 17 <= M <= 32
-SMALLM_FP8_BS(1, 2, 4, 16)  // K = 4096, NT = 2
-SMALLM_FP8_BS(2, 2, 4, 16)  // K = 4096, NT = 2, 17 <= M <= 32
-SMALLM_FP8_BS(1, 1, 6, 16)  // K = 6144, NT = 1
-SMALLM_FP8_BS(1, 2, 8, 12)  // K = 6144, NT = 2
+SMALLM_FP8_BS(1, 1, 2, 4)
+SMALLM_FP8_BS(1, 2, 2, 4)
+SMALLM_FP8_BS(1, 1, 2, 8)
+SMALLM_FP8_BS(1, 1, 2, 12)
+SMALLM_FP8_BS(1, 2, 2, 12)
+SMALLM_FP8_BS(2, 2, 2, 12)
+SMALLM_FP8_BS(1, 1, 2, 16)
+SMALLM_FP8_BS(1, 2, 2, 16)
+SMALLM_FP8_BS(2, 2, 2, 16)
+SMALLM_FP8_BS(1, 1, 4, 12)
+SMALLM_FP8_BS(1, 2, 6, 8)
+SMALLM_FP8_BS(1, 1, 4, 16)
+SMALLM_FP8_BS(1, 2, 4, 16)
+SMALLM_FP8_BS(1, 1, 6, 16)
+SMALLM_FP8_BS(1, 2, 8, 12)

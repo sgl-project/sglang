@@ -15,10 +15,6 @@ import torch
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_mha_k_triton
 from sglang.srt.layers.dcp import all_gather_kv_cache_for_mha_extend
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
-from sglang.srt.layers.quantization.fp8_activation import (
-    aiter_prefers_bf16_input,
-    aiter_takes_fp8_group_input,
-)
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale_tuple,
@@ -90,14 +86,7 @@ class DeepseekMHARocmForwardMixin:
                 # on gfx95, we can still use fused RMSNorm+FP8 quant, but MUST request
                 # the unquantized output for q_lora; otherwise q_lora becomes the (fp8,scale)
                 # tuple.
-                if (
-                    _use_aiter_gfx95
-                    and _is_block_scale_fp8(self.q_b_proj)
-                    and not (
-                        aiter_takes_fp8_group_input(self.q_b_proj)
-                        and aiter_prefers_bf16_input(self.q_b_proj, q.shape[0])
-                    )
-                ):
+                if _use_aiter_gfx95 and _is_block_scale_fp8(self.q_b_proj):
                     emit_transposed_scale = emit_transposed_bpreshuffle_scale(
                         q.shape[0],
                         on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
