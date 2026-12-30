@@ -8,12 +8,12 @@ from unittest import mock
 import torch
 
 from sglang.srt.managers.cache_controller import CacheOperation
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache import unified_radix_cache
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.tree_cache_builder import configure_retraction_backup_fence
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -68,15 +68,8 @@ class TestRetractionBackupGate(CustomTestCase):
                     ),
                     nonblocking_retraction_backup=False,
                 )
-                scheduler = SimpleNamespace(
-                    enable_hierarchical_cache=False,
-                    token_to_kv_pool_allocator=SimpleNamespace(
-                        frees_follow_forward_stream=options["reuse"]
-                    ),
-                    tree_cache=cache,
-                    tp_worker=SimpleNamespace(
-                        model_runner=SimpleNamespace(forward_stream="forward")
-                    ),
+                allocator = SimpleNamespace(
+                    frees_follow_forward_stream=options["reuse"]
                 )
                 with (
                     get_context().override_server_args(
@@ -86,7 +79,12 @@ class TestRetractionBackupGate(CustomTestCase):
                         disaggregation_decode_retraction_backup="host_pool"
                     ),
                 ):
-                    Scheduler.maybe_init_retraction_backup_fence(scheduler)
+                    configure_retraction_backup_fence(
+                        tree_cache=cache,
+                        allocator=allocator,
+                        forward_stream="forward",
+                        enable_hierarchical_cache=False,
+                    )
                 self.assertEqual(cache.cache_controller.write_fence_stream, "forward")
                 self.assertEqual(cache.nonblocking_retraction_backup, nonblocking)
 

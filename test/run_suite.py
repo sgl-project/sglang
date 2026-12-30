@@ -125,6 +125,8 @@ PER_COMMIT_SUITES = {
     ],
     HWBackend.XPU: [
         "extra-test-1-gpu-xpu",
+        # Slowest files; pr-test-xpu.yml runs them on schedule, not on PR/push runs.
+        "extra-scheduled-test-1-gpu-xpu",
     ],
     HWBackend.MLX: [
         "extra-unit-test-mlx",
@@ -141,6 +143,7 @@ PER_COMMIT_SUITES = {
     HWBackend.MLU: [
         "extra-test-1-mlu",
         "extra-test-2-mlu",
+        "extra-test-4-mlu",
     ],
 }
 
@@ -189,6 +192,7 @@ NIGHTLY_SUITES = {
     ],
     HWBackend.MLU: [
         "nightly-test-1-mlu",
+        "nightly-test-2-mlu",
     ],
     HWBackend.CPU: [
         "nightly-test-cpu-intel",

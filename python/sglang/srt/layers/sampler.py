@@ -230,9 +230,27 @@ class Sampler(nn.Module):
             ):
                 original_logprobs = torch.log_softmax(logits, dim=-1)
 
+            need_returned_scaled_logprobs = (
+                return_logprob
+                and not SGLANG_RETURN_ORIGINAL_LOGPROB
+                and target_logprobs is None
+            )
+            use_rl_logprob_sampling = (
+                self.use_log_softmax_logprob
+                and self.enable_deterministic
+                and simple_sampling_case
+            )
+
             # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
+            # Skip this full-vocab bfloat16 log_softmax when neither sampling nor returned
+            # logprobs consume it (e.g., filtered top-k/top-p/min-p sampling with
+            # return_logprob=False, original/target logprob overrides, or Ascend).
             logprobs_via_logsoftmax_kernel = None
-            if self.rl_on_policy_target is not None:
+            if (
+                self.rl_on_policy_target is not None
+                and not self.use_ascend_backend
+                and (use_rl_logprob_sampling or need_returned_scaled_logprobs)
+            ):
                 # TODO: use more inplace ops to save memory
                 logits_div_temperature = (
                     logits.bfloat16().div(sampling_info.temperatures).bfloat16()
@@ -253,11 +271,7 @@ class Sampler(nn.Module):
                         positions,
                     )
                 )
-            elif (
-                self.use_log_softmax_logprob
-                and self.enable_deterministic
-                and simple_sampling_case
-            ):
+            elif use_rl_logprob_sampling:
                 # RL on-policy path: sample from logprobs to match the trainer.
                 batch_next_token_ids = self._sample_from_logprobs(
                     logprobs_via_logsoftmax_kernel,
@@ -272,11 +286,7 @@ class Sampler(nn.Module):
                         logits,
                         sampling_info,
                         simple_sampling_case,
-                        return_logprob=(
-                            return_logprob
-                            and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                            and target_logprobs is None
-                        ),
+                        return_logprob=need_returned_scaled_logprobs,
                         positions=positions,
                         logprobs=logprobs_via_logsoftmax_kernel,
                     )
@@ -284,10 +294,8 @@ class Sampler(nn.Module):
             else:
                 # Standard path: do softmax and sample from probs.
                 need_log_softmax = (
-                    return_logprob
+                    need_returned_scaled_logprobs
                     and logprobs_via_logsoftmax_kernel is None
-                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                    and target_logprobs is None
                 )
                 if self.enable_deterministic:
                     logits.div_(sampling_info.temperatures)
@@ -322,11 +330,7 @@ class Sampler(nn.Module):
                     positions,
                     simple_sampling_case,
                 )
-                if (
-                    return_logprob
-                    and not SGLANG_RETURN_ORIGINAL_LOGPROB
-                    and target_logprobs is None
-                ):
+                if need_returned_scaled_logprobs:
                     assert logprobs_via_logsoftmax_kernel is not None
                     logprobs = logprobs_via_logsoftmax_kernel
                 del probs
@@ -471,15 +475,15 @@ class Sampler(nn.Module):
                         # tie, and joint-support semantics so captured positive
                         # support exactly describes the sampler's action space.
                         capture_probs = select_capture_rows(probs)
-                        capture_top_ks = select_capture_rows(sampling_info.top_ks)
-                        capture_top_ps = select_capture_rows(sampling_info.top_ps)
                         capture_tokens = select_capture_rows(batch_next_token_ids)
                         filtered_probs = capture_probs
                         if sampling_info.facts.need_top_k:
+                            capture_top_ks = select_capture_rows(sampling_info.top_ks)
                             filtered_probs = top_k_renorm_prob(
                                 capture_probs, capture_top_ks
                             )
                         if sampling_info.facts.need_top_p:
+                            capture_top_ps = select_capture_rows(sampling_info.top_ps)
                             top_p_probs = request_top_p_renorm(
                                 capture_probs,
                                 capture_top_ps,
