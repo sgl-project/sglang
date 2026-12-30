@@ -251,17 +251,19 @@ class SchedulerPPMixin:
     gracefully_exit: bool = False
 
     def _pp_may_launch(self: Scheduler) -> bool:
+        if self.gracefully_exit:
+            # Under attention DP, a rank that honored ShutdownReq still runs one
+            # batch selection so its MLP-sync gather carries the vote to peers
+            # (even when paused).
+            return self.dp_attn_adapter.shutdown_vote_pending()
         if not self.pause_state.may_launch():
             return False
-        if not self.gracefully_exit:
-            return True
-        # Under attention DP, a rank that honored ShutdownReq still runs one
-        # batch selection so its MLP-sync gather carries the vote to peers.
-        return self.dp_attn_adapter.shutdown_vote_pending()
+        return True
 
     def _pp_should_exit(self: Scheduler) -> bool:
         return (
             self.gracefully_exit
+            and not self.dp_attn_adapter.shutdown_vote_pending()
             and all(mb is None for mb in self.mbs)
             and self.pp_outputs is None
             and not self.last_rank_comm_queue

@@ -1,11 +1,15 @@
-"""run_scheduler_process's graceful exit frees captured graphs before the communicators."""
+"""Scheduler graceful exit: graph teardown ordering and PP shutdown-vote propagation while paused."""
 
 import unittest
+from collections import deque
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.managers import scheduler as scheduler_module
+from sglang.srt.managers.io_struct import PauseGenerationReqInput
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
@@ -165,6 +169,69 @@ class TestReleaseAllCudaGraphs(CustomTestCase):
                 ]
             ],
         )
+
+
+class TestPPPausedShutdownVote(CustomTestCase):
+    """A paused PP + attention-DP rank that honors ShutdownReq must still launch
+    one batch selection to propagate its shutdown vote before exiting to the
+    world barrier."""
+
+    def _make_pp_scheduler(
+        self,
+        *,
+        paused: bool,
+        gracefully_exit: bool,
+        vote_pending: bool,
+        held_pause: bool = False,
+    ) -> SchedulerPPMixin:
+        scheduler = SchedulerPPMixin()
+        scheduler.pause_state = PauseState()
+        if paused:
+            scheduler.pause_state.pause()
+        if held_pause:
+            scheduler.pause_state.take_inputs(
+                [PauseGenerationReqInput()], stop_at_pause=True
+            )
+        scheduler.gracefully_exit = gracefully_exit
+        scheduler.dp_attn_adapter = SimpleNamespace(
+            shutdown_vote_pending=lambda: vote_pending
+        )
+        scheduler.mbs = [None, None]
+        scheduler.pp_outputs = None
+        scheduler.last_rank_comm_queue = deque()
+        scheduler._pp_local_outputs = {}
+        return scheduler
+
+    def test_paused_shutdown_with_pending_vote_launches_and_defers_exit(self):
+        for paused, held_pause in ((True, False), (False, True)):
+            with self.subTest(paused=paused, held_pause=held_pause):
+                scheduler = self._make_pp_scheduler(
+                    paused=paused,
+                    held_pause=held_pause,
+                    gracefully_exit=True,
+                    vote_pending=True,
+                )
+                self.assertFalse(scheduler.pause_state.may_launch())
+                self.assertTrue(scheduler._pp_may_launch())
+                self.assertFalse(scheduler._pp_should_exit())
+
+    def test_paused_shutdown_exits_once_vote_is_propagated(self):
+        scheduler = self._make_pp_scheduler(
+            paused=True,
+            gracefully_exit=True,
+            vote_pending=False,
+        )
+        self.assertFalse(scheduler._pp_may_launch())
+        self.assertTrue(scheduler._pp_should_exit())
+
+    def test_paused_without_shutdown_never_launches(self):
+        scheduler = self._make_pp_scheduler(
+            paused=True,
+            gracefully_exit=False,
+            vote_pending=True,
+        )
+        self.assertFalse(scheduler._pp_may_launch())
+        self.assertFalse(scheduler._pp_should_exit())
 
 
 if __name__ == "__main__":
