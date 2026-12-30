@@ -1232,7 +1232,7 @@ def test_convrot_int8_qkv_verifies_each_gemm_signature_once():
             return_value=1,
         ),
         patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen.int8_linear",
+            "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen.int8_linear",
             side_effect=packed_linear,
         ) as packed_call,
     ):
@@ -1250,7 +1250,7 @@ def test_int8_linear_packed_weight_is_bit_exact_against_separate_calls():
     pytest.importorskip("comfy_kitchen")
     from comfy_kitchen.tensor.int8 import TensorWiseINT8Layout
 
-    from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+    from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
         int8_linear,
     )
 

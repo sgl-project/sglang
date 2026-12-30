@@ -353,7 +353,7 @@ def can_pack_convrot_int8_projection(layer):
     Layerwise offload leaves a flat placeholder in place of both, hence the dim
     checks -- same reason ``can_project_into`` and ``packed_qkv_weight`` guard.
     """
-    from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+    from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
         ConvRotInt8ComfyKitchenLinearMethod,
     )
 
@@ -1007,7 +1007,7 @@ class QwenImage21Attention(nn.Module):
             and get_sp_world_size() == 1
         ):
             return None
-        from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+        from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
             int8_linear,
         )
 
