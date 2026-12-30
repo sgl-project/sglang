@@ -25,7 +25,8 @@ The key mechanisms of the implementation include:
 
 For experiments with balanced PP, export calibrated decoder costs on CPU with the offline CLI below.
 
-The estimator supports `glm_moe_dsa`, `deepseek_v41_text`, and `qwen4_exp_text`.
+The estimator supports `glm_moe_dsa`, `glm_loop_text`, `deepseek_v41_text`, and
+`qwen4_exp_text`.
 It computes main matrix/core work from the HF text config and explicit execution
 assumptions, then applies one offline coefficient per module/path:
 
@@ -49,7 +50,9 @@ The profile must contain:
 - `execution`: explicit backend execution heads and executed KV tile capacity.
   GLM/Qwen use integer `attention_heads` and `attention_kv_tiles`. DSV uses
   `attention_kv_tiles` keyed by compression ratio (`"0"`, `"1"`, `"2"`) and a
-  `compression_ratios` array for decoder layers only.
+  `compression_ratios` array for decoder layers only. Repeated GLM loops also
+  require `attention_window_kv_tiles`, the executed capacity of the current
+  bank's causal window; `attention_kv_tiles` covers the prefix bank.
 - `coefficients`: records with `module`, `path`, `coefficient`, and `unit`
   (`"ms/GFLOP"` or `"ms/token"`). DSV's separate norm/residual activity and
   Qwen's PLE prefetch use the fixed shape token unit.
@@ -76,8 +79,66 @@ python python/sglang/srt/model_executor/block_cost_estimator.py \
 The output includes `costs_ms` and `normalized_costs` in execution order, with
 mean normalized cost 1, plus per-layer FLOPs and module estimates.
 `execution_slot`, `checkpoint_layer_id`, `lap`, and Top-K/ownership metadata are
-separate fields. This version supports one pass through decoder layers;
-looped execution needs a dedicated slot adapter.
+separate fields. Ordinary models have one slot per checkpoint layer and `lap=0`.
+
+The GLM loop adapter reads `loop_prelude_layers`, `loop_layers`, `loop_cycles`,
+`loop_coda_layers`, and `loop_swa_window`. It accepts a physical checkpoint config
+or a runtime-expanded config marked by `loop_physical_num_hidden_layers`, without
+mutating either. For GLM-5.4, 78 checkpoint layers become 106 execution slots:
+slots 26–53 have `lap=0`, and slots 54–81 repeat those layers with `lap=1`.
+Only indexed-attention GLM loops are supported; this is not a generic adapter
+for arbitrary looped model architectures.
+
+Each loop record includes:
+
+- `runs_topk`: whether this execution computes fresh Top-K indices.
+- `index_source_slot`: the original execution slot that produced those indices.
+  Slot 55 is paired with slot 27, but both use indices produced by slot 26.
+  Thus slots 27, 54, and 55 all have `index_source_slot=26`.
+- `index_source_layer`: that producer's checkpoint layer ID. Slot IDs and
+  checkpoint IDs differ after the repeated region.
+- `kv_source_slot`: the prefix KV bank's execution slot, independently of the
+  Top-K producer. Slot 55 reads slot 27's KV with slot 26's indices.
+- `loop_region_path`: `gate`, `blend_gate`, or `blend` at a loop-region entry,
+  and `null` elsewhere. Region-entry work is charged to the slot that executes it.
+
+Later laps omit the Indexer projections and scan, retain the decoder work, and
+add the current bank's window Attention. Their Attention uses a separate
+`prefix_window` coefficient in `ms/GFLOP`. Loop-region entries require
+`loop_region` coefficients for each active path in `ms/token`, covering the
+gate, normalization, and blend as executed. These coefficients require
+GLM-loop-specific profiling; coefficients from a non-loop model are not
+validated timing estimates for a loop.
+
+For CPU structural checks without calibration, call `estimate_block_work` from
+the standalone estimator module (put `python/sglang/srt/model_executor` on
+Python's module search path):
+
+```python
+from block_cost_estimator import estimate_block_work
+
+table = estimate_block_work(
+    config=config,
+    workload={"mode": "extend", "batch_size": 1, "cached_tokens": 109999, "new_tokens": 1},
+    topology={"attention_tp": 1, "expert_ep": 1, "expert_tp": 1},
+    execution={
+        "attention_heads": 64,
+        "attention_kv_tiles": 2048,
+        "attention_window_kv_tiles": 128,
+    },
+)
+```
+
+Its `layers` records contain the same slot identities and ownership, plus
+`flops_terms`, `block_gflops`, `module_paths`, and `fixed_tokens` for auxiliary
+work. FLOPs are per rank and per target microbatch; divide by
+`batch_size * new_tokens` to obtain FLOPs per query token. This interface does
+not return predicted milliseconds.
+
+RFC operation-count checks are separate from calibrated timings. The estimator's
+main-work convention includes router and Indexer projections; an RFC reference
+that omits them and rounds component costs must reconcile those choices before
+comparing stage totals.
 
 These costs estimate the sum of noncollective per-rank module activity. They
 include uniform expected local MoE assignments but do not model routing imbalance

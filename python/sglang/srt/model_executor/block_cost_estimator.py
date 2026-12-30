@@ -85,6 +85,16 @@ _MODEL_KEYS = {
         "output_gate_type",
     ),
 }
+_LOOP_KEYS = (
+    "loop_prelude_layers",
+    "loop_layers",
+    "loop_cycles",
+    "loop_coda_layers",
+    "loop_swa_window",
+)
+_MODEL_KEYS["glm_loop_text"] = (
+    _MODEL_KEYS["glm_moe_dsa"] + _LOOP_KEYS + ("layer_types",)
+)
 RUNTIME_KEYS = (
     "gpu",
     "dtype",
@@ -99,7 +109,7 @@ RUNTIME_KEYS = (
 
 
 def model_signature(config: dict[str, Any]) -> str:
-    config = config.get("text_config", config)
+    config = _physical_config(config.get("text_config", config))
     model_type = config["model_type"]
     if model_type not in _MODEL_KEYS:
         raise ValueError(f"Unsupported block cost model: {model_type}")
@@ -109,6 +119,101 @@ def model_signature(config: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(shape, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _physical_config(config):
+    """Normalize raw and runtime-expanded GLM loop configs without mutation."""
+    if config["model_type"] != "glm_loop_text":
+        return config
+    p, length, cycles, coda = (
+        _integer(config[key], key, 0 if key in (_LOOP_KEYS[0], _LOOP_KEYS[3]) else 1)
+        for key in _LOOP_KEYS[:4]
+    )
+    physical, effective = p + length + coda, p + cycles * length + coda
+    if cycles > 1:
+        _integer(config["loop_swa_window"], "loop_swa_window")
+        if not coda:
+            raise ValueError("Repeated GLM loops require a coda to commit the blend")
+    expanded = config.get("loop_physical_num_hidden_layers") is not None
+    expected = effective if expanded else physical
+    if config["num_hidden_layers"] != expected or (
+        expanded and config["loop_physical_num_hidden_layers"] != physical
+    ):
+        raise ValueError("GLM loop layer count does not match its regions")
+    result = {**config, "num_hidden_layers": physical}
+    for key in ("indexer_types", "mlp_layer_types", "layer_types"):
+        values = config[key]
+        if len(values) != expected:
+            raise ValueError(f"Invalid per-layer {key}")
+        if expanded:
+            if key == "indexer_types" and any(
+                value != "shared" for value in values[p + length : p + cycles * length]
+            ):
+                raise ValueError("Later GLM laps must reuse cycle-0 Top-K")
+            if key != "indexer_types" and any(
+                values[p + lap * length : p + (lap + 1) * length]
+                != values[p : p + length]
+                for lap in range(1, cycles)
+            ):
+                raise ValueError(f"Repeated GLM slots must retain their {key}")
+            values = values[: p + length] + values[p + cycles * length :]
+        result[key] = values
+    result.pop("loop_physical_num_hidden_layers", None)
+    return result
+
+
+def _execution_slots(config):
+    """Keep checkpoint identity separate from execution and Top-K ownership."""
+    if config["model_type"] != "glm_loop_text":
+        return [
+            {"execution_slot": layer, "checkpoint_layer_id": layer, "lap": 0}
+            for layer in range(config["num_hidden_layers"])
+        ]
+    p, length, cycles, coda = (config[key] for key in _LOOP_KEYS[:4])
+    first_coda = p + cycles * length
+    slots, source = [], None
+    for slot in range(first_coda + coda):
+        in_loop = p <= slot < first_coda
+        lap = (slot - p) // length if in_loop else 0
+        layer = (
+            p + (slot - p) % length
+            if in_loop
+            else slot - (cycles - 1) * length
+            if slot >= first_coda
+            else slot
+        )
+        runs_topk = lap == 0 and config["indexer_types"][layer] == "full"
+        if lap:
+            producer = slots[layer]["index_source_slot"]
+        else:
+            if runs_topk:
+                source = slot
+            if source is None:
+                raise ValueError(f"Slot {slot} reuses an index before any source")
+            producer = source
+        region = None
+        if cycles > 1:
+            if slot == p:
+                region = "gate"
+            elif in_loop and (slot - p) % length == 0:
+                region = "blend_gate"
+            elif slot == first_coda:
+                region = "blend"
+        slots.append(
+            {
+                "execution_slot": slot,
+                "checkpoint_layer_id": layer,
+                "lap": lap,
+                "runs_topk": runs_topk,
+                "index_source_slot": producer,
+                "index_source_layer": slots[producer]["checkpoint_layer_id"]
+                if producer != slot
+                else layer,
+                "kv_source_slot": layer if lap else slot,
+                "loop_region_path": region,
+            }
+        )
+    return slots
 
 
 def _integer(value: Any, name: str, minimum: int = 1) -> int:
@@ -142,11 +247,13 @@ def _moe_parts(c, *, n, tp, ep, moe_tp, experts, shared_width):
     }
 
 
-def _glm(c, *, layer, n, batch, prefix, new, tp, ep, moe_tp, execution):
+def _glm(c, *, layer, n, batch, prefix, new, tp, ep, moe_tp, execution, runs_topk=None):
     h, q, kv = c["hidden_size"], c["q_lora_rank"], c["kv_lora_rank"]
     heads = _divide(c["num_attention_heads"], tp, "attention heads")
     nope, rope, v = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
-    shared = c["indexer_types"][layer] == "shared"
+    shared = (
+        c["indexer_types"][layer] == "shared" if runs_topk is None else not runs_topk
+    )
     dense = c["mlp_layer_types"][layer] == "dense"
     parts = {
         "attention.qkv": 2 * n * h * (q + kv + rope),
@@ -206,6 +313,35 @@ def _glm(c, *, layer, n, batch, prefix, new, tp, ep, moe_tp, execution):
         "expected_local_assignments": 0 if dense else n * c["num_experts_per_tok"] / ep,
     }
     return parts, paths, metadata, {}
+
+
+def _glm_loop(c, *, slot, n, execution, **kwargs):
+    parts, paths, metadata, fixed = _glm(
+        c,
+        layer=slot["checkpoint_layer_id"],
+        runs_topk=slot["runs_topk"],
+        n=n,
+        execution=execution,
+        **kwargs,
+    )
+    if slot["lap"]:
+        parts["attention.window_core"] = (
+            2
+            * n
+            * execution["attention_heads"]
+            * execution["attention_window_kv_tiles"]
+            * (2 * c["kv_lora_rank"] + c["qk_rope_head_dim"])
+        )
+        paths["attention"] = "prefix_window"
+    region = slot["loop_region_path"]
+    if region is not None:
+        if region != "blend":
+            parts["loop_region.gate"] = 2 * n * c["hidden_size"]
+        # One ms/token coefficient covers the region entry, including gate/norm/blend.
+        paths["loop_region"] = region
+        fixed["loop_region"] = n
+    metadata["indexer_path"] = "full_scan" if slot["runs_topk"] else "reuse"
+    return parts, paths, metadata, fixed
 
 
 def _dsv(c, *, layer, n, batch, prefix, new, tp, ep, moe_tp, execution):
@@ -409,6 +545,15 @@ def _validate_inputs(*, config, profile, workload, topology, runtime):
             )
     if set(runtime) != set(RUNTIME_KEYS):
         raise ValueError(f"Runtime must contain exactly {RUNTIME_KEYS}")
+    _validate_work_inputs(
+        config=config,
+        workload=workload,
+        topology=topology,
+        execution=profile["execution"],
+    )
+
+
+def _validate_work_inputs(*, config, workload, topology, execution):
     if (
         set(workload) != {"batch_size", "cached_tokens", "new_tokens", "mode"}
         or workload["mode"] != "extend"
@@ -431,7 +576,6 @@ def _validate_inputs(*, config, profile, workload, topology, runtime):
         else config["n_routed_experts"]
     )
     _divide(experts, ep, "experts")
-    execution = profile["execution"]
     _integer(execution["attention_heads"], "execution attention_heads")
     if config["model_type"] == "deepseek_v41_text":
         ratios = execution["compression_ratios"]
@@ -445,7 +589,7 @@ def _validate_inputs(*, config, profile, workload, topology, runtime):
             _integer(execution["attention_kv_tiles"][str(ratio)], "attention_kv_tiles")
     else:
         _integer(execution["attention_kv_tiles"], "attention_kv_tiles")
-    if config["model_type"] == "glm_moe_dsa":
+    if config["model_type"] in ("glm_moe_dsa", "glm_loop_text"):
         for key, allowed in (
             ("indexer_types", {"full", "shared"}),
             ("mlp_layer_types", {"dense", "sparse"}),
@@ -455,6 +599,12 @@ def _validate_inputs(*, config, profile, workload, topology, runtime):
                 or not set(config[key]) <= allowed
             ):
                 raise ValueError(f"Invalid per-layer {key}")
+    if config["model_type"] == "glm_loop_text" and config["loop_cycles"] > 1:
+        _integer(execution["attention_window_kv_tiles"], "attention_window_kv_tiles")
+    if config["model_type"] == "glm_loop_text" and set(config["layer_types"]) != {
+        "indexed_attention"
+    }:
+        raise ValueError("GLM loop adapter requires indexed attention at every layer")
     if config["model_type"] == "qwen4_exp_text":
         if len(config["layer_types"]) != config["num_hidden_layers"] or not set(
             config["layer_types"]
@@ -489,6 +639,99 @@ def _module_costs(*, parts, paths, fixed, coefficients):
     return modules
 
 
+def _block_work(*, config, workload, topology, execution):
+    looped = config["model_type"] == "glm_loop_text"
+    adapter = {
+        "glm_moe_dsa": _glm,
+        "glm_loop_text": _glm_loop,
+        "deepseek_v41_text": _dsv,
+        "qwen4_exp_text": _qwen,
+    }[config["model_type"]]
+    batch, prefix, new = (
+        workload["batch_size"],
+        workload["cached_tokens"],
+        workload["new_tokens"],
+    )
+    n = batch * new
+    index_source, kv_source = None, None
+    for slot in _execution_slots(config):
+        layer = slot["checkpoint_layer_id"]
+        parts, paths, metadata, fixed = adapter(
+            config,
+            **({"slot": slot} if looped else {"layer": layer}),
+            n=n,
+            batch=batch,
+            prefix=prefix,
+            new=new,
+            tp=topology["attention_tp"],
+            ep=topology["expert_ep"],
+            moe_tp=topology["expert_tp"],
+            execution=execution,
+        )
+        if not looped and "indexer_reuses" in metadata:
+            if not metadata["indexer_reuses"]:
+                index_source = layer
+            elif index_source is None and metadata.get("compression_ratio", 1):
+                raise ValueError(f"Layer {layer} reuses an index before any source")
+            metadata["index_source_layer"] = index_source
+        if "owns_kv" in metadata:
+            if metadata["owns_kv"]:
+                kv_source = layer
+            elif kv_source is None and metadata["compression_ratio"]:
+                raise ValueError(
+                    f"Layer {layer} reuses compressed KV before any source"
+                )
+            metadata["kv_source_layer"] = kv_source
+        yield {**metadata, **slot}, parts, paths, fixed
+
+
+def estimate_block_work(
+    *,
+    config: dict[str, Any],
+    workload: dict[str, Any],
+    topology: dict[str, int],
+    execution: dict[str, Any],
+) -> dict[str, Any]:
+    """Export per-slot main work without calibration or predicted timings.
+
+    FLOPs are per rank and per target microbatch. Fixed-shape auxiliary work is
+    expressed as token counts, not assigned a fictitious FLOP or time cost.
+    """
+    config = _physical_config(config.get("text_config", config))
+    signature = model_signature(config)
+    _validate_work_inputs(
+        config=config, workload=workload, topology=topology, execution=execution
+    )
+    layers = []
+    for metadata, parts, paths, fixed in _block_work(
+        config=config, workload=workload, topology=topology, execution=execution
+    ):
+        terms = {term: value / 1e9 for term, value in parts.items()}
+        active_modules = {term.split(".")[0] for term in terms} | fixed.keys()
+        layers.append(
+            {
+                **metadata,
+                "flops_terms": terms,
+                "block_gflops": math.fsum(terms.values()),
+                "module_paths": {
+                    module: paths[module] for module in sorted(active_modules)
+                },
+                "fixed_tokens": fixed,
+            }
+        )
+    return {
+        "schema_version": 1,
+        "formula_version": FORMULA_VERSION,
+        "model_signature": signature,
+        "model_type": config["model_type"],
+        "workload": workload,
+        "topology": topology,
+        "execution": execution,
+        "scope": "per-rank main-work proxy; not calibrated time",
+        "layers": layers,
+    }
+
+
 def estimate_block_costs(
     *,
     config: dict[str, Any],
@@ -498,7 +741,7 @@ def estimate_block_costs(
     runtime: dict[str, Any],
 ) -> dict[str, Any]:
     """Return full decoder costs in execution order; never choose a PP split."""
-    config = config.get("text_config", config)
+    config = _physical_config(config.get("text_config", config))
     _validate_inputs(
         config=config,
         profile=profile,
@@ -520,56 +763,23 @@ def estimate_block_costs(
         if item["unit"] not in ("ms/GFLOP", "ms/token"):
             raise ValueError(f"Invalid coefficient unit: {item['unit']}")
         coefficients[key] = item
-    adapter = {
-        "glm_moe_dsa": _glm,
-        "deepseek_v41_text": _dsv,
-        "qwen4_exp_text": _qwen,
-    }[config["model_type"]]
-    batch, prefix, new = (
-        workload["batch_size"],
-        workload["cached_tokens"],
-        workload["new_tokens"],
-    )
-    n = batch * new
-    layers, index_source, kv_source = [], None, None
-    for layer in range(config["num_hidden_layers"]):
-        parts, paths, metadata, fixed = adapter(
-            config,
-            layer=layer,
-            n=n,
-            batch=batch,
-            prefix=prefix,
-            new=new,
-            tp=topology["attention_tp"],
-            ep=topology["expert_ep"],
-            moe_tp=topology["expert_tp"],
-            execution=profile["execution"],
-        )
+    layers = []
+    for metadata, parts, paths, fixed in _block_work(
+        config=config,
+        workload=workload,
+        topology=topology,
+        execution=profile["execution"],
+    ):
         modules = _module_costs(
             parts=parts, paths=paths, fixed=fixed, coefficients=coefficients
         )
-        if "indexer_reuses" in metadata:
-            if not metadata["indexer_reuses"]:
-                index_source = layer
-            elif index_source is None and metadata.get("compression_ratio", 1):
-                raise ValueError(f"Layer {layer} reuses an index before any source")
-            metadata["index_source_layer"] = index_source
-        if "owns_kv" in metadata:
-            if metadata["owns_kv"]:
-                kv_source = layer
-            elif kv_source is None and metadata["compression_ratio"]:
-                raise ValueError(
-                    f"Layer {layer} reuses compressed KV before any source"
-                )
-            metadata["kv_source_layer"] = kv_source
         total_ms = math.fsum(m["predicted_ms"] for m in modules.values())
         if not math.isfinite(total_ms) or total_ms <= 0:
-            raise ValueError(f"Invalid predicted cost at layer {layer}")
+            raise ValueError(
+                f"Invalid predicted cost at slot {metadata['execution_slot']}"
+            )
         layers.append(
             {
-                "execution_slot": layer,
-                "checkpoint_layer_id": layer,
-                "lap": 0,
                 **metadata,
                 "modules": modules,
                 "flops_terms": {term: value / 1e9 for term, value in parts.items()},
@@ -597,7 +807,9 @@ def estimate_block_costs(
             "FLOPs are main-work proxies; auxiliary work is absorbed by module coefficients",
             "Communication, stage endpoints, KV/state memory and PP throughput not estimated",
             "Calibration is valid only for the declared workload, topology and runtime",
-            "No looped execution; execution_slot equals checkpoint_layer_id",
+            "GLM loop timings require loop-specific calibration; RFC FLOP/token is a separate reference"
+            if config["model_type"] == "glm_loop_text"
+            else "No looped execution; execution_slot equals checkpoint_layer_id",
         ],
         "costs_ms": costs,
         "normalized_costs": [layer["normalized_cost"] for layer in layers],
