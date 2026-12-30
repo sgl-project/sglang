@@ -129,6 +129,9 @@ class InsertParams:
     mamba_host_copy_done: Optional[torch.cuda.Event] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
+    mamba_reuse_value: Optional[torch.Tensor] = dataclasses.field(
+        default=None, kw_only=True
+    )
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
     # Prepare held the running request's state back from the tree; the request
@@ -919,6 +922,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     ) -> tuple[int, Optional[int]]:
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
+
+    def pop_prefetch_rejected_tokens(self, handle: CacheRequestHandle) -> int:
+        """Pop HBM-rejected prefetch tokens, 0 when the cache never tracks them."""
+        return 0
 
     def staged_storage_prefix_end(self, handle: CacheRequestHandle) -> int:
         """Absolute end of a completed storage prefetch held outside the tree

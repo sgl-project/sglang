@@ -215,6 +215,20 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         loads = self.decode_loads(host_pool_blocked=True)
         self.assertEqual(loads.disaggregation.decode_host_pool_blocked, 1)
 
+    def test_gang_moments_are_reported_by_the_gang_leader_once_it_stepped(self):
+        """Only attention-DP rank 0 keeps gang moments, and like the rank's
+        own moments they are absent until the first counted step."""
+        for gang, expected in (
+            ([2.0, 32.0, 62500.0, 544.0, 1e6], [2.0, 32.0, 62500.0, 544.0, 1e6]),
+            ([0.0] * 5, None),
+            (None, None),
+        ):
+            with self.subTest(gang=gang):
+                loads = self.get_full_loads(
+                    get_decode_moment_gang_totals=lambda gang=gang: gang
+                )
+                self.assertEqual(loads.decode_moments_gang, expected)
+
     def get_loads_with_used_tokens(self, inquirer, num_used_tokens):
         inquirer = replace(
             inquirer,

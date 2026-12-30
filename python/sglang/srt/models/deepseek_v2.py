@@ -123,7 +123,6 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.hash_topk import HashTopK
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     CombineInput,
@@ -213,6 +212,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_gfx95_supported,
     _is_hip,
+    _is_mlu,
     _is_musa,
     _is_npu,
     _is_xpu,
@@ -244,12 +244,14 @@ from sglang.srt.utils.aiter import (
     use_aiter,
     use_aiter_bpreshuffle_gfx95,
     use_aiter_gfx95,
+    use_aiter_gfx942,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = use_aiter_gfx942()
 if _use_aiter:
     from sglang.srt.layers.rocm_linear_utils import aiter_dsv3_router_gemm
 
@@ -383,6 +385,7 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
+        self._fused_clamp_bpreshuffle_gfx942 = False
         self._enable_silu_fp8_down_fusion = enable_silu_fp8_down_fusion
 
     @cached_property
@@ -556,7 +559,9 @@ class DeepseekV2MLP(nn.Module):
                 from aiter import dtypes
 
                 _emit_bpre = emit_transposed_bpreshuffle_scale(
-                    gate_up.shape[0], on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95
+                    gate_up.shape[0],
+                    on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
+                    bpreshuffled_gfx942=self._fused_clamp_bpreshuffle_gfx942,
                 )
                 x_fp8, x_scale = fused_clamp_act_mul(
                     gate_up,
@@ -1020,6 +1025,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_deepep_v2()
                 or get_moe_a2a_backend().is_ascend_ops()
                 or get_moe_a2a_backend().is_mscclpp()
+                or get_moe_a2a_backend().is_mlu()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 or envs.SGLANG_SHARED_EXPERT_TP1.get()
             )
@@ -1147,6 +1153,7 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_flashinfer()
             or get_moe_a2a_backend().is_deepep_v2()
             or get_moe_a2a_backend().is_ascend_ops()
+            or get_moe_a2a_backend().is_mlu()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
@@ -1314,6 +1321,14 @@ class DeepseekV2MoE(nn.Module):
                     leave_output_sum=leave_output_sum,
                 )
         else:
+            if _is_npu and self.moe_a2a_backend.is_ascend_ops():
+                from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
+                    try_mega_moe_forward,
+                )
+
+                output = try_mega_moe_forward(self, hidden_states, forward_batch)
+                if output is not None:
+                    return output
             return self.forward_deepep(
                 hidden_states, forward_batch, input_ids_global=input_ids_global
             )
@@ -1501,7 +1516,6 @@ class DeepseekV2MoE(nn.Module):
             not _is_cuda
             and not _is_musa
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -1716,8 +1730,8 @@ class DeepseekV2MoE(nn.Module):
             not _is_cuda
             and not _is_musa
             and not _is_xpu
+            and not _is_mlu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -2588,6 +2602,14 @@ class DeepseekV2AttentionMLA(
                 if enable_flashindexer:
                     indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
+                if is_glm_moe_dsa(config) and indexer_cls is not IndexerKPool:
+                    # Reuse Kimi-K3's gfx950 and CUDA row thresholds.
+                    if _use_aiter_gfx942:
+                        self.indexer.tp_split_min_rows = 64
+                    elif _is_cuda:
+                        self.indexer.tp_split_min_rows = 1024
+                        # Amortize the top-k gather on B300 TP4/TP8.
+                        self.indexer.tp_split_min_scores = 48 * 1024 * 1024
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
@@ -2696,6 +2718,9 @@ class DeepseekV2AttentionMLA(
         self.w_kc = None
         self.w_vc = None
         self.w_scale = 1.0
+        # w_vc dequantized to bf16 for the gfx942 torch.bmm V absorb, kept by
+        # post_load_weights for a per-tensor FP8 w_vc there; None otherwise.
+        self.w_vc_bf16 = None
 
         # Full-head Q/absorb weights for --dcp-replicate-q-proj, gathered once
         # pre-CUDA-graph-capture by the model runner; None unless replicate is on.
@@ -2747,6 +2772,7 @@ class DeepseekV2AttentionMLA(
         tensor_attrs = [
             (self, "w_kc", 0),
             (self, "w_vc", 0),
+            (self, "w_vc_bf16", 0),
             (self, "w_scale_k", 0),
             (self, "w_scale_v", 0),
         ]

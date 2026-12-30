@@ -74,7 +74,7 @@ Run this command on the prefill node. It enables interleave CP, page-based KV sh
 
 ```bash Prefill worker
 source ./kv-shard.env
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --revision "$MODEL_REVISION" \
   --served-model-name glm-kv-shard \
@@ -123,7 +123,7 @@ Run this command on the decode node. The target uses attention DP4 and FlashInfe
 
 ```bash Decode worker
 source ./kv-shard.env
-python -m sglang.launch_server \
+sglang serve \
   --model-path "$MODEL_PATH" \
   --revision "$MODEL_REVISION" \
   --served-model-name glm-kv-shard \
