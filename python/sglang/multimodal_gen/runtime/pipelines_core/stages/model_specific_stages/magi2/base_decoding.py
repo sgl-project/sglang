@@ -11,7 +11,6 @@ from sglang.multimodal_gen.configs.models.vaes.base import (
     get_channelwise_decode_scale_and_shift,
 )
 from sglang.multimodal_gen.configs.sample.magi2 import base_tail_frames
-from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_decode_parallel_group_coordinator,
 )
@@ -28,8 +27,11 @@ from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
-    PipelineStage,
     StageParallelismType,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
+    DecodingStage,
+    skip_decode_if_requested,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -170,12 +172,11 @@ def _video_frames(
     return torch.cat(chunks).numpy()
 
 
-class Magi2BaseDecodingStage(PipelineStage):
-    role_affinity = RoleType.DECODER
+class Magi2BaseDecodingStage(DecodingStage):
     parallelism_type = StageParallelismType.REPLICATED
 
     def __init__(self, turbo_vae, audio_vae):
-        super().__init__()
+        super().__init__(vae=turbo_vae, component_name="turbo_vae")
         self.turbo_vae = turbo_vae
         self.audio_vae = audio_vae
         self._audio_stream: torch.cuda.Stream | None = None
@@ -199,6 +200,7 @@ class Magi2BaseDecodingStage(PipelineStage):
             self._audio_stream = torch.cuda.Stream(device=device)
         return self._audio_stream
 
+    @skip_decode_if_requested
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         fps = batch.fps
