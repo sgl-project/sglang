@@ -9,8 +9,8 @@ device-independent; the others run the real kernels and only execute on ROCm.
 The last one checks the grouped verify scoring of the indexer on gfx950.
 """
 
+import math
 import sys
-from itertools import accumulate
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -20,6 +20,7 @@ from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_
 from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.mem_cache_utils import routed
@@ -150,8 +151,8 @@ def test_qsa_flydsl_prefill_needs_the_aiter_api(monkeypatch):
 
 @pytest.mark.parametrize(
     "query_lens, prefix_lens",
-    [((1536,), (0,)), ((1536, 700), (3000, 0))],
-    ids=["no-prefix", "prefix"],
+    [((1536,), (0,)), ((1536, 700), (3000, 0)), ((800,), (3000,))],
+    ids=["no-prefix", "prefix", "few-rows"],
 )
 def test_qsa_extend_flydsl_sparse_prefill_matches_reference(
     monkeypatch, query_lens, prefix_lens
@@ -170,15 +171,21 @@ def test_qsa_extend_flydsl_sparse_prefill_matches_reference(
     scale = dim**-0.5
     lengths = [n + p for n, p in zip(query_lens, prefix_lens)]
     rows = sum(query_lens)
-    # Each request's K/V at random slots of a BF16 pool (slot 0 unused).
-    slots = torch.randperm(sum(lengths), device=device, dtype=torch.int32) + 1
+    # Each request's K/V on random 64-token pages of a BF16 pool (page 0 unused).
+    page_counts = [math.ceil(n / 64) for n in lengths]
+    pages = torch.randperm(sum(page_counts), device=device, dtype=torch.int32) + 1
     req_to_token = torch.zeros(
         len(lengths) + 1, max(lengths), dtype=torch.int32, device=device
     )
-    for r, (start, n) in enumerate(zip(accumulate(lengths, initial=0), lengths)):
-        req_to_token[r + 1, :n] = slots[start : start + n]
+    for r, (n, own) in enumerate(zip(lengths, pages.split(page_counts))):
+        slots = own[:, None] * 64 + torch.arange(64, device=device, dtype=torch.int32)
+        req_to_token[r + 1, :n] = slots.flatten()[:n]
     pool_k = torch.randn(
-        sum(lengths) + 1, kv_heads, dim, device=device, dtype=torch.bfloat16
+        (sum(page_counts) + 1) * 64,
+        kv_heads,
+        dim,
+        device=device,
+        dtype=torch.bfloat16,
     )
     pool_v = torch.randn_like(pool_k)
     requests = torch.repeat_interleave(
@@ -189,6 +196,7 @@ def test_qsa_extend_flydsl_sparse_prefill_matches_reference(
         [p + torch.arange(n, device=device) for n, p in zip(query_lens, prefix_lens)]
     )
     new_slots = req_to_token[requests + 1, positions].long()
+    new_k, new_v = pool_k[new_slots], pool_v[new_slots]
     q = torch.randn(rows, heads, dim, device=device, dtype=torch.bfloat16)
 
     # Random top-512 blocks among each row's complete ones, expanded by SGLang.
@@ -209,6 +217,12 @@ def test_qsa_extend_flydsl_sparse_prefill_matches_reference(
     )
 
     class Pool:
+        qsa_compressed_dtype = torch.bfloat16
+
+        def set_kv_buffer(self, layer, loc, k, v):
+            pool_k[loc] = k.view_as(new_k)
+            pool_v[loc] = v.view_as(new_v)
+
         def get_key_buffer(self, layer_id):
             return pool_k
 
@@ -228,26 +242,33 @@ def test_qsa_extend_flydsl_sparse_prefill_matches_reference(
         seq_lens_cpu=lengths,
         extend_seq_lens=torch.tensor(query_lens, dtype=torch.int32, device=device),
         req_pool_indices=torch.arange(1, len(lengths) + 1, device=device),
+        out_cache_loc=new_slots,
     )
     returned = []
     op = qsa.qsa_sparse_prefill
-    monkeypatch.setattr(
-        qsa,
-        "qsa_sparse_prefill",
-        lambda *a, **kw: returned.append(op(*a, **kw)) or returned[-1],
-    )
 
-    def extend(flag):
+    def spy(q, k, v, *args, **kwargs):
+        # K/V are the pool itself, not a packed copy.
+        for tensor, pool in ((k, pool_k), (v, pool_v)):
+            assert tensor.data_ptr() == pool.data_ptr() and tensor.shape == pool.shape
+        returned.append(op(q, k, v, *args, **kwargs))
+        return returned[-1]
+
+    monkeypatch.setattr(qsa, "qsa_sparse_prefill", spy)
+
+    def extend(flag, save_kv_cache=True):
         monkeypatch.setenv("SGLANG_ROCM_QSA_FLYDSL_PREFILL", flag)
         qsa_backend_module._resolve_flydsl_sparse_prefill.cache_clear()
+        # The extend has to store the new K/V before it reads the pool.
+        pool_k[new_slots] = pool_v[new_slots] = 0
         try:
             out = backend.forward_extend(
                 q.reshape(rows, -1),
-                pool_k[new_slots],
-                pool_v[new_slots],
+                new_k,
+                new_v,
                 layer,
                 batch,
-                save_kv_cache=False,
+                save_kv_cache=save_kv_cache,
                 topk_indices=indices,
             )
         finally:
@@ -258,13 +279,49 @@ def test_qsa_extend_flydsl_sparse_prefill_matches_reference(
     assert len(returned) == 1 and torch.equal(flydsl, returned[0].float())
     triton = extend("0")
     assert len(returned) == 1
-    # Prefill graph runs and calls the op refuses keep Triton.
+    # Prefill graph runs, K/V that are not stored, few rows, short contexts,
+    # batch-invariant mode and calls the op refuses keep Triton.
     with prefill_graph_scope(full_graph=False):
         extend("1")
+    extend("1", save_kv_cache=False)
+    for name, value in (
+        ("_FLYDSL_PREFILL_MIN_ROWS", rows + 1),
+        ("_FLYDSL_PREFILL_MIN_CONTEXT", max(lengths) + 1),
+        ("is_batch_invariant_mode_enabled", lambda: True),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(qsa_backend_module, name, value)
+            extend("1")
     assert len(returned) == 1
+    # The start-up warm-up runs the op on this pool and leaves its K/V alone.
+    before = pool_k.clone(), pool_v.clone()
+    indexer = SimpleNamespace(
+        index_n_heads=8, index_head_dim=128, token_topk=token_topk, compress_ratio=ratio
+    )
+    prefill, warmed = qsa_backend_module._flydsl_sparse_prefill, []
+    with (
+        monkeypatch.context() as patch,
+        get_parallel().override(attn_cp_size=1),
+    ):
+        patch.setenv("SGLANG_ROCM_QSA_FLYDSL_PREFILL", "1")
+        patch.setattr(
+            qsa_backend_module,
+            "_flydsl_sparse_prefill",
+            lambda *args: warmed.append(prefill(*args)) or warmed[-1],
+        )
+        for name in (
+            "precompile_qsa_mqa_prefill_relative",
+            "precompile_sparse_gqa_paged_prefill",
+        ):
+            patch.setattr(qsa_backend_module, name, lambda *args: None)
+        backend.precompile_prefill_kernels(layer, indexer, torch.bfloat16)
+    qsa_backend_module._resolve_flydsl_sparse_prefill.cache_clear()
+    assert warmed and all(out is not None for out in warmed)
+    assert torch.equal(pool_k, before[0]) and torch.equal(pool_v, before[1])
+    returned.clear()
     monkeypatch.setattr(qsa, "qsa_sparse_prefill_problem", lambda *a, **kw: "no")
     extend("1")
-    assert len(returned) == 1
+    assert not returned
 
     # float32 attention of sampled rows over the tokens their indices select.
     sampled = torch.linspace(0, rows - 1, 64, device=device).long().unique()
@@ -277,7 +334,6 @@ def test_qsa_extend_flydsl_sparse_prefill_matches_reference(
         p = torch.softmax(torch.einsum("hgd,nhd->hgn", q_row, k) * scale, dim=-1)
         expected.append(torch.einsum("hgn,nhd->hgd", p, v).reshape(heads, dim))
     expected = torch.stack(expected)
-    # MI355X: at most 0.0038 from the reference (Triton: 0.0044), 0.0156 from Triton.
     assert (flydsl[sampled] - expected).abs().max() <= 1e-2
     assert (flydsl - triton).abs().max() <= 5e-2
 

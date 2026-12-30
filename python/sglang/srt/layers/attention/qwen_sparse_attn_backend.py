@@ -196,20 +196,38 @@ def _resolve_flydsl_sparse_prefill():
     return qsa
 
 
-def _flydsl_sparse_prefill(q, k, v, indices, query_lens, prefix_lens, scale):
-    """QSA extend attention on AITER's FlyDSL sparse prefill, from the operands the
-    Triton kernels take, or None to keep Triton: the op unavailable, a prefill graph
-    run, or an operand rule the op names."""
+# With fewer query rows, or shorter contexts (averaged over the rows, each counted up to
+# the selection width), Triton is faster for some layouts.
+_FLYDSL_PREFILL_MIN_ROWS = 768
+_FLYDSL_PREFILL_MIN_CONTEXT = 1024
+
+
+def _flydsl_sparse_prefill(q, k, v, indices, query_lens, prefix_lens, scale, slots):
+    """QSA extend attention on AITER's FlyDSL sparse prefill, or None to keep Triton: the
+    batch too small, batch-invariant mode, a prefill graph run, or an operand rule the
+    op names. K/V are the KV pool, read in place at ``slots`` [requests, tokens].
+    The op reads blocks of 4 tokens as 4 consecutive rows, which QSATokenToKVPool's page
+    size, a multiple of the compress ratio, gives."""
     op = _resolve_flydsl_sparse_prefill()
+    rows = q.shape[0]
+    lens = [n + m for n, m in zip(query_lens, prefix_lens)]
     # Prefill graph runs keep Triton: their capture warm-ups run dummy batches whose
     # selections do not match their lengths, which the op does not validate, and the
-    # op plans each new layout on the host.
-    if op is None or is_in_prefill_graph_scope():
+    # op plans each new layout on the host. Batch-invariant mode keeps it too: the size
+    # limits would pick a request's kernel by what else is in its batch.
+    if (
+        rows < _FLYDSL_PREFILL_MIN_ROWS
+        or sum(n * min(total, indices.shape[1]) for n, total in zip(query_lens, lens))
+        < rows * _FLYDSL_PREFILL_MIN_CONTEXT
+        or is_batch_invariant_mode_enabled()
+        or is_in_prefill_graph_scope()
+    ):
         return None
     kwargs = dict(
         query_lens=tuple(query_lens),
         prefix_lens=tuple(prefix_lens),
         softmax_scale=scale,
+        kv_slots=torch.cat([row[:n] for row, n in zip(slots, lens)]).to(torch.int32),
     )
     problem = op.qsa_sparse_prefill_problem(q, k, v, indices, **kwargs)
     if problem is not None:
@@ -218,35 +236,28 @@ def _flydsl_sparse_prefill(q, k, v, indices, query_lens, prefix_lens, scale):
     return op.qsa_sparse_prefill(q, k, v, indices, **kwargs)
 
 
-@lru_cache(maxsize=None)
-def _warm_flydsl_sparse_prefill(heads, kv_heads, head_dim, scale, width, device):
-    """Compile the FlyDSL sparse prefill kernels of one attention geometry, once per
-    process, through the served call."""
+def _warm_flydsl_sparse_prefill(k, v, heads, scale, width):
+    """Compile the FlyDSL sparse prefill kernels on the served KV pool, whose size is a
+    compile key, so that no served extend compiles them."""
 
     def run(q, indices, query_lens, prefix_lens):
-        # K/V of each request's prefix and query tokens.
-        k = q.new_zeros(q.shape[0] + sum(prefix_lens), kv_heads, head_dim)
+        tokens = max(n + m for n, m in zip(query_lens, prefix_lens))
+        # A pool shorter than the layout repeats its rows, a multiple of 4.
+        slots = torch.arange(tokens, device=k.device) % k.shape[0]
+        slots = slots.expand(len(query_lens), -1)
         out = _flydsl_sparse_prefill(
-            q, k, torch.zeros_like(k), indices, query_lens, prefix_lens, scale
+            q, k, v, indices, query_lens, prefix_lens, scale, slots
         )
         return out is not None
 
     warmed = _resolve_flydsl_sparse_prefill().qsa_sparse_prefill_warmup(
         run,
         num_q_heads=heads,
-        num_kv_heads=kv_heads,
+        num_kv_heads=k.shape[1],
         selection_width=width,
-        device=device,
+        device=k.device,
     )
-    logger.info(
-        "QSA FlyDSL sparse prefill warmed for %d query heads, %d KV heads, head dim "
-        "%d, selection width %d: (query, prefix) lengths %s",
-        heads,
-        kv_heads,
-        head_dim,
-        width,
-        warmed,
-    )
+    logger.info("QSA FlyDSL sparse prefill warmed: (query, prefix) lengths %s", warmed)
 
 
 @lru_cache(maxsize=1)
@@ -629,8 +640,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
-        if _resolve_flydsl_sparse_prefill() is not None:
-            self._warm_flydsl_prefill_geometries()
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -1977,23 +1986,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
-    def _warm_flydsl_prefill_geometries(self) -> None:
-        """Compile the FlyDSL sparse prefill kernels of the model's attention
-        geometries at startup, so that no served extend compiles them."""
-        from sglang.srt.layers.radix_attention import RadixAttention
-
-        model = getattr(self.runner, "model", None)
-        if model is None or self.qsa_profile is None:
-            return
-        width = self.qsa_profile.budget + self.qsa_profile.compress_ratio - 1
-        geometries = {
-            (m.tp_q_head_num, m.tp_k_head_num, m.qk_head_dim, m.scaling)
-            for m in model.modules()
-            if isinstance(m, RadixAttention)
-        }
-        for geometry in sorted(geometries):
-            _warm_flydsl_sparse_prefill(*geometry, width, self.device)
-
     @staticmethod
     def _finish_output(output, dtype, output_gate):
         if output_gate is None:
@@ -2028,6 +2020,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         if self._fp4_kv(attn.layer_id) is None:
             kv = self.token_to_kv_pool.layer_router.read(attn.layer_id)
+            width = indexer.token_topk + indexer.compress_ratio - 1
+            if _resolve_flydsl_sparse_prefill() is not None:
+                _warm_flydsl_sparse_prefill(
+                    kv.key(), kv.value(), attn.tp_q_head_num, attn.scaling, width
+                )
             # The offsets' type is a compile key: int64 from a cumsum, int32 from
             # prefill CP.
             offsets_dtypes = [torch.int64]
@@ -2039,10 +2036,32 @@ class QwenSparseAttnBackend(AttentionBackend):
                     kv.value(),
                     attn.tp_q_head_num,
                     attn.head_dim,
-                    indexer.token_topk + indexer.compress_ratio - 1,
+                    width,
                     q_dtype,
                     offsets_dtype,
                 )
+
+    def _extend_slot_table(self, forward_batch, device, max_seqlen) -> torch.Tensor:
+        """KV pool rows [requests, tokens] of an extend batch's contexts, row-contiguous."""
+        batch_size = len(forward_batch.seq_lens_cpu)
+        metadata = self.forward_metadata
+        if self._kv_shard_pool is not None:
+            slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
+                :batch_size
+            ]
+        elif (
+            metadata is not None
+            and metadata.token_slot_table is not None
+            and metadata.token_slot_table.device == device
+            and metadata.token_slot_table.shape[0] >= batch_size
+            and metadata.token_slot_table.shape[1] >= max_seqlen
+        ):
+            slot_table = metadata.token_slot_table[:batch_size]
+        else:
+            slot_table = self.req_to_token_pool.req_to_token[
+                forward_batch.req_pool_indices, :max_seqlen
+            ]
+        return slot_table if slot_table.stride(-1) == 1 else slot_table.contiguous()
 
     def _forward_extend(
         self,
@@ -2187,6 +2206,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             and q.shape[0] > 512
             and sum(extend_lens) == q.shape[0]
         )
+        if (
+            save_kv_cache
+            and fp4_kv is None
+            and _resolve_flydsl_sparse_prefill() is not None
+        ):
+            kv_layer = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            output = _flydsl_sparse_prefill(
+                q.contiguous(),
+                kv_layer.key(),
+                kv_layer.value(),
+                topk_indices,
+                extend_lens,
+                prefix_lens,
+                layer.scaling,
+                self._extend_slot_table(forward_batch, q.device, max_seqlen),
+            )
+            if output is not None:
+                return self._pad_extend_output(output, num_output_rows)
         if not has_prefix and fp4_kv is None:
             q_contig = q.contiguous()
             k_valid = k[:num_valid_rows].contiguous()
@@ -2222,16 +2259,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                         layer.scaling,
                     )
             if output is None:
-                output = _flydsl_sparse_prefill(
-                    q_contig,
-                    k_valid,
-                    v_valid,
-                    topk_indices,
-                    extend_lens,
-                    prefix_lens,
-                    layer.scaling,
-                )
-            if output is None:
                 output = sparse_gqa_fwd_interface_triton(
                     q_contig,
                     k_valid,
@@ -2252,31 +2279,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
             # layer.
-            batch_size = len(sequence_lens)
             kv_layer = pool.layer_router.read(layer.layer_id)
-            if self._kv_shard_pool is not None:
-                slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
-                    :batch_size
-                ]
-            elif (
-                metadata is not None
-                and metadata.token_slot_table is not None
-                and metadata.token_slot_table.device == q.device
-                and metadata.token_slot_table.shape[0] >= batch_size
-                and metadata.token_slot_table.shape[1] >= max_seqlen
-            ):
-                slot_table = metadata.token_slot_table[:batch_size]
-            else:
-                slot_table = self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, :max_seqlen
-                ]
-            if slot_table.stride(-1) != 1:
-                slot_table = slot_table.contiguous()
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
                 kv_layer.key(),
                 kv_layer.value(),
-                slot_table,
+                self._extend_slot_table(forward_batch, q.device, max_seqlen),
                 topk_indices,
                 cu_seqlens_q,
                 sequence_lens_tensor,
@@ -2341,17 +2349,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                     cu_seqlens_q,
                     layer.scaling,
                 )
-        if output is None:
-            # gfx950 gets here only with save_kv_cache=False, as test_qsa_rocm.py does.
-            output = _flydsl_sparse_prefill(
-                q_contig,
-                packed_k,
-                packed_v,
-                topk_indices,
-                extend_lens,
-                prefix_lens,
-                layer.scaling,
-            )
         if output is None:
             output = sparse_gqa_fwd_interface_triton_ck(
                 q_contig,
