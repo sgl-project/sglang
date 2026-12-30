@@ -613,6 +613,31 @@ You are welcome to enable various models based on your business requirements.
   </tbody>
 </table>
 
+### NVILA-8B on A3
+
+Use the [NVILA-8B-hf checkpoint](https://huggingface.co/Efficient-Large-Model/NVILA-8B-hf)
+with the Transformers processor and chat template. The original NVILA-8B release
+stores the language model, vision tower, and projector in separate directories.
+
+Install a C++ compiler such as `g++` for Triton JIT compilation. On one 64 GB A3 NPU,
+start with eager execution and one active request. Use the PIL backend to match
+the image preprocessing in the checkpoint's Transformers 4.55.4 configuration.
+
+```bash
+sglang serve \
+  --model-path Efficient-Large-Model/NVILA-8B-hf \
+  --trust-remote-code --enable-multimodal --attention-backend ascend \
+  --image-processor-backend pil \
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph \
+  --mem-fraction-static 0.65 --context-length 8192 --max-running-requests 1
+```
+
+Pass an `image_url` or `video_url` content item alongside the text prompt to
+`/v1/chat/completions`. The NVILA processor samples eight video frames.
+For a local checkpoint, set `NVILA_MODEL_PATH` before running
+`python test/registered/npu/vlm_models/test_npu_nvila_8b.py` with the server stopped.
+The test starts its own server and requires OpenCV with MPEG-4 encoding.
+
 ## Embedding Models
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
