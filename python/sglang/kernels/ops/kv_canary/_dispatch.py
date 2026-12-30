@@ -6,7 +6,7 @@ import torch
 def use_torch_reference(device: torch.device) -> bool:
     """Whether a canary launcher must fall back to its byte-equal torch reference.
 
-    The write / verify / plan-entries kernels are CUDA-JIT only; HIP keeps them
-    since torch reports it as ``"cuda"``. XPU / CPU / anything else falls back.
+    The canary kernels are CUDA-JIT on CUDA (HIP keeps them since torch reports it
+    as ``"cuda"``) and AOT ops in sgl-kernel-xpu on XPU. CPU / anything else falls back.
     """
-    return device.type != "cuda"
+    return device.type not in ("cuda", "xpu")
