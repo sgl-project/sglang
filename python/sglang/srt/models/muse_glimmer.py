@@ -26,6 +26,7 @@ from transformers.vision_utils import (
     get_vision_window_index,
 )
 
+from sglang.media_input.vision_grid import permute_inv
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -66,7 +67,6 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.utils import permute_inv
 from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import is_cpu, is_cuda
 

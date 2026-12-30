@@ -143,6 +143,7 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "GPTQMarlinLinearMethod",
     "Fp8LinearMethod",
     "FractionalQ4LinearMethod",
+    "XPUOnlineFp8LinearMethod",
     "BlockInt8LinearMethod",
     "GPTQLinearMethod",
     "ModelOptFp8LinearMethod",

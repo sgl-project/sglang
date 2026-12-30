@@ -378,7 +378,9 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         model_runner = ModelRunner(**runner_kwargs)
         if get_model().is_startup_weight_load_overlap:
             model_runner.start_startup_weight_load()
-        from sglang.srt.mem_cache.kv_pool_setup import allocate_runner_memory_pool
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            allocate_runner_memory_pool,
+        )
 
         model_runner.bind_memory_pool(allocate_runner_memory_pool(model_runner))
         model_runner.init_attention_backends()
@@ -573,11 +575,10 @@ def decode(input_token_ids, batch, model_runner):
 
 def _set_sampling_launch_state(batch: ScheduleBatch, model_runner):
     """As the scheduler does at each launch."""
-    batch.sampling_info.set_launch_state(
+    batch.sampling_info = model_runner.sampling_params_pool.gather(
         batch.reqs,
-        model_runner.sampling_params_pool.gather(
-            batch.req_pool_indices, batch.req_pool_indices_cpu
-        ),
+        batch.req_pool_indices,
+        batch.req_pool_indices_cpu,
         num_prefill_rows=batch.num_prefill_rows(),
     )
 
