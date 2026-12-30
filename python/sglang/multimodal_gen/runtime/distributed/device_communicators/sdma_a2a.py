@@ -55,6 +55,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IpcPeerTimeoutError,
+    IpcTransferError,
     _balanced_head_partition,
     _explicit_pipeline_group_sizes,
     _member_devices,
@@ -287,18 +288,8 @@ def _auto_rocm_group_sizes(plan: _PipelinePlan, cus: int) -> tuple[int, ...]:
     return ()
 
 
-class SdmaTransferError(IpcPeerTimeoutError):
-    """A local in-flight failure that peers cannot collectively recover from."""
-
-    @classmethod
-    def caused(cls, error: BaseException) -> bool:
-        seen = set()
-        while error is not None and id(error) not in seen:
-            if isinstance(error, cls):
-                return True
-            seen.add(id(error))
-            error = error.__cause__ or error.__context__
-        return False
+class SdmaTransferError(IpcTransferError):
+    """An interrupted SDMA transfer."""
 
 
 class SdmaA2AState:

@@ -31,8 +31,8 @@ if TYPE_CHECKING:
 
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-# A local SDMA failure can leave healthy peers blocked inside RCCL.
-SDMA_FAILURE_EXIT_CODE = 72
+# A failed IPC transfer can leave other workers blocked in collectives.
+IPC_TRANSFER_FAILURE_EXIT_CODE = 72
 
 _DIFFUSION_PREFIX = "sglang.multimodal_gen."
 _RUNTIME_NAMESPACES = (

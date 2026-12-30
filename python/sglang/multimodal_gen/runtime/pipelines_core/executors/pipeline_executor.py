@@ -23,10 +23,10 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IPC_A2A_MULTI,
+    IpcTransferError,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
     SDMA_A2A,
-    SdmaTransferError,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ulysses_peer_store import (
     PEER_STORE,
@@ -72,7 +72,7 @@ def _forward_error_ends_the_replica(error: Exception) -> bool:
     ranks are still inside the failed forward's collectives, or keep serving
     from a device that can no longer be trusted.
     """
-    if SdmaTransferError.caused(error):
+    if IpcTransferError.caused(error):
         return True
     if is_out_of_memory_error(error):
         return get_replica_group().world_size > 1

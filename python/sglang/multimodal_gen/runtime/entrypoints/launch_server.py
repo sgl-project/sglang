@@ -21,7 +21,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import SchedulerClient
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
-    SDMA_FAILURE_EXIT_CODE,
+    IPC_TRANSFER_FAILURE_EXIT_CODE,
     SchedulerProcessSpec,
     ServerArgsPayload,
     bootstrap_http_server_process,
@@ -113,7 +113,7 @@ def _kill_alive_processes(processes, timeout_s: float) -> None:
     _join_processes_with_deadline(alive, timeout_s)
 
 
-def _watch_sdma_workers(processes: list[mp.Process]) -> None:
+def _watch_ipc_workers(processes: list[mp.Process]) -> None:
     # A failed non-output rank cannot rely on the scheduler to broadcast shutdown.
     pending = {p.sentinel: p for p in processes}
     while pending:
@@ -121,8 +121,10 @@ def _watch_sdma_workers(processes: list[mp.Process]) -> None:
             worker = pending.pop(fd)
             # The sentinel can close just before the exit status is available.
             worker.join()
-            if worker.exitcode == SDMA_FAILURE_EXIT_CODE:
-                logger.error("SDMA failed on %s, stopping local workers", worker.name)
+            if worker.exitcode == IPC_TRANSFER_FAILURE_EXIT_CODE:
+                logger.error(
+                    "IPC transfer failed on %s, stopping local workers", worker.name
+                )
                 alive = _terminate_alive_processes(
                     processes, _WORKER_TERMINATE_TIMEOUT_S
                 )
@@ -291,7 +293,7 @@ def launch_server(server_args: ServerArgs, launch_http_server: bool = True):
 
         if current_platform.is_rocm():
             threading.Thread(
-                target=_watch_sdma_workers, args=(processes,), daemon=True
+                target=_watch_ipc_workers, args=(processes,), daemon=True
             ).start()
 
     logger.debug("All workers are ready")

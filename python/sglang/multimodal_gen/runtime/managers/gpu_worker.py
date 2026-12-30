@@ -41,9 +41,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
 from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
     IPC_A2A_MULTI,
     IpcPeerTimeoutError,
-)
-from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
-    SdmaTransferError,
+    IpcTransferError,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
@@ -123,7 +121,7 @@ from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc impo
     request_gc,
 )
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
-    SDMA_FAILURE_EXIT_CODE,
+    IPC_TRANSFER_FAILURE_EXIT_CODE,
 )
 from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
@@ -1049,9 +1047,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             output_batch.error = str(e)
             output_batch.cancelled = True
         except Exception as e:
-            if SdmaTransferError.caused(e):
+            if IpcTransferError.caused(e):
                 measure_server_warmup = False
-                raise _FatalDistributedForward(SDMA_FAILURE_EXIT_CODE) from e
+                raise _FatalDistributedForward(IPC_TRANSFER_FAILURE_EXIT_CODE) from e
             if (
                 forward_failed
                 and is_out_of_memory_error(e)
@@ -2878,7 +2876,11 @@ def run_scheduler_process(
         logger.exception("Worker %d cannot safely continue: %s", rank, e)
         # CUDA/NCCL teardown can hang on a peer's collective and a broken
         # allocator can fail in cleanup; the HTTP worker monitor rejects new work.
-        os._exit(SDMA_FAILURE_EXIT_CODE if e.code == SDMA_FAILURE_EXIT_CODE else 1)
+        os._exit(
+            IPC_TRANSFER_FAILURE_EXIT_CODE
+            if e.code == IPC_TRANSFER_FAILURE_EXIT_CODE
+            else 1
+        )
     except _oom_exceptions() as _e:
         logger.warning(OOM_MSG)
         raise
