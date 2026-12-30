@@ -331,7 +331,7 @@ in the GitHub search bar.
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Nex-N3</strong> (266B, MoE)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>nex-agi/Nex-N3-266B-Base</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Nex-N3 (<code>NexN3ForCausalLM</code>), a BF16 MoE base model with 265.4B total / 13.8B active parameters and a 1M-token context, served on the DeepSeek-V4 runtime: DeepSeek-V4 sparse attention, 3 dense SwiGLU layers followed by 40 MoE layers, identity hyper-connections, and ungrouped softmax routing with <code>noaux_tc</code>. CUDA only. The main KV cache and the C4 indexer default to FP8; <code>--kv-cache-dtype bfloat16</code> and <code>--enable-bf16-indexer</code> keep them in BF16.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Nex-N3 (<code>NexN3ForCausalLM</code>), a BF16 MoE base model with 265.4B total / 13.8B active parameters and a 1M-token context, served on the DeepSeek-V4 runtime: DeepSeek-V4 sparse attention, 3 dense SwiGLU layers followed by 40 MoE layers, identity hyper-connections, and ungrouped softmax routing with <code>noaux_tc</code>. CUDA only. The main KV cache and the C4 indexer default to FP8; <code>{"--kv-cache-dtype bfloat16"}</code> and <code>{"--enable-bf16-indexer"}</code> keep them in BF16.</td>
     </tr>
 </tbody>
 </table>
