@@ -53,18 +53,32 @@ class TestWanTI2VTeaCache(unittest.TestCase):
             cache_dit=cache_dit,
         )
 
-    def test_online_weights_share_fit_without_sharing_state(self):
+    def test_mxfp8_shares_bf16_fit_without_sharing_state(self):
         reference = self.resolve()
         self.assertIsNotNone(reference)
         self.server.cfg_parallel_degree = 2
-        for quant in (MXFP8Config(), NPUMXFP4Config()):
-            with self.subTest(quant=quant):
-                self.projection.quant_config = quant
-                fit = self.resolve()
-                self.assertEqual(fit, reference)
-                fit.coefficients.clear()
-                self.assertTrue(reference.get_coefficients())
-                self.assertEqual(self.resolve(), reference)
+        self.projection.quant_config = MXFP8Config()
+        fit = self.resolve()
+        self.assertEqual(fit, reference)
+        fit.coefficients.clear()
+        self.assertTrue(reference.get_coefficients())
+        self.assertEqual(self.resolve(), reference)
+
+    def test_mxfp4_requires_explicit_teacache_params(self):
+        self.projection.quant_config = NPUMXFP4Config()
+        logger = resolve_wan_ti2v_teacache.__module__
+        with self.assertNoLogs(logger, level="WARNING"):
+            self.assertIsNone(self.resolve(warmup=True))
+        for degree in (1, 2):
+            with self.subTest(cfg_parallel_degree=degree):
+                self.server.cfg_parallel_degree = degree
+                with self.assertLogs(logger, level="WARNING") as messages:
+                    self.assertIsNone(self.resolve())
+                self.assertIn("explicit teacache_params", messages.output[0])
+                custom = TeaCacheParams(coefficients=[1.0], teacache_thresh=0.2)
+                self.assertIs(self.resolve(teacache_params=custom), custom)
+        with self.assertRaisesRegex(ValueError, "teacache_params"):
+            self.resolve(teacache_params=TeaCacheParams(teacache_thresh=0.2))
 
     def test_automatic_fit_requires_supported_schedule_and_online_weights(self):
         """Single-branch CFG and resolution changes must not reuse the full-resolution fit."""

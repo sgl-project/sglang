@@ -132,7 +132,7 @@ TeaCache support status by model family:
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Wan2.2</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>TI2V-5B on Ascend only, for the text-only schedule below.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>TI2V-5B on Ascend only. Automatic calibration covers BF16 and runtime MXFP8 for the text-only schedule below.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Z-Image</td>
@@ -170,7 +170,7 @@ For text-only generation, add `--enable-teacache` to a 1280×704, 81-frame,
 BF16 DiT precision, TP=SP=1 and serial or two-way CFG. Disable Cache-DiT.
 The default 121-frame, 50-step schedule has no built-in calibration.
 
-BF16 and runtime `mxfp8` and `mxfp4_npu` weights share a BF16 calibration
+BF16 and runtime `mxfp8` weights share a BF16 calibration
 fitted on six prompts on Ascend 950DT. Keep the standard noise schedule
 and both CFG branches active throughout. Automatic selection requires
 full-resolution generation and an unwrapped output projection. For example,
@@ -178,3 +178,8 @@ a LoRA wrapper on that projection disables automatic selection.
 Only steps 5 through 38 (zero-based) may reuse features.
 Validate quality on your own prompts. Offline checkpoints and image inputs
 need their own calibration. Explicit Python `teacache_params` take precedence.
+
+For runtime `mxfp4_npu` weights, enable TeaCache and pass explicit
+`teacache_params` through the Python API. With `--enable-teacache` alone,
+SGLang logs a warning and runs all denoising steps without reuse.
+Check your threshold against uncached MXFP4 output on representative prompts.

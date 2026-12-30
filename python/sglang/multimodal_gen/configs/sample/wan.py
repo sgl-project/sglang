@@ -238,7 +238,7 @@ class Wan2_2_Base_SamplingParams(SamplingParams):
     )
 
 
-TI2V_TEACACHE_ONLINE = ("mxfp8", "mxfp4_npu")
+TI2V_TEACACHE_ONLINE = ("mxfp8",)
 
 # BF16 fit from six text prompts on Ascend 950DT.
 _TI2V_BF16_COEFFICIENTS = (
