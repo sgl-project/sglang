@@ -40,6 +40,7 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     tiled_gemm_applies,
 )
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
+    GFX942_MIN_ROWS,
     fp8_prefill_gemm,
     fp8_prefill_gemm_applies,
     preshuffle_weight,
@@ -130,6 +131,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_prepared,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.utils.device import is_gfx942_supported
 
 logger = logging.getLogger(__name__)
 
@@ -408,6 +410,10 @@ _FP8W_LINEAR_SHAPES = ((4608, 8192), (2304, 8192))  # QKV at TP4 / TP8
 # The dense FP8 weight copies are gfx950-only; gfx1250 runs the BF16 weights.
 _DENSE_FP8 = envs.SGLANG_ROCM_MUSE_DENSE_FP8.get() and not mxfp4_moe._is_gfx1250()
 _FP8_MAX_ROWS = 128
+# gfx942 has no small-batch FP8 kernels (joint router / pooler, row-major QKV): its decode and verify batches run the
+# prefill form of the FP8 dense GEMMs from GFX942_MIN_ROWS rows, and narrower ones stay BF16.
+_GFX942_DENSE_FP8 = _DENSE_FP8 and is_gfx942_supported()
+_SMALL_M_DENSE_FP8 = _DENSE_FP8 and not _GFX942_DENSE_FP8
 # Verify-SP MoE finalize pushing its rows into the reduce-scatter's slots (sp_push_target) up to this many bytes of
 # rows: faster at 128 rows on gfx1250 TP8; at 512 rows the Triton finalize's remote stores are slower than the RS
 # kernel's batched pushes, so wide batches keep finalize + RS.
@@ -543,6 +549,8 @@ def _aiter_tuned_moe_projections() -> frozenset:
 
 def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
     """Whether this forward's dense GEMMs over ``rows`` activation rows run on the FP8 weight copies."""
+    if _GFX942_DENSE_FP8:
+        return _PREFILL_DENSE_FP8 and rows >= GFX942_MIN_ROWS
     return (
         _PREFILL_DENSE_FP8
         and rows > _FP8_MAX_ROWS
@@ -1789,7 +1797,8 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and self.is_moe_layer
             and (
                 (
-                    sp is None
+                    _SMALL_M_DENSE_FP8
+                    and sp is None
                     and 0 < attn_output.shape[0] <= router_pooler.FP8_JOINT_MAX_M
                     and (forward_batch.forward_mode.is_decode() or target_verify)
                 )
@@ -1889,7 +1898,8 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and pre_norm_dtype is None
             and (
                 (
-                    sp is None
+                    _SMALL_M_DENSE_FP8
+                    and sp is None
                     and 0 < ffn_rows <= _FP8_MAX_ROWS
                     and (
                         forward_batch.forward_mode.is_decode()

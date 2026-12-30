@@ -15,6 +15,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import _bm
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, fp8_max
+from sglang.srt.utils import is_gfx942_supported
 
 # The arch's FP8 format: e4m3fnuz on gfx94x (aiter's CK a8w8 GEMM and the native MFMA accept no other), e4m3fn
 # elsewhere. Every Muse producer of these per-row / per-channel copies quantizes to F8 against F8_MAX.
@@ -106,6 +107,9 @@ def quantize_rows(x: torch.Tensor):
 def fp8_gemm_applies(xq: torch.Tensor, fp8_weight) -> bool:
     """Whether ``fp8_gemm(xq, ...)`` covers these operands (tuned launch for this row count)."""
     if fp8_weight is None or xq.dim() != 2 or not xq.is_contiguous() or xq.dtype != F8:
+        return False
+    if is_gfx942_supported():
+        # CONFIGS is tuned on gfx950; fp8_prefill_gemm serves these widths on gfx942.
         return False
     if len(fp8_weight) != 2:
         # a weight kept in aiter's preshuffle layout (fp8_prefill_gemm.preshuffle_weight)

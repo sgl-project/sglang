@@ -20,9 +20,8 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
-from sglang.srt.utils import is_gfx95_supported
-
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 # Rows from which the CK GEMM (+ the row quantization) beats hipBLASLt, measured cold on MI355X
 # (bench_prefill_fp8_dense.py): the per-rank TP4 / TP8 shapes only from 2048 rows (aiter's default a8w8 config is
@@ -30,6 +29,10 @@ from sglang.kernels.ops.gemm.fp8w_small_m_gemm import F8, F8_MAX
 # [8192, 8192] from any SP shard width (-3..-38 % at 256..2048 rows, -24..-39 % above).
 MIN_ROWS = 2048
 _MIN_ROWS = {(18432, 8192): 129, (8192, 8192): 129}
+# gfx942: every width from here runs on hipBLASLt's row-wise FP8 GEMM. On MI300X (cold weights, graph replay) it takes
+# 0.52-0.82x of the BF16 GEMM's time at 32-4096 rows of the TP4 shapes, the row quantization included; the CK a8w8
+# kernel is slower than BF16 at 64-256 rows of most of them.
+GFX942_MIN_ROWS = 17
 # K -> (rows per program, warps) for the row quantization; tuned on MI355X at 32768 rows (bench_prefill_fp8_dense.py
 # --tune-quant): 29 / 68 / 135 us for K 2048 / 4096 / 8192, 5.9-6.9 TB/s.
 _ROW_QUANT_CONFIGS = {2048: (1, 2), 4096: (1, 2), 8192: (1, 4)}
@@ -139,6 +142,8 @@ def quantize_head_rows_fp8(x: torch.Tensor):
 
 def min_rows(n: int, k: int) -> int:
     """Rows from which an [N, K] weight's GEMM runs on the FP8 copy."""
+    if is_gfx942_supported():
+        return GFX942_MIN_ROWS
     return _MIN_ROWS.get((n, k), MIN_ROWS)
 
 
@@ -170,13 +175,17 @@ def _gemm():
 @functools.cache
 def _rowwise_scaled_mm_supported() -> bool:
     # ROCm row-wise FP8 torch._scaled_mm goes through hipBLASLt from torch 2.7 (pytorch/pytorch#144432); the
-    # HIPBLASLT_ROWS widths were measured on gfx950 only.
-    return is_gfx95_supported() and Version(torch.__version__).release >= (2, 7)
+    # HIPBLASLT_ROWS widths were measured on gfx950, every width on gfx942.
+    return (is_gfx95_supported() or is_gfx942_supported()) and Version(
+        torch.__version__
+    ).release >= (2, 7)
 
 
 def on_hipblaslt(m: int, n: int, k: int) -> bool:
     """Whether an [N, K] weight's GEMM at M rows runs on hipBLASLt."""
-    return m in HIPBLASLT_ROWS.get((n, k), ()) and _rowwise_scaled_mm_supported()
+    return _rowwise_scaled_mm_supported() and (
+        is_gfx942_supported() or m in HIPBLASLT_ROWS.get((n, k), ())
+    )
 
 
 def preshuffle_weight(fp8_weight):

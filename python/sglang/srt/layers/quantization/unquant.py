@@ -62,6 +62,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
     is_gfx115_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_mlu,
@@ -94,6 +95,7 @@ _use_aiter = use_aiter()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx115 = _is_hip and is_gfx115_supported()
 _is_gfx1250 = is_gfx1250_supported()
+_is_gfx942 = _is_hip and is_gfx942_supported()
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
 # initialize_bf16_gemm_config sets this on gfx95 in deterministic mode and
 # unquantized layers then skip AITER.
@@ -135,6 +137,7 @@ if _rowmajor_ok:
         tiled_gemm,
         tiled_gemm_applies,
     )
+if _rowmajor_ok or _is_gfx942:
     from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
         quantize_weight as quantize_fp8w_weight,
     )
@@ -1169,7 +1172,7 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         # FP8 copy (+ per-channel scales) beside the BF16 weight; remade on every weight load.
         layer.small_m_fp8_weight = (
             quantize_fp8w_weight(layer.weight.data)
-            if _is_gfx95
+            if (_is_gfx95 or _is_gfx942)
             and envs.SGLANG_ROCM_MUSE_DENSE_FP8.get()
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes

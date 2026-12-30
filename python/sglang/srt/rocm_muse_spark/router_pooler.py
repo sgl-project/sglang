@@ -29,10 +29,14 @@ logger = logging.getLogger(__name__)
 
 # The joint form's pooler tiles run on an FP8 copy of the pooler when the boundary kernel hands over the FP8
 # activation (same switch as the FP8 dense GEMMs).
-# The pooler's FP8 copy is gfx950-only (as the dense FP8 copies); gfx1250 runs the BF16 weight.
+# The joint form's FP8 tiles are gfx950-only: gfx1250 runs the BF16 weight, and gfx942's pooler copy is the dense FP8
+# GEMM's own (model._prepare_prefill_fp8_projections), in that arch's FP8 format.
 JOINT_POOLER_FP8 = envs.SGLANG_ROCM_MUSE_DENSE_FP8.get() and not (
     torch.cuda.is_available()
-    and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+    and any(
+        arch in torch.cuda.get_device_properties(0).gcnArchName
+        for arch in ("gfx1250", "gfx942")
+    )
 )
 _JOINT_ROWS = (8, 16, 24)
 # Rows above 64 go to the joint form wherever it has a row-major tile (BM 128 in bf16_tiled_small_m_gemm.ROW_MAJOR).
