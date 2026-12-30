@@ -9,7 +9,7 @@ import zlib
 from array import array
 from collections import OrderedDict, deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from http import HTTPStatus
 from queue import Queue
 from typing import (
@@ -281,8 +281,7 @@ class _OngoingPrefetch(NamedTuple):
     rotation_base: Optional[int] = None
 
 
-@dataclass
-class _BackupReleaseProgress:
+class _BackupReleaseProgress(msgspec.Struct):
     # Keep the backup alive while id(backup) identifies a partially freed entry.
     backup: RetractionBackup
     anchor_released: bool = False
@@ -3029,40 +3028,25 @@ class UnifiedRadixCache(BasePrefixCache):
             node_id=-1,
             pool_transfers=resolved,
         )
+        events = []
         try:
-            copy_events = self._copy_retraction_backup(
-                operation, num_tokens=req.seqlen - 1
+            fence = self.cache_controller.write_fence_stream
+            assert fence is not None, "retraction backup has no write fence"
+            earlier, last_page = self._split_last_page(
+                operation, num_tokens=req.seqlen - 1, page_size=self.page_size
             )
-        except Exception:
-            self.discard_kv_cache_backup(backup)
-            raise
-        return backup._replace(copy_events=copy_events)
-
-    def _copy_retraction_backup(
-        self, operation: CacheOperation, num_tokens: int
-    ) -> tuple:
-        """Copy a backup to the host, only the page the step in flight writes
-        after that step; returns the copies' finish events unless the host waited."""
-        fence = self.cache_controller.write_fence_stream
-        assert fence is not None, "retraction backup has no write fence"
-        earlier, last_page = self._split_last_page(
-            operation, num_tokens=num_tokens, page_size=self.page_size
-        )
-        completions = []
-        try:
             if earlier is not None:
-                completions.append(self._submit_backup_copy(earlier))
+                events.append(self._submit_backup_copy(earlier).finish_event)
             if last_page is not None:
                 # The decode step a retraction overtakes may still write this page.
                 # Only this copy waits for the forward stream, and on the GPU, so a
                 # non-blocking backup does not hold up preparing the next step.
-                completions.append(self._submit_backup_copy(last_page, fence))
-            events = tuple(completion.finish_event for completion in completions)
+                events.append(self._submit_backup_copy(last_page, fence).finish_event)
             if not self.nonblocking_retraction_backup:
                 # Each completion covers only its own copy: wait for each.
                 for event in events:
                     event.synchronize()
-                return ()
+                return backup
             # The next step and the reuses behind the forward stream follow the copies.
             streams = [fence]
             if self.token_to_kv_pool_allocator.frees_act_at_once:
@@ -3075,11 +3059,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 event for event in self._backup_copy_events if not event.query()
             ]
             self._backup_copy_events.extend(events)
-            return events
-        except Exception:
-            # The caller frees the host slots: wait for the copies already queued.
-            for completion in completions:
-                completion.finish_event.synchronize()
+            return backup._replace(copy_events=tuple(events))
+        except Exception as error:
+            # A failed tail submission can leave the earlier pages in flight.
+            try:
+                self.discard_kv_cache_backup(backup._replace(copy_events=tuple(events)))
+            except Exception as cleanup_error:
+                # Final teardown can bypass reset and its pending discards.
+                self._backup_copy_events.extend(events)
+                raise error from cleanup_error
             raise
 
     @staticmethod
@@ -3229,10 +3217,10 @@ class UnifiedRadixCache(BasePrefixCache):
         if progress is None:
             progress = _BackupReleaseProgress(backup)
             self._backup_release_progress[key] = progress
-        # The next backup takes freed host slots: the copies into them end first.
-        for event in backup.copy_events:
-            event.synchronize()
         if not progress.anchor_released:
+            # The next backup takes freed host slots: the copies into them end first.
+            for event in backup.copy_events:
+                event.synchronize()
             if backup.host_indices is not None:
                 self.host_pool_group.free(backup.host_indices)
             progress.anchor_released = True

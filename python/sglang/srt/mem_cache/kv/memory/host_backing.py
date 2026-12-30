@@ -673,7 +673,7 @@ class _SharedPageEnvelopeHostBacking:
             return len(indices)
 
     def clear(self, name: str) -> None:
-        with self.lock, self._quiesced_layout():
+        with self._quiesced_layout():
             self._ensure_attached()
             side = self.sides[name]
             side.free_logical_extents = [(0, side.page_num)]

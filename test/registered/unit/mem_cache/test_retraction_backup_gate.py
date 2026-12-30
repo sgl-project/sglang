@@ -7,18 +7,22 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.managers.cache_controller import CacheOperation
 from sglang.srt.mem_cache import unified_radix_cache
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
+from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.tree_cache_builder import configure_retraction_backup_fence
+from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -123,17 +127,33 @@ class TestRetractionBackupGate(CustomTestCase):
 
     def _cache(self, nonblocking, submit, frees_act_at_once=False):
         calls = []
-        cache = object.__new__(UnifiedRadixCache)
-        cache.tree_core = SimpleNamespace(page_size=4)
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=4,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
+            )
+        )
+        cache.req_to_token_pool = SimpleNamespace(req_to_token=torch.arange(12)[None])
+        pool = LogicalHostPool(size=12, page_size=4)
+        cache.host_pool_group = HostPoolGroup(
+            [PoolEntry(PoolName.KV, pool, None, lambda layer: layer)]
+        )
         cache.nonblocking_retraction_backup = nonblocking
         cache.token_to_kv_pool_allocator = SimpleNamespace(
             frees_act_at_once=frees_act_at_once
         )
-        cache._backup_copy_events = []
         cache.cache_controller = SimpleNamespace(
+            allocate_host_transfers=lambda ids, extras, reclaim: (
+                pool.alloc(len(ids)),
+                None,
+            ),
             write_fence_stream=SimpleNamespace(
                 wait_event=lambda event: calls.append(("fence waits", event.name))
-            )
+            ),
         )
         cache._submit_backup_copy = lambda operation, after_stream=None: submit(
             calls, operation, after_stream
@@ -141,8 +161,9 @@ class TestRetractionBackupGate(CustomTestCase):
         return cache, calls
 
     @staticmethod
-    def _operation(tokens):
-        return CacheOperation(torch.arange(tokens), torch.arange(tokens), node_id=-1)
+    def _backup(cache):
+        req = SimpleNamespace(seqlen=11, kv=SimpleNamespace(req_pool_idx=0))
+        return cache.backup_kv_cache(req)
 
     def test_copies_queue_the_last_page_behind_the_fence(self):
         """The earlier pages copy at once and the page step N writes behind the
@@ -156,9 +177,7 @@ class TestRetractionBackupGate(CustomTestCase):
         for nonblocking in (False, True):
             with self.subTest(nonblocking=nonblocking):
                 cache, calls = self._cache(nonblocking, submit)
-                events = cache._copy_retraction_backup(
-                    self._operation(12), num_tokens=10
-                )
+                events = self._backup(cache).copy_events
                 copies = [("copy", "earlier pages", 8), ("copy", "last page", 4)]
                 if nonblocking:
                     waits = [
@@ -195,7 +214,7 @@ class TestRetractionBackupGate(CustomTestCase):
                     "device_module",
                     SimpleNamespace(current_stream=lambda: freeing_stream),
                 ):
-                    cache._copy_retraction_backup(self._operation(12), num_tokens=10)
+                    self._backup(cache)
                 waits = [
                     ("fence waits", "earlier pages"),
                     ("fence waits", "last page"),
@@ -217,8 +236,9 @@ class TestRetractionBackupGate(CustomTestCase):
             return SimpleNamespace(finish_event=_Event(calls, "earlier pages"))
 
         cache, calls = self._cache(True, submit)
-        with self.assertRaises(RuntimeError):
-            cache._copy_retraction_backup(self._operation(12), num_tokens=10)
+        with self.assertRaisesRegex(RuntimeError, "submission failed"):
+            self._backup(cache)
+        self.assertEqual(cache.host_pool_group.available_size(), 12)
         self.assertEqual(calls, [("wait", "earlier pages")])
         self.assertEqual(cache._backup_copy_events, [])
 
