@@ -33,12 +33,29 @@ FORWARD_BOUNDARY_PREFIXES = ("srt/", "kernels/")
 
 # Paths are relative to python/sglang. A trailing slash denotes a directory.
 STAGE_DEFAULTS = {
-    "srt/layers/sampler.py": Stage.SERVE,
-    "srt/managers/schedule_policy.py": Stage.SERVE,
     "srt/models/": Stage.FWD,
-    "srt/layers/attention/": Stage.FWD,
-    "srt/layers/moe/": Stage.FWD,
+    "srt/layers/": Stage.FWD,
     "kernels/ops/": Stage.FWD,
+    "kernels/kda_kernels/": Stage.FWD,
+    "kernels/plugin_kernels/": Stage.FWD,
+    "srt/batch_invariant_ops/": Stage.FWD,
+    "srt/monokernels/": Stage.FWD,
+    "srt/layers/sampler.py": Stage.SERVE,
+    "srt/sampling/": Stage.SERVE,
+    "srt/constrained/": Stage.SERVE,
+    "srt/parser/": Stage.SERVE,
+    "srt/function_call/": Stage.SERVE,
+    "srt/beam_search/": Stage.SERVE,
+    "srt/managers/": Stage.SERVE,
+    "srt/entrypoints/": Stage.SERVE,
+    "srt/mem_cache/": Stage.SERVE,
+    "srt/disaggregation/": Stage.SERVE,
+    "srt/observability/": Stage.SERVE,
+    "srt/layers/quantization/": Stage.WEIGHTS,
+    "srt/mem_cache/memory_pool.py": Stage.POOLS,
+    "srt/mem_cache/kv/alloc/": Stage.POOLS,
+    "srt/entrypoints/engine.py": Stage.BOOT,
+    "srt/session/": Stage.SERVE,
 }
 
 
@@ -49,6 +66,40 @@ def default_stage(path: str) -> Stage | None:
         if stage := STAGE_DEFAULTS.get(parent.as_posix() + "/"):
             return stage
     return None
+
+
+_STARTUP_PREFIXES = (
+    "initialize_",
+    "weight_loader",
+    "init_",
+    "create_",
+    "build",
+    "setup",
+    "load_",
+    "process_weights",
+    "register_",
+    "launch_",
+    "start_",
+)
+
+
+def unobserved_stage(path: str, name: str) -> Stage | None:
+    leaf = name.rsplit(".", 1)[-1].lstrip("_")
+    if leaf in ("initialize", "init", "setup", "register") or leaf.startswith(
+        _STARTUP_PREFIXES
+    ):
+        return Stage.BOOT
+    stage = default_stage(path)
+    if (
+        stage == Stage.WEIGHTS
+        and "." in name
+        and (
+            leaf.startswith("forward")
+            or leaf in ("apply", "apply_weights", "apply_moe_weights")
+        )
+    ):
+        return Stage.FWD
+    return stage
 
 
 INITIALIZERS = frozenset(
