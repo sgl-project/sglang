@@ -53,6 +53,8 @@ from sglang.test.kernels.kv_canary._canary_helpers import (
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
     make_base_config,
+    make_real_mha_pool,
+    make_real_mla_pool,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -75,8 +77,10 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
     def test_install_rejects_unsupported_pools_before_attachment(self):
         self.enterContext(get_context().override_server_args(page_size=256))
         pools = [
-            _mha_pool(self.device, MHATokenToKVPoolMXFP8, dtype=torch.float8_e4m3fn),
-            _mla_pool(self.device),
+            make_real_mha_pool(
+                self.device, MHATokenToKVPoolMXFP8, dtype=torch.float8_e4m3fn
+            ),
+            make_real_mla_pool(self.device),
             _hybrid_linear_pool(self.device, mla=False),
             DeepSeekV4TokenToKVPool(
                 max_num_reqs=1,
@@ -131,6 +135,10 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                         view=object(),
                         indices={0: 0, 2: 1},
                     )
+                self.assertEqual(
+                    StaticCanaryStorage.retraction_carried(pool),
+                    name in _RETRACTION_CARRIED,
+                )
                 storage = StaticCanaryStorage.attach(
                     pool=pool,
                     config=config,
@@ -164,7 +172,73 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                         self.assertEqual(band.swa_index_lut.numel(), lut.numel())
                     else:
                         self.assertIsNone(band.swa_index_lut)
-                self.assertFalse(StaticCanaryStorage.retraction_carried(pool))
+
+    def test_retraction_checks_inactive_routes_before_patching(self):
+        pool = _window_pool(self.device, mla=False, window_only=True)
+        pool.full_kv_pool.native_k_scale_buffer = object()
+        self.assertTrue(StaticCanaryStorage.serves(pool))
+        self.assertFalse(StaticCanaryStorage.retraction_carried(pool))
+
+    def test_bad_window_source_leaves_full_copy_unpatched(self):
+        pool = _window_pool(self.device, mla=False)
+        original = pool.full_kv_pool.get_cpu_copy
+        pool.swa_kv_pool.k_buffer[0] = torch.empty(
+            (17, 7), dtype=torch.uint8, device=self.device
+        )
+        with self.assertRaisesRegex(ValueError, "token_stride_bytes"):
+            self._attach(pool, RealKvHashMode.ALL)
+        self.assertEqual(pool.full_kv_pool.get_cpu_copy, original)
+
+    def test_retraction_relocates_full_and_window_labels(self):
+        """Move full and window labels to different slots, dropping an evicted row."""
+        pool = _window_pool(self.device, mla=False)
+        full, window = attach_bands(
+            pool=pool,
+            config=dataclasses.replace(
+                self.config,
+                real_kv_hash_mode=RealKvHashMode.ALL,
+                fold_v_into_fingerprint=True,
+            ),
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        for band, view in ((full, pool.full_kv_pool), (window, pool.swa_kv_pool)):
+            k, v = band.real_kv_sources
+            self.assertEqual(k.tensor.data_ptr(), view.k_buffer[0].data_ptr())
+            self.assertEqual(v.tensor.data_ptr(), view.v_buffer[0].data_ptr())
+
+        old = torch.tensor([1, 2], device=self.device)
+        new = torch.tensor([21, 22], device=self.device)
+        mapping = pool.full_to_swa_index_mapping
+        mapping[old] = torch.tensor([4, 5], device=self.device)
+        self.assertEqual(window.resolve_rows(old).tolist(), [4, 5])
+        full.labels[1].fill_(11)
+        full.labels[2].fill_(12)
+        window.labels[4].fill_(14)
+        window.labels[5].fill_(15)
+        backup = pool.get_cpu_copy(old)
+        full.labels.zero_()
+        window.labels.zero_()
+        mapping.zero_()
+        mapping[22] = 9
+        pool.load_cpu_copy(backup, new)
+        self.assertEqual(full.labels[new, 0].tolist(), [11, 12])
+        self.assertEqual(window.labels[[0, 9], 0].tolist(), [0, 15])
+
+    def test_unsupported_window_copy_keeps_native_payload(self):
+        """A window over MLA cannot filter a latent chunk as a list of tensors."""
+        pool = _window_pool(self.device, mla=True)
+        pool.full_to_swa_index_mapping[1] = 3
+        attach_bands(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        with _dcp():
+            backup = pool.get_cpu_copy(torch.tensor([1], device=self.device))
+        self.assertEqual(len(backup["full"]), pool.full_kv_pool.layer_num)
+        self.assertEqual(len(backup["swa"]), pool.swa_kv_pool.layer_num)
 
     def test_composite_pool_rejects_unserved_sub_pool_leaf(self):
         """HybridLinearKVPool wrapping an unserved MLA subclass must not be served."""
@@ -200,6 +274,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
 
     def _assert_unsupported(self, pool):
         self.assertFalse(StaticCanaryStorage.serves(pool))
+        self.assertFalse(StaticCanaryStorage.retraction_carried(pool))
         with self.assertRaises(NotImplementedError):
             self._attach(pool, RealKvHashMode.NONE)
 
@@ -221,6 +296,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         view.layer_router = KVLayerRouter.from_layer_maps(
             view, [(IdSpaceKind.FULL, view, {0: 0})]
         )
+        self.assertFalse(StaticCanaryStorage.retraction_carried(view))
         (band,) = self._attach(view, RealKvHashMode.ALL)
         self.assertEqual(
             band.real_kv_sources[0].tensor.data_ptr(), view.k_buffer[0].data_ptr()
@@ -238,7 +314,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
             pass
 
         pool = Window()
-        leaf = _mha_pool(self.device)
+        leaf = make_real_mha_pool(self.device)
         full = (IdSpaceKind.FULL, leaf, {})
         swa = (IdSpaceKind.SLIDING_WINDOW, leaf, {})
         self._assert_unsupported(pool)
@@ -259,6 +335,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
 
     def test_window_only_draft_keeps_the_live_slot_mapping(self):
         pool = _window_pool(self.device, mla=False, window_only=True)
+        self.assertTrue(StaticCanaryStorage.retraction_carried(pool))
         (band,) = attach_bands(
             pool=pool,
             config=self.config,
@@ -276,9 +353,10 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         for mode in (RealKvHashMode.ALL, RealKvHashMode.PARTIAL):
             for fold_v in (False, True):
                 with self.subTest(mode=mode, fold_v=fold_v):
-                    pool = _mha_pool(
+                    pool = make_real_mha_pool(
                         self.device, MHATokenToKVPoolFP4, dtype=torch.uint8
                     )
+                    self.assertTrue(StaticCanaryStorage.retraction_carried(pool))
                     rows = [pool.k_buffer[0][1], pool.v_buffer[0][1]]
                     for row in rows:
                         row.random_()
@@ -339,7 +417,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                             )
 
     def test_unknown_mha_layout_is_rejected_even_without_hashing(self):
-        pool = _mha_pool(self.device, layout="unknown")
+        pool = make_real_mha_pool(self.device, layout="unknown")
         for mode in (RealKvHashMode.NONE, RealKvHashMode.ALL):
             with (
                 self.subTest(mode=mode),
@@ -473,46 +551,13 @@ class TestFingerprintsThroughThePoolsWriters(PoolPatcherHelper, CustomTestCase):
                 self.assertEqual(_reported_slots(band, slots=slots), [slots[1]])
 
 
-def _mla_pool(device) -> MLATokenToKVPool:
-    return MLATokenToKVPool(
-        size=32,
-        page_size=1,
-        dtype=torch.bfloat16,
-        kv_lora_rank=64,
-        qk_rope_head_dim=32,
-        layer_num=2,
-        device=device,
-        enable_memory_saver=False,
-    )
-
-
-def _mha_pool(
-    device,
-    pool_class: type = MHATokenToKVPool,
-    dtype=torch.bfloat16,
-    page_size: int = 1,
-    layout: Optional[str] = None,
-):
-    return pool_class(
-        size=32,
-        page_size=page_size,
-        head_num=2,
-        head_dim=64,
-        dtype=dtype,
-        layer_num=2,
-        device=device,
-        enable_memory_saver=False,
-        kv_cache_layout=layout,
-    )
-
-
 def _vectorized_5d_pool(device) -> MHATokenToKVPool:
     """Use the AITER allocation and Triton writer with eight tokens per page."""
     with (
         mock.patch.object(memory_pool, "_use_aiter", True),
         envs.SGLANG_AITER_KV_CACHE_LAYOUT.override("vectorized_5d"),
     ):
-        return _mha_pool(device, page_size=8)
+        return make_real_mha_pool(device, page_size=8)
 
 
 _DSA_KWARGS = {"index_head_dim": 128, "kv_cache_dim": 96}
@@ -612,16 +657,26 @@ def _hybrid_linear_pool(device, *, mla: bool, dsa: bool = False) -> HybridLinear
     )
 
 
+# The pools whose CPU copy carries their labels: an HND pool refuses its copy,
+# a vectorized_5d one indexes its pages by slot, DSA's is a dict, and a window
+# restore would index an MLA chunk, one tensor, as rows.
+_RETRACTION_CARRIED = frozenset(
+    ("mha", "mxfp8", "mla", "window", "hybrid linear", "hybrid linear over mla")
+)
+
+
 def _served_pools(device) -> tuple[tuple[str, object], ...]:
     pools = (
-        ("mha", _mha_pool(device)),
+        ("mha", make_real_mha_pool(device)),
         (
             "mxfp8",
-            _mha_pool(device, MHATokenToKVPoolMXFP8, dtype=torch.float8_e4m3fn),
+            make_real_mha_pool(
+                device, MHATokenToKVPoolMXFP8, dtype=torch.float8_e4m3fn
+            ),
         ),
-        ("hnd", _mha_pool(device, page_size=4, layout="hnd")),
+        ("hnd", make_real_mha_pool(device, page_size=4, layout="hnd")),
         ("vectorized_5d", _vectorized_5d_pool(device)),
-        ("mla", _mla_pool(device)),
+        ("mla", make_real_mla_pool(device)),
         ("window", _window_pool(device, mla=False)),
         ("window over mla", _window_pool(device, mla=True)),
         ("hybrid linear", _hybrid_linear_pool(device, mla=False)),
@@ -786,8 +841,8 @@ def _segmented_cases(device) -> list[_SegmentedCase]:
         # The last 16-byte chunk of K's last head: 8 bf16 elements.
         row[0, -1, -8:] = torch.randn_like(row[0, -1, -8:])
 
-    hnd = _mha_pool(device, page_size=4, layout="hnd")
-    hnd_v = _mha_pool(device, page_size=4, layout="hnd")
+    hnd = make_real_mha_pool(device, page_size=4, layout="hnd")
+    hnd_v = make_real_mha_pool(device, page_size=4, layout="hnd")
     vectorized_5d = _vectorized_5d_pool(device)
     cases = [
         _SegmentedCase(

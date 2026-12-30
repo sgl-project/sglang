@@ -2696,7 +2696,7 @@ def _set_mha_kv_buffer_prefix_valid(
 
 
 class MHATokenToKVPool(KVCache, MHAKVView):
-    kv_label_view = LabelViewSpec("separate_kv")
+    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks")
 
     _kv_fused: Optional[List[torch.Tensor]] = None  # per-layer [2, rows, ...] K/V
 
@@ -4193,7 +4193,7 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
 
 
 class MHATokenToKVPoolFP4(MHATokenToKVPool):
-    kv_label_view = LabelViewSpec("separate_kv")
+    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks")
 
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -4427,7 +4427,7 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
     stored beside it and passed to the FA4 MXFP8 kernel.
     """
 
-    kv_label_view = LabelViewSpec("separate_kv")
+    kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks")
 
     MXFP8_SCALE_BLOCK_SIZE = 32
 
@@ -5560,7 +5560,7 @@ def want_mla_seg_page_layout(
 
 
 class MLATokenToKVPool(KVCache, MLAKVView):
-    kv_label_view = LabelViewSpec("latent")
+    kv_label_view = LabelViewSpec("latent", cpu_copy="latent_chunks")
 
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
