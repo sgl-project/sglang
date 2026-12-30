@@ -56,6 +56,8 @@ from cutlass.cutlass_dsl import (
 )
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 
 class MaskedSchedulerParams:
     def __init__(
@@ -1778,7 +1780,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
 class _RoutedSwapGemm:
     def __init__(
-        self, experts: int, n: int, k: int, sm_version: str, token_tile: int = 128
+        self,
+        experts: int,
+        n: int,
+        k: int,
+        sm_version: str,
+        token_tile: int = 128,
+        max_active_clusters: int | None = None,
     ):
         if token_tile not in (32, 128):
             raise ValueError("token_tile must be 32 or 128")
@@ -1789,7 +1797,13 @@ class _RoutedSwapGemm:
             cluster_shape_mn=(1, 1),
             sm_version=sm_version,
         )
-        self.max_active_clusters = utils.HardwareInfo().get_max_active_clusters(1)
+        self.max_active_clusters = (
+            torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).multi_processor_count
+            if max_active_clusters is None
+            else max_active_clusters
+        )
 
     @cute.jit
     def __call__(
@@ -1839,9 +1853,24 @@ class _RoutedSwapGemm:
         )
 
 
+@functools.lru_cache(maxsize=None)
+def _get_grouped_nvfp4_aot_cache():
+    return get_jit_cache(
+        "inkling2_cute_grouped_nvfp4",
+        source_paths=(__file__,),
+        enable_tvm_ffi=True,
+    )
+
+
 @functools.cache
 def _compile(experts: int, n: int, k: int, token_tile: int = 128):
-    major, minor = torch.cuda.get_device_capability()
+    device = torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(device)
+    max_active_clusters = torch.cuda.get_device_properties(device).multi_processor_count
+    aot_cache = _get_grouped_nvfp4_aot_cache()
+    disk_key = (experts, n, k, token_tile, major, minor, max_active_clusters)
+    if disk_key in aot_cache:
+        return aot_cache[disk_key]
     rows, scale_rows, out_rows = cute.sym_int64(), cute.sym_int64(), cute.sym_int64()
     blocks = cute.sym_int64()
 
@@ -1853,8 +1882,15 @@ def _compile(experts: int, n: int, k: int, token_tile: int = 128):
             assumed_align=align,
         )
 
-    return cute.compile(
-        _RoutedSwapGemm(experts, n, k, f"sm_{major}{minor}", token_tile),
+    compiled = cute.compile(
+        _RoutedSwapGemm(
+            experts,
+            n,
+            k,
+            f"sm_{major}{minor}",
+            token_tile,
+            max_active_clusters=max_active_clusters,
+        ),
         fake(cutlass.Uint8, (experts, n, k // 2)),
         fake(cutlass.Uint8, (experts * ((n + 127) // 128 * 128) * (k // 16),)),
         fake(cutlass.Uint8, (rows, k // 2)),
@@ -1866,6 +1902,8 @@ def _compile(experts: int, n: int, k: int, token_tile: int = 128):
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
+    aot_cache[disk_key] = compiled
+    return compiled
 
 
 def routed_swap_matmul(
