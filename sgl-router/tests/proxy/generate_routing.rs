@@ -121,19 +121,65 @@ async fn pd_generate_merges_prefill_input_logprobs() {
     let app = radix_router(&workers, HashTree::new());
 
     let merged = json!([[null, 1, null], [-0.5, 2, null], [-0.25, 3, null]]);
-    for (flag, enabled, expected) in [
-        ("return_logprob", true, &merged),
-        ("return_sampling_logprobs", true, &merged),
-        ("return_sampling_mask", true, &merged),
-        ("return_logprob", false, &json!([[-0.25, 3, null]])),
+    let decode_only = json!([[-0.25, 3, null]]);
+    for (flag, enabled, start, expected) in [
+        ("return_logprob", true, Value::Null, &merged),
+        ("return_sampling_logprobs", true, json!(0), &merged),
+        ("return_sampling_mask", true, json!(0), &merged),
+        ("return_logprob", false, json!(0), &decode_only),
+        ("return_sampling_mask", true, json!(-1), &decode_only),
+        ("return_sampling_mask", true, Value::Null, &decode_only),
     ] {
-        let body = json!({"input_ids": [1, 2, 3], flag: enabled});
+        let body = json!({"input_ids": [1, 2, 3], flag: enabled, "logprob_start_len": start});
         let res = send(&app, "POST", &body).await;
         assert_eq!(res.status(), StatusCode::OK);
         let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
         assert_eq!(
             &response["meta_info"]["input_token_logprobs"], expected,
-            "{flag}={enabled}"
+            "{flag}={enabled} logprob_start_len={start}"
+        );
+    }
+}
+
+/// A batch gets each prompt's input logprobs merged into its own response; a
+/// prompt that asked for none has no array to merge.
+#[tokio::test]
+async fn pd_generate_merges_prefill_input_logprobs_per_prompt() {
+    let answer = |prompts: Value| {
+        let responses = prompts.as_array().unwrap().iter();
+        let responses = responses.map(|meta| json!({"text": "ok", "meta_info": meta}));
+        Value::Array(responses.collect())
+    };
+    let prefill = MockWorker::start_returning_error(
+        StatusCode::OK,
+        answer(json!([{"input_token_logprobs": [[null, 1, null]]}, {}])),
+    )
+    .await;
+    let decode = MockWorker::start_returning_error(
+        StatusCode::OK,
+        answer(json!([{"input_token_logprobs": []}, {}])),
+    )
+    .await;
+    let workers = [
+        (&prefill, WorkerMode::Prefill),
+        (&decode, WorkerMode::Decode),
+    ];
+    let app = radix_router(&workers, HashTree::new());
+
+    for (flags, start, merged) in [
+        (json!([true, false]), json!(0), json!([[null, 1, null]])),
+        (json!(true), json!([0, -1]), json!([[null, 1, null]])),
+        (json!([false, false]), json!(0), json!([])),
+    ] {
+        let body = json!({"input_ids": [[1], [2]], "return_sampling_logprobs": flags,
+                          "logprob_start_len": start});
+        let res = send(&app, "POST", &body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        assert_eq!(
+            response,
+            answer(json!([{"input_token_logprobs": merged}, {}])),
+            "{body}"
         );
     }
 }
