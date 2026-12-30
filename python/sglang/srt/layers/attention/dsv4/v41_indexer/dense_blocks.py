@@ -240,7 +240,6 @@ class DenseBlocksBackend:
             verify_sm90.consume(
                 inputs,
                 published,
-                rows_per_request=self.verify_rows_per_request,
                 pool=self.token_to_kv_pool,
                 req_to_token=self.req_to_token,
             )

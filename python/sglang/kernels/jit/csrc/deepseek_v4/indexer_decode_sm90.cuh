@@ -13,8 +13,8 @@
  *                  WGMMA, apply relu, weights and head sum, and write the scores and the maximum of every 8 positions
  *   select_kernel  one CTA per row: top blocks by maximum, then the top 512 positions inside the best 512 blocks
  *                  (no position outside them can beat all of these), ties to the smaller position. The source layer
- *                  also publishes the row's 2048 candidate blocks as a bitmap; the last of a group's 4 rows merges
- *                  them into one block list with a 4-bit row mask, which the consumer layers score.
+ *                  also marks the row's 2048 candidate blocks in a bitmap; the last of a group's 4 rows merges them
+ *                  into one published block list with a 4-bit row mask, which the consumer layers score.
  *
  * relu(x) = (x + |x|) / 2: sum_h w |x| takes one FFMA per accumulator, the linear part (sum_h w q_h) . k is 8 more
  * WGMMA columns (two E4M3 pieces per row). FP4 codes times a power of two are exact in E4M3 as long as the 4
@@ -30,6 +30,10 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
+
+#include <sgl_kernel/ptx/async.cuh>
+#include <sgl_kernel/ptx/barrier.cuh>
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
@@ -40,6 +44,8 @@
 #include <cuda_runtime.h>
 
 namespace sglang::dsv41_indexer_decode_sm90 {
+
+namespace ptx = device::ptx;
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -87,34 +93,6 @@ struct Meta {     // one per request
 static_assert(sizeof(Meta) == 64, "");
 
 // ------------------------------------------------------------------------------------------------ ptx helpers
-SGL_DEVICE u32 saddr(const void* p) {
-  return (u32)__cvta_generic_to_shared(p);
-}
-SGL_DEVICE void mb_init(u32 b, u32 n) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(b), "r"(n) : "memory");
-}
-SGL_DEVICE void mb_expect(u32 b, u32 bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(b), "r"(bytes) : "memory");
-}
-SGL_DEVICE void mb_wait(u32 b, u32 parity) {
-  asm volatile(
-      "{\n .reg .pred p;\nW_%=:\n mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W_%=;\n}\n" ::"r"(b),
-      "r"(parity)
-      : "memory");
-}
-SGL_DEVICE void
-mb_arrive_l0(u32 b, u32 lane) {  // lane 0 only; the predicate stays inside the asm so that the block is not split
-  asm volatile("{\n .reg .pred p;\n setp.eq.u32 p, %1, 0;\n @p mbarrier.arrive.shared::cta.b64 _, [%0];\n}\n" ::"r"(b),
-               "r"(lane)
-               : "memory");
-}
-SGL_DEVICE void bulk_load(u32 dst, const void* src, u32 bytes, u32 bar) {
-  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(dst),
-               "l"((u64)src),
-               "r"(bytes),
-               "r"(bar)
-               : "memory");
-}
 // The kernels of a call overlap: score starts while prep runs, select on SMs that score has left; each waits for its
 // predecessor before it reads.
 SGL_DEVICE void pdl_open() {
@@ -238,14 +216,6 @@ SGL_DEVICE void wgmma_k32(float (&d)[NACC], const u32 (&a)[4], u32 desc_lo, int 
 }
 SGL_DEVICE void fence_acc(float (&d)[NACC]) {
   DSV41_IDX_UNROLL for (int i = 0; i < NACC; ++i) asm volatile("" : "+f"(d[i])::"memory");
-}
-
-SGL_DEVICE u32 scan32(u32 s) {  // inclusive, over the lanes of a warp
-  DSV41_IDX_UNROLL for (int o = 1; o < 32; o <<= 1) {
-    const u32 y = __shfl_up_sync(0xffffffffu, s, o);
-    if ((int)(threadIdx.x & 31) >= o) s += y;
-  }
-  return s;
 }
 
 // 8 FP4 codes (low nibble first) -> 8 E4M3 bytes; lo / hi: E4M3 magnitudes of the codes 0..3 / 4..7
@@ -374,7 +344,7 @@ struct ScoreSmem {
   u8 q[2][QS_BYTES];
   u8 ring[STAGES][PAGE_BYTES];
   u8 rows[STAGES][8];  // consume: which rows have a block as candidate, per block of the tile
-  u64 q_full[2], q_empty[2], full[STAGES], empty[STAGES];
+  uint64_t q_full[2], q_empty[2], full[STAGES], empty[STAGES];
   int nseg;
   Seg seg[MAXG];
 };
@@ -396,16 +366,16 @@ struct ScoreArgs {
 constexpr int LW = 3, LR = 4 * LW;
 static_assert(STAGES % LR == 0, "a ring slot must stay with one loader warp");
 SGL_DEVICE void loader(const ScoreArgs& a, ScoreSmem& sm, const int warp, const int lane) {
-  const u32 q0 = saddr(sm.q), ring = saddr(sm.ring), full = saddr(sm.full), empty = saddr(sm.empty),
-            qf = saddr(sm.q_full), qe = saddr(sm.q_empty);
+  const u32 q0 = ptx::to_shared(sm.q), ring = ptx::to_shared(sm.ring), full = ptx::to_shared(sm.full),
+            empty = ptx::to_shared(sm.empty), qf = ptx::to_shared(sm.q_full), qe = ptx::to_shared(sm.q_empty);
   const int nseg = sm.nseg, b = lane & 7;
   for (int s = 0; s < nseg; ++s) {
     const Seg sg = sm.seg[s];
     if (warp == 0 && lane == 0) {
       const u32 x = s & 1;
-      if (s >= 2) mb_wait(qe + 8 * x, ((s >> 1) & 1) ^ 1);
-      mb_expect(qf + 8 * x, QT_BYTES + 544);
-      bulk_load(q0 + x * QS_BYTES, a.qtile + (size_t)sg.g * QS_BYTES, QT_BYTES + 544, qf + 8 * x);
+      if (s >= 2) ptx::mbar_wait_parity(qe + 8 * x, ((s >> 1) & 1) ^ 1);
+      ptx::mbar_arrive_expect_tx(qf + 8 * x, QT_BYTES + 544);
+      ptx::cp_async_bulk_g2s(q0 + x * QS_BYTES, a.qtile + (size_t)sg.g * QS_BYTES, QT_BYTES + 544, qf + 8 * x);
     }
     const int* pt = a.page_table + ROW0(long long, sg.g) * a.pt_cols;
     const int p0 = sg.p0 - sg.j0, at = 4 * warp + (lane >> 3);
@@ -418,9 +388,9 @@ SGL_DEVICE void loader(const ScoreArgs& a, ScoreSmem& sm, const int warp, const 
         DSV41_IDX_UNROLL for (int r = 0; r < 8; ++r) {
           if (b == r && tile) {
             const u32 bar = full + 8 * slot;
-            if (j >= STAGES) mb_wait(empty + 8 * slot, ((j / STAGES) & 1) ^ 1);
-            mb_expect(bar, PAGE_BYTES);
-            bulk_load(ring + slot * PAGE_BYTES, a.table + (long long)page * PAGE_BYTES, PAGE_BYTES, bar);
+            if (j >= STAGES) ptx::mbar_wait_parity(empty + 8 * slot, ((j / STAGES) & 1) ^ 1);
+            ptx::mbar_arrive_expect_tx(bar, PAGE_BYTES);
+            ptx::cp_async_bulk_g2s(ring + slot * PAGE_BYTES, a.table + (long long)page * PAGE_BYTES, PAGE_BYTES, bar);
           }
           __syncwarp();
         }
@@ -445,18 +415,18 @@ SGL_DEVICE void loader(const ScoreArgs& a, ScoreSmem& sm, const int warp, const 
       const u32 hv = __ballot_sync(0xffffffffu, have) >> (lane & 24) & 0xff;
       const bool whole = (__ballot_sync(0xffffffffu, have && (first & 7) == 0 && id == first + b) >> (lane & 24) &
                           0xff) == 0xff;  // one whole page
-      if (tile && b == 0 && j >= STAGES) mb_wait(empty + 8 * slot, ((j / STAGES) & 1) ^ 1);
+      if (tile && b == 0 && j >= STAGES) ptx::mbar_wait_parity(empty + 8 * slot, ((j / STAGES) & 1) ^ 1);
       __syncwarp();
       if (tile) sm.rows[slot][b] = have ? (u8)(entry >> 24) : 0;
       __syncwarp();
       // after the row masks: the arrival releases them to the scorers
-      if (tile && b == 0) mb_expect(bar, __popc(hv) * 544);
+      if (tile && b == 0) ptx::mbar_arrive_expect_tx(bar, __popc(hv) * 544);
       const u8* src = a.table + (size_t)(id >> 3) * PAGE_BYTES;
       if (whole) {
-        if (b == 0) bulk_load(dst, src, PAGE_BYTES, bar);
+        if (b == 0) ptx::cp_async_bulk_g2s(dst, src, PAGE_BYTES, bar);
       } else if (have) {
-        bulk_load(dst + b * 512, src + (id & 7) * 512, 512, bar);
-        bulk_load(dst + PS * 64 + b * 32, src + PS * 64 + (id & 7) * 32, 32, bar);
+        ptx::cp_async_bulk_g2s(dst + b * 512, src + (id & 7) * 512, 512, bar);
+        ptx::cp_async_bulk_g2s(dst + PS * 64 + b * 32, src + PS * 64 + (id & 7) * 32, 32, bar);
       }
       __syncwarp();
     }
@@ -498,7 +468,7 @@ SGL_DEVICE void advance(Slot& s) {
 }
 
 SGL_DEVICE void take(const Lane& c, const Slot& s, const bool masked, Keys& k) {
-  mb_wait(c.full + s.bar, s.parity);
+  ptx::mbar_wait_parity(c.full + s.bar, s.parity);
   const u32 mem = s.bar * (PAGE_BYTES / 8);
   const uint4 k0 = ld16(c.key + mem), k1 = ld16(c.key + mem + 64);
   const uint2 ex = ld8(c.exp + mem);
@@ -508,9 +478,9 @@ SGL_DEVICE void take(const Lane& c, const Slot& s, const bool masked, Keys& k) {
     asm volatile("ld.shared.u8 %0, [%1];" : "=r"(r) : "r"(c.rows + s.bar));
     member = r & c.row ? 0x8000u : 0;
   }
-  // Lane 0 frees the slot for the warp: all slot reads above are issued before this arrive in the same converged warp,
-  // and the slot is refilled only after all 4 warps arrive and the loader issues a new bulk copy.
-  mb_arrive_l0(c.full + s.bar + STAGES * 8, c.lane);
+  // Every lane frees the slot for itself: the lanes may leave the waits above at different times, and an arrive orders
+  // only the reads of its own thread. A __syncwarp() and one arrive per warp are slower here: ptxas then spills.
+  ptx::mbar_arrive(c.full + s.bar + STAGES * 8);
   // both keys at once in 16-bit halves: largest exponent of a key, then the distance of this thread's block to it
   const u32 x = max_u16x2(ex.x & 0x00ff00ffu, (ex.x >> 8) & 0x00ff00ffu),
             y = max_u16x2(ex.y & 0x00ff00ffu, (ex.y >> 8) & 0x00ff00ffu);
@@ -536,15 +506,16 @@ SGL_DEVICE void take(const Lane& c, const Slot& s, const bool masked, Keys& k) {
 SGL_DEVICE void scorer(const ScoreArgs& a, ScoreSmem& sm, const int wg, const int lane) {
   const int warp = (threadIdx.x >> 5) & 3, l4 = lane >> 2, t = lane & 3;
   const int key0 = 16 * warp + 2 * l4;  // this thread's keys: key0 and key0 + 1
-  const u32 q0 = saddr(sm.q), ring = saddr(sm.ring), qf = saddr(sm.q_full), qe = saddr(sm.q_empty);
+  const u32 q0 = ptx::to_shared(sm.q), ring = ptx::to_shared(sm.ring), qf = ptx::to_shared(sm.q_full),
+            qe = ptx::to_shared(sm.q_empty);
   Lane c = {
       ring + key0 * 64 + t * 16,
       ring + PS * 64 + key0 * 4,
-      saddr(sm.rows) + 2 * warp + (l4 >> 2),
+      ptx::to_shared(sm.rows) + 2 * warp + (l4 >> 2),
       (u32)(t | (4 + t) << 8),
       1u << t,
       (u32)lane,
-      saddr(sm.full)};
+      ptx::to_shared(sm.full)};
   keep(c.key);
   keep(c.exp);
   keep(c.rows);
@@ -558,7 +529,7 @@ SGL_DEVICE void scorer(const ScoreArgs& a, ScoreSmem& sm, const int wg, const in
     const Seg sg = sm.seg[s];
     const u32 qb = s & 1;
     const int j = sg.j0 + (wg + WGS - sg.j0 % WGS) % WGS;  // first tile of this warpgroup
-    mb_wait(qf + 8 * qb, (s >> 1) & 1);
+    ptx::mbar_wait_parity(qf + 8 * qb, (s >> 1) & 1);
     if (j < sg.j1) {
       float w[ROWS][8], sx0, sx1;
       {
@@ -639,7 +610,7 @@ SGL_DEVICE void scorer(const ScoreArgs& a, ScoreSmem& sm, const int wg, const in
       }
     }
     __syncwarp();
-    mb_arrive_l0(qe + 8 * qb, lane);
+    if (lane == 0) ptx::mbar_arrive(qe + 8 * qb);
   }
 }
 
@@ -649,21 +620,21 @@ __global__ __launch_bounds__(NT_SCORE, 1) void score_kernel(const ScoreArgs a) {
   const int tid = threadIdx.x, lane = tid & 31, G = a.groups;
   if (tid == 0) {
     for (int i = 0; i < 2; ++i) {
-      mb_init(saddr(&sm.q_full[i]), 1);
-      mb_init(saddr(&sm.q_empty[i]), WGS * 4);
+      ptx::mbar_init(&sm.q_full[i], 1);
+      ptx::mbar_init(&sm.q_empty[i], WGS * 4);
     }
     for (int i = 0; i < STAGES; ++i) {
-      mb_init(saddr(&sm.full[i]), 1);
-      mb_init(saddr(&sm.empty[i]), 4);
+      ptx::mbar_init(&sm.full[i], 1);
+      ptx::mbar_init(&sm.empty[i], 128);  // every lane of the slot's warpgroup
     }
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");  // the bulk copies complete on these barriers
+    ptx::fence_proxy_async_shared();  // the bulk copies complete on these barriers
   }
   pdl_open();
   pdl_wait();
   if (tid < 32) {  // tiles before each request -> this CTA's part of every request
     const int own[2] = {lane < G ? a.meta[lane].tiles : 0, lane + 32 < G ? a.meta[lane + 32].tiles : 0};
     int end[2];
-    DSV41_IDX_UNROLL for (int h = 0; h < 2; ++h) end[h] = scan32(own[h]);
+    DSV41_IDX_UNROLL for (int h = 0; h < 2; ++h) end[h] = device::warp::inclusive_sum(own[h]);
     end[1] += __shfl_sync(0xffffffffu, end[0], 31);
     const long long P = __shfl_sync(0xffffffffu, end[1], 31);
     const int lo = (int)(P * blockIdx.x / gridDim.x), hi = (int)(P * (blockIdx.x + 1) / gridDim.x);
@@ -710,10 +681,10 @@ struct SelSmem {
 template <int NT>
 SGL_DEVICE u32 exscan(SelSmem& sm, const u32 v, u32& total) {  // sum over the threads before this one
   const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-  const u32 s = scan32(v);
+  const u32 s = device::warp::inclusive_sum(v);
   if (lane == 31) sm.sum[wp] = s;
   __syncthreads();
-  const u32 x = lane < NT / 32 ? sm.sum[lane] : 0, y = scan32(x);
+  const u32 x = lane < NT / 32 ? sm.sum[lane] : 0, y = device::warp::inclusive_sum(x);
   total = __shfl_sync(0xffffffffu, y, 31);
   const u32 before = __shfl_sync(0xffffffffu, y - x, wp);
   __syncthreads();
@@ -957,9 +928,9 @@ struct SelArgs {
   long long pt_cols;
   int* out;
   Meta* meta;
-  u32* ids;      // [groups, UCAP] candidate list: written by the source call, read by the consumers
-  int* pub_n;    // [groups] entries of the candidate list, [groups] max of n
-  u8* pub_bits;  // [rows, bit_bytes]
+  u32* ids;    // [groups, UCAP] candidate list: written by the source call, read by the consumers
+  int* pub_n;  // [groups] entries of the candidate list
+  u8* bits;    // [rows, bit_bytes] source: scratch bitmaps of the rows' candidate blocks
   long long bit_bytes;
   int ratio;
 };
@@ -1002,7 +973,7 @@ __global__ __launch_bounds__(NT) void select_kernel(const SelArgs a) {
   // at most one page.
   __syncthreads();
   const int pages = (mt.mx + PS - 1) / PS;
-  u8* pb = a.pub_bits + (size_t)g * ROWS * a.bit_bytes;
+  u8* pb = a.bits + (size_t)g * ROWS * a.bit_bytes;
   for (int i = tid; i < ((pages + 3) & ~3); i += NT) {
     const int left = nb - 8 * i;
     u32 b = left >= 8 ? 0xffu : left > 0 ? (1u << left) - 1 : 0u;
@@ -1055,10 +1026,7 @@ __global__ __launch_bounds__(NT) void select_kernel(const SelArgs a) {
     read(w, v);
     emit(v);
   }
-  if (tid == 0) {
-    a.pub_n[g] = tot;
-    a.pub_n[gridDim.x / ROWS + g] = mt.mx;
-  }
+  if (tid == 0) a.pub_n[g] = tot;
 }
 
 // ------------------------------------------------------------------------------------------------ launch
@@ -1076,7 +1044,8 @@ inline void launch_select(int rows, DLDevice device, const SelArgs& a) {
  * \param q [rows, 32, 128] bf16 index queries; w [rows, 32] bf16 head weights; req, pos [rows] int64
  * \param table [pages, 64 * 68] uint8 index-K pages of the layer; page_table [rows, pages per row] int32
  * \param scores, bmax fp32 scratch of [group_rows, stride] scores and [group_rows, stride / 8] block maxima
- * \param ids, pub_n, pub_bits candidates the SOURCE call writes and the CONSUME calls read; not given for FULL
+ * \param ids, pub_n candidates the SOURCE call writes and the CONSUME calls read; not given for FULL
+ * \param bits [group_rows, pages per row] uint8 scratch of the SOURCE call; not given otherwise
  * \param out [rows, 512] int32 selected index-K slots in position order, -1 padded
  */
 template <Mode kMode>
@@ -1098,7 +1067,7 @@ void run(
     int64_t stride,
     tvm::ffi::Optional<tvm::ffi::TensorView> ids,
     tvm::ffi::Optional<tvm::ffi::TensorView> pub_n,
-    tvm::ffi::Optional<tvm::ffi::TensorView> pub_bits,
+    tvm::ffi::Optional<tvm::ffi::TensorView> bits,
     tvm::ffi::TensorView out) {
   using namespace host;
   auto rows = SymbolicSize{"rows"};
@@ -1157,6 +1126,7 @@ void run(
       .verify(out);
   const int G = static_cast<int>(group_rows / ROWS);
   CHECK_HOST(group_rows % ROWS == 0 && G > 0 && G <= MAXG) << "unsupported group rows " << group_rows;
+  CHECK_HOST(table.size(0) <= (ID_MASK + 1) / BLOCK) << "a candidate list entry holds fewer pages than the table has";
   CHECK_HOST(stride % PS == 0 && scores.size(0) >= group_rows * stride) << "score scratch too small";
   CHECK_HOST(bmax.size(0) >= group_rows * stride / BLOCK) << "block maximum scratch too small";
   CHECK_HOST(qtile.size(0) >= G * QS_BYTES && meta.size(0) >= G * static_cast<int64_t>(sizeof(Meta)))
@@ -1166,8 +1136,8 @@ void run(
                           reinterpret_cast<uintptr_t>(page_table.data_ptr()) % 16 == 0))
       << "SOURCE page_table rows must be 16-byte aligned";
   const bool has_pub = kMode != FULL;
-  CHECK_HOST(ids.has_value() == has_pub && pub_n.has_value() == has_pub && pub_bits.has_value() == has_pub)
-      << "the candidates are given for SOURCE and CONSUME only";
+  CHECK_HOST(ids.has_value() == has_pub && pub_n.has_value() == has_pub && bits.has_value() == (kMode == SOURCE))
+      << "the candidates are given for SOURCE and CONSUME only, the bitmaps for SOURCE only";
   u32* ids_ptr = nullptr;
   int* pub_n_ptr = nullptr;
   u8* bits_ptr = nullptr;
@@ -1177,19 +1147,21 @@ void run(
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(ids.value());
-    TensorMatcher({2, G})  // pub_n
+    TensorMatcher({G})  // pub_n
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(pub_n.value());
-    TensorMatcher({group_rows, -1})  // pub_bits
+    ids_ptr = static_cast<u32*>(ids.value().data_ptr());
+    pub_n_ptr = static_cast<int*>(pub_n.value().data_ptr());
+  }
+  if constexpr (kMode == SOURCE) {
+    TensorMatcher({group_rows, page_table.size(1)})  // bits
         .with_dtype<uint8_t>()
         .with_device(device_)
         .ensure_alignment(4)
-        .verify(pub_bits.value());
-    ids_ptr = static_cast<u32*>(ids.value().data_ptr());
-    pub_n_ptr = static_cast<int*>(pub_n.value().data_ptr());
-    bits_ptr = static_cast<u8*>(pub_bits.value().data_ptr());
-    bit_bytes = pub_bits.value().size(1);
+        .verify(bits.value());
+    bits_ptr = static_cast<u8*>(bits.value().data_ptr());
+    bit_bytes = page_table.size(1);
   }
   const DLDevice device = device_.unwrap();
   const int nrows = static_cast<int>(group_rows), ctas = static_cast<int>(num_ctas);

@@ -5,9 +5,9 @@ Coverage: sm_90a only; 32 index heads of dim 128, top-512, candidate blocks
 per request (one request's rows share its page table row and have consecutive
 positions; a padding group has request row 0 and position 0), at most 96
 requests per call, contexts up to 2^20 positions (a call whose req_to_token
-or page table reaches past ``MAX_POSITIONS`` raises). ``unsupported_operands``
-names the operand layouts the kernels refuse; callers keep their own path
-for those and for every other shape.
+or page table reaches past ``MAX_POSITIONS`` raises). The source's page table
+is a multiple of 4 pages wide. Callers keep their own path for every other shape;
+the launcher raises on an operand of another dtype or layout.
 
 Numerics: scores are fp32 without the bf16 rounding points of the generic
 path, and the linear half of relu(x) = (x + |x|) / 2 is carried in two E4M3
@@ -50,8 +50,6 @@ _GROUP_ROWS = 4
 _QS_BYTES, _META_BYTES = 136 * 128 + 1024, 64
 _MAX_GROUP_ROWS = 256
 _KV_PAGE = 4 * INDEX_K_PAGE_SIZE
-# A candidate list entry holds index-K page * 8 + block in 24 bits.
-_MAX_TABLE_PAGES = 1 << 21
 
 
 class PublishedCandidates(msgspec.Struct, frozen=True):
@@ -59,26 +57,8 @@ class PublishedCandidates(msgspec.Struct, frozen=True):
 
     # [groups, 4 * 2048] int32: index-K page * 8 + block | row mask << 24
     ids: torch.Tensor
-    # [2, groups] int32: entries of ids, then the positions of the group's longest row
+    # [groups] int32: entries of ids
     counts: torch.Tensor
-    # [group rows, page_table width] uint8: one byte per index-K page, one bit per block
-    bits: torch.Tensor
-
-
-def unsupported_operands(
-    mode: str, table: torch.Tensor, page_table: torch.Tensor
-) -> Optional[str]:
-    """Why the kernels of ``mode`` (full, source, consume) cannot read these operands, or None. Host-side properties only."""
-    # The source merges 4 index-K pages per step (one uint4 of the page table
-    # row, one 32-bit word of every bitmap); full reads one entry at a time and
-    # consume reads no page table.
-    if mode == "source" and page_table.shape[1] % 4:
-        return "page_table_width"
-    if table.shape[0] > _MAX_TABLE_PAGES:
-        return "table_pages"
-    if table.data_ptr() % 16 or page_table.data_ptr() % 16:
-        return "alignment"
-    return None
 
 
 @cache_once
@@ -202,15 +182,15 @@ def _part(
     groups = rows // _GROUP_ROWS
     qtile = torch.empty(groups * _QS_BYTES, dtype=torch.uint8, device=dev)
     meta = torch.empty(groups * _META_BYTES, dtype=torch.uint8, device=dev)
+    bits = None
     if mode == "source":
+        # one byte per index-K page, one bit per block: scratch of this call
+        bits = torch.empty((rows, page_table.shape[1]), dtype=torch.uint8, device=dev)
         published = PublishedCandidates(
             ids=torch.empty(
                 (groups, _GROUP_ROWS * CANDIDATE_BLOCKS), dtype=torch.int32, device=dev
             ),
-            counts=torch.empty((2, groups), dtype=torch.int32, device=dev),
-            bits=torch.empty(
-                (rows, page_table.shape[1]), dtype=torch.uint8, device=dev
-            ),
+            counts=torch.empty(groups, dtype=torch.int32, device=dev),
         )
     module = _module(rows_per_request)
     launch = {"full": module.full, "source": module.source, "consume": module.consume}
@@ -232,7 +212,7 @@ def _part(
         stride,
         published.ids if published is not None else None,
         published.counts if published is not None else None,
-        published.bits if published is not None else None,
+        bits,
         out,
     )
     return published, buf

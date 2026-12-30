@@ -23,27 +23,39 @@ LUT = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 
 
-def candidate_blocks(published, rows_per_request):
-    """[rows, 2048] candidate block ids per row from the published bitmaps. Syncs."""
-    b = torch.cat([_blocks(p) for p in published])
-    if rows_per_request == 4:
-        return b
-    b = b.view(-1, 8, K.CANDIDATE_BLOCKS)  # groups of rows 0 1 2 3 | 2 3 4 5
-    assert torch.equal(b[:, 2:4], b[:, 4:6]), "the two groups of a request disagree"
-    return b[:, [0, 1, 2, 3, 6, 7]].flatten(0, 1).contiguous()
-
-
-def _blocks(p):
-    bits, longest = p.bits, p.counts[1].tolist()
+def candidate_blocks(published, page_table, rows_per_request):
+    """[rows, 2048] candidate block ids per row, ascending, -1 padded, from the published lists. Syncs."""
+    split = rows_per_request == 6
+    # the first row of every group of 4: rows 0 1 2 3 | 2 3 4 5 of a 6-row request
+    first = (
+        torch.arange(0, page_table.shape[0], 6 if split else 4)[:, None]
+        + torch.tensor([0, 2] if split else [0])
+    ).flatten()
+    groups = [
+        (ids[:n], row)
+        for p, part in zip(published, first.split(K._MAX_GROUP_ROWS // 4))
+        for ids, n, row in zip(p.ids, p.counts.tolist(), part.tolist())
+    ]
     out = torch.full(
-        (bits.shape[0], K.CANDIDATE_BLOCKS), -1, dtype=torch.int32, device=bits.device
+        (4 * len(groups), K.CANDIDATE_BLOCKS), -1, dtype=torch.int32, device="cuda"
     )
-    for r in range(bits.shape[0]):
-        x = bits[r, : -(-longest[r // 4] // K.INDEX_K_PAGE_SIZE)]
-        shifts = torch.arange(8, device=x.device, dtype=torch.uint8)
-        b = ((x[:, None] >> shifts) & 1).flatten().nonzero().flatten()
-        out[r, : b.numel()] = b.to(torch.int32)
-    return out
+    for g, (entries, row) in enumerate(groups):
+        block, member = entries & 0xFFFFFF, entries >> 24
+        # The list is in position order and a request's own pages come first in its row, so an entry's page is the
+        # first match.
+        pages, inverse = (block // 8).unique(return_inverse=True)
+        at = (page_table[row][None] == pages[:, None]).byte()
+        assert at.any(1).all(), f"group {g}: a page outside the request"
+        logical = at.argmax(1)[inverse].int() * 8 + block % 8
+        assert (logical.diff() > 0).all(), f"group {g}: not in position order"
+        for r in range(4):
+            b = logical[(member >> r & 1).bool()]
+            out[4 * g + r, : b.numel()] = b
+    if not split:
+        return out
+    out = out.view(-1, 8, K.CANDIDATE_BLOCKS)
+    assert torch.equal(out[:, 2:4], out[:, 4:6]), "the two groups of a request disagree"
+    return out[:, [0, 1, 2, 3, 6, 7]].flatten(0, 1).contiguous()
 
 
 class _World:
@@ -284,7 +296,8 @@ class TestFourRows(CustomTestCase):
         return outs, pub
 
     def check(self, world, q, w, outs, pub):
-        blocks = candidate_blocks(pub, self.NR)  # syncs: never inside a capture
+        # syncs: never inside a capture
+        blocks = candidate_blocks(pub, self.pt[1], self.NR)
         _judge(self, world, q, w, 2, outs[0])
         _judge(self, world, q, w, 1, outs[1], published=blocks)
         _judge(self, world, w_q(q), w, 1, outs[2], blocks)
@@ -336,7 +349,7 @@ class TestFourRows(CustomTestCase):
                 outs, pub = self.step(world, q, w)
                 if n == 96:
                     self.check(world, q, w, outs, pub)
-                blocks = candidate_blocks(pub, self.NR)
+                blocks = candidate_blocks(pub, self.pt[1], self.NR)
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
                     again, _ = self.step(world, q, w)
@@ -349,9 +362,8 @@ class TestFourRows(CustomTestCase):
                     self.assertEqual(len(p), 1)
                     for got, want in zip(outs, small):
                         self.assertTrue(torch.equal(got[at], want), f"requests {s}..")
-                    self.assertTrue(
-                        torch.equal(blocks[at], candidate_blocks(p, self.NR))
-                    )
+                    own = candidate_blocks(p, self.pt[1][at], self.NR)
+                    self.assertTrue(torch.equal(blocks[at], own))
                 del graph, again, outs, pub
                 world = None  # the tables of one size at a time
 

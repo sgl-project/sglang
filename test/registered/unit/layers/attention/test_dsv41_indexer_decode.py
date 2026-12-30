@@ -1,8 +1,8 @@
 """On SM90 the index layers of a DeepSeek-V4.1 DSpark verify step of 4 or 6 rows
 per request run the dedicated verify kernels; every other call, and a process
-whose shapes the kernels do not cover, keeps the generic path. All three layer
-kinds take the kernels at the page table widths of the served context lengths,
-and the op refuses positions past its bitmaps."""
+whose shapes the kernels do not cover, keeps the generic path. The full and
+source layers take the kernels at the page table widths of the served context
+lengths, and the op refuses positions past its bitmaps."""
 
 import unittest
 from types import SimpleNamespace
@@ -259,7 +259,6 @@ class TestVerifyIndexerSm90Widths(CustomTestCase):
     def test_served_context_lengths_take_the_kernels(self):
         """Odd KV page counts (200000, 96000, 32000, 500000) make the ratio-2 page table 2 mod 4 wide: the full layers
         still take the kernels; only the source needs a multiple of 4, and its width always is one."""
-        table = torch.zeros((1, kernels.INDEX_K_PAGE_SIZE * 68), dtype=torch.uint8)
         odd = set()
         for nr in kernels.ROWS_PER_REQUEST:
             for context_len in (32000, 96000, 200000, 262144, 500000, 1 << 20):
@@ -277,7 +276,6 @@ class TestVerifyIndexerSm90Widths(CustomTestCase):
                     for layer, mode in (
                         (FULL_LAYER, "full"),
                         (SOURCE_LAYER, "source"),
-                        (CONSUMER_LAYER, "consume"),
                     ):
                         ratio = 2 if mode == "full" else 1
                         page_table = expand_index_page_table(
@@ -303,7 +301,6 @@ class TestVerifyIndexerSm90Widths(CustomTestCase):
                             inputs,
                             mode=mode,
                             rows_per_request=nr,
-                            table=table,
                             req_to_token=r2t,
                         )
                         # 32000 / 2 positions: too few for the full layers' candidate scheme

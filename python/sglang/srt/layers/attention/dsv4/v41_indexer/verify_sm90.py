@@ -8,8 +8,8 @@ host-side shapes only (``_unsupported_reason``), so the source and the
 consumers of one step always agree and a CUDA graph is captured with one path.
 Verify batches of 4 or 6 rows per request (the process's DSpark block) and at
 most 96 requests per rank take them; plain decode, other block sizes, ragged
-verify, larger batches and the operand layouts the kernels refuse keep the
-generic path. The kernels select by themselves (ties to the smaller position),
+verify, larger batches and shapes the kernels do not cover keep the generic
+path. The kernels select by themselves (ties to the smaller position),
 so they replace only the sgl-kernel selector; a FlashInfer selector keeps the
 generic path. The kernels rely on what a dense verify batch is by construction
 (``token_req_indices``): the rows of a request are consecutive, share the
@@ -17,7 +17,7 @@ request's page table row and have consecutive positions; padding groups have
 request row 0 and position 0.
 
 Each process logs once whether its backends take the kernels, and once per
-reason when a layer keeps the generic path for its operands.
+reason when a layer keeps the generic path for its shapes.
 """
 
 from __future__ import annotations
@@ -142,23 +142,21 @@ def _unsupported_reason(
     inputs: DecodeInputs,
     *,
     mode: str,
-    rows_per_request: Optional[int],
-    table: torch.Tensor,
+    rows_per_request: int,
     req_to_token: torch.Tensor,
 ) -> Optional[str]:
-    """Why a call of ``mode`` (full, source, consume) keeps the generic path; None when the kernels take it."""
+    """Why a full or source layer keeps the generic path; None when the kernels take it."""
     ratio = 2 if mode == "full" else 1
     md, rows = inputs.paged_metadata, inputs.req_rows.shape[0]
-    nr = md.rows_per_request
     if not inputs.is_verify:
         return "not_verify"
-    if nr != rows_per_request:  # 1 for ragged verify graphs
+    if md.rows_per_request != rows_per_request:  # 1 for ragged verify graphs
         return "rows_per_request"
     if inputs.compress_ratio != ratio:
         return "compress_ratio"
-    if rows == 0 or rows % nr or inputs.positions.shape[0] != rows:
+    if rows == 0:
         return "rows"
-    if rows > kernels.MAX_REQUESTS * nr:
+    if rows > kernels.MAX_REQUESTS * rows_per_request:
         return "too_many_rows"
     ix = inputs.indexer
     if (ix.index_topk, ix.n_heads, ix.index_head_dim) != (
@@ -167,72 +165,48 @@ def _unsupported_reason(
         kernels.INDEX_HEAD_DIM,
     ):
         return "model_shape"
-    page = kernels.INDEX_K_PAGE_SIZE
+    page, width = kernels.INDEX_K_PAGE_SIZE, md.page_table.shape[1]
+    if md.compressed_page_size != page:
+        return "index_k_page_size"
     if (
-        md.compressed_page_size != page
-        or table.shape[1] != page * (kernels.INDEX_HEAD_DIM // 2 + 4)
-        or table.dtype != torch.uint8
-        or not table.is_contiguous()
-    ):
-        return "index_k_layout"
-    if (
-        min(
-            md.page_table.shape[1] * page,
-            req_to_token.shape[1] // inputs.compress_ratio,
-        )
+        min(width * page, req_to_token.shape[1] // ratio)
         < kernels.CANDIDATE_BLOCKS * kernels.CANDIDATE_BLOCK_SIZE
     ):
         return "narrow_context"
-    if (
-        md.page_table.dtype != torch.int32
-        or not md.page_table.is_contiguous()
-        or md.page_table.shape[0] < rows
-    ):
-        return "page_table_layout"
-    if req_to_token.dtype != torch.int32 or not req_to_token.is_contiguous():
-        return "req_to_token_layout"
-    out = inputs.out_page_indices
-    if (
-        out.dtype != torch.int32
-        or out.shape[1] != kernels.INDEX_TOPK
-        or not out.is_contiguous()
-    ):
-        return "output_layout"
-    return kernels.unsupported_operands(mode, table, md.page_table)
+    # The source merges 4 index-K pages per step; full reads one entry at a time.
+    if mode == "source" and width % 4:
+        return "page_table_width"
+    return None
 
 
-def _take(
+def _takes(
     inputs: DecodeInputs,
     *,
     mode: str,
     rows_per_request: Optional[int],
-    pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
-) -> Optional[torch.Tensor]:
-    """The layer's index-K table if the kernels take this call, else None."""
+) -> bool:
+    """Whether the kernels take this call, decided without the index-K pool: a lookup can wait for the
+    layer's transfer, and the generic path does its own."""
     if rows_per_request is None:
-        return None
-    table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
+        return False
     reason = _unsupported_reason(
         inputs,
         mode=mode,
         rows_per_request=rows_per_request,
-        table=table,
         req_to_token=req_to_token,
     )
-    if reason is None:
-        return table
-    if reason not in _STEP_REASONS:
+    if reason is not None and reason not in _STEP_REASONS:
         _log_once(
             logging.WARNING,
             f"DeepSeek-V4.1 SM90 verify indexer kernels: {mode} layers keep the "
             f"generic path on this rank ({reason})",
         )
-    return None
+    return reason is None
 
 
 def _operands(
-    inputs: DecodeInputs, table: torch.Tensor, req_to_token: torch.Tensor
+    inputs: DecodeInputs, pool: DeepSeekV4TokenToKVPool, req_to_token: torch.Tensor
 ) -> dict:
     ix, rows, pos = inputs.indexer, inputs.req_rows.shape[0], inputs.positions
     return dict(
@@ -241,7 +215,7 @@ def _operands(
         req=inputs.req_rows.to(torch.int64),
         pos=pos.to(torch.int64),
         req_to_token=req_to_token,
-        table=table,
+        table=pool.get_index_k_with_scale_buffer(inputs.layer_id),
         page_table=inputs.paged_metadata.page_table[:rows],
         out=inputs.out_page_indices[:rows],
         rows_per_request=inputs.paged_metadata.rows_per_request,
@@ -256,16 +230,14 @@ def full(
     req_to_token: torch.Tensor,
 ) -> bool:
     """Full top-k of a ratio-2 layer. False: the caller runs the generic path."""
-    table = _take(
+    if not _takes(
         inputs,
         mode="full",
         rows_per_request=rows_per_request,
-        pool=pool,
         req_to_token=req_to_token,
-    )
-    if table is None:
+    ):
         return False
-    kernels.dsv41_indexer_decode_full(**_operands(inputs, table, req_to_token))
+    kernels.dsv41_indexer_decode_full(**_operands(inputs, pool, req_to_token))
     return True
 
 
@@ -277,17 +249,15 @@ def source(
     req_to_token: torch.Tensor,
 ) -> Optional[Published]:
     """Top-k and candidates of a ratio-1 source layer. None: the caller runs the generic path."""
-    table = _take(
+    if not _takes(
         inputs,
         mode="source",
         rows_per_request=rows_per_request,
-        pool=pool,
         req_to_token=req_to_token,
-    )
-    if table is None:
+    ):
         return None
     candidates = kernels.dsv41_indexer_decode_source(
-        **_operands(inputs, table, req_to_token)
+        **_operands(inputs, pool, req_to_token)
     )
     return Published(candidates=candidates, rows=inputs.req_rows.shape[0])
 
@@ -296,26 +266,16 @@ def consume(
     inputs: DecodeInputs,
     published: Published,
     *,
-    rows_per_request: Optional[int],
     pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
 ) -> None:
     """A ratio-1 consumer layer whose source took the kernels: there is no generic path to fall back to."""
-    table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
-    reason = _unsupported_reason(
-        inputs,
-        mode="consume",
-        rows_per_request=rows_per_request,
-        table=table,
-        req_to_token=req_to_token,
-    )
-    if reason is None and published.rows != inputs.req_rows.shape[0]:
-        reason = f"the source published {published.rows} rows"
-    if reason is not None:
+    rows = inputs.req_rows.shape[0]
+    if inputs.compress_ratio != 1 or rows != published.rows:
         raise RuntimeError(
-            f"layer {inputs.layer_id} cannot consume the SM90 verify candidates "
-            f"of its source: {reason}"
+            f"layer {inputs.layer_id} (ratio {inputs.compress_ratio}, {rows} rows) cannot "
+            f"consume the {published.rows} rows its ratio-1 source published"
         )
     kernels.dsv41_indexer_decode_consume(
-        published=published.candidates, **_operands(inputs, table, req_to_token)
+        published=published.candidates, **_operands(inputs, pool, req_to_token)
     )
