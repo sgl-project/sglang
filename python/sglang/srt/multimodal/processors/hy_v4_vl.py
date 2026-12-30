@@ -2,6 +2,7 @@ import asyncio
 import re
 from typing import List, Optional, Union
 
+import numpy as np
 import torch
 from transformers.video_utils import VideoMetadata
 
@@ -17,6 +18,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VLForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -39,36 +41,36 @@ def get_hy_v4_vl_mrope_positions(
     video_grid_thw: List[List[int]],
     hf_config: Union[HYV4VLConfig, HYV4FlashConfig],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    tokens = torch.tensor(input_ids, dtype=torch.long)
-    positions = torch.arange(len(input_ids)).repeat(3, 1)
     if not input_ids or not (image_grid_thw or video_grid_thw):
+        positions = torch.arange(len(input_ids)).repeat(3, 1)
         return positions, torch.zeros((1, 1), dtype=torch.long)
+    tokens = np.asarray(input_ids, dtype=np.int64)
+    spans, grids = [], []
     vision = hf_config.vision_config
     extra = int(bool(vision.cat_extra_token))
     pad_ids = (hf_config.image_token_id, hf_config.video_token_id)
-    starts = torch.where(tokens == hf_config.image_start_token_id)[0].tolist()
-    ends = torch.where(tokens == hf_config.image_end_token_id)[0].tolist()
+    starts = np.flatnonzero(tokens == hf_config.image_start_token_id).tolist()
+    ends = np.flatnonzero(tokens == hf_config.image_end_token_id).tolist()
     if len(starts) != len(ends):
         raise ValueError("HYV4 image/frame start and end tokens must be paired")
-    start_pos = start_index = mm_index = scan = covered = 0
+    mm_index = scan = covered = 0
     image_index = video_index = -1
+    video_markers = np.flatnonzero(
+        (tokens == hf_config.video_start_token_id)
+        | (tokens == hf_config.video_end_token_id)
+    ).tolist()
     inside_video = False
     while mm_index < len(starts):
         marker = starts[mm_index]
-        pos = marker + 1 + extra
-        while scan < marker:
-            if input_ids[scan] == hf_config.video_start_token_id:
-                inside_video = True
-            elif input_ids[scan] == hf_config.video_end_token_id:
-                inside_video = False
+        while scan < len(video_markers) and video_markers[scan] < marker:
+            inside_video = (
+                input_ids[video_markers[scan]] == hf_config.video_start_token_id
+            )
             scan += 1
         is_video = inside_video or (
             image_index + 1 >= len(image_grid_thw)
             and video_index + 1 < len(video_grid_thw)
         )
-        if start_pos < pos:
-            positions[:, start_pos:pos] = torch.arange(pos - start_pos) + start_index
-            start_index += pos - start_pos
         if is_video:
             video_index += 1
             if video_index >= len(video_grid_thw):
@@ -90,38 +92,32 @@ def get_hy_v4_vl_mrope_positions(
             begin = starts[mm_index + frame] + 1 + extra
             end = begin + count
             pad_id = pad_ids[int(is_video)]
-            if end + extra != ends[mm_index + frame] or not torch.all(
+            if end + extra != ends[mm_index + frame] or not np.all(
                 tokens[begin - extra : end + extra] == pad_id
             ):
                 raise ValueError(
                     "HYV4 visual placeholders do not match frame boundaries and grid"
                 )
             covered += count + 2 * extra
-            positions[0, begin:end] = start_index
-            positions[1, begin:end] = (
-                torch.arange(rows).repeat_interleave(cols) + start_index
-            )
-            positions[2, begin:end] = torch.arange(cols).repeat(rows) + start_index
-            start_index += max(rows, cols)
-            if is_video and frame + 1 < frames:
-                bridge_start = end
-                bridge_end = starts[mm_index + frame + 1] + 1 + extra
-                positions[:, bridge_start:bridge_end] = (
-                    torch.arange(bridge_end - bridge_start) + start_index
-                )
-                start_index += bridge_end - bridge_start
-        start_pos = end
+            # Each frame resets its time axis. The shared helper treats
+            # frame separators and extra tokens as ordinary text positions.
+            spans.append((begin, end))
+            grids.append([1, rows, cols])
         mm_index += frames
-    if start_pos < len(input_ids):
-        positions[:, start_pos:] = (
-            torch.arange(len(input_ids) - start_pos) + start_index
-        )
     if image_index + 1 != len(image_grid_thw) or video_index + 1 != len(video_grid_thw):
         raise ValueError("Unused HYV4 media grids after position construction")
-    if int(torch.isin(tokens, torch.tensor(pad_ids)).sum()) != covered:
+    count = np.count_nonzero((tokens == pad_ids[0]) | (tokens == pad_ids[1]))
+    if count != covered:
         raise ValueError("HYV4 visual placeholders lie outside image/frame boundaries")
-    delta = int(positions.max()) + 1 - len(input_ids)
-    return positions, torch.tensor([[delta]], dtype=torch.long)
+    result = get_image_mrope_positions(
+        len(input_ids), spans, grids, 1, torch.long, torch.device("cpu")
+    )
+    if result is None:
+        raise ValueError(
+            "HYV4 visual placeholders do not match frame boundaries and grid"
+        )
+    positions, delta = result
+    return positions.squeeze(1), delta
 
 
 def _collect_grids(
