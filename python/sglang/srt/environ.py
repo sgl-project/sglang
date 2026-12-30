@@ -2497,6 +2497,8 @@ class Envs:
     SGLANG_HIP_DSV4_O_PROJ_GEMM = EnvBool(False)
 
     # cache, GEMM, and distributed
+    SGLANG_OPT_DSV41_HOPPER_SPARSE = EnvBool(False)
+    SGLANG_OPT_DSV41_HOPPER_LAST_CTA = EnvBool(False)
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
     # CUDA: fuse inverse RoPE into the UE8M0 FP8 wo_a activation quantization.
     # Off by default; requires the FP8 wo_a path.
