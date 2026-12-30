@@ -103,7 +103,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
     _shard_row_align,
     draft_folds_static_commit,
-    dspark_verify_target_probs,
+    seeded_target_probs_buffer,
     target_model_type,
 )
 from sglang.srt.speculative.dspark_components.dspark_vp_shard import (
@@ -1673,6 +1673,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if folded_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
             assert not facts.edits_logits
+        seeded_target_probs = seeded_target_probs_buffer(target_logits, sampling_info)
         accept = self._verify_executor.accept_and_finalize(
             folded_accept=folded_accept,
             bs=bs,
@@ -1688,6 +1689,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             target_sharded=logits_output.vocab_slice is not None,
             vp_stacked_target=use_vp_sharded,
             target_on_shard=target_on_shard,
+            target_probs_out=seeded_target_probs,
         )
         accept = verify.commit(accept, logits_output=logits_output)
         if target_on_shard:
@@ -1720,7 +1722,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_token_num=self.verify_num_draft_tokens,
             bs=bs,
             greedy_mask=draft_block.greedy_mask,
-            build_target_probs=dspark_verify_target_probs,
+            target_probs=seeded_target_probs,
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(

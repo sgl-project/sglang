@@ -320,6 +320,7 @@ class TargetVerifyExecutor:
         target_sharded: bool = False,
         vp_stacked_target: bool = False,
         target_on_shard: bool = False,
+        target_probs_out: Optional[torch.Tensor] = None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -355,6 +356,7 @@ class TargetVerifyExecutor:
             target_shard_align=(
                 self.shard_verify.row_align if target_on_shard else None
             ),
+            target_probs_out=target_probs_out,
         )
         # When target_sharded=True, accept_sampling_sharded already drew the
         # simulated bonus across all vocab shards.
@@ -1569,9 +1571,20 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
     return draft_probs
 
 
-def _seeded_draw_group(vocab: int) -> int:
-    """Rows per group; bounds scratch at 4M entries (32 MiB per fp64 buffer)."""
-    return max(1, (4 * 1024 * 1024) // vocab)
+def seeded_target_probs_buffer(
+    target_logits: Optional[torch.Tensor], sampling_info
+) -> Optional[torch.Tensor]:
+    """What ``accept_draft_tokens`` fills with the distribution its seeded draw used,
+    when the batch captures it. The renorm kernels cannot rebuild that one: they cut
+    tied tokens in another order."""
+    facts = sampling_info.facts
+    if (
+        sampling_info.sampling_mask_batch_indices is None
+        or facts.all_greedy
+        or not (_is_cuda and facts.seeded and facts.truncates)
+    ):
+        return None
+    return torch.zeros_like(target_logits, dtype=torch.float32)
 
 
 def _seeded_target_predictions(
@@ -1579,18 +1592,19 @@ def _seeded_target_predictions(
     sampling_info,
     prefix_lens: torch.Tensor,
     width: int,
+    target_probs_out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Draw from the ordinary target at each absolute decode position."""
     from sglang.srt.layers.sampler import (
         multinomial_with_seed,
         sampling_from_probs_torch,
         top_k_top_p_min_p_filter_sorted_probs_torch,
-        top_k_top_p_min_p_sampling_from_probs_torch,
     )
 
     vocab = target_logits.shape[-1]
     target_logits = target_logits.view(-1, vocab)
-    group = _seeded_draw_group(vocab)
+    # Bound scratch at 4M entries per group (32 MiB per fp64 buffer).
+    group = max(1, (4 * 1024 * 1024) // vocab)
     slots = torch.arange(width, dtype=prefix_lens.dtype, device=prefix_lens.device)
     positions = (prefix_lens[:, None] + slots).flatten()
     seeds = sampling_info.sampling_seeds.repeat_interleave(width)
@@ -1607,16 +1621,6 @@ def _seeded_target_predictions(
         probs = torch.softmax(target_logits[span] / temperatures[span], dim=-1)
         if not facts.truncates:
             tokens = sampling_from_probs_torch(probs, seeds[span], positions[span])
-        elif facts.max_top_k is None:
-            tokens = top_k_top_p_min_p_sampling_from_probs_torch(
-                probs,
-                top_ks[span],
-                top_ps[span],
-                min_ps[span],
-                facts.need_min_p,
-                seeds[span],
-                positions[span],
-            )
         else:
             # Preserve full-vocabulary tie order and cumulative ranks. Only
             # the seeded noise after masking can ignore the zero-weight tail.
@@ -1626,61 +1630,21 @@ def _seeded_target_predictions(
             )
             # A tiny first draw can leave the shared compiled sampler with
             # a small reduction tile for later full-vocabulary draws.
-            support = weights[:, : max(facts.max_top_k, 4096)].to(torch.float64)
+            support_width = max(facts.max_top_k or vocab, 4096)
+            support = weights[:, :support_width].to(torch.float64)
             selected = multinomial_with_seed(
                 support.log_(), seeds[span], positions[span]
             )
             tokens = indices.gather(1, selected).view(-1).to(torch.int32)
+            if target_probs_out is not None:
+                kept = slice(facts.max_top_k)
+                target_probs_out[span].scatter_(
+                    1,
+                    indices[:, kept],
+                    weights[:, kept] / weights.sum(dim=-1, keepdim=True),
+                )
         draws.append(tokens)
     return torch.cat(draws).view(-1, width)
-
-
-def dspark_verify_target_probs(
-    *,
-    next_token_logits: torch.Tensor,
-    sampling_info,
-    draft_token_num: int,
-    bs: int,
-    **kwargs,
-) -> torch.Tensor:
-    """The distribution ``accept_draft_tokens`` verified against. The seeded draw
-    cuts tied tokens in sorted order, unlike the renorm kernels."""
-    facts = sampling_info.facts
-    if not (_is_cuda and facts.seeded and facts.truncates):
-        return build_speculative_verify_target_probs(
-            next_token_logits=next_token_logits,
-            sampling_info=sampling_info,
-            draft_token_num=draft_token_num,
-            bs=bs,
-            **kwargs,
-        )
-    from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torch
-
-    temperatures, top_ks, top_ps, min_ps = (
-        values.repeat_interleave(draft_token_num, dim=0)
-        for values in (
-            sampling_info.temperatures,
-            sampling_info.top_ks,
-            sampling_info.top_ps,
-            sampling_info.min_ps,
-        )
-    )
-    target_probs = torch.empty_like(next_token_logits)
-    group = _seeded_draw_group(next_token_logits.shape[-1])
-    for start in range(0, next_token_logits.shape[0], group):
-        span = slice(start, start + group)
-        probs = torch.softmax(next_token_logits[span] / temperatures[span], dim=-1)
-        weights, indices = probs.sort(dim=-1, descending=True)
-        top_k_top_p_min_p_filter_sorted_probs_torch(
-            weights,
-            top_ks[span],
-            top_ps[span],
-            min_ps[span],
-            facts.need_min_p,
-        )
-        weights /= weights.sum(dim=-1, keepdim=True)
-        target_probs[span].scatter_(1, indices, weights)
-    return target_probs.view(bs, draft_token_num, -1)
 
 
 def accept_draft_tokens(
@@ -1701,10 +1665,12 @@ def accept_draft_tokens(
     simulated_num_correct_drafts: Optional[torch.Tensor] = None,
     split_group=None,
     target_shard_align: Optional[int] = None,
+    target_probs_out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """target_shard_align: None, target_logits hold the whole vocab; else they are this rank's vocab shard
     (column 0 = draft_block.vocab_shard.start), which only the sharded sampling accept reads, with this row
-    alignment hint (dspark_sharded_accept._target_row)."""
+    alignment hint (dspark_sharded_accept._target_row).
+    target_probs_out: from seeded_target_probs_buffer."""
     if target_shard_align is not None:
         assert not sampling_info.facts.any_greedy and _accepts_on_shards(
             draft_block, sampling_info.facts, block_verification
@@ -1728,7 +1694,11 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             target_predict=_seeded_target_predictions(
-                target_logits, sampling_info, prefix_lens, verify_num_draft_tokens
+                target_logits,
+                sampling_info,
+                prefix_lens,
+                verify_num_draft_tokens,
+                target_probs_out,
             ),
         )
     elif _accepts_on_shards(draft_block, sampling_info.facts, block_verification):

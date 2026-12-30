@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
@@ -83,17 +83,19 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         draft_token_num: int,
         bs: int,
         greedy_mask: torch.Tensor | None = None,
-        build_target_probs: Callable[
-            ..., torch.Tensor
-        ] = build_speculative_verify_target_probs,
+        target_probs: torch.Tensor | None = None,
     ) -> SpeculativeSamplingMaskCapture | None:
-        """Rebuild the captured rows' verified target policy after acceptance;
-        returns None when no request in the batch captures sampling output."""
+        """The captured rows' verified target policy, rebuilt after acceptance unless
+        ``target_probs`` holds it for every row; returns None when no request in the
+        batch captures sampling output."""
         batch_indices = sampling_info.sampling_mask_batch_indices
         if batch_indices is None:
             return None
-        target_probs = None
-        if not sampling_info.facts.all_greedy:
+        if target_probs is not None:
+            target_probs = target_probs.unflatten(0, (bs, draft_token_num))
+            if batch_indices.numel() < bs:
+                target_probs = target_probs.index_select(0, batch_indices)
+        elif not sampling_info.facts.all_greedy:
             if batch_indices.numel() < bs:
                 next_token_logits = (
                     next_token_logits.unflatten(0, (bs, draft_token_num))
@@ -109,7 +111,7 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
                         for name in ("temperatures", "top_ks", "top_ps", "min_ps")
                     },
                 )
-            target_probs = build_target_probs(
+            target_probs = build_speculative_verify_target_probs(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
                 draft_token_num=draft_token_num,

@@ -28,7 +28,7 @@ from sglang.srt.speculative.dflash_utils import (
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     _seeded_target_predictions,
-    dspark_verify_target_probs,
+    seeded_target_probs_buffer,
 )
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.utils import is_cuda
@@ -327,9 +327,8 @@ def test_dspark_capture_describes_the_top_p_accept():
         torch.testing.assert_close(output.selected_logprobs, drawn[..., token].log())
 
 
-@pytest.mark.parametrize("seeded", [False, True])
 @pytest.mark.parametrize("device", _DEVICES)
-def test_capture_rebuilds_only_the_captured_rows(device, seeded):
+def test_capture_rebuilds_only_the_captured_rows(device):
     top_ks, top_ps = [5, 2049, 20, 64], [1.0, 0.9, 1.0, 0.7]
     bs, vocab = len(top_ks), 32000
     need_top_p = device != "cpu"
@@ -339,14 +338,11 @@ def test_capture_rebuilds_only_the_captured_rows(device, seeded):
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device=device),
         top_ps=torch.tensor(top_ps if need_top_p else [1.0] * bs, device=device),
         min_ps=torch.zeros(bs, device=device),
-        sampling_seeds=torch.arange(bs, device=device) if seeded else None,
         sampling_mask_top_ks=[0] * bs,
         facts=SamplingFacts(
             need_top_k=True,
             need_top_p=need_top_p,
             top_p_one_skips_renorm=need_top_p,
-            max_top_k=max(top_ks),
-            seeded=seeded,
         ),
     )
     logits = _random_logits(device, bs * _DRAFT_TOKEN_NUM, vocab, seed=59)
@@ -362,7 +358,6 @@ def test_capture_rebuilds_only_the_captured_rows(device, seeded):
             ),
             draft_token_num=_DRAFT_TOKEN_NUM,
             bs=bs,
-            build_target_probs=dspark_verify_target_probs,
         ).target_probs
 
     rows = [1, 3]
@@ -382,7 +377,7 @@ def test_dspark_accept_and_capture_keep_the_tail_of_a_top_p_one_row():
         sampling_seeds=None,
     )
     drawn = _dspark_accept_target_probs(logits, info, bs=bs, width=width)
-    captured = dspark_verify_target_probs(
+    captured = build_speculative_verify_target_probs(
         next_token_logits=logits, sampling_info=info, draft_token_num=width, bs=bs
     )
     for probs in (drawn, captured):
@@ -393,7 +388,8 @@ def test_dspark_accept_and_capture_keep_the_tail_of_a_top_p_one_row():
 
 @pytest.mark.skipif(not is_cuda(), reason="the seeded accept is CUDA only")
 @pytest.mark.parametrize("top_k, top_p, kept", [(TOP_K_ALL, 0.3, 1), (2, 1.0, 2)])
-def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept):
+@pytest.mark.parametrize("captured", [[5], list(range(64))])
+def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept, captured):
     """Three tokens tie for the largest logit and the filter keeps ``kept`` of them."""
     bs, width, vocab = 64, 3, 32000
     logits = torch.zeros((bs * width, vocab), device="cuda")
@@ -410,12 +406,13 @@ def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept):
             seeded=True,
         ),
         sampling_seeds=torch.arange(bs, device="cuda"),
-        sampling_mask_batch_indices=torch.arange(bs, device="cuda"),
+        sampling_mask_batch_indices=torch.tensor(captured, device="cuda"),
         sampling_support_logprobs_capture_indices=None,
         sampling_mask_top_ks=[0] * bs,
     )
+    target_probs = seeded_target_probs_buffer(logits, info)
     drawn = _seeded_target_predictions(
-        logits, info, torch.arange(bs, device="cuda"), width
+        logits, info, torch.arange(bs, device="cuda"), width, target_probs
     )
     output = SpeculativeSamplingMaskCapture.from_logits(
         info,
@@ -423,37 +420,13 @@ def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept):
         draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
         draft_token_num=width,
         bs=bs,
-        build_target_probs=dspark_verify_target_probs,
+        target_probs=target_probs,
     ).build_output(
         accept_tokens=drawn.long(),
         accept_lens=torch.full((bs,), width, device="cuda"),
     )
-    want = torch.full((bs, width), -math.log(kept), device="cuda")
+    want = torch.full((len(captured), width), -math.log(kept), device="cuda")
     torch.testing.assert_close(output.selected_logprobs, want, rtol=0, atol=1e-5)
-
-
-@pytest.mark.skipif(not is_cuda(), reason="the seeded accept is CUDA only")
-def test_dspark_capture_keeps_the_tail_of_an_unfiltered_seeded_draw():
-    """In some rows the first two probabilities round to a sum above 1, yet the draw
-    can still return the third token."""
-    bs, width, vocab = 1024, 4, 3
-    logits = torch.zeros((bs * width, vocab), device="cuda")
-    logits[:, 1] = -torch.linspace(1, 5, bs * width, device="cuda")
-    logits[:, 2] = -19
-    info = SimpleNamespace(
-        temperatures=torch.ones((bs, 1), device="cuda"),
-        top_ks=torch.full((bs,), TOP_K_ALL, dtype=torch.int32, device="cuda"),
-        top_ps=torch.ones(bs, device="cuda"),
-        min_ps=torch.zeros(bs, device="cuda"),
-        facts=SamplingFacts(seeded=True),
-    )
-    probs = dspark_verify_target_probs(
-        next_token_logits=logits, sampling_info=info, draft_token_num=width, bs=bs
-    )
-    want = torch.softmax(logits, dim=-1).view(bs, width, vocab)
-    assert (want.cumsum(dim=-1)[..., 1] > 1).any()
-    assert torch.all(probs[..., 2] > 0)
-    torch.testing.assert_close(probs, want)
 
 
 if __name__ == "__main__":
