@@ -1,0 +1,29 @@
+[package]
+name = "sglang-renderer"
+description = "Standalone CPU-only Rust chat prompt renderer and tokenizer service for SGLang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "sglang_renderer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sglang-renderer"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["json", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sglang-processor = { path = "../sglang-processor", default-features = false, features = ["render", "tokenizer", "openai"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }

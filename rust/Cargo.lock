@@ -4653,6 +4653,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sglang-renderer"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "serde",
+ "serde_json",
+ "sglang-processor",
+ "thiserror 2.0.19",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "sglang-server"
 version = "0.1.0"
 dependencies = [
