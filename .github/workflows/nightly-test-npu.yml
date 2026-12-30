@@ -113,7 +113,7 @@ jobs:
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           # Reject unknown job ids so a typo cannot skip every job while the gate
           # still reports success.
-          NIGHTLY_JOBS="nightly-test-1-npu-a3 nightly-test-2-npu-a3 nightly-test-4-npu-a3 nightly-test-8-npu-a3 nightly-test-16-npu-a3 nightly-perf-test-2-npu-a3 nightly-perf-test-4-npu-a3 nightly-perf-test-16-npu-a3 nightly-acc-test-2-npu-a3 nightly-acc-test-16-npu-a3 nightly-acc-test-4-npu-a5 nightly-poc-multi-node-tests nightly-poc-multi-node-specified-tests nightly-poc-multi-node-accuracy-odd-day nightly-poc-multi-node-accuracy-even-day"
+          NIGHTLY_JOBS="nightly-test-1-npu-a3 nightly-test-2-npu-a3 nightly-test-4-npu-a3 nightly-test-8-npu-a3 nightly-test-16-npu-a3 nightly-perf-test-2-npu-a3 nightly-perf-test-4-npu-a3 nightly-perf-test-16-npu-a3 nightly-acc-test-2-npu-a3 nightly-acc-test-16-npu-a3 nightly-acc-test-4-npu-a5 nightly-poc-multi-node-tests nightly-poc-multi-node-specified-tests nightly-poc-multi-node-accuracy-odd-day nightly-poc-multi-node-accuracy-even-day nightly-poc-multi-node-mix-tests"
           if [ -n "${JOB_FILTER}" ] && [ "${JOB_FILTER}" != "all" ]; then
             IFS=',' read -ra FILTER_IDS <<< "${JOB_FILTER}"
             for job_id in "${FILTER_IDS[@]}"; do
@@ -552,9 +552,8 @@ jobs:
   # runs the odd-day entries, even day the even-day entries), which halves the
   # nightly wall clock the two groups used to add up to. Entries of the selected
   # parity run one at a time behind the shared 4-node pool used by
-  # nightly-poc-multi-node-tests, so only one PD deployment occupies the pool at
-  # a time. The Kimi-K3 32P multi-node mix suites are temporarily disabled; see
-  # git history for the removed nightly-poc-multi-node-mix-tests job.
+  # nightly-poc-multi-node-tests, and nightly-poc-multi-node-mix-tests waits for
+  # both parity jobs, so only one PD deployment occupies the pool at a time.
   nightly-poc-multi-node-accuracy-odd-day:
     name: multi-node-poc-accuracy-odd-day
     # TEMP: disabled in the temporary PR rerun pipeline; restore the parity gate below.
@@ -646,6 +645,50 @@ jobs:
       accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
+  nightly-poc-multi-node-mix-tests:
+    name: multi-node-mix-poc
+    # TEMP: disabled in the temporary PR rerun pipeline; restore the job_filter gate below.
+    # if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-mix-tests,')) }}
+    if: false
+    needs: [set-image-config, nightly-perf-test-2-npu-a3, nightly-perf-test-4-npu-a3, nightly-perf-test-16-npu-a3, nightly-acc-test-2-npu-a3, nightly-acc-test-16-npu-a3, nightly-poc-multi-node-tests, nightly-poc-multi-node-accuracy-odd-day, nightly-poc-multi-node-accuracy-even-day]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        test_config:
+          # glm_5_3 accuracy tests
+          # - name: glm_5_3_w8a8_16p_gpqa
+          #   node_size: 2
+          #   test_case: test/registered/npu/accuracy/glm5_3/test_npu_glm_5_3_w8a8_16p_gpqa.py
+          #   test_type: 'accuracy'
+          # kimi_k3 accuracy tests
+          - name: kimi_k3_w4a8_32p_gpqa
+            node_size: 4
+            test_case: test/registered/npu/accuracy/kimi_k3/test_npu_kimi_k3_w4a8_32p_gpqa.py
+            test_type: 'accuracy'
+          - name: kimi_k3_w4a8_32p_mix_in128k_out1_prefill
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1_prefill.py
+            test_type: 'perf'
+          - name: kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix
+            node_size: 4
+            test_case: test/registered/npu/performance/kimi_k3/test_npu_kimi_k3_w4a8_32p_mix_in128k_out1k_decode_prefix.py
+            test_type: 'perf'
+    uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || false }}
+      runner: linux-amd64-cpu-4
+      test_type: ${{ matrix.test_config.test_type || 'perf' }}
+      test_config_name: ${{ matrix.test_config.name }}
+      node_size: ${{ matrix.test_config.node_size }}
+      test_case: ${{ matrix.test_config.test_case }}
+      image: ${{ needs.set-image-config.outputs.image_a3 }}
+      prefill_decode_deployment: 'mix'
+      transformers_version: ''
+      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
+      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
+
   check-all-jobs:
     if: ${{ !cancelled() }}
     needs:
@@ -666,6 +709,7 @@ jobs:
       - nightly-poc-multi-node-specified-tests
       - nightly-poc-multi-node-accuracy-odd-day
       - nightly-poc-multi-node-accuracy-even-day
+      - nightly-poc-multi-node-mix-tests
     runs-on: ubuntu-latest
     steps:
       - name: Generate results table
@@ -684,6 +728,7 @@ jobs:
           fi
 
           multi_result="${{ needs.nightly-poc-multi-node-tests.result }}"
+          mix_result="${{ needs.nightly-poc-multi-node-mix-tests.result }}"
           # The specified multi-node accuracy cases run in one serialized matrix job,
           # and exactly one of the two date-gated accuracy jobs runs; the other is skipped.
           accuracy_result="success"
@@ -747,10 +792,11 @@ jobs:
           done
           echo "| multi-node-poc | $(group_icon ${multi_result}) ${multi_result} |" >> $GITHUB_STEP_SUMMARY
           echo "| multi-node-poc-accuracy | $(group_icon ${accuracy_result}) ${accuracy_result} |" >> $GITHUB_STEP_SUMMARY
+          echo "| multi-node-mix-poc | $(group_icon ${mix_result}) ${mix_result} |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
           FAIL=0
-          for r in "${single_result}" "${multi_result}" "${accuracy_result}"; do
+          for r in "${single_result}" "${multi_result}" "${accuracy_result}" "${mix_result}"; do
             if [ "${r}" != "success" ] && [ "${r}" != "skipped" ]; then FAIL=1; fi
           done
           exit $FAIL
