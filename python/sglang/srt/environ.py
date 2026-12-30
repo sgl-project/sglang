@@ -213,6 +213,17 @@ class EnvInt(EnvField):
             raise ValueError(f'"{value}" is not a valid integer value')
 
 
+class EnvPositiveIntOrNone(EnvField):
+    """Parse a positive integer, returning None on invalid or non-positive values."""
+
+    def parse(self, value: str) -> Optional[int]:
+        try:
+            parsed = int(value)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+
+
 class _DeprecatedEnvFallback:
     """Mixin for EnvField subclasses: if the canonical env var is not set,
     check *deprecated_name* and emit a FutureWarning before reading it.
@@ -1019,8 +1030,8 @@ class Envs:
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
     # CTA quota of the AOT HiCache KV transfer kernels (sgl_kernel.kvcacheio);
-    # None or <= 0 keeps the stock quota.
-    SGLANG_HICACHE_BLOCK_QUOTA = EnvInt(None)
+    # invalid or non-positive values fall back to the stock quota.
+    SGLANG_HICACHE_BLOCK_QUOTA = EnvPositiveIntOrNone(None)
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)

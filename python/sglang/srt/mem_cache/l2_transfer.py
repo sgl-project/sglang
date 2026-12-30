@@ -80,15 +80,6 @@ def controller_virtual_ids(
     return ids // dcp_size if dcp_size > 1 else ids
 
 
-def _aot_block_quota_override() -> int | None:
-    """Read SGLANG_HICACHE_BLOCK_QUOTA, matching sgl_kernel.kvcacheio's fallback."""
-    try:
-        quota = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
-    except ValueError:
-        return None
-    return quota if quota is not None and quota > 0 else None
-
-
 def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) -> int:
     """CTA block quota one L2 transfer stream reserves for ``io_backend``.
 
@@ -107,7 +98,7 @@ def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) ->
 
     arch = current_arch()
     quota = TMA_BLOCK_QUOTA if arch.is_sm_at_least(9) else DEFAULT_BLOCK_QUOTA
-    aot_override = _aot_block_quota_override()
+    aot_override = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
     if aot_override is not None:
         quota = max(quota, aot_override)
     if is_load and arch.cuda is not None:
@@ -181,19 +172,27 @@ def register_l2_transfer_side_stream_sms() -> None:
     except ValueError:
         is_pp = False
 
-    if memory.enable_hierarchical_cache or (
-        has_host_pool_retraction and has_decode_radix_cache
-    ):
-        # Regular HiCache (or an active decode radix tree attached to a
-        # host-pool retraction controller) can overlap both H2D loads and async
-        # D2H write-backs with forward_stream. Host-pool retraction's fenced
-        # last-page D2H waits for forward_stream and the next forward waits for
-        # it (or the host syncs), so it never overlaps MegaMoE and needs no
-        # extra D2H quota.
+    if memory.enable_hierarchical_cache:
+        # Regular HiCache can overlap both H2D loads and D2H write-backs with
+        # forward_stream. Host-pool retraction's fenced last-page D2H waits for
+        # forward_stream and the next forward waits for it (or the host syncs),
+        # so it never overlaps MegaMoE and needs no extra D2H quota.
         reserve_side_stream_sms(
             "l2_transfer",
             l2_transfer_side_stream_sms(
                 io_backend, enable_load=True, enable_backup=True
+            ),
+        )
+    elif has_host_pool_retraction and has_decode_radix_cache:
+        # Explicit decode radix cache + host-pool retraction enables HiCache
+        # write-through on tree_core, while enable_decode_hicache stays False
+        # (no HiCache L2/L3 load_back). Async radix D2H can overlap forwards
+        # regardless of overlap scheduling; only PP can also overlap
+        # move_resumed H2D restores with both D2H and a microbatch forward.
+        reserve_side_stream_sms(
+            "l2_transfer",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=is_pp, enable_backup=True
             ),
         )
     elif has_host_pool_retraction and runs_ahead:

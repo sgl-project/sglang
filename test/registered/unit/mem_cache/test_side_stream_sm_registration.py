@@ -23,6 +23,7 @@ from sglang.srt.runtime_context import (
     side_stream_reserved_sms,
     snapshot_context,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -89,12 +90,14 @@ class TestSideStreamSmRegistration(CustomTestCase):
                     TMA_BLOCK_QUOTA,
                 )
             # Independent AOT block quota override applies to both directions;
-            # non-positive or malformed values fall back to the stock quota,
+            # non-positive or malformed values fall back to the stock quota
+            # during env parsing (including ServerArgs.resolve_once validation),
             # matching sgl_kernel.kvcacheio.
             with envs.SGLANG_HICACHE_BLOCK_QUOTA.override(8):
                 self.assertEqual(l2_transfer_side_stream_sms("kernel"), 16)
             for unset_val in (0, -4, "abc"):
                 with envs.SGLANG_HICACHE_BLOCK_QUOTA.override(unset_val):
+                    ServerArgs(model_path="dummy").resolve_once()
                     self.assertEqual(
                         l2_transfer_side_stream_sms("kernel"), 2 * TMA_BLOCK_QUOTA
                     )
@@ -198,8 +201,10 @@ class TestSideStreamSmRegistration(CustomTestCase):
                     0,
                 ),
                 # Explicit decode radix cache + host-pool retraction enables
-                # HiCache on the tree core even with enable_hierarchical_cache
-                # unset, so async write-through D2H and H2D can overlap forwards.
+                # HiCache write-through on tree_core while enable_decode_hicache
+                # stays False: PP=1 only overlaps async D2H write-through
+                # (even without overlap scheduling); PP>1 also overlaps
+                # move_resumed H2D restores.
                 (
                     {
                         "disaggregation_mode": "decode",
@@ -208,7 +213,16 @@ class TestSideStreamSmRegistration(CustomTestCase):
                         "hicache_io_backend": "kernel",
                         "disable_overlap_schedule": True,
                     },
-                    2 * TMA_BLOCK_QUOTA,
+                    TMA_BLOCK_QUOTA,
+                ),
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_enable_radix_cache": True,
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                    },
+                    TMA_BLOCK_QUOTA,
                 ),
                 # Full HiCache + host-pool retraction still needs only one H2D
                 # + one D2H quota because the fenced last-page D2H never
@@ -308,6 +322,16 @@ class TestSideStreamSmRegistration(CustomTestCase):
                     },
                     {"SGLANG_HICACHE_LOAD_BLOCK_QUOTA": 16},
                     16 + TMA_BLOCK_QUOTA,
+                ),
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_enable_radix_cache": True,
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                    },
+                    {"SGLANG_HICACHE_LOAD_BLOCK_QUOTA": 16},
+                    TMA_BLOCK_QUOTA,
                 ),
                 (
                     {
