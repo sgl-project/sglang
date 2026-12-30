@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Literal,
     Mapping,
     NamedTuple,
     Optional,
@@ -20,6 +21,7 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import torch
 
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
@@ -367,6 +369,19 @@ class DecLockRefResult:
     delta: Optional[int] = None
 
 
+class LoadBackGeneration(msgspec.Struct, eq=False, weakref=True):
+    """One submission, shared by its ACK and any requests waiting on the copy.
+
+    Identity separates consecutive uses of a counter slot. The verdict survives
+    ACK retirement only while a consumer still references this generation.
+    """
+
+    outcome: Optional[Literal["ready", "failed"]] = None
+
+
+LoadBackToken = tuple[int, Optional[LoadBackGeneration]]
+
+
 @dataclasses.dataclass
 class InitLoadBackParams:
     """Unified parameters for init_load_back across different cache types."""
@@ -376,6 +391,7 @@ class InitLoadBackParams:
     mem_quota: Optional[int] = None
     req: Optional[Req] = None
     ignore_threshold: bool = False
+    skip_req_mamba_restore: bool = False
 
 
 class MatchResult(NamedTuple):

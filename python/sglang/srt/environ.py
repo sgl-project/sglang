@@ -954,15 +954,14 @@ class Envs:
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
-    # Decode-side multi-source KV transfer selection policy:
-    # "full_storage" (default, restore full L2/L3 prefix), "direct" (transfer
-    # all missing KV from prefill), "split" (split cached prefix between
-    # storage and prefill), or "auto" (adaptive cost-model selection).
+    # Select direct, full_storage, split (50% by default), or adaptive auto.
     SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY = EnvStr("full_storage")
-    # Fraction [0.0, 1.0] of decode-available L2/L3 prefix tokens to restore
-    # locally from HiCache (remainder is transferred directly from prefill).
+    # Fraction in [0.0, 1.0] of available decode-side HiCache L2/L3 missing
+    # prefix tokens restored locally; the remaining missing pages are fetched
+    # from prefill in a disjoint range.
     SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO = EnvFloat(1.0)
-    # Optional hard cap on decode-side HiCache restore span, in page_size units.
+    # Optional cap (in virtual alignment pages) on the decode-side HiCache
+    # local restore range. Unset means uncapped. Zero disables local restoration.
     SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES = EnvInt(None)
 
     # ===================================================================

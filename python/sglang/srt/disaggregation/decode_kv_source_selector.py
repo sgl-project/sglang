@@ -27,6 +27,9 @@ from typing import Optional
 
 import msgspec
 
+from sglang.srt.disaggregation.decode_kv_ranges import DecodeRestoreLimits
+from sglang.srt.environ import envs
+
 logger = logging.getLogger(__name__)
 
 
@@ -39,9 +42,8 @@ class KVSourcePolicy(str, Enum):
     AUTO = "auto"
 
     @classmethod
-    def parse(cls, raw: Optional[str]) -> KVSourcePolicy:
-        if raw is None:
-            return cls.FULL_STORAGE
+    def configured(cls) -> KVSourcePolicy:
+        raw = envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.get()
         normalized = raw.strip().lower()
         for member in cls:
             if member.value == normalized:
@@ -52,6 +54,14 @@ class KVSourcePolicy(str, Enum):
             raw,
         )
         return cls.FULL_STORAGE
+
+    def restore_ratio(self, ratio: float) -> float:
+        if self is KVSourcePolicy.DIRECT:
+            return 0.0
+        if self is KVSourcePolicy.SPLIT:
+            # With the default (uncapped) ratio use half of the available hit.
+            return ratio if ratio < 1.0 else 0.5
+        return ratio
 
 
 class KVSourceChoice(str, Enum):
@@ -195,17 +205,10 @@ class KVSourceDecision(msgspec.Struct, frozen=True):
     estimated_latency_s: float
     estimated_storage_s: float
     estimated_direct_s: float
-    policy: KVSourcePolicy
 
     @property
     def selected_restore_tokens(self) -> int:
         return self.selected_l2_tokens + self.selected_l3_tokens
-
-
-def _floor_align(value: int, align: int) -> int:
-    if align <= 1 or value <= 0:
-        return max(0, value)
-    return (value // align) * align
 
 
 class DecodeKVSourceSelector:
@@ -387,123 +390,28 @@ class DecodeKVSourceSelector:
 
         return max(storage_s, direct_s), storage_s, direct_s
 
-    @staticmethod
-    def clamp_restore_span(
-        target_total: int,
-        *,
-        l1_prefix_len: int,
-        avail_l2: int,
-        avail_l3: int,
-        max_total: int,
-        page_size: int,
-        align_size: int,
-        prefetch_threshold: int,
-        load_back_threshold: int,
-        l3_allowed: bool,
-        enforce_prefetch_threshold: bool = True,
-    ) -> tuple[int, int]:
-        """Project a desired restore span onto the largest valid ``(s_l2, s_l3)`` <= target.
-
-        Enforces:
-        1. Contiguity: L3 tokens are only selected when all ``avail_l2`` tokens
-           are selected (so ``last_host_node`` stays aligned with ``l1 + s_l2``).
-        2. Absolute endpoint alignment: whenever ``s_l2 + s_l3 > 0``, the
-           absolute ``decode_prefix_len = l1_prefix_len + s_l2 + s_l3`` is
-           divisible by ``align_size``, and ``s_l3`` is divisible by ``page_size``.
-        3. Thresholds: ``s_l3 == 0 or s_l3 >= prefetch_threshold`` (when
-           ``enforce_prefetch_threshold`` is True) and
-           ``(s_l2 + s_l3) == 0 or (s_l2 + s_l3) >= load_back_threshold``.
-        """
-        l1 = max(0, int(l1_prefix_len))
-        eff_align = max(1, int(align_size))
-        eff_page = max(1, int(page_size))
-        capped_target = min(max(0, int(target_total)), max(0, int(max_total)))
-
-        def _best_l2_only(limit_l2: int) -> tuple[int, int]:
-            max_end = l1 + max(0, limit_l2)
-            aligned_end = _floor_align(max_end, eff_align)
-            while aligned_end > l1 and (aligned_end - l1) % eff_page != 0:
-                aligned_end -= eff_align
-            if aligned_end <= l1:
-                return 0, 0
-            s_l2_val = aligned_end - l1
-            if s_l2_val < load_back_threshold:
-                return 0, 0
-            return s_l2_val, 0
-
-        if capped_target <= 0:
-            return 0, 0
-
-        desired_end = _floor_align(l1 + capped_target, eff_align)
-        if desired_end <= l1:
-            return 0, 0
-        s = desired_end - l1
-
-        if s <= avail_l2:
-            return _best_l2_only(min(s, avail_l2))
-
-        if not l3_allowed or avail_l3 <= 0 or avail_l2 % eff_page != 0:
-            return _best_l2_only(min(avail_l2, max_total))
-
-        s_l2 = avail_l2
-        max_l3 = min(s - avail_l2, avail_l3, max_total - avail_l2)
-        cand_end = _floor_align(l1 + s_l2 + max(0, max_l3), eff_align)
-        s_l3 = cand_end - (l1 + s_l2)
-        while s_l3 > 0 and s_l3 % eff_page != 0:
-            cand_end -= eff_align
-            s_l3 = cand_end - (l1 + s_l2)
-
-        if s_l3 <= 0 or (enforce_prefetch_threshold and s_l3 < prefetch_threshold):
-            return _best_l2_only(min(avail_l2, max_total))
-
-        if s_l2 + s_l3 < load_back_threshold:
-            return 0, 0
-        return s_l2, s_l3
-
     def _analytical_candidates(
         self,
-        *,
-        l1_prefix_len: int,
-        avail_l2: int,
-        avail_l3: int,
+        limits: DecodeRestoreLimits,
         max_total: int,
-        uncached_suffix: int,
-        page_size: int,
-        align_size: int,
-        prefetch_threshold: int,
-        load_back_threshold: int,
+        total_avail: int,
+        suffix: int,
         load: KVSourceLoadState,
-        l3_allowed: bool,
         enable_early_send: bool,
     ) -> list[tuple[int, int]]:
-        """Generate O(1) exact candidate ``(s_l2, s_l3)`` points for ``AUTO``."""
+        """Project the endpoints and both sides of each cost intersection."""
         cfg = self.config
-        l1 = max(0, int(l1_prefix_len))
-        eff_align = max(1, int(align_size))
-        total_avail = avail_l2 + avail_l3
-        suffix = max(0, uncached_suffix)
+        avail_l2 = limits.available_l2
+        raw_totals = {0, max_total, avail_l2}
 
-        raw_totals: set[int] = {0, max_total, min(avail_l2, max_total)}
+        def _add_near_s(value: float) -> None:
+            # split rounds down at the absolute handoff, including a partial L1.
+            raw_totals.add(math.floor(value))
+            raw_totals.add(math.ceil(value) + limits.align_size - 1)
 
-        # Valid spans must be page multiples and end at an aligned absolute
-        # position. Their spacing is the LCM even when L1 shifts the first one.
-        step = math.lcm(page_size, eff_align)
-
-        def _add_near_s(s_float: float) -> None:
-            if not math.isfinite(s_float):
-                return
-            # clamp_restore_span rounds down. Shift the upper target by one
-            # stride minus one to include the first feasible point above s.
-            raw_totals.add(math.floor(s_float))
-            raw_totals.add(math.ceil(s_float) + step - 1)
-
-        # Threshold boundaries
-        if load_back_threshold > 0:
-            _add_near_s(float(load_back_threshold))
-        if l3_allowed and avail_l3 > 0:
-            min_l3_total = avail_l2 + max(1, prefetch_threshold)
-            if min_l3_total <= max_total:
-                _add_near_s(float(min_l3_total))
+        _add_near_s(limits.load_back_threshold)
+        if max_total > avail_l2:
+            _add_near_s(avail_l2 + max(1, limits.prefetch_threshold))
 
         inv_b_direct = 1.0 / self._direct_tok_per_s
         inv_b_l2 = 1.0 / self._l2_tok_per_s
@@ -552,7 +460,7 @@ class DecodeKVSourceSelector:
 
         # Segment 2 (L2 + L3):
         # storage_s = max(l3_s, l2_queue_wait_s) + l2_oh + s * inv_b_l2
-        if l3_allowed and avail_l3 > 0 and max_total > avail_l2:
+        if max_total > avail_l2:
             c_l3_only = (
                 cfg.l2_overhead_s
                 + cfg.l3_overhead_s
@@ -572,229 +480,59 @@ class DecodeKVSourceSelector:
                 if avail_l2 < s_star_l3_flat < max_total:
                     _add_near_s(s_star_l3_flat)
 
-        candidates: set[tuple[int, int]] = {(0, 0)}
-        for target in raw_totals:
-            cand = self.clamp_restore_span(
-                target,
-                l1_prefix_len=l1,
-                avail_l2=avail_l2,
-                avail_l3=avail_l3,
-                max_total=max_total,
-                page_size=page_size,
-                align_size=eff_align,
-                prefetch_threshold=prefetch_threshold,
-                load_back_threshold=load_back_threshold,
-                l3_allowed=l3_allowed,
-                enforce_prefetch_threshold=True,
-            )
-            candidates.add(cand)
-
-        return sorted(candidates, key=lambda pair: pair[0] + pair[1])
+        spans = {limits.split(min(target, max_total)) for target in raw_totals}
+        return sorted(spans, key=sum)
 
     def select(
         self,
         *,
-        l1_prefix_len: int,
-        l2_host_hit_length: int,
-        l3_storage_hit_length: int,
-        fill_len: Optional[int] = None,
-        policy: KVSourcePolicy = KVSourcePolicy.AUTO,
-        restore_ratio: float = 1.0,
-        max_restore_pages: Optional[int] = None,
-        page_size: int = 1,
-        align_size: int = 1,
-        prefetch_threshold: int = 0,
-        load_back_threshold: int = 0,
-        load: Optional[KVSourceLoadState] = None,
+        limits: DecodeRestoreLimits,
+        budget: int,
+        fill_len: int,
+        load: KVSourceLoadState,
         enable_early_send: Optional[bool] = None,
-        enforce_prefetch_threshold: bool = True,
-        record_stats: bool = True,
     ) -> KVSourceDecision:
-        """Select ``(selected_l2, selected_l3)`` restore tokens for a request."""
-        l1 = max(0, int(l1_prefix_len))
-        avail_l2 = max(0, int(l2_host_hit_length))
-        avail_l3 = max(0, int(l3_storage_hit_length))
-        total_avail = avail_l2 + avail_l3
-        eff_page = max(1, int(page_size))
-        eff_align = max(1, int(align_size))
-        load_state = load if load is not None else KVSourceLoadState()
+        """Choose the adaptive target within the admission budget."""
+        missing = max(0, fill_len - limits.l1_prefix_len)
+        total_avail = min(limits.available_l2 + limits.available_l3, missing)
+        uncached_suffix = missing - total_avail
+        if load.l3_rate_limited:
+            budget = min(budget, limits.available_l2)
         early_send = (
             self.config.enable_early_send
             if enable_early_send is None
-            else bool(enable_early_send)
+            else enable_early_send
+        )
+        candidates = self._analytical_candidates(
+            limits, budget, total_avail, uncached_suffix, load, early_send
         )
 
-        if fill_len is None:
-            uncached_suffix = 0
-        else:
-            uncached_suffix = max(0, int(fill_len) - l1 - total_avail)
-
-        if (
-            not isinstance(restore_ratio, (int, float))
-            or isinstance(restore_ratio, bool)
-            or not math.isfinite(restore_ratio)
-        ):
-            logger.warning(
-                "Invalid restore_ratio=%r; defaulting to 1.0.", restore_ratio
-            )
-            ratio = 1.0
-        else:
-            ratio = min(1.0, max(0.0, float(restore_ratio)))
-
-        if total_avail == 0:
-            total_s, storage_s, direct_s = self.estimate_latencies(
-                selected_l2=0,
-                selected_l3=0,
-                total_available=0,
+        def evaluate(span: tuple[int, int]) -> tuple[float, float, float]:
+            return self.estimate_latencies(
+                selected_l2=span[0],
+                selected_l3=span[1],
+                total_available=total_avail,
                 uncached_suffix=uncached_suffix,
-                load=load_state,
+                load=load,
                 enable_early_send=early_send,
             )
-            decision = KVSourceDecision(
-                choice=KVSourceChoice.DIRECT,
-                selected_l2_tokens=0,
-                selected_l3_tokens=0,
-                direct_prefix_tokens=0,
-                uncached_suffix_tokens=uncached_suffix,
-                estimated_latency_s=total_s,
-                estimated_storage_s=storage_s,
-                estimated_direct_s=direct_s,
-                policy=policy,
-            )
-            if record_stats:
-                self._record_decision(decision)
-            return decision
 
-        cap_tokens = total_avail
-        if max_restore_pages is not None:
-            safe_pages = max(0, int(max_restore_pages))
-            cap_tokens = min(cap_tokens, safe_pages * eff_page)
+        # Compare against direct and the largest permitted restore first.
+        best = candidates[0]
+        times = evaluate(best)
+        if len(candidates) > 1:
+            end_times = evaluate(candidates[-1])
+            if end_times[0] < times[0]:
+                best, times = candidates[-1], end_times
+        threshold = times[0] * (1 - self.config.min_split_gain_ratio)
+        for span in candidates[1:-1]:
+            split_times = evaluate(span)
+            if split_times[0] < threshold:
+                best, times = span, split_times
+                threshold = split_times[0]
 
-        l3_allowed = not load_state.l3_rate_limited
-        max_total_cap = min(avail_l2 + (avail_l3 if l3_allowed else 0), cap_tokens)
-        max_l2, max_l3 = self.clamp_restore_span(
-            max_total_cap,
-            l1_prefix_len=l1,
-            avail_l2=avail_l2,
-            avail_l3=avail_l3,
-            max_total=max_total_cap,
-            page_size=eff_page,
-            align_size=eff_align,
-            prefetch_threshold=prefetch_threshold,
-            load_back_threshold=load_back_threshold,
-            l3_allowed=l3_allowed,
-            enforce_prefetch_threshold=enforce_prefetch_threshold,
-        )
-        max_valid_total = max_l2 + max_l3
-
-        if policy == KVSourcePolicy.DIRECT or max_valid_total == 0 or ratio <= 0.0:
-            sel_l2, sel_l3 = 0, 0
-        elif policy == KVSourcePolicy.FULL_STORAGE:
-            target = (
-                int(math.floor(total_avail * ratio)) if ratio < 1.0 else max_valid_total
-            )
-            sel_l2, sel_l3 = self.clamp_restore_span(
-                target,
-                l1_prefix_len=l1,
-                avail_l2=avail_l2,
-                avail_l3=avail_l3,
-                max_total=max_valid_total,
-                page_size=eff_page,
-                align_size=eff_align,
-                prefetch_threshold=prefetch_threshold,
-                load_back_threshold=load_back_threshold,
-                l3_allowed=l3_allowed,
-                enforce_prefetch_threshold=enforce_prefetch_threshold,
-            )
-        elif policy == KVSourcePolicy.SPLIT:
-            eff_ratio = ratio if ratio < 1.0 else 0.5
-            target = int(math.floor(total_avail * eff_ratio))
-            sel_l2, sel_l3 = self.clamp_restore_span(
-                target,
-                l1_prefix_len=l1,
-                avail_l2=avail_l2,
-                avail_l3=avail_l3,
-                max_total=max_valid_total,
-                page_size=eff_page,
-                align_size=eff_align,
-                prefetch_threshold=prefetch_threshold,
-                load_back_threshold=load_back_threshold,
-                l3_allowed=l3_allowed,
-                enforce_prefetch_threshold=True,
-            )
-        else:
-            # AUTO policy: optimize max(T_storage(s), T_direct(M - s))
-            auto_cap = max_valid_total
-            if ratio < 1.0:
-                auto_cap = min(auto_cap, int(math.floor(total_avail * ratio)))
-            candidates = self._analytical_candidates(
-                l1_prefix_len=l1,
-                avail_l2=avail_l2,
-                avail_l3=avail_l3,
-                max_total=auto_cap,
-                uncached_suffix=uncached_suffix,
-                page_size=eff_page,
-                align_size=eff_align,
-                prefetch_threshold=prefetch_threshold,
-                load_back_threshold=load_back_threshold,
-                load=load_state,
-                l3_allowed=l3_allowed,
-                enable_early_send=early_send,
-            )
-            evaluated = [
-                (
-                    cand,
-                    self.estimate_latencies(
-                        selected_l2=cand[0],
-                        selected_l3=cand[1],
-                        total_available=total_avail,
-                        uncached_suffix=uncached_suffix,
-                        load=load_state,
-                        enable_early_send=early_send,
-                    ),
-                )
-                for cand in candidates
-            ]
-            # Endpoints: DIRECT=(0, 0) and max feasible restore span under cap.
-            direct_eval = evaluated[0]
-            max_cand_eval = evaluated[-1]
-            endpoint_evals = [direct_eval]
-            if max_cand_eval[0] != (0, 0):
-                endpoint_evals.append(max_cand_eval)
-            best_endpoint = min(
-                endpoint_evals, key=lambda x: (x[1][0], x[0][0] + x[0][1])
-            )
-
-            max_cand_total = max_cand_eval[0][0] + max_cand_eval[0][1]
-            interior_evals = [
-                item
-                for item in evaluated
-                if 0 < (item[0][0] + item[0][1]) < max_cand_total
-            ]
-            if interior_evals:
-                best_split = min(
-                    interior_evals, key=lambda x: (x[1][0], x[0][0] + x[0][1])
-                )
-                gain_threshold = best_endpoint[1][0] * (
-                    1.0 - self.config.min_split_gain_ratio
-                )
-                if best_split[1][0] < gain_threshold:
-                    chosen = best_split
-                else:
-                    chosen = best_endpoint
-            else:
-                chosen = best_endpoint
-
-            sel_l2, sel_l3 = chosen[0]
-
-        total_s, storage_s, direct_s = self.estimate_latencies(
-            selected_l2=sel_l2,
-            selected_l3=sel_l3,
-            total_available=total_avail,
-            uncached_suffix=uncached_suffix,
-            load=load_state,
-            enable_early_send=early_send,
-        )
+        sel_l2, sel_l3 = best
+        total_s, storage_s, direct_s = times
         sel_total = sel_l2 + sel_l3
         if sel_total == 0:
             choice = KVSourceChoice.DIRECT
@@ -812,10 +550,8 @@ class DecodeKVSourceSelector:
             estimated_latency_s=total_s,
             estimated_storage_s=storage_s,
             estimated_direct_s=direct_s,
-            policy=policy,
         )
-        if record_stats:
-            self._record_decision(decision)
+        self._record_decision(decision)
         return decision
 
     def _record_decision(self, decision: KVSourceDecision) -> None:

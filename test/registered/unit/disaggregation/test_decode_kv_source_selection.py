@@ -1,25 +1,25 @@
-"""Unit tests for adaptive multi-source KV transfer selection on decode."""
+"""Adaptive selection uses the same restore boundaries and completion gates as fixed admission."""
 
 import math
 import tempfile
+import time
 import unittest
-from array import array
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 import torch.distributed as dist
+from test_decode_split_kv_ranges import _RestoreFixture
 
 from sglang.srt.disaggregation.base import KVPoll
-from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
+from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.decode_hicache_mixin import (
-    DecodeHiCachePreallocMixin,
-    DecodeHiCacheTransferMixin,
     DecodePrefixMatch,
-    HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
+from sglang.srt.disaggregation.decode_kv_ranges import DecodeRestoreLimits
 from sglang.srt.disaggregation.decode_kv_source_selector import (
     DecodeKVSourceSelector,
     KVSourceChoice,
@@ -28,98 +28,33 @@ from sglang.srt.disaggregation.decode_kv_source_selector import (
     KVSourcePolicy,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.managers.req import Req
-from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
-from sglang.srt.mem_cache.base_prefix_cache import (
-    CacheRequestHandle,
-    EvictParams,
-    InsertParams,
-    MatchPrefixParams,
-)
-from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import match_kv_cache
-from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.managers.scheduler_components.request_list import move
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.common import match_kv_cache, release_kv_cache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
-from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=25, suite="base-a-test-cpu")
 
 
-class _Event:
-    def __init__(self, done: bool = True):
-        self.done = done
-
-    def query(self) -> bool:
-        return self.done
-
-    def synchronize(self) -> None:
-        assert self.done
-
-
-class _CPUHostPool(TokenToKVPoolAllocator):
-    anchor_entry = SimpleNamespace(
-        host_pool=SimpleNamespace(shared_allocation_domain=None), host_evict_fn=None
+def _choose(
+    selector, *, l2, l3=0, fill_len, prefetch_threshold=0, load=KVSourceLoadState()
+):
+    limits = DecodeRestoreLimits(
+        l1_prefix_len=0,
+        available_l2=l2,
+        available_l3=l3,
+        page_size=64,
+        align_size=64,
+        prefetch_threshold=prefetch_threshold,
+        load_back_threshold=0,
     )
-
-
-class _CPUController:
-    def __init__(self, allocator: TokenToKVPoolAllocator):
-        self.allocator = allocator
-        self.write_policy = "write_through"
-        self.mem_pool_host = _CPUHostPool(
-            size=4096, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
-        )
-        self.layer_done_counter = SimpleNamespace(
-            producer_index=-1,
-            num_counters=3,
-            events=[SimpleNamespace(finish_event=_Event()) for _ in range(3)],
-        )
-        self.load_queue = []
-        self.ack_load_queue = []
-        self.ack_write_queue = []
-        self.rate_limited = False
-
-    def prefetch_rate_limited(self) -> bool:
-        return self.rate_limited
-
-    def write(self, device_indices, node_id, extra_pools, flush=True):
-        self.ack_write_queue.append(HiCacheAck(_Event(), _Event(), [node_id]))
-        return self.mem_pool_host.alloc(len(device_indices))
-
-    def load(self, host_indices, node_id, extra_pools):
-        indices = self.allocator.alloc(len(host_indices))
-        if indices is not None:
-            self.load_queue.append(node_id)
-        return indices
-
-    def start_loading(self) -> int:
-        if not self.load_queue:
-            return -1
-        counter = self.layer_done_counter
-        counter.producer_index = (counter.producer_index + 1) % counter.num_counters
-        event = counter.events[counter.producer_index].finish_event
-        assert event.done
-        event.done = False
-        self.ack_load_queue.append(HiCacheAck(_Event(), event, self.load_queue[:]))
-        self.load_queue.clear()
-        return counter.producer_index
-
-
-class _QueueHarness(DecodeHiCachePreallocMixin, DecodeHiCacheTransferMixin):
-    def __init__(self, cache: UnifiedRadixCache):
-        self.tree_cache = cache
-        self._kv_source_selector = DecodeKVSourceSelector()
-        self.scheduler = SimpleNamespace(enable_decode_hicache=True)
-        self._items = []
-        self.transfer_queue = SimpleNamespace(
-            queue=SimpleNamespace(items=lambda: list(self._items))
-        )
+    return selector.select(
+        limits=limits,
+        budget=limits.budget(fill_len=fill_len, ratio=1.0, max_pages=None),
+        fill_len=fill_len,
+        load=load,
+    )
 
 
 def _tp_sync_worker(rank: int, store: str):
@@ -130,418 +65,83 @@ def _tp_sync_worker(rank: int, store: str):
         world_size=2,
         timeout=timedelta(seconds=30),
     )
+    case = _RestoreFixture()
     try:
-        # Build two ranks with divergent EWMA telemetry that would make rank 0
-        # pick DIRECT (0, 0) and rank 1 pick L3 restore (0, 256) without TP sync.
-        tree_cache = SimpleNamespace(
-            page_size=64,
-            prefetch_threshold=256,
-            load_back_threshold=64,
-            enable_storage=True,
-            ongoing_prefetch={},
-            cache_controller=SimpleNamespace(prefetch_rate_limited=lambda: False),
-            tp_group=dist.group.WORLD,
-            attn_tp_group=dist.group.WORLD,
-            prefix_device_indices=lambda req: torch.zeros(0, dtype=torch.int32),
-            is_backuped=lambda node: True,
-            is_root=lambda node: True,
-            get_last_hash_value=lambda node: "h",
-            hicache_storage_pass_prefix_keys=False,
-            query_storage_hit_length=lambda *a, **kw: 256,
-        )
-        harness = _QueueHarness(tree_cache)
-        harness.gloo_group = dist.group.WORLD
+        case.setUp()
+        case.cache.attn_tp_group = dist.group.WORLD
+        case.cache.enable_storage = True
+        case.cache.prefetch_threshold = 256
+        case.controller.prefetch_rate_limited = lambda: False
+        pq = case.queue
+        pq._kv_source_policy = KVSourcePolicy.AUTO
+        pq.transfer_queue = case._make_transfer_queue(group=dist.group.WORLD)
+        selector = DecodeKVSourceSelector(KVSourceCostConfig(ewma_alpha=0.8))
+        pq._kv_source_selector = selector
+        for _ in range(5):
+            selector.observe_storage_restore(0, 256, 0.003 if rank else 0.050)
+            selector.observe_direct_transfer(512, 0.030 if rank else 0.002)
+        local = _choose(selector, l2=0, l3=256, fill_len=288, prefetch_threshold=256)
+        case.assertEqual(local.selected_restore_tokens, 256 if rank else 0)
 
-        selector = DecodeKVSourceSelector(
-            KVSourceCostConfig(
-                direct_tok_per_s=120_000.0,
-                l2_tok_per_s=200_000.0,
-                l3_tok_per_s=50_000.0,
-                ewma_alpha=0.8,
-            )
-        )
+        req = case._make_req(length=288)
+        result = match_kv_cache(req, case.cache, req.origin_input_ids)
+        with patch.object(case.cache, "query_storage_hit_length", return_value=256):
+            pm = pq._build_decode_prefix_match(req, result, fill_len=288)
+        case.assertEqual(pm.available_l3_storage_hit_length, 256)
+        case.assertEqual(pm.decode_prefix_len, 0)
+
+        # Even if only one peer disables the probe, both enter the same votes.
         if rank == 0:
-            # Rank 0 observed slightly faster direct / slower L3 -> locally prefers DIRECT (0, 0)
-            for _ in range(5):
-                selector.observe_storage_restore(0, 256, 0.050)
-                selector.observe_direct_transfer(512, 0.002)
-        else:
-            # Rank 1 observed slower direct / faster L3 -> locally prefers L3 (0, 256)
-            for _ in range(5):
-                selector.observe_storage_restore(0, 256, 0.003)
-                selector.observe_direct_transfer(512, 0.030)
-        harness._kv_source_selector = selector
+            pq._kv_source_policy = KVSourcePolicy.DIRECT
+        with patch.object(case.cache, "query_storage_hit_length") as query:
+            pm = pq._build_decode_prefix_match(req, result, fill_len=288)
+            case.assertEqual(pm.decode_prefix_len, 0)
+            query.assert_not_called()
 
-        # Verify local un-synced decisions actually diverge before sync
-        local_decision = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=0,
-            l3_storage_hit_length=256,
-            fill_len=288,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
-            prefetch_threshold=256,
-            load_back_threshold=64,
-            record_stats=False,
-        )
-        if rank == 0:
-            assert (
-                local_decision.selected_l2_tokens,
-                local_decision.selected_l3_tokens,
-            ) == (0, 0), f"expected rank 0 local DIRECT, got {local_decision}"
-        else:
-            assert (
-                local_decision.selected_l2_tokens,
-                local_decision.selected_l3_tokens,
-            ) == (0, 256), f"expected rank 1 local L3, got {local_decision}"
+        # A CP peer still sending must keep the link busy. Once both finish,
+        # waiting for local restore must neither add backlog nor resample.
+        groups = [dist.new_group([r]) for r in range(2)]
+        tq = case._make_transfer_queue(group=groups[rank])
+        tq._kv_source_selector = selector
+        pq.transfer_queue = tq
+        receiver = Mock(spec=CommonKVReceiver)
+        receiver.poll.return_value = KVPoll.Transferring if rank else KVPoll.Success
+        receiver.kv_transfer_duration_s = 0.002
+        dr = DecodeRequest(req=req, kv_receiver=receiver, prefix_match=pm)
+        move([dr], tq.queue)
+        cp = dist.group.WORLD
+        before = selector.snapshot_stats()["direct_observations"]
+        case.assertEqual(tq._poll_with_metadata_gate(cp), [KVPoll.Transferring])
+        case.assertFalse(dr.direct_transfer_done)
+        case.assertEqual(pq._collect_kv_source_load_state().inflight_direct_tokens, 288)
+        receiver.poll.return_value = KVPoll.Success
+        case.assertEqual(tq._poll_with_metadata_gate(cp), [KVPoll.Transferring])
+        case.assertTrue(dr.direct_transfer_done)
+        case.assertEqual(pq._collect_kv_source_load_state().inflight_direct_tokens, 0)
+        case.assertEqual(selector.snapshot_stats()["direct_observations"], before + 1)
+        dr.hicache_restore_status = HiCacheRestoreResult.READY
+        case.assertEqual(tq._poll_with_metadata_gate(cp), [KVPoll.Success])
+        case.assertEqual(selector.snapshot_stats()["direct_observations"], before + 1)
 
-        req = SimpleNamespace(
-            rid="tp-req",
-            origin_input_ids=list(range(288)),
-            extra_key=None,
-            cache_salt=None,
-            cache_request_handle="handle-tp",
-        )
-        result = SimpleNamespace(
-            host_hit_length=0,
-            last_device_node=0,
-            last_host_node=0,
-        )
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("auto"):
-            pm = harness._build_decode_prefix_match(req, result, align_size=64)
-
-        # Both ranks must agree on MIN=(0, 0) and decode_prefix_len=0.
-        gathered = [None, None]
-        dist.all_gather_object(
-            gathered,
-            (pm.l2_host_hit_length, pm.l3_storage_hit_length, pm.decode_prefix_len),
-            group=dist.group.WORLD,
-        )
-        assert gathered[0] == gathered[1] == (0, 0, 0), f"ranks diverged: {gathered}"
-
-        # Also verify post-prefetch fallback sync: rank 0 declines L3 prefetch,
-        # rank 1 accepts -> both ranks must fall back to l3=0 and call finish symmetrically.
-        aborted = []
-        tree_cache.prefetch_from_storage = lambda *a, **kw: rank == 1
-        tree_cache.has_ongoing_prefetch = lambda h: rank == 1
-        tree_cache.finish = lambda h, outcome: aborted.append((h, outcome))
-        tree_cache.load_back_threshold = 10
-        pm2 = DecodePrefixMatch(
-            prefix_indices=torch.zeros(128, dtype=torch.int32),
-            l2_host_hit_length=8,
-            l3_storage_hit_length=256,
-            last_device_node=1,
-            last_host_node=2,
-            available_l2_host_hit_length=8,
-            available_l3_storage_hit_length=256,
-        )
-        harness._start_hicache_prefetch(req, pm2)
-        gathered_after = [None, None]
-        dist.all_gather_object(
-            gathered_after,
-            (pm2.l2_host_hit_length, pm2.l3_storage_hit_length, pm2.decode_prefix_len),
-            group=dist.group.WORLD,
-        )
-        assert gathered_after[0] == gathered_after[1] == (0, 0, 128), (
-            f"post-prefetch fallback diverged: {gathered_after}"
-        )
-        # Both ranks invoke finish symmetrically to preserve @rank_consensus.
-        assert len(aborted) == 1, (
-            f"rank {rank} expected symmetric abort call, got {aborted}"
-        )
-
-        # Asymmetric L2 hit (0 on rank 0 vs 64 on rank 1) must
-        # NOT hang on an early return; both ranks converge cleanly to (0, 0).
-        tree_cache.enable_storage = False
-        tree_cache.load_back_threshold = 64
-        asym_res = SimpleNamespace(
-            host_hit_length=0 if rank == 0 else 64,
-            last_device_node=0,
-            last_host_node=0,
-        )
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("full_storage"):
-            pm_asym = harness._build_decode_prefix_match(req, asym_res, align_size=64)
-        gathered_asym = [None, None]
-        dist.all_gather_object(
-            gathered_asym,
-            (pm_asym.l2_host_hit_length, pm_asym.l3_storage_hit_length),
-            group=dist.group.WORLD,
-        )
-        assert gathered_asym[0] == gathered_asym[1] == (0, 0), (
-            f"asymmetric L2 hit diverged: {gathered_asym}"
-        )
-
-        # Asymmetric rate-limiting on rank 1 must preflight
-        # BEFORE query_storage_hit_length AND BEFORE prefetch_from_storage, leaving
-        # 0 operations enqueued on rank 0's worker queue.
-        l3_queries = []
-        prefetch_calls = []
-        tree_cache.enable_storage = True
-        tree_cache.cache_controller = SimpleNamespace(
-            prefetch_rate_limited=lambda: rank == 1
-        )
-        tree_cache.query_storage_hit_length = lambda *a, **kw: (
-            l3_queries.append(rank) or 256
-        )
-        tree_cache.prefetch_from_storage = lambda *a, **kw: (
-            prefetch_calls.append(rank) or True
-        )
-        tree_cache.has_ongoing_prefetch = lambda h: False
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("full_storage"):
-            pm_rl = harness._build_decode_prefix_match(req, result, align_size=64)
-        assert l3_queries == [], f"rank {rank} queried L3 despite peer rate limit"
-        assert (pm_rl.l2_host_hit_length, pm_rl.l3_storage_hit_length) == (0, 0)
-
-        # Even if _start_hicache_prefetch is entered with L3 > 0 and rank 1 rate-limits,
-        # collective preflight ensures 0/0 calls to prefetch_from_storage.
-        tree_cache.load_back_threshold = 10
-        pm_rl_pre = DecodePrefixMatch(
-            prefix_indices=torch.zeros(128, dtype=torch.int32),
-            l2_host_hit_length=8,
-            l3_storage_hit_length=256,
-            last_device_node=1,
-            last_host_node=2,
-            available_l2_host_hit_length=8,
-            available_l3_storage_hit_length=256,
-        )
-        harness._start_hicache_prefetch(req, pm_rl_pre)
-        assert prefetch_calls == [], (
-            f"rank {rank} enqueued prefetch despite peer rate limit"
-        )
-        assert (pm_rl_pre.l2_host_hit_length, pm_rl_pre.l3_storage_hit_length) == (0, 0)
-
-        # Staggered PP=2, TP=1 (Stage 0 runs admission completely
-        # BEFORE Stage 1 starts, matching scheduler_pp_mixin.py). Must NOT deadlock
-        # on pp_group, must disable decode-side L3 prefetch, and both stages must
-        # choose the exact same deterministic L2-only prefix despite divergent EWMA!
-        pp_l3_queries = []
-        pp_prefetch_calls = []
-        pp_tree_cache = SimpleNamespace(
-            page_size=64,
-            prefetch_threshold=256,
-            load_back_threshold=64,
-            enable_storage=True,
-            ongoing_prefetch={},
-            cache_controller=SimpleNamespace(
-                prefetch_rate_limited=lambda: False,
-                pp_group=dist.group.WORLD,
-            ),
-            tp_group=None,
-            attn_tp_group=None,
-            pp_group=dist.group.WORLD,
-            pp_size=2,
-            prefix_device_indices=lambda r: torch.zeros(0, dtype=torch.int32),
-            is_backuped=lambda node: True,
-            is_root=lambda node: True,
-            get_last_hash_value=lambda node: "h",
-            hicache_storage_pass_prefix_keys=False,
-            query_storage_hit_length=lambda *a, **kw: pp_l3_queries.append(rank) or 256,
-            prefetch_from_storage=lambda *a, **kw: (
-                pp_prefetch_calls.append(rank) or True
-            ),
-            has_ongoing_prefetch=lambda h: False,
-        )
-        pp_harness = _QueueHarness(pp_tree_cache)
-        pp_harness.pp_size = 2
-        pp_harness._kv_source_selector = selector  # same divergent EWMA per rank
-        pp_res = SimpleNamespace(
-            host_hit_length=256,
-            last_device_node=0,
-            last_host_node=1,
-        )
-
-        # Strictly staggered sequential execution: Stage 0 completes BEFORE Stage 1 begins.
-        pm_pp = None
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("auto"):
-            if rank == 0:
-                pm_pp = pp_harness._build_decode_prefix_match(
-                    req, pp_res, align_size=64
-                )
-                pp_harness._start_hicache_prefetch(req, pm_pp)
-            dist.barrier(group=dist.group.WORLD)
-            if rank == 1:
-                pm_pp = pp_harness._build_decode_prefix_match(
-                    req, pp_res, align_size=64
-                )
-                pp_harness._start_hicache_prefetch(req, pm_pp)
-            dist.barrier(group=dist.group.WORLD)
-
-        assert pp_l3_queries == [], f"rank {rank} unexpectedly queried L3 under PP>1"
-        assert pp_prefetch_calls == [], (
-            f"rank {rank} unexpectedly prefetched L3 under PP>1"
-        )
-        gathered_pp = [None, None]
-        dist.all_gather_object(
-            gathered_pp,
-            (
-                pm_pp.l2_host_hit_length,
-                pm_pp.l3_storage_hit_length,
-                pm_pp.decode_prefix_len,
-            ),
-            group=dist.group.WORLD,
-        )
-        assert gathered_pp[0] == gathered_pp[1] == (256, 0, 256), (
-            f"staggered PP=2 stages diverged: {gathered_pp}"
-        )
-
-        # Real UnifiedRadixCache on 2 Gloo ranks.
-        allocator = TokenToKVPoolAllocator(
-            size=1024, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
-        )
-        req_pool = ReqToTokenPool(
-            size=8, row_width=1024, device="cpu", enable_memory_saver=False
-        )
-        radix_cache = UnifiedRadixCache(
-            CacheInitParams(
-                disable=False,
-                tree_core_backend="python",
-                req_to_token_pool=req_pool,
-                token_to_kv_pool_allocator=allocator,
-                page_size=64,
-                tree_slots=tree_slots_of((ComponentType.FULL,)),
-            )
-        )
-        radix_cache.tp_group = dist.group.WORLD
-        radix_cache.attn_tp_group = dist.group.WORLD
-        radix_cache.tp_world_size = 2
-        radix_cache.enable_storage = True
-        radix_cache.prefetch_threshold = 64
-        radix_cache.tree_core.set_hicache_enabled()
-
-        submit_calls = []
-
-        class _GlooStorageController:
-            def __init__(self):
-                self.prefetch_tokens_occupied = 0
-                self.rate_limited = False
-
-            def prefetch_rate_limited(self):
-                return self.rate_limited
-
-            def _storage_hit_query(self, op):
-                if rank == 1:
-                    raise RuntimeError("rank 1 storage batch_exists failed")
-                return ["h0", "h1"], 128
-
-            def get_prefetch_submission(self, rid):
-                return None
-
-            def submit_prefetch(self, *args, **kwargs):
-                submit_calls.append(rank)
-                return SimpleNamespace(operation=None, decision=True)
-
-            def append_host_mem_release(self, *args, **kwargs):
-                pass
-
-        radix_cache.cache_controller = _GlooStorageController()
-        tokens = array("q", range(256))
-        root_node = radix_cache.root_node_handle()
-
-        # Single-rank batch_exists exception inside query_storage_hit_length
-        # must NOT skip _all_reduce_attn_groups or hang rank 0; both ranks return 0.
-        hit_len = radix_cache.query_storage_hit_length(
-            root_node, list(tokens[:128]), last_hash=None
-        )
-        gathered_hits = [None, None]
-        dist.all_gather_object(gathered_hits, hit_len, group=dist.group.WORLD)
-        assert gathered_hits == [0, 0], f"expected [0, 0], got {gathered_hits}"
-
-        # Track host lock acquisitions vs releases to guarantee zero anchor lock leak.
-        lock_balance = [0]
-        orig_inc = radix_cache.inc_host_lock_ref
-        orig_dec = radix_cache.dec_host_lock_ref
-
-        def _tracked_inc(node_id):
-            lock_balance[0] += 1
-            return orig_inc(node_id)
-
-        def _tracked_dec(node_id, params):
-            lock_balance[0] -= 1
-            return orig_dec(node_id, params)
-
-        radix_cache.inc_host_lock_ref = _tracked_inc
-        radix_cache.dec_host_lock_ref = _tracked_dec
-
-        # Single-rank wait.expired=True inside prefetch_from_storage must
-        # decline before submit_prefetch on ALL ranks (0/0 ops queued) and release
-        # rank 0's anchor host lock cleanly!
-        handle_exp = CacheRequestHandle("r3-expired", 1)
-        if rank == 1:
-            radix_cache._storage_prefetch_wait[handle_exp] = SimpleNamespace(
-                expired=True
-            )
-        ret_exp = radix_cache.prefetch_from_storage(
-            handle_exp,
-            root_node,
-            list(tokens[:128]),
-            last_hash=None,
-            storage_hit_end=128,
-        )
-        assert ret_exp is None, f"rank {rank} expected None, got {ret_exp}"
-        assert submit_calls == [], f"rank {rank} enqueued prefetch despite peer expiry"
-        assert lock_balance[0] == 0, (
-            f"rank {rank} leaked host_lock_ref: balance={lock_balance[0]}"
-        )
-
-        # Single-rank preparation exception inside prefetch_from_storage
-        # (e.g. build_hicache_transfers / _build_sidecar_transfers failure on rank 1)
-        # must decline cleanly across ranks with 0/0 ops enqueued and zero lock leak!
-        handle_err = CacheRequestHandle("r3-prep-err", 2)
-        orig_sidecar = radix_cache._build_sidecar_transfers
-        if rank == 1:
-            radix_cache._build_sidecar_transfers = lambda *a, **kw: (
-                _ for _ in ()
-            ).throw(RuntimeError("rank 1 prepare_prefetch failed"))
-        try:
-            ret_err = radix_cache.prefetch_from_storage(
-                handle_err,
-                root_node,
-                list(tokens[:128]),
-                last_hash=None,
-                storage_hit_end=128,
-            )
-            assert ret_err is None, f"rank {rank} expected None, got {ret_err}"
-            assert submit_calls == [], (
-                f"rank {rank} enqueued prefetch despite peer prepare failure"
-            )
-            assert lock_balance[0] == 0, (
-                f"rank {rank} leaked host_lock_ref on prepare failure: "
-                f"balance={lock_balance[0]}"
-            )
-        finally:
-            radix_cache._build_sidecar_transfers = orig_sidecar
-        handle = CacheRequestHandle("read-metadata", 3)
-        read_metadata = radix_cache._storage_read_metadata
-        if rank == 1:
-            radix_cache._storage_read_metadata = Mock(
-                side_effect=RuntimeError("failed to bind storage metadata")
-            )
-        try:
-            radix_cache.prefetch_from_storage(handle, root_node, list(tokens[:128]))
-        finally:
-            radix_cache._storage_read_metadata = read_metadata
-        assert submit_calls == []
-        assert lock_balance[0] == 0
-
-        # A retry must be scheduled by every participant or by none.
-        handle = CacheRequestHandle("retry", 4)
-        radix_cache.cache_controller.rate_limited = rank == 1
-        radix_cache.prefetch_from_storage(handle, root_node, list(tokens[:128]))
-        waiting = [
-            SimpleNamespace(rid="head"),
-            SimpleNamespace(rid=handle.rid, storage_prefetch_retry_attempts=0),
-        ]
-        retries = radix_cache.storage_prefetch_retries
-        assert not retries.pop_ready(waiting, interval=1, max_attempts=2)
-        assert retries.pop_ready(waiting, interval=1, max_attempts=2) == [
-            (waiting[1], None)
-        ]
-        assert submit_calls == []
-        assert lock_balance[0] == 0
-
-        radix_cache.sanity_check()
+        # Staggered stages with opposite rate estimates must pick the same
+        # capped L2 boundary without a cross-stage vote or an L3 probe.
+        case.cache.attn_tp_group = None
+        case.cache.pp_size = 2
+        case.cache.pp_group = cp
+        pq._kv_source_policy = KVSourcePolicy.AUTO
+        with envs.SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES.override(1):
+            for stage in range(2):
+                if rank == stage:
+                    result = SimpleNamespace(
+                        host_hit_length=256, last_device_node=0, last_host_node=0
+                    )
+                    with patch.object(case.cache, "query_storage_hit_length") as query:
+                        pm = pq._build_decode_prefix_match(req, result, fill_len=288)
+                    case.assertEqual(pm.storage_restore_range, (0, 128))
+                    query.assert_not_called()
+                dist.barrier()
     finally:
+        case.doCleanups()
         dist.destroy_process_group()
 
 
@@ -583,92 +183,6 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         self.assertEqual(
             (selector.direct_tok_per_s, selector.l2_tok_per_s, selector.l3_tok_per_s),
             rates_before,
-        )
-
-        # Non-finite restore_ratio and negative max_restore_pages are handled gracefully.
-        d_nan = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=256,
-            l3_storage_hit_length=0,
-            fill_len=320,
-            policy=KVSourcePolicy.FULL_STORAGE,
-            restore_ratio=float("nan"),
-            page_size=64,
-            align_size=64,
-        )
-        self.assertEqual(d_nan.selected_l2_tokens, 256)
-
-        d_neg = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=256,
-            l3_storage_hit_length=0,
-            fill_len=320,
-            policy=KVSourcePolicy.FULL_STORAGE,
-            max_restore_pages=-4,
-            page_size=64,
-            align_size=64,
-        )
-        self.assertEqual((d_neg.selected_l2_tokens, d_neg.selected_l3_tokens), (0, 0))
-
-    def test_explicit_policies_and_caps(self):
-        selector = DecodeKVSourceSelector()
-
-        direct = selector.select(
-            l1_prefix_len=128,
-            l2_host_hit_length=1024,
-            l3_storage_hit_length=1024,
-            fill_len=2240,
-            policy=KVSourcePolicy.DIRECT,
-            page_size=64,
-            align_size=64,
-        )
-        self.assertEqual(direct.choice, KVSourceChoice.DIRECT)
-        self.assertEqual((direct.selected_l2_tokens, direct.selected_l3_tokens), (0, 0))
-        self.assertEqual(direct.direct_prefix_tokens, 2048)
-
-        full = selector.select(
-            l1_prefix_len=128,
-            l2_host_hit_length=1024,
-            l3_storage_hit_length=1024,
-            fill_len=2240,
-            policy=KVSourcePolicy.FULL_STORAGE,
-            page_size=64,
-            align_size=64,
-        )
-        self.assertEqual(full.choice, KVSourceChoice.FULL_STORAGE)
-        self.assertEqual(
-            (full.selected_l2_tokens, full.selected_l3_tokens), (1024, 1024)
-        )
-        self.assertEqual(full.direct_prefix_tokens, 0)
-
-        split_default = selector.select(
-            l1_prefix_len=128,
-            l2_host_hit_length=1024,
-            l3_storage_hit_length=1024,
-            fill_len=2240,
-            policy=KVSourcePolicy.SPLIT,
-            page_size=64,
-            align_size=64,
-        )
-        self.assertEqual(split_default.choice, KVSourceChoice.SPLIT)
-        self.assertEqual(
-            (split_default.selected_l2_tokens, split_default.selected_l3_tokens),
-            (1024, 0),
-        )
-
-        capped = selector.select(
-            l1_prefix_len=128,
-            l2_host_hit_length=1024,
-            l3_storage_hit_length=1024,
-            fill_len=2240,
-            policy=KVSourcePolicy.FULL_STORAGE,
-            max_restore_pages=6,
-            page_size=64,
-            align_size=64,
-        )
-        self.assertEqual(capped.choice, KVSourceChoice.SPLIT)
-        self.assertEqual(
-            (capped.selected_l2_tokens, capped.selected_l3_tokens), (384, 0)
         )
 
     def test_early_send_overlap_and_zero_direct_payload_cost_model(self):
@@ -716,14 +230,11 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         selector = DecodeKVSourceSelector()
 
         # 1. Short L3 prefix + tiny suffix: L3 startup overhead dominates -> DIRECT
-        short_l3 = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=0,
-            l3_storage_hit_length=256,
+        short_l3 = _choose(
+            selector,
+            l2=0,
+            l3=256,
             fill_len=288,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
             prefetch_threshold=128,
         )
         self.assertEqual(short_l3.choice, KVSourceChoice.DIRECT)
@@ -732,14 +243,11 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         )
 
         # 2. Long prefix + short suffix + idle dual links -> SPLIT strictly beats both endpoints
-        long_l2 = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=8192,
-            l3_storage_hit_length=0,
+        long_l2 = _choose(
+            selector,
+            l2=8192,
+            l3=0,
             fill_len=8224,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
         )
         self.assertEqual(long_l2.choice, KVSourceChoice.SPLIT)
         self.assertGreater(long_l2.selected_l2_tokens, 0)
@@ -762,14 +270,11 @@ class TestDecodeKVSourceSelector(CustomTestCase):
 
         # 3. Long uncached suffix (prefill compute hides storage restore) -> FULL_STORAGE
         # when direct prefix wire would otherwise exceed prefill or with congested PD link.
-        long_suffix = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=2048,
-            l3_storage_hit_length=2048,
+        long_suffix = _choose(
+            selector,
+            l2=2048,
+            l3=2048,
             fill_len=4096 + 2048,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
             prefetch_threshold=256,
             load=KVSourceLoadState(inflight_direct_tokens=20_000),
         )
@@ -780,14 +285,11 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         )
 
         # 4. High PD transfer queue backlog -> shifts strongly toward FULL_STORAGE
-        congested_pd = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=4096,
-            l3_storage_hit_length=0,
+        congested_pd = _choose(
+            selector,
+            l2=4096,
+            l3=0,
             fill_len=4128,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
             load=KVSourceLoadState(
                 inflight_direct_tokens=16384, inflight_direct_reqs=4
             ),
@@ -796,14 +298,11 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         self.assertEqual(congested_pd.selected_l2_tokens, 4096)
 
         # 5. High storage pending restore backlog + saturated load_back slots -> shifts to DIRECT
-        congested_storage = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=4096,
-            l3_storage_hit_length=0,
+        congested_storage = _choose(
+            selector,
+            l2=4096,
+            l3=0,
             fill_len=4128,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
             load=KVSourceLoadState(
                 pending_restore_tokens=16384,
                 has_free_load_back_slot=False,
@@ -813,14 +312,11 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         self.assertEqual(congested_storage.selected_restore_tokens, 0)
 
         # 6. L3 rate-limited -> never selects L3 tokens, still uses L2
-        rate_limited = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=2048,
-            l3_storage_hit_length=4096,
+        rate_limited = _choose(
+            selector,
+            l2=2048,
+            l3=4096,
             fill_len=6144 + 1024,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
             prefetch_threshold=256,
             load=KVSourceLoadState(l3_rate_limited=True, inflight_direct_tokens=16384),
         )
@@ -833,89 +329,67 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         selector = DecodeKVSourceSelector(
             KVSourceCostConfig(direct_tok_per_s=200_000, l2_tok_per_s=200_000)
         )
-        decision = selector.select(
-            policy=KVSourcePolicy.AUTO,
-            l1_prefix_len=0,
-            l2_host_hit_length=256,
-            l3_storage_hit_length=0,
+        decision = _choose(
+            selector,
+            l2=256,
+            l3=0,
             fill_len=256,
-            page_size=64,
         )
         self.assertEqual(decision.selected_restore_tokens, 64)
 
-    def test_absolute_endpoint_alignment_and_threshold_invariants(self):
+    def test_auto_projection_matches_exhaustive_search(self):
+        """Alignment applies at the absolute handoff, but only L3 needs whole storage pages."""
         selector = DecodeKVSourceSelector()
-        # l1=128, avail_l2=1024, align_size=256 ->
-        # absolute decode_prefix_len = l1 + s must be divisible by 256 (e.g. 768, NOT 896!).
-        for policy in KVSourcePolicy:
-            d = selector.select(
-                l1_prefix_len=128,
-                l2_host_hit_length=1024,
-                l3_storage_hit_length=0,
-                fill_len=128 + 1024 + 32,
-                policy=policy,
-                page_size=64,
-                align_size=256,
-                record_stats=False,
-            )
-            if d.selected_restore_tokens > 0:
-                self.assertEqual((128 + d.selected_restore_tokens) % 256, 0)
-
-        # Unreachable alignment boundary: l1=128, avail_l2=64 (max end=192 < 256) -> (0, 0)
-        unreachable = selector.select(
-            l1_prefix_len=128,
-            l2_host_hit_length=64,
-            l3_storage_hit_length=0,
-            fill_len=256,
-            policy=KVSourcePolicy.FULL_STORAGE,
-            page_size=64,
-            align_size=256,
-        )
-        self.assertEqual(
-            (unreachable.selected_l2_tokens, unreachable.selected_l3_tokens), (0, 0)
-        )
-
-        # Exhaustive invariant grid including unaligned l1_prefix_len values
-        for policy in KVSourcePolicy:
-            for page_size, align_size in ((16, 16), (64, 64), (64, 256), (128, 256)):
-                for l1_len in (0, page_size, align_size):
-                    for avail_l2, avail_l3 in (
-                        (0, 0),
-                        (64, 0),
-                        (192, 320),
-                        (512, 1024),
-                        (1024, 2048),
-                    ):
-                        for prefetch_thresh, load_back_thresh in ((0, 0), (256, 128)):
-                            for ratio in (0.0, 0.5, 1.0):
-                                decision = selector.select(
-                                    l1_prefix_len=l1_len,
-                                    l2_host_hit_length=avail_l2,
-                                    l3_storage_hit_length=avail_l3,
-                                    fill_len=l1_len + avail_l2 + avail_l3 + 64,
-                                    policy=policy,
-                                    restore_ratio=ratio,
-                                    page_size=page_size,
-                                    align_size=align_size,
-                                    prefetch_threshold=prefetch_thresh,
-                                    load_back_threshold=load_back_thresh,
-                                    record_stats=False,
-                                )
-                                s_l2 = decision.selected_l2_tokens
-                                s_l3 = decision.selected_l3_tokens
-                                total = s_l2 + s_l3
-                                self.assertGreaterEqual(s_l2, 0)
-                                self.assertLessEqual(s_l2, avail_l2)
-                                self.assertGreaterEqual(s_l3, 0)
-                                self.assertLessEqual(s_l3, avail_l3)
-                                self.assertEqual(s_l3 % page_size, 0)
-                                if total > 0:
-                                    # Absolute decode_prefix_len must be aligned to align_size!
-                                    self.assertEqual((l1_len + total) % align_size, 0)
-                                    self.assertGreaterEqual(total, load_back_thresh)
-                                if s_l3 > 0:
-                                    self.assertEqual(s_l2, avail_l2)
-                                    self.assertGreaterEqual(s_l3, prefetch_thresh)
+        for l1, l2, l3 in [
+            (0, 64, 320),
+            (65, 447, 512),
+            (128, 1024, 2048),
+            (0, 0, 2048),
+        ]:
+            for align in (128, 256):
+                limits = DecodeRestoreLimits(
+                    l1_prefix_len=l1,
+                    available_l2=l2,
+                    available_l3=l3,
+                    page_size=128,
+                    align_size=align,
+                    prefetch_threshold=256,
+                    load_back_threshold=64,
+                )
+                for ratio in (0.0, 0.5, 1.0):
+                    for pages in (None, 2):
+                        fill = l1 + l2 + l3 + 32
+                        budget = limits.budget(
+                            fill_len=fill, ratio=ratio, max_pages=pages
+                        )
+                        load = KVSourceLoadState(inflight_direct_tokens=1024)
+                        decision = selector.select(
+                            limits=limits, budget=budget, fill_len=fill, load=load
+                        )
+                        spans = {limits.split(s) for s in range(budget + 1)}
+                        self.assertIn(
+                            (decision.selected_l2_tokens, decision.selected_l3_tokens),
+                            spans,
+                        )
+                        costs = {
+                            sum(span): selector.estimate_latencies(
+                                selected_l2=span[0],
+                                selected_l3=span[1],
+                                total_available=l2 + l3,
+                                uncached_suffix=32,
+                                load=load,
+                            )[0]
+                            for span in spans
+                        }
+                        endpoint = min(costs[0], costs[max(costs)])
+                        best = min(costs.values())
+                        expected = (
+                            best
+                            if best
+                            < endpoint * (1 - selector.config.min_split_gain_ratio)
+                            else endpoint
+                        )
+                        self.assertAlmostEqual(decision.estimated_latency_s, expected)
 
     def test_online_ewma_calibration_shifts_split_dynamically(self):
         selector = DecodeKVSourceSelector(
@@ -926,28 +400,22 @@ class TestDecodeKVSourceSelector(CustomTestCase):
                 ewma_alpha=0.5,
             )
         )
-        baseline = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=8192,
-            l3_storage_hit_length=0,
+        baseline = _choose(
+            selector,
+            l2=8192,
+            l3=0,
             fill_len=8224,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
         )
         self.assertEqual(baseline.choice, KVSourceChoice.SPLIT)
 
         # Storage degrades sharply (slow H2D) -> optimal restore span decreases.
         for _ in range(8):
             selector.observe_storage_restore(2048, 0, 0.2)
-        degraded_storage = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=8192,
-            l3_storage_hit_length=0,
+        degraded_storage = _choose(
+            selector,
+            l2=8192,
+            l3=0,
             fill_len=8224,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
         )
         self.assertLess(
             degraded_storage.selected_l2_tokens, baseline.selected_l2_tokens
@@ -957,576 +425,226 @@ class TestDecodeKVSourceSelector(CustomTestCase):
         for _ in range(10):
             selector.observe_storage_restore(4096, 0, 0.015)
             selector.observe_direct_transfer(2048, 0.25)
-        degraded_direct = selector.select(
-            l1_prefix_len=0,
-            l2_host_hit_length=8192,
-            l3_storage_hit_length=0,
+        degraded_direct = _choose(
+            selector,
+            l2=8192,
+            l3=0,
             fill_len=8224,
-            policy=KVSourcePolicy.AUTO,
-            page_size=64,
-            align_size=64,
         )
         self.assertGreater(
             degraded_direct.selected_l2_tokens, baseline.selected_l2_tokens
         )
 
 
-class TestDecodeHiCacheSourceSelectionIntegration(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        self.allocator = TokenToKVPoolAllocator(
-            size=4096, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
-        )
-        self.pool = ReqToTokenPool(
-            size=16, row_width=4096, device="cpu", enable_memory_saver=False
-        )
-        self.cache = UnifiedRadixCache(
-            CacheInitParams(
-                disable=False,
-                tree_core_backend="python",
-                req_to_token_pool=self.pool,
-                token_to_kv_pool_allocator=self.allocator,
-                page_size=64,
-                tree_slots=tree_slots_of((ComponentType.FULL,)),
-            )
-        )
-        self.controller = _CPUController(self.allocator)
-        self.cache.cache_controller = self.controller
-        self.cache.components[
-            ComponentType.FULL
-        ]._full_kv_pool_host = self.controller.mem_pool_host
-        self.cache.tree_core.set_hicache_enabled()
-        self.cache.load_back_threshold = 64
-        self.queue = _QueueHarness(self.cache)
-        self.tokens = array("q", range(2048))
-
-    def _seed_prefix(self, l1_len: int, l2_len: int):
-        key_l1 = RadixKey(self.tokens[:l1_len])
-        slots_l1 = self.allocator.alloc(l1_len)
-        res1 = self.cache.insert(InsertParams(key=key_l1, value=slots_l1))
-        self.allocator.free(slots_l1[: res1.prefix_len])
-        l1_node = self.cache.match_prefix(
-            MatchPrefixParams(key=key_l1)
-        ).last_device_node
-        holder = self.cache.lock(l1_node)
-        self.addCleanup(self.cache.unlock, holder)
-
-        total = l1_len + l2_len
-        key_l2 = RadixKey(self.tokens[:total])
-        slots_l2 = self.allocator.alloc(total)
-        res2 = self.cache.insert(InsertParams(key=key_l2, value=slots_l2))
-        self.allocator.free(slots_l2[: res2.prefix_len])
-        l2_node = self.cache.match_prefix(
-            MatchPrefixParams(key=key_l2)
-        ).last_device_node
-        action = self.cache.tree_core.build_backup_kv_action(l2_node)
-        self.cache._execute_and_commit_kv_backup(action)
-        self.cache.writing_check()
-        self.cache.evict(EvictParams(num_tokens=l2_len))
-
-    def _complete_load_back(self):
-        for ack in self.controller.ack_load_queue:
-            ack.finish_event.done = True
-        self.cache.loading_check()
-
-    def _admit_and_restore(
-        self, idx: int, fill_len: int, align_size: int = 64
-    ) -> DecodeRequest:
-        req = Req(
-            rid=f"req-{idx}",
-            origin_input_text="",
-            origin_input_ids=self.tokens[:fill_len],
-            sampling_params=SamplingParams(max_new_tokens=4),
-        )
-        req.kv.req_pool_idx = idx
+class TestDecodeHiCacheSourceSelectionIntegration(_RestoreFixture):
+    def test_policies_use_one_restore_budget(self):
+        """A fixed ratio is applied once, before the cap in logical pages."""
+        self._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=384)
+        self.cache.enable_storage = True
+        self.cache.prefetch_threshold = 128
+        self.controller.prefetch_rate_limited = lambda: False
+        req = self._make_req(length=1024)
         result = match_kv_cache(req, self.cache, req.origin_input_ids)
-        req.lock = self.cache.lock(result.last_device_node)
-        pm = self.queue._build_decode_prefix_match(req, result, align_size=align_size)
-        self.pool.write((idx, slice(0, pm.l1_prefix_len)), pm.prefix_indices)
-        if pm.decode_prefix_len < fill_len:
-            self.pool.req_to_token[idx, pm.decode_prefix_len : fill_len] = 777
-        dr = DecodeRequest(
-            req=req,
-            kv_receiver=SimpleNamespace(poll=lambda: KVPoll.Success),
-            prefix_match=pm,
-        )
-        self.queue._process_hicache_local_restores([dr])
-        self._complete_load_back()
-        self.queue._process_hicache_local_restores([dr])
-        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Success)
-        self.queue._commit_hicache_local_restore_to_req(dr)
-        return dr
+        for policy, ratio, pages, align, fill, expected in [
+            ("direct", 1.0, None, 128, 1024, (0, 0)),
+            ("full_storage", 1.0, None, 128, 1024, (256, 512)),
+            ("full_storage", float("nan"), None, 128, 1024, (256, 512)),
+            ("full_storage", 1.0, -1, 128, 1024, (0, 0)),
+            ("split", 1.0, None, 128, 1024, (256, 128)),
+            ("split", 0.75, None, 128, 1024, (256, 256)),
+            ("split", 0.75, 2, 256, 1024, (256, 128)),
+            ("full_storage", 1.0, 2, 256, 1024, (256, 128)),
+            ("full_storage", 1.0, None, 128, 490, (256, 0)),
+            ("auto", 0.5, None, 128, 1024, (256, 128)),
+        ]:
+            with (
+                self.subTest(policy=policy, ratio=ratio, pages=pages, fill=fill),
+                envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override(policy),
+                envs.SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO.override(ratio),
+                envs.SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES.override(pages),
+                patch.object(self.cache, "is_backuped", return_value=True),
+                patch.object(self.cache, "get_last_hash_value", return_value="h"),
+                patch.object(
+                    self.cache, "query_storage_hit_length", return_value=512
+                ) as query,
+            ):
+                pq = self._make_prealloc_queue()
+                pq.transfer_queue.queue = SimpleNamespace(items=lambda: [])
+                if policy == "auto":
+                    pq._note_batch_admitted_load(None, 50_000)
+                pm = pq._build_decode_prefix_match(
+                    req, result, fill_len=fill, align_size=align
+                )
+                self.assertEqual(
+                    (pm.l2_host_hit_length, pm.l3_storage_hit_length), expected
+                )
+                self.assertEqual(
+                    pm.prefill_transfer_range(fill), (128 + sum(expected), fill)
+                )
+                if policy == "direct":
+                    query.assert_not_called()
 
-    def test_e2e_direct_split_full_and_auto_with_unified_radix_cache(self):
-        self._seed_prefix(l1_len=128, l2_len=1024)
-        fill_len = 128 + 1024 + 32
-
-        # 1. DIRECT: selects 0 storage restore; preserves available_l2 metadata.
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("direct"):
-            dr = self._admit_and_restore(1, fill_len)
-            self.assertEqual(dr.prefix_match.available_l2_host_hit_length, 1024)
-            self.assertEqual(dr.prefix_match.l2_host_hit_length, 0)
-            self.assertEqual(dr.prefix_match.decode_prefix_len, 128)
-            self.assertTrue(torch.all(self.pool.req_to_token[1, 128:fill_len] == 777))
-            self.cache.unlock(dr.req.lock)
-
-        # 2. SPLIT (50/50): restores [128, 640) locally and leaves [640, fill_len) for PD direct.
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("split"):
-            dr = self._admit_and_restore(2, fill_len)
-            self.assertEqual(dr.prefix_match.available_l2_host_hit_length, 1024)
-            self.assertEqual(dr.prefix_match.l2_host_hit_length, 512)
-            self.assertEqual(dr.prefix_match.decode_prefix_len, 640)
-            self.assertEqual(dr.req.prefix_len, 640)
-            self.assertTrue(torch.all(self.pool.req_to_token[2, 640:fill_len] == 777))
-            torch.testing.assert_close(
-                self.pool.req_to_token[2, :640].long(),
-                self.cache.prefix_device_indices(dr.req).long(),
-            )
-            self.assertGreaterEqual(
-                self.queue._kv_source_selector.snapshot_stats()["l2_observations"],
-                1,
-            )
-            self.cache.unlock(dr.req.lock)
-            self.cache.evict(EvictParams(num_tokens=512))
-
-        # 3. AUTO with DCP alignment (align_size=256) on fresh balanced selector:
-        # selects a split whose ABSOLUTE decode_prefix_len is divisible by 256!
-        self.queue._kv_source_selector = DecodeKVSourceSelector()
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("auto"):
-            dr = self._admit_and_restore(3, fill_len, align_size=256)
-            self.assertEqual(dr.prefix_match.available_l2_host_hit_length, 1024)
-            self.assertEqual(dr.prefix_match.decode_prefix_len % 256, 0)
-            self.assertGreater(dr.prefix_match.l2_host_hit_length, 0)
-            self.assertLess(dr.prefix_match.l2_host_hit_length, 1024)
-            split_end = dr.prefix_match.decode_prefix_len
-            self.assertTrue(
-                torch.all(self.pool.req_to_token[3, split_end:fill_len] == 777)
-            )
-            self.cache.unlock(dr.req.lock)
-            self.cache.evict(EvictParams(num_tokens=dr.prefix_match.l2_host_hit_length))
-
-        # 4. Default (FULL_STORAGE): restores entire 1024 L2 tokens.
-        dr = self._admit_and_restore(4, fill_len)
-        self.assertEqual(dr.prefix_match.l2_host_hit_length, 1024)
-        self.assertEqual(dr.prefix_match.decode_prefix_len, 1152)
-        self.assertEqual(dr.req.prefix_len, 1152)
-        self.cache.unlock(dr.req.lock)
+    def test_split_and_auto_restore_only_the_selected_prefix(self):
+        self._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=896)
+        for idx, policy in enumerate(("direct", "split", "auto", "full_storage")):
+            with (
+                self.subTest(policy=policy),
+                envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override(policy),
+            ):
+                pq = self._make_prealloc_queue()
+                tq = self._make_transfer_queue()
+                pq.transfer_queue = tq
+                tq._kv_source_selector = pq._kv_source_selector
+                req = self._make_req(rid=idx, length=928)
+                pm = pq._match_prefix_and_lock(req)
+                end = pm.decode_prefix_len
+                if policy == "auto":
+                    self.assertTrue(128 < end < 896)
+                    self.assertEqual(end % 128, 0)
+                else:
+                    self.assertEqual(
+                        end, {"direct": 128, "split": 512, "full_storage": 896}[policy]
+                    )
+                pq._pre_alloc(req, pm.prefix_indices, pm.l1_prefix_len, end)
+                req.kv.protect_prefix(end)
+                row = self.pool.req_to_token[req.kv.req_pool_idx]
+                dst = row[end:928].clone()
+                row[end:928] = 777
+                dr = DecodeRequest(
+                    req=req,
+                    kv_receiver=None,
+                    prefix_match=pm,
+                    hicache_restore_start_time=time.monotonic(),
+                )
+                tq._process_hicache_local_restores([dr])
+                self._complete_dma()
+                tq._process_hicache_local_restores([dr])
+                self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.READY)
+                tq._commit_hicache_local_restore_to_req(dr)
+                self.assertTrue(torch.all(row[end:928] == 777))
+                self.assertEqual(req.prefix_len, end)
+                if policy == "auto":
+                    self.assertEqual(
+                        pq._kv_source_selector.snapshot_stats()["l2_observations"], 1
+                    )
+                # Restore the original device slots before releasing the request.
+                self.pool.req_to_token[req.kv.req_pool_idx, end:928] = dst
+                release_kv_cache(req, self.cache, checkpoint=False)
+                if pm.needs_local_restore:
+                    self.cache.evict(EvictParams(num_tokens=pm.restore_token_count))
         self.cache.sanity_check()
 
-    def test_l2_only_does_not_call_prefetch_rate_limited_and_direct_skips_l3_query(
-        self,
-    ):
-        # Real HiCacheController without storage_backend raises AttributeError
-        # inside prefetch_rate_limited() when enable_storage=False.
-        self._seed_prefix(l1_len=128, l2_len=512)
-
-        def _boom():
-            raise AttributeError(
-                "'HiCacheController' object has no attribute 'prefetch_tokens_occupied'"
-            )
-
-        self.controller.prefetch_rate_limited = _boom
-        self.cache.enable_storage = False
-        req = Req(
-            rid="l2-only",
-            origin_input_text="",
-            origin_input_ids=self.tokens[:704],
-            sampling_params=SamplingParams(max_new_tokens=4),
-        )
-        result = match_kv_cache(req, self.cache, req.origin_input_ids)
-        for policy in ("direct", "split", "full_storage", "auto"):
-            with self.subTest(policy=policy):
-                with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override(policy):
-                    pm = self.queue._build_decode_prefix_match(req, result)
-                    self.assertEqual(pm.l3_storage_hit_length, 0)
-                    if policy == "direct":
-                        self.assertEqual(pm.l2_host_hit_length, 0)
-                    elif policy in ("split", "full_storage"):
-                        self.assertGreater(pm.l2_host_hit_length, 0)
-                    else:
-                        self.assertGreaterEqual(pm.l2_host_hit_length, 0)
-                        self.assertLessEqual(pm.l2_host_hit_length, 512)
-
-        # When enable_storage=True and policy="direct" (or ratio=0 / max_pages=0),
-        # query_storage_hit_length must not be queried at all.
-        self.cache.enable_storage = True
-        self.cache.is_backuped = lambda node: True
-        self.cache.get_last_hash_value = lambda node: "h"
-        query_mock = Mock(side_effect=AssertionError("L3 should not be queried"))
-        self.cache.query_storage_hit_length = query_mock
-        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("direct"):
-            pm = self.queue._build_decode_prefix_match(req, result)
-            self.assertEqual((pm.l2_host_hit_length, pm.l3_storage_hit_length), (0, 0))
-        with envs.SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO.override(0.0):
-            pm = self.queue._build_decode_prefix_match(req, result)
-            self.assertEqual((pm.l2_host_hit_length, pm.l3_storage_hit_length), (0, 0))
-        with envs.SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES.override(0):
-            pm = self.queue._build_decode_prefix_match(req, result)
-            self.assertEqual((pm.l2_host_hit_length, pm.l3_storage_hit_length), (0, 0))
-        query_mock.assert_not_called()
-
-    def test_pp_restores_only_the_capped_l2_prefix(self):
-        """Staggered pipeline stages must honor page and ratio caps without probing L3."""
-        self.queue.pp_size = 2
-        with (
-            envs.SGLANG_DISAGG_DECODE_HICACHE_RESTORE_RATIO.override(0.5),
-            envs.SGLANG_DISAGG_DECODE_HICACHE_MAX_RESTORE_PAGES.override(1),
-        ):
-            for policy in ("auto", "full_storage", "split"):
-                with (
-                    self.subTest(policy=policy),
-                    envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override(policy),
-                ):
-                    span = self.queue._select_decode_restore_span(
-                        SimpleNamespace(),
-                        l1_prefix_len=128,
-                        l2_host_hit_length=512,
-                        l3_storage_hit_length=512,
-                        fill_len=1280,
-                        align_size=self.cache.page_size,
-                    )
-                    self.assertEqual(span, (self.cache.page_size, 0))
-
-    def test_radix_only_match_needs_no_peer(self):
-        """A pure L1 match must work even if no peer enters HiCache admission."""
-        from unittest.mock import patch
-
-        self.queue.scheduler.enable_decode_hicache = False
-        self._seed_prefix(l1_len=128, l2_len=0)
-        req = Req(
-            rid="l1-only",
-            origin_input_text="",
-            origin_input_ids=self.tokens[:256],
-            sampling_params=SamplingParams(max_new_tokens=4),
-        )
-        result = match_kv_cache(req, self.cache, req.origin_input_ids)
-        with patch(
-            "sglang.srt.disaggregation.decode_hicache_mixin._get_kv_source_sync_groups",
-            side_effect=AssertionError("radix-only admission entered a collective"),
-        ):
-            match = self.queue._build_decode_prefix_match(req, result)
-        self.assertEqual(match.decode_prefix_len, 128)
-        self.assertFalse(match.needs_local_restore)
-
-    def test_load_back_threshold_enforced_and_post_prefetch_fallback_clears_short_l2(
-        self,
-    ):
-        # page=1, load_back_threshold=10, L1=128, L2=8, L3=284.
-        tree_cache = SimpleNamespace(
-            page_size=1,
-            prefetch_threshold=256,
-            load_back_threshold=10,
-            enable_storage=True,
-            tree_core=SimpleNamespace(is_eagle=False),
-            hicache_storage_pass_prefix_keys=False,
-            is_backuped=lambda node: True,
-            is_root=lambda node: False,
-            get_last_hash_value=lambda node: "h",
-            prefix_device_indices=lambda req: torch.zeros(128, dtype=torch.int32),
-            query_storage_hit_length=lambda *a, **kw: 284,
-            prefetch_from_storage=lambda *a, **kw: False,  # Declined!
-            has_ongoing_prefetch=lambda h: False,
-            ongoing_prefetch={},
-            cache_controller=SimpleNamespace(prefetch_rate_limited=lambda: False),
-        )
-        harness = _QueueHarness(tree_cache)
-        req = SimpleNamespace(
-            rid="repro-f3",
-            origin_input_ids=list(range(512)),
-            extra_key=None,
-            cache_salt=None,
-            cache_request_handle="h-f3",
-        )
-        result = SimpleNamespace(
-            host_hit_length=8, last_device_node=1, last_host_node=2
-        )
-
-        # Case A: L2=8 + L3=284 = 292 >= 10 -> admitted, then L3 prefetch declines ->
-        # remaining L2=8 < 10 must ALSO be cleared to 0 so decode falls back to direct (128).
-        pm = harness._build_decode_prefix_match(req, result, align_size=1)
-        self.assertEqual((pm.l2_host_hit_length, pm.l3_storage_hit_length), (8, 284))
-        harness._start_hicache_prefetch(req, pm)
-        self.assertEqual((pm.l2_host_hit_length, pm.l3_storage_hit_length), (0, 0))
-        self.assertEqual(pm.decode_prefix_len, 128)
-
-        # Case B: L2=8, L3=0 under default full_storage -> must NOT bypass load_back_threshold=10.
-        tree_cache.query_storage_hit_length = lambda *a, **kw: 0
-        pm_short_l2 = harness._build_decode_prefix_match(req, result, align_size=1)
-        self.assertEqual(
-            (pm_short_l2.l2_host_hit_length, pm_short_l2.l3_storage_hit_length),
-            (0, 0),
-        )
-
-    def test_concurrent_shared_prefix_remainder_below_load_back_threshold_succeeds(
-        self,
-    ):
-        # page_size=1, load_back_threshold=10, L1=128.
-        # Req 1 promises 144 (+16), Req 2 promises 148 (+20). Once Req 1 loads 16
-        # into L1 (144), Req 2 has only 4 host tokens left (< threshold 10) and must
-        # still load them via ignore_threshold=True rather than failing!
-        allocator = TokenToKVPoolAllocator(
-            size=1024, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
-        )
-        pool = ReqToTokenPool(
-            size=8, row_width=1024, device="cpu", enable_memory_saver=False
-        )
-        cache = UnifiedRadixCache(
-            CacheInitParams(
-                disable=False,
-                tree_core_backend="python",
-                req_to_token_pool=pool,
-                token_to_kv_pool_allocator=allocator,
-                page_size=1,
-                tree_slots=tree_slots_of((ComponentType.FULL,)),
-            )
-        )
-        controller = _CPUController(allocator)
-        cache.cache_controller = controller
-        cache.components[
-            ComponentType.FULL
-        ]._full_kv_pool_host = controller.mem_pool_host
-        cache.tree_core.set_hicache_enabled()
-        cache.load_back_threshold = 10
-        queue = _QueueHarness(cache)
-
-        tokens = array("q", range(256))
-        slots_l1 = allocator.alloc(128)
-        cache.insert(InsertParams(key=RadixKey(tokens[:128]), value=slots_l1))
-        l1_node = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(tokens[:128]))
-        ).last_device_node
-        holder = cache.lock(l1_node)
-        self.addCleanup(cache.unlock, holder)
-
-        slots_l2 = allocator.alloc(160)
-        res2 = cache.insert(InsertParams(key=RadixKey(tokens[:160]), value=slots_l2))
-        allocator.free(slots_l2[: res2.prefix_len])
-        l2_node = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(tokens[:160]))
-        ).last_device_node
-        action = cache.tree_core.build_backup_kv_action(l2_node)
-        cache._execute_and_commit_kv_backup(action)
-        cache.writing_check()
-        cache.evict(EvictParams(num_tokens=32))
-
-        def _make_dr(idx: int, promised_l2: int) -> DecodeRequest:
-            req = Req(
-                rid=f"race-{idx}",
-                origin_input_text="",
-                origin_input_ids=tokens[:200],
-                sampling_params=SamplingParams(max_new_tokens=4),
-            )
-            req.kv.req_pool_idx = idx
-            match = match_kv_cache(req, cache, req.origin_input_ids)
-            req.lock = cache.lock(match.last_device_node)
-            pm = DecodePrefixMatch(
-                prefix_indices=cache.prefix_device_indices(req),
-                l2_host_hit_length=promised_l2,
-                l3_storage_hit_length=0,
-                last_device_node=match.last_device_node,
-                available_l2_host_hit_length=match.host_hit_length,
-            )
-            pool.write((idx, slice(0, pm.l1_prefix_len)), pm.prefix_indices)
-            return DecodeRequest(
-                req=req,
-                kv_receiver=SimpleNamespace(poll=lambda: KVPoll.Success),
-                prefix_match=pm,
-            )
-
-        dr1 = _make_dr(1, promised_l2=16)  # decode_prefix_len = 144
-        dr2 = _make_dr(2, promised_l2=20)  # decode_prefix_len = 148
-
-        # Req 1 loads 16 tokens -> L1 advances to 144.
-        queue._process_hicache_local_restores([dr1])
-        for ack in controller.ack_load_queue:
-            ack.finish_event.done = True
-        cache.loading_check()
-        queue._process_hicache_local_restores([dr1])
-        self.assertEqual(dr1.hicache_restore_status, HiCacheRestoreResult.READY)
-
-        # Req 2 now rematches device=144, host_hit_length=4 (< load_back_threshold=10) -> must SUCCEED!
-        queue._process_hicache_local_restores([dr2])
-        for ack in controller.ack_load_queue:
-            ack.finish_event.done = True
-        cache.loading_check()
-        queue._process_hicache_local_restores([dr2])
-        self.assertEqual(dr2.hicache_restore_status, HiCacheRestoreResult.READY)
-        self.assertEqual(len(dr2.hicache_restored_kv_indices), 20)
-
-        for dr in (dr1, dr2):
-            queue._commit_hicache_local_restore_to_req(dr)
-            cache.unlock(dr.req.lock)
-        self.assertEqual(dr1.req.prefix_len, 144)
-        self.assertEqual(dr2.req.prefix_len, 148)
-        cache.sanity_check()
-
-    def test_direct_telemetry_uses_only_sender_time(self):
+    def test_network_done_before_restore(self):
+        """A PP re-poll cannot count timing twice or hide a pending restore."""
+        self._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=384)
+        dr, _ = self._prealloc_split_req(0, length=512, ratio=1.0)
+        receiver = Mock(spec=CommonKVReceiver)
+        receiver.require_staging = False
+        receiver.poll.return_value = KVPoll.Success
+        receiver.kv_transfer_duration_s = 0.002
+        dr.kv_receiver = receiver
+        tq = self._make_transfer_queue()
+        tq.scheduler.attn_cp_cpu_group = None
+        self.queue.transfer_queue = tq
         selector = DecodeKVSourceSelector(
-            KVSourceCostConfig(direct_tok_per_s=100_000.0, ewma_alpha=0.5)
+            KVSourceCostConfig(direct_tok_per_s=100_000, ewma_alpha=0.5)
         )
-        self.queue._kv_source_selector = selector
-        pm = DecodePrefixMatch(
-            prefix_indices=torch.zeros(0, dtype=torch.int32),
-            l2_host_hit_length=512,
-            l3_storage_hit_length=0,
-            last_device_node=0,
-        )
-        # A prefix sent early can leave the receiver in Transferring for an
-        # entire prefill pass. Polling cannot yield a link-rate sample.
-        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
-            polls = iter([KVPoll.WaitingForInput, KVPoll.Transferring, KVPoll.Success])
-            dr = DecodeRequest(
-                req=SimpleNamespace(rid="untimed"),
-                kv_receiver=SimpleNamespace(
-                    poll=lambda: next(polls), kv_transfer_duration_s=None
-                ),
-                prefix_match=pm,
-                hicache_restore_status=HiCacheRestoreResult.READY,
+        tq._kv_source_selector = selector
+        move([dr], tq.queue)
+        with patch.object(dist, "get_world_size", return_value=1):
+            self.assertEqual(tq.poll_hicache_transfers_for_pp(), {})
+            self.assertTrue(dr.direct_transfer_done)
+            load = self.queue._collect_kv_source_load_state()
+            self.assertEqual(load.inflight_direct_tokens, 0)
+            self.assertEqual(load.pending_restore_tokens, 256)
+            self.assertAlmostEqual(
+                selector.direct_tok_per_s, (100_000 + 128 / 0.0015) / 2
             )
-            gated = HiCacheRestoreGatedKVReceiver(dr)
-            self.assertEqual(gated.poll(), KVPoll.WaitingForInput)
-            self.assertEqual(gated.poll(), KVPoll.Transferring)
-            self.assertEqual(gated.poll(), KVPoll.Success)
-            self.queue._observe_direct_transfer_done(dr, fill_len=2512)
-            self.assertEqual(selector.snapshot_stats()["direct_observations"], 0)
+            self._complete_dma()
+            self.assertEqual(tq.poll_hicache_transfers_for_pp(), {"0": False})
+            self.assertEqual(selector.snapshot_stats()["direct_observations"], 1)
+            self.assertEqual(
+                self.queue._collect_kv_source_load_state().pending_restore_tokens, 0
+            )
+        tq._commit_hicache_local_restore_to_req(dr)
+        release_kv_cache(dr.req, self.cache, checkpoint=False)
 
-        # Mooncake and NIXL can jump straight to Success while L2 is pending.
-        polls = iter([KVPoll.WaitingForInput, KVPoll.Success])
-        dr = DecodeRequest(
-            req=SimpleNamespace(
-                rid="timed", origin_input_ids=list(range(2512)), output_ids=[]
-            ),
-            kv_receiver=SimpleNamespace(
-                poll=lambda: next(polls), kv_transfer_duration_s=0.010
-            ),
-            prefix_match=pm,
-            hicache_restore_status=HiCacheRestoreResult.PENDING,
-        )
-        gated = HiCacheRestoreGatedKVReceiver(dr)
-        self.assertEqual(gated.poll(), KVPoll.WaitingForInput)
-        self.assertEqual(gated.poll(), KVPoll.Transferring)
-        self.assertTrue(dr.direct_transfer_done)
-        self.queue._items = [dr]
+    def test_restore_done_before_network(self):
+        self._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=384)
+        dr, _ = self._prealloc_split_req(0, length=512, ratio=1.0)
+        tq = self._make_transfer_queue()
+        self.queue.transfer_queue = tq
+        selector = tq._kv_source_selector = DecodeKVSourceSelector()
+        dr.hicache_restore_start_time = time.monotonic() - 0.01
+        move([dr], tq.queue)
+        tq._process_hicache_local_restores([dr])
+        self._complete_dma()
+        tq._process_hicache_local_restores([dr])
+        self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.READY)
+        self.assertIsNone(dr.hicache_restore_start_time)
         load = self.queue._collect_kv_source_load_state()
-        self.assertEqual(load.inflight_direct_tokens, 0)
-        self.assertEqual(load.inflight_direct_reqs, 0)
-        self.assertEqual(load.pending_restore_tokens, 512)
+        self.assertEqual(load.pending_restore_tokens, 0)
+        self.assertEqual(load.inflight_direct_tokens, 128)
+        self.assertEqual(selector.snapshot_stats()["l2_observations"], 1)
+        self.assertEqual(selector.snapshot_stats()["direct_observations"], 0)
+        tq._commit_hicache_local_restore_to_req(dr)
+        release_kv_cache(dr.req, self.cache, checkpoint=False)
 
-        self.queue._observe_direct_transfer_done(dr, fill_len=2512)
-        self.assertEqual(selector.snapshot_stats()["direct_observations"], 1)
-        self.assertAlmostEqual(
-            selector.direct_tok_per_s, (100_000.0 + 2000 / 0.0095) / 2
-        )
-        self.queue._observe_direct_transfer_done(dr, fill_len=512)
-        self.assertEqual(selector.snapshot_stats()["direct_observations"], 1)
-
-    def test_intra_iteration_admission_batch_load_visibility(self):
-        # Admitting multiple requests in the same pass before moving to
-        # transfer_queue must accumulate pending_restore_tokens and inflight_direct_tokens
-        # so subsequent requests in the same batch see the updated load!
-        self._seed_prefix(l1_len=128, l2_len=1024)
-        fill_len = 128 + 1024 + 32
-
-        with self.queue._track_admission_batch_load():
-            load0 = self.queue._collect_kv_source_load_state()
-            self.assertEqual(load0.pending_restore_tokens, 0)
-            self.assertEqual(load0.inflight_direct_tokens, 0)
-
-            pm1 = DecodePrefixMatch(
-                prefix_indices=torch.zeros(128, dtype=torch.int32),
-                l2_host_hit_length=512,
-                l3_storage_hit_length=0,
-                last_device_node=1,
+    def test_untimed_staged_and_empty_transfers_skip_samples(self):
+        for staged, duration, length in [
+            (False, None, 512),
+            (True, 0.01, 512),
+            (False, 0.01, 0),
+        ]:
+            tq = self._make_transfer_queue()
+            tq._kv_source_selector = DecodeKVSourceSelector()
+            tq.enable_staging = staged
+            tq.staging_handler = SimpleNamespace(
+                is_done=lambda _: True, is_failed=lambda _: False
             )
-            self.queue._note_batch_admitted_load(pm1, fill_len)
-            load1 = self.queue._collect_kv_source_load_state()
-            self.assertEqual(load1.pending_restore_tokens, 512)
-            self.assertEqual(load1.inflight_direct_tokens, fill_len - 640)
-            self.assertEqual(load1.inflight_direct_reqs, 1)
-
-            # Admitting a heavy storage-only batch shifts the next request away from storage.
-            pm_heavy = DecodePrefixMatch(
-                prefix_indices=torch.zeros(128, dtype=torch.int32),
-                l2_host_hit_length=16384,
-                l3_storage_hit_length=0,
-                last_device_node=1,
-            )
-            self.queue._note_batch_admitted_load(pm_heavy, 16384 + 128)
-            req = Req(
-                rid="batch-next",
-                origin_input_text="",
-                origin_input_ids=self.tokens[:fill_len],
-                sampling_params=SamplingParams(max_new_tokens=4),
-            )
-            result = match_kv_cache(req, self.cache, req.origin_input_ids)
-            with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("auto"):
-                pm_next = self.queue._build_decode_prefix_match(
-                    req, result, align_size=64
+            receiver = Mock(spec=CommonKVReceiver)
+            receiver.poll.return_value = KVPoll.Success
+            receiver.require_staging = staged
+            receiver.kv_transfer_duration_s = duration
+            dr = DecodeRequest(req=self._make_req(length=length), kv_receiver=receiver)
+            move([dr], tq.queue)
+            with patch.object(dist, "get_world_size", return_value=1):
+                polls = (
+                    tq._poll_with_staging() if staged else tq._poll_with_metadata_gate()
                 )
-            # Heavy pending restore backlog in the same batch pushes next req to DIRECT!
-            self.assertEqual(pm_next.l2_host_hit_length, 0)
+            self.assertEqual(polls, [KVPoll.Transferring])
+            self.assertTrue(dr.direct_transfer_done)
+            self.assertEqual(
+                tq._kv_source_selector.snapshot_stats()["direct_observations"], 0
+            )
 
-        # Context exit resets transient batch counters cleanly.
-        load_after = self.queue._collect_kv_source_load_state()
-        self.assertEqual(load_after.pending_restore_tokens, 0)
-        self.assertEqual(load_after.inflight_direct_tokens, 0)
-
-    def test_match_prefix_and_lock_uses_allocator_page_size_without_dcp_double_scale(
-        self,
-    ):
-        # DecodePreallocQueue._match_prefix_and_lock must pass
-        # token_to_kv_pool_allocator.page_size directly (already DCP-scaled)
-        # and must not call get_parallel().
-        self._seed_prefix(l1_len=128, l2_len=512)
-        q = self.queue
-        q.preallocator = SimpleNamespace(prefix_limit=lambda req: None)
-        q.token_to_kv_pool_allocator = SimpleNamespace(page_size=256)
-        req = Req(
-            rid="dcp-align",
-            origin_input_text="",
-            origin_input_ids=self.tokens[:704],
-            sampling_params=SamplingParams(max_new_tokens=4),
-        )
-        pm = DecodePreallocQueue._match_prefix_and_lock(q, req)
-        self.assertEqual(pm.decode_prefix_len, 512)
-        self.assertEqual(pm.decode_prefix_len % 256, 0)
-        self.cache.unlock(req.lock)
-
-    def test_start_hicache_prefetch_guards_partial_l2_split(self):
-        tree_cache = SimpleNamespace(
-            tree_core=SimpleNamespace(is_eagle=False),
-            hicache_storage_pass_prefix_keys=False,
-            load_back_threshold=10,
-            prefetch_from_storage=lambda *a, **kw: self.fail(
-                "should not prefetch L3 with partial L2"
-            ),
-        )
-        harness = SimpleNamespace(tree_cache=tree_cache)
-        req = SimpleNamespace(
-            rid="partial-l2",
-            cache_request_handle=None,
-            origin_input_ids=list(range(512)),
-            extra_key=None,
-            cache_salt=None,
-        )
-        pm = DecodePrefixMatch(
-            prefix_indices=torch.tensor([0, 1]),
-            l2_host_hit_length=64,
-            l3_storage_hit_length=128,
-            last_device_node=1,
-            last_host_node=2,
-            available_l2_host_hit_length=128,
-            available_l3_storage_hit_length=128,
-        )
-        DecodeHiCachePreallocMixin._start_hicache_prefetch(harness, req, pm)
-        self.assertEqual(pm.l3_storage_hit_length, 0)
-        self.assertFalse(pm.prefetch_registered)
+    def test_batch_load_changes_next_choice(self):
+        self._seed_l1_and_l2(l1_len=128, l1_plus_l2_len=896)
+        with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override("auto"):
+            pq = self._make_prealloc_queue()
+        pq.transfer_queue = self._make_transfer_queue()
+        req = self._make_req(length=928)
+        result = match_kv_cache(req, self.cache, req.origin_input_ids)
+        pq._reset_admission_batch_load()
+        first = pq._build_decode_prefix_match(req, result, fill_len=928)
+        self.assertGreater(first.restore_token_count, 0)
+        pq._note_batch_admitted_load(first, 928)
+        load = pq._collect_kv_source_load_state()
+        self.assertEqual(load.inflight_direct_tokens, 928 - first.decode_prefix_len)
+        self.assertEqual(load.pending_restore_tokens, first.restore_token_count)
+        heavy = DecodePrefixMatch(torch.zeros(0), 16384, 0, 0)
+        pq._note_batch_admitted_load(heavy, 16384)
+        second = pq._build_decode_prefix_match(req, result, fill_len=928)
+        self.assertEqual(second.restore_token_count, 0)
+        pq._reset_admission_batch_load()
+        self.assertEqual(pq._collect_kv_source_load_state().pending_restore_tokens, 0)
 
     def test_tp_divergent_ewma_synchronized_across_ranks(self):
-        """Divergent local decisions must converge without blocking the next PP stage."""
         with tempfile.TemporaryDirectory() as directory:
             fork_ranks(_tp_sync_worker, args=(directory + "/store",), nprocs=2)
 
+
+class TestKVSourceBenchmark(CustomTestCase):
     def _load_bench_module(self):
         import importlib.util
         import sys

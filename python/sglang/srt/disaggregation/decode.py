@@ -65,7 +65,10 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
-from sglang.srt.disaggregation.decode_kv_source_selector import DecodeKVSourceSelector
+from sglang.srt.disaggregation.decode_kv_source_selector import (
+    DecodeKVSourceSelector,
+    KVSourcePolicy,
+)
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
@@ -129,6 +132,8 @@ from sglang.srt.mem_cache.allocator.hisparse import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
+    LoadBackGeneration,
+    LoadBackToken,
     TreeLock,
     window_sub_pool_of,
 )
@@ -583,6 +588,8 @@ class DecodeRequest:
     # The lock held on the restored node until the commit hands it to the req.
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
+    hicache_load_gen: Optional[LoadBackGeneration] = None
+    hicache_load_tokens: tuple[LoadBackToken, ...] = ()
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
     hicache_restore_start_time: Optional[float] = None
     direct_transfer_done: bool = False
@@ -735,7 +742,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.scheduler = scheduler
         self.request_retirer = request_retirer
         self.transfer_queue = transfer_queue
-        self._kv_source_selector = transfer_queue._kv_source_selector
+        self._kv_source_policy = KVSourcePolicy.configured()
+        if (
+            self._kv_source_policy is KVSourcePolicy.AUTO
+            and scheduler.enable_decode_hicache
+        ):
+            self._kv_source_selector = DecodeKVSourceSelector()
+            transfer_queue._kv_source_selector = self._kv_source_selector
         self.tree_cache = tree_cache
         self.host_pool = None
         self.host_reserved_tokens = 0
@@ -1210,11 +1223,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             max_prefix_len=max_prefix_len,
         )
         req.lock = self.tree_cache.lock(result.last_device_node)
+        # Allocator page_size already includes DCP virtual page scaling when DCP
+        # is enabled (kv_cache_configurator.py); do not multiply by attn_dcp_size.
+        align_size = max(
+            self.token_to_kv_pool_allocator.page_size,
+            getattr(self.tree_cache, "page_size", 1) or 1,
+        )
         return self._build_decode_prefix_match(
             req,
             result,
             max_prefix_len=max_prefix_len,
-            align_size=self.token_to_kv_pool_allocator.page_size,
+            fill_len=pre_alloc_fill_len(req),
+            align_size=align_size,
         )
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
@@ -1762,9 +1782,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.scheduler.enable_decode_hicache:
                 # Prefill is promised only the L3 span the prefetch took.
                 self._start_hicache_prefetch(decode_req.req, prefix_match)
-                if prefix_match is not None and prefix_match.needs_local_restore:
-                    decode_req.hicache_restore_start_time = time.monotonic()
-                self._note_batch_admitted_load(prefix_match, fill_len)
+                if self._kv_source_selector is not None:
+                    if prefix_match is not None and prefix_match.needs_local_restore:
+                        decode_req.hicache_restore_start_time = time.monotonic()
+                    self._note_batch_admitted_load(prefix_match, fill_len)
             total_prefix_len = (
                 prefix_match.decode_prefix_len if prefix_match is not None else 0
             )
@@ -1868,6 +1889,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 int(
                     KVPoll.Failed
                     if entry.decode_req.kv_receiver is None
+                    or getattr(entry.decode_req, "hicache_restore_status", None)
+                    == HiCacheRestoreResult.FAILED
                     else entry.decode_req.kv_receiver.poll()
                 )
                 for entry in pending
@@ -2611,9 +2634,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         # Host-staged transfers whose KV landed but wait for device admission,
         # as of the last move_transferred.
         self.num_host_staged_landed = 0
-        self._kv_source_selector = (
-            DecodeKVSourceSelector() if scheduler.enable_decode_hicache else None
-        )
         self.gloo_group = get_parallel().attn_tp_group.cpu_group
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
         self.tp_rank = get_parallel().tp_rank
@@ -2780,10 +2800,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return
 
         self._commit_hicache_local_restore_to_req(decode_req)
-        if not is_fake and self._kv_source_selector is not None:
-            self._observe_direct_transfer_done(
-                decode_req, pre_alloc_fill_len(decode_req.req)
-            )
         if self._on_disagg_decode_commit is not None:
             self._on_disagg_decode_commit(
                 slot=decode_req.req.kv.req_pool_idx,
@@ -2878,27 +2894,126 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.time_stats.set_wait_queue_entry_time()
         return
 
+    def _apply_hicache_restore_gate(
+        self, net_polls: List[int], cp_group=None
+    ) -> List[int]:
+        """Fold cross-rank HiCache restore status into cross-rank network polls.
+
+        Computing ``net_polls`` across all TP ranks first ensures that when
+        ``deferred_kv_release`` is disabled and destinations were already
+        published, a single rank's ``(Success, FAILED)`` cannot prematurely
+        release pages while a peer rank's RDMA receiver is still
+        ``Transferring``.
+        """
+        queue = list(self.queue.items())
+        if not queue:
+            return net_polls
+        if cp_group is not None:
+            net_polls = all_reduce_flags(net_polls, cp_group, dist.ReduceOp.MIN)
+        # Encode restore status so MIN produces:
+        #   0 = FAILED (any rank failed)
+        #   1 = PENDING (no rank failed, at least one rank pending)
+        #   2 = READY (all ranks ready)
+        status_codes = [
+            (
+                0
+                if dr.hicache_restore_status == HiCacheRestoreResult.FAILED
+                else (
+                    2 if dr.hicache_restore_status == HiCacheRestoreResult.READY else 1
+                )
+            )
+            for dr in queue
+        ]
+        can_fail_early = [
+            int(
+                HiCacheRestoreGatedKVReceiver(
+                    dr, enable_deferred_kv_release=self.enable_deferred_kv_release
+                )._can_fail_before_transfer_terminates()
+            )
+            for dr in queue
+        ]
+        reduced = all_reduce_flags(
+            flags=status_codes + can_fail_early,
+            group=self.gloo_group,
+            op=dist.ReduceOp.MIN,
+        )
+        if cp_group is not None:
+            reduced = all_reduce_flags(reduced, cp_group, dist.ReduceOp.MIN)
+        n = len(queue)
+        agreed_statuses = reduced[:n]
+        agreed_can_fail_early = reduced[n:]
+
+        gated: List[int] = []
+        for dr, poll, status_code, early_ok in zip(
+            queue, net_polls, agreed_statuses, agreed_can_fail_early
+        ):
+            # Record TP/CP network completion once, before local restore or
+            # a later PP poll can turn Success back into Transferring.
+            if (
+                poll == KVPoll.Success
+                and self._kv_source_selector is not None
+                and not dr.direct_transfer_done
+            ):
+                dr.direct_transfer_done = True
+                if not self.enable_staging and isinstance(
+                    dr.kv_receiver, CommonKVReceiver
+                ):
+                    self._observe_direct_transfer_done(dr, pre_alloc_fill_len(dr.req))
+            if status_code == 0:
+                if poll in (KVPoll.Success, KVPoll.Failed) or early_ok:
+                    gated.append(KVPoll.Failed)
+                else:
+                    gated.append(poll)
+            elif poll == KVPoll.Success and status_code == 1:
+                gated.append(KVPoll.Transferring)
+            else:
+                gated.append(poll)
+        return gated
+
     def _pollers(self) -> list:
-        if self.scheduler.enable_decode_hicache:
-            return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue.items()]
         return [dr.kv_receiver for dr in self.queue.items()]
 
-    def _poll_with_metadata_gate(self) -> List[int]:
-        return poll_and_all_reduce(
+    def _poll_with_metadata_gate(self, cp_group=None) -> List[int]:
+        polls = poll_and_all_reduce(
             self._pollers(),
             self.gloo_group,
             decode_reqs=list(self.queue.items()),
             metadata_buffers=self.metadata_buffers,
         )
+        if self.scheduler.enable_decode_hicache:
+            return self._apply_hicache_restore_gate(polls, cp_group)
+        return polls
 
-    def _poll_with_staging(self) -> list:
-        return poll_and_all_reduce_with_staging(
+    def _poll_with_staging(self, cp_group=None) -> list:
+        polls = poll_and_all_reduce_with_staging(
             list(self.queue.items()),
             self.staging_handler,
             self.gloo_group,
             metadata_buffers=self.metadata_buffers,
             pollers=self._pollers(),
         )
+        if self.scheduler.enable_decode_hicache:
+            return self._apply_hicache_restore_gate(polls, cp_group)
+        return polls
+
+    def poll_hicache_transfers_for_pp(self) -> Dict[str, bool]:
+        """Progress local copies before proposing terminal transfers to the next stage."""
+        self.tree_cache.drain_decode_stage_loads()
+        if not self.queue:
+            return {}
+        requests = list(self.queue.items())
+        self._process_hicache_local_restores(requests)
+        cp_group = self.scheduler.attn_cp_cpu_group
+        polls = (
+            self._poll_with_staging(cp_group)
+            if self.enable_staging
+            else self._poll_with_metadata_gate(cp_group)
+        )
+        return {
+            dr.req.rid: poll == KVPoll.Failed
+            for dr, poll in zip(requests, polls)
+            if poll in (KVPoll.Success, KVPoll.Failed)
+        }
 
     def _init_staging_handler(self, kv_manager):
         """Create staging handler from kv_manager. Must be called exactly once."""
@@ -2955,11 +3070,24 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def publish_pending_metadata(self, polls: Optional[List[int]] = None) -> None:
         pending = []
         ready = []
+        enable_decode_hicache = bool(
+            getattr(getattr(self, "scheduler", None), "enable_decode_hicache", False)
+        )
         for i, decode_req in enumerate(self.queue.items()):
             metadata = decode_req.pending_metadata
             if metadata is None:
                 continue
-            poll = polls[i] if polls is not None else decode_req.kv_receiver.poll()
+            if polls is not None:
+                poll = polls[i]
+            elif enable_decode_hicache:
+                poll = HiCacheRestoreGatedKVReceiver(
+                    decode_req,
+                    enable_deferred_kv_release=getattr(
+                        self, "enable_deferred_kv_release", False
+                    ),
+                ).poll()
+            else:
+                poll = decode_req.kv_receiver.poll()
             pending.append(decode_req)
             ready.append(int(poll != KVPoll.Failed and metadata[0].query()))
         # Publish on every rank together so an abort cannot leave only some
@@ -2997,14 +3125,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             self.num_host_staged_landed = 0
             return [], {}
 
-        if self.scheduler.enable_decode_hicache:
-            self._process_hicache_local_restores(
-                [
-                    decode_req
-                    for decode_req in self.queue.items()
-                    if rids_to_check is None or decode_req.req.rid in rids_to_check
-                ]
-            )
+        # PP progresses every local restore before stage consensus. Still poll
+        # receivers here to publish metadata for requests outside this release.
+        if self.scheduler.enable_decode_hicache and rids_to_check is None:
+            self._process_hicache_local_restores(list(self.queue.items()))
 
         if self.enable_staging:
             polls = self._poll_with_staging()

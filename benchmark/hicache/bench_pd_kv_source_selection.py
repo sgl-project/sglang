@@ -12,7 +12,7 @@ Provides two clearly separated modes:
     Executes real concurrent multi-request KV tensor transfers across prefix
     lengths and concurrency levels using shared cached source prefix buffers
     and independent per-request destination + L2 staging buffers, auto-capped
-    to fit within Colab T4 VRAM (<= 2.5 GiB) and host RAM (<= 2.5 GiB) budgets.
+    to fit within Colab T4 VRAM (<= 2.0 GiB) and host RAM (<= 2.0 GiB) budgets.
     Destination and staging buffers are poisoned with a sentinel before every
     run, storage (L3->L2->device) and PD direct streams launch concurrently on
     a shared barrier, warmup is completely drained before resetting the steady-
@@ -48,7 +48,6 @@ from typing import Any, Optional
 import msgspec
 import torch
 
-from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
@@ -58,8 +57,8 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 from sglang.srt.disaggregation.decode_kv_source_selector import (
     DecodeKVSourceSelector,
     KVSourceCostConfig,
+    KVSourcePolicy,
 )
-from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HiCacheAck
 from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
@@ -781,7 +780,6 @@ def run_measured_hardware_benchmark(
                             direct_overhead_s=0.00002,
                             l2_overhead_s=0.00002,
                             l3_overhead_s=0.00005,
-                            min_split_gain_ratio=0.02,
                         )
                     )
                     cache, allocator, _, _, prealloc_q, _ = _build_radix_harness(
@@ -802,188 +800,157 @@ def run_measured_hardware_benchmark(
                     ratios: list[float] = []
                     choices_count = {"direct": 0, "split": 0, "full_storage": 0}
 
-                    with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override(
-                        policy
-                    ):
-                        # Execute rep=0 as warmup, completely drain before rep=1..repeats.
-                        for rep in range(repeats + 1):
-                            # Poison BOTH destination and L2 staging buffers outside timer.
-                            for r in range(conc):
-                                dst_decode_kvs[r][:fill_len].fill_(POISON_SENTINEL)
-                                l2_stage_kvs[r][:stage_len].fill_(POISON_SENTINEL)
-                                dst_decode_kvs[r][:l1_len].copy_(
-                                    prefill_src_kv[:l1_len]
-                                )
-                            if is_cuda:
-                                torch.cuda.synchronize(device)
+                    prealloc_q._kv_source_policy = KVSourcePolicy(policy)
+                    # Execute rep=0 as warmup, completely drain before rep=1..repeats.
+                    for rep in range(repeats + 1):
+                        # Poison BOTH destination and L2 staging buffers outside timer.
+                        for r in range(conc):
+                            dst_decode_kvs[r][:fill_len].fill_(POISON_SENTINEL)
+                            l2_stage_kvs[r][:stage_len].fill_(POISON_SENTINEL)
+                            dst_decode_kvs[r][:l1_len].copy_(prefill_src_kv[:l1_len])
+                        if is_cuda:
+                            torch.cuda.synchronize(device)
 
-                            admitted: list[tuple[int, Req, int, int, int]] = []
-                            with prealloc_q._track_admission_batch_load():
-                                for r in range(conc):
-                                    req = Req(
-                                        rid=f"hw-{policy}-{prefix_len}-c{conc}-r{rep}-{r}",
-                                        origin_input_text="",
-                                        origin_input_ids=tokens,
-                                        sampling_params=SamplingParams(
-                                            max_new_tokens=4
-                                        ),
-                                    )
-                                    req.kv.req_pool_idx = r + 1
-                                    result = match_kv_cache(
-                                        req, cache, req.origin_input_ids
-                                    )
-                                    req.lock = cache.lock(result.last_device_node)
-                                    pm = prealloc_q._build_decode_prefix_match(
-                                        req, result, align_size=page_size
-                                    )
-                                    if (
-                                        pm.l3_storage_hit_length > 0
-                                        and pm.l3_storage_hit_length
-                                        < cache.prefetch_threshold
-                                    ):
-                                        pm.l3_storage_hit_length = 0
-                                        if (
-                                            0
-                                            < pm.l2_host_hit_length
-                                            < cache.load_back_threshold
-                                        ):
-                                            pm.l2_host_hit_length = 0
-                                    prealloc_q._note_batch_admitted_load(pm, fill_len)
-                                    admitted.append(
-                                        (
-                                            r,
-                                            req,
-                                            pm.l2_host_hit_length,
-                                            pm.l3_storage_hit_length,
-                                            pm.decode_prefix_len,
-                                        )
-                                    )
-
-                            batch_bytes = (
-                                conc * (avail_total + suffix_len) * cell_kv_bytes
+                        admitted: list[tuple[int, Req, int, int, int]] = []
+                        prealloc_q._reset_admission_batch_load()
+                        for r in range(conc):
+                            req = Req(
+                                rid=f"hw-{policy}-{prefix_len}-c{conc}-r{rep}-{r}",
+                                origin_input_text="",
+                                origin_input_ids=tokens,
+                                sampling_params=SamplingParams(max_new_tokens=4),
                             )
+                            req.kv.req_pool_idx = r + 1
+                            result = match_kv_cache(req, cache, req.origin_input_ids)
+                            req.lock = cache.lock(result.last_device_node)
+                            pm = prealloc_q._build_decode_prefix_match(
+                                req, result, fill_len=fill_len, align_size=page_size
+                            )
+                            prealloc_q._note_batch_admitted_load(pm, fill_len)
+                            admitted.append(
+                                (
+                                    r,
+                                    req,
+                                    pm.l2_host_hit_length,
+                                    pm.l3_storage_hit_length,
+                                    pm.decode_prefix_len,
+                                )
+                            )
+                        batch_bytes = conc * (avail_total + suffix_len) * cell_kv_bytes
 
-                            # Launch storage (L3->L2->device) and direct (device->device)
-                            # concurrently across a barrier whose action records t0 atomically
-                            # right before releasing both threads.
-                            def _storage_worker():
-                                out: dict[int, tuple[float, float]] = {}
-                                for r, _, sel_l2, sel_l3, split_pos in admitted:
-                                    ts0 = time.perf_counter()
-                                    if sel_l2 + sel_l3 > 0:
-                                        if sel_l2 > 0:
-                                            l2_end = l1_len + sel_l2
-                                            if is_cuda:
-                                                with torch.cuda.stream(storage_stream):
-                                                    dst_decode_kvs[r][
-                                                        l1_len:l2_end
-                                                    ].copy_(
-                                                        host_l2_src_kv[l1_len:l2_end],
-                                                        non_blocking=True,
-                                                    )
-                                            else:
+                        # Launch storage (L3->L2->device) and direct (device->device)
+                        # concurrently across a barrier whose action records t0 atomically
+                        # right before releasing both threads.
+                        def _storage_worker():
+                            out: dict[int, tuple[float, float]] = {}
+                            for r, _, sel_l2, sel_l3, split_pos in admitted:
+                                ts0 = time.perf_counter()
+                                if sel_l2 + sel_l3 > 0:
+                                    if sel_l2 > 0:
+                                        l2_end = l1_len + sel_l2
+                                        if is_cuda:
+                                            with torch.cuda.stream(storage_stream):
                                                 dst_decode_kvs[r][l1_len:l2_end].copy_(
-                                                    host_l2_src_kv[l1_len:l2_end]
-                                                )
-                                        if sel_l3 > 0:
-                                            l3_start = l1_len + sel_l2
-                                            l2_stage_kvs[r][:sel_l3].copy_(
-                                                l3_storage_src_kv[l3_start:split_pos]
-                                            )
-                                            if is_cuda:
-                                                with torch.cuda.stream(storage_stream):
-                                                    dst_decode_kvs[r][
-                                                        l3_start:split_pos
-                                                    ].copy_(
-                                                        l2_stage_kvs[r][:sel_l3],
-                                                        non_blocking=True,
-                                                    )
-                                            else:
-                                                dst_decode_kvs[r][
-                                                    l3_start:split_pos
-                                                ].copy_(l2_stage_kvs[r][:sel_l3])
-                                        if is_cuda:
-                                            storage_stream.synchronize()
-                                    t_done = time.perf_counter()
-                                    out[r] = (t_done, max(1e-6, t_done - ts0))
-                                return out
-
-                            def _direct_worker():
-                                out: dict[int, tuple[float, float]] = {}
-                                for r, _, _, _, split_pos in admitted:
-                                    td0 = time.perf_counter()
-                                    if split_pos < fill_len:
-                                        if is_cuda:
-                                            with torch.cuda.stream(direct_stream):
-                                                dst_decode_kvs[r][
-                                                    split_pos:fill_len
-                                                ].copy_(
-                                                    prefill_src_kv[split_pos:fill_len],
+                                                    host_l2_src_kv[l1_len:l2_end],
                                                     non_blocking=True,
                                                 )
-                                            direct_stream.synchronize()
                                         else:
-                                            dst_decode_kvs[r][split_pos:fill_len].copy_(
-                                                prefill_src_kv[split_pos:fill_len]
+                                            dst_decode_kvs[r][l1_len:l2_end].copy_(
+                                                host_l2_src_kv[l1_len:l2_end]
                                             )
-                                    t_done = time.perf_counter()
-                                    out[r] = (t_done, max(1e-6, t_done - td0))
-                                return out
+                                    if sel_l3 > 0:
+                                        l3_start = l1_len + sel_l2
+                                        l2_stage_kvs[r][:sel_l3].copy_(
+                                            l3_storage_src_kv[l3_start:split_pos]
+                                        )
+                                        if is_cuda:
+                                            with torch.cuda.stream(storage_stream):
+                                                dst_decode_kvs[r][
+                                                    l3_start:split_pos
+                                                ].copy_(
+                                                    l2_stage_kvs[r][:sel_l3],
+                                                    non_blocking=True,
+                                                )
+                                        else:
+                                            dst_decode_kvs[r][l3_start:split_pos].copy_(
+                                                l2_stage_kvs[r][:sel_l3]
+                                            )
+                                    if is_cuda:
+                                        storage_stream.synchronize()
+                                t_done = time.perf_counter()
+                                out[r] = (t_done, max(1e-6, t_done - ts0))
+                            return out
 
-                            _, batch_wall_s, req_lats_ms, s_res, d_res = (
-                                _run_barrier_timed_dual_branches(
-                                    executor,
-                                    admitted,
-                                    fill_len,
-                                    _storage_worker,
-                                    _direct_worker,
-                                    sync_after=(
-                                        (lambda: torch.cuda.synchronize(device))
-                                        if is_cuda
-                                        else None
-                                    ),
-                                )
-                            )
-
-                            for r, _, sel_l2, sel_l3, split_pos in admitted:
-                                _, s_svc = s_res[r]
-                                _, d_svc = d_res[r]
-                                if sel_l2 + sel_l3 > 0:
-                                    selector.observe_storage_restore(
-                                        sel_l2, sel_l3, s_svc
-                                    )
+                        def _direct_worker():
+                            out: dict[int, tuple[float, float]] = {}
+                            for r, _, _, _, split_pos in admitted:
+                                td0 = time.perf_counter()
                                 if split_pos < fill_len:
-                                    selector.observe_direct_transfer(
-                                        fill_len - split_pos, d_svc
-                                    )
-
-                            # Warmup rep=0 is completely drained above; only record rep >= 1.
-                            if rep > 0:
-                                for r, _, sel_l2, sel_l3, _ in admitted:
-                                    if not torch.equal(
-                                        dst_decode_kvs[r][:fill_len],
-                                        prefill_src_kv[:fill_len],
-                                    ):
-                                        integrity_verified = False
-                                    total_verified_requests += 1
-                                    sel_total = sel_l2 + sel_l3
-                                    ratios.append(
-                                        sel_total / avail_total
-                                        if avail_total > 0
-                                        else 0.0
-                                    )
-                                    if sel_total == 0:
-                                        choices_count["direct"] += 1
-                                    elif sel_total == avail_total:
-                                        choices_count["full_storage"] += 1
+                                    if is_cuda:
+                                        with torch.cuda.stream(direct_stream):
+                                            dst_decode_kvs[r][split_pos:fill_len].copy_(
+                                                prefill_src_kv[split_pos:fill_len],
+                                                non_blocking=True,
+                                            )
+                                        direct_stream.synchronize()
                                     else:
-                                        choices_count["split"] += 1
-                                per_req_latencies_ms.extend(req_lats_ms)
-                                batch_wall_s_list.append(batch_wall_s)
-                                batch_bytes_list.append(batch_bytes)
+                                        dst_decode_kvs[r][split_pos:fill_len].copy_(
+                                            prefill_src_kv[split_pos:fill_len]
+                                        )
+                                t_done = time.perf_counter()
+                                out[r] = (t_done, max(1e-6, t_done - td0))
+                            return out
 
-                            for _, req, _, _, _ in admitted:
-                                cache.unlock(req.lock)
+                        _, batch_wall_s, req_lats_ms, s_res, d_res = (
+                            _run_barrier_timed_dual_branches(
+                                executor,
+                                admitted,
+                                fill_len,
+                                _storage_worker,
+                                _direct_worker,
+                                sync_after=(
+                                    (lambda: torch.cuda.synchronize(device))
+                                    if is_cuda
+                                    else None
+                                ),
+                            )
+                        )
+
+                        for r, _, sel_l2, sel_l3, split_pos in admitted:
+                            _, s_svc = s_res[r]
+                            _, d_svc = d_res[r]
+                            if sel_l2 + sel_l3 > 0:
+                                selector.observe_storage_restore(sel_l2, sel_l3, s_svc)
+                            if split_pos < fill_len:
+                                selector.observe_direct_transfer(
+                                    fill_len - split_pos, d_svc
+                                )
+
+                        # Warmup rep=0 is completely drained above; only record rep >= 1.
+                        if rep > 0:
+                            for r, _, sel_l2, sel_l3, _ in admitted:
+                                if not torch.equal(
+                                    dst_decode_kvs[r][:fill_len],
+                                    prefill_src_kv[:fill_len],
+                                ):
+                                    integrity_verified = False
+                                total_verified_requests += 1
+                                sel_total = sel_l2 + sel_l3
+                                ratios.append(
+                                    sel_total / avail_total if avail_total > 0 else 0.0
+                                )
+                                if sel_total == 0:
+                                    choices_count["direct"] += 1
+                                elif sel_total == avail_total:
+                                    choices_count["full_storage"] += 1
+                                else:
+                                    choices_count["split"] += 1
+                            per_req_latencies_ms.extend(req_lats_ms)
+                            batch_wall_s_list.append(batch_wall_s)
+                            batch_bytes_list.append(batch_bytes)
+
+                        for _, req, _, _, _ in admitted:
+                            cache.unlock(req.lock)
 
                     if l1_holder is not None:
                         cache.unlock(l1_holder)
@@ -1124,35 +1091,33 @@ def _simulate_regime_cell(
     prefill_free_at = 0.0
     now = 0.0
 
-    inflight_heap: list[
-        tuple[float, int, DecodeRequest, int, int, float, int, float]
-    ] = []
+    inflight_heap: list[tuple[float, int, DecodeRequest]] = []
+    direct_events: list[tuple[float, int, DecodeRequest, float]] = []
+    storage_events: list[tuple[float, int, DecodeRequest, float]] = []
     latencies_ms: list[float] = []
     storage_ratios: list[float] = []
     choices_count = {"direct": 0, "split": 0, "full_storage": 0}
     warmup_reqs = max(concurrency, 4)
 
     def _retire_finished(up_to_time: float) -> None:
+        # A finished path stops contributing backlog before the other finishes.
+        while direct_events and direct_events[0][0] <= up_to_time:
+            _, _, dr, duration = heapq.heappop(direct_events)
+            dr.direct_transfer_done = True
+            dr.kv_receiver.kv_transfer_duration_s = duration
+            transfer_q._observe_direct_transfer_done(dr, fill_len)
+        while storage_events and storage_events[0][0] <= up_to_time:
+            _, _, dr, duration = heapq.heappop(storage_events)
+            dr.hicache_restore_status = HiCacheRestoreResult.READY
+            cache.ongoing_prefetch.pop(dr.req.cache_request_handle, None)
+            pm = dr.prefix_match
+            selector.observe_storage_restore(
+                pm.l2_host_hit_length, pm.l3_storage_hit_length, duration
+            )
         while inflight_heap and inflight_heap[0][0] <= up_to_time:
-            (
-                _,
-                _,
-                dr,
-                s_l2,
-                s_l3,
-                dur_storage,
-                d_toks,
-                dur_direct,
-            ) = heapq.heappop(inflight_heap)
+            _, _, dr = heapq.heappop(inflight_heap)
             transfer_q.remove(dr)
-            if s_l3 > 0:
-                cache.ongoing_prefetch.pop(dr.req.cache_request_handle, None)
             cache.unlock(dr.req.lock)
-            if s_l2 + s_l3 > 0:
-                selector.observe_storage_restore(s_l2, s_l3, dur_storage)
-            if d_toks > 0:
-                dr.kv_receiver.kv_transfer_duration_s = dur_direct
-                transfer_q._observe_direct_transfer_done(dr, fill_len)
 
     def _submit_one(idx: int) -> tuple[float, int, int, float]:
         nonlocal l3_free_at, l2_free_at, direct_free_at, prefill_free_at
@@ -1165,21 +1130,14 @@ def _simulate_regime_cell(
         req.kv.req_pool_idx = (idx % 32) + 1
         result = match_kv_cache(req, cache, req.origin_input_ids)
         req.lock = cache.lock(result.last_device_node)
-        pm = prealloc_q._build_decode_prefix_match(req, result, align_size=page_size)
+        pm = prealloc_q._build_decode_prefix_match(
+            req, result, fill_len=fill_len, align_size=page_size
+        )
         sel_l2 = pm.l2_host_hit_length
         sel_l3 = pm.l3_storage_hit_length
-        if sel_l3 > 0 and (
-            sel_l3 < cache.prefetch_threshold or controller.prefetch_rate_limited()
-        ):
-            pm.l3_storage_hit_length = 0
-            sel_l3 = 0
-            if 0 < pm.l2_host_hit_length < cache.load_back_threshold:
-                pm.l2_host_hit_length = 0
-                sel_l2 = 0
-
         dr = DecodeRequest(
             req=req,
-            kv_receiver=SimpleNamespace(poll=lambda: KVPoll.Success),
+            kv_receiver=SimpleNamespace(kv_transfer_duration_s=None),
             prefix_match=pm,
             hicache_restore_status=HiCacheRestoreResult.PENDING,
         )
@@ -1230,60 +1188,52 @@ def _simulate_regime_cell(
 
         t_ready = max(t_storage_done, t_direct_done)
         kv_wait_ms = (t_ready - now) * 1000.0
-        heapq.heappush(
-            inflight_heap,
-            (
-                t_ready,
-                idx,
-                dr,
-                sel_l2,
-                sel_l3,
-                storage_service_s,
-                direct_tokens,
-                direct_service_s,
-            ),
-        )
+        heapq.heappush(inflight_heap, (t_ready, idx, dr))
+        if direct_tokens:
+            heapq.heappush(direct_events, (t_direct_done, idx, dr, direct_service_s))
+        if s_total:
+            heapq.heappush(storage_events, (t_storage_done, idx, dr, storage_service_s))
         return t_ready, sel_l2, sel_l3, kv_wait_ms
 
-    with envs.SGLANG_USE_DISAGG_DECODE_KV_SOURCE_POLICY.override(policy):
-        # Phase 1: Warmup requests (to calibrate EWMA) — completely drained before timing!
-        for idx in range(warmup_reqs):
-            while len(inflight_heap) >= concurrency:
-                now = max(now, inflight_heap[0][0])
-                _retire_finished(now)
-            _submit_one(idx)
+    prealloc_q._kv_source_policy = KVSourcePolicy(policy)
+    # Phase 1: Warmup requests (to calibrate EWMA) — completely drained before timing!
+    for idx in range(warmup_reqs):
+        while len(inflight_heap) >= concurrency:
+            now = max(now, inflight_heap[0][0])
+            _retire_finished(now)
+        _submit_one(idx)
 
-        # Drain warmup completely and reset virtual throughput clock to 0.0.
-        if inflight_heap:
-            final_warmup_t = max(item[0] for item in inflight_heap)
-            _retire_finished(final_warmup_t + 1.0)
-        now = 0.0
-        l3_free_at = 0.0
-        l2_free_at = 0.0
-        direct_free_at = 0.0
-        prefill_free_at = 0.0
-        measure_end_t = 0.0
+    # Drain warmup completely and reset virtual throughput clock to 0.0.
+    if inflight_heap:
+        final_warmup_t = max(item[0] for item in inflight_heap)
+        _retire_finished(final_warmup_t + 1.0)
+    now = 0.0
+    l3_free_at = 0.0
+    l2_free_at = 0.0
+    direct_free_at = 0.0
+    prefill_free_at = 0.0
+    measure_end_t = 0.0
 
-        # Phase 2: Timed steady-state requests from clean t = 0.0.
-        for idx in range(warmup_reqs, warmup_reqs + num_requests):
-            while len(inflight_heap) >= concurrency:
-                now = max(now, inflight_heap[0][0])
-                _retire_finished(now)
-            t_ready, sel_l2, sel_l3, kv_wait_ms = _submit_one(idx)
-            measure_end_t = max(measure_end_t, t_ready)
-            latencies_ms.append(kv_wait_ms)
-            s_total = sel_l2 + sel_l3
-            storage_ratios.append(s_total / avail_total if avail_total > 0 else 0.0)
-            if s_total == 0:
-                choices_count["direct"] += 1
-            elif s_total == avail_total:
-                choices_count["full_storage"] += 1
-            else:
-                choices_count["split"] += 1
+    # Phase 2: Timed steady-state requests from clean t = 0.0.
+    for idx in range(warmup_reqs, warmup_reqs + num_requests):
+        while len(inflight_heap) >= concurrency:
+            now = max(now, inflight_heap[0][0])
+            _retire_finished(now)
+        t_ready, sel_l2, sel_l3, kv_wait_ms = _submit_one(idx)
+        measure_end_t = max(measure_end_t, t_ready)
+        latencies_ms.append(kv_wait_ms)
+        s_total = sel_l2 + sel_l3
+        storage_ratios.append(s_total / avail_total if avail_total > 0 else 0.0)
+        if s_total == 0:
+            choices_count["direct"] += 1
+        elif s_total == avail_total:
+            choices_count["full_storage"] += 1
+        else:
+            choices_count["split"] += 1
 
-        if inflight_heap:
-            final_t = max(item[0] for item in inflight_heap)
-            _retire_finished(final_t + 1.0)
+    if inflight_heap:
+        final_t = max(item[0] for item in inflight_heap)
+        _retire_finished(final_t + 1.0)
 
     if l1_holder is not None:
         cache.unlock(l1_holder)

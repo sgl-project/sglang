@@ -781,7 +781,14 @@ class TestCommonReceiverLifecycle(CustomTestCase):
                     self.assertIsNone(receiver.kv_transfer_duration_s)
 
     def test_kv_duration_requires_all_ranks_and_uses_slowest(self):
-        for slow in (None, 0.008):
+        for slow, expected in (
+            (None, None),
+            (0.0, None),
+            (-0.1, None),
+            (float("nan"), None),
+            (float("inf"), None),
+            (0.008, 0.008),
+        ):
             receiver, manager = self._make_receiver()
             manager.required_prefill_response_num_table[17] = 2
             for rank, duration in ((3, 0.005), (3, 0.030), (4, slow)):
@@ -794,7 +801,7 @@ class TestCommonReceiverLifecycle(CustomTestCase):
                 if rank == 3:
                     self.assertIsNone(receiver.kv_transfer_duration_s)
             self.assertEqual(receiver.poll(), KVPoll.Success)
-            self.assertEqual(receiver.kv_transfer_duration_s, slow)
+            self.assertEqual(receiver.kv_transfer_duration_s, expected)
 
     def test_chunk_ready_round_trip(self):
         _, manager = self._make_receiver()

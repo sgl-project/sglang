@@ -1840,6 +1840,11 @@ class CommonKVManager(BaseKVManager):
             expected_response_num = self.required_prefill_response_num_table.get(
                 bootstrap_room
             )
+            if (
+                kv_transfer_duration_s is not None
+                and not 0 < kv_transfer_duration_s < float("inf")
+            ):
+                kv_transfer_duration_s = None
             completed_ranks.setdefault(prefill_rank, kv_transfer_duration_s)
             if expected_response_num is None:
                 logger.warning(
