@@ -18,6 +18,8 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestDsparkVpShardedAccept(CustomTestCase):
+    # CUDA verifies seeded requests with target draws, not blockwise rejection.
+    @patch("sglang.srt.speculative.dspark_components.dspark_verify._is_cuda", False)
     def test_seeded_blockwise_accept_gathers_draft_vocab(self):
         """Identical target and draft laws must accept the whole draft block."""
         from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (

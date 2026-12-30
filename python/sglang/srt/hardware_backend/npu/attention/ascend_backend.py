@@ -419,6 +419,7 @@ class AscendAttnBackend(AttentionBackend):
     # without it (unit tests, non-SWA models) on the plain attention path.
     prefill_aware_swa = False
     ring_swa = False
+    use_hif8 = False
 
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
@@ -430,6 +431,9 @@ class AscendAttnBackend(AttentionBackend):
             speculative_step_id + 1, device="npu"
         )
         self.page_size = model_runner.page_size
+        self._is_dspark_target = (
+            not self.is_draft_worker and model_runner.spec_algorithm.is_dspark()
+        )
         self._init_dspark_ragged_verify(model_runner)
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
@@ -1728,6 +1732,14 @@ class AscendAttnBackend(AttentionBackend):
         ):
             # These backends update their KV lengths in place before replay.
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
+        elif (
+            forward_mode.is_target_verify()
+            and self._is_dspark_target
+            and not self.dense_mlp_dcp_target
+        ):
+            # DSA DCP target workers need to update their KV lengths in place
+            # before replay, so capture a mutable buffer.
+            metadata.seq_lens = torch.empty_like(seq_lens)
         else:
             metadata.seq_lens = seq_lens
         if self.dense_mla_dcp_target and forward_mode.is_target_verify():
@@ -3010,6 +3022,11 @@ class AscendAttnBackend(AttentionBackend):
                 )
         q_nope, q_pe = q, q_rope
         k_nope, k_pe = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+
+        if self.use_hif8:
+            return self._forward_hif8_sparse(
+                q_nope, k_nope, topk_indices, layer, forward_batch, is_prefill
+            )
 
         # The BF16 MLA interface needs explicit zero RoPE tensors.
         if (
