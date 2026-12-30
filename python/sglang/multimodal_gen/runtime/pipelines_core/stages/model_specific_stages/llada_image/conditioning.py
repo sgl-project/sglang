@@ -273,6 +273,9 @@ class LLaDAImageTextEncoderRunner:
         from sglang.srt.managers.overlap_utils import resolve_forward_inputs
         from sglang.srt.managers.req import Req as SRTReq
         from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+            DecodeTokenEstimator,
+        )
         from sglang.srt.managers.scheduler_components.prefill_admission import (
             AddReqResult,
             PrefillAdder,
@@ -324,7 +327,7 @@ class LLaDAImageTextEncoderRunner:
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             None,
-            0.5,
+            DecodeTokenEstimator.fixed(0.5),
             self.server_args.max_prefill_tokens,
             chunked_prefill_size,
             prefill_max_requests=len(reqs),

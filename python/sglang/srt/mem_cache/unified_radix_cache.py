@@ -722,11 +722,6 @@ class UnifiedRadixCache(BasePrefixCache):
             ) = HybridCacheController.parse_storage_backend_extra_config(
                 get_memory().hicache_storage_backend_extra_config
             )
-            if server_args.file_storage_path:
-                storage_extra_config = dict(storage_extra_config or {})
-                storage_extra_config.setdefault(
-                    "file_storage_path", server_args.file_storage_path
-                )
 
         attach_hybrid_pool_to_unified_cache(
             self,
@@ -4729,6 +4724,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_loaded_tokens_by_reqid.pop(request, 0),
             self.prefetch_loaded_storage_start_by_reqid.pop(request, None),
         )
+
+    def pop_prefetch_rejected_tokens(self, request: CacheRequestHandle) -> int:
+        """Pop the HBM-rejected token count recorded for a failed prefetch."""
+        return self.linker.rejected_tokens.pop(request, 0) if self.linker else 0
 
     def staged_storage_prefix_end(self, request: CacheRequestHandle) -> int:
         if self.buffer_pipeline is None:
