@@ -2443,6 +2443,7 @@ class UpdateWeightFromDiskReqOutput(BaseReq, kw_only=True):
     num_paused_requests: int = 0
     # Loading can succeed even when the subsequent cache flush is refused.
     weights_loaded: bool = False
+    cache_flush_attempted: bool = False
 
 
 class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
@@ -2505,6 +2506,7 @@ class UpdateWeightsFromTensorReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str
     weights_loaded: bool = False
+    cache_flush_attempted: bool = False
 
 
 class InitWeightsSendGroupForRemoteInstanceReqInput(BaseReq, kw_only=True):
@@ -2658,6 +2660,8 @@ class BeginWeightUpdateReqInput(BaseReq, kw_only=True):
     # Check version-update support before the trainer enters its broadcast.
     # This does not publish a version or replace the version on each load call.
     weight_version: Optional[str] = None
+    # Internal multi-shard coordination; rid identifies the prepared operation.
+    phase: Literal["execute", "prepare", "commit", "cancel"] = "execute"
 
 
 class BeginWeightUpdateReqOutput(BaseReq, kw_only=True):
@@ -2667,6 +2671,8 @@ class BeginWeightUpdateReqOutput(BaseReq, kw_only=True):
 
 class EndWeightUpdateReqInput(BaseReq, kw_only=True):
     """Close the weight-update session opened by BeginWeightUpdateReqInput."""
+
+    phase: Literal["execute", "prepare", "commit", "cancel"] = "execute"
 
 
 class EndWeightUpdateReqOutput(BaseReq, kw_only=True):

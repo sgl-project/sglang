@@ -797,7 +797,7 @@ impl SglangService for GrpcService {
             .into_inner()
             .selector
             .unwrap_or_else(|| "all".into());
-        update_response(self.core.begin_weight_update(selector).await)
+        update_response(self.core.begin_weight_update(selector, None).await)
     }
 
     async fn end_weight_update(

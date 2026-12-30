@@ -60,6 +60,7 @@ class _PPStage:
         s.spec_algorithm = SpeculativeAlgorithm.NONE
         s.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         s.pause_state = PauseState()
+        s.weight_updater = SimpleNamespace(_pending_session_control=None)
         s._sched_idled = False
         s.increment_scheduler_iterations = mock.Mock()
         s.invariant_checker = mock.Mock()
