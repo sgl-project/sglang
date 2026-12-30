@@ -81,11 +81,13 @@ class TestGemm(CustomTestCase):
         M=[1, 4, 16, 256],
         N=[1, 12, 36],
         K=[32 * 16],
-        dtype=[torch.bfloat16, torch.float16],
         has_bias=[False, True],
         use_post_sigmul=[False, True],
     )
-    def test_gemm_with_small_oc(self, M, N, K, dtype, has_bias, use_post_sigmul):
+    def test_gemm_with_small_oc(self, M, N, K, has_bias, use_post_sigmul):
+        # weight_packed_linear with float16 VNNI-2 weights requires AMX-FP16 (GNR+);
+        # SPR CI runners only support AMX-BF16/INT8.
+        dtype = torch.bfloat16
         use_post_sigmul = use_post_sigmul and N == 1
         mat_mul = None if not use_post_sigmul else torch.randn(M, 2 * K, dtype=dtype)
         mat1 = torch.randn(M, K, dtype=dtype)
@@ -104,9 +106,7 @@ class TestGemm(CustomTestCase):
             atol = rtol = precision[ref.dtype]
             torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
         else:
-            for out_dtype in (
-                (None, torch.float32) if dtype == torch.bfloat16 else (None,)
-            ):
+            for out_dtype in (None, torch.float32):
                 expected_dtype = out_dtype if out_dtype is not None else dtype
                 out = torch.ops.sgl_kernel.weight_packed_linear(
                     mat1, packed_mat2, bias, True, out_dtype
