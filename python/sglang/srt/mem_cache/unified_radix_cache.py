@@ -6068,16 +6068,15 @@ class UnifiedRadixCache(BasePrefixCache):
             return self.linker.load_back(req)
         last_best_match_device_node_id = req.last_node
 
+        # A state slot another writer owns is not this cache's to restore, so
+        # its host hit neither asks for a load-back nor falls back to the
+        # anchor's state below (see InitLoadBackParams.load_request_state).
+        state_host_hit = params.load_request_state and req.mamba_host_hit_length > 0
         if (
             self.tree_core.is_full_device_evicted(best_match_node_id)
             or params.host_hit_length > 0
-            or (
-                req is not None
-                and (
-                    req.mamba_host_hit_length > 0
-                    or any(req.window_host_hit_lengths.values())
-                )
-            )
+            or state_host_hit
+            or any(req.window_host_hit_lengths.values())
         ):
             # ongoing_load_back is keyed by anchor. A host-only mamba
             # checkpoint stays off the device after its load, so another
@@ -6121,7 +6120,9 @@ class UnifiedRadixCache(BasePrefixCache):
             # its device Mamba state. A non-root anchor without one (host-only
             # checkpoints) would extend from zeros, so admission retries instead;
             # past LOAD_BACK_REFUSAL_LIMIT the request matches from root.
-            if self._anchor_lacks_mamba_state(last_best_match_device_node_id):
+            if params.load_request_state and self._anchor_lacks_mamba_state(
+                last_best_match_device_node_id
+            ):
                 req.load_back_refusals += 1
                 return None
 

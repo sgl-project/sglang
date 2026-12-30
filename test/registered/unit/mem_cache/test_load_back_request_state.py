@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.managers.req import Req
+from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.unified_cache.components import (
     BASE_COMPONENT_TYPE,
@@ -20,6 +21,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
 from sglang.srt.mem_cache.unified_cache.components.base import PrepareLoadBackResult
 from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -27,6 +29,8 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 NODE_ID = 1
+# The device node a refused load-back falls back to.
+ANCHOR = 2
 # The checkpoint the tree holds on the host, and the request's own slot.
 NODE_HOST_SLOT, REQUEST_SLOT = 5, 99
 
@@ -146,6 +150,49 @@ class TestLoadBackRequestState(CustomTestCase):
                 )
                 self.assertIs(req.kv.mamba_cow_src_index, expected)
                 self.assertFalse(req.kv.mamba_needs_clear)
+
+    def test_a_state_hit_the_peer_owns_neither_loads_nor_refuses(self):
+        """A follower reaches the anchor once the first restore published its
+        KV: only the host-only checkpoint is left, and that slot is the peer's.
+        Asking for it loads nothing, and the refusal would fail the request."""
+        asked = []
+
+        def refuse_load_back(*args, **kwargs):
+            asked.append(kwargs["load_request_state"])
+            return False
+
+        cache = SimpleNamespace(
+            buffer_pipeline=None,
+            linker=None,
+            tree_core=SimpleNamespace(is_full_device_evicted=lambda node_id: False),
+            _mamba_host_only_checkpoint=lambda: True,
+            ongoing_load_back={},
+            load_back=refuse_load_back,
+            _anchor_lacks_mamba_state=lambda node_id: True,
+        )
+
+        for load_request_state, expected in ((False, (0, ANCHOR)), (True, None)):
+            with self.subTest(load_request_state=load_request_state):
+                asked.clear()
+                req = _request()
+                req.last_node = ANCHOR
+                # The node keeps its checkpoint on the host, so the match
+                # reports a state hit even with the KV back on the device.
+                req.mamba_host_hit_length = 1
+
+                out = UnifiedRadixCache.init_load_back(
+                    cache,
+                    InitLoadBackParams(
+                        best_match_node=NODE_ID,
+                        host_hit_length=0,
+                        req=req,
+                        load_request_state=load_request_state,
+                    ),
+                )
+
+                self.assertEqual(out, expected)
+                self.assertEqual(asked, [True] if load_request_state else [])
+                self.assertEqual(req.load_back_refusals, int(load_request_state))
 
     def test_nothing_is_preallocated_for_a_slot_the_request_does_not_own(self):
         """prepare_load_back must not take a state slot for the restore."""
