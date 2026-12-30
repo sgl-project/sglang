@@ -87,15 +87,7 @@ def _serves_block_fp8_as_mxfp8_on_flashinfer(model_runner: ModelRunner) -> bool:
 
 
 def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
-    """Whether an elastic-EP offset joiner warms up outside cohort recapture.
-
-    When ``ModelRunner._joiner_ready_is_deferred()`` is true, a target joiner
-    defers warmup until ``_recapture_elastic_cuda_graphs``, where primary and
-    joiner ranks run the autotune dummy forward together. Otherwise the joiner
-    runs ``EagerRunner.warmup`` alone while the primary is not calling NIXL
-    ``connect_ranks``, so an autotune dummy forward would deadlock the NIXL
-    rendezvous.
-    """
+    """A joiner not deferred to cohort recapture warms up alone; a dummy forward would hang in NIXL connect_ranks."""
     return bool(
         get_exec().moe.is_ep_offset_joiner
         and not model_runner._joiner_ready_is_deferred()
@@ -103,18 +95,12 @@ def is_solo_elastic_ep_joiner_warmup(model_runner: ModelRunner) -> bool:
 
 
 def maybe_load_flashinfer_autotune_cache(model_runner: ModelRunner) -> bool:
-    """Load persisted per-rank FlashInfer tactics without running a warmup forward.
-
-    Used when a solo elastic-EP joiner skips the autotune dummy forward to avoid
-    an unmatched NIXL rendezvous; if a matching cache file already exists on
-    disk (for example in a shared cache directory), its tactics are still loaded
-    into ``AutoTuner`` before serving.
-    """
+    """Load persisted per-rank FlashInfer tactics without running a warmup forward."""
     mr = model_runner
     if (
         not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
         or not _supports_flashinfer_autotune(
-            mr, for_speculative_draft=getattr(mr, "is_draft_worker", False)
+            mr, for_speculative_draft=mr.is_draft_worker
         )
     ):
         return False
@@ -153,9 +139,6 @@ def should_run_flashinfer_autotune(
 ) -> bool:
     """Check if flashinfer autotune should be run."""
     if is_solo_elastic_ep_joiner_warmup(model_runner):
-        # An offset joiner without deferred decode-graph recapture runs warmup
-        # alone; a dummy forward would dispatch through NIXL before the primary
-        # enters connect_ranks and deadlock the rendezvous.
         return False
     return _supports_flashinfer_autotune(
         model_runner, for_speculative_draft=for_speculative_draft
@@ -916,7 +899,7 @@ def maybe_flashinfer_autotune_extend(
     The decode-shaped autotune only covers token counts up to
     ``decode_num_tokens`` (decode or speculative verify rows), so larger
     prefill/extend batches fall outside the tuned buckets and run flashinfer's
-    default heuristic, which can be far slower than the tuned tactic (e.g.
+    default heuristic — which can be far slower than the tuned tactic (e.g.
     trtllm-gen fp4 MoE is ~30% slower untuned at >=8k tokens on sm100). One
     extra forward at the largest per-rank extend token count tunes all buckets
     up to it. A model-owned ``autotune_prefill_kernels`` hook instead receives

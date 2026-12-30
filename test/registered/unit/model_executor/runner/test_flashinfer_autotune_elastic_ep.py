@@ -41,6 +41,7 @@ class _FakeModelRunner:
         self.device = "cuda"
         self.dtype = torch.bfloat16
         self.is_draft_worker = False
+        self.live_scale = None
         self.model = SimpleNamespace()
         self.model_config = SimpleNamespace(
             hf_config=SimpleNamespace(), quantization=None
@@ -104,27 +105,23 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
             )
         )
 
-    def warmup(self, decode):
-        config = CudaGraphConfig(
+    def _graph_config(self, decode):
+        return CudaGraphConfig(
             decode=PhaseConfig(backend=decode, bs=[1, 2, 4]),
             prefill=PhaseConfig(backend=Backend.DISABLED, bs=[]),
         )
+
+    def warmup(self, decode):
         runner = Mock(spec=base_runner.BaseRunner)
         runner.model_runner = self.mr
         runner._autotune_buffers.return_value = (object(), 1)
         with (
-            get_exec().graph.override(cuda_graph_config=config),
+            get_exec().graph.override(cuda_graph_config=self._graph_config(decode)),
             patch.object(base_runner, "attach_flashinfer_managed_autotune_cache"),
             patch.object(base_runner, "prepare_megakernel"),
             patch.object(base_runner, "hybrid_gdn_config", return_value=None),
             patch.object(base_runner, "maybe_flashinfer_autotune_extend") as extend,
         ):
-            if self.mr.is_draft_worker:
-                self.assertFalse(
-                    autotune.should_run_flashinfer_autotune(
-                        self.mr, for_speculative_draft=True
-                    )
-                )
             base_runner.BaseRunner._warmup(runner)
         self.assertEqual(extend.call_count, runner._flashinfer_autotune.call_count)
         return runner._flashinfer_autotune
@@ -146,19 +143,39 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
             with (
                 self.subTest(joiner=joiner, decode=decode),
                 get_exec().moe.override(is_ep_offset_joiner=joiner),
+                get_exec().graph.override(cuda_graph_config=self._graph_config(decode)),
             ):
                 self.mr._kernel_warmed_up = False
+                self.assertFalse(autotune.is_solo_elastic_ep_joiner_warmup(self.mr))
+                self.assertTrue(autotune.should_run_flashinfer_autotune(self.mr))
                 self.warmup(decode).assert_called_once()
+                self.assertTrue(self.mr._kernel_warmed_up)
                 self.load.assert_not_called()
 
     def test_speculative_draft_joiner_loads_draft_cache(self):
+        target_path = autotune.flashinfer_autotune_cache_path(self.mr)
         self.mr.is_draft_worker = True
         self.mr.spec_algorithm.is_speculative.return_value = True
         path = autotune.flashinfer_autotune_cache_path(self.mr)
+        self.assertNotEqual(path, target_path)
         path.touch()
-        self.warmup(Backend.FULL).assert_not_called()
+        with (
+            get_exec().graph.override(
+                cuda_graph_config=self._graph_config(Backend.FULL)
+            ),
+            self.assertLogs(autotune.logger, level="INFO") as logs,
+        ):
+            self.assertTrue(autotune.is_solo_elastic_ep_joiner_warmup(self.mr))
+            self.assertFalse(
+                autotune.should_run_flashinfer_autotune(
+                    self.mr, for_speculative_draft=True
+                )
+            )
+            self.warmup(Backend.FULL).assert_not_called()
         self.kernels.assert_called_once_with(self.mr, for_speculative_draft=True)
         self.load.assert_called_once_with(str(path))
+        self.assertIn("loaded cached tactics", logs.output[0])
+        self.assertIn(str(path), logs.output[0])
 
     def test_missing_cache_in_readonly_directory(self):
         self.cache_root.chmod(0o555)
