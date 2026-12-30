@@ -1343,6 +1343,52 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 resolve("fp8", meta, device="cpu" if arch == "cpu" else "cuda")
 
+    def test_glm5_next_draft_moe(self):
+        """BF16 NextN must accept one-sided dispatch without overriding the target."""
+        from sglang.srt.arg_groups.overrides import (
+            _speculative_moe_runner_default,
+            run_post_process_pass,
+        )
+
+        cutedsl = "flashinfer_cutedsl"
+        trtllm = "flashinfer_trtllm"
+        a2a = "flashinfer_nvlink_one_sided"
+        defaults = dict(
+            model_path="dummy",
+            quantization="modelopt_fp4",
+            moe_runner_backend=cutedsl,
+            moe_a2a_backend=a2a,
+            speculative_algorithm="EAGLE",
+        )
+        for changes, expected in (
+            ({}, trtllm),
+            (
+                dict(speculative_algorithm="NEXTN", speculative_moe_a2a_backend=a2a),
+                trtllm,
+            ),
+            (dict(speculative_draft_model_quantization="unquant"), trtllm),
+            (dict(speculative_moe_runner_backend="auto"), "auto"),
+            (dict(speculative_moe_a2a_backend="none"), cutedsl),
+            (dict(moe_a2a_backend="none"), cutedsl),
+            (dict(speculative_draft_model_path="external"), cutedsl),
+            (dict(speculative_algorithm="STANDALONE"), cutedsl),
+            (dict(quantization="fp8"), cutedsl),
+            (dict(speculative_draft_model_quantization="fp8"), cutedsl),
+        ):
+            with self.subTest(**changes), override_platform(is_sm100=True):
+                args = ServerArgs(**(defaults | changes))
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        architectures=["Glm5NextForConditionalGeneration"]
+                    )
+                )
+                handle_missing_default_values(args)
+                run_post_process_pass(args, _speculative_moe_runner_default)
+                self.assertEqual(resolution_result(args, "moe_runner_backend"), cutedsl)
+                self.assertEqual(
+                    resolution_result(args, "speculative_moe_runner_backend"), expected
+                )
+
     def test_draft_moe_runner_backend_explicitness(self):
         # The draft's NVFP4 MoE layers take their own answer from the draft's
         # resolved MoE choices: a draft backend the user passed is
