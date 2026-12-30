@@ -411,6 +411,27 @@ class TestReceiverControlMessages(CustomTestCase):
         receiver.clear()
         self.assertNotIn("prefill:8998", mgr.prefill_info_table)
 
+    def test_a_room_waiting_out_its_prefill_drops_the_endpoints_too(self):
+        """A prefill that restarted unnoticed left its old endpoints pooled. The
+        renegotiated route names the same version, hence the same pool key, so
+        every later room would wait on the dead endpoints again."""
+        receiver, sent = self._make_receiver("mooncake")
+        mgr = receiver.kv_mgr
+        stale = receiver.bootstrap_infos
+        mgr.prefill_info_table["prefill:8998"] = object()
+        mgr.connection_pool, mgr.connection_lock = {"key": stale}, threading.Lock()
+        receiver._connection_pool_entries = {"key": stale}
+        mgr.waiting_timeout = 0.0
+        mgr.request_status = {17: KVPoll.Bootstrapping}
+        mgr.record_failure = Mock()
+        receiver._prefill_wait_start = 0.0
+
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+        self.assertEqual(mgr.connection_pool, {})
+        # The room's own endpoints still get its ABORT.
+        self.assertEqual([port for port, _ in sent], [6000, 6001, 6002])
+
     def test_a_bound_rebootstrap_keeps_its_own_route(self):
         """A timeout or a replacement at the same address rewrites the shared
         /route answer. A request already bound to that address still has to

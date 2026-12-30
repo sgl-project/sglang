@@ -4135,6 +4135,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._handle_deferred_abort_notification(notification, room_active)
         else:
             self._handle_legacy_abort_notification(notification, room_active)
+        self._drop_unopened_transfer_info(room)
 
     def _handle_deferred_abort_notification(
         self, notification: AbortNotification, room_active: bool

@@ -396,6 +396,9 @@ class CommonKVManager(BaseKVManager):
     # Bootstrap address -> the rooms that found its cached /route answer
     # unusable; the last of them to clear drops the entry. Created on first use.
     _stale_route_rooms: Optional[Dict[str, Set[int]]] = None
+    # Rooms a local sender has open: its clear() retires their transfer_infos.
+    # Created on first use.
+    _sender_rooms: Optional[Set[int]] = None
 
     transfer_backend: Optional[str] = None
     kv_layout: Optional[str] = None
@@ -1084,6 +1087,15 @@ class CommonKVManager(BaseKVManager):
         """Fail the room as a requested abort rather than a transfer error."""
         self.record_failure(bootstrap_room, ABORT_REASON_DECODE)
         self.update_status(bootstrap_room, KVPoll.Failed)
+
+    def _drop_unopened_transfer_info(self, room: int) -> None:
+        """Decode aborted the room. Without a sender nothing here sends it and
+        no clear() retires its transfer info, so drop it now. A sender still
+        reads the info to notify the room's other decode ranks. The Failed
+        status stays: a sender that opens the room later must find it."""
+        with self._status_lock:
+            if room not in (self._sender_rooms or ()):
+                self.transfer_infos.pop(room, None)
 
     def _add_staging_outstanding(
         self, room: int, delta: int, *, if_counted: bool = False
@@ -3241,6 +3253,9 @@ class CommonKVSender(BaseKVSender):
                 mgr.update_status(bootstrap_room, KVPoll.Failed)
                 self.conclude_state = KVPoll.Failed
                 return
+        if mgr._sender_rooms is None:
+            mgr._sender_rooms = set()
+        mgr._sender_rooms.add(bootstrap_room)
         if self.kv_mgr.is_dummy_cp_rank:
             # Non-authoritative CP ranks are dummy participants.
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
@@ -3640,6 +3655,8 @@ class CommonKVSender(BaseKVSender):
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
+        if self.kv_mgr._sender_rooms is not None:
+            self.kv_mgr._sender_rooms.discard(self.bootstrap_room)
 
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
@@ -3855,8 +3872,10 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = status
         elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
             if time.time() - self._prefill_wait_start >= self.kv_mgr.waiting_timeout:
-                # Same reason as the transfer timeout: the peer may no longer
-                # speak the version the cached /route answer negotiated.
+                # Same reasons as the transfer timeout: the pooled endpoints may
+                # be gone, and the peer may no longer speak the version the
+                # cached /route answer negotiated.
+                self.invalidate_cached_bootstrap_infos()
                 self.kv_mgr.note_stale_route(self.bootstrap_addr, self.bootstrap_room)
                 self.abort()
                 self.kv_mgr.record_failure(

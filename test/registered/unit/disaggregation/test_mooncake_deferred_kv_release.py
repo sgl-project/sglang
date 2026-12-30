@@ -50,6 +50,7 @@ def _manager(
     manager.enable_deferred_decode_kv_release = enabled
     manager.enable_room_queue_sharding = False
     manager.request_status = {} if status is None else {ROOM: status}
+    manager.transfer_infos = {}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
     manager._staging_outstanding = {}
