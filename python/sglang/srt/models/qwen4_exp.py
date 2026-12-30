@@ -22,6 +22,10 @@ from transformers.utils import cached_file
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_bytes_to_bf16,
+    fp8_loads_from_bytes,
+)
 from sglang.srt.configs.model_config import load_joint_head_config
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
@@ -784,6 +788,19 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         ngram_prefix = f"{prefix}.ngram_embedding" if prefix else "ngram_embedding"
         offload_embedding = bool(config.ple_offload_embedding)
+        is_fp8_table = _ple_table_is_fp8(config, quant_config, ngram_prefix)
+        if is_fp8_table and fp8_loads_from_bytes():
+            if get_memory().enable_hi_engram:
+                raise ValueError(
+                    "FP8 PLE/engram tables with hi-engram are unsupported on "
+                    "pre-SM89 GPUs; use the default host offload instead"
+                )
+            if not offload_embedding:
+                raise ValueError(
+                    "FP8 PLE/engram tables on pre-SM89 GPUs require host "
+                    "offload; enable --ple-offload-embedding (default for "
+                    "BF16 CUDA Qwen4 models) or use a BF16 PLE table"
+                )
         if get_memory().enable_hi_engram:
             embedding_cls = HiCacheVocabParallelEmbedding
         else:
@@ -801,9 +818,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 padded_vocab_size,
                 self.head_dim_per_ngram,
                 params_dtype=(
-                    torch.float8_e4m3fn
-                    if _ple_table_is_fp8(config, quant_config, ngram_prefix)
-                    else torch.bfloat16
+                    torch.float8_e4m3fn if is_fp8_table else torch.bfloat16
                 ),
                 output_dtype=torch.bfloat16,
                 use_attn_tp_group=self.use_attn_tp_ngram,
@@ -1044,6 +1059,7 @@ def _gather_ple_embedding_from_pinned_kernel(
     tp_vocab_start,
     tp_vocab_end,
     is_fp8: tl.constexpr,
+    FP8_BYTES: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     row_id = tl.program_id(0)
@@ -1052,15 +1068,25 @@ def _gather_ple_embedding_from_pinned_kernel(
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
-    if is_fp8:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+    if is_fp8 and FP8_BYTES:
+        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+        values = e4m3_bytes_to_bf16(
+            tl.load(
+                weight_ptr + local_idx * embedding_dim + offsets,
+                mask=mask,
+                other=0,
+            )
+        )
     else:
-        weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
-    values = tl.load(
-        weight_ptr + local_idx * embedding_dim + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.bfloat16)
+        if is_fp8:
+            weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+        else:
+            weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        values = tl.load(
+            weight_ptr + local_idx * embedding_dim + offsets,
+            mask=mask,
+            other=0.0,
+        ).to(tl.bfloat16)
     tl.store(
         output_ptr + row_id * embedding_dim + offsets,
         tl.where(in_range, values, 0.0),
@@ -1224,6 +1250,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 tp_vocab_start=vocab_start,
                 tp_vocab_end=vocab_end,
                 is_fp8=self.weight.dtype == torch.float8_e4m3fn,
+                FP8_BYTES=fp8_loads_from_bytes(),
                 BLOCK_D=self._block_d,
             )
         return output

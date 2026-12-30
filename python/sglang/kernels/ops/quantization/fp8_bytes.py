@@ -32,3 +32,31 @@ def e4m3_from_byte(code):
     bits = ((c & 0x7F) << 7) | ((c & 0x80) << 8)
     value = bits.to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32) * 256.0
     return tl.where((c & 0x7F) == 0x7F, float("nan"), value)
+
+
+@triton.jit
+def e4m3_bytes_to_bf16(x):
+    """Decode E4M3FN bytes (``torch.float8_e4m3fn``) to bf16 by hand.
+
+    SM80-SM88 have no FP8 tensor-core types, so checkpoint bytes are loaded as
+    uint8 and mapped explicitly. Finite E4M3FN values are ``(1 + m/8) *
+    2**(e-7)`` with subnormals ``m * 2**-9``; both map exactly onto bf16
+    (3 -> 7 mantissa bits). The two NaN encodings (0x7F / 0xFF) come out as
+    +-480, matching the original dense block-FP8 decoder.
+    """
+    byte = x.to(tl.uint32)
+    sign = (byte & 0x80) << 8
+    exponent = (byte >> 3) & 0xF
+    mantissa = byte & 0x7
+
+    # Normal: bf16 exponent is e - 7 + 127 = e + 120, mantissa m << 4.
+    normal = sign | ((exponent + 120) << 7) | (mantissa << 4)
+
+    # Subnormal: renormalize m * 2**-9 onto m's leading bit.
+    leading = tl.where(mantissa >= 4, 2, tl.where(mantissa >= 2, 1, 0))
+    fraction = tl.maximum(mantissa, 1) - (1 << leading)
+    subnormal = sign | ((leading + 118) << 7) | (fraction << (7 - leading))
+    subnormal = tl.where(mantissa == 0, sign, subnormal)
+
+    bits = tl.where(exponent == 0, subnormal, normal)
+    return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
