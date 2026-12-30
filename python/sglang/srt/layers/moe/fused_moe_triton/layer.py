@@ -324,7 +324,9 @@ def create_moe_dispatcher(
             use_fp8_dispatch=output_dtype is DispatcherOutputDtype.FP8,
             activation_scale_block_size=(
                 32
-                if isinstance(quant_method, Fp8MoEMethod) and quant_method.use_mxfp8
+                if isinstance(quant_method, Fp8MoEMethod)
+                and quant_method.use_mxfp8
+                and not quant_method.convert_mxfp8_to_block
                 else 128
             ),
         )
