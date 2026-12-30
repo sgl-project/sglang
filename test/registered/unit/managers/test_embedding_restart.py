@@ -44,6 +44,7 @@ class TestEmbeddingRestart(CustomTestCase):
             SamplingParams(),
             input_embeds=[[0.0]] * 3,
             return_logprob=True,
+            return_sampling_logprobs=True,
             return_sampling_mask=True,
             top_logprobs_num=1,
             token_ids_logprob=[5],

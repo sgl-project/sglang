@@ -198,15 +198,9 @@ class TestGLM52BF16SamplingMask(CustomTestCase):
         self.assertEqual(len(bodies), 3)
         for key in ("output_sampling_mask_logprobs", "output_token_sampling_logprobs"):
             self.assertNotIn(key, bodies[1]["meta_info"])
+        # A mask request returns the sampling logprobs as well.
         self._check_output(bodies[0])
-        mask_only = bodies[2]["meta_info"]
-        self.assertNotIn("output_token_sampling_logprobs", mask_only)
-        for token, mask_row in zip(
-            bodies[2]["output_ids"],
-            mask_only["output_sampling_mask_logprobs"],
-            strict=True,
-        ):
-            self.assertIn(token, [token_id for _, token_id in mask_row])
+        self._check_output(bodies[2])
 
 
 if __name__ == "__main__":

@@ -700,7 +700,6 @@ class Req(ReqDllmMixin):
         )
         self.return_sampling_logprobs = return_sampling_logprobs
         self.return_sampling_mask = return_sampling_mask
-        self.captures_sampling = return_sampling_logprobs or return_sampling_mask
         self.return_flat_raw_top_logprobs = return_flat_raw_top_logprobs
 
         # Logprobs (return values)
@@ -1777,7 +1776,6 @@ class Req(ReqDllmMixin):
     def disable_sampling_capture(self) -> None:
         self.return_sampling_logprobs = False
         self.return_sampling_mask = False
-        self.captures_sampling = False
 
     def _init_generation(self) -> None:
         # refresh_fill_ids relies on append-only output within a generation.
@@ -1808,7 +1806,7 @@ class Req(ReqDllmMixin):
         if self.return_logprob:
             self.logprob.reset_output()
         self.sampling_mask_rows: Optional[SamplingMaskRows] = (
-            SamplingMaskRows() if self.captures_sampling else None
+            SamplingMaskRows() if self.return_sampling_logprobs else None
         )
         self.hidden_states: List[List[float]] = []
         self.hidden_states_tensor = None  # PD transfers MTP hidden states as a tensor.

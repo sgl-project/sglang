@@ -172,7 +172,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
         bootstrap_host=bootstrap_host,
         sampling_params=SimpleNamespace(max_new_tokens=1),
         return_logprob=False,
-        captures_sampling=False,
+        return_sampling_logprobs=False,
         grammar=None,
         time_stats=SimpleNamespace(
             set_prefill_finished_time=Mock(),

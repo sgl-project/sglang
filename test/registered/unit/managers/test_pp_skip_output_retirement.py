@@ -200,7 +200,7 @@ class TestReceivedOutputRetirement(CustomTestCase):
 def _local_req(**overrides):
     fields = dict(
         grammar=None,
-        captures_sampling=False,
+        return_sampling_logprobs=False,
         bootstrap_host="10.0.0.1",
         disagg_pp_local_result=True,
     )
@@ -714,7 +714,7 @@ class TestLocalResult(CustomTestCase):
             ),
             (
                 "sampling mask",
-                _local_batch(reqs=[_local_req(captures_sampling=True)]),
+                _local_batch(reqs=[_local_req(return_sampling_logprobs=True)]),
             ),
             (
                 "answered by prefill",

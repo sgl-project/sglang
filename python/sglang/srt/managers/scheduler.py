@@ -491,7 +491,6 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -4510,7 +4509,7 @@ class Scheduler(
             )
             return
 
-        if req.captures_sampling:
+        if req.return_sampling_logprobs:
             error_msg = validate_sampling_mask_request(
                 req,
                 max_tokens=self.server_args.sampling_mask_max_tokens,
@@ -4816,7 +4815,7 @@ class Scheduler(
             or recv_req.mm_inputs is not None
             or recv_req.input_embeds is not None
             or recv_req.positional_embed_overrides is not None
-            or returns_sampling_output(recv_req)
+            or recv_req.return_sampling_logprobs
             or sampling.json_schema
             or sampling.regex
             or sampling.ebnf

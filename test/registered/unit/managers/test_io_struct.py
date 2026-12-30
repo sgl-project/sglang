@@ -788,8 +788,12 @@ class TestGenerateReqInputNormalization(CustomTestCase):
                 (item.return_sampling_logprobs, item.return_sampling_mask)
                 for item in req
             ],
-            [(True, False), (False, True)],
+            [(True, False), (True, True)],
         )
+
+        single = GenerateReqInput(text="Hello", return_sampling_mask=True)
+        single.normalize_batch_and_arguments()
+        self.assertIs(single.return_sampling_logprobs, True)
 
     def _normalize_image_pair(self, req, *, second_size=1):
         req.normalize_batch_and_arguments()

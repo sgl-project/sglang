@@ -117,7 +117,7 @@ class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
                 SchedulerBatchResultProcessor.materialize_sampling_mask_output(
                     [
                         SimpleNamespace(
-                            captures_sampling=True, return_sampling_mask=True
+                            return_sampling_logprobs=True, return_sampling_mask=True
                         )
                     ],
                     output,

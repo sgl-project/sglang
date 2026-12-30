@@ -170,7 +170,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         _, add_to_queue, _ = _handle_request(DisaggregationMode.PREFILL, req)
         add_to_queue.assert_called_once()
         self.assertEqual(req.sampling_params.max_new_tokens, 1)
-        self.assertFalse(req.captures_sampling)
+        self.assertFalse(req.return_sampling_logprobs)
 
     def test_aborted_append_needs_no_free_row(self):
         """The previous turn can hold the only row until another turn or close."""
@@ -239,7 +239,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     ),
                     # The default top_k is invalid together with a sampling mask.
                     sampling_params=SamplingParams(max_new_tokens=8),
-                    return_sampling_logprobs=False,
+                    return_sampling_logprobs=name == "sampling_mask",
                     return_sampling_mask=name == "sampling_mask",
                     return_logprob=False,
                     return_hidden_states=False,

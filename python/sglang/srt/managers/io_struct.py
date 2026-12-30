@@ -335,7 +335,7 @@ class GenerateReqInput:
     # sampled from: after temperature and top-k/top-p/min-p, renormalized.
     return_sampling_logprobs: Optional[Union[List[bool], bool]] = None
     # Whether to return each output token's sampling support with its logprobs
-    # under that distribution.
+    # under that distribution. Also sets return_sampling_logprobs.
     return_sampling_mask: Optional[Union[List[bool], bool]] = None
     # Removed: any value but None is rejected.
     sampling_logprobs_mode: Optional[Any] = None
@@ -741,6 +741,8 @@ class GenerateReqInput:
                 raise ValueError(
                     f"{field_name} should be a boolean for a single request."
                 )
+        if self.return_sampling_mask:
+            self.return_sampling_logprobs = True
         for field_name in ("extra_key", "cache_salt"):
             value = getattr(self, field_name)
             if value is not None and not isinstance(value, str):
@@ -1025,12 +1027,18 @@ class GenerateReqInput:
         self.top_logprobs_num = normalize_param(
             self.top_logprobs_num, 0, "top_logprobs_num"
         )
-        self.return_sampling_logprobs = normalize_param(
-            self.return_sampling_logprobs, False, "return_sampling_logprobs"
-        )
         self.return_sampling_mask = normalize_param(
             self.return_sampling_mask, False, "return_sampling_mask"
         )
+        self.return_sampling_logprobs = [
+            bool(logprobs or mask)
+            for logprobs, mask in zip(
+                normalize_param(
+                    self.return_sampling_logprobs, False, "return_sampling_logprobs"
+                ),
+                self.return_sampling_mask,
+            )
+        ]
 
         # Handle token_ids_logprob specially due to its nested structure
         if not self.token_ids_logprob:  # covers both None and []

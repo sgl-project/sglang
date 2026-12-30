@@ -104,7 +104,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             req = Mock(
                 discard_output_reason=None,
                 finished_reason=None,
-                captures_sampling=False,
+                return_sampling_logprobs=False,
                 return_logprob=False,
                 grammar=None,
                 output_ids=[],

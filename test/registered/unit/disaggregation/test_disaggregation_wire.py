@@ -5268,7 +5268,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             get_mm_token_counts=lambda: (0, 0, 0),
             multimodal_inputs=None,
             return_logprob=False,
-            captures_sampling=sampling_logprob is not None,
+            return_sampling_logprobs=sampling_logprob is not None,
             sampling_mask_rows=sampling_mask_rows,
             hidden_states_tensor=torch.tensor([1.0, 2.0]),
             output_topk_p=torch.tensor([1.0]),
@@ -5441,7 +5441,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     require_reasoning=False,
                     _is_reasoning_over=True,
                     return_logprob=False,
-                    captures_sampling=True,
+                    return_sampling_logprobs=True,
                     sampling_mask_rows=SamplingMaskRows(),
                     time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
                 )
@@ -5504,7 +5504,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 output_ids=[5, 6],
                 customized_info={"token_ids": [5, 6]},
                 return_logprob=False,
-                captures_sampling=True,
+                return_sampling_logprobs=True,
                 sampling_mask_rows=sampling_mask_rows,
                 time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
             )
