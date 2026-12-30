@@ -2670,7 +2670,9 @@ class KVCacheConfigurator:
         use_compact_indexer_layout = (
             is_dsa_model
             and sizing_helpers.should_elide_dsa_index_k(
-                is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
+                is_draft_worker=self.is_draft_worker,
+                kv_cache_dtype=self.kv_cache_dtype,
+                kv_cache_dtype_str=self.kv_cache_dtype_str,
             )
         )
         indexer_layer_ids = None
@@ -2788,7 +2790,9 @@ class KVCacheConfigurator:
             indexer_layer_ids=indexer_layer_ids,
             kv_cache_dim=(
                 sizing_helpers.calculate_mla_kv_cache_dim(
-                    model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
+                    model_config=self.model_config,
+                    kv_cache_dtype=self.kv_cache_dtype,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if main_kv_packed
                 else None
