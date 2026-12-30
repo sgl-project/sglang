@@ -914,6 +914,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         use_fp4_indexer: bool = False,
         modelslim_cache_layout=None,
         kv_capability: Optional[PackedQuantKvCapability] = None,
+        indexpool_layer_ids: Sequence[int] = (),
+        indexpool_mrope: bool = False,
     ):
         if use_fp4_indexer:
             raise ValueError("FP4 indexer KV cache is not supported on NPU.")
@@ -1169,7 +1171,31 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 )
                 for i in range(layer_num)
             ]
+        self._indexpool_ring = None
+        if indexpool_layer_ids:
+            from sglang.srt.mem_cache.index_pool_ring import IndexPoolRing
+
+            if self.index_head_dim != 128 or self.index_kpool != 1:
+                raise ValueError("Unexpected HY4 IndexPool geometry")
+            self._indexpool_ring = IndexPoolRing(
+                self,
+                layer_ids=tuple(indexpool_layer_ids),
+                has_mrope=indexpool_mrope,
+                req_to_token_rows=max_running_requests,
+            )
         self._finalize_allocation_log(size)
+
+    def get_indexpool_raw_key_buffer(self, layer_id):
+        ring = self._indexpool_ring
+        return ring.raw_keys[layer_id] if ring is not None else None
+
+    def get_indexpool_mrope_buffer(self):
+        ring = self._indexpool_ring
+        return ring.mrope_xyz if ring is not None else None
+
+    def get_request_row_buf_infos(self):
+        ring = self._indexpool_ring
+        return ring.request_row_buf_infos() if ring is not None else ([], [], [])
 
     @property
     def dsa_kv_cache_store_fp8(self) -> bool:
@@ -2148,6 +2174,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         }
         if self.kpool_use_compress:
             snapshot["tail"] = self._get_tail_cpu_copy(req_pool_index)
+        if self._indexpool_ring is not None and req_pool_index is not None:
+            snapshot.update(self._indexpool_ring.cpu_copy(req_pool_index))
         torch.npu.synchronize()
         return snapshot
 
@@ -2159,6 +2187,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self._load_index_cache_cpu_copy(kv_cache_cpu["index"], indices)
         if self.kpool_use_compress:
             self._load_tail_cpu_copy(kv_cache_cpu["tail"], req_pool_index)
+        if self._indexpool_ring is not None and req_pool_index is not None:
+            self._indexpool_ring.load_cpu_copy(kv_cache_cpu, req_pool_index)
         torch.npu.synchronize()
 
 

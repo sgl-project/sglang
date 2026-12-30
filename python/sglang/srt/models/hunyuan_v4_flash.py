@@ -11,8 +11,8 @@ adds:
 * latent routed experts and sandwich norms after every attention and FFN block.
 """
 
-import logging
 from copy import copy
+from types import SimpleNamespace
 from typing import Iterable, Optional, Set, Tuple
 
 import numpy as np
@@ -111,8 +111,6 @@ from sglang.srt.runtime_context import (
     should_skip_vision_tower,
 )
 from sglang.srt.utils import BumpAllocator
-
-logger = logging.getLogger(__name__)
 
 INDEX_DIM = 128
 _DIRECT_WEIGHT_UPDATE_ERROR = (
@@ -323,6 +321,56 @@ class _RowLayout:
         return pages[rows, page].to(torch.int64) * 64 + safe % 64
 
 
+class _FlashNpuMetadata:
+    # Physical 64-token pages for IndexPool loads. Ascend sparse attention
+    # accepts request-local indices, so ragged offsets must all be zero.
+
+    topk_transform_method = TopkTransformMethod.RAGGED
+
+    def __init__(self, backend, batch, rows):
+        if batch.forward_mode.is_target_verify() or batch.spec_info is not None:
+            raise NotImplementedError(
+                "Hy4.1-flash on Ascend does not support speculative decoding"
+            )
+        self.seq_lens = batch.seq_lens.to(torch.int32)
+        self.attn_metadata = SimpleNamespace(
+            topk_indices_offset=self.seq_lens.new_zeros(rows, dtype=torch.int64)
+        )
+        self.pages = (
+            (backend.req_to_token[batch.req_pool_indices.long(), ::64] // 64)
+            .int()
+            .contiguous()
+        )
+        self.counts = batch.extend_seq_lens
+        self.rows = rows
+
+    def get_seqlens_int32(self):
+        return self.seq_lens
+
+    def get_seqlens_expanded(self):
+        counts = self.counts.long()
+        base = self.seq_lens.long() - counts.cumsum(0)
+        return base.repeat_interleave(counts, output_size=self.rows) + torch.arange(
+            1, self.rows + 1, device=counts.device
+        )
+
+    def get_page_table_64(self):
+        return self.pages
+
+    def get_page_table_1(self):
+        return None
+
+
+def _flash_indexer_metadata(layer_id, batch, rows):
+    if batch.seq_lens.device.type != "npu":
+        return get_attn_backend().get_indexer_metadata(layer_id, batch)
+    key = ("ascend", rows)
+    if key not in batch.hy4f_layouts:
+        backend = get_attn_backend().resolve(batch.forward_mode)
+        batch.hy4f_layouts[key] = _FlashNpuMetadata(backend, batch, rows)
+    return batch.hy4f_layouts[key]
+
+
 def _row_layout(forward_batch: ForwardBatch, metadata, num_rows: int) -> _RowLayout:
     """The row layout is the same for every layer of a forward pass; the model
     resets `forward_batch.hy4f_layouts` at the start of each pass."""
@@ -355,7 +403,7 @@ class FlashWindowIndexer(nn.Module):
         num_rows = q_lora.shape[0]
         if forward_batch.forward_mode.is_idle() or num_rows == 0:
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
-        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        metadata = _flash_indexer_metadata(layer_id, forward_batch, num_rows)
         layout = _row_layout(forward_batch, metadata, num_rows)
         key = (self.window, self.index_topk)
         cached = layout._window_cache.get(key)
@@ -371,6 +419,33 @@ class FlashWindowIndexer(nn.Module):
         )
         layout._window_cache[key] = indices
         return indices
+
+
+def _hy4_npu_index_bytes(pool, buf, page_size):
+    # This view is private to HY4. Never reinterpret compressed or sharded storage.
+    if (
+        pool.index_kpool != 1
+        or pool.shard_index_k
+        or pool.dcp_size != 1
+        or pool.page_size != page_size
+    ):
+        raise ValueError("HY4 needs an unsharded, unpooled index buffer")
+    if (
+        page_size < 64
+        or page_size % 64
+        or buf.ndim != 4
+        or tuple(buf.shape[1:]) != (page_size, 1, 128)
+        or not buf.is_contiguous()
+        or buf.data_ptr() % 4
+    ):
+        raise ValueError("Incompatible HY4 NPU index cache layout")
+    raw = buf.view(torch.uint8).view(buf.shape[0], -1)
+    if (
+        buf.element_size() not in (1, 2)
+        or raw.shape[1] != page_size * 128 * buf.element_size()
+    ):
+        raise ValueError("Insufficient space for grouped HY4 keys and scales")
+    return raw
 
 
 class FlashIndexPool(nn.Module):
@@ -488,7 +563,7 @@ class FlashIndexPool(nn.Module):
                 [self.token_key_projection.weight, self.head_weight_projection.weight],
                 out=self._key_head_weight,
             )
-        if self.key_norm.is_cuda and self._radix_topk_supported is None:
+        if self.key_norm.device.type == "cuda" and self._radix_topk_supported is None:
             # lazy: flashinfer.topk initializes CUDA device state on import/probe
             import flashinfer.topk as ft
 
@@ -523,10 +598,10 @@ class FlashIndexPool(nn.Module):
 
     def _index_buffer(self):
         pool = get_token_to_kv_pool()
-        return (
-            pool.get_index_k_with_scale_buffer(layer_id=self.layer_id),
-            pool.index_page_size,
-        )
+        buf = pool.get_index_k_with_scale_buffer(layer_id=self.layer_id)
+        if buf.device.type == "npu":
+            buf = _hy4_npu_index_bytes(pool, buf, pool.index_page_size)
+        return buf, pool.index_page_size
 
     def _pool_groups_from(self, raw_buf, members, first_positions, write_slots):
         buf, page_size = self._index_buffer()
@@ -778,7 +853,8 @@ class FlashIndexPool(nn.Module):
         rows = positions.shape[0]
         chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
 
-        if decode and count > 0:
+        # Ascend uses the same masked logits and expansion as extend.
+        if decode and count > 0 and positions.device.type == "cuda":
             # lazy: flashinfer.topk initializes CUDA device state on import
             import flashinfer.topk as ft
 
@@ -907,7 +983,7 @@ class FlashIndexPool(nn.Module):
         num_rows = q_lora.shape[0]
         if forward_batch.forward_mode.is_idle() or num_rows == 0:
             return q_lora.new_full((num_rows, self.index_topk), -1, dtype=torch.int32)
-        metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        metadata = _flash_indexer_metadata(layer_id, forward_batch, num_rows)
         layout = _row_layout(forward_batch, metadata, num_rows)
         raw_key_proj, head_weights = self._project_key_and_head_weights(x)
         if forward_batch.forward_mode.is_decode():
@@ -942,6 +1018,8 @@ def _topk(logits: torch.Tensor, k: int):
     if logits.shape[1] <= k:
         idx = torch.arange(logits.shape[1], device=logits.device)
         return logits, idx.expand(logits.shape[0], -1).contiguous()
+    if logits.device.type != "cuda":
+        return torch.topk(logits, k, dim=-1, sorted=False)
     import flashinfer
 
     return flashinfer.top_k(logits, k)
@@ -1164,8 +1242,7 @@ class FlashEngramEmbedding(nn.Module):
         self.num_embeddings = sum(sizes)
         self.dim = dim
         self.rows = self.vocab_end - self.vocab_start
-        # The table dtype (bf16, or fp8 with per-row bf16 scales) is taken from
-        # the checkpoint when it loads.
+        # The checkpoint supplies BF16, per-row FP8, or grouped INT8 weights.
         self.weight = nn.Parameter(
             torch.empty(0, dim, dtype=torch.bfloat16), requires_grad=False
         )
@@ -1173,7 +1250,25 @@ class FlashEngramEmbedding(nn.Module):
             torch.empty(0, dtype=torch.bfloat16), requires_grad=False
         )
 
+        self.register_buffer(
+            "scale", torch.empty(0, dtype=torch.float32), persistent=False
+        )
+
     def load(self, leaf: str, value: torch.Tensor) -> None:
+        if leaf == "scale":
+            if (
+                value.dtype != torch.float32
+                or self.dim % 16
+                or tuple(value.shape) != (self.num_embeddings, self.dim // 16)
+            ):
+                raise ValueError("Expected Engram FP32 scales with group size 16")
+            self.scale = value[self.vocab_start : self.vocab_end].to(
+                device=self.weight.device, copy=True
+            )
+            return
+        if leaf == "weight" and value.dtype == torch.int8:
+            if tuple(value.shape) != (self.num_embeddings, self.dim):
+                raise ValueError("Invalid Engram INT8 weight shape")
         if value.shape[0] != self.num_embeddings:
             raise ValueError(f"Invalid Engram table rows: {tuple(value.shape)}")
         param = getattr(self, leaf)
@@ -1189,6 +1284,15 @@ class FlashEngramEmbedding(nn.Module):
             return hashes.new_zeros((*local.shape, self.dim), dtype=torch.float32)
         rows = (local - self.vocab_start).clamp(0, self.rows - 1)
         out = self.weight[rows].float()
+        if self.weight.dtype == torch.int8:
+            if not self.scale.numel() or self.weight_scale_inv.numel():
+                raise ValueError("Missing or ambiguous Engram INT8 scales")
+            # Gather before dequantizing. Never expand the full embedding table.
+            return (
+                out.unflatten(-1, (-1, 16)) * self.scale[rows].float().unsqueeze(-1)
+            ).flatten(-2)
+        if self.scale.numel():
+            raise ValueError("Grouped Engram scales require INT8 weights")
         if self.weight_scale_inv.numel():
             out = out * self.weight_scale_inv[rows].float()[..., None]
         return out
@@ -1285,7 +1389,11 @@ class FlashEngram(nn.Module):
         if hidden.shape[0] == 0:
             return hidden
         table = self.multi_head_embedding
-        if table.weight.numel() and hidden.is_cuda:
+        if (
+            table.weight.numel()
+            and hidden.device.type == "cuda"
+            and table.weight.dtype != torch.int8
+        ):
             x = hy4_flash_engram_lookup(
                 hashes,
                 table.head_start,
@@ -1306,8 +1414,8 @@ class FlashEngram(nn.Module):
                 ),
                 torch.cat([p.bias for p in self.key_projs] + [self.value_proj.bias]),
             )
-        kv = _maybe_all_reduce(F.linear(x, *self._fused_kv))
-        if hidden.is_cuda:
+        kv = self._reduce_kv(F.linear(x, *self._fused_kv))
+        if hidden.device.type == "cuda":
             return hy4_flash_engram_combine(
                 kv,
                 hidden,
@@ -1318,6 +1426,18 @@ class FlashEngram(nn.Module):
                 self.unified_per_hc_scales,
             )
         return self._combine_eager(kv, hidden, hashes)
+
+    @staticmethod
+    def _reduce_kv(kv):
+        tp = get_parallel().tp_size
+        if kv.device.type == "npu" and tp in (2, 4) and kv.shape[0] > 64 * tp:
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            # A 1024-row BF16 Engram projection (30 MiB) can stall HCCL
+            # on A5. Limit each TP2/TP4 reduction to 3.75/7.5 MiB.
+            if is_npu_arch35():
+                return torch.cat([_maybe_all_reduce(t) for t in kv.split(64 * tp)])
+        return _maybe_all_reduce(kv)
 
     def _lookup_eager(self, hashes, dtype):
         rows = self.multi_head_embedding(hashes)
@@ -1388,6 +1508,8 @@ def _takes_fp8_group_pair(linear) -> bool:
 
 
 class HYV4FlashAttention(HYV4Attention):
+    _hy4_flash_sparse_mla = True
+
     def __init__(
         self,
         config: HYV4FlashTextConfig,
@@ -1409,6 +1531,11 @@ class HYV4FlashAttention(HYV4Attention):
             layer_config.qk_rope_head_dim = config.swa_qk_rope_head_dim
             layer_config.v_head_dim = config.swa_v_head_dim
         super().__init__(layer_config, layer_id, quant_config, prefix, alt_stream)
+        if self.learnable_sink_param.device.type == "npu":
+            # Expose the existing parameter to RadixAttention without registering
+            # a second checkpoint key for it.
+            object.__setattr__(self.attn_mqa, "hy_sink", self.learnable_sink_param)
+
         if rope_store is not None:
             self.rotary_emb = _FlashMRotaryEmbedding(
                 self.rotary_emb,
@@ -1488,6 +1615,13 @@ class HYV4FlashAttention(HYV4Attention):
         return out
 
 
+def _dense_mlp_quant_config(quant_config):
+    # ModelSlim resolves dense and shared projections from per-layer metadata.
+    if quant_config is not None and quant_config.get_name() == "modelslim":
+        return quant_config
+    return None
+
+
 class HYV4FlashDenseMLP(DeepseekV2MLP):
     def __init__(self, config, quant_config, prefix):
         super().__init__(
@@ -1521,6 +1655,7 @@ class HYV4FlashMoE(nn.Module):
     def __init__(self, config, layer_id, quant_config, prefix):
         super().__init__()
         self.layer_id = layer_id
+        self._hy4_modelslim = _dense_mlp_quant_config(quant_config) is not None
         self.routed_scaling_factor = config.routed_scaling_factor
         latent = config.routed_expert_hidden_size or config.hidden_size
         self.latent = latent
@@ -1582,7 +1717,7 @@ class HYV4FlashMoE(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
             hidden_act=config.hidden_act,
-            quant_config=None,
+            quant_config=_dense_mlp_quant_config(quant_config),
             reduce_results=False,
             prefix=f"{prefix}.shared_experts",
         )
@@ -1605,6 +1740,12 @@ class HYV4FlashMoE(nn.Module):
         if self.routed_latent_down is not None:
             routed_input = self.routed_latent_down(hidden_states)[0]
         routed = self.experts(routed_input, topk_output)
+        if (
+            routed.device.type == "npu"
+            and self._hy4_modelslim
+            and not self.experts.should_fuse_routed_scaling_factor_in_topk
+        ):
+            routed = routed * self.routed_scaling_factor
         # The replicated up projection is linear, so project each rank's partial
         # latent sum and reduce it together with the shared expert's partial
         # output: one all-reduce instead of two.
@@ -1643,7 +1784,9 @@ class HYV4FlashDecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_id] == "dense":
-            self.mlp = HYV4FlashDenseMLP(config, None, f"{prefix}.mlp")
+            self.mlp = HYV4FlashDenseMLP(
+                config, _dense_mlp_quant_config(quant_config), f"{prefix}.mlp"
+            )
         else:
             self.mlp = HYV4FlashMoE(config, layer_id, quant_config, f"{prefix}.mlp")
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
@@ -1880,6 +2023,9 @@ class HYV4FlashModel(nn.Module):
         if self.engram_hasher is not None:
             hashes = self.engram_hasher(input_ids, forward_batch, mm_pad_ids)
         forward_batch.hy4f_layouts = {}
+        if forward_batch.seq_lens.device.type == "npu":
+            # Generic MLA projects all tokens on every TP rank.
+            forward_batch.npu_dsa_token_shard_plan = None
         zero_allocator = BumpAllocator(
             buffer_size=2 * len(self.layers),
             dtype=torch.float32,

@@ -546,8 +546,14 @@ class AscendAttnBackend(AttentionBackend):
         # pre-plan only serves the v2 op (quant modes 1/3/5); the INT8 recipe
         # (mode 0) runs the self-contained v1 npu_quant_lightning_indexer op,
         # which reads none of this metadata, so keep it disabled there.
+        self.is_hy4_flash = (
+            "HYV4FlashForConditionalGeneration"
+            in model_runner.model_config.hf_config.architectures
+        )
         self.quant_indexer_enabled = (
             self.use_mla
+            # HY4's custom window and pooled indexers do not invoke QLI v2.
+            and not self.is_hy4_flash
             and getattr(model_runner.token_to_kv_pool, "index_k_scale_buffer", None)
             is not None
             and getattr(model_runner.token_to_kv_pool, "indexer_quant_mode", None)
@@ -2811,6 +2817,7 @@ class AscendAttnBackend(AttentionBackend):
     def _forward_unquantized_sparse(
         self,
         *,
+        sink=None,
         q_nope,
         q_pe,
         k_nope,
@@ -2832,6 +2839,7 @@ class AscendAttnBackend(AttentionBackend):
         attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
             query=q_nope,
             key=k_nope,
+            **({"sinks": sink} if sink is not None else {}),
             value=k_nope,
             query_rope=q_pe,
             key_rope=k_pe,
@@ -2916,6 +2924,36 @@ class AscendAttnBackend(AttentionBackend):
                 layer.scaling,
             )
 
+        sink = layer.hy_sink if self.is_hy4_flash else None
+        if sink is not None:
+            from sgl_kernel_npu.operators.attention import (
+                kv_quant_sparse_flash_attention,
+            )
+
+            assert packed_kv.shape[-1] == 656 and q_pe.shape[-1] == 64
+            out, maximum, total = kv_quant_sparse_flash_attention(
+                query=q_nope.contiguous(),
+                query_rope=q_pe.contiguous(),
+                packed_kv=packed_kv.view(torch.uint8),
+                sparse_indices=topk_indices.contiguous(),
+                block_table=block_table,
+                actual_seq_lengths_query=actual_seq_qlen.to(
+                    device=q_nope.device, dtype=torch.int32
+                ),
+                actual_seq_lengths_kv=actual_seq_lengths_kv.to(
+                    device=q_nope.device, dtype=torch.int32
+                ),
+                scale_value=layer.scaling,
+                return_softmax_lse=True,
+            )
+            factor = torch.sigmoid(maximum[0] + total[0].log() - sink.float())
+            if out.shape[0] >= 4096:
+                from sglang.kernels.ops.attention.dsa.hy4_sink_scale import (
+                    apply_sink,
+                )
+
+                return apply_sink(out, factor, block=32)
+            return (out.float() * factor.unsqueeze(-1)).to(out.dtype)
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
         ):
@@ -3251,6 +3289,7 @@ class AscendAttnBackend(AttentionBackend):
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(
+                    sink=layer.hy_sink if self.is_hy4_flash else None,
                     q_nope=q_nope,
                     q_pe=q_pe,
                     k_nope=k_nope,

@@ -241,7 +241,16 @@ class AscendRunnerCore(MoeRunnerCore):
             and config.swiglu_limit is not None
             and config.swiglu_limit > 0
         ):
-            self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
+            # On A5, Hy4.1-flash TP4 can produce different MXFP8 payloads
+            # for identical 768-wide gate/up inputs. Let W2 quantize instead.
+            if (
+                isinstance(kernel, NPUW4A8MXFP4MoEMethod)
+                and config.intermediate_size_per_partition == 384
+                and is_npu_arch35()
+            ):
+                self.activation = NPUSwigluWithLimit(config.swiglu_limit)
+            else:
+                self.activation = NPUSwigluMxfp8Quant(config.swiglu_limit)
         elif (
             # W4A4 quantizes the clipped floating output immediately before W2.
             isinstance(

@@ -2760,6 +2760,33 @@ class KVCacheConfigurator:
             )
         pool_cls = NPUMLATokenToKVPool
         pool_kwargs = {}
+        layer_ids, mrope = hy4_flash_indexpool_ring_spec(self)
+        if layer_ids:
+            if get_disagg().disaggregation_mode != "null":
+                raise NotImplementedError(
+                    "Hy4.1-flash on Ascend requires colocated prefill and decode"
+                )
+            if self.pool_page_size < 64 or self.pool_page_size % 64:
+                raise ValueError(
+                    "Hy4.1-flash requires a page size divisible by 64 on Ascend"
+                )
+            if dcp_size != 1 or get_parallel().attn_cp_size != 1:
+                raise NotImplementedError(
+                    "Hy4.1-flash on Ascend does not support context parallelism"
+                )
+            if (
+                not is_dsa_model
+                or dsa_cp_layer_shard_rank is not None
+                or dsa_pool_kwargs
+            ):
+                raise ValueError(
+                    "HY4 Ascend ring requires non-sharded DSA without KPool"
+                )
+            pool_kwargs.update(
+                indexpool_layer_ids=layer_ids,
+                indexpool_mrope=mrope,
+                max_running_requests=max_running_requests,
+            )
         if dsa_cp_layer_shard_rank is not None:
             from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
                 LayerSplitNPUMLATokenToKVPool,
