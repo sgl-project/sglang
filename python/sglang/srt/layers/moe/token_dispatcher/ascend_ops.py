@@ -188,9 +188,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.hidden_size = moe_runner_config.hidden_size
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
-        # A fused provider may own both the route buffers and the shared FFN.
-        self.fused_experts = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        self.fused_experts = None
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
         if (
@@ -266,6 +265,12 @@ class AscendOpsDispatcher(BaseDispatcher):
                 self._fused_buffer_capacity, self._fused_decode_capacity
             )
             self.fused_experts = DeepGemmMegaMoE(config, capacity)
+            self.mega_gate_output = self._deepgemm_route_slots
+
+    def _deepgemm_route_slots(self, is_draft: bool, rows: int):
+        if rows > self.fused_experts.capacity:
+            return None
+        return self.fused_experts.route_slots(is_draft, rows)
 
     def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(
