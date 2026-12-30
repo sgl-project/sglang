@@ -298,10 +298,30 @@ _enable_pcg_dsv2_dual_stream = (
 
 
 _H147_DENSE = os.environ.get("SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH", "0") == "1"
+_H147_TP16 = os.environ.get("SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH_TP16", "0") == "1"
+
+
+def _h147_intermediate(gu, dn):
+    if (
+        _H147_TP16
+        and getattr(gu, "output_size", None) == 24576
+        and getattr(gu, "output_size_per_partition", None) == 1536
+        and getattr(dn, "input_size", None) == 12288
+        and getattr(dn, "input_size_per_partition", None) == 768
+        and getattr(gu, "bias", None) is None
+        and getattr(dn, "bias", None) is None
+        and not getattr(dn, "reduce_results", True)
+        and getattr(dn, "input_is_parallel", False)
+        and not getattr(dn, "use_decode_attn_tp", False)
+        and not getattr(dn, "use_dp_attention_reduce", False)
+        and not getattr(dn, "_accepts_prequantized_fp4", False)
+    ):
+        return 768
+    return 1536
 
 
 def _h147_get(mlp, x):
-    """SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH=1: the NVFP4 dense MLP (TP shard I = 1536, H = 4096, swiglu_limit 10) at M <= 6 as one
+    """SGLANG_OPT_NVFP4_DENSE_MLP_ONE_LAUNCH=1: the NVFP4 dense MLP (TP shard I = 1536 or 768, H = 4096, swiglu_limit 10) at M <= 6 as one
     launch (sglang.kernels.ops.gemm.h147_dense_mlp). Built on the first eager call (never under capture); None ->
     the stock path (prefill, other shapes, other quantizations)."""
     st = getattr(mlp, "_h147", False)
@@ -316,6 +336,7 @@ def _h147_get(mlp, x):
         from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
 
         gu, dn = mlp.gate_up_proj, mlp.down_proj
+        width = _h147_intermediate(gu, dn)
         ok = (
             _is_cuda
             and not mlp.is_replicated
@@ -327,10 +348,16 @@ def _h147_get(mlp, x):
             and dn.quant_method.quant_mode == "w4a4"
             and x.dtype == torch.bfloat16
             and x.shape[1] == 4096
-            and gu.output_size_per_partition == 2 * 1536
+            and gu.output_size_per_partition == 2 * width
             and dn.output_size_per_partition == 4096
-            and tuple(gu.weight.shape) == (3072, 2048)
-            and tuple(dn.weight.shape) == (4096, 768)
+            and tuple(gu.weight.shape) == (2 * width, 2048)
+            and tuple(dn.weight.shape) == (4096, width // 2)
+            and (width == 1536 or (
+                torch.cuda.get_device_capability(x.device) == (10, 3)
+                and not getattr(dn.quant_method.quant_config, "is_awq", False)
+                and tuple(gu.weight_scale_interleaved.shape) == (2 * width, 256)
+                and tuple(dn.weight_scale_interleaved.shape) == (4096, width // 16)
+            ))
             and getattr(gu, "weights_padding_cols", 0) == 0
             and getattr(dn, "weights_padding_cols", 0) == 0
             and not getattr(gu, "_accepts_prequantized_fp4", False)
@@ -341,10 +368,10 @@ def _h147_get(mlp, x):
             return None
         from sglang.kernels.ops.gemm import h147_dense_mlp as hk
 
-        sgu = hk.unswizzle_scale(gu.weight_scale_interleaved, 3072, 256)
-        sdn = hk.unswizzle_scale(dn.weight_scale_interleaved, 4096, 96)
+        sgu = hk.unswizzle_scale(gu.weight_scale_interleaved, 2 * width, 256)
+        sdn = hk.unswizzle_scale(dn.weight_scale_interleaved, 4096, width // 16)
         wgu = gu.weight.view(torch.uint8)
-        pw = hk.prepare_weights(wgu[:1536], wgu[1536:], sgu[:1536], sgu[1536:], dn.weight.view(torch.uint8), sdn)
+        pw = hk.prepare_weights(wgu[:width], wgu[width:], sgu[:width], sgu[width:], dn.weight.view(torch.uint8), sdn)
         mlp._h147 = hk.H147DenseMlp(
             pw[0], pw[1], gu.alpha, dn.alpha, gu.input_scale_inv, dn.input_scale_inv, defs=hk.defs_from_env()
         )
@@ -1142,10 +1169,16 @@ class DeepseekV2MoE(nn.Module):
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
-        self._nextn_bf16_tp4 = (
+        self._nextn_bf16_enabled = (
             is_nextn
-            and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get()
-            and self._prepare_nextn_bf16_tp4()
+            and (
+                (self.tp_size == 4 and envs.SGLANG_OPT_NEXTN_BF16_MOE_TP4.get())
+                or (
+                    self.tp_size in (8, 16)
+                    and os.environ.get("SGLANG_OPT_NEXTN_BF16_MOE_WIDE") == "1"
+                )
+            )
+            and self._prepare_nextn_bf16()
         )
 
         if get_moe_runner_backend().is_gluon():
@@ -1161,7 +1194,7 @@ class DeepseekV2MoE(nn.Module):
 
             bind_gluon_moe_backend(self, GlmMxfp4GluonMoeBackend())
 
-    def _prepare_nextn_bf16_tp4(self) -> bool:
+    def _prepare_nextn_bf16(self) -> bool:
         from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 
         c = self.config
@@ -1170,7 +1203,7 @@ class DeepseekV2MoE(nn.Module):
             _is_cuda
             and torch.cuda.get_device_capability() == (10, 3)
             and getattr(c, "model_type", None) == "glm5_next_text"
-            and self.tp_size == 4
+            and self.tp_size in (4, 8, 16)
             and self.moe_ep_size == 1
             and not self.reduce_results
             and not self._enable_a2a_moe
@@ -1202,13 +1235,13 @@ class DeepseekV2MoE(nn.Module):
             and not get_exec().moe.ep_num_redundant_experts
             and get_exec().moe.ep_dispatch_algorithm not in ("fake", "lp")
         ):
-            logger.warning("NextN BF16 TP4 fusion unavailable for this configuration")
+            logger.warning("NextN BF16 TP%d fusion unavailable for this configuration", self.tp_size)
             return False
 
         from sglang.kernels.ops.moe.nextn_bf16 import prepare_nextn_bf16
 
-        prepare_nextn_bf16()
-        logger.info("Prepared GLM-5.3-Flash TP4 BF16 single-row draft MoE")
+        prepare_nextn_bf16(2048 // self.tp_size)
+        logger.info("Prepared GLM-5.3-Flash TP%d BF16 single-row draft MoE", self.tp_size)
         return True
 
     def _nextn_bf16_forward(self, x, allocator):
@@ -1222,12 +1255,18 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj.weight,
             self.shared_experts.down_proj.weight,
         )
-        shapes = ((288, 64, 1024, 64), (288, 8, 4096, 64), (1024, 4096), (4096, 512))
+        width = 2048 // self.tp_size
+        shapes = (
+            (288, 64, 2 * width, 64),
+            (288, width // 64, 4096, 64),
+            (2 * width, 4096),
+            (4096, width),
+        )
         if any(
             w.shape != shape or w.dtype != torch.bfloat16 or not w.is_contiguous()
             for w, shape in zip(weights, shapes)
         ):
-            logger.warning_once("NextN BF16 TP4 fusion skipped for weight layout")
+            logger.warning_once("NextN BF16 TP%d fusion skipped for weight layout", self.tp_size)
             return None
         logits = self.gate(x, allocator)
         op = NextNBf16MoE(
@@ -1239,7 +1278,7 @@ class DeepseekV2MoE(nn.Module):
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmDeferredFinalizeOutput,
         )
-        logger.info_once("Running NextN TP4 BF16 MoE with deferred terminal reduction")
+        logger.info_once("Running NextN TP%d BF16 MoE with deferred terminal reduction", self.tp_size)
         rows, weights, indices, shared = op(x, logits)
         raw = FlashInferTrtllmDeferredFinalizeOutput(
             gemm2_out=rows,
@@ -1317,7 +1356,7 @@ class DeepseekV2MoE(nn.Module):
             )
 
         if (
-            self._nextn_bf16_tp4
+            self._nextn_bf16_enabled
             and not (skip_shared_experts or return_moe_output or leave_output_sum)
             and isinstance(hidden_states, torch.Tensor)
             and hidden_states.shape == (1, 4096)
@@ -2976,6 +3015,22 @@ class DeepseekV2AttentionMLA(
         if self._use_min_latency_fused_a_gemm and not prefer_bf16_splitk_over_fused_a(
             x=hidden_states, weight=self.fused_qkv_a_proj_with_mqa.weight
         ):
+            state = getattr(self, "_qa6_state", None)
+            if (
+                state is not None
+                and state[1]
+                and forward_batch.forward_mode.is_target_verify()
+                and isinstance(hidden_states, torch.Tensor)
+                and hidden_states.shape == (6, 4096)
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.is_contiguous()
+                and hidden_states.device == state[2].device
+                and hidden_states.data_ptr() % 16 == 0
+                and self.fused_qkv_a_proj_with_mqa.weight.data_ptr() == state[0]
+                and not getattr(self.fused_qkv_a_proj_with_mqa, "set_lora", False)
+            ):
+                from sglang.srt.models.deepseek_common import qa6
+                return qa6.raw_tma(hidden_states, state[2], state[1])
             return linear_with_fused_a_gemm(
                 self.fused_qkv_a_proj_with_mqa,
                 hidden_states,

@@ -633,6 +633,8 @@ class LogitsProcessor(nn.Module):
         # Opted in only on speculative draft processors; see _draft_argmax_requested.
         self.draft_argmax_exchange = False
         self._tp4_draft_top1 = None
+        self._tp4_draft_policy = None
+        self._tp4_draft_packed = None
         # (group name, rows, partials width) -> all-reduce method or None.
         self._argmax_exchange_methods: Dict[Tuple[str, int, int], Optional[str]] = {}
         self._argmax_exchange_logged: Set[str] = set()
@@ -1607,8 +1609,26 @@ class LogitsProcessor(nn.Module):
                 shape, dtype=torch.float32, device=hidden_states.device
             )
 
-        with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
-            logits = self._compute_lm_head(hidden_states, lm_head)
+        packed = self._tp4_draft_packed
+        cache = self._tp4_draft_policy
+        one = (
+            (packed is not None or cache is not None)
+            and hidden_states.shape == (1, 4096)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and hidden_states.data_ptr() % 4 == 0
+            and hidden_states.device == lm_head.weight.device
+        )
+        if one and packed is not None:
+            if self._tp4_draft_weight_ptr != lm_head.weight.data_ptr():
+                raise RuntimeError("The static TP4 draft LM head changed")
+            logits = packed(hidden_states)
+        else:
+            with get_forward().scoped(lora_batch_layout=LoRABatchLayout.DP_LOCAL):
+                logits = self._compute_lm_head(hidden_states, lm_head)
+        if one and cache is not None and torch.cuda.is_current_stream_capturing():
+            weight = packed.weight if packed is not None else lm_head.weight
+            cache.attach(torch.cuda.current_stream(weight.device).cuda_stream, weight)
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
         assert logits.shape == (num_rows, local_width), logits.shape

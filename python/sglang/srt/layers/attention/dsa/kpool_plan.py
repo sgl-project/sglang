@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, NamedTuple, Optional
 
@@ -648,6 +649,9 @@ def _compute_pool_schedule_metadata(
     )
 
 
+_B1_EXTEND_POOL = os.environ.get("SGLANG_OPT_DSA_EXTEND_POOLED_TABLE") == "1"
+
+
 def init_pooled_paged_mqa_metadata(
     metadata: DSAMetadata,
     seqlens_32: torch.Tensor,
@@ -658,17 +662,24 @@ def init_pooled_paged_mqa_metadata(
     index_page_size: int,
     build_schedule_metadata: bool = True,
 ) -> DSAMetadata:
+    # A six-token GLM draft extension normally rebuilds the pooled table
+    # in the indexer. Keep a stable buffer for H53, just as in verification.
+    pool_extend = (
+        _B1_EXTEND_POOL and forward_mode.is_draft_extend_v2()
+        and kpool == 4 and physical_page_size == index_page_size == 64
+        and seqlens_32.numel() == 1 and metadata.real_page_table.shape[0] == 6
+    )
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_cuda()
-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify() or pool_extend)
     ):
         return metadata
 
     pooled_page_table = build_pooled_page_table_64(
         metadata.real_page_table, kpool
     ).contiguous()
-    if forward_mode.is_target_verify():
+    if forward_mode.is_target_verify() or pool_extend:
         return dataclasses.replace(
             metadata,
             pooled_index_kpool=kpool,
@@ -704,14 +715,20 @@ def update_pooled_paged_mqa_metadata(
     index_page_size: int,
     build_schedule_metadata: bool = True,
 ) -> None:
+    # Stock replay can still run after capture, e.g. when H53 declines.
+    pool_extend = (
+        _B1_EXTEND_POOL and forward_mode.is_draft_extend_v2()
+        and metadata.pooled_real_page_table is not None
+        and metadata.pooled_index_kpool == kpool
+    )
     if (
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_cuda()
-        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify())
+        or not (forward_mode.is_decode_or_idle() or forward_mode.is_target_verify() or pool_extend)
     ):
         return
 
-    if forward_mode.is_target_verify():
+    if forward_mode.is_target_verify() or pool_extend:
         torch.floor_divide(
             metadata.real_page_table[:, ::kpool],
             kpool,

@@ -2157,6 +2157,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
             if _h146.ENABLED:
                 _h146.prepare_model(self)
+            if mode := os.environ.get("SGLANG_OPT_DSA_TP4_QA6"):
+                from sglang.srt.models.deepseek_common import qa6
+                qa6.prepare_model(self, mode)
 
     def post_load_weights(self, is_nextn: bool = False, weight_names=None):
         if self.encoder_only:
@@ -2173,6 +2176,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
             if _h146.ENABLED:
                 _h146.prepare_model(self)
+            if mode := os.environ.get("SGLANG_OPT_DSA_TP4_QA6"):
+                from sglang.srt.models.deepseek_common import qa6
+                qa6.prepare_model(self, mode)
 
     def _prewarm_mhc_prefill_buckets(self) -> None:
         """Compile the mHC pre-norm kernels for every token-count bucket at load.

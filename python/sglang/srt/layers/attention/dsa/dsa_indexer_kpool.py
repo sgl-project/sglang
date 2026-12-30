@@ -101,6 +101,7 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
 #     stream, off the q chain (draft extend builds it per call).
 _H26_LAYER_NORM_WRITE = os.environ.get("SGLANG_OPT_KPOOL_VERIFY_LN_SM103", "0") == "1"
 _TP4_GATE_PRELAUNCH = os.environ.get("SGLANG_OPT_DSA_TP4_KPOOL_PRELAUNCH", "0") == "1"
+_TP4_GATE_NORM_WRITE = os.environ.get("SGLANG_OPT_DSA_TP4_KPOOL_NORM_WRITE", "0") == "1"
 _H26_DSA_SCHED = os.environ.get("SGLANG_OPT_DSA_INDEXER_STREAM_SCHED", "0").strip() not in ("", "0")
 # SGLANG_OPT_DSA_INDEXER_PRELAUNCH=1 (with DSA_SCHED): the x-only indexer ops (head gate + compress gate and
 # wk -> k_norm) are forked from the layer input, before fused_a, instead of after the q/kv norms, and the absorb
@@ -2271,12 +2272,16 @@ class IndexerKPool(MultiPlatformOp):
             wh = getattr(self.weights_proj, "weight", None)
             if wk is not None and wh is not None and supports_kpool_gates(x, wk, wg, wh):
                 ks = self.h26_k_stream
+                # Keep the head-gate event upstream of normalization. Only the
+                # KPool writer consumes key, and it runs on this same stream.
+                defer = _TP4_GATE_NORM_WRITE and _H26_LAYER_NORM_WRITE and not _h130.KPOOL
                 ks.wait_stream(cur)
                 with torch.cuda.stream(ks):
                     key, gate_score, head_weights = kpool_gates(x, wk, wg, wh)
                     ev_hg = torch.cuda.Event()
                     ev_hg.record(ks)
-                    key = self.k_norm(key)
+                    if not defer:
+                        key = self.k_norm(key)
                 if not torch.cuda.is_current_stream_capturing():
                     head_weights.record_stream(cur)
                 # The existing consumer waits on ev_hg before reading the
@@ -2287,6 +2292,7 @@ class IndexerKPool(MultiPlatformOp):
                     "ev_hg": ev_hg,
                     "gate_score": gate_score,
                     "key": key,
+                    "deferred_k_norm": self.k_norm if defer else None,
                     "h130_kg_on_k": True,
                 }
                 return

@@ -96,8 +96,9 @@ def state_for(model) -> Optional[object]:
         w = getattr(eh, "weight", None)
         emb = model.embed_tokens
         tp4_shard = _is_tp4_eh_shard(eh, group)
+        tp16 = group.world_size == 16 and os.getenv("SGLANG_OPT_NEXTN_EH_TABLE16") == "1"
         if (
-            group.world_size in (4, 8)
+            (group.world_size in (4, 8) or (tp16 and int(model.vocab_size) == 154880))
             and w is not None
             and w.dtype == torch.bfloat16
             and (tp4_shard or tuple(w.shape) == (4096, 8192))
@@ -108,10 +109,28 @@ def state_for(model) -> Optional[object]:
         ):
             plane = _push_plane(group)
             if plane is not None:
-                st = _kernels().HopState(
-                    w.detach(), plane, group.rank_in_group, group.world_size, tp4_shard=tp4_shard
-                )
-                st.vocab = int(model.vocab_size)
+                if tp16:
+                    from sglang.kernels.ops.speculative.h98_table16 import HopState16
+
+                    k = _kernels()
+                    st = HopState16(
+                        k.SOURCE, w.detach(), emb.weight, model.enorm.weight,
+                        model.enorm.variance_epsilon, int(model.vocab_size),
+                        group.rank_in_group, k._H143_HOP_TRIG, plane,
+                    )
+                    _log_once("table16", "using TP16 projected embedding table for one-row draft decode")
+                else:
+                    st = _kernels().HopState(
+                        w.detach(), plane, group.rank_in_group, group.world_size, tp4_shard=tp4_shard
+                    )
+                    st.vocab = int(model.vocab_size)
+                if tp4_shard and os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1":
+                    st.prepare_table(
+                        eh.h98_full_weight, emb.weight, model.enorm.weight,
+                        model.enorm.variance_epsilon, st.vocab,
+                    )
+                    del eh.h98_full_weight
+                    _log_once("table", "using TP4 projected embedding table for one-row draft decode")
                 _log_once(
                     "on", "in use (TP%d, K slice %d, slot %d B, front=%s, tp4_shard=%s)",
                     group.world_size, st.ks, plane.slot_bytes, FRONT, tp4_shard,
@@ -120,6 +139,10 @@ def state_for(model) -> Optional[object]:
             _log_once("off", "not applicable (tp %s, eh %s, embed tp %s); off", group.world_size,
                       None if w is None else (w.dtype, tuple(w.shape)), getattr(emb, "tp_size", None))
     except Exception as e:  # noqa: BLE001
+        # A rank-local fallback during table setup would enter a different
+        # collective than its peers. Fail before capturing any graph.
+        if os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1" or os.getenv("SGLANG_OPT_NEXTN_EH_TABLE16") == "1":
+            raise
         logger.warning("H98 hop: setup failed (%s); off", e)
         st = None
     _STATE[key] = st
@@ -177,6 +200,9 @@ def try_park(logits: torch.Tensor) -> bool:
         or logits.dim() != 2
         or logits.stride(1) != 1
         or sink.positions.shape[0] != rows
+        or (st.world == 16 and (
+            rows != 1 or logits.shape[1] != 9680 or logits.data_ptr() % 16
+        ))
         or not _fits(st, rows, int(logits.shape[1]))
     ):
         return False
@@ -250,6 +276,8 @@ def take(model, input_ids: Optional[torch.Tensor], forward_batch) -> Optional[to
             h143_trig=True)
         return out
     if not FRONT or not ok or not 0 < rows <= MAX_ROWS:
+        return None
+    if st.world == 16 and (rows != 1 or not mode.is_decode()):
         return None
     if not (mode.is_decode() or (EXTEND and mode.is_draft_extend_v2())):
         return None

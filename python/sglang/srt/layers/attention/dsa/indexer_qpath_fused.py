@@ -21,6 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
+_TP4_QPATH = os.environ.get("SGLANG_OPT_DSA_TP4_QPATH", "") == "warp"
 MAX_ROWS = 16 * 64  # M (tokens) x heads handled by this path
 BROKEN = False  # set if the kernel fails to build; callers fall back
 
@@ -84,6 +85,49 @@ def _indexer_qpath_kernel(
     tl.store(wout_ptr + rows, (w * scale) * softmax_scale, mask=rmask)
 
 
+@triton.jit
+def _hadamard_exchange(x, offset: tl.constexpr):
+    # The input is a single contiguous lane vector. Flip the sign of
+    # the upper half of each pair so that it computes lo - hi.
+    y = tl.inline_asm_elementwise(
+        "shfl.sync.bfly.b32 $0, $1, $2, 31, -1;",
+        constraints="=f,f,r",
+        args=[x, offset],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    sign = tl.where((tl.arange(0, 32) & offset) == 0, 0, 0x80000000).to(tl.uint32)
+    return y + (x.to(tl.uint32, bitcast=True) ^ sign).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _indexer_qpath_warp_sm103(q_ptr, w_ptr, qfp8_ptr, qscale_ptr, wout_ptr, had_scale, softmax_scale):
+    # One warp per (token, head). Each lane loads four adjacent BF16
+    # channels and writes a four-byte FP8 vector. No shared-memory transpose.
+    row = tl.program_id(0)
+    idx = row * 128 + tl.arange(0, 128)
+    x = tl.load(q_ptr + idx).to(tl.float32)
+    w = tl.load(w_ptr + row)
+    even, odd = tl.split(tl.reshape(x, (64, 2)))
+    p, r = tl.split(tl.reshape(even + odd, (32, 2)))
+    q, s = tl.split(tl.reshape(even - odd, (32, 2)))
+    a, b, c, d = p + r, q + s, p - r, q - s
+    for i in tl.static_range(5):
+        a = _hadamard_exchange(a, 1 << i)
+        b = _hadamard_exchange(b, 1 << i)
+        c = _hadamard_exchange(c, 1 << i)
+        d = _hadamard_exchange(d, 1 << i)
+    x = tl.reshape(tl.join(tl.join(a, c), tl.join(b, d)), (128,))
+    x = (x * had_scale).to(tl.bfloat16).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
+    bits = (amax * (1.0 / 448.0)).to(tl.uint32, bitcast=True)
+    scale = ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+    tl.store(qfp8_ptr + idx, tl.minimum(tl.maximum(x / scale, -448.0), 448.0))
+    tl.store(qscale_ptr + row, scale)
+    tl.store(wout_ptr + row, (w * scale) * softmax_scale)
+
+
 def fused_indexer_qpath(
     query: torch.Tensor,
     head_weights: torch.Tensor,
@@ -101,6 +145,21 @@ def fused_indexer_qpath(
     weights = torch.empty((M, H, 1), dtype=torch.float32, device=query.device)
     n = M * H
     if n == 0:
+        return q_fp8, q_scale, weights
+    # The six-token verify path has 192 independent Hadamard transforms.
+    # Spread them across more SMs without a reduction between warps.
+    if (
+        _TP4_QPATH
+        and round_scale
+        and (M, H) == (6, 32)
+        and query.is_cuda
+        and query.device == head_weights.device
+        and query.data_ptr() % 16 == 0
+        and torch.cuda.get_device_capability(query.device) == (10, 3)
+    ):
+        _indexer_qpath_warp_sm103[(n,)](
+            query, head_weights, q_fp8, q_scale, weights, D**-0.5, softmax_scale, num_warps=1
+        )
         return q_fp8, q_scale, weights
     BM = 16
     _indexer_qpath_kernel[(triton.cdiv(n, BM),)](

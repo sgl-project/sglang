@@ -1931,6 +1931,11 @@ class Envs:
     SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
     # SM103 TP4 greedy draft. Zero disables the fused exchange, else CTA count.
     SGLANG_OPT_TP4_DRAFT_TOP1 = EnvInt(0)
+    # Optional GB300 draft head. Both zero leaves projection and caching unchanged.
+    SGLANG_OPT_TP4_DRAFT_PACK_WARPS = EnvInt(0)
+    SGLANG_OPT_TP4_DRAFT_L2_MIB = EnvInt(0)
+    # One warp owns 16 rows. TP16 has 605 tiles per shard. No TP4 IPC.
+    SGLANG_OPT_TP16_DRAFT_PACK_WARPS = EnvInt(0)
     SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
     # H77 (port of #56648 + #53004 onto the base's argmax exchange): the draft-extend
     # CUDA graph runs under draft_argmax_only (vocab-shard partials + one-shot AR

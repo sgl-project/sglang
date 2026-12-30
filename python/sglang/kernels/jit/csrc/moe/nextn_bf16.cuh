@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// GLM-5.3-Flash NextN on SM103. Single-row BF16 expert MLP on one TP4 rank.
+// GLM-5.3-Flash NextN on SM103. Single-row BF16 expert MLP on one TP rank.
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -17,7 +17,11 @@ namespace sglang {
 namespace device::nextn_bf16 {
 
 constexpr int H = 4096;
-constexpr int I = 512;
+#ifndef SGL_NEXTN_BF16_INTERMEDIATE
+#define SGL_NEXTN_BF16_INTERMEDIATE 512
+#endif
+constexpr int I = SGL_NEXTN_BF16_INTERMEDIATE;
+static_assert(I == 512 || I == 256 || I == 128);
 constexpr int E = 288;
 constexpr int K = 8;
 constexpr int Slots = K + 1;
@@ -131,8 +135,14 @@ SGL_DEVICE void dot64(float (&c)[4], const Frag& w0, const Frag& w1, const Frag&
 
 // Each physical run of 16 rows contains 8 up rows followed by their gates.
 // Split the 64 K blocks across W warps. The one token fills all 8 B columns.
+// Give ptxas a register budget for two resident 16-warp CTAs on SM103.
 template <int W, bool Early>
-__global__ __launch_bounds__(W * 32) void gate_mma(const __grid_constant__ Params p) {
+#if defined(SGL_NEXTN_TP4_M1_SCHEDULE)
+__global__ __launch_bounds__(W * 32, 2)
+#else
+__global__ __launch_bounds__(W * 32)
+#endif
+void gate_mma(const __grid_constant__ Params p) {
   const int slot = Early ? (blockIdx.y == 0 ? K : int(blockIdx.y) - 1) : int(blockIdx.y);
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -182,11 +192,17 @@ __global__ __launch_bounds__(W * 32) void gate_mma(const __grid_constant__ Param
   }
 }
 
-// Four groups per CTA. Each group emits the 16 logical rows corresponding
+#if defined(SGL_NEXTN_TP4_M1_SCHEDULE)
+constexpr int DownGroups = I == 128 ? 2 : 1;
+#else
+constexpr int DownGroups = 4;
+#endif
+
+// Each group emits the 16 logical rows corresponding
 // to 16 physically contiguous rows. Two cooperating warps can split the K loop.
 template <int S>
-__global__ __launch_bounds__(128 * S) void down_rows_mma(const __grid_constant__ Params p) {
-  constexpr int groups = 4;
+__global__ __launch_bounds__(DownGroups * 32 * S) void down_rows_mma(const __grid_constant__ Params p) {
+  constexpr int groups = DownGroups;
   const int slot = blockIdx.y;
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -201,13 +217,16 @@ __global__ __launch_bounds__(128 * S) void down_rows_mma(const __grid_constant__
   const int expert = shared ? 0 : p.ids[slot];
   const auto* w = shared ? p.shared2 + r * I + k : p.w2 + expert * (H * I) + phys * 64 + k;
   const int stride = shared ? 64 : H * 64;
-  constexpr int T = 8 / S;
+  static_assert(I % (64 * S) == 0);
+  constexpr int T = I / (64 * S);
   Frag a[T], b[T];
 #pragma unroll
   for (int t = 0; t < T; ++t) {
     const int j = split + t * S;
     a[t] = load16(w + j * stride);
-    b[t] = load16(w + j * stride + I);
+    // Dense: adjacent logical rows. Packed: 8 physical rows of 64 BF16.
+    // The two offsets coincide only for TP4.
+    b[t] = load16(w + j * stride + (shared ? I : 8 * 64));
   }
   PDLWaitPrimary<true>();
   const auto* x = p.act + slot * I + k;
@@ -274,7 +293,7 @@ struct NextNBf16Kernel {
     dev.set_options<kDLGPU>();
     TensorMatcher({1, H}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(x);
     TensorMatcher({E, 64, 2 * I, 64}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(w13);
-    TensorMatcher({E, 8, H, 64}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(w2);
+    TensorMatcher({E, I / 64, H, 64}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(w2);
     TensorMatcher({2 * I, H}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(shared13);
     TensorMatcher({H, I}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(shared2);
     TensorMatcher({Slots, I}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(32).verify(act);
@@ -292,7 +311,8 @@ struct NextNBf16Kernel {
         static_cast<bf16_t*>(act.data_ptr()),
         static_cast<bf16_t*>(out.data_ptr())};
     LaunchKernel(dim3{I / 8, Slots}, 512, dev.unwrap()).config({.use_pdl = true})(gate_mma<16, true>, p);
-    LaunchKernel(dim3{H / 64, Slots}, 256, dev.unwrap()).config({.use_pdl = true})(down_rows_mma<2>, p);
+    LaunchKernel(dim3{H / (16 * DownGroups), Slots}, 64 * DownGroups, dev.unwrap())
+        .config({.use_pdl = true})(down_rows_mma<2>, p);
   }
 };
 
