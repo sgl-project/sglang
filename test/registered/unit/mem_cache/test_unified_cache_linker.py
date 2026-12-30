@@ -5,9 +5,10 @@ import unittest
 from array import array
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
+from datetime import timedelta
 from itertools import product
 from queue import Queue
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -36,6 +37,7 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
@@ -74,12 +76,16 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
     node_device_value,
 )
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 from sglang.test.tree_slots import FAMILY_OF
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
+from sglang.test.unified_cache_linker_utils import (
+    _InMemoryUnifiedCacheLinker,
+    _TreeCoreBackendTestMixin,
+)
 
 
 class _RecordedSeries:
@@ -214,12 +220,14 @@ def _cache_for_wrapper(**kwargs):
         "_components_tuple": (),
         "components": {},
         "tree_core": SimpleNamespace(enable_external_cache_linker=False),
+        "window_reprefill_tail_tokens": lambda req=None: 0,
         "tree_components": (ComponentType.FULL,),
         "write_through_threshold": 256,
         "pp_size": 1,
         "pp_group": None,
         "metrics_collector": None,
         "token_to_kv_pool_allocator": None,
+        "_all_reduce_attn_groups": lambda tensor, op: None,
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
@@ -263,6 +271,7 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.load_mode = "prefetch"
         linker.staging = None
         linker.num_layers = 2
+        linker.page_size = 2
         linker.layer_done_counter = LayerWiseLoadCounter(2)
         linker.gc_frozen = True
         linker.pending_loads, linker.broadcast_loads = {}, {}
@@ -621,6 +630,28 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         if complete_lookup and len(backend.lookup_futures) > submitted:
             backend.lookup_futures[-1].set_result(list(backend.restorable))
             cache.linker.check_prefetch_events()
+
+    def test_prefetch_respects_window_reprefill_tail(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        # Seven input tokens with a two-token replay tail leave five usable
+        # tokens, or two complete pages. The last page cannot be admitted.
+        backend.restorable = [1, 2]
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=2):
+            self._enqueue(cache, req)
+            self.assertEqual(len(backend.submit_lookup.call_args.args[1][0].keys), 2)
+            backend.prefetch_futures[-1].set_result(True)
+            cache.linker.check_prefetch_events()
+            req.init_next_round_input(cache, match_mode=PrefixMatchMode.PROBE)
+            self.assertEqual(req.prefix_len, 4)
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetch_skips_lookup_when_replay_tail_covers_prompt(self):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        with patch.object(cache, "window_reprefill_tail_tokens", return_value=7):
+            self._enqueue(cache, req)
+        backend.submit_lookup.assert_not_called()
+        self.assertFalse(backend.prefetch_futures)
+        self._assert_balanced(cache, allocator)
 
     def test_prefetch_lookup_is_non_blocking_and_allocates_only_after_hit(self):
         cache, backend, req, allocator = self._fixture()
@@ -994,6 +1025,104 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert not cache.linker.prefetches
         self._assert_balanced(cache, allocator)
 
+    def test_publish_inserted_kv_locks_until_sync_and_cleans_up_on_error_or_reset(self):
+        """publish_inserted_kv must hold a tree lock until the packed all-reduce
+        drains completion, and release the lock on error or reset."""
+        cache, backend, _, allocator = self._fixture(async_lookup=True)
+        backend.offload = lambda transfers, session_id=None: False
+        backend.publishes_inserted_kv = True
+        pub_futures: list[Future] = []
+        fail_next = {"value": False}
+
+        def publish_fn(transfers):
+            if fail_next["value"]:
+                raise RuntimeError("publish boom")
+            fut: Future = Future()
+            pub_futures.append(fut)
+            return fut
+
+        backend.publish_inserted_kv = publish_fn
+
+        slots = allocator.alloc(4)
+        res = cache.insert(
+            InsertParams(key=RadixKey(array("q", range(1, 5))), value=slots)
+        )
+        assert len(pub_futures) == 1
+        assert len(cache.linker.pending_publications) == 1
+        # Node stays locked while publication is in flight.
+        assert cache.evictable_size() == 0
+
+        cache.linker.check_prefetch_events()
+        assert len(cache.linker.pending_publications) == 1
+
+        pub_futures[0].set_result(None)
+        cache.linker.check_prefetch_events()
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+
+        # Exception during publish must not leak lock ref.
+        fail_next["value"] = True
+        with self.assertRaisesRegex(RuntimeError, "publish boom"):
+            cache.linker.publish_inserted_kv(res.last_device_node)
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+
+        # Reset must release locks for still-pending publications.
+        fail_next["value"] = False
+        cache.linker.publish_inserted_kv(res.last_device_node)
+        assert len(cache.linker.pending_publications) == 1
+        cache.linker.reset()
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+        self._assert_balanced(cache, allocator)
+
+    def test_unsupported_load_mode_rejected_by_wrapper(self):
+        cache, backend, _, _ = self._fixture()
+        backend.supported_load_modes = ("prefetch",)
+        backend.load_mode = "layer_wise"
+        with self.assertRaisesRegex(ValueError, "does not support load_mode"):
+            UnifiedCacheLinkerWrapper(cache, backend)
+
+    def test_peer_hint_forwarded_only_when_supported_and_header_bounded(self):
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _inject_supernode_peer_hint,
+        )
+
+        # Header injection honors <= 256 byte cap and ignores oversized headers.
+        params_ok: dict = {}
+        _inject_supernode_peer_hint(
+            SimpleNamespace(headers={"x-sgl-supernode-peer": "http://peer:8000"}),
+            params_ok,
+        )
+        assert params_ok["custom_params"]["supernode_peer"] == "http://peer:8000"
+        params_too_long: dict = {}
+        _inject_supernode_peer_hint(
+            SimpleNamespace(headers={"x-sgl-supernode-peer": "x" * 257}),
+            params_too_long,
+        )
+        assert "custom_params" not in params_too_long
+
+        for supported, expected_hint in ((False, None), (True, "http://peer:8000")):
+            with self.subTest(supported=supported):
+                cache, backend, req, allocator = self._fixture(async_lookup=True)
+                backend.supports_peer_hint = supported
+                req.sampling_params = SimpleNamespace(
+                    custom_params={"supernode_peer": "http://peer:8000"}
+                )
+                seen_hints = []
+                orig_submit = backend.submit_lookup
+
+                def record_submit(rid, transfers, peer_hint=None):
+                    seen_hints.append(peer_hint)
+                    return orig_submit(rid, transfers)
+
+                backend.submit_lookup = record_submit
+                self._enqueue(cache, req, complete_lookup=False)
+                assert seen_hints == [expected_hint]
+                backend.lookup_futures[-1].set_result([])
+                cache.linker.reset()
+                self._assert_balanced(cache, allocator)
+
     def test_miss_refusal_or_no_capacity_can_retry_but_active_read_is_deduplicated(
         self,
     ):
@@ -1010,6 +1139,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 available = allocator.available_size()
                 with patch.object(backend, "prefetch", return_value=None):
                     self._enqueue(cache, req)
+                rejected = cache.pop_prefetch_rejected_tokens(req.cache_request_handle)
+                assert rejected == (6 if unavailable == "capacity" else 0)
                 assert cache.check_prefetch_progress(req.cache_request_handle)
                 assert not cache.linker.prefetches
                 assert not backend.prefetch.called
@@ -1059,135 +1190,156 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
 
-
-class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):
-    """Controllable transport for shared Python/Rust TreeCore tests."""
-
-    def __init__(self, stored_keys=None):
-        self.layer_done_counter = object()
-        self.pools = dict.fromkeys(PoolName)
-        self.stored_keys = defaultdict(set) if stored_keys is None else stored_keys
-        self.lookup_calls = []
-        self.offload_calls = []
-        self.pending_offloads = []
-        self.queued_loads = {}
-        self.started_loads = []
-        self.load_landed = True
-        self.completed_offloads = []
-
-    @staticmethod
-    def _clone_transfer(transfer):
-        return replace(
-            transfer,
-            host_indices=(
-                None if transfer.host_indices is None else transfer.host_indices.clone()
-            ),
-            device_indices=(
-                None
-                if transfer.device_indices is None
-                else transfer.device_indices.clone()
-            ),
-            keys=None if transfer.keys is None else list(transfer.keys),
-            nodes_to_load=(
-                None if transfer.nodes_to_load is None else list(transfer.nodes_to_load)
-            ),
+    def test_impossible_load_preserves_resident_kv(self):
+        cache, backend, req, allocator = self._fixture()
+        backend.offload = lambda transfers, session_id=None: False
+        cache.insert(
+            InsertParams(key=RadixKey(array("q", [11, 12])), value=allocator.alloc(2))
         )
+        held_tokens = allocator.alloc(26)
+        # The only resident page is still being read by a peer.
+        backend.pinned_slots = lambda pool: int(pool == PoolName.KV)
+        self._enqueue(cache, req)
+        assert not backend.prefetch_futures
+        assert cache.evictable_size() == 2
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
+        allocator.free(held_tokens)
+        self._assert_balanced(cache, allocator)
 
-    @classmethod
-    def _clone_transfers(cls, transfers):
-        return [cls._clone_transfer(transfer) for transfer in transfers]
+    def test_prefetch_errors_do_not_request_capacity_retry(self):
+        cache, backend, req, allocator = self._fixture()
+        for method in ("_lease_agreed_prefix", "_allocate_load_transfers"):
+            with (
+                self.subTest(method=method),
+                patch.object(cache.linker, method, side_effect=RuntimeError),
+            ):
+                self._enqueue(cache, req)
+                assert not cache.linker.prefetches
+                assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 0
+                self._assert_balanced(cache, allocator)
 
-    def lookup(self, rid, transfers):
-        transfers = self._clone_transfers(transfers)
-        self.lookup_calls.append((rid, transfers))
-        by_pool = {transfer.name: transfer for transfer in transfers}
-        kv = by_pool.get(PoolName.KV)
-        if kv is None or not kv.keys:
-            return []
+    def test_prefetch_evicts_past_peer_pinned_mamba(self):
+        """A peer-pinned checkpoint delays slot reuse until the next victim."""
+        from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
 
-        restorable = []
-        for prefix_pages in range(1, len(kv.keys) + 1):
-            if not set(kv.keys[:prefix_pages]) <= self.stored_keys[PoolName.KV]:
-                continue
-            for transfer in transfers:
-                if transfer.name == PoolName.KV:
-                    continue
-                if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                    window_pages = max(1, len(transfer.keys or ()))
-                    required = kv.keys[
-                        max(0, prefix_pages - window_pages) : prefix_pages
-                    ]
-                else:
-                    required = kv.keys[:prefix_pages]
-                if not set(required) <= self.stored_keys[transfer.name]:
-                    break
-            else:
-                restorable.append(prefix_pages)
-        return restorable
-
-    def load(self, rid, transfers):
-        self.queued_loads[rid] = self._clone_transfers(transfers)
-        return True
-
-    def prefetch(self, transfers):
-        return None
-
-    def start_layer_wise_loading(self):
-        if not self.queued_loads:
-            return -1
-        rids = list(self.queued_loads)
-        self.started_loads.append(rids)
-        return len(self.started_loads) - 1
-
-    def cancel_queued_load(self, rid):
-        return self.queued_loads.pop(rid, None) is not None
-
-    def finish_layer_wise_loading(self, counter_index):
-        for rid in self.started_loads[counter_index]:
-            self.queued_loads.pop(rid, None)
-        return self.load_landed
-
-    def offload(self, transfers, session_id=None):
-        transfers = self._clone_transfers(transfers)
-        self.offload_calls.append(transfers)
-        self.pending_offloads.append(transfers)
-        return True
-
-    def num_completed_offloads(self):
-        return len(self.completed_offloads)
-
-    def pop_completed_offload(self):
-        return self.completed_offloads.pop(0)
-
-    def complete_next_offload(self, success):
-        transfers = self.pending_offloads.pop(0)
-        if success:
-            for transfer in transfers:
-                self.stored_keys[transfer.name].update(transfer.keys or ())
-        self.completed_offloads.append(success)
-
-    def reset(self):
-        self.queued_loads.clear()
-        self.pending_offloads.clear()
-        self.completed_offloads.clear()
-
-    def close(self):
-        self.reset()
-
-
-class _TreeCoreBackendTestMixin:
-    tree_core_backend = "python"
-
-    def setUp(self):
-        previous = shared_cache_suite.TREE_CORE_TEST_BACKEND
-        self.addCleanup(
-            setattr,
-            shared_cache_suite,
-            "TREE_CORE_TEST_BACKEND",
-            previous,
+        cache, backend, req, allocator = self._fixture(mamba=True)
+        backend.offload = lambda transfers, session_id=None: False
+        slots = allocator.state_slots
+        guard = SlotGuard(lambda _: None)
+        guard.attach(
+            slots, PoolName.MAMBA, drain_methods=("available_size", "_do_alloc")
         )
-        shared_cache_suite.TREE_CORE_TEST_BACKEND = self.tree_core_backend
-        super().setUp()
+        backend.pinned_slots = lambda pool: guard.resident_pinned_slots_by_pool[pool]
+
+        def insert_checkpoint(token):
+            return cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", [token])),
+                    value=allocator.alloc(1),
+                    mamba_value=slots.alloc(1),
+                )
+            ).last_device_node
+
+        first_node = insert_checkpoint(11)
+        insert_checkpoint(12)
+        page_hash = cache.tree_core.get_last_hash_value(first_node)
+        checkpoint = node_device_value(cache, first_node, ComponentType.MAMBA).item()
+        pinned_slot = (PoolName.MAMBA, checkpoint)
+        guard.publish([(PoolName.MAMBA, page_hash, checkpoint, pinned_slot)])
+        guard.pin("reader", 10.0, {PoolName.MAMBA: [page_hash]})
+
+        held_states = slots.alloc(slots.available_size())
+        self._enqueue(cache, req)
+        assert pinned_slot in guard.deferred_releases
+        assert len(backend.prefetch_futures) == 1
+        guard.unpin("reader", 10.0)
+        slots.free(held_states)
+        self._assert_balanced(cache, allocator)
+
+    def test_linker_capacity_across_ranks(self):
+        """A single rank can veto a load or set the eviction target for both ranks."""
+
+        def run_rank(rank, store_path):
+            torch.distributed.init_process_group(
+                "gloo",
+                init_method=f"file://{store_path}",
+                rank=rank,
+                world_size=2,
+                timeout=timedelta(seconds=15),
+            )
+            try:
+                self._check_layer_wise_rollback(rank)
+                self._check_prefetch_capacity(rank)
+                self._check_partial_rejection(rank)
+            finally:
+                self.doCleanups()
+                torch.distributed.destroy_process_group()
+
+        with TemporaryDirectory() as directory:
+            fork_ranks(run_rank, args=(f"{directory}/store",), nprocs=2)
+
+    def _check_layer_wise_rollback(self, rank):
+        cache, backend, req, allocator = self._fixture(
+            mamba=True, load_mode="layer_wise"
+        )
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        slots = allocator.state_slots
+        held_states = slots.alloc(slots.available_size() if rank == 1 else 0)
+        cache.linker.hit_markers[req.rid] = ExternalCacheHitMarker(["page"], 0)
+        assert cache.linker.load_back(req) == (0, req.last_node)
+        assert not backend.queued_loads
+        assert not cache.linker.inflight_load_rids
+        slots.free(held_states)
+        self._assert_balanced(cache, allocator)
+
+    def _check_prefetch_capacity(self, rank):
+        cache, backend, req, allocator = self._fixture(swa=True)
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        window = allocator.swa_attn_allocator
+        held_window = window.alloc(window.available_size() if rank == 1 else 0)
+        self._enqueue(cache, req)
+        assert not backend.prefetch_futures
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        window.free(held_window)
+
+        # Both ranks cache a page. Only rank 1 needs to evict it.
+        backend.restorable = [1]
+        self._enqueue(cache, self._request("resident", start=11))
+        backend.prefetch_futures.pop().set_result(True)
+        cache.linker.check_prefetch_events()
+        backend.restorable = [1, 2, 3]
+        full = allocator.full_attn_allocator
+        held_kv = full.alloc(28 if rank == 1 else 0)
+        self._enqueue(cache, req)
+        assert cache.evictable_size() == 2
+        assert cache.pop_prefetch_rejected_tokens(req.cache_request_handle) == 6
+        full.free(held_kv[:2])
+        self._enqueue(cache, req)
+        assert cache.evictable_size() == 0
+        assert len(backend.prefetch_futures) == 1
+        full.free(held_kv[2:])
+        self._assert_balanced(cache, allocator)
+
+    def _check_partial_rejection(self, rank):
+        cache, backend, req, allocator = self._fixture()
+        cache.attn_tp_group = torch.distributed.group.WORLD
+        handle = req.cache_request_handle
+        # Rank 0 has started writing when rank 1 fails to allocate.
+        write = Future()
+        write.set_running_or_notify_cancel()
+        backend.prefetch = lambda transfers: write
+        if rank == 1:
+            allocator.alloc = lambda count: None
+        self._enqueue(cache, req)
+        assert handle in cache.linker.prefetches
+        assert cache.pop_prefetch_rejected_tokens(handle) == 6
+        cache.linker.release_request(handle)
+        write.set_result(True)
+        cache.linker.check_prefetch_events()
+        assert handle not in cache.linker.prefetches
+        assert cache.pop_prefetch_rejected_tokens(handle) == 0
+        self._assert_balanced(cache, allocator)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
@@ -1310,50 +1462,6 @@ class TestUnifiedCacheLinkerPythonBackend(
         consumer_linker.complete_next_offload(True)
         consumer.check_hicache_events()
         consumer.sanity_check()
-
-    def test_eagle_lookup_uses_bigram_tail_hashes(self):
-        cfg = CacheConfig(
-            page_size=2,
-            is_eagle=True,
-            kv_size=64,
-            max_context_len=64,
-        )
-        self.cfg = cfg
-        stored_keys = defaultdict(set)
-        tokens = list(range(1, 10))
-
-        producer, producer_allocator, producer_req_pool = build_fixture(cfg)
-        producer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
-        producer.init_cache_linker(producer_linker)
-        self._insert(producer, producer_allocator, producer_req_pool, tokens)
-        self.assertEqual(len(producer_linker.offload_calls), 1)
-        (kv_offload,) = producer_linker.offload_calls[0]
-        self.assertEqual(len(kv_offload.keys), 4)
-        producer_linker.complete_next_offload(True)
-        producer.check_hicache_events()
-
-        consumer, consumer_allocator, consumer_req_pool = build_fixture(cfg)
-        consumer_linker = _InMemoryUnifiedCacheLinker(stored_keys)
-        consumer.init_cache_linker(consumer_linker)
-        consumer.write_through_threshold = sys.maxsize
-        self._insert(
-            consumer,
-            consumer_allocator,
-            consumer_req_pool,
-            tokens[:5],
-        )
-        req = self._make_req(consumer_req_pool)
-        lookup_key = RadixKey(array("q", tokens))
-
-        match = consumer.match_prefix(MatchPrefixParams(key=lookup_key, req=req))
-
-        self.assertTrue(lookup_key.is_bigram)
-        self.assertEqual(match.device_prefix_len, 4)
-        self.assertEqual(match.host_hit_length, 4)
-        self.assertEqual(len(consumer_linker.lookup_calls), 1)
-        _, transfers = consumer_linker.lookup_calls[0]
-        (kv_lookup,) = transfers
-        self.assertEqual(kv_lookup.keys, kv_offload.keys[2:])
 
     def test_offload_skips_prefix_stored_by_prefill(self):
         cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)

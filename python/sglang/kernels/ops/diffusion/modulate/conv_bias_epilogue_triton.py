@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-exact conv bias epilogue for channels_last VAE decoders.
+"""Bit-exact bias addition for channels-last convolutions and dense projections.
 
 PyTorch's cuDNN convolution path does not fuse the bias: ``F.conv{2,3}d``
 runs ``cudnn_convolution`` and then ``output.add_(bias.view(1, C, 1, ...))``
@@ -8,7 +8,7 @@ add is not vectorised by aten (measured 1.5 TB/s on H200 for a
 ``[1, 96, 4, 480, 832]`` bf16 tensor, against 4.1 TB/s for this kernel), and
 in the Wan 2.1 VAE decoder it costs ~10% of the whole decode.
 
-Two entry points, both exact replicas of the aten arithmetic:
+The convolution paths reproduce the aten arithmetic:
 
 - ``conv_bias_epilogue(x, bias)`` computes ``x.dtype(float(x) + float(bias))``
   per element: one fp32 add, one rounding, exactly ``x.add_(bias)``.
@@ -53,15 +53,20 @@ def _conv_bias_epilogue_kernel(
     HAS_RES: tl.constexpr,
     IDX64: tl.constexpr,
     BLOCK: tl.constexpr,
+    TILES_PER_ROW: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if IDX64:
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     else:
         offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < total
-    # Dense channels_last: the channel is the fastest-varying index.
-    c = offs % C
+    if TILES_PER_ROW:
+        # A tile fits in one projection row, so only its start wraps.
+        c = (pid % TILES_PER_ROW) * BLOCK + tl.arange(0, BLOCK)
+        mask = None
+    else:
+        c = offs % C
+        mask = offs < total
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
     b = tl.load(bias_ptr + c, mask=mask).to(tl.float32)
     # aten add_: fp32 opmath, one rounding to x.dtype.
@@ -148,10 +153,41 @@ def conv_bias_epilogue(
         )
     # Same cast autocast applies to the bias before the conv call.
     bias = bias.reshape(-1).to(x.dtype).contiguous()
+    return _channel_bias_epilogue(x, bias, residual, inplace=inplace)
+
+
+def add_projection_bias(x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """Tile dense BF16 columns. Other layouts and mixed dtypes use PyTorch addition."""
+    if not (
+        x.ndim == 2
+        and x.is_cuda
+        and x.numel() > 0
+        and x.shape[1] % 1024 == 0
+        and bias.shape == (x.shape[1],)
+        and x.device == bias.device
+        and x.dtype == bias.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and bias.is_contiguous()
+        and not x.is_neg()
+        and not bias.is_neg()
+        and not torch.is_grad_enabled()
+    ):
+        return x + bias
+    return _channel_bias_epilogue(x, bias, None, inplace=False)
+
+
+def _channel_bias_epilogue(
+    x: torch.Tensor,
+    bias: torch.Tensor,
+    residual: torch.Tensor | None,
+    *,
+    inplace: bool,
+) -> torch.Tensor:
     out = x if inplace else torch.empty_like(x)
     total = out.numel()
-    BLOCK = 4096
-    grid = (triton.cdiv(total, BLOCK),)
+    tiled = x.ndim == 2
+    block = 1024 if tiled else 4096
+    grid = (triton.cdiv(total, block),)
     with torch.get_device_module().device(x.device):
         _conv_bias_epilogue_kernel[grid](
             x,
@@ -162,6 +198,7 @@ def conv_bias_epilogue(
             x.shape[1],
             HAS_RES=residual is not None,
             IDX64=total >= _MAX_INT32,
-            BLOCK=BLOCK,
+            BLOCK=block,
+            TILES_PER_ROW=x.shape[1] // block if tiled else 0,
         )
     return out

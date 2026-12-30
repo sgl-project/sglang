@@ -301,10 +301,7 @@ _POWER_OF_TWO_CASES = get_ci_test_range(
 )
 
 
-@pytest.mark.parametrize("dim,dtype", _POWER_OF_TWO_CASES)
-def test_hadamard_transform(dim, dtype):
-    device = "cuda"
-
+def _check_transform(dim, dtype, transform, *, seed=0, multiple=None):
     # Tolerances from python/sglang/kernels/aot/tests/test_hadamard.py (old AOT test)
     if dtype == torch.float32:
         rtol, atol = 3e-4, 3e-3
@@ -313,17 +310,23 @@ def test_hadamard_transform(dim, dtype):
     else:  # float16
         rtol, atol = 3e-3, 5e-3
 
-    torch.random.manual_seed(0)
-    batch_size = 15
-
-    x = torch.randn(batch_size, dim, device=device, dtype=dtype)
+    torch.random.manual_seed(seed)
+    x = torch.randn(15, dim, device="cuda", dtype=dtype)
     scale = 1.0 / math.sqrt(dim)
 
-    out = hadamard_transform(x, scale=scale)
-    # Compute reference in float32 from a detached copy to avoid precision loss
-    out_ref = hadamard_transform_ref(x.detach().clone().float(), scale=scale)
-
+    out = transform(x, scale=scale)
+    # Compute the reference in float32 from a detached copy.
+    ref_input = x.detach().clone().float()
+    if multiple is None:
+        out_ref = hadamard_transform_ref(ref_input, scale=scale)
+    else:
+        out_ref = hadamard_transform_mn_ref(ref_input, multiple, scale=scale)
     torch.testing.assert_close(out.float(), out_ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dim,dtype", _POWER_OF_TWO_CASES)
+def test_hadamard_transform(dim, dtype):
+    _check_transform(dim, dtype, hadamard_transform)
 
 
 _NON_POWER_OF_TWO_CASES = get_ci_test_range(
@@ -339,25 +342,7 @@ _NON_POWER_OF_TWO_CASES = get_ci_test_range(
 
 @pytest.mark.parametrize("dim,dtype", _NON_POWER_OF_TWO_CASES)
 def test_hadamard_transform_non_power_of_two(dim, dtype):
-    device = "cuda"
-
-    if dtype == torch.float32:
-        rtol, atol = 3e-4, 3e-3
-    elif dtype == torch.bfloat16:
-        rtol, atol = 1e-2, 5e-2
-    else:
-        rtol, atol = 3e-3, 5e-3
-
-    torch.random.manual_seed(42)
-    batch_size = 15
-
-    x = torch.randn(batch_size, dim, device=device, dtype=dtype)
-    scale = 1.0 / math.sqrt(dim)
-
-    out = hadamard_transform(x, scale=scale)
-    out_ref = hadamard_transform_ref(x.detach().clone().float(), scale=scale)
-
-    torch.testing.assert_close(out.float(), out_ref, rtol=rtol, atol=atol)
+    _check_transform(dim, dtype, hadamard_transform, seed=42)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -441,94 +426,22 @@ def _prebuild_modules() -> None:
 
 @pytest.mark.parametrize("dim,dtype", _mn_cases(_12N_DIMS))
 def test_hadamard_transform_12n(dim, dtype):
-    device = "cuda"
-
-    if dtype == torch.float32:
-        rtol, atol = 3e-4, 3e-3
-    elif dtype == torch.bfloat16:
-        rtol, atol = 1e-2, 5e-2
-    else:
-        rtol, atol = 3e-3, 5e-3
-
-    torch.random.manual_seed(0)
-    batch_size = 15
-
-    x = torch.randn(batch_size, dim, device=device, dtype=dtype)
-    scale = 1.0 / math.sqrt(dim)
-
-    out = hadamard_transform_12n(x, scale=scale)
-    out_ref = hadamard_transform_mn_ref(x.detach().clone().float(), 12, scale=scale)
-
-    torch.testing.assert_close(out.float(), out_ref, rtol=rtol, atol=atol)
+    _check_transform(dim, dtype, hadamard_transform_12n, multiple=12)
 
 
 @pytest.mark.parametrize("dim,dtype", _mn_cases(_20N_DIMS))
 def test_hadamard_transform_20n(dim, dtype):
-    device = "cuda"
-
-    if dtype == torch.float32:
-        rtol, atol = 3e-4, 3e-3
-    elif dtype == torch.bfloat16:
-        rtol, atol = 1e-2, 5e-2
-    else:
-        rtol, atol = 3e-3, 5e-3
-
-    torch.random.manual_seed(0)
-    batch_size = 15
-
-    x = torch.randn(batch_size, dim, device=device, dtype=dtype)
-    scale = 1.0 / math.sqrt(dim)
-
-    out = hadamard_transform_20n(x, scale=scale)
-    out_ref = hadamard_transform_mn_ref(x.detach().clone().float(), 20, scale=scale)
-
-    torch.testing.assert_close(out.float(), out_ref, rtol=rtol, atol=atol)
+    _check_transform(dim, dtype, hadamard_transform_20n, multiple=20)
 
 
 @pytest.mark.parametrize("dim,dtype", _mn_cases(_28N_DIMS))
 def test_hadamard_transform_28n(dim, dtype):
-    device = "cuda"
-
-    if dtype == torch.float32:
-        rtol, atol = 3e-4, 3e-3
-    elif dtype == torch.bfloat16:
-        rtol, atol = 1e-2, 5e-2
-    else:
-        rtol, atol = 3e-3, 5e-3
-
-    torch.random.manual_seed(0)
-    batch_size = 15
-
-    x = torch.randn(batch_size, dim, device=device, dtype=dtype)
-    scale = 1.0 / math.sqrt(dim)
-
-    out = hadamard_transform_28n(x, scale=scale)
-    out_ref = hadamard_transform_mn_ref(x.detach().clone().float(), 28, scale=scale)
-
-    torch.testing.assert_close(out.float(), out_ref, rtol=rtol, atol=atol)
+    _check_transform(dim, dtype, hadamard_transform_28n, multiple=28)
 
 
 @pytest.mark.parametrize("dim,dtype", _mn_cases(_40N_DIMS))
 def test_hadamard_transform_40n(dim, dtype):
-    device = "cuda"
-
-    if dtype == torch.float32:
-        rtol, atol = 3e-4, 3e-3
-    elif dtype == torch.bfloat16:
-        rtol, atol = 1e-2, 5e-2
-    else:
-        rtol, atol = 3e-3, 5e-3
-
-    torch.random.manual_seed(0)
-    batch_size = 15
-
-    x = torch.randn(batch_size, dim, device=device, dtype=dtype)
-    scale = 1.0 / math.sqrt(dim)
-
-    out = hadamard_transform_40n(x, scale=scale)
-    out_ref = hadamard_transform_mn_ref(x.detach().clone().float(), 40, scale=scale)
-
-    torch.testing.assert_close(out.float(), out_ref, rtol=rtol, atol=atol)
+    _check_transform(dim, dtype, hadamard_transform_40n, multiple=40)
 
 
 if __name__ == "__main__":

@@ -5,11 +5,11 @@ metatags:
     description: "Deploy Qwen-Image with SGLang - community contribution guide for Qwen's image generation model."
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["bilingual typography", "complex layouts", "NVFP4"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "bilingual typography", "complex layouts", "NVFP4"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>bilingual typography</span><span>complex layouts</span><span>NVFP4</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Qwen/qwen-image.jsx';
@@ -29,6 +29,9 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 [Qwen-Image](https://huggingface.co/Qwen/Qwen-Image) is a 20B text-to-image model built for strong prompt following and precise rendering of English and Chinese text. It is especially useful for posters, signs, diagrams, and dense layouts where typography and spatial relationships matter as much as general image quality.
 
 This page covers generation rather than editing: use Qwen-Image-Edit when an existing image, subject identity, or untouched region must be preserved. The full checkpoint is memory-heavy, while the validated ModelOpt NVFP4 release provides a supported low-precision deployment option with an expected quality tradeoff.
+
+For the pre-quantized checkpoint, use `nvidia/Qwen-Image-NVFP4` and check
+the [quantization requirements](/docs/sglang-diffusion/quantization).
 
 ## 3. Model Deployment
 

@@ -17,10 +17,14 @@ from sglang.multimodal_gen.configs.sample.ernie_image import (
 from sglang.multimodal_gen.configs.sample.glmimage import GlmImageSamplingParams
 from sglang.multimodal_gen.configs.sample.ideogram import Ideogram4SamplingParams
 from sglang.multimodal_gen.configs.sample.longcat_image import (
+    LongCatImageEditSamplingParams,
     LongCatImageSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.ming_image import (
     MingImageLayerSamplingParams,
+)
+from sglang.multimodal_gen.configs.sample.qwenimage import (
+    QwenImageLayeredSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api
@@ -154,6 +158,35 @@ def test_image_edits_rejects_a_mask():
     assert "mask" in response.json()["detail"]
 
 
+def test_image_edits_rejects_unknown_fields_and_extra_containers(monkeypatch):
+    """Image edits must reject undeclared form fields and unsupported extra containers."""
+    monkeypatch.setattr(
+        image_api,
+        "get_global_server_args",
+        lambda: SimpleNamespace(input_save_path=None, output_path=None),
+    )
+    monkeypatch.setattr(
+        image_api, "resolve_sampling_params_cls", lambda _: SamplingParams
+    )
+    app = FastAPI()
+    app.include_router(image_api.router)
+    image = BytesIO()
+    Image.new("RGB", (16, 16)).save(image, format="PNG")
+    with TestClient(app) as client:
+        for extra_field, value in (
+            ("num_outputs", "2"),
+            ("extra_body", '{"num_outputs": 2}'),
+            ("extra_params", '{"num_outputs": 2}'),
+        ):
+            response = client.post(
+                "/v1/images/edits",
+                data={"prompt": "p", extra_field: value},
+                files={"image": ("reference.png", image.getvalue(), "image/png")},
+            )
+            assert response.status_code == 400, response.text
+            assert extra_field in response.json()["detail"]
+
+
 def test_image_requests_accept_request_level_profiling():
     request = ImageGenerationsRequest(
         prompt="p", profile=True, num_profiled_timesteps=4, profile_all_stages=True
@@ -245,6 +278,8 @@ def test_other_image_extensions_remain_model_specific():
         (Cosmos3SamplingParams, "use_guardrails", False),
         (ErnieImageSamplingParams, "use_pe", False),
         (Ideogram4SamplingParams, "preset", "V4_TURBO_12"),
+        (LongCatImageEditSamplingParams, "enable_cfg_renorm", True),
+        (QwenImageLayeredSamplingParams, "use_en_prompt", False),
     )
     base_fields = {field.name for field in fields(SamplingParams)}
 
@@ -262,6 +297,19 @@ def test_other_image_extensions_remain_model_specific():
             field_name: value
         }
         assert request_model_kwargs(request, SamplingParams, "image") == {}
+
+    # LongCat edit pipeline has no prompt rewrite stage; do not accept the field.
+    edit_rewrite_req = ImageGenerationsRequest(
+        prompt="a lantern", extra_body={"enable_prompt_rewrite": True}
+    )
+    assert (
+        request_model_kwargs(edit_rewrite_req, LongCatImageEditSamplingParams, "image")
+        == {}
+    )
+    assert (
+        "enable_prompt_rewrite"
+        not in LongCatImageEditSamplingParams.image_request_extra_fields()
+    )
 
 
 def test_cosmos_image_guardrails_alias_is_preserved():

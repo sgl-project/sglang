@@ -38,6 +38,12 @@ class MambaSlotAllocator:
         self._alloc_iter: Optional[Iterator] = None
         self.clear()
 
+    def resize(self, size: int) -> None:
+        """Serve ``size`` slots; every slot is free again."""
+        self.size = size
+        self._alloc_iter = None
+        self.clear()
+
     def translate(self, slot_ids: torch.Tensor) -> torch.Tensor:
         """Static slot ids already index physical storage."""
         return slot_ids

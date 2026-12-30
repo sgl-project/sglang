@@ -25,6 +25,12 @@ from sglang.srt.configs.deepseek_v41 import (
     DeepseekV41Config,
     normalize_deepseek_v41_config,
 )
+from sglang.srt.configs.dspine import (
+    is_dspine_config,
+    normalize_dspine_config,
+    resolve_dspine_block_size,
+)
+from sglang.srt.configs.jina_ocr import is_jina_ocr_config
 from sglang.srt.configs.model_config_parser_registry import (
     ModelConfigParserBase,
     get_model_config_parser,
@@ -65,9 +71,34 @@ def _set_architectures(config, arch_name):
     config.update({"architectures": [arch_name]})
 
 
+# A .gguf holds only the text weights (llama.cpp writes a vision tower to a
+# separate mmproj file), so a multimodal sidecar config serves its text model.
+_GGUF_TEXT_ARCHITECTURES = {
+    "Gemma4ForConditionalGeneration": "Gemma4ForCausalLM",
+    "Qwen3_5ForConditionalGeneration": "Qwen3_5ForCausalLM",
+    "Qwen3_5MoeForConditionalGeneration": "Qwen3_5MoeForCausalLM",
+}
+
+
+def _gguf_text_config(config: PretrainedConfig) -> PretrainedConfig:
+    architectures = config.architectures or []
+    if len(architectures) != 1 or architectures[0] not in _GGUF_TEXT_ARCHITECTURES:
+        return config
+    text_config = copy.deepcopy(config.get_text_config())
+    # Gemma4 stops on [1, 106] in the outer config, while its text config has 1.
+    eos_token_id = getattr(config, "eos_token_id", None)
+    if eos_token_id is not None:
+        text_config.eos_token_id = eos_token_id
+    _set_architectures(text_config, _GGUF_TEXT_ARCHITECTURES[architectures[0]])
+    return text_config
+
+
 def _apply_deepseek_ocr_overrides(config, model):
     _override_v_head_dim_if_zero(config)
-    _set_architectures(config, "DeepseekOCRForCausalLM")
+    arch = (
+        "JinaOCRForCausalLM" if is_jina_ocr_config(config) else "DeepseekOCRForCausalLM"
+    )
+    _set_architectures(config, arch)
     config._name_or_path = model
 
 
@@ -248,14 +279,22 @@ class HfModelConfigParser(ModelConfigParserBase):
         model,
         trust_remote_code: bool,
         revision: Optional[str] = None,
+        *,
+        allow_legacy_dspine: bool = False,
         **kwargs,
     ):
         config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
             model, revision=revision, **kwargs
         )
-        config = _try_load_speculators_qwen3_dense_config(
-            model, config_dict, unused_kwargs
-        )
+        if is_dspine_config(config_dict, allow_legacy=allow_legacy_dspine):
+            config = Qwen3Config.from_dict(
+                normalize_dspine_config(config_dict), **unused_kwargs
+            )
+            config._name_or_path = str(model)
+        else:
+            config = _try_load_speculators_qwen3_dense_config(
+                model, config_dict, unused_kwargs
+            )
         if config is None:
             config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
         if config is None:
@@ -407,6 +446,8 @@ def get_config(
     revision: Optional[str] = None,
     model_override_args: Optional[dict] = None,
     model_config_parser: str = "auto",
+    *,
+    allow_legacy_dspine: bool = False,
     **kwargs,
 ):
     is_gguf = check_gguf_file(model)
@@ -445,6 +486,8 @@ def get_config(
         )
 
     parser = get_model_config_parser(model_config_parser)
+    if allow_legacy_dspine:
+        kwargs["allow_legacy_dspine"] = True
     try:
         config = parser.parse(
             model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
@@ -472,6 +515,9 @@ def get_config(
         _set_architectures(config, "Qwen3_5ForCausalLM")
         POINTER_ADAPTER_BASES[(model, revision)] = (meta["base"], meta["base_revision"])
 
+    if gguf_has_sidecar_config:
+        config = _gguf_text_config(config)
+
     if model_override_args:
         if isinstance(config, DeepseekV41Config):
             model_override_args = normalize_deepseek_v41_config(model_override_args)
@@ -492,6 +538,11 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
+
+    if config.architectures == ["DSpineDraftModel"]:
+        size = resolve_dspine_block_size(config.block_size, config.dflash_config)
+        config.block_size = size
+        config.dflash_config = {**config.dflash_config, "block_size": size}
 
     if is_gguf and not gguf_has_sidecar_config:
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:

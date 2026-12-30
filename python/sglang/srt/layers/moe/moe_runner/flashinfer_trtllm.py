@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import contextvars
-import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generator, NamedTuple, Optional, cast
 
 import torch
-from packaging.version import Version
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
-from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.moe import mxfp4_decode_moe
+from sglang.kernels.ops.moe import mxfp4_decode_moe, mxfp4_prefill_moe
 from sglang.kernels.ops.moe.moe_finalize_fuse_shared import moe_finalize_fuse_shared
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
@@ -41,6 +38,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import run_cuda_mxfp4_moe
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.runtime_context import (
     get_context,
@@ -246,17 +244,6 @@ def _trtllm_moe_default_tile_n(
     return tiles[max(i - 1, 0)]
 
 
-@functools.cache
-def _flashinfer_lacks_sm107_moe_fixes(device: torch.device) -> bool:
-    # FlashInfer < 0.7.3 has no FP4 tile-192 kernels and no MoE PDL on SM107
-    # (flashinfer-ai/flashinfer#6271, #6788); drop once the pin is >= 0.7.3.
-    if torch.cuda.get_device_capability(device) != (10, 7):
-        return False
-    import flashinfer
-
-    return Version(flashinfer.__version__) < Version("0.7.3")
-
-
 def _trtllm_mxfp4_moe_runner(
     weights: Any,
     *,
@@ -350,16 +337,19 @@ def select_trtllm_routed_body(
     method = layer.quant_method
     if not (
         isinstance(method, Mxfp4MoEMethod)
-        and method.use_flashinfer
-        and not method.use_marlin
-        and method._fi_kernel == "trtllm_sm100"
-        and method.flashinfer_mxfp4_moe_precision == "default"
-        and method.moe_runner_config.activation == "situ"
+        and method.uses_trtllm_situ_routed()
         and method.hidden_size == x.shape[-1]
-    ) or _flashinfer_lacks_sm107_moe_fixes(x.device):
+    ):
         return None
-    # The CUDA MXFP4 decode MoE kernels route from the packed top-k themselves.
-    if layer.use_cuda_mxfp4_decode_moe and x.shape[0] <= mxfp4_decode_moe.MAX_TOKENS:
+    # The CUDA MXFP4 decode/prefill MoE kernels route from the packed top-k themselves.
+    if (
+        layer.use_cuda_mxfp4_decode_moe and x.shape[0] <= mxfp4_decode_moe.MAX_TOKENS
+    ) or (
+        layer.use_cuda_mxfp4_prefill_moe
+        and layer.num_local_experts == mxfp4_prefill_moe.NUM_EXPERTS
+        and layer.moe_ep_rank == 0
+        and x.shape[0] <= mxfp4_prefill_moe.MAX_TOKENS
+    ):
         return None
     try:
         from flashinfer.autotuner import AutoTuner
@@ -489,6 +479,48 @@ def _run_trtllm_prepared_routing_moe(
     )
 
 
+def _pad_w13_tensor(
+    tensor: torch.Tensor,
+    intermediate: int,
+    padded_intermediate: int,
+    is_gated: bool,
+    padded_k: int | None = None,
+) -> torch.Tensor:
+    """Zero-pad a W13 weight or row-aligned scale tensor, preserving gated halves."""
+    if tensor.dim() != 3:
+        raise ValueError(f"Expected 3D W13 tensor, got shape {tuple(tensor.shape)}")
+    if padded_intermediate < intermediate:
+        raise ValueError(
+            f"padded_intermediate ({padded_intermediate}) must be >= "
+            f"intermediate ({intermediate})"
+        )
+    expected_rows = (2 if is_gated else 1) * intermediate
+    if tensor.shape[1] != expected_rows:
+        raise ValueError(
+            f"Expected W13 dim-1 size {expected_rows} "
+            f"(is_gated={is_gated}, intermediate={intermediate}), "
+            f"got {tensor.shape[1]}"
+        )
+    num_experts = tensor.shape[0]
+    k_dim = tensor.shape[2]
+    out_k = k_dim if padded_k is None else padded_k
+    if out_k < k_dim:
+        raise ValueError(f"padded_k ({out_k}) must be >= input K dim ({k_dim})")
+    padded_gate_up = (2 if is_gated else 1) * padded_intermediate
+    padded = tensor.new_zeros((num_experts, padded_gate_up, out_k))
+    if is_gated:
+        # Gated W13 packs two [intermediate, K] halves along dim 1; pad each
+        # half independently so gated-act row reordering splits on the true
+        # boundary instead of shifting the second half into the first.
+        padded[:, :intermediate, :k_dim] = tensor[:, :intermediate, :]
+        padded[:, padded_intermediate : padded_intermediate + intermediate, :k_dim] = (
+            tensor[:, intermediate:, :]
+        )
+    else:
+        padded[:, :intermediate, :k_dim] = tensor
+    return padded
+
+
 def _align_fp8_moe_weights(
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -512,11 +544,7 @@ def _align_fp8_moe_weights(
         min_alignment,
     )
 
-    up_mult = 2 if is_gated else 1
-    padded_gate_up = up_mult * padded_intermediate
-
-    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, w13.shape[2]))
-    padded_w13[:, : w13.shape[1], :] = w13
+    padded_w13 = _pad_w13_tensor(w13, intermediate, padded_intermediate, is_gated)
 
     padded_w2 = w2.new_zeros((num_experts, hidden_size, padded_intermediate))
     padded_w2[:, :, :intermediate] = w2
@@ -555,7 +583,10 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     # Pad for kernel alignment (non-gated needs 128, gated needs 16)
     min_alignment = 16 if is_gated else 128
     w13_weight, w2_weight, _ = _align_fp8_moe_weights(
-        w13_weight, w2_weight, is_gated, min_alignment
+        w13_weight,
+        w2_weight,
+        is_gated=is_gated,
+        min_alignment=min_alignment,
     )
     num_experts, gate_up_dim, hidden = w13_weight.shape
 
@@ -649,25 +680,24 @@ def _align_mxfp8_moe_weights(
         min_alignment,
     )
 
-    up_mult = 2 if is_gated else 1
-    padded_gate_up = up_mult * padded_intermediate
-
-    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, w13.shape[2]))
-    padded_w13[:, : w13.shape[1], :] = w13
+    padded_w13 = _pad_w13_tensor(w13, intermediate, padded_intermediate, is_gated)
 
     padded_w2 = w2.new_zeros((num_experts, hidden_size, padded_intermediate))
     padded_w2[:, :, :intermediate] = w2
 
-    padded_w13_scale = w13_scale.new_zeros(
-        (num_experts, padded_gate_up, w13_scale.shape[2])
+    padded_w13_scale = _pad_w13_tensor(
+        w13_scale, intermediate, padded_intermediate, is_gated
     )
-    padded_w13_scale[:, : w13_scale.shape[1], :] = w13_scale
 
-    # Scale's last dim tracks intermediate / block_size (MXFP8 block_size = 32)
-    scale_block_k = intermediate // w2_scale.shape[2] if w2_scale.shape[2] > 0 else 32
-    padded_w2_scale = w2_scale.new_zeros(
-        (num_experts, hidden_size, padded_intermediate // scale_block_k)
-    )
+    # Scale's last dim tracks ceil(intermediate / 32) (MXFP8 block_size = 32)
+    scale_block_k = 32
+    padded_scale_k = -(padded_intermediate // -scale_block_k)
+    if padded_scale_k < w2_scale.shape[2]:
+        raise ValueError(
+            f"padded_w2_scale K ({padded_scale_k}) is smaller than "
+            f"w2_scale.shape[2] ({w2_scale.shape[2]})"
+        )
+    padded_w2_scale = w2_scale.new_zeros((num_experts, hidden_size, padded_scale_k))
     padded_w2_scale[:, :, : w2_scale.shape[2]] = w2_scale
 
     return padded_w13, padded_w13_scale, padded_w2, padded_w2_scale, padded_intermediate
@@ -702,7 +732,12 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     # Pad for kernel alignment (non-gated needs 128, gated needs 16)
     min_alignment = 16 if is_gated else 128
     w13_weight, w13_scale, w2_weight, w2_scale, _ = _align_mxfp8_moe_weights(
-        w13_weight, w13_scale, w2_weight, w2_scale, is_gated, min_alignment
+        w13_weight,
+        w13_scale,
+        w2_weight,
+        w2_scale,
+        is_gated=is_gated,
+        min_alignment=min_alignment,
     )
 
     num_experts, gate_up_dim, _ = w13_weight.shape
@@ -829,17 +864,17 @@ def _align_fp4_moe_weights(
         padded_hidden,
     )
 
-    up_mult = 2 if is_gated else 1
-    padded_gate_up = up_mult * padded_intermediate
-
     # w13: [E, gate_up, hidden // 2], scale [E, gate_up, hidden // 16]
-    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, padded_hidden // 2))
-    padded_w13[:, : w13.shape[1], : w13.shape[2]] = w13
-
-    padded_w13_scale = w13_scale.new_zeros(
-        (num_experts, padded_gate_up, padded_hidden // 16)
+    padded_w13 = _pad_w13_tensor(
+        w13, intermediate, padded_intermediate, is_gated, padded_k=padded_hidden // 2
     )
-    padded_w13_scale[:, : w13_scale.shape[1], : w13_scale.shape[2]] = w13_scale
+    padded_w13_scale = _pad_w13_tensor(
+        w13_scale,
+        intermediate,
+        padded_intermediate,
+        is_gated,
+        padded_k=padded_hidden // 16,
+    )
 
     # w2: [E, hidden, intermediate // 2], scale [E, hidden, intermediate // 16]
     padded_w2 = w2.new_zeros((num_experts, padded_hidden, padded_intermediate // 2))
@@ -1095,6 +1130,7 @@ def _run_fp8_per_tensor_scale_moe(
         ),
         tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
         activation_type=quant_info.activation_type,
+        workspace_buffer=get_trtllm_moe_workspace(a_q.device),
     )
     if use_routed_topk:
         routing = _get_routing_for_flashinfer_routed(
@@ -1165,9 +1201,11 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         else hidden_states.dtype
     )
     topk_output = dispatch_output.topk_output
-    if TopKOutputChecker.format_is_bypassed(topk_output) and (
-        topk_output.num_token_non_padded is not None
-        or topk_output.expert_location_dispatch_info is not None
+    # A padding bound alone keeps the in-kernel router: padded rows stay on this rank
+    # and the caller drops their outputs.
+    if (
+        TopKOutputChecker.format_is_bypassed(topk_output)
+        and topk_output.needs_select_experts
     ):
         topk_output = topk_output.to_standard()
     materialized_topk = not use_routed_topk and TopKOutputChecker.format_is_standard(
@@ -1321,6 +1359,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     output=symm_output,
                     fp8_quantization_type=int(fp8_quantization_type),
                     activation_type=quant_info.activation_type,
+                    workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
                 )
                 output = cast(torch.Tensor, symm_output)
         else:
@@ -1378,6 +1417,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                     output=cast(torch.Tensor, symm_output),
                     fp8_quantization_type=int(fp8_quantization_type),
                     activation_type=quant_info.activation_type,
+                    workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
                 )
                 output = cast(torch.Tensor, symm_output)
     else:
@@ -1412,121 +1452,123 @@ class FlashInferTrtllmGenMxfp4MoeQuantInfo(MoeQuantInfo):
 
     hidden_size: int
     flashinfer_mxfp4_moe_precision: str
-    # CUDA MXFP4 decode MoE kernels usable for this layer (cuda_mxfp4_decode_moe_supported)
+    # CUDA MXFP4 decode/prefill MoE kernels usable for this layer
     use_cuda_mxfp4_decode_moe: bool = False
+    use_cuda_mxfp4_prefill_moe: bool = False
 
 
-def _cuda_mxfp4_decode_moe_mismatch(
-    layer: torch.nn.Module,
-    activation: str,
-    intermediate_size: int,
-    hidden_size: int,
-    with_bias: bool,
-    precision: str,
-) -> Optional[str]:
-    """The first requirement of the CUDA MXFP4 decode MoE kernels that the layer
-    misses, or None. `activation` is the one the caller's flashinfer call applies."""
-    cfg = layer.moe_runner_config
-    if activation == "situ":
-        # beta = gemm1_alpha, linear_beta = gemm1_clamp_limit (flashinfer's SiTU)
-        if (
-            cfg.activation != "situ"
-            or cfg.gemm1_alpha is None
-            or cfg.gemm1_clamp_limit is None
-        ):
-            return f"activation {cfg.activation}, SiTU constants ({cfg.gemm1_alpha}, {cfg.gemm1_clamp_limit})"
-    elif (
-        cfg.activation != "silu"
-        or cfg.swiglu_limit is None
-        or cfg.gemm1_alpha is not None
-        or cfg.gemm1_beta is not None
-    ):
-        return f"activation {cfg.activation}, swiglu_limit {cfg.swiglu_limit}"
-    if with_bias:
-        return "expert bias"
-    if precision != "default":
-        return f"{precision} activations, not MXFP8"
-    if not mxfp4_decode_moe.is_supported_shape(
-        layer.num_local_experts, cfg.top_k, hidden_size, intermediate_size
-    ):
-        return "shape not supported"
-    arch = current_arch()
-    if not (arch.is_sm(10, 0) or arch.is_sm(10, 3)):
-        return "not SM100 / SM103"
-    return None
+# MXFP8 activations: one UE8M0 scale per 32 elements; byte 127 encodes 1.0.
+_MXFP8_BLOCK_SIZE = 32
+_UE8M0_ONE = 127
+_TRTLLM_FP4_MOE_OP = "flashinfer::trtllm_fp4_block_scale_moe"
 
 
-def cuda_mxfp4_decode_moe_supported(
-    layer: torch.nn.Module,
-    activation: str,
-    intermediate_size: int,
-    hidden_size: int,
-    with_bias: bool,
-    precision: str,
+# Shared by the runtime SiTU routed call and its prefill autotune:
+# the autotuner keys tactics on these arguments, so both must pass the same ones.
+def _situ_routed_moe_kwargs(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
+) -> dict[str, Any]:
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType
+
+    return dict(
+        routing_bias=None,
+        gemm1_weights=quant_info.w13_weight,
+        gemm1_weights_scale=quant_info.w13_weight_scale,
+        gemm1_bias=None,
+        gemm1_alpha=quant_info.gemm1_alpha,
+        gemm1_beta=quant_info.gemm1_clamp_limit,
+        gemm1_clamp_limit=None,
+        gemm2_weights=quant_info.w2_weight,
+        gemm2_weights_scale=quant_info.w2_weight_scale,
+        gemm2_bias=None,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
+        num_experts=quant_info.global_num_experts,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=quant_info.intermediate_size_per_partition,
+        local_expert_offset=quant_info.local_expert_offset,
+        local_num_experts=quant_info.local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.TopK.value,
+        activation_type=ActivationType.Situ.value,
+    )
+
+
+def _dummy_situ_routed_inputs(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo, *, num_tokens: int, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    device = quant_info.w13_weight.device
+    # Fixed seed: every TP rank must tune on identical routing.
+    rng = torch.Generator(device=device).manual_seed(0)
+    expert_ids = torch.topk(
+        torch.rand(
+            num_tokens, quant_info.global_num_experts, generator=rng, device=device
+        ),
+        top_k,
+        dim=1,
+    ).indices.to(torch.int32)
+    weights = torch.full(
+        (num_tokens, top_k), 1.0 / top_k, dtype=torch.bfloat16, device=device
+    )
+    # Packed routing: expert id in the high 16 bits, bf16 weight bits in the low 16.
+    packed_topk = (expert_ids << 16) | (
+        weights.view(torch.int16).to(torch.int32) & 0xFFFF
+    )
+    hidden_size = quant_info.hidden_size
+    hidden_states = torch.zeros(
+        num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device
+    )
+    hidden_states_scale = torch.full(
+        (num_tokens, hidden_size // _MXFP8_BLOCK_SIZE),
+        _UE8M0_ONE,
+        dtype=torch.uint8,
+        device=device,
+    ).view(torch.float8_e4m3fn)
+    output = torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    return packed_topk, hidden_states, hidden_states_scale, output
+
+
+def situ_routed_moe_autotune_skipped() -> bool:
+    from sglang.srt.model_executor.runner.flashinfer_autotune import (
+        get_flashinfer_autotune_skip_ops,
+    )
+
+    return _TRTLLM_FP4_MOE_OP in get_flashinfer_autotune_skip_ops()
+
+
+# Call inside an active FlashInfer autotune context. Packed and (ids,
+# weights) routing share one tactic key, so a single call covers every routing form.
+def tune_situ_routed_moe(
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo, *, num_tokens: int, top_k: int
 ) -> bool:
-    """Whether this layer runs the CUDA MXFP4 decode MoE kernels
-    (SGLANG_USE_CUDA_MXFP4_DECODE_MOE); decided once, after the flashinfer_mxfp4
-    weights are prepared."""
-    if not envs.SGLANG_USE_CUDA_MXFP4_DECODE_MOE.get():
+    if quant_info.use_cuda_mxfp4_prefill_moe or situ_routed_moe_autotune_skipped():
         return False
-    mismatch = _cuda_mxfp4_decode_moe_mismatch(
-        layer, activation, intermediate_size, hidden_size, with_bias, precision
-    )
-    if mismatch is not None:
-        print_info_once(f"SGLANG_USE_CUDA_MXFP4_DECODE_MOE: not used ({mismatch})")
-    return mismatch is None
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
 
-
-def run_cuda_mxfp4_decode_moe(
-    x_quant: torch.Tensor,
-    x_scale: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: Optional[torch.Tensor],
-    w13: torch.Tensor,
-    w13_scale: torch.Tensor,
-    w2: torch.Tensor,
-    w2_scale: torch.Tensor,
-    *,
-    activation: str,
-    activation_constants: tuple[float, ...],
-    expert_offset: int,
-    out: Optional[torch.Tensor],
-) -> Optional[FlashInferTrtllmDeferredFinalizeOutput]:
-    """The flashinfer trtllm MXFP4 MoE contract on the CUDA decode kernels. With
-    `topk_weights` None, `topk_ids` is the packed (id << 16) | bf16(weight) form.
-    With `out`, finalizes into it (as flashinfer's do_finalize with
-    routed_scaling_factor None) and returns None; else returns the deferred output."""
-    packed = topk_weights is None
-    top_k = topk_ids.shape[1]
-    gemm2_out, expanded_idx, packed_weights = mxfp4_decode_moe.mxfp4_decode_moe(
-        x_quant,
-        # the linear [T, H / 32] E8M0 bytes, whatever dtype the quant produced them in
-        x_scale.view(torch.uint8).view(x_quant.shape[0], -1),
-        topk_ids,
-        w13,
-        w13_scale,
-        w2,
-        w2_scale,
-        activation=activation,
-        activation_constants=activation_constants,
-        expert_offset=expert_offset,
-        packed=packed,
+    packed_topk, hidden_states, hidden_states_scale, output = _dummy_situ_routed_inputs(
+        quant_info, num_tokens=num_tokens, top_k=top_k
     )
-    weights = packed_weights if packed else topk_weights
-    if out is not None:
-        moe_finalize_fuse_shared(
-            gemm2_out, expanded_idx, weights, None, top_k, enable_pdl=True, out=out
-        )
-        return None
-    return FlashInferTrtllmDeferredFinalizeOutput(
-        gemm2_out=gemm2_out,
-        expert_weights=weights,
-        expanded_idx_to_permuted_idx=expanded_idx,
+    trtllm_fp4_block_scale_routed_moe(
+        topk_ids=packed_topk,
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale,
         top_k=top_k,
+        # The runtime call's bucket ceiling, so the tuned buckets are the ones it reads.
+        tune_max_num_tokens=next_power_of_2(num_tokens),
+        output=output,
+        do_finalize=True,
+        enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+        # Profile every tactic from the workspace the prefill worker reserves for the
+        # runtime call instead of per-call scratch; FlashInfer allocates any overflow.
+        workspace_buffer=get_trtllm_moe_workspace(hidden_states.device),
+        **_situ_routed_moe_kwargs(quant_info),
     )
+    return True
 
 
-def _run_cuda_mxfp4_decode_moe(
+def _run_cuda_mxfp4_moe(
     x_quant: torch.Tensor,
     x_scale: torch.Tensor,
     packed_topk: Optional[torch.Tensor],
@@ -1536,7 +1578,7 @@ def _run_cuda_mxfp4_decode_moe(
     out: Optional[torch.Tensor],
 ) -> Optional[FlashInferTrtllmDeferredFinalizeOutput]:
     packed = packed_topk is not None
-    return run_cuda_mxfp4_decode_moe(
+    return run_cuda_mxfp4_moe(
         x_quant,
         x_scale,
         packed_topk if packed else topk_output.topk_ids,
@@ -1555,26 +1597,45 @@ def _run_cuda_mxfp4_decode_moe(
     )
 
 
-_MXFP4_MOE_WORKSPACE = "trtllm_gen_mxfp4_moe_workspace"
+# Shared only across stream-ordered launches; overlapping streams need separate buffers.
+_TRTLLM_MOE_WORKSPACE = "trtllm_gen_moe_workspace"
 
 
-def reserve_trtllm_mxfp4_moe_workspace(
-    *, layer: Module, hidden_size: int, intermediate_size: int, precision: str
+def get_trtllm_moe_workspace(device: torch.device) -> torch.Tensor | None:
+    return get_resources().buffers.get((_TRTLLM_MOE_WORKSPACE, device.index))
+
+
+def reserve_trtllm_moe_workspace(
+    *,
+    layer: Module,
+    hidden_size: int,
+    intermediate_size: int,
+    quant_mode: str,
+    use_shuffled_weight: bool = True,
+    weight_layout: int | None = None,
+    use_per_token_scale: bool = False,
+    weight_scale_1: torch.Tensor | None = None,
+    weight_scale_2: torch.Tensor | None = None,
 ) -> None:
-    from flashinfer.fused_moe import trtllm_fused_moe_workspace_size
-    from flashinfer.tllm_enums import ActivationType
-
+    if getattr(layer, "use_cuda_mxfp4_prefill_moe", False):
+        return
+    if not layer.w13_weight.is_cuda:
+        return
     # Kernel tests load weights without a published server config.
     if not get_context().is_config_namespace_published("disagg"):
         return
     if get_disagg().disaggregation_mode == "decode":
         return
+    # No-combine experts skip FlashInfer's finalize, which rejects workspace_buffer.
+    if layer.moe_runner_config.no_combine:
+        return
+    from flashinfer.fused_moe import trtllm_fused_moe_workspace_size
+
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     max_num_tokens = next_power_of_2(prefill_tokens * deployment_attn_dp_size())
-    activation_type = (
-        ActivationType.Situ
-        if layer.moe_runner_config.activation == "situ"
-        else ActivationType.Swiglu
+    activation_type = get_activation_type(
+        layer.moe_runner_config.activation,
+        is_gated=layer.moe_runner_config.is_gated,
     )
     num_bytes = trtllm_fused_moe_workspace_size(
         max_num_tokens=max_num_tokens,
@@ -1582,25 +1643,118 @@ def reserve_trtllm_mxfp4_moe_workspace(
         intermediate_size=intermediate_size,
         num_experts=layer.num_experts,
         top_k=layer.top_k,
-        quant_mode="mxfp4_mxfp8" if precision == "default" else "mxfp4_bf16",
+        quant_mode=quant_mode,
         local_num_experts=layer.num_local_experts,
-        activation_type=activation_type.value,
+        activation_type=activation_type,
+        use_shuffled_weight=use_shuffled_weight,
+        weight_layout=weight_layout,
+        use_per_token_scale=use_per_token_scale,
         gemm1_weights=layer.w13_weight,
-        gemm1_weights_scale=layer.w13_weight_scale,
+        gemm1_weights_scale=weight_scale_1,
         gemm2_weights=layer.w2_weight,
-        gemm2_weights_scale=layer.w2_weight_scale,
+        gemm2_weights_scale=weight_scale_2,
     )
+    if num_bytes <= 0:
+        return
+    device = layer.w13_weight.device
+    key = (_TRTLLM_MOE_WORKSPACE, device.index)
     buffers = get_resources().buffers
-    current = buffers.get(_MXFP4_MOE_WORKSPACE)
+    current = buffers.get(key)
     if current is not None and current.numel() >= num_bytes:
         return
-    buffers[_MXFP4_MOE_WORKSPACE] = torch.empty(
-        num_bytes, dtype=torch.uint8, device=layer.w13_weight.device
-    )
+    buffers[key] = torch.empty(num_bytes, dtype=torch.uint8, device=device)
     print_info_once(
-        f"trtllm-gen MXFP4 MoE workspace reserved: {num_bytes / (1 << 30):.2f} GiB "
-        f"for {max_num_tokens} tokens"
+        f"trtllm-gen MoE workspace reserved: {num_bytes / (1 << 30):.2f} GiB "
+        f"({quant_mode}, {max_num_tokens} tokens)"
     )
+
+
+def _run_trtllm_mxfp4_relu2(
+    x_quant: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_output,
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    hidden_size: int,
+) -> StandardCombineInput:
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType
+
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+
+    routing = _get_routing_for_flashinfer_routed(topk_output)
+    top_k = _routing_top_k(routing)
+    num_tokens = x_quant.shape[0]
+    deferred = runner_config.no_combine
+    if num_tokens == 0:
+        # FlashInfer infers the scale layout by dividing by the scale's element
+        # count, so an empty batch returns empty results without the kernel.
+        rows = x_quant.new_empty((0, hidden_size), dtype=torch.bfloat16)
+        if not deferred:
+            return StandardCombineInput(hidden_states=rows)
+        if runner_config.no_combine_rows:
+            return StandardCombineInput(
+                hidden_states=rows,
+                route_index=x_quant.new_empty((0, top_k), dtype=torch.int32),
+            )
+        return StandardCombineInput(hidden_states=rows.view(0, top_k, hidden_size))
+    output = (
+        None
+        if deferred
+        else torch.empty(
+            num_tokens, hidden_size, dtype=torch.bfloat16, device=x_quant.device
+        )
+    )
+    result = trtllm_fp4_block_scale_routed_moe(
+        topk_ids=routing,
+        routing_bias=None,
+        hidden_states=x_quant,
+        hidden_states_scale=x_scale,
+        gemm1_weights=quant_info.w13_weight,
+        gemm1_weights_scale=quant_info.w13_weight_scale,
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=quant_info.w2_weight,
+        gemm2_weights_scale=quant_info.w2_weight_scale,
+        gemm2_bias=None,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
+        num_experts=quant_info.global_num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=quant_info.intermediate_size_per_partition,
+        local_expert_offset=quant_info.local_expert_offset,
+        local_num_experts=quant_info.local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.TopK.value,
+        activation_type=ActivationType.Relu2.value,
+        tune_max_num_tokens=next_power_of_2(num_tokens),
+        output=output,
+        do_finalize=not deferred,
+        enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+        # flashinfer rejects workspace_buffer with do_finalize=False.
+        workspace_buffer=(
+            None if deferred else get_trtllm_moe_workspace(x_quant.device)
+        ),
+    )
+    if not deferred:
+        return StandardCombineInput(hidden_states=output)
+    gemm2_out, _, expanded_idx_to_permuted_idx = result[:3]
+    rows = gemm2_out.view(-1, gemm2_out.shape[-1])
+    if rows.shape[-1] != hidden_size:
+        rows = rows[:, :hidden_size].contiguous()
+    route_index = expanded_idx_to_permuted_idx.view(-1)[: num_tokens * top_k].view(
+        num_tokens, top_k
+    )
+    if runner_config.no_combine_rows:
+        return StandardCombineInput(hidden_states=rows, route_index=route_index)
+    gathered = rows[route_index.clamp_min(0).to(torch.int64)]
+    gathered.masked_fill_((route_index < 0).unsqueeze(-1), 0)
+    return StandardCombineInput(hidden_states=gathered)
 
 
 def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
@@ -1650,8 +1804,8 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         f"unsupported topk format: {topk_output.format}"
     )
     if is_standard:
-        assert runner_config.activation == "situ", (
-            "standard topk output only wired for the situ path"
+        assert runner_config.activation in ("situ", "relu2"), (
+            "standard topk output only wired for the situ and relu2 paths"
         )
         top_k = topk_output.topk_ids.shape[1]
         router_logits = None
@@ -1664,19 +1818,33 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         top_k = topk_output.topk_config.top_k
         router_logits = topk_output.router_logits
 
+    num_tokens = x_quant.shape[0]
+    use_cuda_prefill_moe = (
+        quant_info.use_cuda_mxfp4_prefill_moe
+        and is_standard
+        and quant_info.local_expert_offset == 0
+        and quant_info.w13_weight.shape[0] == mxfp4_prefill_moe.NUM_EXPERTS
+        and num_tokens <= mxfp4_prefill_moe.MAX_TOKENS
+    )
     use_cuda_decode_moe = (
         quant_info.use_cuda_mxfp4_decode_moe
         and is_standard
-        and x_quant.shape[0] <= mxfp4_decode_moe.MAX_TOKENS
+        and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
     )
-    if quant_info.use_cuda_mxfp4_decode_moe and not use_cuda_decode_moe:
+    if quant_info.use_cuda_mxfp4_prefill_moe and not use_cuda_prefill_moe:
+        print_info_once(
+            "SGLANG_USE_CUDA_MXFP4_PREFILL_MOE: calls with a non-standard top-k, "
+            "sharded experts, or more than 65536 tokens fall back to flashinfer"
+        )
+    elif quant_info.use_cuda_mxfp4_decode_moe and not use_cuda_decode_moe:
         print_info_once(
             "SGLANG_USE_CUDA_MXFP4_DECODE_MOE: calls with a non-standard top-k or "
             "more than 256 tokens fall back to flashinfer"
         )
-    if use_cuda_decode_moe and _deferred_finalize_enabled.get():
+    use_cuda_moe = use_cuda_prefill_moe or use_cuda_decode_moe
+    if use_cuda_moe and _deferred_finalize_enabled.get():
         return StandardCombineInput(
-            hidden_states=_run_cuda_mxfp4_decode_moe(
+            hidden_states=_run_cuda_mxfp4_moe(
                 x_quant,
                 x_scale,
                 prepared_packed_topk,
@@ -1687,7 +1855,17 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
             )
         )
 
-    num_tokens = x_quant.shape[0]
+    if runner_config.activation == "relu2" and not runner_config.is_gated:
+        assert is_standard, "relu2 experts take the caller's standard top-k"
+        return _run_trtllm_mxfp4_relu2(
+            x_quant,
+            x_scale,
+            topk_output,
+            quant_info,
+            runner_config,
+            origin_hidden_states_dim,
+        )
+
     from sglang.srt.layers import zero_copy_context
 
     symm_output = zero_copy_context.get_moe_output_spec(
@@ -1706,8 +1884,8 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                 device=x_quant.device,
             )
 
-    if use_cuda_decode_moe:
-        _run_cuda_mxfp4_decode_moe(
+    if use_cuda_moe:
+        _run_cuda_mxfp4_moe(
             x_quant,
             x_scale,
             prepared_packed_topk,
@@ -1720,7 +1898,6 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
 
     if runner_config.activation == "situ":
         from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
-        from flashinfer.tllm_enums import ActivationType, RoutingMethodType
 
         from sglang.srt.layers.moe import route_quant_handoff
 
@@ -1764,41 +1941,18 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         defer_finalize = _deferred_finalize_enabled.get()
         result = trtllm_fp4_block_scale_routed_moe(
             topk_ids=routing,
-            routing_bias=None,
             hidden_states=x_quant,
             hidden_states_scale=x_scale,
-            gemm1_weights=quant_info.w13_weight,
-            gemm1_weights_scale=quant_info.w13_weight_scale,
-            gemm1_bias=None,
-            gemm1_alpha=quant_info.gemm1_alpha,
-            gemm1_beta=quant_info.gemm1_clamp_limit,
-            gemm1_clamp_limit=None,
-            gemm2_weights=quant_info.w2_weight,
-            gemm2_weights_scale=quant_info.w2_weight_scale,
-            gemm2_bias=None,
-            output1_scale_scalar=None,
-            output1_scale_gate_scalar=None,
-            output2_scale_scalar=None,
-            num_experts=quant_info.global_num_experts,
             top_k=routed_top_k,
-            n_group=None,
-            topk_group=None,
-            intermediate_size=quant_info.intermediate_size_per_partition,
-            local_expert_offset=quant_info.local_expert_offset,
-            local_num_experts=quant_info.local_num_experts,
-            routed_scaling_factor=None,
-            routing_method_type=RoutingMethodType.TopK.value,
-            activation_type=ActivationType.Situ.value,
             tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
             output=symm_output,
             do_finalize=not defer_finalize,
             enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
             # flashinfer rejects workspace_buffer with do_finalize=False.
             workspace_buffer=(
-                None
-                if defer_finalize
-                else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
+                None if defer_finalize else get_trtllm_moe_workspace(x_quant.device)
             ),
+            **_situ_routed_moe_kwargs(quant_info),
         )
         if defer_finalize:
             gemm2_out, topk_weights, expanded_idx = result
@@ -1848,7 +2002,7 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
         output=symm_output,
         enable_pdl=trtllm_moe_enable_pdl(x_quant.shape[0]),
-        workspace_buffer=get_resources().buffers.get(_MXFP4_MOE_WORKSPACE),
+        workspace_buffer=get_trtllm_moe_workspace(x_quant.device),
     )[0]
     return StandardCombineInput(hidden_states=trtllm_gen_output)
 
@@ -2089,7 +2243,12 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         use_routed_topk = True
 
     # Deferred outputs keep the padded width, so padded weights always finalize.
-    defer_finalize = _deferred_finalize_enabled.get() and hidden_pad == 0
+    routewise = runner_config.no_combine_rows
+    if routewise and (
+        hidden_pad != 0 or not TopKOutputChecker.format_is_standard(topk_output)
+    ):
+        raise ValueError("Routewise FP4 requires unpadded weights and standard top-k")
+    defer_finalize = (_deferred_finalize_enabled.get() or routewise) and hidden_pad == 0
     if defer_finalize:
         valid_deferred_input = (
             use_routed_topk
@@ -2130,13 +2289,18 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             symmetric=hidden_pad == 0,
         )
 
+    routing = (
+        _get_routing_for_flashinfer_routed(topk_output) if use_routed_topk else None
+    )
     # FlashInfer's small-batch finalize sums the top-k outputs in a different order
-    # from its large-batch finalize (flashinfer-ai/flashinfer#8831), so a token's
-    # output would depend on its batch size. In deterministic mode, take the
-    # unsummed outputs and sum them in one fixed order at every batch size. Only
-    # the pre-routed call: its routing weights already carry any routed scaling.
+    # from its large-batch finalize when top_k > 8 (flashinfer-ai/flashinfer#8831;
+    # flashinfer-ai/flashinfer#10182 fixed top_k <= 8), so a token's output would
+    # depend on its batch size. In deterministic mode, take the unsummed outputs
+    # and sum them in one fixed order at every batch size. Only the pre-routed
+    # call: its routing weights already carry any routed scaling.
     finalize_in_order = (
         use_routed_topk
+        and _routing_top_k(routing) > 8
         and not defer_finalize
         and hidden_pad == 0
         and symm_output.dtype == torch.bfloat16
@@ -2147,7 +2311,6 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
     flashinfer_finalize = not (defer_finalize or finalize_in_order)
 
     if use_routed_topk:
-        routing = _get_routing_for_flashinfer_routed(topk_output)
         moe_kwargs = dict(
             topk_ids=routing,
             routing_bias=None,
@@ -2179,6 +2342,9 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             activation_type=activation_type,
             tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
+            workspace_buffer=(
+                get_trtllm_moe_workspace(hs_fp4.device) if flashinfer_finalize else None
+            ),
         )
         moe_kwargs["output"] = symm_output
         if input_ready is not None:
@@ -2189,6 +2355,15 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
                 result,
                 top_k=_routing_top_k(routing),
             )
+            if routewise:
+                ids = topk_output.topk_ids
+                route_index = result.expanded_idx_to_permuted_idx.reshape(-1)[
+                    : ids.numel()
+                ].reshape_as(ids)
+                return StandardCombineInput(
+                    hidden_states=result.gemm2_out.reshape(-1, hidden_size),
+                    route_index=route_index,
+                )
         elif finalize_in_order:
             result = _finalize_in_order(
                 result, top_k=_routing_top_k(routing), out=symm_output
@@ -2238,6 +2413,9 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             activation_type=activation_type,
             tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
+            workspace_buffer=(
+                None if defer_finalize else get_trtllm_moe_workspace(hs_fp4.device)
+            ),
         )
         moe_kwargs["output"] = symm_output
         if input_ready is not None:
@@ -2378,6 +2556,11 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 enable_pdl=trtllm_moe_enable_pdl(hidden_states.shape[0]),
                 tune_max_num_tokens=next_power_of_2(hidden_states.shape[0]),
                 activation_type=activation_type,
+                workspace_buffer=(
+                    None
+                    if defer_finalize
+                    else get_trtllm_moe_workspace(hidden_states.device)
+                ),
             )
             if defer_finalize:
                 final_hidden_states = _make_deferred_finalize_output(
@@ -2408,6 +2591,11 @@ def fused_experts_none_to_flashinfer_trtllm_bf16(
                 tune_max_num_tokens=next_power_of_2(hidden_states.shape[0]),
                 activation_type=activation_type,
                 do_finalize=not defer_finalize,
+                workspace_buffer=(
+                    None
+                    if defer_finalize
+                    else get_trtllm_moe_workspace(hidden_states.device)
+                ),
             )
             if defer_finalize:
                 final_hidden_states = _make_deferred_finalize_output(
