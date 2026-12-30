@@ -424,5 +424,25 @@ class TestInstalledRunnerClass(CustomTestCase):
         self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
 
 
+class TestCapturePadsRows(CustomTestCase):
+    """A graph captured without the padded-row count routes every row, so the
+    predicate must hold for each bucket the replay rounding can pad."""
+
+    def test_agrees_with_replay_bucket_rounding(self):
+        """Red if ``_bucket_can_be_padded`` is negated or reads ``bs - 1 in buckets``,
+        or if ``_pad_to_bucket`` stops rounding a raw batch size up to its bucket."""
+        for capture_bs in ([1, 2, 3, 4, 6, 8, 12], [2, 4], [1], [3]):
+            for bs in capture_bs:
+                padded_replay = any(
+                    DecodeCudaGraphRunner._pad_to_bucket(raw_bs, capture_bs) == bs
+                    for raw_bs in range(1, bs)
+                )
+                self.assertEqual(
+                    DecodeCudaGraphRunner._bucket_can_be_padded(bs, capture_bs),
+                    padded_replay,
+                    f"{capture_bs=} {bs=}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

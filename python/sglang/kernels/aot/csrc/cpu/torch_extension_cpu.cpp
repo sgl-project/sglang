@@ -420,7 +420,11 @@ at::Tensor chunk_gated_delta_rule_cpu(
     bool head_first,
     bool use_qk_l2norm_in_kernel,
     const at::Tensor& initial_state_indices,
-    double eps = 1e-6);
+    double eps = 1e-6,
+    const std::optional<at::Tensor>& out = std::nullopt,
+    const std::optional<at::Tensor>& A_log = std::nullopt,
+    const std::optional<at::Tensor>& dt_bias = std::nullopt,
+    bool beta_is_raw = false);
 
 at::Tensor selective_state_update_cpu(
     at::Tensor& state,
@@ -1173,7 +1177,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "chunk_gated_delta_rule_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
       "Tensor(a!) initial_state, bool output_final_state, Tensor cu_seqlens, bool head_first, "
-      "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6) -> Tensor");
+      "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6, "
+      "Tensor(b!)? out=None, Tensor? A_log=None, Tensor? dt_bias=None, bool beta_is_raw=False) -> Tensor");
   m.impl("chunk_gated_delta_rule_cpu", torch::kCPU, &chunk_gated_delta_rule_cpu);
 
   m.def(

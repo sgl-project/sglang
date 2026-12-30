@@ -161,7 +161,9 @@ def capture_scheduler_invariants(scheduler):
     }
 
 
-def verify_scheduler_invariants(before, after, *, graph_changed: bool) -> None:
+def verify_scheduler_invariants(
+    before, after, *, graph_changed: bool, graph_target=None
+) -> None:
     if (
         not before
         or before["limits"] != after["limits"]
@@ -169,6 +171,15 @@ def verify_scheduler_invariants(before, after, *, graph_changed: bool) -> None:
     ):
         raise RuntimeError("KV/request pool storage or scheduler capacity changed")
     for kind in ("decode", "prefill"):
+        if graph_target is not None:
+            phase = graph_target[kind]
+            expected = set() if phase["backend"] == "disabled" else set(phase["bs"])
+            buckets, captured = after[kind]
+            if buckets != expected or {k.size for k in captured} != expected:
+                raise RuntimeError(
+                    f"{kind} graph coverage does not match configuration"
+                )
+            continue
         for old, new in zip(before[kind], after[kind], strict=True):
             if not old <= new or (not graph_changed and old != new):
                 raise RuntimeError(
