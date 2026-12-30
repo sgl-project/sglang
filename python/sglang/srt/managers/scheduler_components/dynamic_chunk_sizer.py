@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import time
@@ -18,7 +19,9 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils import broadcast_pyobj
@@ -75,10 +78,20 @@ class DynamicChunkSizer:
             try:
                 samples = self._profile_prefill_latency()
             except Exception as e:
+                hint = (
+                    " The probes reach 1.25x --chunked-prefill-size; lower it or "
+                    "--mem-fraction-static to keep dynamic chunking."
+                    if isinstance(e, torch.OutOfMemoryError)
+                    else ""
+                )
                 logger.warning(
                     f"[PP Dynamic Chunk] Failed to profile prefill latency: {e!r}. "
-                    "Dynamic chunking will be disabled."
+                    f"Dynamic chunking will be disabled.{hint}"
                 )
+            # The probes' cached peak starves allocations outside PyTorch (oneCCL, Level
+            # Zero); release it outside the handler, whose traceback pins a failed probe.
+            gc.collect()
+            current_platform.empty_cache()
 
         # The samples are global, so one broadcast from global rank 0 (a PP0 rank)
         # reaches every stage and attention rank; a failure travels as None.
@@ -130,6 +143,24 @@ class DynamicChunkSizer:
             )
 
         return predicted_size
+
+    def _release_probe_request(self, req: Req) -> None:
+        """Return a probe request's KV row, recurrent state and tree lock."""
+        if req.kv.holds_kv and req.kv.is_kv_released:
+            # alloc_for_extend bound the row but failed before recording its length,
+            # which release_kv_cache asserts on. It gave back the token slots it
+            # took, so the request's other state and the row itself go back here.
+            self.tree_cache.on_release(req, checkpointed=False)
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_row(req)
+        elif req.kv.holds_kv or req.kv.holds_mamba:
+            release_kv_cache(req, self.tree_cache, checkpoint=False)
+        # release_kv_cache drops the lock with the KV row; a probe that stopped
+        # before allocating one still holds it.
+        if req.lock is not None:
+            self.tree_cache.unlock(req.lock)
+            req.lock = None
 
     def _profile_prefill_latency(self) -> Tuple[List[int], List[float]]:
         from sglang.srt.model_executor.runner_utils.buffers import (
@@ -184,52 +215,52 @@ class DynamicChunkSizer:
             req.lock = self.tree_cache.lock(req.last_node)
             req.extend_end = len(req.full_untruncated_fill_ids)
 
-            # Prepare batch
-            batch = ScheduleBatch.init_new(
-                [req],
-                self.req_to_token_pool,
-                self.token_to_kv_pool_allocator,
-                self.tree_cache,
-                self.model_config,
-                self.spec_algorithm,
-                device=self.device,
-            )
-
-            current_seq_len = req.extend_end
-
-            if is_dp_attention_enabled():
-                # Profiling runs one request on this rank; other DP ranks report 0.
-                global_num_tokens = [0] * get_parallel().attn_dp_size
-                dp_rank = get_parallel().attn_dp_rank
-                global_num_tokens[dp_rank] = current_seq_len
-                batch.global_num_tokens = global_num_tokens
-                batch.global_num_tokens_for_logprob = global_num_tokens
-
-            # Keyed and shaped like the runner's PP buffers.
-            with torch.device(self.device):
-                proxy_tensors = allocate_pp_proxy_tensors(
-                    max_num_tokens=current_seq_len,
-                    max_hidden_tokens=current_seq_len,
-                    hidden_size=model_config.hidden_size,
-                    dtype=model_config.dtype,
-                    hc_hidden_size=getattr(model_config, "hc_hidden_size", None),
-                    pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
-                    pp_proxy_residual_num_blocks=(
-                        model_runner.get_pp_proxy_residual_num_blocks()
-                    ),
+            try:
+                # Prepare batch
+                batch = ScheduleBatch.init_new(
+                    [req],
+                    self.req_to_token_pool,
+                    self.token_to_kv_pool_allocator,
+                    self.tree_cache,
+                    self.model_config,
+                    self.spec_algorithm,
+                    device=self.device,
                 )
 
-            pp_proxy = PPProxyTensors(proxy_tensors)
+                current_seq_len = req.extend_end
 
-            # Measure latency with device synchronization for accurate timing
-            device_module = get_device_module()
-            # Synchronize before starting timing to ensure clean measurement
-            device_module.synchronize()
+                if is_dp_attention_enabled():
+                    # Profiling runs one request on this rank; other DP ranks report 0.
+                    global_num_tokens = [0] * get_parallel().attn_dp_size
+                    dp_rank = get_parallel().attn_dp_rank
+                    global_num_tokens[dp_rank] = current_seq_len
+                    batch.global_num_tokens = global_num_tokens
+                    batch.global_num_tokens_for_logprob = global_num_tokens
 
-            start = time.perf_counter()
-            batch.prepare_for_extend()
+                # Keyed and shaped like the runner's PP buffers.
+                with torch.device(self.device):
+                    proxy_tensors = allocate_pp_proxy_tensors(
+                        max_num_tokens=current_seq_len,
+                        max_hidden_tokens=current_seq_len,
+                        hidden_size=model_config.hidden_size,
+                        dtype=model_config.dtype,
+                        hc_hidden_size=getattr(model_config, "hc_hidden_size", None),
+                        pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
+                        pp_proxy_residual_num_blocks=(
+                            model_runner.get_pp_proxy_residual_num_blocks()
+                        ),
+                    )
 
-            try:
+                pp_proxy = PPProxyTensors(proxy_tensors)
+
+                # Measure latency with device synchronization for accurate timing
+                device_module = get_device_module()
+                # Synchronize before starting timing to ensure clean measurement
+                device_module.synchronize()
+
+                start = time.perf_counter()
+                batch.prepare_for_extend()
+
                 # Resolve deferred H2D: prepare_for_extend now leaves input_ids=None
                 if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
                     batch.input_ids = batch.prefill_input_ids_cpu.to(
@@ -256,9 +287,9 @@ class DynamicChunkSizer:
                 seq_lens.append(len(input_ids))
                 latencies.append(latency_ms)
             finally:
-                # Profiling failures disable the predictor; they must still
-                # return the synthetic request's KV and recurrent state.
-                release_kv_cache(req, self.tree_cache, checkpoint=False)
+                # Profiling failures disable the predictor; they must still return
+                # what the synthetic request took, wherever the probe stopped.
+                self._release_probe_request(req)
 
         logger.info(
             f"[PP Dynamic Chunk] [PP0] Profiled {len(seq_lens)} samples: "
@@ -397,7 +428,8 @@ class ChunkSizePredictor:
         smoothed_chunk_size = base_chunk_size + smooth_coeff * (
             calculated_chunk_size_float - base_chunk_size
         )
-        # Make sure the dynamic chunk size is at least 1/4 of the base chunk size
+        # At least 1/4 of the base chunk size, before the alignment below rounds it
+        # down to a multiple of max(page_size, 64)
         calculated_chunk_size = max(int(smoothed_chunk_size), base_chunk_size // 4)
 
         # Align to page_size (minimum alignment size is 64)
