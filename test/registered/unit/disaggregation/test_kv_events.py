@@ -24,12 +24,16 @@ import msgspec
 import zmq
 
 from sglang.srt.disaggregation.kv_events import (
+    SNAPSHOT_REQUEST,
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
     EventBatch,
     EventPublisherFactory,
+    KVCacheShadow,
     KVEventBatch,
+    KVEventsConfig,
+    KVSnapshotHeader,
     StorageMedium,
     ZmqEventPublisher,
     kv_event_namespace_seed,
@@ -750,6 +754,147 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self._request(client)
         self._close_and_wait_for_release(client)
         self.assertFalse(self.publisher._pending_replays)
+
+
+class TestResidencyOnlyKvEvents(CustomTestCase):
+    """residency_only strips raw token_ids and session_id across live, replay,
+    and snapshot paths without altering block hashes or tree linkage."""
+
+    def test_recorder_omits_tokens_and_session_while_preserving_hashes(self):
+        from array import array
+
+        from sglang.srt.mem_cache.events import KVCacheEventRecorder, _continuing_span
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        key = RadixKey(array("q", [11, 22, 33, 44, 55, 66, 77, 88]))
+        hashes = [
+            "0123456789abcdef" * 4,
+            "fedcba9876543210" * 4,
+        ]
+        node = _continuing_span(key, hash_value=hashes)
+
+        full_recorder = KVCacheEventRecorder(
+            enabled=True, page_size=4, residency_only=False
+        )
+        residency_recorder = KVCacheEventRecorder(
+            enabled=True, page_size=4, residency_only=True
+        )
+        full_recorder.record_store(node, session_id="secret-session")
+        residency_recorder.record_store(node, session_id="secret-session")
+
+        full_events = full_recorder.take()
+        residency_events = residency_recorder.take()
+        self.assertEqual(len(full_events), 1)
+        self.assertEqual(len(residency_events), 1)
+
+        full_ev, res_ev = full_events[0], residency_events[0]
+        self.assertEqual(res_ev.block_hashes, full_ev.block_hashes)
+        self.assertEqual(res_ev.parent_block_hash, full_ev.parent_block_hash)
+        self.assertEqual(res_ev.block_size, 4)
+        self.assertEqual(res_ev.token_ids, [])
+        self.assertIsNone(res_ev.session_id)
+        self.assertEqual(full_ev.token_ids, [11, 22, 33, 44, 55, 66, 77, 88])
+        self.assertEqual(full_ev.session_id, "secret-session")
+
+    def test_shadow_splits_coalesced_residency_only_run(self):
+        encoder = msgspec.msgpack.Encoder()
+        shadow = KVCacheShadow()
+        stored = BlockStored(
+            block_hashes=[10, 20, 30],
+            parent_block_hash=None,
+            token_ids=[],
+            block_size=4,
+            lora_id=None,
+            medium=StorageMedium.GPU,
+        )
+        shadow.apply(stored, encoder.encode(stored))
+        removed = BlockRemoved(block_hashes=[20], medium=StorageMedium.GPU)
+        shadow.apply(removed, encoder.encode(removed))
+
+        exported = [
+            msgspec.msgpack.decode(piece, type=BlockStored) for piece in shadow.export()
+        ]
+        self.assertEqual(len(exported), 2)
+        self.assertEqual(exported[0].block_hashes, [10])
+        self.assertIsNone(exported[0].parent_block_hash)
+        self.assertEqual(exported[0].token_ids, [])
+        self.assertEqual(exported[1].block_hashes, [30])
+        self.assertEqual(exported[1].parent_block_hash, 20)
+        self.assertEqual(exported[1].token_ids, [])
+
+    def test_publisher_strips_tokens_and_session_in_live_replay_and_snapshot(self):
+        pub_port = get_free_port()
+        replay_port = get_free_port()
+        snapshot_port = get_free_port()
+        cfg = json.dumps(
+            {
+                "publisher": "zmq",
+                "endpoint": f"tcp://127.0.0.1:{pub_port}",
+                "bind": True,
+                "replay_endpoint": f"tcp://127.0.0.1:{replay_port}",
+                "snapshot_endpoint": f"tcp://127.0.0.1:{snapshot_port}",
+                "snapshot_min_interval": 0,
+                "residency_only": True,
+            }
+        )
+        self.assertTrue(KVEventsConfig.from_cli(cfg).residency_only)
+        publisher = EventPublisherFactory.create(cfg, attn_dp_rank=0)
+        atexit.unregister(publisher.shutdown)
+        self.addCleanup(publisher.shutdown)
+
+        raw_event = BlockStored(
+            block_hashes=[100, 200],
+            parent_block_hash=None,
+            token_ids=[9001, 9002, 9003, 9004],
+            block_size=2,
+            lora_id=None,
+            medium=StorageMedium.GPU,
+            session_id="private-session-xyz",
+        )
+        publisher.publish(KVEventBatch(ts=1.0, events=[raw_event]))
+
+        # Wait until the publisher thread has processed the batch.
+        deadline = time.monotonic() + 5.0
+        while publisher._last_seq < 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(publisher._last_seq, 0)
+
+        # Replay buffer must never retain raw token_ids or session_id bytes.
+        self.assertEqual(len(publisher._buffer), 1)
+        _, buffered_payload = publisher._buffer[0]
+        self.assertNotIn(b"private-session-xyz", buffered_payload)
+        raw_decoded = msgspec.msgpack.decode(buffered_payload)
+        self.assertEqual(raw_decoded[1][0]["token_ids"], [])
+        self.assertNotIn("session_id", raw_decoded[1][0])
+
+        # Replay ROUTER serves the sanitized batch.
+        with zmq.Context() as ctx:
+            replay_sock = ctx.socket(zmq.DEALER)
+            replay_sock.connect(f"tcp://127.0.0.1:{replay_port}")
+            replay_sock.send_multipart([b"", (0).to_bytes(8, "big")])
+            self.assertTrue(replay_sock.poll(2000))
+            _, _, seq_bytes, payload = replay_sock.recv_multipart()
+            self.assertEqual(int.from_bytes(seq_bytes, "big"), 0)
+            decoded = msgspec.msgpack.decode(payload)
+            self.assertEqual(decoded[1][0]["block_hashes"], [100, 200])
+            self.assertEqual(decoded[1][0]["token_ids"], [])
+            self.assertNotIn("session_id", decoded[1][0])
+            replay_sock.close(linger=0)
+
+            # Snapshot ROUTER serves the sanitized cache state.
+            snap_sock = ctx.socket(zmq.DEALER)
+            snap_sock.connect(f"tcp://127.0.0.1:{snapshot_port}")
+            snap_sock.send_multipart([b"", SNAPSHOT_REQUEST])
+            self.assertTrue(snap_sock.poll(2000))
+            _, header_bytes, batch_bytes = snap_sock.recv_multipart()
+            header = msgspec.msgpack.decode(header_bytes, type=KVSnapshotHeader)
+            self.assertEqual(header.cursor, 0)
+            batch = msgspec.msgpack.decode(batch_bytes, type=KVEventBatch)
+            self.assertEqual(len(batch.events), 1)
+            self.assertEqual(batch.events[0].block_hashes, [100, 200])
+            self.assertEqual(batch.events[0].token_ids, [])
+            self.assertIsNone(batch.events[0].session_id)
+            snap_sock.close(linger=0)
 
 
 if __name__ == "__main__":

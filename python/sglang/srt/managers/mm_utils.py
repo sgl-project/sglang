@@ -13,7 +13,7 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -38,6 +38,18 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
+)
+from sglang.srt.managers.req_types import (
+    canonical_mm_pad_value as canonical_mm_pad_value,
+)
+from sglang.srt.managers.req_types import (
+    canonical_mm_pad_values as canonical_mm_pad_values,
+)
+from sglang.srt.managers.req_types import (
+    compute_canonical_mm_identity as compute_canonical_mm_identity,
+)
+from sglang.srt.managers.req_types import (
+    validate_caller_mm_hash as validate_caller_mm_hash,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.multimodal.cache.digest import structured_digest, structured_digests
@@ -123,6 +135,66 @@ def try_add_to_buffer(tensor: torch.Tensor) -> Optional[torch.Tensor]:
         return result
     else:
         return tensor
+
+
+def apply_canonical_caller_mm_hashes(
+    mm_inputs: MultimodalProcessorOutput,
+    mm_hashes: Optional[Union[str, Sequence[str]]] = None,
+    *,
+    trust_caller_mm_hashes: bool = True,
+) -> bool:
+    """Apply validated caller SHA-256 hashes to multimodal items when trusted.
+
+    Returns True if any item's identity/pad values were updated from a caller hash.
+    """
+    if not trust_caller_mm_hashes:
+        return False
+
+    request_hashes: Optional[List[str]] = None
+    if mm_hashes is not None:
+        if isinstance(mm_hashes, str):
+            request_hashes = [mm_hashes]
+        elif isinstance(mm_hashes, (bytes, bytearray)) or not isinstance(
+            mm_hashes, Sequence
+        ):
+            raise ValueError(
+                "mm_hashes must be a sequence of 64-char hex SHA-256 strings"
+            )
+        else:
+            request_hashes = list(mm_hashes)
+
+        if len(request_hashes) != len(mm_inputs.mm_items):
+            raise ValueError(
+                f"mm_hashes has {len(request_hashes)} entries for "
+                f"{len(mm_inputs.mm_items)} multimodal items"
+            )
+
+    changed = False
+    for index, item in enumerate(mm_inputs.mm_items):
+        req_hash = (
+            validate_caller_mm_hash(request_hashes[index])
+            if request_hashes is not None
+            else None
+        )
+        item_hash = (
+            validate_caller_mm_hash(item.content_hash)
+            if item.content_hash is not None
+            else None
+        )
+        if req_hash is not None and item_hash is not None and req_hash != item_hash:
+            raise ValueError(
+                f"mm_hashes[{index}] disagrees with multimodal item content_hash"
+            )
+        chosen = req_hash if req_hash is not None else item_hash
+        if chosen is not None:
+            item.set_canonical_caller_identity(chosen)
+            changed = True
+
+    if changed and mm_inputs.padded_input_ids is not None:
+        mm_inputs.padded_input_ids = mm_inputs.build_padded_input_ids(
+            mm_inputs.input_ids, mm_inputs.mm_items
+        )
+    return changed
 
 
 def join_padded_mm_turn(

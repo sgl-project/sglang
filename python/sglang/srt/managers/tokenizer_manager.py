@@ -167,7 +167,10 @@ from sglang.srt.managers.load_snapshot import (
     pushed_counts_path,
     unsent_counts_path,
 )
-from sglang.srt.managers.mm_utils import wrap_shm_features
+from sglang.srt.managers.mm_utils import (
+    apply_canonical_caller_mm_hashes,
+    wrap_shm_features,
+)
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
@@ -1966,15 +1969,36 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         token_type_ids = mm_inputs.token_type_ids
                         if not isinstance(token_type_ids, list):
                             token_type_ids = token_type_ids.flatten().tolist()
-                    # Routing hints are not proof of feature identity. Actual contents
-                    # remain authoritative even if a caller reuses a stale hash.
-                    if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
-                        logger.warning(
-                            "mm_hashes no longer override multimodal cache identities; "
-                            "the server hashes actual encoder inputs."
-                        )
+                    trust_caller_mm_hashes = get_mm().trust_caller_mm_hashes
+                    if not trust_caller_mm_hashes:
+                        # Routing hints are not proof of feature identity. Actual contents
+                        # remain authoritative even if a caller reuses a stale hash.
+                        if isinstance(obj, GenerateReqInput) and obj.mm_hashes:
+                            logger.warning(
+                                "mm_hashes no longer override multimodal cache identities; "
+                                "the server hashes actual encoder inputs."
+                            )
                     if mm_inputs and mm_inputs.mm_items:
                         self.mm_processor.finalize_cache_identities(mm_inputs)
+                        if trust_caller_mm_hashes:
+                            apply_canonical_caller_mm_hashes(
+                                mm_inputs,
+                                mm_hashes=(
+                                    obj.mm_hashes
+                                    if isinstance(obj, GenerateReqInput)
+                                    else None
+                                ),
+                                trust_caller_mm_hashes=True,
+                            )
+                    elif (
+                        trust_caller_mm_hashes
+                        and isinstance(obj, GenerateReqInput)
+                        and obj.mm_hashes
+                        and not obj.need_wait_for_mm_inputs
+                    ):
+                        raise ValueError(
+                            "mm_hashes provided for request with no multimodal items"
+                        )
                     if mm_inputs and isinstance(obj, GenerateReqInput):
                         attach_mm_routing_labels(
                             mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
