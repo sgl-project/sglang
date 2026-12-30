@@ -67,16 +67,20 @@ class MLUMHATokenToKVPool(MHATokenToKVPool):
         self.k_buffer, self.v_buffer = [], []
         self.k_scale_buffer, self.v_scale_buffer = [], []
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
-            # Each head packs K and its scales, then V and its scales.
+            # Pack [K, V, K scales, V scales] per head so scales don't misalign V.
             data_bytes, page_bytes = _int8_page_bytes(
                 page_size=self.page_size, width=self.head_dim
             )
-            shape = (self.num_pages, self.head_num, 2, page_bytes)
+            shape = (self.num_pages, self.head_num, 2 * page_bytes)
             for buffer in self._allocate_layer_buffers([shape] * self.layer_num):
-                kv = buffer[..., :data_bytes].unflatten(
-                    -1, (self.page_size, self.head_dim)
+                kv = buffer[..., : 2 * data_bytes].unflatten(
+                    -1, (2, self.page_size, self.head_dim)
                 )
-                scales = buffer[..., data_bytes:].view(torch.float32)
+                scales = (
+                    buffer[..., 2 * data_bytes :]
+                    .view(torch.float32)
+                    .unflatten(-1, (2, self.page_size))
+                )
                 self.k_buffer.append(kv[:, :, 0])
                 self.v_buffer.append(kv[:, :, 1])
                 self.k_scale_buffer.append(scales[:, :, 0])
@@ -251,12 +255,6 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
     def load_cpu_copy(self, *args, **kwargs):
         self._require_token_linear_cache("CPU restore")
         return super().load_cpu_copy(*args, **kwargs)
-
-    def gather_kv_latent(
-        self, layer_id: int, loc: torch.Tensor, dst_dtype: torch.dtype
-    ):
-        self._require_token_linear_cache("gather_kv_latent")
-        return super().gather_kv_latent(layer_id=layer_id, loc=loc, dst_dtype=dst_dtype)
 
     def get_kv_size_bytes(self) -> int:
         size = super().get_kv_size_bytes()
@@ -539,7 +537,7 @@ class MLUDSAIndexKeyCache(IndexKeyCache):
 
 
 def _int8_page_bytes(page_size: int, width: int) -> tuple[int, int]:
-    """Return the FP32 scale offset and total bytes per head for K, V, or latent KV."""
+    """Return data bytes and total bytes per head for K, V, or latent KV."""
     data_bytes = page_size * width
     if data_bytes % torch.float32.itemsize:
         raise ValueError(
@@ -575,8 +573,6 @@ def _move_int8_kv_cache(
         k = keys[0].new_empty((src.numel(), keys[0].shape[1], width))
         v = torch.empty_like(k) if values is not None else None
         for i, k_cache in enumerate(keys):
-            if k_cache.shape[0] == 0:
-                continue
             v_cache = values[i] if values is not None else None
             if k_cache.ndim == 3:  # One FP32 scale per token and head.
                 k_cache = k_cache.unsqueeze(-1)

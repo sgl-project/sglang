@@ -174,9 +174,7 @@ class TestMLUMHATokenToKVPool(CustomTestCase):
                 pool.set_kv_buffer(layer, loc, k, v)
                 scales = pool.get_kv_scale_buffer(6)
                 buffers = (pool.k_buffer[1], pool.v_buffer[1], *scales)
-                _assert_packed_page(
-                    self, pool.k_buffer[1], scales[0], pool.v_buffer[1], scales[1]
-                )
+                _assert_packed_page(self, *buffers)
                 slots = loc[1:].cpu()
                 pages, offsets = slots // pool.page_size, slots % pool.page_size
                 snapshots = [buf.cpu()[pages, :, offsets] for buf in buffers]

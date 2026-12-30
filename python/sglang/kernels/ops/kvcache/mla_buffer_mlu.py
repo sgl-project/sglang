@@ -14,6 +14,7 @@ import triton.language as tl
         triton.Config({"BLOCK_M": 1}, num_stages=3, num_warps=1),
         triton.Config({"BLOCK_M": 1}, num_stages=5, num_warps=1),
         triton.Config({"BLOCK_M": 16}, num_stages=3, num_warps=1),
+        triton.Config({"BLOCK_M": 64}, num_stages=2, num_warps=1),
         triton.Config({"BLOCK_M": 64}, num_stages=5, num_warps=1),
     ],
     key=[
@@ -27,7 +28,6 @@ import triton.language as tl
 )
 @triton.heuristics(
     {
-        "BLOCK_N": lambda a: triton.next_power_of_2(a["nope_dim"] + a["rope_dim"]),
         "PAGE_SHIFT": lambda a: a["page_size"].bit_length() - 1,
         "SINGLE_TILE": lambda a: a["n_loc"] <= a["BLOCK_M"] * a["core_count"],
     }
@@ -50,11 +50,11 @@ def _get_mla_kv_buffer_kernel(
     n_loc_bucket,
     core_count: tl.constexpr,
     BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
     PAGE_SHIFT: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
 ):
-    cols = tl.arange(0, BLOCK_N)
+    # MLU Triton supports the exact MLA row width (e.g. 512 + 64).
+    cols = tl.arange(0, nope_dim + rope_dim)
     nope_offsets = tl.arange(0, nope_dim)
     if SINGLE_TILE:
         iterations = 1
@@ -81,10 +81,7 @@ def _get_mla_kv_buffer_kernel(
         else:
             data_offset = loc * buffer_stride
         # Invalid rows read slot zero; only valid rows are written below.
-        val = tl.load(
-            kv_buffer_ptr + data_offset[:, None] + cols[None, :],
-            mask=(cols < nope_dim + rope_dim)[None, :],
-        )
+        val = tl.load(kv_buffer_ptr + data_offset[:, None] + cols[None, :])
         if scale_ptr is not None:
             val = val.to(tl.float32) * tl.load(scale_ptr + scale_offset)[:, None]
         tl.store(
