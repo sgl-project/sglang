@@ -211,10 +211,6 @@ class GatedResidual(nn.Module):
             self.hc_count = self.hc_count + 1
         self.hidden_size = config.hidden_size
         self.params_dtype = config.params_dtype
-        if _is_npu:
-            self._npu_hc_impl = (
-                "triton" if 250 <= torch.npu.get_soc_version() < 260 else "auto"
-            )
 
         norm_dim = (
             self.config.hidden_size * self.hc_count
@@ -680,7 +676,7 @@ class GatedResidual(nn.Module):
                 self.input_mix_weight_up.weight,
                 self.hc_count,
                 self.hidden_size,
-                impl=self._npu_hc_impl,
+                impl="triton",
             ).to(self.params_dtype)
         elif (
             self._jit_mix_ok
