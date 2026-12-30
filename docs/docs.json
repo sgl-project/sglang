@@ -951,8 +951,7 @@
       "weight": 600
     },
     "body": {
-      "family": "Hanken Grotesk",
-      "weight": 400
+      "family": "Hanken Grotesk"
     }
   },
   "favicon": "/favicon.png",
@@ -1946,7 +1945,8 @@
                   },
                   "docs/sglang-diffusion/progressive_resolution",
                   "docs/sglang-diffusion/quantization",
-                  "docs/sglang-diffusion/profiling"
+                  "docs/sglang-diffusion/profiling",
+                  "docs/sglang-diffusion/magi2-optimization"
                 ]
               },
               {
