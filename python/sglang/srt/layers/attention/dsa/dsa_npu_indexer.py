@@ -1036,7 +1036,12 @@ class DSANPUIndexerMixin:
 
             k_pe = k_pe.unsqueeze(1)
 
-            if layer_id == get_token_to_kv_pool().start_layer:
+            kv_pool = get_token_to_kv_pool()
+            indexer_layers = getattr(kv_pool, "indexer_layer_ids", None)
+            first_indexer_layer = (
+                indexer_layers[0] if indexer_layers else kv_pool.start_layer
+            )
+            if layer_id == first_indexer_layer:
                 self.rotary_emb.sin_cos_cache = (
                     self.rotary_emb.cos_sin_cache.index_select(0, positions)
                 )

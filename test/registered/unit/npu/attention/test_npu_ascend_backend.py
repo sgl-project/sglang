@@ -27,7 +27,9 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMaskBuilder,
     ForwardMetadata,
+    _apply_sparse_attention_sinks,
     _expand_dsa_sparse_indices,
+    _remap_paged_sparse_indices_to_tnd,
     _reshape_kv_for_fia_nz,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
@@ -1482,6 +1484,160 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         )
         self.assertEqual(metadata.pool_page_table.tolist(), [[11, 12], [21, 22]])
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 15, 17, 19, 1, 1])
+
+
+class TestApplySparseAttentionSinks(CustomTestCase):
+    def test_matches_explicit_softmax_with_sink_across_lse_layouts(self):
+        """Post-softmax sink rescaling matches appending a zero-value sink logit."""
+        torch.manual_seed(0)
+        tokens, heads, kv_len, dim = 4, 3, 6, 8
+        logits = torch.randn(tokens, heads, kv_len, dtype=torch.float32)
+        values = torch.randn(tokens, heads, kv_len, dim, dtype=torch.float32)
+        sinks = torch.tensor([-1.2, 0.4, 2.5], dtype=torch.float32)
+
+        row_max = logits.amax(dim=-1)
+        exp_scores = torch.exp(logits - row_max.unsqueeze(-1))
+        row_sum = exp_scores.sum(dim=-1)
+        raw_out = torch.einsum(
+            "thk,thkd->thd", exp_scores / row_sum.unsqueeze(-1), values
+        )
+
+        logits_with_sink = torch.cat(
+            [logits, sinks.view(1, heads, 1).expand(tokens, heads, 1)], dim=-1
+        )
+        probs_with_sink = torch.softmax(logits_with_sink, dim=-1)[..., :kv_len]
+        expected = torch.einsum("thk,thkd->thd", probs_with_sink, values).to(
+            torch.bfloat16
+        )
+
+        # Layout 1: (1, T, H_pad) with extra padded head column.
+        max_kv_major = torch.cat(
+            [row_max.unsqueeze(0), torch.zeros(1, tokens, 1)], dim=-1
+        )
+        sum_kv_major = torch.cat(
+            [row_sum.unsqueeze(0), torch.ones(1, tokens, 1)], dim=-1
+        )
+        actual_kv_major = _apply_sparse_attention_sinks(
+            raw_out.to(torch.bfloat16), max_kv_major, sum_kv_major, sinks
+        )
+        torch.testing.assert_close(actual_kv_major, expected, atol=2e-2, rtol=2e-2)
+
+        # Layout 2: (H_pad, T, 1).
+        max_head_major = torch.cat(
+            [row_max.transpose(0, 1).unsqueeze(-1), torch.zeros(1, tokens, 1)], dim=0
+        )
+        sum_head_major = torch.cat(
+            [row_sum.transpose(0, 1).unsqueeze(-1), torch.ones(1, tokens, 1)], dim=0
+        )
+        actual_head_major = _apply_sparse_attention_sinks(
+            raw_out.to(torch.bfloat16), max_head_major, sum_head_major, sinks
+        )
+        torch.testing.assert_close(actual_head_major, expected, atol=2e-2, rtol=2e-2)
+
+    def test_zero_softmax_sum_row_outputs_zero_without_nan(self):
+        """All-masked rows (softmax_sum == 0) zero out even when raw_out is NaN."""
+        attn_out = torch.full((2, 2, 4), float("nan"), dtype=torch.float32)
+        attn_out[1] = 1.0
+        softmax_max = torch.tensor([[[float("-inf"), 0.0], [1.0, 2.0]]])
+        softmax_sum = torch.tensor([[[0.0, 0.0], [1.0, 1.0]]])
+        sinks = torch.tensor([0.5, -0.5], dtype=torch.float32)
+
+        out = _apply_sparse_attention_sinks(attn_out, softmax_max, softmax_sum, sinks)
+        self.assertFalse(torch.isnan(out).any())
+        self.assertTrue(torch.equal(out[0], torch.zeros(2, 4)))
+        expected_row1 = (
+            torch.sigmoid(torch.tensor([1.0 - 0.5, 2.0 + 0.5]))
+            .unsqueeze(-1)
+            .expand(2, 4)
+        )
+        torch.testing.assert_close(out[1], expected_row1)
+
+    def test_remap_paged_sparse_indices_decode_and_ragged(self):
+        """Paged-to-TND remapping enforces causal bounds on both decode and ragged batches."""
+        block_tables = torch.tensor([[3, 1, 5], [4, 2, 0]], dtype=torch.int32)
+
+        # Decode fast path (1 token per request).
+        decode_topk = torch.tensor([[[0, 3, 5]], [[1, 2, -1]]], dtype=torch.int32)
+        decode_phys = _remap_paged_sparse_indices_to_tnd(
+            topk_indices=decode_topk,
+            block_table=block_tables,
+            actual_seq_qlen=torch.tensor([1, 2], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([5, 3], dtype=torch.int32),
+            page_size=2,
+        )
+        self.assertEqual(decode_phys.tolist(), [[[6, 3, -1]], [[9, 4, -1]]])
+
+        # Ragged prefill + trailing padded token beyond num_reqs.
+        ragged_topk = torch.tensor(
+            [[[0, 3, 4]], [[4, -1, 5]], [[1, 2, 3]], [[0, 1, 2]]], dtype=torch.int32
+        )
+        ragged_phys = _remap_paged_sparse_indices_to_tnd(
+            topk_indices=ragged_topk,
+            block_table=block_tables,
+            actual_seq_qlen=torch.tensor([2, 3], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([5, 3], dtype=torch.int32),
+            page_size=2,
+        )
+        self.assertEqual(
+            ragged_phys.tolist(),
+            [[[6, 3, -1]], [[10, -1, -1]], [[9, 4, -1]], [[-1, -1, -1]]],
+        )
+
+    def test_unquantized_sparse_remaps_to_tnd_and_applies_sinks(self):
+        """_forward_unquantized_sparse remaps paged indices to TND for LSE+sinks."""
+        from sglang.srt.hardware_backend.npu.attention import ascend_backend as ab
+
+        block_tables = torch.tensor([[3, 1, 5], [4, 2, 0]], dtype=torch.int32)
+        backend = SimpleNamespace(
+            forward_metadata=ForwardMetadata(block_tables=block_tables)
+        )
+        captured = {}
+
+        def _fake_sfa(**kwargs):
+            captured.update(kwargs)
+            q = kwargs["query"]
+            t, h, d = q.shape
+            out = torch.ones((t, h, d), dtype=q.dtype)
+            s_max = torch.zeros((1, t, h), dtype=torch.float32)
+            s_sum = torch.ones((1, t, h), dtype=torch.float32)
+            return out, s_max, s_sum
+
+        topk_indices = torch.tensor(
+            [[[0, 3, 4]], [[4, -1, 5]], [[1, 2, 3]]], dtype=torch.int32
+        )
+        sinks = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32)
+        with (
+            patch.object(ab, "is_npu_arch35", return_value=False),
+            patch.object(
+                ab.torch_npu, "npu_sparse_flash_attention", side_effect=_fake_sfa
+            ),
+        ):
+            out = AscendAttnBackend._forward_unquantized_sparse(
+                backend,
+                q_nope=torch.zeros((3, 3, 4), dtype=torch.bfloat16),
+                q_pe=torch.zeros((3, 3, 2), dtype=torch.bfloat16),
+                k_nope=torch.zeros((6, 2, 1, 4), dtype=torch.bfloat16),
+                k_pe=torch.zeros((6, 2, 1, 2), dtype=torch.bfloat16),
+                topk_indices=topk_indices,
+                scaling=0.5,
+                actual_seq_qlen=torch.tensor([2, 3], dtype=torch.int32),
+                actual_seq_lengths_kv=torch.tensor([5, 3], dtype=torch.int32),
+                sinks=sinks,
+            )
+
+        self.assertTrue(captured["return_softmax_lse"])
+        self.assertEqual(captured["layout_kv"], "TND")
+        self.assertEqual(captured["sparse_mode"], 0)
+        self.assertNotIn("block_table", captured)
+        self.assertEqual(tuple(captured["key"].shape), (12, 1, 4))
+        self.assertEqual(
+            captured["sparse_indices"].tolist(),
+            [[[6, 3, -1]], [[10, -1, -1]], [[9, 4, -1]]],
+        )
+        self.assertEqual(tuple(out.shape), (3, 3, 4))
+        torch.testing.assert_close(
+            out, torch.full((3, 3, 4), 0.5, dtype=torch.bfloat16)
+        )
 
 
 if __name__ == "__main__":

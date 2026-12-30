@@ -434,6 +434,19 @@ def _apply_interleaved_rope_with_half_output(rotary_emb, positions, q_pe, k_pe):
     return q_pe, k_pe
 
 
+def _apply_attention_output_gate(
+    m: "DeepseekV2AttentionMLA", attn_output: torch.Tensor, gate: torch.Tensor
+) -> torch.Tensor:
+    apply_gate = getattr(m, "apply_attention_output_gate", None)
+    if apply_gate is not None:
+        return apply_gate(attn_output, gate)
+    if hasattr(m, "_apply_gated"):
+        return m._apply_gated(attn_output, gate)
+    raise ValueError(
+        "Prepared MLA attention gates require apply_attention_output_gate or _apply_gated"
+    )
+
+
 def forward_dsa_prepare_npu(
     m: "DeepseekV2AttentionMLA",
     positions: torch.Tensor,
@@ -444,6 +457,10 @@ def forward_dsa_prepare_npu(
     prev_topk_indices: torch.Tensor = None,
 ):
     dynamic_scale = None
+    prepare_gate = getattr(m, "prepare_attention_output_gate", None)
+    attention_output_gate = (
+        prepare_gate(hidden_states) if prepare_gate is not None else None
+    )
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
     # Prime the first packed prefix before QKV and indexer work is issued.
@@ -602,6 +619,7 @@ def forward_dsa_prepare_npu(
         zero_allocator,
         positions,
         mla_preprocess_used,
+        *((attention_output_gate,) if prepare_gate is not None else ()),
     )
 
 
@@ -912,6 +930,8 @@ def forward_dsa_core_npu(
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     # Under DCP, set only for an extend that gathers the KV: the plan refuses
     # the query gather, so a forward never takes both paths.
+    attn_sink = getattr(m, "learnable_sink_param", None)
+    sink_kwargs = {"sinks": attn_sink} if attn_sink is not None else {}
     dsa_token_shard_plan = get_dsa_token_shard_plan(forward_batch)
     if dsa_token_shard_plan is None:
         attn_output = forward_mla_attention_npu(
@@ -924,6 +944,7 @@ def forward_dsa_core_npu(
             k_pe.contiguous(),
             save_kv_cache=not mla_preprocess_used,
             topk_indices=attn_topk_indices,
+            **sink_kwargs,
         )
     else:
         if topk_indices is None or m.attn_mqa_for_dsa_token_shard is None:
@@ -970,6 +991,14 @@ def forward_dsa_core_npu(
             attn_topk_indices = dsa_token_shard_slice(
                 attn_topk_indices, dsa_token_shard_plan
             )
+        token_shard_sink_kwargs = sink_kwargs
+        if attn_sink is not None and attn_sink.numel() < q_nope_out.shape[1]:
+            # Token sharding gathers all heads per rank; gather TP-sharded sinks to match.
+            token_shard_sink_kwargs = {
+                "sinks": get_parallel().attn_tp_group.all_gather(
+                    attn_sink.contiguous(), dim=0
+                )
+            }
         attn_output = m.attn_mqa_for_dsa_token_shard(
             q_nope_out.contiguous(),
             k_nope.contiguous(),
@@ -979,6 +1008,7 @@ def forward_dsa_core_npu(
             q_rope=q_pe.contiguous(),
             k_rope=k_pe.contiguous(),
             topk_indices=attn_topk_indices,
+            **token_shard_sink_kwargs,
         )
         attn_output = dsa_token_shard_restore_tokens(
             attn_output.reshape(dsa_token_shard_plan.rows, -1, m.kv_lora_rank),
@@ -997,7 +1027,7 @@ def forward_dsa_core_npu(
     attn_bmm_output = attn_output.reshape(-1, m.num_local_heads * m.v_head_dim)
 
     if gate is not None:
-        attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
+        attn_bmm_output = _apply_attention_output_gate(m, attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)
     if not m.next_skip_topk:
         return output, None
