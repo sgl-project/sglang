@@ -24,6 +24,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan_Animate_2_14B_Distilled_Config,
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+    resolve_sampling_params_cls,
+)
 from sglang.multimodal_gen.runtime.models import registry as model_registry
 
 
@@ -203,6 +207,34 @@ def test_pipeline_packaged_without_a_source_file_is_found(
 
     assert registry.get_pipeline_class("PackagedPipeline").__module__ == module_name
     assert list(registry._PIPELINE_REGISTRY) == ["PackagedPipeline"]
+
+
+@pytest.mark.parametrize("revision", [None, "rev-1"])
+def test_request_time_lookups_share_one_model_info_entry(revision):
+    server_args = SimpleNamespace(
+        model_path="Qwen/Qwen-Image",
+        backend="diffusers",
+        model_id=None,
+        revision=revision,
+        pipeline_class_name=None,
+    )
+    for _ in range(2):
+        resolve_sampling_params_cls(server_args)
+        SamplingParams.from_pretrained(
+            server_args.model_path,
+            backend=server_args.backend,
+            model_id=server_args.model_id,
+            revision=server_args.revision,
+        )
+        registry.get_served_pipeline_class(server_args)
+    assert registry.get_model_info.cache_info().misses == 1
+
+
+def test_differently_spelled_lookups_do_not_evict_each_other():
+    for _ in range(2):
+        registry.get_model_info("Qwen/Qwen-Image", backend="diffusers")
+        registry.get_model_info("Qwen/Qwen-Image", backend="diffusers", revision=None)
+    assert registry.get_model_info.cache_info().misses == 2
 
 
 @pytest.mark.parametrize("modular_class", [None, "SomeModularPipeline"])

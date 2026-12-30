@@ -237,6 +237,7 @@ class Ideogram46Pipeline(Ideogram4Pipeline):
 
 class Ideogram4Nvfp4Pipeline(Ideogram4Pipeline):
     pipeline_name = "Ideogram4Nvfp4Pipeline"
+    supports_skip_load = True
     _model_resolution: Ideogram4Nvfp4ModelResolution | None = None
 
     def _get_model_resolution(

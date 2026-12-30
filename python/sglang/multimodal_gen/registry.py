@@ -720,7 +720,9 @@ def _get_diffusers_model_info(
     )
 
 
-@lru_cache(maxsize=1)
+# A miss may query the Hub on the server's event loop. Calls that spell the arguments
+# differently get separate entries, so keep room for more than one.
+@lru_cache(maxsize=8)
 def get_model_info(
     model_path: str,
     backend: Optional[Union[str, "Backend"]] = None,
@@ -944,5 +946,6 @@ def get_served_pipeline_class(
         server_args.model_path,
         backend=server_args.backend,
         model_id=server_args.model_id,
+        revision=server_args.revision,
     )
     return model_info.pipeline_cls if model_info else None

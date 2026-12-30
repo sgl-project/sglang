@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weigh
 from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
     replicated_load_group,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import SkippedDiTStub
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     TransformerQuantLoadSpec,
     checkpoint_has_fp8_weights,
@@ -314,6 +315,65 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
     allow_global_backend_fallback = False
     cpu_first_for_mps_layerwise_offload = True
 
+    def _init_dit_config_and_cls(
+        self,
+        config: dict[str, Any],
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+    ) -> tuple[Any, str, type]:
+        component_type = self.structural_component_type(component_name)
+        server_args.model_paths[component_name] = component_model_path
+        if component_type in (
+            "transformer",
+            "unconditional_transformer",
+            "video_dit",
+        ):
+            pipeline_dit_config_attr = "dit_config"
+        elif component_type == "audio_dit":
+            pipeline_dit_config_attr = "audio_dit_config"
+        else:
+            raise ValueError(f"Invalid module name: {component_name}")
+        dit_config = getattr(server_args.pipeline_config, pipeline_dit_config_attr)
+        dit_config.update_model_arch(config)
+
+        cls_name = config.pop("_class_name")
+        override_cls_name = server_args.pipeline_config.transformer_class_override
+        if override_cls_name is not None and override_cls_name != cls_name:
+            logger.info(
+                "Overriding transformer class from %s to %s",
+                cls_name,
+                override_cls_name,
+            )
+            cls_name = override_cls_name
+        model_cls, _ = ModelRegistry.resolve_model_cls(cls_name)
+        return dit_config, cls_name, model_cls
+
+    def load_skipped_stub(
+        self,
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+    ):
+        config = get_diffusers_component_config(component_path=component_model_path)
+        dit_config, _, model_cls = self._init_dit_config_and_cls(
+            config, component_model_path, server_args, component_name
+        )
+        logger.info(
+            "Skipping DiT weight loading for %s (--skip-dit-load); initialized "
+            "arch config from %s",
+            component_name,
+            component_model_path,
+        )
+        return (
+            SkippedDiTStub(
+                component_name=component_name,
+                model_cls=model_cls,
+                config=dit_config.arch_config,
+            ),
+            0.0,
+        )
+
     def should_raise_customized_load_error(
         self, server_args: ServerArgs, component_name: str
     ) -> bool:
@@ -400,31 +460,9 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
 
         # 2. dit config
         # Config from Diffusers supersedes sgl_diffusion's model config
-        component_type = self.structural_component_type(component_name)
-        server_args.model_paths[component_name] = component_model_path
-        if component_type in (
-            "transformer",
-            "unconditional_transformer",
-            "video_dit",
-        ):
-            pipeline_dit_config_attr = "dit_config"
-        elif component_type == "audio_dit":
-            pipeline_dit_config_attr = "audio_dit_config"
-        else:
-            raise ValueError(f"Invalid module name: {component_name}")
-        dit_config = getattr(server_args.pipeline_config, pipeline_dit_config_attr)
-        dit_config.update_model_arch(config)
-
-        cls_name = config.pop("_class_name")
-        override_cls_name = server_args.pipeline_config.transformer_class_override
-        if override_cls_name is not None and override_cls_name != cls_name:
-            logger.info(
-                "Overriding transformer class from %s to %s",
-                cls_name,
-                override_cls_name,
-            )
-            cls_name = override_cls_name
-        model_cls, _ = ModelRegistry.resolve_model_cls(cls_name)
+        dit_config, cls_name, model_cls = self._init_dit_config_and_cls(
+            config, component_model_path, server_args, component_name
+        )
         is_minimax_h3 = model_cls.__name__ == "MiniMaxH3DiTModel"
         if is_minimax_h3:
             dit_config.arch_config.checkpoint_uses_diffusers_layout = (

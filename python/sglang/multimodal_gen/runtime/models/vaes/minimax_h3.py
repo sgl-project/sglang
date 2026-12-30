@@ -12,6 +12,7 @@ from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_call
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.models.vaes.common import PartialLoadVAEMixin
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
@@ -29,7 +30,9 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
-class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
+class MiniMaxH3VideoVAE(
+    PartialLoadVAEMixin, AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin
+):
     layerwise_offload_dit_group_enabled = False
     # EncoderFCN3D indexes its down containers instead of calling them, so they
     # cannot host layerwise hooks. Keep the small encoder resident.
@@ -82,6 +85,8 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
             encoder_parallel=False,
             decoder_parallel=False,
             chunk_dim=int(arch.vae_chunk_dim),
+            load_encoder=config.load_encoder,
+            load_decoder=config.load_decoder,
         )
         self.sglang_config = config
         self.use_parallel_decode = config.use_parallel_decode
@@ -92,6 +97,8 @@ class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
         self._sgl_gate = VaeFastPathGate()
 
     def prepare_decoder_autocast_weights(self, dtype) -> int:
+        if self.decoder is None:
+            return 0
         return self.decoder.prepare_autocast_linear_weights(dtype)
 
 
@@ -183,6 +190,8 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
         )
 
     def prepare_decoder_autocast_weights(self, dtype) -> int:
+        if self.decoder is None or self.post_quant_conv is None:
+            return 0
         # Cast every decoder-side parameter and floating buffer to ``dtype``,
         # as diffusers from_pretrained(torch_dtype=...) does.
         stale = sum(
@@ -204,7 +213,9 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
         return self.processor.revert_tensor(decoded).squeeze(2)
 
 
-class MiniMaxH3AudioVAE(DacAudioVAE, LayerwiseOffloadableModuleMixin):
+class MiniMaxH3AudioVAE(
+    PartialLoadVAEMixin, DacAudioVAE, LayerwiseOffloadableModuleMixin
+):
     layerwise_offload_dit_group_enabled = False
     # BigVGAN stores each executable upsampler inside a one-element ModuleList.
     # The outer ``decoder.ups`` containers are indexed but never called, so hooks
@@ -226,6 +237,8 @@ class MiniMaxH3AudioVAE(DacAudioVAE, LayerwiseOffloadableModuleMixin):
             vae_latent_channels=32,
             attn_proj=True,
             decoder_type="bigvgan",
+            load_encoder=config.load_encoder,
+            load_decoder=config.load_decoder,
         )
         self.config = config
 

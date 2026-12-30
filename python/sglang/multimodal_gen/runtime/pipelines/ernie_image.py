@@ -28,6 +28,7 @@ logger = init_logger(__name__)
 
 class ErnieImagePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "ErnieImagePipeline"
+    supports_skip_load = True
 
     _required_config_modules = [
         "text_encoder",

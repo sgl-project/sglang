@@ -95,6 +95,7 @@ def get_module_role(module_name: str) -> "RoleType | None":
         "vae",
         "audio_vae",
         "video_vae",
+        "turbo_vae",
         "vocoder",
         "diffusion_decoder",
     )

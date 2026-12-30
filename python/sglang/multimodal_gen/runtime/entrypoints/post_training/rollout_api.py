@@ -45,6 +45,9 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    SKIP_LOAD_CLIENT_ERROR_MESSAGES,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
     SKIP_DECODE_UNSUPPORTED_ERROR,
@@ -626,7 +629,10 @@ def _allowed_extra_sampling_params() -> frozenset[str]:
 
 
 def _engine_error(error: str) -> HTTPException:
-    status_code = 400 if error == SKIP_DECODE_UNSUPPORTED_ERROR else 500
+    is_client_error = error == SKIP_DECODE_UNSUPPORTED_ERROR or any(
+        msg in error for msg in SKIP_LOAD_CLIENT_ERROR_MESSAGES
+    )
+    status_code = 400 if is_client_error else 500
     return HTTPException(status_code=status_code, detail=error)
 
 

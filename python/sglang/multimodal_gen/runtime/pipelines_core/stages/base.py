@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_world_rank,
     world_group_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import is_skipped_component
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -273,6 +274,8 @@ class PipelineStage(StageDedupMixin, ABC):
         target_dtype: torch.dtype | None = None,
     ) -> Iterator[object | None]:
         """reference a component already declared in `component_uses`"""
+        if is_skipped_component(module):
+            module.raise_unavailable(stage_role=self.role_affinity)
         use = self._declared_component_use(
             component_name=component_name,
             phase=phase,
@@ -290,6 +293,8 @@ class PipelineStage(StageDedupMixin, ABC):
         target_dtype: torch.dtype | None = None,
     ) -> None:
         """Keep a declared component active until the next use interval begins."""
+        if is_skipped_component(module):
+            module.raise_unavailable(stage_role=self.role_affinity)
         if self._component_residency_manager is None:
             return
         use = self._declared_component_use(

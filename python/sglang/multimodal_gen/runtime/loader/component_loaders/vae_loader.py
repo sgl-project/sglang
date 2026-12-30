@@ -32,6 +32,10 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     NativeComponentLoaderRequired,
     WeightOverrideComponentLoader,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    SkippedVAEStub,
+    is_encoder_only_vae,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     VAE_COMPONENT_TYPES,
     _list_safetensors_files,
@@ -56,6 +60,7 @@ from sglang.multimodal_gen.runtime.loader.weights.source import (
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args.server_args import VAELoadMode
 from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
@@ -332,6 +337,8 @@ def _hold_decoder_weights_in_decode_dtype(
     """
     component_type = component_type or _normalize_component_type(component_name)
     if component_type not in ("vae", "video_vae"):
+        return
+    if getattr(vae, "decoder", None) is None:
         return
     if envs.SGLANG_DIFFUSION_DISABLE_EARLY_VAE_DECODER_CAST:
         return
@@ -624,16 +631,80 @@ class VAELoader(WeightOverrideComponentLoader):
     component_names = list(VAE_COMPONENT_TYPES)
     expected_library = "diffusers"
     cpu_first_for_mps_layerwise_offload = True
+    supports_encoder_only_vae_load = True
+
+    def _resolve_vae_config_and_dtype(
+        self, server_args: ServerArgs, component_name: str
+    ):
+        component_type = self.structural_component_type(component_name)
+        if component_type in ("vae", "video_vae"):
+            pipeline_vae_config_attr = "vae_config"
+            pipeline_vae_precision = "vae_precision"
+        elif component_type == "audio_vae":
+            pipeline_vae_config_attr = "audio_vae_config"
+            pipeline_vae_precision = "audio_vae_precision"
+        else:
+            raise ValueError(
+                f"Unsupported module name for VAE loader: {component_name}"
+            )
+        vae_config = getattr(server_args.pipeline_config, pipeline_vae_config_attr)
+        vae_precision = getattr(server_args.pipeline_config, pipeline_vae_precision)
+        resolved_vae_dtype = resolve_component_precision(server_args, component_name)
+        vae_dtype = (
+            resolved_vae_dtype
+            if resolved_vae_dtype is not None
+            else PRECISION_TO_TYPE[vae_precision]
+        )
+        return component_type, vae_config, vae_precision, vae_dtype
+
+    def load_skipped_stub(
+        self,
+        component_model_path: str,
+        server_args: ServerArgs,
+        component_name: str,
+    ):
+        config = get_diffusers_component_config(component_path=component_model_path)
+        server_args.model_paths[component_name] = component_model_path
+        config.pop("_class_name", None)
+        config.pop("_diffusers_version", None)
+        _, vae_config, _, vae_dtype = self._resolve_vae_config_and_dtype(
+            server_args, component_name
+        )
+        vae_config.update_model_arch(config)
+        if hasattr(vae_config, "post_init"):
+            vae_config.post_init()
+        logger.info(
+            "Skipping VAE weight loading for %s (--vae-load-mode none); "
+            "initialized arch config from %s",
+            component_name,
+            component_model_path,
+        )
+        return (
+            SkippedVAEStub(
+                component_name=component_name, config=vae_config, dtype=vae_dtype
+            ),
+            0.0,
+        )
+
+    def validate_native_fallback(
+        self, server_args: ServerArgs, component_name: str
+    ) -> None:
+        if server_args.vae_load_mode == VAELoadMode.ENCODER_ONLY.value:
+            raise ComponentCheckpointUnsupportedError(
+                "--vae-load-mode encoder_only is not supported for native "
+                f"library fallback on VAE component {component_name!r}"
+            )
 
     def load(self, component_model_path, server_args, component_name, *args, **kwargs):
         result = super().load(
             component_model_path, server_args, component_name, *args, **kwargs
         )
-        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
-            maybe_load_light_decoder,
-        )
+        if server_args.vae_load_mode == VAELoadMode.FULL.value:
+            from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+                maybe_load_light_decoder,
+            )
 
-        maybe_load_light_decoder(server_args, component_name)
+            maybe_load_light_decoder(server_args, component_name)
         return result
 
     def resolve_component_direct_gpu_loading(
@@ -697,26 +768,14 @@ class VAELoader(WeightOverrideComponentLoader):
             "Model config does not contain a _class_name attribute. Only diffusers format is supported."
         )
 
-        component_type = self.structural_component_type(component_name)
-        if component_type in ("vae", "video_vae"):
-            pipeline_vae_config_attr = "vae_config"
-            pipeline_vae_precision = "vae_precision"
-        elif component_type == "audio_vae":
-            pipeline_vae_config_attr = "audio_vae_config"
-            pipeline_vae_precision = "audio_vae_precision"
-        else:
-            raise ValueError(
-                f"Unsupported module name for VAE loader: {component_name}"
-            )
-        vae_config = getattr(server_args.pipeline_config, pipeline_vae_config_attr)
-        vae_precision = getattr(server_args.pipeline_config, pipeline_vae_precision)
-        resolved_vae_dtype = resolve_component_precision(server_args, component_name)
-        vae_dtype = (
-            resolved_vae_dtype
-            if resolved_vae_dtype is not None
-            else PRECISION_TO_TYPE[vae_precision]
+        component_type, vae_config, vae_precision, vae_dtype = (
+            self._resolve_vae_config_and_dtype(server_args, component_name)
         )
+        encoder_only = server_args.vae_load_mode == VAELoadMode.ENCODER_ONLY.value
         vae_config.update_model_arch(config)
+        if encoder_only:
+            vae_config.load_encoder = True
+            vae_config.load_decoder = False
         if hasattr(vae_config, "post_init"):
             # NOTE: some post init logics are only available after updated with config
             vae_config.post_init()
@@ -744,6 +803,11 @@ class VAELoader(WeightOverrideComponentLoader):
                 "consume a weights-only override"
             )
         if auto_model_map and not native_only:
+            if encoder_only:
+                raise ComponentCheckpointUnsupportedError(
+                    "--vae-load-mode encoder_only is not supported for custom "
+                    f"auto_map VAE component {component_name!r}"
+                )
             if not server_args.trust_remote_code:
                 raise ComponentCheckpointUnsupportedError(
                     f"{component_name!r} uses custom auto_map code; "
@@ -844,11 +908,18 @@ class VAELoader(WeightOverrideComponentLoader):
             enable_winograd()
         if configure_checkpoint is not None:
             configure_checkpoint(vae)
-        if not stream_checkpoint:
-            vae = vae.to(target_device)
 
         checkpoint_key_filter = getattr(vae, "checkpoint_key_filter", None)
         checkpoint_key_mapper = getattr(vae, "checkpoint_key_mapper", None)
+        if encoder_only and not is_encoder_only_vae(vae):
+            raise ComponentCheckpointUnsupportedError(
+                f"--vae-load-mode encoder_only is not supported for VAE class "
+                f"{type(vae).__name__} (component {component_name!r}): the VAE "
+                "must keep its encoder, omit its decoder, and expose "
+                "checkpoint_key_filter when load_decoder=False"
+            )
+        if not stream_checkpoint:
+            vae = vae.to(target_device)
         if stream_checkpoint:
             adaptations = _assign_direct_gpu_vae_state(
                 vae,

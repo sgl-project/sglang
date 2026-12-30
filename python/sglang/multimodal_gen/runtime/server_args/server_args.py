@@ -119,6 +119,20 @@ LTX2_TWO_STAGE_PIPELINE_NAMES = ("LTX2TwoStagePipeline", "LTX2TwoStageHQPipeline
 LTX2_RESIDENT_AUTO_ENABLE_MEM_GB = 130
 LORA_MERGE_MODES = ("auto", "merge", "dynamic")
 MAX_SCHEDULER_RPC_TIMEOUT_S = 2_147_483
+
+
+class VAELoadMode(str, Enum):
+    """Startup weight-loading mode for VAE components."""
+
+    FULL = "full"
+    ENCODER_ONLY = "encoder_only"
+    NONE = "none"
+
+    @classmethod
+    def choices(cls) -> list[str]:
+        return [mode.value for mode in cls]
+
+
 # Mirrors AttentionBackend.supports_ring_rotation; the name-level check
 # runs before backend classes are importable on every platform.
 RING_CAPABLE_ATTENTION_BACKENDS = ("fa", "sage_attn", "aiter")
@@ -354,6 +368,10 @@ class ServerArgs(DisaggServerArgsMixin):
     # The LLM ServerArgs name these two the same way; "none" keeps rollout tensors in the response.
     output_store_backend: str = "none"
     output_store_backend_extra_config: str | None = None
+    # Skip loading denoiser / DiT weights at startup (for 0-step rollout servers that only emit noise + conditioning).
+    skip_dit_load: bool = False
+    # Startup weight-loading policy for VAE components ("full", "encoder_only", or "none").
+    vae_load_mode: str = VAELoadMode.FULL.value
 
     pipeline_config: PipelineConfig = field(default_factory=PipelineConfig, repr=False)
 
@@ -775,6 +793,14 @@ class ServerArgs(DisaggServerArgsMixin):
             and self.backend == Backend.DIFFUSERS
         ):
             raise ValueError("Light decoders require the native SGLang backend")
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.vae_load_mode != VAELoadMode.FULL.value
+        ):
+            raise ValueError(
+                f"--light-decoder-path cannot be combined with "
+                f"--vae-load-mode {self.vae_load_mode}"
+            )
         validate_light_decoder_config(self.pipeline_config)
 
     def _validate_output_store(self) -> None:
@@ -1679,6 +1705,72 @@ class ServerArgs(DisaggServerArgsMixin):
                     break
         return backend_by_role
 
+    def _validate_skip_load_args(self) -> bool:
+        """Validate ``--skip-dit-load`` and ``--vae-load-mode``; return True if
+        startup warmup should be turned off because skipped components cannot
+        run synthetic warmup forwards."""
+        if isinstance(self.vae_load_mode, VAELoadMode):
+            self.vae_load_mode = self.vae_load_mode.value
+        if self.vae_load_mode not in VAELoadMode.choices():
+            raise ValueError(
+                f"Invalid --vae-load-mode {self.vae_load_mode!r}; "
+                f"expected one of {VAELoadMode.choices()}."
+            )
+
+        active_flags: list[str] = []
+        if self.skip_dit_load:
+            active_flags.append("--skip-dit-load")
+            for forbidden, cli_flag in (
+                (self.lora_path, "--lora-path"),
+                (self.lora_paths, "--lora-paths"),
+                (self.allow_request_lora_paths, "--allow-request-lora-paths"),
+                (self.lora_target_modules, "--lora-target-modules"),
+            ):
+                if forbidden:
+                    raise ValueError(
+                        f"--skip-dit-load cannot be combined with {cli_flag}"
+                    )
+        if self.vae_load_mode != VAELoadMode.FULL.value:
+            active_flags.append(f"--vae-load-mode {self.vae_load_mode}")
+
+        if not active_flags:
+            return False
+
+        flag_label = ", ".join(active_flags)
+        if self.backend == Backend.DIFFUSERS:
+            raise ValueError(
+                f"{flag_label} requires the native SGLang backend and cannot "
+                "be combined with --backend diffusers"
+            )
+        if (
+            self.disagg_mode
+            or self.disagg_role != RoleType.MONOLITHIC
+            or self.stage_deployment is not None
+        ):
+            raise ValueError(
+                f"{flag_label} requires monolithic deployment and cannot be "
+                "combined with disaggregation or stage deployment"
+            )
+        if self.warmup_mode not in (None, "off"):
+            raise ValueError(
+                f"{flag_label} cannot be combined with "
+                f"--warmup-mode {self.warmup_mode!r}; use --warmup-mode off"
+            )
+        for forbidden, cli_flag in (
+            (self.comfyui_mode, "--comfyui-mode"),
+            (self.warmup_resolutions is not None, "--warmup-resolutions"),
+            (self.warmup_num_frames is not None, "--warmup-num-frames"),
+            (self.enable_breakable_cuda_graph, "--enable-breakable-cuda-graph"),
+            (
+                self.bcg_extra_warmup_sampling_params,
+                "--bcg-extra-warmup-sampling-params",
+            ),
+        ):
+            if forbidden:
+                raise ValueError(f"{flag_label} cannot be combined with {cli_flag}")
+        self.warmup_mode = "off"
+        return True
+
     def _adjust_warmup(self):
         if self.warmup_mode is not None and self.warmup_mode not in WARMUP_MODES:
             raise ValueError(
@@ -1687,6 +1779,9 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         if self.warmup_num_frames is not None and self.warmup_num_frames <= 0:
             raise ValueError("--warmup-num-frames must be a positive integer.")
+
+        if self._validate_skip_load_args():
+            return
 
         if self.enable_torch_compile and self.warmup_mode is None:
             self.warmup_mode = "server"
@@ -2909,6 +3004,32 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.output_store_backend_extra_config,
             help="JSON config of --output-store-backend.",
+        )
+        parser.add_argument(
+            "--skip-dit-load",
+            action="store_true",
+            default=ServerArgs.skip_dit_load,
+            help=(
+                "Skip loading denoiser/DiT weights at startup. Only 0-step rollout "
+                "requests (rollout=True, rollout_stop_step_index=-1, "
+                "rollout_return_generated_output=False) are accepted."
+            ),
+        )
+        parser.add_argument(
+            "--vae-load-mode",
+            type=str,
+            choices=VAELoadMode.choices(),
+            default=ServerArgs.vae_load_mode,
+            help=(
+                "Startup weight-loading mode for decoder/VAE components: 'full' "
+                "loads all weights; 'encoder_only' keeps VAE encoders loaded "
+                "while skipping decoder weights (e.g. ref2va/i2v/i2i rollout "
+                "servers); 'none' skips loading decoder-role components handled "
+                "by VAELoader (vae, video_vae, audio_vae; other decoder slots "
+                "such as vocoder, turbo_vae, and diffusion_decoder fail closed "
+                "at startup) for rollout-only servers without decoding or VAE "
+                "reference encoding."
+            ),
         )
 
         ServerArgs.add_disagg_cli_args(parser)

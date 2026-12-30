@@ -59,6 +59,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     update_promoted_fp8_weight_in_place,
     validate_loaded_fp8_tensor,
 )
+from sglang.multimodal_gen.runtime.loader.skipped_component import (
+    is_skipped_component,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     _list_safetensors_files,
     get_param_names_mapping,
@@ -159,7 +162,11 @@ def get_updatable_modules(pipeline) -> dict[str, torch.nn.Module]:
             raw = {}
     else:
         raw = pipeline.modules
-    return {n: m for n, m in raw.items() if isinstance(m, torch.nn.Module)}
+    return {
+        n: m
+        for n, m in raw.items()
+        if isinstance(m, torch.nn.Module) and not is_skipped_component(m)
+    }
 
 
 def _get_weights_iter(weights_dir: str):

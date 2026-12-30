@@ -239,6 +239,8 @@ class DacAudioVAE(nn.Module):
         vae_latent_channels: int = 64,
         attn_proj: bool = False,
         decoder_type: str = "bigvgan",
+        load_encoder: bool = True,
+        load_decoder: bool = True,
     ):
         super().__init__()
 
@@ -256,7 +258,6 @@ class DacAudioVAE(nn.Module):
         self.latent_dim = latent_dim
 
         self.hop_length = np.prod(encoder_rates)
-        self.encoder = Encoder(encoder_dim, encoder_rates, latent_dim)
 
         if latent_dim % vae_latent_channels == 0:
             self.attn_proj_dim = vae_latent_channels
@@ -264,10 +265,14 @@ class DacAudioVAE(nn.Module):
             # smallest power of two >= vae_latent_channels
             self.attn_proj_dim = 2 ** int(np.ceil(np.log2(vae_latent_channels)))
 
-        self.mean_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
-        self.logs_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
-
-        self.dec_in_proj = nn.Conv1d(vae_latent_channels, latent_dim, 1)
+        if load_encoder:
+            self.encoder = Encoder(encoder_dim, encoder_rates, latent_dim)
+            self.mean_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
+            self.logs_proj = nn.Conv1d(self.attn_proj_dim, vae_latent_channels, 1)
+        else:
+            self.register_module("encoder", None)
+            self.register_module("mean_proj", None)
+            self.register_module("logs_proj", None)
 
         if self.decoder_type == "bigvgan":
             if sample_rate == 16000:
@@ -301,13 +306,22 @@ class DacAudioVAE(nn.Module):
             else:
                 raise ValueError(f"Invalid sample_rate: {sample_rate}")
 
-            h = AttrDict(**bigvgan_conf)
-            self.decoder = BigVGAN(h)
+            if load_decoder:
+                self.dec_in_proj = nn.Conv1d(vae_latent_channels, latent_dim, 1)
+                self.decoder = BigVGAN(AttrDict(**bigvgan_conf))
+            else:
+                self.register_module("dec_in_proj", None)
+                self.register_module("decoder", None)
         else:
             raise ValueError(f"Invalid decoder type: {self.decoder_type}")
 
         if self.attn_proj:
-            self.pre_block = AttnProjection(latent_dim, self.attn_proj_dim, num_heads=8)
+            if load_encoder:
+                self.pre_block = AttnProjection(
+                    latent_dim, self.attn_proj_dim, num_heads=8
+                )
+            else:
+                self.register_module("pre_block", None)
 
         self.sample_rate = sample_rate
 
@@ -335,5 +349,7 @@ class DacAudioVAE(nn.Module):
         Tensor[B x 1 x length]
             Decoded audio data.
         """
+        if self.decoder is None or self.dec_in_proj is None:
+            raise RuntimeError("DacAudioVAE decoder is not loaded (load_decoder=False)")
         z = self.dec_in_proj(z)
         return self.decoder(z)

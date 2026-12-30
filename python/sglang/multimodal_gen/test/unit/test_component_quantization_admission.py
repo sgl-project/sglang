@@ -93,6 +93,7 @@ class TestComponentQuantizationAdmission(unittest.TestCase):
             component_precisions={},
             component_quantizations={},
             component_weights_paths={},
+            vae_load_mode="full",
             should_direct_gpu_weight_load_component=lambda component: (
                 component == "vocoder"
             ),
@@ -110,6 +111,7 @@ class TestComponentQuantizationAdmission(unittest.TestCase):
             component_precisions={},
             component_quantizations={},
             component_weights_paths={},
+            vae_load_mode="full",
             should_direct_gpu_weight_load_component=lambda component: (
                 component == "audio_vae"
             ),
