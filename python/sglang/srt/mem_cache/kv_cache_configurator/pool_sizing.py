@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
@@ -47,6 +48,7 @@ from sglang.srt.configs.step5 import (
     step5_verify_tokens,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.ling.csa_pending import ling_csa_pending_bytes
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache import deepseek_v4_memory_pool
 from sglang.srt.mem_cache.allocation_sizing import (
@@ -409,6 +411,17 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         dcp_size=dcp_size,
                     )
 
+        if num_layers and (sparse := ling_sparse_config_of(kvc.model_config)):
+            index_bytes = (sparse.index_head_dim + 4) * num_layers
+            self._cell_size += ceil_div(index_bytes, sparse.compress_ratio)
+            limit = get_schedule().max_running_requests
+            reqs = 4096 if limit is None else max(1, limit // kvc.attn_dp_size)
+            slots = kvc._req_pool_rows(reqs) + kvc._req_pool_pre_alloc_size() + 1
+            tokens = get_spec().speculative_num_draft_tokens or 0
+            win = tokens if kvc.spec_algorithm.is_dspark() else 0
+            pending = ling_csa_pending_bytes(sparse, slots, num_layers, win)
+            self._fixed_overhead_bytes += pending
+
     def _draft_runner_cell_size(
         self,
         kvc: KVCacheConfigurator,
@@ -466,6 +479,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 target_indexer_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=self._num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not dsa_shards_index_k():
                     target_indexer_size *= dcp_size
@@ -484,6 +498,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 num_layers=draft_num_layers,
                 allocate_all_layers=True,
                 kv_cache_dtype=draft_dtype,
+                kv_cache_dtype_str=draft_dtype_str,
             )
             return (draft_kv_size + draft_indexer_size) * dcp_size
 
@@ -633,6 +648,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_cell_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
@@ -841,6 +857,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         num_layers: int,
         allocate_all_layers: bool = False,
         kv_cache_dtype: Optional[torch.dtype] = None,
+        kv_cache_dtype_str: Optional[str] = None,
     ) -> int:
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
@@ -868,6 +885,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype,
                     dtype,
+                    main_kv_cache_dtype_str=kv_cache_dtype_str,
                     kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1
                     and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )

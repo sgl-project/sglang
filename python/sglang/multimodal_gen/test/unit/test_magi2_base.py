@@ -897,7 +897,7 @@ def _tiny_qwen35_config(num_layers: int = 4):
     )
 
 
-def test_qwen_tp_size_resolution_and_env_gate(monkeypatch):
+def test_qwen_tp_size_resolution_and_encoder_parallel_gate():
     from types import SimpleNamespace
 
     from sglang.multimodal_gen.runtime.models.encoders.magi2_qwen_tp import (
@@ -914,14 +914,13 @@ def test_qwen_tp_size_resolution_and_env_gate(monkeypatch):
     assert resolve_qwen_tp_size(3) == 1
 
     _WARNED_UNSUPPORTED_TP_WORLDS.clear()
-    monkeypatch.delenv("SGLANG_MAGI2_QWEN_TP", raising=False)
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=4))
-    monkeypatch.setenv("SGLANG_MAGI2_QWEN_TP", "1")
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=2))
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=4))
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=8))
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=3))
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=1))
+    for policy in ("auto", "dp", "replicate"):
+        assert not is_qwen_tp_enabled(SimpleNamespace(world_size=4), policy)
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=2), "fold")
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=4), "fold")
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=8), "fold")
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=3), "fold")
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=1), "fold")
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
@@ -1188,6 +1187,76 @@ def test_public_repo_ids_resolve_to_their_pipelines():
 
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2") == "Magi2BasePipeline"
     assert get_non_diffusers_pipeline_name("sand-ai/MAGI-2-preview") == "Magi2Pipeline"
+
+
+def test_slice_modality_ids_and_dense_chunking_parity():
+    """Chunked _Dense with fused pre-norm handoff and cached modality runs must match unchunked output."""
+    from sglang.multimodal_gen.runtime.models.dits import magi2_base as mb
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
+        modality_runs,
+        register_modality_runs,
+        slice_modality_ids,
+    )
+
+    ids = torch.tensor([0, 0, 0, 1, 1, 2, 2, 2, 2], dtype=torch.long)
+    register_modality_runs(ids, [(0, 3, 0), (3, 2, 1), (5, 4, 2)])
+    mid = slice_modality_ids(ids, 2, 7)
+    assert modality_runs(mid) == [(0, 1, 0), (1, 2, 1), (3, 2, 2)]
+    assert slice_modality_ids(torch.tensor([1]), 0, 1).tolist() == [1]
+
+    cfg = _tiny().arch_config
+    dense = mb._Dense(cfg, modalities=3).eval()
+    gen = torch.Generator().manual_seed(29)
+    for p in dense.parameters():
+        p.data.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.05)
+    x = torch.randn((9, cfg.hidden_size), generator=gen, dtype=torch.bfloat16)
+
+    with torch.inference_mode():
+        ref = dense(x, ids)
+        dense.chunk_rows = 4
+        got = dense(x, ids)
+        assert torch.equal(got, ref)
+
+        # Guard the fused pre-norm handoff: chunking must not double-apply pre_norm.
+        x_normed = dense.pre_norm(x, ids)
+        tok = mb._FUSED_PRE_NORM.set((dense.pre_norm, x_normed))
+        try:
+            got_fused = dense(x_normed, ids)
+        finally:
+            mb._FUSED_PRE_NORM.reset(tok)
+        assert torch.equal(got_fused, ref)
+
+        streams = torch.randn(
+            (9, cfg.num_stream, cfg.hidden_size), generator=gen, dtype=torch.bfloat16
+        )
+        mhc = mb._HyperConnection(cfg, modalities=3).eval()
+        for p in mhc.parameters():
+            p.data.copy_(torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.05)
+        ref_proj = mb._chunked_rms_proj(streams, mhc.proj, mhc.bias, ids, chunk_rows=64)
+        got_proj = mb._chunked_rms_proj(streams, mhc.proj, mhc.bias, ids, chunk_rows=4)
+        torch.testing.assert_close(got_proj, ref_proj, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.cuda is None
+    or torch.cuda.get_device_capability()[0] not in (9, 10, 12),
+    reason="requires CUDA SM90/SM10x/SM120",
+)
+@torch.inference_mode()
+def test_bf16_safe_linear_direct_out_cuda_bitexact():
+    """SM90/SM10x/SM120 direct-out BF16 linear must be bit-identical to F.linear + copy."""
+    from sglang.multimodal_gen.runtime.models.dits.magi2_layers import _bf16_safe_linear
+
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    for m, n, k in ((1, 64, 64), (17, 128, 64), (431, 256, 128)):
+        x = torch.randn((m, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+        w = torch.randn((n, k), device="cuda", dtype=torch.bfloat16, generator=gen)
+        ref = torch.nn.functional.linear(x, w)
+        dst = torch.empty_like(ref)
+        got = _bf16_safe_linear(x, w, out=dst)
+        assert got.data_ptr() == dst.data_ptr()
+        assert torch.equal(got, ref)
 
 
 @pytest.mark.skipif(
