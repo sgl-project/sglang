@@ -4,6 +4,7 @@
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from typing import List, Optional
@@ -52,6 +53,10 @@ def start_daemon_liveness_watchdog(
     With ``fatal=False`` (vmm_fd, whose mappings keep the weights valid)
     the thread only logs that the daemon exited and stops.
     """
+    # Snapshot and legacy clients both report their actual owner here.
+    if recorder := sys.modules.get("sglang_live_update.recorder"):
+        recorder.record_weight_peer(daemon_pid)
+
     if not daemon_pid or daemon_pid <= 0:
         logger.warning(
             "[weight_cache] Daemon did not report a PID; skipping the "

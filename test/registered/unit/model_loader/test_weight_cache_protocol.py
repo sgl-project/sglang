@@ -1250,6 +1250,15 @@ class TestEngineFetchesFromTheDaemon(CustomTestCase):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(result["config"], daemon.config)
 
+    def test_live_client_needs_a_compatible_snapshot_without_producer_source(self):
+        from sglang.srt.environ import envs
+
+        daemon = self._daemon()
+        with envs.SGLANG_LIVE_UPDATE_PKG_ROOT.override("/engine-only"):
+            self.assertEqual(self._fetch(daemon)["status"], "ok")
+            with self.assertRaisesRegex(RuntimeError, "Daemon config mismatch.*dtype"):
+                self._fetch(daemon, model_config=_model_config(dtype=torch.float16))
+
     def test_the_daemon_serves_an_engine_with_a_different_context_length(self):
         daemon_config = _model_config(hf_config=PretrainedConfig(context_len=8192))
         engine_config = _model_config(hf_config=PretrainedConfig(context_len=4096))
