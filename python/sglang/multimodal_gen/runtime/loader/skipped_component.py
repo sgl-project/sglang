@@ -94,7 +94,6 @@ class SkippedDiTStub(SkippedComponentStub):
         super().__init__(component_name=component_name)
         self.model_cls = model_cls
         self.config = config
-        self.sglang_config = config
         stub_sig = (
             _bound_forward_signature(model_cls) if model_cls is not None else None
         )

@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTConfig
+from sglang.multimodal_gen.configs.models.dits.cosmos3video import Cosmos3VideoConfig
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.ernie_image import (
     ErnieImagePipelineConfig,
@@ -78,6 +79,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipel
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3 import (
+    Cosmos3LatentPreparationStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
     MiniMaxH3DenoisingStage,
 )
@@ -208,7 +212,8 @@ def test_transformer_and_vae_loaders_return_zero_byte_stubs(tmp_path: Path):
 
     assert isinstance(dit_stub, SkippedDiTStub) and dit_mem == 0.0
     assert list(dit_stub.parameters()) == []
-    assert dit_stub.config is dit_config and dit_stub.config.in_channels == 16
+    assert dit_stub.config is dit_config.arch_config
+    assert dit_stub.config.in_channels == 16
     assert dit_args.model_paths["transformer"] == str(dit_dir)
 
     # Unregistered _class_name fails closed instead of returning an unsignatured stub.
@@ -482,6 +487,19 @@ def test_zero_step_denoising_stage_stub_matches_real_dit_bitwise():
             "encoder_hidden_states"
         ],
     )
+
+
+def test_cosmos3_latent_preparation_sizes_noise_from_stub_config():
+    dit_config = Cosmos3VideoConfig()
+    stage = Cosmos3LatentPreparationStage(
+        vae=SkippedVAEStub("vae"),
+        transformer=SkippedDiTStub("transformer", config=dit_config.arch_config),
+    )
+    batch = Req(
+        sampling_params=SamplingParams(num_frames=5, height=32, width=32, seed=0)
+    )
+    stage.forward(batch, types.SimpleNamespace())
+    assert batch.latents.shape[:2] == (1, dit_config.arch_config.latent_channel)
 
 
 def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():

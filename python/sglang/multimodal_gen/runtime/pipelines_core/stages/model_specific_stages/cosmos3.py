@@ -918,7 +918,7 @@ class Cosmos3LatentPreparationStage(PipelineStage):
         pixel_num_frames = (
             transfer_plan["chunk_frames"] if transfer_plan else batch.num_frames
         )
-        num_channels_latents = self.transformer.latent_channel
+        num_channels_latents = self.transformer.config.latent_channel
         num_latent_frames = (pixel_num_frames - 1) // vae_scale_factor_temporal + 1
         height_latent = batch.height // vae_scale_factor_spatial
         width_latent = batch.width // vae_scale_factor_spatial
