@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepGEMM-Ascend MegaMoE for MXFP4 experts and one shared MXFP8 FFN.
 
-Weight packing and tiled execution adapted from randgun/sglang's dsv41-perf-1202.
+Weight packing adapted from randgun/sglang's dsv41-perf-1202.
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 
 from sglang.srt.hardware_backend.npu.moe.mega_moe import _BUFFER_NAME
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -69,7 +68,6 @@ def _validate_runtime_config(
     tp, ep = parallel.tp_group, parallel.moe_ep_group
     if not is_npu_arch35():
         raise ValueError("DeepGEMM MegaMoE requires Ascend 950")
-    # Each EP rank indexes its own attention DP row count when planning tiles.
     if tp.ranks != ep.ranks or parallel.attn_dp_size != ep.world_size:
         raise ValueError(
             "DeepGEMM requires TP and EP ranks in the same order and one "
@@ -152,20 +150,24 @@ class DeepGemmMegaMoE:
     """
 
     def __init__(self, config: MoeRunnerConfig, capacity: int):
+        from deep_gemm import get_num_sms
         from deep_gemm.mega import inference
 
         parallel = get_parallel()
         _validate_runtime_config(config, parallel)
-        # Reject incompatible fixed-grid builds before packing weights.
-        if "num_ai_cores" not in _mega_moe_parameters(inference.fp8_fp4_mega_moe):
-            from deep_gemm import get_num_sms
 
-            cores = get_num_sms()
-            if cores != 32:
-                raise ValueError(
-                    f"This DeepGEMM build requires 32 AI cores, got {cores}. "
-                    "Use a build with num_ai_cores support or select the CANN provider."
-                )
+        self._mega_moe = inference.fp8_fp4_mega_moe
+        cores = get_num_sms()
+        if "num_ai_cores" in _mega_moe_parameters(self._mega_moe):
+            # Use all available cores for EP8 MTE. The default 20-core grid
+            # can fail to reset the return buffer after a full 4K prefill.
+            if cores == 28 and parallel.moe_ep_group.world_size == 8:
+                self._mega_moe = partial(self._mega_moe, num_ai_cores=cores)
+        elif cores != 32:
+            raise ValueError(
+                f"This DeepGEMM build requires 32 AI cores, got {cores}. "
+                "Use a build with num_ai_cores support or select the CANN provider."
+            )
 
         self.ops = inference
         self.group = parallel.tp_group.device_group
@@ -194,7 +196,6 @@ class DeepGemmMegaMoE:
         self.low_latency = False if force_general else None
         # Match the separate FFN path: round the routed sum to BF16, scale
         # it, then add the unscaled shared output. Bind this once per layer.
-        self._mega_moe = self.ops.fp8_fp4_mega_moe
         if not moe.routed_scaling_factor_fused_in_topk:
             self._mega_moe = partial(
                 self._mega_moe, shared_routed_post_scale=moe.routed_scaling_factor
@@ -267,7 +268,7 @@ class DeepGemmMegaMoE:
         return buffer.topk_idx[:rows], buffer.topk_weights[:rows]
 
     def run(
-        self, x: torch.Tensor, buffer: SymmBuffer, state: _MegaMoEState, max_rows: int
+        self, x: torch.Tensor, buffer: SymmBuffer, state: _MegaMoEState
     ) -> torch.Tensor:
         if (
             x.dtype != torch.bfloat16
@@ -276,46 +277,10 @@ class DeepGemmMegaMoE:
         ):
             raise ValueError("DeepGEMM expects token-major BF16 input")
 
-        capacity = state.buffer_capacity
-        output = x.new_empty(x.shape)
-        if max_rows <= capacity:
-            self._run_tile(buffer, x, state.topk_ids, state.topk_weights, output)
-            return output
-
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError(
-                f"DeepGEMM graph needs {max_rows} rows per rank, but the workspace "
-                f"holds {capacity}. Use smaller graph buckets."
-            )
-        if self.group is None:
-            raise RuntimeError("Tiled MegaMoE requires a TP device group")
-
-        stream = torch.npu.current_stream(x.device)
-        # Even idle ranks must participate in every tile of the longest peer.
-        for start in range(0, max_rows, capacity):
-            tile = slice(start, start + capacity)
-            # A longer peer can force tiling even if all local rows fit. A slice
-            # would lose the tag that identifies a prequantized input.
-            reuse_input = start == 0 and x.shape[0] <= capacity
-            local = x if reuse_input else x[tile]
-            self._run_tile(
-                buffer,
-                local,
-                state.topk_ids[tile],
-                state.topk_weights[tile],
-                output[tile],
-            )
-            # Finish local reads, then rendezvous on the same HCCL group as the
-            # workspace. Even ranks with no rows must wait before reusing it.
-            stream.synchronize()
-            dist.barrier(group=self.group)
-        return output
-
-    def _run_tile(self, buffer: SymmBuffer, x, ids, weights, out) -> None:
         # Idle ranks skip staging but still join the collective.
         rows = x.shape[0]
         if rows:
-            # Reuse activations and routes already staged in this workspace.
+            ids, weights = state.topk_ids, state.topk_weights
             if not _mega_moe_input_in_buffer(x, buffer, rows):
                 _stage_activations(buffer, x)
             if ids.data_ptr() != buffer.topk_idx.data_ptr():
@@ -325,8 +290,9 @@ class DeepGemmMegaMoE:
 
         gate_up, down = self.routed
         shared_gate_up, shared_down = self.shared
+        output = x.new_empty(x.shape)
         self._mega_moe(
-            out,
+            output,
             gate_up,
             down,
             buffer,
@@ -335,3 +301,4 @@ class DeepGemmMegaMoE:
             activation_clamp=self.swiglu_limit,
             low_latency=self.low_latency,
         )
+        return output

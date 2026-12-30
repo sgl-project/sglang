@@ -519,17 +519,15 @@ class TestMegaMoEStateContract(CustomTestCase):
         self.assertFalse(out.forward_state.valid_topk_ids)
 
 
-class TestDeepGemmTiles(CustomTestCase):
+class TestDeepGemmMegaMoE(CustomTestCase):
     def test_combine_scales_only_the_routed_sum(self):
         from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
 
         def combine(routed, shared, shared_routed_post_scale=1.0):
             return routed * shared_routed_post_scale + shared
 
-        provider = SimpleNamespace(
-            geometry={}, capacity=128, ops=SimpleNamespace(fp8_fp4_mega_moe=combine)
-        )
         for fused in (False, True):
+            provider = SimpleNamespace(geometry={}, capacity=128, _mega_moe=combine)
             moe = SimpleNamespace(
                 config=SimpleNamespace(),
                 _shared_expert_tp1=True,
@@ -542,48 +540,35 @@ class TestDeepGemmTiles(CustomTestCase):
             routed = 3.0 * (2.5 if fused else 1.0)
             self.assertEqual(provider._mega_moe(routed, 7.0), 14.5)
 
-    def test_uneven_ranks_wait_for_peers_before_workspace_reuse(self):
-        """All ranks finish each tile in order. A single launch needs no waits."""
-        from sglang.srt.hardware_backend.npu.moe import deepgemm
+    def test_one_launch_per_rank(self):
+        """Idle ranks join the same collective as peers with a full prefill."""
+        from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
+        from sglang.srt.layers.moe.mega_moe import MegaMoeInput
 
-        group = "tp"
-        events = []
+        def run(out, gate_up, down, buffer, **kwargs):
+            calls.append(out.size(0))
+            out.copy_(buffer.topk_weights[: out.size(0)])
 
-        def run_tile(buffer, x, ids, weights, out):
-            events.append(len(x))
-            out.copy_(x + ids * weights)
-
-        adapter = SimpleNamespace(
-            geometry={"hidden": 1}, group=group, _run_tile=run_tile
+        provider = SimpleNamespace(
+            geometry={"hidden": 1},
+            routed=(None, None),
+            shared=(None, None),
+            _mega_moe=run,
+            swiglu_limit=None,
+            low_latency=False,
         )
-        stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
-        npu = SimpleNamespace(
-            is_current_stream_capturing=lambda: False,
-            current_stream=lambda device: stream,
+        buffer = SimpleNamespace(
+            topk_idx=torch.empty(8192, 1, dtype=torch.int32),
+            topk_weights=torch.empty(8192, 1),
         )
-        with (
-            patch.object(torch, "npu", npu, create=True),
-            patch.object(deepgemm.dist, "barrier", lambda group: events.append(group)),
-        ):
-            for rows, longest, expected in (
-                (5, 5, [4, "sync", group, 1, "sync", group]),
-                (4, 5, [4, "sync", group, 0, "sync", group]),
-                (0, 5, [0, "sync", group, 0, "sync", group]),
-                (4, 4, [4]),
-                (0, 4, [0]),
-            ):
-                with self.subTest(rows=rows, longest=longest):
-                    events.clear()
-                    x = torch.arange(rows, dtype=torch.bfloat16)[:, None]
-                    state = _MegaMoEState(
-                        group="ep",
-                        topk_ids=x.int() + 1,
-                        topk_weights=x + 2,
-                        buffer_capacity=4,
-                    )
-                    out = deepgemm.DeepGemmMegaMoE.run(adapter, x, None, state, longest)
-                    self.assertEqual(events, expected)
-                    self.assertTrue(torch.equal(out, x + (x + 1) * (x + 2)))
+        calls = []
+        for rows in (0, 4096, 4097, 8192):
+            x = torch.full((rows, 1), rows % 7 + 1, dtype=torch.bfloat16)
+            state = _MegaMoEState("ep", x.int(), x.float(), buffer_capacity=8192)
+            MegaMoeInput(buffer, rows, x, None, None, 1).mark(x)
+            out = DeepGemmMegaMoE.run(provider, x, buffer, state)
+            self.assertTrue(torch.equal(out, x))
+        self.assertEqual(calls, [0, 4096, 4097, 8192])
 
 
 class _OpRecorder(TorchDispatchMode):
