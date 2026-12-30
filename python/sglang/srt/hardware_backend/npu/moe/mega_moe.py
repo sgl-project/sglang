@@ -554,12 +554,15 @@ def _compact_index_window_fits(
 
 
 def _row_indices(rows: int, device: torch.device) -> torch.Tensor:
-    key = (device, rows)
+    # Keep old buckets alive for captured graphs that still read them.
+    capacity = 1 << (rows - 1).bit_length()
+    key = (device, capacity)
     index = _ROW_INDICES.get(key)
     if index is None:
-        index = torch.arange(rows, dtype=torch.int32, device=device)
-        _ROW_INDICES[key] = index
-    return index
+        index = torch.arange(capacity, dtype=torch.int32, device=device)
+        if not _is_npu_stream_capturing(device):
+            _ROW_INDICES[key] = index
+    return index[:rows]
 
 
 def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
