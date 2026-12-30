@@ -6284,23 +6284,21 @@ class Scheduler(
         running_loras: Optional[set[Optional[str]]],
         enable_mis: bool,
     ) -> bool:
-        if running_loras is not None and not self.can_schedule_lora_req(
-            req, running_loras
-        ):
-            return False
-        if not admitted:
-            return True
-        # A resumed chunk or the first admitted row sets the modes for the batch.
-        first = admitted[0]
-        return (
-            (req.token_indices_to_pool is None) == (first.token_indices_to_pool is None)
-            and (req.input_embeds is None) == (first.input_embeds is None)
-            and (
-                not enable_mis
-                or (req.multi_item_delimiter_indices is None)
-                == (first.multi_item_delimiter_indices is None)
-            )
-        )
+        if admitted:
+            # Check the first row's modes before starting an adapter copy.
+            first = admitted[0]
+            if (
+                (req.token_indices_to_pool is None)
+                != (first.token_indices_to_pool is None)
+                or (req.input_embeds is None) != (first.input_embeds is None)
+                or (
+                    enable_mis
+                    and (req.multi_item_delimiter_indices is None)
+                    != (first.multi_item_delimiter_indices is None)
+                )
+            ):
+                return False
+        return running_loras is None or self.can_schedule_lora_req(req, running_loras)
 
     def _has_prefill_slot(
         self, *, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch

@@ -19,6 +19,7 @@ schedule a request on partially copied weights, or evict an adapter before
 it is scheduled, with no error."""
 
 import unittest
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -28,6 +29,7 @@ from torch.cuda import Stream as CudaStream
 
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -36,6 +38,47 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 # Only ever handed to the patched torch (loader) or torch.device() (manager);
 # no accelerator is touched.
 DEVICE = "cuda:0"
+
+
+class TestPrefillLoRA(CustomTestCase):
+    def test_prefill_modes_before_overlap_load(self):
+        load = MagicMock(return_value=True)
+        scheduler = SimpleNamespace(
+            lora_drainer=None,
+            enable_lora_overlap_loading=True,
+            lora_overlap_loader=SimpleNamespace(try_overlap_load_lora=load),
+        )
+        scheduler.can_schedule_lora_req = Scheduler.can_schedule_lora_req.__get__(
+            scheduler
+        )
+        modes = dict(
+            token_indices_to_pool=None,
+            input_embeds=None,
+            multi_item_delimiter_indices=None,
+        )
+        first = SimpleNamespace(**modes)
+
+        def compatible(admitted, enable_mis=True, **changes):
+            return Scheduler._compatible_prefill_candidate(
+                scheduler,
+                req=SimpleNamespace(lora_id="new", **(modes | changes)),
+                admitted=admitted,
+                running_loras={"active"},
+                enable_mis=enable_mis,
+            )
+
+        for field in modes:
+            self.assertFalse(compatible([first], **{field: [1]}))
+        load.assert_not_called()
+        for admitted in ([], [first]):
+            self.assertTrue(compatible(admitted))
+            load.assert_called_once_with("new", {"active"})
+            load.reset_mock()
+        load.return_value = False
+        self.assertFalse(
+            compatible([first], enable_mis=False, multi_item_delimiter_indices=[])
+        )
+        load.assert_called_once_with("new", {"active"})
 
 
 class TestLoRAOverlapLoader(CustomTestCase):
