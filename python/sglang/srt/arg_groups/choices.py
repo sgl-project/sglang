@@ -235,6 +235,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
 
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "deep_gemm",
+    "flashinfer_batch_invariant",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
     "flashinfer_prims_ts",
@@ -297,6 +298,7 @@ LINEAR_ATTN_KERNEL_BACKEND_CHOICES = [
     "ptx_kda",
     "helion",
     "intel_xpu",
+    "intel_amx",
 ]
 
 
