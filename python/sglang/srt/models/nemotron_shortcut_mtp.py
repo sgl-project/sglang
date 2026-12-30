@@ -17,8 +17,7 @@ the previous step's final-normed hidden state and the next token's embedding
 are RMS-normed, concatenated and projected, run through one attention then
 latent-MoE block on a plain residual, then final-normed. That
 output both feeds the target's lm_head and is the next step's hidden state.
-The draft's attention is dense (the checkpoint's MTP indexer is not served),
-which only lowers acceptance beyond index_topk tokens.
+Mistral 5 serves its own sparse MQA indexer. Nemotron Shortcut uses dense attention.
 """
 
 from __future__ import annotations
@@ -30,20 +29,28 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_text_config
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 from sglang.srt.models.nemotron_shortcut import (
     NemotronShortcutMoEAttentionLayer,
     load_nemotron_shortcut_weight,
     nemotron_shortcut_expert_params_mapping,
     warn_unloaded_params,
 )
+from sglang.srt.platforms import current_platform
 
 # Checkpoint prefix of the one repeated MTP layer.
 _MTP_PREFIX = "model.language_model.mtp.layers.0."
@@ -55,6 +62,7 @@ class NemotronShortcutMTPLayer(nn.Module):
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        shortcut: bool = False,
     ):
         super().__init__()
         hidden = config.hidden_size
@@ -69,9 +77,12 @@ class NemotronShortcutMTPLayer(nn.Module):
         )
         # The draft worker's KV pool holds this one attention layer as layer 0.
         self.block = NemotronShortcutMoEAttentionLayer(
-            config, 0, quant_config, add_prefix("block", prefix)
+            config, 0, quant_config, add_prefix("block", prefix), shortcut=shortcut
         )
         self.final_layernorm = RMSNorm(hidden, eps=config.rms_norm_eps)
+        self.slice_prefill = (
+            is_mistral_large_5_text_config(config) and not self.block.moe.gather_tokens
+        )
 
     def forward(
         self,
@@ -84,10 +95,41 @@ class NemotronShortcutMTPLayer(nn.Module):
                 torch.cat((self.enorm(input_embeds), self.hnorm(hidden_states)), dim=-1)
             )
         else:
-            x = input_embeds
+            return self.final_layernorm(self.block(input_embeds, forward_batch))
         # An idle attention-DP rank still runs the block to join the MoE token gather.
-        x = self.block(x, forward_batch)
-        return self.final_layernorm(x)
+        # A single-layer draft needs every KV row, but only the tail of each
+        # prompt goes through the output projection, experts and final norm.
+        if (
+            self.slice_prefill
+            and not layernorm_sp_enabled()
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.capture_hidden_mode.is_last()
+            and not forward_batch.return_logprob
+            and 0 < forward_batch.batch_size < x.shape[0]
+            and forward_batch.extend_seq_lens is not None
+            and forward_batch.extend_seq_lens.numel() == forward_batch.batch_size
+            and not is_in_breakable_cuda_graph()
+            and not batch_invariant_or_deterministic()
+        ):
+            last = forward_batch.extend_seq_lens.cumsum(0) - 1
+            return self.final_layernorm(self.block(x, forward_batch, output_rows=last))
+        return self.final_layernorm(self.block(x, forward_batch))
+
+
+def mtp_logits(
+    logits_processor: LogitsProcessor,
+    input_ids: torch.Tensor,
+    input_embeds: torch.Tensor,
+    hidden_states: torch.Tensor,
+    lm_head: nn.Module,
+    forward_batch: ForwardBatch,
+):
+    logits_metadata = forward_batch
+    if hidden_states.shape[0] != input_embeds.shape[0]:
+        logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+        logits_metadata.forward_mode = ForwardMode.DRAFT_EXTEND_V2
+        logits_metadata.draft_extend_select_index = None
+    return logits_processor(input_ids, hidden_states, lm_head, logits_metadata)
 
 
 class NemotronShortcutForCausalLMMTP(nn.Module):
@@ -147,8 +189,13 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
         hidden_states = self.mtp(
             input_embeds, forward_batch.spec_info.hidden_states, forward_batch
         )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        return mtp_logits(
+            self.logits_processor,
+            input_ids,
+            input_embeds,
+            hidden_states,
+            self.lm_head,
+            forward_batch,
         )
 
     def get_embed_and_head(self):
@@ -157,7 +204,7 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
     def set_embed_and_head(self, embed, head):
         del self.embed_tokens.weight
         self.embed_tokens.weight = embed
-        torch.cuda.empty_cache()
+        current_platform.empty_cache()
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         self.lm_head = target_lm_head

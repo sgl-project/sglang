@@ -544,6 +544,55 @@ TaylorSeer improves caching accuracy using Taylor expansion:
   </tbody>
 </table>
 
+### Adaptive residual threshold (experimental)
+
+Adaptive RDT adjusts the reuse threshold using the observed approximation error
+of the cached middle group. On exact steps after warmup, it compares a prediction
+from the existing TaylorSeer history with the actual output and calibrates the
+threshold for subsequent steps. The controller resets between generations.
+
+The feature is **disabled by default**. Enable it with
+`SGLANG_CACHE_DIT_ADAPTIVE_RDT=true` and TaylorSeer.
+
+Adaptive RDT has been tested on native MiniMax H3 using 8 Ascend 910B3 NPUs
+with TP=2 and SP=4. Launch the tested configuration with:
+
+<details>
+<summary>Adaptive RDT launch command</summary>
+
+```bash
+SGLANG_CACHE_DIT_ENABLED=true \
+SGLANG_CACHE_DIT_ADAPTIVE_RDT=true \
+SGLANG_CACHE_DIT_FN=1 \
+SGLANG_CACHE_DIT_BN=0 \
+SGLANG_CACHE_DIT_WARMUP=4 \
+SGLANG_CACHE_DIT_RDT=0.5 \
+SGLANG_CACHE_DIT_MC=-1 \
+SGLANG_CACHE_DIT_TAYLORSEER=true \
+SGLANG_CACHE_DIT_TS_ORDER=2 \
+HCCL_BUFFSIZE=256 \
+sglang serve \
+  --model-path ~/models/MiniMax-H3/ \
+  --model-type diffusion \
+  --model-variant fl2va \
+  --dit-cpu-offload false \
+  --num-gpus 8 \
+  --tp-size 2 \
+  --sp-degree 4 \
+  --ulysses-degree 4 \
+  --port 30088 \
+  --component-residency text_encoder=layerwise-offload \
+  --attention-backend fa \
+  --warmup-steps 50 \
+  --warmup-mode server
+```
+
+</details>
+
+Set `SGLANG_CACHE_DIT_ADAPTIVE_RDT=false`, or leave it unset, to use the ordinary
+Cache-DiT threshold without the adaptive controller or its statistics hooks.
+Fn, Bn, warmup, and MC remain separately configured.
+
 ### DMD Calibrator Configuration
 
 DMD (Dynamic Mode Decomposition, Schmid 2010 — **not** Distribution Matching Distillation) is
@@ -767,6 +816,21 @@ family. Examples include:
 | Qwen-Image, Qwen-Image-Edit, Qwen-Image 2.1 | Image generation or editing, depending on the checkpoint |
 | [MiniMax-H3](/cookbook/diffusion/MiniMax/MiniMax-H3) | T2VA, FL2VA and Ref2VA. The separate MiniMax-H3-Image pipeline does not support Cache-DiT. |
 
+## Distributed Parallelism Compatibility
+
+In SGLang-native diffusion pipelines, Cache-DiT supports single-device and distributed execution across Tensor Parallelism (`--tp-size`), Sequence Parallelism (`--sp-degree` / Ulysses / Ring), CFG Parallelism (`--enable-cfg-parallel`), Data Parallelism, and hybrid combinations such as 16-device Wan2.2 inference:
+
+```bash Command
+SGLANG_CACHE_DIT_ENABLED=true sglang generate \
+  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --prompt "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage." \
+  --tp-size 2 --sp-degree 4 --enable-cfg-parallel --num-gpus 16
+```
+
+- **Per-branch TP x SP synchronization**: When TP and/or SP are enabled, Cache-DiT synchronizes residual-difference checks strictly within each CFG/DP branch's `TP x SP` slice (for example, ranks `0..7` and `8..15` independently under `--tp-size 2 --sp-degree 4 --enable-cfg-parallel`). Positive and negative CFG branches decide caching independently without cross-branch synchronization.
+- **Portable collective reduction**: Similarity synchronization uses `ReduceOp.SUM` over a packed float32 buffer, working consistently across NCCL (GPU), HCCL (Ascend NPU), and Gloo (CPU).
+- **FSDP**: Cache-DiT is incompatible with `--use-fsdp-inference` (SGLang automatically disables FSDP inference when `SGLANG_CACHE_DIT_ENABLED=true`).
+
 ## Performance Tips
 
 Compare Cache-DiT on and off with the same checkpoint, hardware, prompt,
@@ -780,7 +844,7 @@ before combining them.
 
 ## Limitations
 
-- **SGLang-native pipelines**: Distributed Cache-DiT paths exist for supported pipelines. Hybrid SP+TP configurations add communication and cache coordination overhead, so validate them on the target model and hardware before using them as production defaults.
+- **SGLang-native pipelines**: Distributed Cache-DiT supports TP, SP (Ulysses/Ring), CFG parallel, DP, and hybrid `TP x SP x CFG` configurations for both single- and dual-transformer models (such as Wan2.2). Hybrid SP+TP configurations add cache-coordination collectives within each `TP x SP` slice, so validate latency and quality on the target model and hardware before adopting them as production defaults.
 - **DiT layerwise offload**: Compatible. Skipped blocks are not streamed, and the first layer after a skip may sync-load. Still incompatible with `--use-fsdp-inference`.
 - **SCM minimum steps**: SCM presets require >= 8 inference steps (or exactly 4 or 6). Some pipelines report `steps - 1` NFEs (for example MiniMax-H3 `num_inference_steps=8` is 7 NFEs), which trips the upstream `steps_mask` assertion; use at least 9 requested steps or custom bins.
 - **Model support**: The model must be registered in Cache-DiT's
