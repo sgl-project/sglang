@@ -3864,9 +3864,16 @@ class CommonKVReceiver(BaseKVReceiver):
             and _pinfo.enable_cp_tp_group_sharing
             and _pinfo.enable_dsa_cache_layer_split
         )
+        # The cached entry carries a registration made over the version in
+        # force when it was cached, so a peer that renegotiates registers again
+        # instead of reusing one the new wire never sent.
+        version = self.wire_version
         for target_cp_rank in self.target_cp_ranks:
             key_tp_rank = target_cp_rank if cp_paired_tp else self.target_tp_rank
-            bootstrap_key = f"{self.bootstrap_addr}_{self.prefill_dp_rank}_{target_cp_rank}_{key_tp_rank}"
+            bootstrap_key = (
+                f"{self.bootstrap_addr}_{self.prefill_dp_rank}_{target_cp_rank}"
+                f"_{key_tp_rank}_{version.header_ver}.{version.transport_ver}"
+            )
 
             with self.kv_mgr.connection_lock:
                 cached_bootstrap_infos = self.kv_mgr.connection_pool.get(bootstrap_key)

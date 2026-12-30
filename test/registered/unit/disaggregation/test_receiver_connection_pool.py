@@ -131,11 +131,10 @@ def _fetching_receiver(connection_pool):
 class TestReceiverConnectionPool(CustomTestCase):
     def test_next_receiver_refetches_after_invalidation(self):
         stale = [{"rank_ip": "10.0.0.1", "rank_port": 1001}]
-        connection_pool = {"prefill:8998_0_0_0": stale}
-        stale_receiver = _receiver(
-            connection_pool,
-            {"prefill:8998_0_0_0": stale},
-        )
+        # The key carries the negotiated version; this receiver is on legacy.
+        key = "prefill:8998_0_0_0_0.0"
+        connection_pool = {key: stale}
+        stale_receiver = _receiver(connection_pool, {key: stale})
         stale_receiver.invalidate_cached_bootstrap_infos()
 
         receiver = _fetching_receiver(connection_pool)
@@ -143,10 +142,25 @@ class TestReceiverConnectionPool(CustomTestCase):
 
         self.assertEqual(receiver.fetch_count, 1)
         self.assertEqual(receiver.bootstrap_infos[0]["rank_port"], 2001)
-        self.assertIs(
-            connection_pool["prefill:8998_0_0_0"],
-            receiver._connection_pool_entries["prefill:8998_0_0_0"],
-        )
+        self.assertIs(connection_pool[key], receiver._connection_pool_entries[key])
+
+    def test_a_renegotiated_version_registers_again(self):
+        """A cached entry carries the registration made over the version in
+        force when it was cached. After a rollback renegotiates a lower one,
+        reusing it would skip a REGISTER the new wire never sent, and the next
+        transfer fails as unregistered."""
+        cached = [{"rank_ip": "10.0.0.1", "rank_port": 1001, "generation": 0}]
+        cached_under_tv2 = "prefill:8998_0_0_0_1.2"
+
+        def receiver_at(transport_ver):
+            receiver = _fetching_receiver({cached_under_tv2: cached})
+            receiver.prefill_info.header_ver = 1
+            receiver.prefill_info.transport_ver = transport_ver
+            receiver._setup_bootstrap_infos()
+            return receiver
+
+        self.assertEqual(receiver_at(2).fetch_count, 0)
+        self.assertEqual(receiver_at(1).fetch_count, 1)
 
     @patch("sglang.srt.disaggregation.common.conn.time.time", return_value=3.0)
     def test_waiting_timeout_invalidates_cached_generation(self, _mock_time):
