@@ -17,6 +17,8 @@ import numpy as np
 import torch
 from transformers import Gemma4Processor, Gemma4VideoProcessor
 
+from sglang.srt.configs.muse_glimmer_processing import MuseGlimmerVideoProcessor
+from sglang.srt.multimodal.media_io import load_video
 from sglang.srt.multimodal.processors import ernie45_vl
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.gemma4 import Gemma4SGLangProcessor
@@ -58,6 +60,16 @@ def _frames(num_frames: int, height: int, width: int) -> np.ndarray:
 
 
 class TestVideoDecoderWrapperCallers(CustomTestCase):
+    def test_muse_glimmer_predecoded_array_views(self):
+        """Reversing color channels or a single frame can leave negative strides."""
+        processor = MuseGlimmerVideoProcessor(video_compression_ratio=4)
+        frames = _frames(3, 112, 168)
+        for view in (frames[..., ::-1], frames[:1][::-1]):
+            with self.subTest(strides=view.strides):
+                result = processor.preprocess_video(load_video(view, use_gpu=False))
+                expected = processor.preprocess_video(view.copy())
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
     def test_ernie45_vl_preprocess_video(self):
         video = _InMemoryVideo(_frames(16, 28, 56), fps=8.0)
 
