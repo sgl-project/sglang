@@ -25,7 +25,6 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_disagg
-from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.sampling_mask_validation import validate_sampling_mask_request
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
@@ -214,7 +213,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         _, add_to_queue, _ = _handle_request(DisaggregationMode.PREFILL, req)
         add_to_queue.assert_called_once()
         self.assertEqual(req.sampling_params.max_new_tokens, 1)
-        self.assertFalse(req.captures_sampling)
+        self.assertFalse(req.return_sampling_logprobs)
 
     def test_decode_clamped_to_no_output_drops_its_capture(self):
         """Prefill captured a row for the budget the client asked for; the pages
@@ -234,7 +233,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             mask=True,
             bootstrap_host="127.0.0.1",
         )
-        self.assertTrue(req.captures_sampling)
+        self.assertTrue(req.return_sampling_logprobs)
         with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
             _, add_to_queue, _ = _handle_request(
                 DisaggregationMode.DECODE,
@@ -254,8 +253,8 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         add_to_queue.assert_called_once()
         self.assertIsNone(req.to_finish)
         self.assertEqual(req.sampling_params.max_new_tokens, 0)
-        self.assertFalse(returns_sampling_output(req))
-        self.assertFalse(req.captures_sampling)
+        self.assertFalse(req.return_sampling_logprobs)
+        self.assertFalse(req.return_sampling_mask)
 
     def test_aborted_append_needs_no_free_row(self):
         """The previous turn can hold the only row until another turn or close."""
@@ -324,7 +323,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     ),
                     # The default top_k is invalid together with a sampling mask.
                     sampling_params=SamplingParams(max_new_tokens=8),
-                    return_sampling_logprobs=False,
+                    return_sampling_logprobs=name == "sampling_mask",
                     return_sampling_mask=name == "sampling_mask",
                     return_logprob=False,
                     return_hidden_states=False,

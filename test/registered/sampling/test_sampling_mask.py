@@ -135,7 +135,7 @@ class TestSamplingMaskCapture(CustomTestCase):
         SchedulerBatchResultProcessor.materialize_sampling_mask_output(
             [
                 SimpleNamespace(
-                    captures_sampling=i in requested_rows,
+                    return_sampling_logprobs=i in requested_rows,
                     return_sampling_mask=i in requested_rows,
                 )
                 for i in range(len(sampled))
@@ -439,7 +439,6 @@ class SamplingMaskTestMixin:
             },
             "return_logprob": True,
             "top_logprobs_num": top_logprobs_num,
-            "return_sampling_logprobs": return_sampling_mask,
             "return_sampling_mask": return_sampling_mask,
             "stream": stream,
         }
@@ -624,7 +623,6 @@ class TestSamplingMask(SamplingMaskTestMixin, CustomTestCase):
                 "max_tokens": _MAX_NEW_TOKENS,
                 "ignore_eos": True,
                 "logprobs": True,
-                "return_sampling_logprobs": True,
                 "return_sampling_mask": True,
                 "return_meta_info": True,
                 "return_token_ids": True,
@@ -833,7 +831,7 @@ class TestSamplingMaskPacking(CustomTestCase):
         self.assertEqual(output.sampling_mask_output.token_ids.device.type, "cpu")
         SchedulerBatchResultProcessor.materialize_sampling_mask_output(
             [
-                SimpleNamespace(captures_sampling=flag, return_sampling_mask=flag)
+                SimpleNamespace(return_sampling_logprobs=flag, return_sampling_mask=flag)
                 for flag in (True, False, True)
             ],
             output,
@@ -876,7 +874,7 @@ class TestSamplingMaskPacking(CustomTestCase):
         )
         SchedulerBatchResultProcessor.materialize_sampling_mask_output(
             [
-                SimpleNamespace(captures_sampling=True, return_sampling_mask=x)
+                SimpleNamespace(return_sampling_logprobs=True, return_sampling_mask=x)
                 for x in (True, False)
             ],
             output,
@@ -1009,10 +1007,7 @@ class TestDistributedSamplingMask(CustomTestCase):
                     mask_rows = meta["output_sampling_mask_logprobs"]
                     self.assertEqual(len(token_ids), 4)
                     self.assertEqual(len(mask_rows), 4)
-                    if return_logprob:
-                        self.assertEqual(len(meta["output_token_sampling_logprobs"]), 4)
-                    else:
-                        self.assertNotIn("output_token_sampling_logprobs", meta)
+                    self.assertEqual(len(meta["output_token_sampling_logprobs"]), 4)
                     for token_id, mask_row in zip(token_ids, mask_rows, strict=True):
                         mask = [mask_token_id for _, mask_token_id in mask_row]
                         step_logprobs = [logprob for logprob, _ in mask_row]
@@ -1046,7 +1041,6 @@ class TestDistributedSamplingMask(CustomTestCase):
                 "ignore_eos": True,
             },
             "return_sampling_mask": return_sampling_mask,
-            "return_sampling_logprobs": return_sampling_mask and return_logprob,
             "return_logprob": return_logprob,
         }
         response = requests.post(

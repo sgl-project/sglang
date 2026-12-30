@@ -336,8 +336,9 @@ class GenerateReqInput:
     # return_logprob, whose logprobs are taken before those filters.
     return_sampling_logprobs: Optional[Union[List[bool], bool]] = None
     # Whether to return each output token's sampling support with its logprobs
-    # under that distribution. Omitted when top-k (greedy included), top-p and min-p
-    # filter nothing, as every token is then a candidate.
+    # under that distribution. Also sets return_sampling_logprobs. The support is
+    # omitted when top-k (greedy included), top-p and min-p filter nothing, as
+    # every token is then a candidate.
     return_sampling_mask: Optional[Union[List[bool], bool]] = None
     # Removed: any value but None is rejected.
     sampling_logprobs_mode: Optional[Any] = None
@@ -743,6 +744,8 @@ class GenerateReqInput:
                 raise ValueError(
                     f"{field_name} should be a boolean for a single request."
                 )
+        if self.return_sampling_mask:
+            self.return_sampling_logprobs = True
         if self.return_sampling_logprobs:
             self.return_logprob = True
         for field_name in ("extra_key", "cache_salt"):
@@ -1029,18 +1032,24 @@ class GenerateReqInput:
         self.top_logprobs_num = normalize_param(
             self.top_logprobs_num, 0, "top_logprobs_num"
         )
-        self.return_sampling_logprobs = normalize_param(
-            self.return_sampling_logprobs, False, "return_sampling_logprobs"
+        self.return_sampling_mask = normalize_param(
+            self.return_sampling_mask, False, "return_sampling_mask"
         )
+        self.return_sampling_logprobs = [
+            bool(logprobs or mask)
+            for logprobs, mask in zip(
+                normalize_param(
+                    self.return_sampling_logprobs, False, "return_sampling_logprobs"
+                ),
+                self.return_sampling_mask,
+            )
+        ]
         self.return_logprob = [
             bool(logprob or sampling_logprob)
             for logprob, sampling_logprob in zip(
                 self.return_logprob, self.return_sampling_logprobs
             )
         ]
-        self.return_sampling_mask = normalize_param(
-            self.return_sampling_mask, False, "return_sampling_mask"
-        )
 
         # Handle token_ids_logprob specially due to its nested structure
         if not self.token_ids_logprob:  # covers both None and []

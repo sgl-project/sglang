@@ -592,7 +592,7 @@ class SchedulerBatchResultProcessor:
                 if (
                     should_commit_output
                     and discard_finish_reason is None
-                    and req.captures_sampling
+                    and req.return_sampling_logprobs
                 ):
                     assert logits_output is not None
                     statuses = logits_output.next_token_sampling_mask_status
@@ -717,7 +717,7 @@ class SchedulerBatchResultProcessor:
                     if discard_finish_reason is not None:
                         continue
 
-                    if req.captures_sampling:
+                    if req.return_sampling_logprobs:
                         self.add_sampling_mask_return_values(i, req, logits_output)
 
                     if req.grammar is not None:
@@ -1311,7 +1311,7 @@ class SchedulerBatchResultProcessor:
             or req.custom_logit_processor is not None
             or req.return_logprob
             or req.return_hidden_states
-            or req.captures_sampling
+            or req.return_sampling_logprobs
             or req.return_routed_experts
             for req in batch.reqs
         )
@@ -1542,7 +1542,7 @@ class SchedulerBatchResultProcessor:
 
             req.time_stats.set_last_decode_finish_time()
             sampling_mask_finish_reason = None
-            if req.captures_sampling:
+            if req.return_sampling_logprobs:
                 statuses = logits_output.next_token_sampling_mask_status
                 status = None if statuses is None else statuses[i]
                 sampling_mask_finish_reason = self.get_sampling_mask_finish_reason(
@@ -1592,7 +1592,7 @@ class SchedulerBatchResultProcessor:
                     logits_output=logits_output,
                 )
 
-            if req.captures_sampling:
+            if req.return_sampling_logprobs:
                 self.add_sampling_mask_return_values(
                     i, req, logits_output, accept_len=new_accept_len
                 )
@@ -1793,7 +1793,7 @@ class SchedulerBatchResultProcessor:
             return
 
         sampling_output = output.sampling_mask_output
-        batch_indices = [i for i, req in enumerate(reqs) if req.captures_sampling]
+        batch_indices = [i for i, req in enumerate(reqs) if req.return_sampling_logprobs]
         lengths = sampling_output.lengths.tolist()
         statuses = sampling_output.statuses.tolist()
         assert len(batch_indices) == len(lengths)
@@ -2025,7 +2025,7 @@ class SchedulerBatchResultProcessor:
                 token_ids_logprobs_val=[[]],
                 token_ids_logprobs_idx=[[]],
             )
-        if req.captures_sampling:
+        if req.return_sampling_logprobs:
             req.sampling_mask_rows.append(
                 sampling_logprob, sampling_mask_idx, sampling_mask_logprobs
             )

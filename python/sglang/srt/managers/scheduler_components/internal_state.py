@@ -333,7 +333,7 @@ class SchedulerInternalStateController:
 
     def _has_active_sampling_output_request(self) -> bool:
         return any(
-            req.captures_sampling and not req.finished()
+            req.return_sampling_logprobs and not req.finished()
             for reqs in self.scheduler.request_lists().values()
             for req in reqs
         )

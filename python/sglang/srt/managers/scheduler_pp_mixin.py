@@ -601,7 +601,7 @@ class SchedulerPPMixin:
             and not batch.return_logprob
             and not any(
                 req.grammar is not None
-                or req.captures_sampling
+                or req.return_sampling_logprobs
                 or not req.disagg_pp_local_result
                 # No decode reads the aux: the first stage may stream this token as
                 # the whole response, and the fake sender takes no ``send_aux``.

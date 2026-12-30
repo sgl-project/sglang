@@ -2762,9 +2762,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if (
             not is_fake
             and not decode_req.is_rebootstrap
-            and decode_req.req.captures_sampling
+            and decode_req.req.return_sampling_logprobs
             and output_token_sampling_mask_len[0]
-            < (1 if decode_req.req.return_sampling_mask else 0)
+            < int(decode_req.req.return_sampling_mask)
         ):
             error_msg = (
                 "Prefill returned no sampling logprob or mask for a request that returns "
@@ -2819,7 +2819,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 top_logprobs_val = output_top_logprobs_val[:top_logprobs_num].tolist()
                 top_logprobs_idx = output_top_logprobs_idx[:top_logprobs_num].tolist()
             sampling_logprob = sampling_mask_idx = sampling_mask_logprobs = None
-            if req.captures_sampling:
+            if req.return_sampling_logprobs:
                 assert output_token_sampling_mask_idx is not None, (
                     "sampling mask buffer disabled on decode side"
                 )

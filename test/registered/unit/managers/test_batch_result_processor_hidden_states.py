@@ -160,7 +160,7 @@ class TestSamplingMaskMaterialization(CustomTestCase):
         )
         SchedulerBatchResultProcessor.materialize_sampling_mask_output(
             reqs=[
-                SimpleNamespace(captures_sampling=True, return_sampling_mask=x)
+                SimpleNamespace(return_sampling_logprobs=True, return_sampling_mask=x)
                 for x in (False, True)
             ],
             output=output,
@@ -189,7 +189,7 @@ class _PrefillReq(FakeReq):
         self.output_ids = []
         self.time_stats = Mock()
         self.return_logprob = False
-        self.captures_sampling = False
+        self.return_sampling_logprobs = False
         self.grammar = None
         self.require_reasoning = False
         self.customized_info = None
@@ -215,7 +215,7 @@ class _DecodeReq(FakeReq):
         self.finished_reason = None
         self.is_retracted = False
         self.return_logprob = False
-        self.captures_sampling = False
+        self.return_sampling_logprobs = False
         self.grammar = None
         self.beam_group = None
         self.time_stats = Mock()
@@ -423,7 +423,7 @@ class TestSamplingMaskStatusErrors(CustomTestCase):
         req = _DecodeReq()
         req.rid = "decode-abort"
         req.output_ids = [7]
-        req.captures_sampling = True
+        req.return_sampling_logprobs = True
         req.multimodal_inputs = None
         req.update_finish_state = Mock()
         batch = _decode_batch(req)

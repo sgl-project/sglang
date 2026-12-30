@@ -1177,7 +1177,7 @@ class MetadataBuffers:
             # Decode reads -1 as "prefill captured no row" and 0 as a row without a
             # mask; the slot may hold an old row.
             self.output_token_sampling_mask_len[req.metadata_buffer_index][0] = -1
-        if req.captures_sampling:
+        if req.return_sampling_logprobs:
             # Prefill streams a request only once its KV transfer ends or it aborts,
             # so the first token's row is the only one queued here.
             chunk = req.sampling_mask_rows.view()

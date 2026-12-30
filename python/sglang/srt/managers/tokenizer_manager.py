@@ -263,10 +263,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
     supports_sampling_mask,
 )
-from sglang.srt.sampling.sampling_mask import (
-    SamplingMaskChunk,
-    returns_sampling_output,
-)
+from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import (
     SamplingParams,
     validate_custom_params,
@@ -425,15 +422,6 @@ class ReqState:
     # delta directly without rebuilding the full output prefix.
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
-
-    # Whether responses carry the sampling fields; read for every streamed row, so
-    # it is decided once.
-    emits_sampling_output: bool = dataclasses.field(init=False, default=False)
-
-    def __post_init__(self):
-        self.emits_sampling_output = isinstance(
-            self.obj, GenerateReqInput
-        ) and returns_sampling_output(self.obj)
 
     def append_text(self, chunk: str):
         if chunk:
@@ -639,10 +627,7 @@ def _add_sampling_output_to_meta_info(
 ):
     obj = state.obj
     if chunk is not None:
-        if obj.return_sampling_logprobs:
-            state.output_token_sampling_logprobs.extend(
-                chunk.selected_logprobs.tolist()
-            )
+        state.output_token_sampling_logprobs.extend(chunk.selected_logprobs.tolist())
         if obj.return_flat_raw_sampling_mask:
             state.output_token_sampling_mask_chunks.append(chunk)
         elif obj.return_sampling_mask:
@@ -651,11 +636,7 @@ def _add_sampling_output_to_meta_info(
                 list(zip(logprobs, token_ids))
                 for token_ids, logprobs in zip(*chunk.support_rows())
             )
-
-    if obj.return_sampling_logprobs:
-        meta_info["output_token_sampling_logprobs"] = (
-            state.output_token_sampling_logprobs
-        )
+    meta_info["output_token_sampling_logprobs"] = state.output_token_sampling_logprobs
     if obj.return_flat_raw_sampling_mask:
         # Built once on the finished response; streaming is rejected.
         if finished:
@@ -4879,7 +4860,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     i,
                     finished=recv_obj.finished_reasons[i] is not None,
                 )
-            if state.emits_sampling_output:
+            if (
+                isinstance(state.obj, GenerateReqInput)
+                and state.obj.return_sampling_logprobs
+            ):
                 output_sampling_mask = recv_obj.output_token_sampling_mask
                 _add_sampling_output_to_meta_info(
                     meta_info,
@@ -6011,7 +5995,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and not get_serving().skip_tokenizer_init,
                 finished=True,
             )
-        if state.emits_sampling_output:
+        if is_generate and state.obj.return_sampling_logprobs:
             _add_sampling_output_to_meta_info(meta_info, state, None, finished=True)
 
         output_ids = state.output_ids

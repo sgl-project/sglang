@@ -56,6 +56,7 @@ def _req(rid, max_new_tokens=8, *, mask=False):
         "",
         array("q", range(100, 100 + PROMPT)),
         params,
+        return_sampling_logprobs=mask,
         return_sampling_mask=mask,
     )
     req.kv.req_pool_idx = 0
@@ -396,7 +397,7 @@ def _checkpoints_after_releases(*, lease):
     cache.components[ComponentType.MAMBA].checkpoints_level = 3
     reqs = [_running_req(cache, 100 * (i + 1)) for i in range(4)]
     for req in reqs[:2]:
-        req.captures_sampling = True
+        req.return_sampling_logprobs = True
     slots = allocator.state_slots
     pages = []
     while (taken := allocator.alloc(4)) is not None:

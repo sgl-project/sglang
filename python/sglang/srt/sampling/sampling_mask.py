@@ -9,10 +9,6 @@ import msgspec
 import numpy as np
 
 
-def returns_sampling_output(request) -> bool:
-    return bool(request.return_sampling_logprobs) or bool(request.return_sampling_mask)
-
-
 class SamplingMaskChunk(
     msgspec.Struct, frozen=True, kw_only=True, array_like=True, gc=False
 ):
