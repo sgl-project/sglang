@@ -4765,11 +4765,13 @@ def build_kv_cache_configurator(
             model_runner.model,
             model_type=model_runner.model_config.hf_text_config.model_type,
             eager_prefill=(
-                model_runner.server_args.disable_prefill_cuda_graph
-                and model_runner.spec_algorithm.is_none()
-                and not model_runner.server_args.enable_two_batch_overlap
+                get_exec().graph.cuda_graph_config.prefill.backend == Backend.DISABLED
+                and not get_exec().overlap.enable_two_batch_overlap
                 and not get_exec().moe.is_ep_offset_joiner
             ),
+            spec_algorithm=model_runner.spec_algorithm,
+            draft_parallel_layout=draft_parallel_layout,
+            draft_runners=draft_runners,
         )
 
     own_state = megakernel_state(model_runner.model)

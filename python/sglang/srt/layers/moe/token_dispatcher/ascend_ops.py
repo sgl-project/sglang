@@ -260,12 +260,15 @@ class AscendOpsDispatcher(BaseDispatcher):
             if capacity
         )
 
-    def use_rank_local_prefill_capacity(self, width: int) -> None:
-        # The boundary pads to attention TP before splitting; compact rows may
-        # be uneven or empty, but cannot exceed the padded slice.
-        self._fused_prefill_capacity = (
-            self._fused_full_prefill_capacity + width - 1
-        ) // width
+    def use_rank_local_prefill_capacity(
+        self, width: int, *, alignment: int = 1, unsplit: int = 0
+    ) -> None:
+        from sglang.srt.utils.common import ceil_align, ceil_div
+
+        # Interleave pads after splitting. Unsplit batches bypass CP padding.
+        full = self._fused_full_prefill_capacity
+        local = ceil_align(ceil_div(full, width), alignment)
+        self._fused_prefill_capacity = max(local, unsplit)
         self._update_fused_buffer_capacity()
 
     def set_quant_config(self, quant_config: dict) -> None:

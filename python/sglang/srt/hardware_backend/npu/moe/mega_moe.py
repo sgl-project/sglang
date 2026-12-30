@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import weakref
 from functools import lru_cache
+from itertools import chain
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -106,7 +107,13 @@ def destroy_mega_moe_buffers() -> None:
 
 
 def configure_arch35_prefill_capacity(
-    model, *, model_type: str, eager_prefill: bool
+    model,
+    *,
+    model_type: str,
+    eager_prefill: bool,
+    spec_algorithm=None,
+    draft_parallel_layout=None,
+    draft_runners=(),
 ) -> None:
     """Use the MoE input bound only if every fused FFN in the EP group proves it."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -117,8 +124,7 @@ def configure_arch35_prefill_capacity(
     from sglang.srt.runtime_context import get_schedule
 
     if not (
-        model_type == "glm_moe_dsa"
-        and eager_prefill
+        eager_prefill
         and get_moe_a2a_backend().is_ascend_ops()
         and get_moe_ascend_ops_config().prefill == "fused_op"
         and is_npu_arch35()
@@ -126,53 +132,125 @@ def configure_arch35_prefill_capacity(
         return
 
     parallel = get_parallel()
-    width = parallel.attn_tp_size
     schedule = get_schedule()
-    if not (
-        width > 1
-        and parallel.dcp_size == width == parallel.moe_ep_size
-        and parallel.attn_cp_size == 1
-        and not parallel.attn_dp_enabled
-        and parallel.moe_tp_size == 1
-        and parallel.moe_ep_group.ranks == parallel.attn_tp_group.ranks
-        and schedule.chunked_prefill_size
-        and schedule.chunked_prefill_size > 0
-        and not schedule.enable_mixed_chunk
+    if (
+        parallel.attn_dp_enabled
+        or parallel.moe_tp_size != 1
+        or not schedule.chunked_prefill_size
+        or schedule.chunked_prefill_size <= 0
+        or schedule.enable_mixed_chunk
     ):
         return
 
+    models = [model]
+    cp_alignment = None
+    unsplit = 0
+    speculative = spec_algorithm is not None and not spec_algorithm.is_none()
+    if parallel.attn_cp_size > 1:
+        from sglang.srt.layers.cp.base import is_interleave
+        from sglang.srt.layers.cp.padding import get_cp_padding_align_size
+        from sglang.srt.layers.layer_boundary.layout import (
+            CpTransportPolicy,
+            resolve_cp_transport_policy,
+        )
+
+        width = parallel.attn_cp_size
+        if not (
+            parallel.enable_prefill_cp
+            and is_interleave()
+            and parallel.attn_tp_size == parallel.pp_size == 1
+            and width == parallel.moe_ep_size
+            and parallel.moe_ep_group.ranks == parallel.attn_cp_group.ranks
+            and resolve_cp_transport_policy() is CpTransportPolicy.ATTN_CP_EQUAL
+        ):
+            return
+        cp_alignment = get_cp_padding_align_size()
+        # Interleave skips short extends. Verify can select prefill dispatch
+        # without splitting its rows, and a native draft shares the EP buffer.
+        unsplit = width - 1
+        if speculative:
+            from sglang.srt.runtime_context import max_speculative_num_draft_tokens
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            tokens = max_speculative_num_draft_tokens()
+            if (
+                spec_algorithm != SpeculativeAlgorithm.EAGLE
+                or not draft_runners
+                or draft_parallel_layout is None
+                or draft_parallel_layout.disable_cp
+                or draft_parallel_layout.local_dp
+                or not tokens
+                or not schedule.max_running_requests
+            ):
+                return
+            models.extend(r.model for r in draft_runners)
+            unsplit = max(unsplit, schedule.max_running_requests * tokens)
+        if parallel.enable_cp_tp_group_sharing and any(
+            getattr(m, "prepare_cp_inputs", None) is None for m in models
+        ):
+            return
+    else:
+        width = parallel.attn_tp_size
+        if not (
+            model_type == "glm_moe_dsa"
+            and not speculative
+            and width > 1
+            and parallel.dcp_size == width == parallel.moe_ep_size
+            and parallel.moe_ep_group.ranks == parallel.attn_tp_group.ranks
+        ):
+            return
+
+    _configure_sharded_capacity(models, width, cp_alignment, unsplit)
+
+
+def _configure_sharded_capacity(models, width, cp_alignment, unsplit):
+    from sglang.srt.layers.layer_boundary.contracts import BatchVariant
     from sglang.srt.layers.layer_boundary.layout import TokenAxis
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 
-    group = parallel.moe_ep_group.device_group
+    group = get_parallel().moe_ep_group.device_group
     if group in get_resources().buffers.get(_BUFFER_NAME, {}):
         return
     dispatchers = set()
     sliced_dispatchers = set()
-    for layer in model.modules():
+    for layer in chain.from_iterable(m.modules() for m in models):
         dispatcher = getattr(layer, "dispatcher", None)
-        if isinstance(dispatcher, AscendOpsDispatcher) and dispatcher.ep_group is group:
+        if (
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.ep_group is group
+            and dispatcher.moe_ascend_ops_config.uses_fused_op
+        ):
             dispatchers.add(dispatcher)
         boundary = getattr(layer, "ffn_boundary", None)
         if boundary is None:
             continue
         experts = getattr(getattr(layer, "mlp", None), "experts", None)
         dispatcher = getattr(experts, "dispatcher", None)
-        if (
+        if not (
             isinstance(dispatcher, AscendOpsDispatcher)
             and dispatcher.moe_ascend_ops_config.prefill == "fused_op"
-            and boundary.plan.paths
-            and all(
-                TokenAxis.ATTN_TP in path.entry.input_rows.sharded
-                for path in boundary.plan.paths.values()
-            )
+        ):
+            continue
+        paths = boundary.plan.paths
+        if cp_alignment is not None:
+            # The ordinary path is covered by unsplit. Other variants could
+            # supersede CP and feed a full chunk to the FFN.
+            if paths.keys() - {BatchVariant.ORDINARY, BatchVariant.CONTEXT_PARALLEL}:
+                return
+            path = paths.get(BatchVariant.CONTEXT_PARALLEL)
+            if path and TokenAxis.ATTN_CP in path.entry.input_rows.sharded:
+                sliced_dispatchers.add(dispatcher)
+        elif paths and all(
+            TokenAxis.ATTN_TP in path.entry.input_rows.sharded
+            for path in paths.values()
         ):
             sliced_dispatchers.add(dispatcher)
 
-    # The normal boundary and #56741's local projection both feed these slices.
     if dispatchers and dispatchers <= sliced_dispatchers:
         for dispatcher in dispatchers:
-            dispatcher.use_rank_local_prefill_capacity(width)
+            dispatcher.use_rank_local_prefill_capacity(
+                width, alignment=cp_alignment or 1, unsplit=unsplit
+            )
 
 
 def prepare_arch35_workspace(model, device) -> None:
