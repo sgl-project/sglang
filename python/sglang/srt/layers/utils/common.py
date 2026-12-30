@@ -57,13 +57,21 @@ def strict_contiguous(x: torch.Tensor) -> torch.Tensor:
 
 
 def copy_or_rebind_param(
-    module: torch.nn.Module, name: str, new_value: torch.Tensor
+    module: torch.nn.Module,
+    name: str,
+    new_value: torch.Tensor,
+    *,
+    match_stride: bool = False,
 ) -> None:
     """Keep parameter identities stable for CUDA graph reuse and hot reload."""
     new_value = new_value.detach()
     param = getattr(module, name, None)
     if isinstance(param, Parameter):
-        if param.data.shape == new_value.shape and param.data.dtype == new_value.dtype:
+        if (
+            param.shape == new_value.shape
+            and param.dtype == new_value.dtype
+            and (not match_stride or param.stride() == new_value.stride())
+        ):
             param.data.copy_(new_value)
         else:
             param.data = new_value

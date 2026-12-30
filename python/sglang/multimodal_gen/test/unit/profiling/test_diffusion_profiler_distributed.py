@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import torch
 import torch.distributed as dist
 
-from sglang.multimodal_gen.runtime.utils import profiler as profiler_module
+from sglang.multimodal_gen.runtime.observability import profiler as profiler_module
 from sglang.srt.observability import profile_analysis_npu
 
 
