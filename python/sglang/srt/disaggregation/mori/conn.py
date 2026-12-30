@@ -14,7 +14,12 @@ import numpy as np
 import numpy.typing as npt
 import zmq
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KV_CANARY_STATE_TYPES,
+    KVArgs,
+    KVPoll,
+    StateType,
+)
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
@@ -68,11 +73,12 @@ from sglang.srt.disaggregation.mori.wire.legacy import (
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.srt.disaggregation.utils import (
-    align_window_tails,
+    align_state_indices,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
+    should_send_replicated_state,
 )
 from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
@@ -80,6 +86,21 @@ from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
+
+# State types handled by _send_swa_dsa_state. Mamba has its own sender.
+_SWA_DSA_STATE_TYPES = frozenset(
+    {
+        StateType.SWA,
+        StateType.DSA,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.SWA_RING,
+        StateType.DSV4_REQUEST_STATE,
+        StateType.MINIMAX_INDEX_K,
+        StateType.MINIMAX_DENSE_KV,
+        *KV_CANARY_STATE_TYPES,
+    }
+)
 
 
 def _normalize_state_indices_per_component(
@@ -1436,7 +1457,7 @@ class MoriKVManager(CommonKVManager):
                 f"remote={len(peer_info.dst_state_mem_descs)})"
             )
 
-        src_state_indices = align_window_tails(
+        src_state_indices = align_state_indices(
             self.kv_args, src_state_indices, dst_state_indices
         )
         src_state_item_lens = self.kv_args.state_item_lens
@@ -1479,7 +1500,7 @@ class MoriKVManager(CommonKVManager):
                 else []
             )
 
-            if st == "mamba":
+            if st == StateType.MAMBA:
                 if peer_info.decode_tp_size != self.state_tp_size and 0 in src_dims:
                     raise RuntimeError(
                         "Replicated Mamba PD state transfer currently requires "
@@ -1502,16 +1523,19 @@ class MoriKVManager(CommonKVManager):
                         dst_layer_ids,
                     )
                 )
-            elif st in (
-                "swa",
-                "dsa",
-                "qsa_pending",
-                "qsa_compressed",
-                "swa_ring",
-                "c128_state",
-                "minimax_index_k",
-                "minimax_dense_kv",
-            ):
+            elif st in _SWA_DSA_STATE_TYPES:
+                if (
+                    st in KV_CANARY_STATE_TYPES
+                    and self.attn_tp_size != peer_info.decode_tp_size
+                    and not should_send_replicated_state(
+                        src_attn_tp_size=self.attn_tp_size,
+                        dst_attn_tp_size=peer_info.decode_tp_size,
+                        local_tp_rank_in_group=(
+                            self.kv_args.engine_rank % self.attn_tp_size
+                        ),
+                    )
+                ):
+                    continue
                 statuses.extend(
                     self._send_swa_dsa_state(
                         peer_info,

@@ -11,6 +11,7 @@ entries each static pool family registers. All of it goes when those pools do.
 
 from __future__ import annotations
 
+import enum
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -157,6 +158,7 @@ class StaticKVStorage:
         self._num_hidden_layers = num_hidden_layers
         self._owner_region: Optional[Region] = None
         self._state_entries: Optional[_StaticStateEntries] = None
+        self._label_entries: Tuple[LabelStateEntry, ...] = ()
         # A window pool's kept tail, by the window pool's name, bound once at
         # startup (`bind_window_retention`).
         self._window_retention: Optional[Dict[str, int]] = None
@@ -189,6 +191,16 @@ class StaticKVStorage:
             self._num_hidden_layers = num_hidden_layers
             self._state_entries = None
 
+    def bind_label_entries(self, entries: Tuple[LabelStateEntry, ...]) -> None:
+        """Label rows a PD peer registers after the pools' own state entries:
+        the KV canary's, one entry per band."""
+        if entries != self._label_entries:
+            self._label_entries = entries
+            self._state_entries = None
+
+    def label_entries(self) -> Tuple[LabelStateEntry, ...]:
+        return self._label_entries
+
     def adopt_bindings(self, other: StaticKVStorage) -> None:
         """Keep what ``other``, the same pools' storage over another request
         table, was told at startup."""
@@ -199,6 +211,7 @@ class StaticKVStorage:
         self.bind_transfer_draft(
             other._draft_token_to_kv_pool, other._num_hidden_layers
         )
+        self.bind_label_entries(other._label_entries)
 
     def resume_units(
         self,
@@ -859,8 +872,23 @@ class StaticKVStorage:
         return ()
 
     def entry_wire_key(self, entry: WireEntry) -> Optional[str]:
-        """See `KVStorage.entry_wire_key`: none for a static pool's entries."""
-        return None
+        """See `KVStorage.entry_wire_key`: none for a static pool's own
+        entries; a label entry's names the label format, so peers with
+        another format refuse to pair."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.wire_key if label is not None else None
+
+    def entry_page_scope(self, entry: WireEntry) -> Optional[LabelPageScope]:
+        """See `KVStorage.entry_page_scope`: local page-selection rule for a
+        registered label entry, or None to dispatch by state type."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.page_scope if label is not None else None
+
+    def entry_page_sub_pool(self, entry: WireEntry) -> Optional[str]:
+        """See `KVStorage.entry_page_sub_pool`: window sub-pool name for a
+        window-scoped label entry, or None."""
+        label = self._states().labels.get(entry.sub_pool)
+        return label.window_sub_pool if label is not None else None
 
     def sub_pool_names(self) -> Tuple[str, ...]:
         return (self.owner,)
@@ -946,8 +974,29 @@ class StaticKVStorage:
                 draft_token_to_kv_pool=self._draft_token_to_kv_pool,
                 total_kv_layers=self._num_hidden_layers,
                 state_pool=None if state is None else state.pool,
+                label_entries=self._label_entries,
             )
         return self._state_entries
+
+
+class LabelPageScope(str, enum.Enum):
+    """Which logical KV pages a label entry's rows follow on PD transfer."""
+
+    SUFFIX = "suffix"
+    WINDOW = "window"
+
+
+class LabelStateEntry(msgspec.Struct, frozen=True, kw_only=True):
+    """One band's label rows, registered as a PD state entry."""
+
+    state_type: Any  # disaggregation.base.conn.StateType
+    region: Region
+    # The label format and fingerprint recipe the rows are written in.
+    wire_key: str
+    # Which logical KV pages these label rows follow on PD transfer.
+    page_scope: LabelPageScope = LabelPageScope.SUFFIX
+    # Optional window sub-pool identity for window-scoped entries.
+    window_sub_pool: Optional[str] = None
 
 
 class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
@@ -956,6 +1005,7 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
     # A state entry's view, for the entries that have one, read when asked.
     views: Dict[str, Callable[[], Any]]
     wire_entries: Tuple[WireEntry, ...]
+    labels: Dict[str, LabelStateEntry]
 
 
 def _static_owner_region(token_to_kv_pool) -> Region:
@@ -1035,10 +1085,11 @@ def _static_state_entries(
     draft_token_to_kv_pool,
     total_kv_layers: Optional[int],
     state_pool,
+    label_entries: Tuple[LabelStateEntry, ...] = (),
 ) -> _StaticStateEntries:
     """A static pool's state entries in the order PD peers register them; a
     draft's state rides in the target's entries where the pool family shares
-    them."""
+    them. Label entries come last."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.disaggregation.utils import remap_draft_layer_ids
     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
@@ -1516,6 +1567,10 @@ def _static_state_entries(
             layer_ids=owner_view.model_layer_ids,
         )
 
+    first_label = len(entries)
+    labels = {}
+    entries.extend((label.state_type, label.region, None) for label in label_entries)
+
     regions = {}
     views = {}
     wire_entries = []
@@ -1524,12 +1579,15 @@ def _static_state_entries(
         regions[key] = region
         if view is not None:
             views[key] = view
+        if i >= first_label:
+            labels[key] = label_entries[i - first_label]
         wire_entries.append(WireEntry(sub_pool=key, part="", state_type=state_type))
     return _StaticStateEntries(
         owner_view=owner_view,
         regions=regions,
         views=views,
         wire_entries=tuple(wire_entries),
+        labels=labels,
     )
 
 
