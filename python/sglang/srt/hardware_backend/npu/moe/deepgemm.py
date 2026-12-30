@@ -15,6 +15,7 @@ import torch.distributed as dist
 
 from sglang.srt.hardware_backend.npu.moe.mega_moe import _BUFFER_NAME
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.moe.mega_moe import MegaMoeInput, mega_moe_input_in_buffer
 from sglang.srt.layers.moe.utils import is_sbo_enabled, is_tbo_enabled
 from sglang.srt.runtime_context import get_buffer, get_exec, get_parallel
 
@@ -130,15 +131,9 @@ def _mxfp8_pair(linear: torch.nn.Module) -> _WeightPair:
     return weight.T.contiguous(), paired_scales.squeeze(-1)
 
 
-def _stage_tile(buffer, hidden_states, topk_ids, topk_weights) -> None:
-    """Write one tile's MXFP8 activations and routing decisions to the EP buffer."""
+def _stage_activations(buffer, hidden_states, quantize) -> None:
     num_rows = hidden_states.shape[0]
-    if num_rows == 0:
-        # MegaMoE reads the local token count from the output shape. An idle
-        # rank still runs the collective, but has no local inputs to stage.
-        return
-
-    quantized_states, scales = torch.ops.npu.npu_dynamic_mx_quant(
+    quantized_states, scales = quantize(
         hidden_states.contiguous(),
         axis=1,
         round_mode="rint",
@@ -151,6 +146,17 @@ def _stage_tile(buffer, hidden_states, topk_ids, topk_weights) -> None:
     scale_buffer = buffer.x_sf[:num_rows]
     paired_scales = scales.contiguous().view(scale_buffer.dtype)
     scale_buffer.copy_(paired_scales.view_as(scale_buffer))
+
+
+def _stage_tile(buffer, hidden_states, topk_ids, topk_weights, quantize) -> None:
+    """Stage only the inputs that MegaMHC and MegaGate did not write directly."""
+    num_rows = hidden_states.shape[0]
+    if num_rows == 0:
+        # An idle rank still joins the collective, with no local inputs.
+        return
+
+    if not mega_moe_input_in_buffer(hidden_states, buffer, num_rows):
+        _stage_activations(buffer, hidden_states, quantize)
 
     # MegaGate can write IDs and weights directly into these workspace slices.
     if topk_ids.data_ptr() != buffer.topk_idx.data_ptr():
@@ -168,6 +174,7 @@ class DeepGemmMegaMoE:
         parallel = get_parallel()
         _validate_runtime_config(config, parallel)
         self.ops = inference
+        self._quantize = torch.ops.npu.npu_dynamic_mx_quant
         self.group = parallel.tp_group.device_group
         self.swiglu_limit = config.swiglu_limit
         self.capacity = capacity
@@ -221,12 +228,36 @@ class DeepGemmMegaMoE:
     def buffer_key(self, is_draft: bool):
         return self.group, "deepgemm", is_draft, self.low_latency
 
-    def route_slots(self, is_draft: bool, rows: int):
-        """Borrow registered slots. Only a collective call can allocate the buffer."""
+    def bind_mhc_input(self):
+        """Use the same MXFP8 scale rule whether or not a batch fits in one tile."""
+        # MegaMHC uses ceil(log2(max(amax, 1e-4) / 448)) per block.
+        self._quantize = partial(
+            torch.ops.npu.npu_dynamic_mx_quant, scale_alg=1, max_low_bound=1e-4
+        )
+        return self.mhc_input
+
+    def mhc_input(self, x: torch.Tensor) -> MegaMoeInput | None:
+        """Borrow activation slots for the target model's next single-tile MoE."""
+        rows = x.shape[0]
+        if rows > self.capacity:
+            return None
+        buffer = self._registered_buffer(is_draft=False)
+        if buffer is None:
+            return None
+        # On Ascend the shared and routed experts read the same MXFP8 scales.
+        return MegaMoeInput(buffer, rows, buffer.x[:rows], buffer.x_sf[:rows], None, 0)
+
+    def _registered_buffer(self, is_draft: bool):
+        """Borrow existing slots. Only a collective call can allocate the buffer."""
         entry = get_buffer(_BUFFER_NAME, dict).get(self.buffer_key(is_draft))
         if entry is None or entry[0] != self.geometry:
             return None
-        _, buffer = entry
+        return entry[1]
+
+    def route_slots(self, is_draft: bool, rows: int):
+        buffer = self._registered_buffer(is_draft)
+        if buffer is None:
+            return None
         return buffer.topk_idx[:rows], buffer.topk_weights[:rows]
 
     def pack_shared_weights(self) -> None:
@@ -274,7 +305,7 @@ class DeepGemmMegaMoE:
         return _run_prefill_tiles(x, state, max_rows, self.group, run_tile)
 
     def _run_tile(self, buffer, x, ids, weights, out):
-        _stage_tile(buffer, x, ids, weights)
+        _stage_tile(buffer, x, ids, weights, self._quantize)
         gate_up, down = self.routed
         shared_gate_up, shared_down = self.shared
         self._mega_moe(
@@ -303,7 +334,10 @@ def _run_prefill_tiles(x, state, max_rows, device_group, run_tile):
     capacity = state.buffer_capacity
     for start in range(0, max_rows, capacity):
         tile = slice(start, start + capacity)
-        run_tile(x[tile], state.topk_ids[tile], state.topk_weights[tile], output[tile])
+        # A longer peer can force tiling even if all local rows fit. A slice
+        # would lose the tag that identifies MegaMHC's prequantized input.
+        local = x if start == 0 and x.shape[0] <= capacity else x[tile]
+        run_tile(local, state.topk_ids[tile], state.topk_weights[tile], output[tile])
         # Finish local reads, then rendezvous on the same HCCL group as the
         # workspace. Even ranks with no rows must wait before reusing it.
         stream.synchronize()

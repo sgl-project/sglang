@@ -491,7 +491,7 @@ class MegaMoeInput(NamedTuple):
     num_tokens: int
     x: torch.Tensor
     routed_sf: torch.Tensor
-    shared_sf: torch.Tensor
+    shared_sf: Optional[torch.Tensor]
     shared_block_m: int
 
     def views(self):
@@ -501,7 +501,7 @@ class MegaMoeInput(NamedTuple):
         setattr(rows, MEGA_MOE_INPUT_TAG, (self.buf, self.num_tokens))
 
 
-def _mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
+def mega_moe_input_in_buffer(rows: torch.Tensor, buf, num_tokens: int) -> bool:
     tag = getattr(rows, MEGA_MOE_INPUT_TAG, None)
     return tag is not None and tag[0] is buf and tag[1] == num_tokens
 
@@ -830,7 +830,7 @@ def run_mega_routed_experts(
             )
         if not (
             routing_in_buffer
-            and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+            and mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
         ):
             mega_moe_pre_dispatch(
                 hidden_states,
