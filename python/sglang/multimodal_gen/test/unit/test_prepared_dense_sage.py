@@ -436,7 +436,7 @@ def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
     received = []
 
     def attention(q, k, v, qs, ks, vs, index, topk, **kwargs):
-        received.append(index.clone())
+        received.append(index)
         assert topk == 2 and kwargs["backend"] == "cake"
         assert kwargs["q2k_block_nums"] is None
         assert kwargs["uniform_block_count"] is True
@@ -469,6 +469,11 @@ def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
     torch.testing.assert_close(
         received[0][0, 0], torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
     )
+    other_layer = subblock.PreparedSubBlockSageAttention(
+        SimpleNamespace(n_k=4, n_q=4), softmax_scale=0.125, dense=True
+    )
+    assert torch.equal(other_layer(operands), output)
+    assert received[0] is received[1]
 
 
 def test_dense_cake_requires_prepared_qkv(monkeypatch):

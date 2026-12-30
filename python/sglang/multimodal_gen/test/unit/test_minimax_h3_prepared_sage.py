@@ -100,11 +100,14 @@ def test_cake_receives_exact_tail_and_noncontiguous_routing(
         input_dtype=torch.bfloat16,
         layout="sage2_sm89_sm120",
     )
+    dense_index = attention_backend._route_dense(q[:, :used].transpose(1, 2)).index
+    dense_before = dense_index.clone()
     out = attention_backend.PreparedSubBlockSageAttention(
         schedule, mask, softmax_scale=128**-0.5, dense=False
     )(operands)
     assert torch.all(out[:, :used] == 3)
     assert torch.count_nonzero(out[:, used:]) == 0
+    assert torch.equal(dense_index, dense_before)
     indices, count = calls[0]
     if heterogeneous:
         assert count == blocks

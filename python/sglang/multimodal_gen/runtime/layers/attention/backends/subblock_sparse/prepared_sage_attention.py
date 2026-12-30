@@ -17,9 +17,12 @@ import torch
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
     SubBlockRouter,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.metadata import (
+    _cached_block_sizes,
+    _cached_dense_indices,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
     SubBlockSparseSchedule,
-    _cached_block_sizes,
     _load_sm120_sage_ops,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -98,12 +101,7 @@ def _pack_fused(operands: UlyssesQKV) -> _CakeOperands:
 def _route_dense(q_bhsd: torch.Tensor) -> _BlockSelection:
     batch, heads, used_sequence, _ = q_bhsd.shape
     num_blocks = (used_sequence + BLOCK - 1) // BLOCK
-    dense = (
-        torch.arange(num_blocks, device=q_bhsd.device, dtype=torch.int32)
-        .view(1, 1, 1, -1)
-        .expand(batch, heads, num_blocks, -1)
-        .clone()
-    )
+    dense = _cached_dense_indices(batch, heads, num_blocks, q_bhsd.device)
     return _BlockSelection(dense, num_blocks)
 
 
@@ -237,7 +235,8 @@ class PreparedSubBlockSageAttention:
                 raise ValueError(
                     "H3 sparse query-block mask does not match the live sequence"
                 )
-            dense = _route_dense(q_bhsd).index
+            # Mixed rows modify the table; the cached all-block table is read-only.
+            dense = _route_dense(q_bhsd).index.clone()
             dense[..., :topk] = torch.where(
                 mask.view(1, 1, -1, 1), index, dense[..., :topk]
             )

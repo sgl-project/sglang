@@ -54,6 +54,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse imp
     load_bsa_attn_blk64_fwd,
     load_bsa_attn_sm120_blk64_fwd,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.metadata import (
+    _cached_block_sizes,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -122,32 +125,6 @@ def _sage_key_block_size() -> int:
 def _dit_layer_index(prefix: str) -> int | None:
     match = _DIT_LAYER_PREFIX.match(prefix)
     return int(match.group(1)) if match else None
-
-
-@functools.lru_cache(maxsize=8)
-def _block_sizes_cache_entry(
-    seq_len: int, device: torch.device
-) -> tuple[torch.Tensor, torch.cuda.Event | None]:
-    """Per-block real token counts; identical for every layer and step.
-
-    Rebuilding it per call costs an arange plus a clamp launch on the critical
-    path for a tensor that only depends on the sequence length.
-    """
-    sizes = SubBlockRouter.block_sizes(seq_len, device)
-    if torch.device(device).type != "cuda":
-        return sizes, None
-    return sizes, torch.cuda.current_stream(device).record_event()
-
-
-def _cached_block_sizes(seq_len: int, device: torch.device) -> torch.Tensor:
-    sizes, ready = _block_sizes_cache_entry(seq_len, device)
-    if ready is not None:
-        stream = torch.cuda.current_stream(device)
-        # A cache hit may run on a different head-group stream from the producer.
-        stream.wait_event(ready)
-        # Eviction must not recycle the storage while another stream is reading it.
-        sizes.record_stream(stream)
-    return sizes
 
 
 @functools.lru_cache(maxsize=1)
