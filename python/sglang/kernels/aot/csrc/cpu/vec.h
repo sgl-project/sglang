@@ -765,6 +765,16 @@ inline at::vec::Vectorized<float> fast_gelu(const at::vec::Vectorized<float>& x)
   return half * x * (one + (x * inv_sqrt2).erf());
 }
 
+// tanh-approximated gelu, matching torch.nn.functional.gelu(approximate="tanh"):
+// 0.5 * x * (1 + tanh(u)) = x * sigmoid(2 * u), where 2 * u = x * (c0 + c1 * x^2)
+inline at::vec::Vectorized<float> fast_gelu_tanh(const at::vec::Vectorized<float>& x) {
+  using fVec = at::vec::Vectorized<float>;
+  const fVec c0(1.5957691216057308f);   // 2 * sqrt(2 / pi)
+  const fVec c1(0.07135481627260025f);  // 2 * sqrt(2 / pi) * 0.044715
+  fVec two_u = x * at::vec::fmadd(c1, x * x, c0);
+  return x * fast_sigmoid(two_u);
+}
+
 inline at::vec::Vectorized<float>
 fast_sigmoid_glu(const at::vec::Vectorized<float>& x, const at::vec::Vectorized<float>& alpha) {
 #if defined(CPU_CAPABILITY_AVX512)

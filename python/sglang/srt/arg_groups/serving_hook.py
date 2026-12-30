@@ -485,6 +485,13 @@ def handle_environment_variables(server_args: Any):
             )
         if not supported:
             envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
+    elif get_platform().is_xpu and envs.SGLANG_OPT_FP8_WO_A_GEMM.get():
+        # DeepGEMM has no XPU build: dequantize wo_a to BF16 at load instead.
+        if envs.SGLANG_OPT_FP8_WO_A_GEMM.is_set():
+            logger.warning(
+                "Disabling SGLANG_OPT_FP8_WO_A_GEMM: DeepGEMM is not available on XPU."
+            )
+        envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
 
 
 def handle_other_validations(server_args: Any):
@@ -556,6 +563,19 @@ def handle_other_validations(server_args: Any):
         raise ValueError(
             f"{cfg.disaggregation_decode_allocation_policy} requires optimistic "
             "prefill, but the resolved model/cache configuration disabled it."
+        )
+    # Each prefill attention TP rank would pace readiness on its own. Checked
+    # here because DWDP sets attn_dp_size after the PD hook. Deferred policies
+    # support no attention CP, so an attention TP size of one means TP equals DP.
+    if (
+        cfg.disaggregation_decode_allocation_policy == "just_in_time"
+        and cfg.disaggregation_mode == "prefill"
+        and cfg.tp_size != cfg.attn_dp_size
+    ):
+        raise ValueError(
+            "--disaggregation-decode-allocation-policy just_in_time requires a "
+            "prefill attention TP size of one: tp_size must equal attn_dp_size, but "
+            f"they resolved to {cfg.tp_size} and {cfg.attn_dp_size}."
         )
 
     # Handle model inference tensor dump.
