@@ -22,6 +22,9 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     BlockConstraint,
@@ -229,7 +232,7 @@ class TestPrefillAdder(CustomTestCase):
             tree_cache=self.mock_tree_cache,
             token_to_kv_pool_allocator=self.mock_token_allocator,
             running_batch=running_batch,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=10000,
             rem_chunk_tokens=None,
             num_mixed_decode_tokens=0,
@@ -493,6 +496,74 @@ class TestPrefillAdder(CustomTestCase):
                 if chunk_tokens == 512 and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_hold_and_expand_shares_pass_when_waiter_fits_and_reclaims_when_refused(
+        self,
+    ):
+        self.create_shortest_prefill_adder()
+        # The continuing chunk holds 5185 and the 256-token waiter needs 321.
+        for available, fits, expected_chunk in (
+            (5400, False, 1024),
+            (5505, False, 1024),
+            (5507, True, 768),
+        ):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.prefix_len = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(256))
+                short.full_untruncated_fill_ids = list(range(256))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                self.assertIs(
+                    adder.add_chunked_req(long_req, 512, expandable=True), long_req
+                )
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertFalse(adder.expand_chunked_req())
+                self.assertEqual(short in adder.can_run_list, fits)
+                self.assertEqual(adder.can_run_list[0], long_req)
+                self.assertEqual(
+                    long_req.extend_end - long_req.prefix_len, expected_chunk
+                )
+
+    def test_hold_and_expand_on_swa_pool_uses_real_window_budget(self):
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        for swa_available, fits in ((4000, True), (1500, False), (1000, False)):
+            with self.subTest(swa_available=swa_available):
+                allocator = self.mock_token_allocator
+                allocator.swa_available_size.return_value = swa_available
+                allocator.full_available_size.return_value = 1_000_000
+                allocator.available_size.return_value = 1_000_000
+                self.mock_tree_cache.sliding_window_size = 128
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=1, rem_chunk_tokens=1024
+                )
+                adder.memory_budget = SWAPrefillBudget(allocator, self.mock_tree_cache)
+                long_req = self.create_mock_req("chunked", priority=0, max_new_tokens=1)
+                long_req.prefix_len = 0
+                long_req.full_untruncated_fill_ids = list(range(20000))
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(100))
+                short.full_untruncated_fill_ids = list(range(100))
+                self.assertIs(
+                    adder.add_chunked_req(long_req, 512, expandable=True), long_req
+                )
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertFalse(adder.expand_chunked_req())
+                self.assertEqual(short in adder.can_run_list, fits)
+                if fits:
+                    self.assertEqual(long_req.extend_end, 924)
+                else:
+                    self.assertEqual(long_req.extend_end, min(1024, swa_available - 1))
+
     def test_skipped_chunked_prefill_holds_its_rest_from_later_requests(self):
         self.create_shortest_prefill_adder()
         # The skipped rest holds 5185 tokens and the short request needs 321 more.
@@ -549,18 +620,22 @@ class TestPrefillAdder(CustomTestCase):
                         req.origin_input_ids = list(range(length))
                         req.full_untruncated_fill_ids = list(range(length))
                         req.num_matched_prefix_tokens = 0
-                chunk_tokens = planner.next_chunk_tokens(
+                floor_tokens, allows = planner.plan_chunked_req(
                     continuation,
                     waiting,
                     adder.chunk_budget(continuation),
                     adder.page_size,
                     processed_tokens=0,
                 )
+                self.assertIsNotNone(allows)
                 self.assertIs(
-                    adder.add_chunked_req(continuation, chunk_tokens), continuation
+                    adder.add_chunked_req(continuation, floor_tokens, expandable=True),
+                    continuation,
                 )
                 for req in waiting:
-                    _add_req(adder, req, has_chunked_req=True)
+                    if allows(req, adder.rem_chunk_tokens):
+                        _add_req(adder, req, has_chunked_req=True)
+                self.assertFalse(adder.expand_chunked_req())
                 self.assertEqual(adder.can_run_list, [continuation, *waiting])
                 self.assertIsNone(adder.new_chunked_req)
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
@@ -1137,7 +1212,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_token_allocator.available_size.return_value = 1000
-        adder = self.create_adder(new_token_ratio=0.3)
+        adder = self.create_adder(estimator=DecodeTokenEstimator.fixed(0.3))
         reqs = []
         for rid, max_new_tokens, ignore_eos in (
             ("first", 10, True),
@@ -1181,7 +1256,8 @@ class TestPrefillAdder(CustomTestCase):
         def admits(available, running, candidate, new_token_ratio):
             self.mock_token_allocator.available_size.return_value = available
             adder = self.create_adder(
-                self.create_running_batch([running]), new_token_ratio=new_token_ratio
+                self.create_running_batch([running]),
+                estimator=DecodeTokenEstimator.fixed(new_token_ratio),
             )
             _add_req(adder, candidate)
             return candidate in adder.can_run_list

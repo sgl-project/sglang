@@ -48,10 +48,19 @@ try:
     )
     from sglang.srt.layers.attention.dsa import dsa_npu_indexer
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
-    from sglang.srt.mem_cache import kv_cache_configurator
     from sglang.srt.mem_cache.kv_cache_configurator import (
+        DefaultPoolConfigurator,
         KVCacheConfigurator,
         calculate_mla_kv_cache_dim,
+    )
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        configurator as kv_cache_configurator,
+    )
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        pool_sizing as pool_configurator,
+    )
+    from sglang.srt.mem_cache.kv_cache_configurator import (
+        sizing_helpers,
     )
     from sglang.srt.mem_cache.kv_cache_dtype import (
         QUANT_MODE_TOKEN_FP8,
@@ -60,8 +69,6 @@ try:
         resolve_indexer_quant_mode,
     )
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-    from sglang.srt.model_executor import pool_configurator
-    from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
     from sglang.srt.runtime_context import get_context, override_platform
 finally:
     _device_utils.is_npu = _real_is_npu
@@ -119,18 +126,18 @@ class TestMlaKvCacheDim(CustomTestCase):
             dsa_prefill_backend="flashmla_kv", dsa_decode_backend="flashmla_kv"
         )
         for p in (
-            patch.object(kv_cache_configurator, "is_deepseek_dsa", return_value=True),
+            patch.object(sizing_helpers, "is_deepseek_dsa", return_value=True),
             patch.object(
-                kv_cache_configurator,
+                sizing_helpers,
                 "get_disagg",
                 return_value=SimpleNamespace(disaggregation_mode="null"),
             ),
             patch.object(
-                kv_cache_configurator,
+                sizing_helpers,
                 "get_exec",
                 return_value=SimpleNamespace(kernel=kernel),
             ),
-            patch.object(kv_cache_configurator, "_is_hip", False),
+            patch.object(sizing_helpers, "_is_hip", False),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -523,16 +530,24 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         )
         with (
             get_context().override_server_args(page_size=4),
-            patch.object(kv_cache_configurator, "_is_npu", True),
-            patch.object(kv_cache_configurator, "_is_hip", False),
+            patch.object(sizing_helpers, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_hip", False),
             patch.object(
                 kv_cache_configurator, "is_deepseek_dsa", return_value=is_dsa_model
             ),
+            patch.object(sizing_helpers, "is_deepseek_dsa", return_value=is_dsa_model),
             patch.object(
-                kv_cache_configurator, "_should_elide_dsa_index_k", return_value=False
+                sizing_helpers, "should_elide_dsa_index_k", return_value=False
             ),
             patch.object(
                 kv_cache_configurator,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    kernel=kernel, features=SimpleNamespace(enable_memory_saver=False)
+                ),
+            ),
+            patch.object(
+                sizing_helpers,
                 "get_exec",
                 return_value=SimpleNamespace(
                     kernel=kernel, features=SimpleNamespace(enable_memory_saver=False)
@@ -544,7 +559,17 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
                 return_value=disagg,
             ),
             patch.object(
+                sizing_helpers,
+                "get_disagg",
+                return_value=disagg,
+            ),
+            patch.object(
                 kv_cache_configurator,
+                "get_parallel",
+                return_value=parallel,
+            ),
+            patch.object(
+                sizing_helpers,
                 "get_parallel",
                 return_value=parallel,
             ),
@@ -834,7 +859,9 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
 class TestNpuIndexerSizing(_NpuPatchedTestCase):
     NUM_LAYERS = 3
 
-    def _indexer_bytes(self, dtype, indexer_kv_cache_dtype=None):
+    def _indexer_bytes(
+        self, dtype, indexer_kv_cache_dtype=None, *, kpool=1, kv_cache_dtype_str=None
+    ):
         configurator = object.__new__(DefaultPoolConfigurator)
         kvc = SimpleNamespace(
             kv_cache_dtype=dtype,
@@ -846,14 +873,22 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         )
         with (
             get_context().override_server_args(enable_hisparse=False),
-            patch.object(pool_configurator, "_is_npu", True),
+            patch.object(sizing_helpers, "_is_npu", True),
             patch.object(
                 pool_configurator, "get_dsa_index_head_dim", return_value=INDEX_HEAD_DIM
             ),
-            patch.object(pool_configurator, "get_dsa_index_kpool", return_value=1),
+            patch.object(pool_configurator, "get_dsa_index_kpool", return_value=kpool),
+            patch.object(
+                pool_configurator,
+                "get_dsa_index_kpool_compress",
+                return_value=kpool > 1,
+            ),
         ):
             return configurator._compute_dsa_indexer_cell_size(
-                kvc=kvc, num_layers=self.NUM_LAYERS, allocate_all_layers=True
+                kvc=kvc,
+                num_layers=self.NUM_LAYERS,
+                allocate_all_layers=True,
+                kv_cache_dtype_str=kv_cache_dtype_str,
             )
 
     @staticmethod
@@ -862,6 +897,29 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
         if pool.index_k_scale_buffer is not None:
             per_token += pool.index_k_scale_buffer[0][0].nbytes // pool.index_page_size
         return per_token
+
+    def test_hif8_kpool_uses_tokenwise_fp8_scales(self):
+        self._use_npu(arch35=True)
+        pool = _build_pool(
+            torch.uint8,
+            page_size=64,
+            index_kpool=4,
+            index_kpool_compress=True,
+            max_running_requests=1,
+            qk_rope_head_dim=0,
+            indexer_quant_mode=resolve_indexer_quant_mode(
+                None, torch.uint8, main_kv_cache_dtype_str="hif8", kpool_compressed=True
+            ),
+        )
+        self.assertEqual(pool.indexer_quant_mode, QUANT_MODE_TOKEN_FP8)
+        self.assertEqual(pool.get_index_k_buffer(0).dtype, FP8)
+        scales = pool.get_index_k_scale_buffer(0)
+        self.assertEqual(scales.dtype, torch.float32)
+        self.assertEqual(scales.shape, pool.get_index_k_buffer(0).shape[:-1])
+        self.assertEqual(
+            self._indexer_bytes(torch.uint8, kpool=4, kv_cache_dtype_str="hif8"),
+            self.NUM_LAYERS * self._pool_indexer_bytes_per_token(pool) // 4,
+        )
 
     def test_sizer_matches_the_pool(self):
         """The sizer and the pool are written separately; a pool that outgrows

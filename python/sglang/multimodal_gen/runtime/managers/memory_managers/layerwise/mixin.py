@@ -38,6 +38,8 @@ class LayerwiseOffloadableModuleMixin:
 
     # whether the current module is selected by the `dit` group
     layerwise_offload_dit_group_enabled: bool = True
+    # Keep file-backed layers shared across ranks instead of pinning private copies.
+    layerwise_prefer_mapped: bool = False
     # H3 has a large packed-sequence working set on MPS, so its non-block
     # weights are materialized only for the subphase that consumes them
     mps_stream_non_layer_weights: bool = False
@@ -119,7 +121,7 @@ class LayerwiseOffloadableModuleMixin:
         if (
             not self.pin_parked_non_layer_weights
             or current_platform.is_mps()
-            or not torch.cuda.is_available()
+            or not (current_platform.is_npu() or torch.cuda.is_available())
         ):
             return False
         return any(
@@ -196,7 +198,9 @@ class LayerwiseOffloadableModuleMixin:
                     issued_async = True
                 else:
                     parameter.data = host_tensor.to(device)
-        if issued_async and torch.cuda.is_available():
+        if issued_async and device.type == "npu":
+            torch.get_device_module(device.type).current_stream(device).synchronize()
+        elif issued_async and torch.cuda.is_available():
             torch.cuda.current_stream(device).synchronize()
 
     def _capture_mps_cpu_non_layer_weights(self) -> None:
@@ -393,6 +397,7 @@ class LayerwiseOffloadableModuleMixin:
                 pin_budget=pin_budget,
                 pin_component_name=pin_component_name,
                 pin_during_initialization=pin_during_initialization,
+                prefer_mapped=self.layerwise_prefer_mapped,
                 prefetch_size=prefetch_size,
                 resident_layers=resident_layers,
                 initialize=False,
