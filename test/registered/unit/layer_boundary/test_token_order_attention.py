@@ -48,7 +48,10 @@ def _residual_ops():
 def _build_layers(parallel):
     """A linear-attention layer, then a sparse-attention layer."""
     config = SimpleNamespace(
-        model_type="qwen4_exp_text", num_hidden_layers=2, ple_layer_ids=[]
+        model_type="qwen4_exp_text",
+        num_experts=8,
+        num_hidden_layers=2,
+        ple_layer_ids=[],
     )
     with (
         fixture.planning(parallel),

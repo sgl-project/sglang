@@ -58,11 +58,11 @@ Run engines with and without `--cuda-graph-persistence` in separate processes.
 
 ## What it changes
 
-- Decode graphs use the `full` backend; prefill graphs are `full` or `disabled` (default `disabled`). Other backends are not supported. With decode graphs disabled there is nothing to persist: the flag has no effect and Foundry is not loaded.
-- FlashInfer autotuning is off on both sides (`--disable-flashinfer-autotune`): tuning allocates timing-dependently inside the recorded memory layout, and `save` and `load` must select the same kernels. This covers every autotuned path in SGLang, so a kernel that would tune itself at run time uses its default tactic instead. To get tuned tactics for the model's FlashInfer MoE / GEMM kernels, start the model once without `--cuda-graph-persistence` (same model and flags): it writes the autotune cache file under `$SGLANG_CACHE_DIR/flashinfer/autotune/`. `save` archives those tactics and `load` installs them and tunes nothing; without that file the kernels use FlashInfer's default tactics and `save` logs a warning.
+- Decode graphs use the `full` backend; prefill graphs are `full`, `breakable` or `disabled` (default `disabled`). Other backends are not supported. With decode graphs disabled there is nothing to persist: the flag has no effect and Foundry is not loaded.
+- No FlashInfer tuning pass runs under `--cuda-graph-persistence`: tuning allocates timing-dependently inside the recorded memory layout, and `save` and `load` must select the same kernels. To get tuned tactics for the model's FlashInfer MoE / GEMM kernels, start the model once without `--cuda-graph-persistence` (same model and flags): it stores them under `$SGLANG_CACHE_DIR/flashinfer/`. `save` captures from those stored tactics and `load` replays the captured kernels. If `save` finds no stored tactics, or a capture misses one, it falls back natively. Start the model once without `--cuda-graph-persistence` to store them, then run `save` again.
 - Flags and environment variables that select state a restored graph cannot replay (custom all-reduce IPC buffers, NCCL symmetric memory / NVLS / buffer registration, MSCCL++, two-batch overlap, the memory saver, graph-pool borrow / precarve, the metadata glue graph, the DCP push-combine all-reduce) are pinned; each pin prints a `[Foundry] pin:` line, and an explicit contrary value is not supported.
-- The graph backends and the autotune flag above also print a `[Foundry] pin:` line each when `--cuda-graph-persistence` changes them.
-- Speculative decoding is supported for EAGLE / EAGLE3 (target-verify, draft-decode and draft-extend graphs; not adaptive or multi-layer EAGLE) and for the verify-only algorithms DFLASH, NGRAM and DSPARK (target-verify and draft-verify graphs; DSPARK with `SGLANG_DSPARK_USE_GREEDY_DRAFT=1`, since its sampling draft allocates inside the first capture); other speculative algorithms, LoRA, elastic-EP graph recapture, unified memory (`--enable-unified-memory`), post-capture KV sizing and graph variants (attention variants, sharded-verify logits variants) are not supported.
+- The graph backends above also print a `[Foundry] pin:` line each when `--cuda-graph-persistence` changes them.
+- Speculative decoding is supported for EAGLE / EAGLE3 (target-verify, draft-decode and draft-extend graphs; not adaptive or multi-layer EAGLE) and for the verify-only algorithms DFLASH, NGRAM and DSPARK (target-verify and draft-verify graphs; DSPARK with `SGLANG_DSPARK_USE_GREEDY_DRAFT=1`, since its sampling draft allocates inside the first capture); other speculative algorithms, LoRA, elastic-EP graph recapture, post-capture KV sizing and graph variants (attention variants, sharded-verify logits variants) are not supported.
 
 ## Unsupported configurations
 
@@ -73,6 +73,20 @@ A configuration Foundry does not support still runs: Foundry logs the step and t
 ```
 
 Foundry detects this while resolving the server args, at the first capture (a MoE dispatcher without `prebuild()`, or with its state still pending) and on `save` at each capture (state created inside the graph capture). A `save` that falls back marks its archive invalid, and a `load` of it also runs natively. Once `load` starts restoring graphs, a Foundry failure is an error.
+
+The following flags and environment variables disable persistence whenever they are set or resolve to on. The decision is made from the configuration, not from what the model ends up using: setting one of them turns persistence off even for a model that never exercises the feature, so do not set them together with `--cuda-graph-persistence`.
+
+- `--enable-unified-memory`
+- `--enable-hierarchical-cache`, `--enable-unified-cache-external-linker`
+- `--is-embedding`
+- `--debug-cuda-graph`
+- `--enable-decoder-swa-bounded-replay`, including where it defaults to on (DeepSeek-V4.1)
+- `SGLANG_ENABLE_CUDA_GRAPH_DEDUP`, including model defaults that turn it on (Muse Spark)
+- `SGLANG_ENABLE_PCIE_IPC_ALLREDUCE`
+
+The server prints `--cuda-graph-persistence does not support <feature>; persistence is disabled and the server initializes natively.`, or the `[Foundry] unsupported at server args` line for a flag that is resolved late.
+
+A fallback at `[Foundry] unsupported at server args` keeps what Foundry had pinned by then; the pins are not reset. That is `--disable-custom-all-reduce`, `--enable-torch-symm-mem` and, unless a prefill backend was given, prefill graphs `disabled` (`FIELD_PINS` and `pin_graph_fields` in Foundry's [`integration/sglang/pins.py`](https://github.com/foundry-org/foundry/blob/main/python/foundry/integration/sglang/pins.py)). The flags and environment variables in the list above are checked first where they are known up front, and then nothing is pinned.
 
 A memory failure at startup is not a fallback either: the scheduler exits and the log names the cause.
 

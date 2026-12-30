@@ -290,7 +290,7 @@ This path trades some I/O overhead for simplicity and flexibility. It integrates
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>target_modules</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>List of module names to update (e.g. <code>["transformer"]</code>). If omitted, all <code>nn.Module</code> components are updated.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>List of module names to update (e.g. <code>{"[\"transformer\"]"}</code>). If omitted, all <code>nn.Module</code> components are updated.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: list[str]</td>
     </tr>
@@ -427,6 +427,8 @@ This strategy requires the training process and rollout engine to share access t
 **How it works:**
 
 Training workers gather weights (typically on TP rank 0), broadcast them to the rollout group, and each rollout TP shard loads the parameters it needs. This avoids disk I/O and keeps training and rollout decoupled, at the cost of managing a dedicated communication group.
+
+With PyTorch 2.15 on NVIDIA, set `TORCH_DIST_USE_NCCL2=0` before starting an external trainer to match SGLang's default. If the two sides use different NCCL process-group implementations, weight synchronization can hang.
 
 **Initialize weight update group**
 

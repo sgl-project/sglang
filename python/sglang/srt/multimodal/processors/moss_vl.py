@@ -28,6 +28,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 class MossVLImageProcessor(SGLangBaseProcessor):
     models = [MossVLForConditionalGeneration]
+    video_input_support = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)

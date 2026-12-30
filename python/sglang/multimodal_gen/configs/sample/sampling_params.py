@@ -11,7 +11,10 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar
+
+import msgspec
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
@@ -23,7 +26,6 @@ from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 
 logger = init_logger(__name__)
 
@@ -33,6 +35,26 @@ if TYPE_CHECKING:
 
 def generate_request_id() -> str:
     return str(uuid.uuid4())
+
+
+class MediaFieldSpec(msgspec.Struct, frozen=True):
+    """Admission and localization contract for a client-supplied media field."""
+
+    keys: frozenset[str] | None = None
+    localize: bool = False
+
+
+_DEFAULT_REQUEST_MEDIA_FIELDS: dict[str, MediaFieldSpec] = {
+    "image_path": MediaFieldSpec(),
+    "video_path": MediaFieldSpec(),
+    "audio_path": MediaFieldSpec(),
+    "pose_video_path": MediaFieldSpec(),
+    "reference_images": MediaFieldSpec(),
+    "control_path": MediaFieldSpec(),
+    "condition_inputs": MediaFieldSpec(
+        keys=frozenset({"camera_path", "intrinsics_path"})
+    ),
+}
 
 
 # Request-level quality levels, ordered from the strictest numerical contract to
@@ -256,7 +278,13 @@ def _sanitize_filename(name: str, replacement: str = "_", max_length: int = 150)
     return ascii_name
 
 
-_SEQUENCE_SHARD_PIPELINE_FAMILIES = ("wan", "helios", "joy", "cosmos3")
+_SEQUENCE_SHARD_PIPELINE_FAMILIES = (
+    "wan",
+    "helios",
+    "joy",
+    "cosmos3",
+    "hunyuanvideo15",
+)
 
 
 def resolve_sequence_shard(
@@ -308,18 +336,45 @@ def align_num_frames_for_num_gpus(
     return new_latent_num_frames
 
 
+class MissingSidePolicy(Enum):
+    """How request-size alignment treats an unset or non-positive side."""
+
+    # Align only when both sides are set and positive.
+    KEEP = "keep"
+    # Align each set, positive side on its own.
+    PER_SIDE = "per_side"
+    # Derive an unset side from 16:9 first, as InputValidationStage does, then KEEP.
+    FILL_16_9 = "fill_16_9"
+
+
+def _fill_missing_side_16_9(
+    *, width: int | None, height: int | None
+) -> tuple[int | None, int | None]:
+    if height is None and width is not None:
+        return width, width * 720 // 1280
+    if width is None and height is not None:
+        return height * 1280 // 720, height
+    return width, height
+
+
 def _floor_to_multiple(size: int, multiple: int) -> int:
     return max(multiple, size // multiple * multiple)
 
 
 def _round_down_request_size(
-    *, width: int | None, height: int | None, multiple: int
-) -> tuple[int, int] | None:
+    *, width: int | None, height: int | None, multiple: int, per_side: bool
+) -> tuple[int | None, int | None] | None:
     """Round a request size down to ``multiple``; None leaves it unchanged.
 
-    A missing or non-positive side is never rounded up, so request validation still
-    rejects it.
+    A non-positive side is never rounded up, so request validation still rejects it.
     """
+    if per_side:
+        return tuple(
+            _floor_to_multiple(size, multiple)
+            if size is not None and size > 0
+            else size
+            for size in (width, height)
+        )
     if width is None or height is None or width <= 0 or height <= 0:
         return None
     return _floor_to_multiple(width, multiple), _floor_to_multiple(height, multiple)
@@ -423,6 +478,15 @@ class SamplingParams:
     #
     # It intentionally participates in the dynamic-batch signature.
     quality: str = "lossless"
+    # Which network decodes the final latents: "full" (the model's VAE) or
+    # "light", the lightweight decoder the server loaded with
+    # --light-decoder-path. "light" changes the output and is never implied by
+    # a quality level; None takes the server's --default-vae-decoder.
+    vae_decoder: str | None = None
+    # Send a preview every N denoising steps, decoded from the denoised
+    # estimate by the light decoder (0: none). Previews leave the output
+    # unchanged; the video API serves the latest one while the job runs.
+    preview_interval: int = 0
 
     # Frame interpolation
     enable_frame_interpolation: bool = False
@@ -454,6 +518,9 @@ class SamplingParams:
         False  # Whether to round down num_frames if it's not divisible by num_gpus
     )
 
+    # Model-owned records that may appear in Req.extra on the worker wire.
+    request_extra_types: ClassVar[tuple[type, ...]] = ()
+
     # Subclasses can set these to provide model-specific default resolutions.
     # The base __post_init__ will apply them when height/width are not provided.
     _default_height: ClassVar[int | None] = None
@@ -472,6 +539,9 @@ class SamplingParams:
     # A model whose pipeline rejects sizes off its grid names itself here (for the
     # warning) and overrides _request_size_multiple; None means no alignment rule.
     _request_size_model_name: ClassVar[str | None] = None
+    _request_size_missing_side: ClassVar[MissingSidePolicy] = MissingSidePolicy.KEEP
+    # True aligns in __post_init__ instead of _adjust_visual_fields.
+    _request_size_aligned_at_init: ClassVar[bool] = False
 
     height: int | None = None
     width: int | None = None
@@ -637,6 +707,9 @@ class SamplingParams:
 
             self.spectrum_params = SpectrumParams()
 
+        if self._request_size_aligned_at_init:
+            self._align_request_size(pipeline_config=None)
+
     def build_request_extra(self) -> dict[str, Any]:
         """Return optional request-scoped extras for downstream pipeline stages."""
         extra = {}
@@ -677,6 +750,18 @@ class SamplingParams:
         """
 
         return frozenset()
+
+    @classmethod
+    def request_media_fields(cls) -> dict[str, MediaFieldSpec]:
+        """Declare request fields carrying client-supplied media sources.
+
+        Entry points validate remote URLs, enforce local-media admission, and
+        resolve multipart ``upload://`` references using this mapping. Setting
+        ``localize=True`` materializes accepted remote/base64 sources into
+        request-owned local files before a video job is queued.
+        """
+
+        return dict(_DEFAULT_REQUEST_MEDIA_FIELDS)
 
     @property
     def num_samples_per_request(self) -> int:
@@ -725,7 +810,18 @@ class SamplingParams:
 
     def prepare_video_request_for_queue(self, req: Any) -> None:
         """Resolve model-specific admission facts before a video job is queued."""
-        del req
+        localize_specs = {
+            name: spec
+            for name, spec in type(self).request_media_fields().items()
+            if spec.localize
+        }
+        if not localize_specs:
+            return
+        from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+            localize_request_media_fields,
+        )
+
+        localize_request_media_fields(self, req, localize_specs)
 
     def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any] | None:
         """Return per-output requests when a model owns grouped execution.
@@ -756,8 +852,16 @@ class SamplingParams:
         if multiple is None:
             return
         requested_size = (self.width, self.height)
+        if self._request_size_missing_side is MissingSidePolicy.FILL_16_9:
+            # Kept even when the size is then left to validation.
+            self.width, self.height = _fill_missing_side_16_9(
+                width=self.width, height=self.height
+            )
         aligned_size = _round_down_request_size(
-            width=self.width, height=self.height, multiple=multiple
+            width=self.width,
+            height=self.height,
+            multiple=multiple,
+            per_side=self._request_size_missing_side is MissingSidePolicy.PER_SIDE,
         )
         if aligned_size is None:
             return
@@ -793,7 +897,11 @@ class SamplingParams:
 
     def cleanup_video_request(self, req: Any) -> None:
         """Release request-scoped resources owned by the model integration."""
-        del req
+        from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+            cleanup_request_media_fields,
+        )
+
+        cleanup_request_media_fields(req)
 
     def refresh_request_extra_after_output_expansion(self, req: Any) -> None:
         """Refresh request identity after assigning a per-output seed."""
@@ -824,6 +932,19 @@ class SamplingParams:
 
         self.quality = normalize_quality(self.quality)
         self.lora = normalize_request_lora(self.lora)
+        if self.vae_decoder not in (None, "full", "light"):
+            raise ValueError(
+                f'vae_decoder must be "full" or "light", got {self.vae_decoder!r}'
+            )
+        if (
+            isinstance(self.preview_interval, bool)
+            or not isinstance(self.preview_interval, int)
+            or self.preview_interval < 0
+        ):
+            raise ValueError(
+                "preview_interval must be a non-negative int, "
+                f"got {self.preview_interval!r}"
+            )
 
         if self.allow_dynamic_batching is not None and not isinstance(
             self.allow_dynamic_batching, bool
@@ -1080,6 +1201,18 @@ class SamplingParams:
 
         if task_type.is_visual_gen():
             self._adjust_visual_fields(server_args, pipeline_config)
+            self._adjust_vae_decoder(pipeline_config)
+
+    def _adjust_vae_decoder(self, pipeline_config):
+        if self.vae_decoder is None:
+            self.vae_decoder = getattr(pipeline_config, "default_vae_decoder", "full")
+        if (self.vae_decoder == "light" or self.preview_interval) and not getattr(
+            pipeline_config, "light_decoder_path", None
+        ):
+            raise ValueError(
+                'vae_decoder="light" and previews need a light decoder; start '
+                "the server with --light-decoder-path"
+            )
 
     def _adjust_output_path(self, server_args):
         if self.output_path is None:
@@ -1213,7 +1346,8 @@ class SamplingParams:
             self._set_output_file_name()
 
         # After the output name, which hashes the requested size.
-        self._align_request_size(pipeline_config)
+        if not self._request_size_aligned_at_init:
+            self._align_request_size(pipeline_config)
 
     @classmethod
     def from_pretrained(cls, model_path: str, **kwargs) -> "SamplingParams":
@@ -1221,7 +1355,15 @@ class SamplingParams:
 
         backend = kwargs.pop("backend", None)
         model_id = kwargs.pop("model_id", None)
-        model_info = get_model_info(model_path, backend=backend, model_id=model_id)
+        revision = kwargs.pop("revision", None)
+        transformer_path = kwargs.pop("transformer_path", None)
+        model_info = get_model_info(
+            model_path,
+            backend=backend,
+            model_id=model_id,
+            revision=revision,
+            transformer_path=transformer_path,
+        )
         sampling_params: SamplingParams = model_info.sampling_param_cls(**kwargs)
         return sampling_params
 
@@ -1245,6 +1387,10 @@ class SamplingParams:
                     model_path,
                     backend=server_args.backend,
                     model_id=server_args.model_id,
+                    revision=getattr(server_args, "revision", None),
+                    transformer_path=(
+                        getattr(server_args, "component_paths", None) or {}
+                    ).get("transformer"),
                 )
         except (AttributeError, ValueError):
             # Handle safetensors files or other cases where model_index.json is not available
@@ -1558,6 +1704,17 @@ class SamplingParams:
             ),
         )
         add_argument(
+            "--vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            help=(
+                "Decoder for the final latents: 'full' runs the model's VAE; "
+                "'light' runs the lightweight decoder loaded with "
+                "--light-decoder-path, cheaper but approximate. Unset takes "
+                "--default-vae-decoder."
+            ),
+        )
+        add_argument(
             "--num-outputs-per-prompt",
             "--num-outputs",
             dest="num_outputs_per_prompt",
@@ -1741,13 +1898,6 @@ class SamplingParams:
             help="Kandinsky6 SR total upscale factor: 2, 4 or 2.25 (default: 2.25).",
         )
         add_argument(
-            "--sr-num-steps",
-            action=DeprecatedAction,
-            nargs=None,
-            type=int,
-            help="(Deprecated) No effect: Kandinsky6 SR reads --num-inference-steps.",
-        )
-        add_argument(
             "--sr-tiles-batch-size",
             type=int,
             help="Kandinsky6 SR: number of tiles denoised together (default: 1).",
@@ -1826,13 +1976,6 @@ class SamplingParams:
             "--num-clip",
             type=int,
             help="Optional clip repeat/count override for speech-driven video generation.",
-        )
-        add_argument(
-            "--moba-config-path",
-            action=DeprecatedAction,
-            nargs=None,
-            type=str,
-            help="(Deprecated) No effect: no sampling parameter reads this path.",
         )
         add_argument(
             "--return-trajectory-latents",

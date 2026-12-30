@@ -7,20 +7,30 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.common.utils import (
+from sglang.srt.disaggregation.common.dcp.pack import (
+    dcp_pack_buffer_bytes,
+    try_pack_dcp_src,
+)
+from sglang.srt.disaggregation.common.dcp.plan import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
-from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.disaggregation.prefill import (
+    SchedulerDisaggregationPrefillMixin,
+    _drop_send_prefetch,
+    _prefetch_last_send_indices,
+)
 from sglang.srt.disaggregation.utils import (
+    MetadataBuffers,
     TransferBackend,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
 )
 from sglang.srt.disaggregation.warmup import warmup
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -204,29 +214,33 @@ class TestDcpPackWindows(CustomTestCase):
 
 
 class TestHostTensorIndicesEvent(CustomTestCase):
-    def test_sharded_sender_gets_completed_indices_before_filtering(self):
-        # CP-TP sharing does not set enable_all_cp_ranks_for_transfer. Shard
-        # filtering still runs in send(), before a worker could wait for D2H.
-        page_size, total = 64, 5
+    def test_last_send_takes_indices_queued_before_its_forward(self):
+        # Queued at launch from start_send_idx 0; an earlier send then moved the
+        # start a page on, so the last send takes their tail and their event.
+        page_size, total = 4, 10
         manager = SimpleNamespace(
             enable_all_cp_ranks_for_transfer=False,
-            kv_shard_size=4,
+            kv_shard_size=1,
             kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
         )
         sender = SimpleNamespace(
             supports_host_tensor_indices=True,
             kv_mgr=manager,
             send=Mock(),
+            prefetch_send_indices=Mock(),
+            drop_prefetched_send_indices=Mock(),
         )
         req = SimpleNamespace(
-            rid="sharded-host-indices",
+            rid="prefetched",
             bootstrap_host="10.0.0.1",
             kv=SimpleNamespace(req_pool_idx=0),
             origin_input_ids=[0] * total,
             extend_end=total,
             start_send_idx=0,
+            disagg_decode_prefix_len=0,
             disagg_kv_sender=sender,
         )
+        events = []
         scheduler = SimpleNamespace(
             enable_staging=False,
             token_to_kv_pool_allocator=SimpleNamespace(
@@ -234,25 +248,76 @@ class TestHostTensorIndicesEvent(CustomTestCase):
                 translate_kv_indices_for_transfer=lambda x: x,
                 storage=None,
             ),
+            # KV slots 8..17: pages 2, 3, 4.
             req_to_token_pool=SimpleNamespace(
-                req_to_token=torch.arange(5 * page_size, 5 * page_size + total).reshape(
-                    1, -1
-                )
+                req_to_token=torch.arange(8, 8 + total).reshape(1, -1)
             ),
             disagg_metadata_buffers=Mock(),
             disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
             disagg_prefill_pending_chunk_rids=set(),
             disaggregation_mode=DisaggregationMode.PREFILL,
             transfer_backend=TransferBackend.NIXL,
+            kv_checksum_computer=None,
+            device_module=SimpleNamespace(
+                Event=lambda: events.append(Mock()) or events[-1],
+                current_stream=Mock(),
+            ),
         )
         with patch(
-            "sglang.srt.disaggregation.prefill.async_d2h",
-            side_effect=AssertionError("shard filtering cannot read an async copy"),
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
         ):
-            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
-        self.assertIsInstance(sender.send.call_args.args[0], np.ndarray)
-        np.testing.assert_array_equal(sender.send.call_args.args[0], [5])
-        self.assertNotIn("indices_event", sender.send.call_args.kwargs)
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        req.start_send_idx = page_size
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        np.testing.assert_array_equal(np.asarray(sender.send.call_args.args[0]), [3, 4])
+        self.assertEqual(len(events), 1)
+        self.assertIs(sender.send.call_args.kwargs["indices_event"], events[0])
+        sender.prefetch_send_indices.assert_called_once_with(total)
+
+        # A decode prefix set after the forward (optimistic bootstrap) voids them.
+        req.start_send_idx = 0
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        req.start_send_idx = req.disagg_decode_prefix_len = page_size
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        self.assertEqual(len(events), 3)
+        self.assertIs(sender.send.call_args.kwargs["indices_event"], events[2])
+        sender.drop_prefetched_send_indices.assert_not_called()
+
+        # The checkpoint's drop forgets them and tells the sender.
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        self.assertIsNotNone(req.disagg_send_prefetch)
+        _drop_send_prefetch(req)
+        self.assertIsNone(req.disagg_send_prefetch)
+        sender.drop_prefetched_send_indices.assert_called_once_with()
+
+        # A metadata row on the GPU is written after the early copies: the transfer
+        # must wait for that write too, or decode waits forever for the row's room.
+        order = []
+        scheduler.device_module.Event = lambda: Mock(
+            record=lambda _: order.append("event")
+        )
+        scheduler.disagg_metadata_buffers = Mock(
+            spec=MetadataBuffers,
+            on_device=True,
+            set_buf=lambda *_: order.append("row"),
+        )
+        with patch(
+            "sglang.srt.disaggregation.prefill.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            _prefetch_last_send_indices(scheduler, SimpleNamespace(reqs=[req]))
+        sender.send.side_effect = lambda *_, **__: order.append("send")
+        SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
+        self.assertEqual(order, ["event", "row", "event", "send"])
 
 
 class TestTryDcpPack(CustomTestCase):
@@ -280,19 +345,20 @@ class TestTryDcpPack(CustomTestCase):
         mgr = object.__new__(NixlKVManager)
         mgr.kv_args = SimpleNamespace(kv_data_ptrs=[kv.data_ptr()], num_draft_entries=0)
         dst = SimpleNamespace(
-            dst_dcp_rank=1, dst_dcp_size=2, dcp_token_item_lens=[item_len]
+            layout=nixl_peer_layout(dcp_rank=1, dcp_size=2),
+            dcp_token_item_lens=[item_len],
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
+                "sglang.srt.disaggregation.common.dcp.pack.device_stream_context",
                 return_value=nullcontext(),
             ),
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
+                "sglang.srt.disaggregation.common.dcp.pack.copy_mla_rows_into_pack"
             ) as copy_mock,
         ):
             packed = mgr._pack_dcp_rank_once(buf, dst, src, {})
-            dst.dst_dcp_size = 4
+            dst.layout = nixl_peer_layout(dcp_rank=1, dcp_size=4)
             overflow = mgr._pack_dcp_rank_once(buf, dst, src, {})
 
         self.assertIsNone(overflow)
@@ -304,6 +370,178 @@ class TestTryDcpPack(CustomTestCase):
         pack_view = copy_mock.call_args.args[2]
         self.assertEqual(pack_view.storage_offset(), pack_offset)
         self.assertEqual(pack_view.numel(), src.size * item_len)
+
+    def test_dcp_pack_skips_elided_zero_entries(self):
+        self.assertEqual(
+            dcp_pack_buffer_bytes(
+                [256, 0, 256], page_size=64, max_tokens=16, dcp_size=2
+            ),
+            2 * 8 * (4 + 4),
+        )
+        pack = torch.zeros(64, dtype=torch.uint8)
+        gather_stream = Mock()
+        buf = type(
+            "Buf",
+            (),
+            {
+                "buffer": pack,
+                "fits": lambda self, n: n <= pack.numel(),
+                "get_ptr": lambda self: 0x2000,
+                "get_size": lambda self: pack.numel(),
+                "get_gather_stream": lambda self: gather_stream,
+                "producer_stream": lambda self: Mock(),
+            },
+        )()
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.dcp.pack.device_stream_context",
+                return_value=nullcontext(),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.dcp.pack.copy_mla_rows_into_pack"
+            ) as copy_mock,
+        ):
+            packed = try_pack_dcp_src(
+                pack_buffer=buf,
+                kv_data_ptrs=[0xA000, 0xB000, 0xC000],
+                src_token_indices=np.array([1, 3], dtype=np.int64),
+                token_item_lens=[8, 0, 12],
+            )
+        self.assertIsNotNone(packed)
+        ptrs, indices = packed
+        self.assertEqual(ptrs, [0x2000, 0x2000 + 16, 0x2000 + 16])
+        np.testing.assert_array_equal(indices, [0, 1])
+        self.assertEqual(copy_mock.call_args.args[0], [0xA000, 0xC000])
+        self.assertEqual(copy_mock.call_args.args[3], [8, 12])
+
+
+class TestDcpTransferPlanPartitionsAcrossDecodeRanks(CustomTestCase):
+    """PD + DCP, without a transport: does every prefill token reach the one
+    decode rank that will later read it?
+
+    The transfer plan and decode-side attention derive ownership independently --
+    the plan from (dcp_rank - chunk_start) % dcp_size, attention from
+    maybe_dcp_kernel_indices' slot % dcp_size == dcp_rank, row = slot //
+    dcp_size. If those ever disagree, KV lands on a rank that never reads it and
+    decode is silently wrong rather than failing, so the agreement is asserted
+    here rather than left to an end-to-end transfer.
+    """
+
+    @staticmethod
+    def _collect(num_tokens, dcp_size, *, page_size=1, offset=0):
+        """{global position: (owning rank, decode row)} as the plan assigns it."""
+        owned = {}
+        src = np.arange(offset, offset + num_tokens, dtype=np.int32)
+        # Wide enough that a destination page index is never the constraint.
+        dst = np.arange(offset + num_tokens + dcp_size, dtype=np.int32)
+        for rank in range(dcp_size):
+            plan = _plan(
+                src=src,
+                dst=dst,
+                page_size=page_size,
+                dcp_size=dcp_size,
+                dcp_rank=rank,
+                src_page_offset=offset,
+                num_kv_tokens=num_tokens,
+            )
+            for s, d in zip(
+                plan.target_src_token_indices.tolist(),
+                plan.target_dst_token_indices.tolist(),
+            ):
+                assert s not in owned, f"token {s} claimed by two ranks"
+                owned[s] = (rank, d)
+        return owned
+
+    def test_every_token_reaches_exactly_one_rank_at_the_owner_rule_row(self):
+        for dcp_size in (2, 4, 8):
+            with self.subTest(dcp_size=dcp_size):
+                num_tokens = 8 * dcp_size + 3  # deliberately not a whole number
+                owned = self._collect(num_tokens, dcp_size)
+                # Complete, so no token is silently left behind.
+                self.assertEqual(sorted(owned), list(range(num_tokens)))
+                for pos, (rank, row) in owned.items():
+                    self.assertEqual(rank, pos % dcp_size)
+                    self.assertEqual(row, pos // dcp_size)
+
+    def test_a_chunk_boundary_does_not_break_the_global_partition(self):
+        """Chunked prefill sends a chunk at a time; ownership stays global.
+
+        An odd chunk size is the case that matters: the stride start has to shift
+        per chunk, or chunk two repeats chunk one's ranks and drops its own.
+        """
+        dcp_size, chunk = 2, 3
+        combined = {}
+        for offset in (0, chunk, 2 * chunk):
+            for pos, owner in self._collect(chunk, dcp_size, offset=offset).items():
+                self.assertNotIn(pos, combined)
+                combined[pos] = owner
+        self.assertEqual(sorted(combined), list(range(3 * chunk)))
+        for pos, (rank, row) in combined.items():
+            self.assertEqual((rank, row), (pos % dcp_size, pos // dcp_size))
+
+    def test_the_plan_agrees_with_the_attention_side_owner_rule(self):
+        """Cross-check against the helper decode actually localizes with."""
+        from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
+
+        dcp_size, num_tokens = 4, 32
+        owned = self._collect(num_tokens, dcp_size)
+        slots = torch.arange(num_tokens, dtype=torch.int64)
+        for rank in range(dcp_size):
+            with self.subTest(dcp_rank=rank):
+                rows = maybe_dcp_kernel_indices(slots, dcp_size, rank).tolist()
+                from_plan = sorted(row for _, (r, row) in owned.items() if r == rank)
+                self.assertEqual(sorted(rows), from_plan)
+
+
+class TestDcpPackPlatformGate(CustomTestCase):
+    """The pack gather runs on cuda and xpu; other devices take per-token RDMA.
+
+    XPU was gated out while copy_mla_rows_into_pack carried kv_data_ptrs as
+    int64, which cannot hold a USM address with bit 63 set. It now builds the
+    table through uint64, so the gate admits XPU. Returning no buffers is what
+    routes the sender to the per-token path, so it is the whole contract for the
+    devices still excluded.
+    """
+
+    KV_ARGS = SimpleNamespace(
+        kv_item_lens=[64 * 16],
+        num_draft_entries=0,
+        page_size=64,
+        gpu_id=0,
+        dsa_index_k_token_bytes=None,
+    )
+
+    def test_gate_admits_cuda_and_xpu_whatever_the_index(self):
+        from sglang.srt.disaggregation.common.dcp.pack import dcp_pack_supported
+
+        # "xpu:0" is what get_device().device hands the caller; the index must
+        # change no decision either way.
+        for device_type in ("cuda", "cuda:3", "xpu", "xpu:0"):
+            with self.subTest(device_type=device_type):
+                self.assertTrue(dcp_pack_supported(device_type))
+        for device_type in ("cpu", "hpu", "hpu:1"):
+            with self.subTest(device_type=device_type):
+                self.assertFalse(dcp_pack_supported(device_type))
+
+    def test_excluded_device_allocates_no_pack_buffer(self):
+        from sglang.srt.disaggregation.common.dcp.pack import init_dcp_pack_buffers
+
+        for device_type in ("cpu", "hpu"):
+            with self.subTest(device_type=device_type):
+                register_fn = Mock()
+                buffers = init_dcp_pack_buffers(
+                    register_fn, self.KV_ARGS, 2, 2, 512, device_type=device_type
+                )
+                self.assertEqual(buffers, [])
+                register_fn.assert_not_called()
+
+    def test_the_geometry_itself_is_packable(self):
+        """So the empty return above is the platform gate, not a sizing failure."""
+        from sglang.srt.disaggregation.common.dcp.pack import dcp_pack_buffer_bytes
+
+        self.assertGreater(
+            dcp_pack_buffer_bytes(self.KV_ARGS.kv_item_lens, 64, 512, 2), 0
+        )
 
 
 if __name__ == "__main__":
