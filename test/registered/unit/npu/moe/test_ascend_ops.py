@@ -519,6 +519,58 @@ class TestMegaMoEStateContract(CustomTestCase):
         self.assertFalse(out.forward_state.valid_topk_ids)
 
 
+class TestDeepGemmTiles(CustomTestCase):
+    def test_uneven_ranks_wait_for_peers_before_workspace_reuse(self):
+        """All ranks finish each tile in order. A single launch needs no waits."""
+        from sglang.srt.hardware_backend.npu.moe import deepgemm
+
+        group = "tp"
+        events = []
+
+        def run_tile(buffer, x, ids, weights, out):
+            events.append(len(x))
+            out.copy_(x + ids * weights)
+
+        def barrier(group):
+            events.append(group)
+
+        stream = SimpleNamespace(synchronize=lambda: events.append("sync"))
+        npu = SimpleNamespace(
+            is_current_stream_capturing=lambda: False,
+            current_stream=lambda device: stream,
+        )
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(deepgemm.dist, "barrier", barrier),
+        ):
+            for rows, longest, expected in (
+                (5, 5, [4, "sync", group, 1, "sync", group]),
+                (4, 5, [4, "sync", group, 0, "sync", group]),
+                (0, 5, [0, "sync", group, 0, "sync", group]),
+                (4, 4, [4]),
+                (0, 4, [0]),
+            ):
+                with self.subTest(rows=rows, longest=longest):
+                    events.clear()
+                    x = torch.arange(rows, dtype=torch.float32)[:, None]
+                    state = _MegaMoEState(
+                        group="ep",
+                        topk_ids=x.int() + 1,
+                        topk_weights=x + 2,
+                        buffer_capacity=4,
+                    )
+                    out = deepgemm._run_tiles(
+                        x,
+                        state,
+                        longest,
+                        device_group=group,
+                        buffer=None,
+                        run_tile=run_tile,
+                    )
+                    self.assertEqual(events, expected)
+                    self.assertTrue(torch.equal(out, x + (x + 1) * (x + 2)))
+
+
 class _OpRecorder(TorchDispatchMode):
     def __init__(self):
         super().__init__()

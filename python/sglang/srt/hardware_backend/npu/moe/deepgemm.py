@@ -6,7 +6,8 @@ Weight packing and tiled execution adapted from randgun/sglang's dsv41-perf-1202
 
 from __future__ import annotations
 
-from functools import partial
+from collections.abc import Callable
+from functools import cache, partial
 from inspect import signature
 from typing import TYPE_CHECKING
 
@@ -20,6 +21,8 @@ from sglang.srt.layers.moe.utils import is_sbo_enabled, is_tbo_enabled
 from sglang.srt.runtime_context import get_buffer, get_exec, get_parallel
 
 if TYPE_CHECKING:
+    from deep_gemm.mega.inference import SymmBuffer
+
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
     from sglang.srt.runtime_context import ParallelContext
@@ -28,6 +31,11 @@ if TYPE_CHECKING:
 # per source rank and expert (kNumFastSrcSlotsPerExpert).
 LOW_LATENCY_MAX_ROWS = 4096
 _COMBINE_MASK_BITS = 32
+
+
+@cache
+def _mega_moe_parameters(op: Callable) -> frozenset[str]:
+    return frozenset(signature(op).parameters)
 
 
 def should_scale_in_topk(top_k: int) -> bool:
@@ -40,7 +48,7 @@ def should_scale_in_topk(top_k: int) -> bool:
     from deep_gemm.mega import inference
 
     # Post-scaling needs one extra mask bit for the shared FFN.
-    params = signature(inference.fp8_fp4_mega_moe).parameters
+    params = _mega_moe_parameters(inference.fp8_fp4_mega_moe)
     return top_k == _COMBINE_MASK_BITS or "shared_routed_post_scale" not in params
 
 
@@ -72,10 +80,12 @@ def _validate_runtime_config(
         raise ValueError(
             "DeepGEMM MegaMoE shares one workspace and cannot overlap batches"
         )
+
     # TopK resolves physical expert IDs before dispatch. Online EPLB also
     # moves packed weights, whose storage layout the NPU migrator rejects.
     if execution.moe.enable_eplb:
         raise ValueError("DeepGEMM requires fixed expert placement. Disable EPLB.")
+
     if (
         config.activation != "silu"
         or config.gemm1_alpha is not None
@@ -100,7 +110,7 @@ def _install_packed_weights(
     return params
 
 
-def _fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
+def _routed_fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
     """Expose packed FP4 weights and E8M0 scales in DeepGEMM's storage format."""
     if weight.ndim != 3 or weight.dtype != torch.uint8:
         raise ValueError("Packed FP4 expert weights must be a 3D uint8 tensor")
@@ -115,7 +125,7 @@ def _fp4_pair(weight: torch.Tensor, scale: torch.Tensor) -> _WeightPair:
     return packed_weights, paired_scales
 
 
-def _mxfp8_pair(linear: torch.nn.Module) -> _WeightPair:
+def _shared_mxfp8_pair(linear: torch.nn.Module) -> _WeightPair:
     """Transpose shared-expert MXFP8 weights and their paired E8M0 scales."""
     weight = linear.weight.detach()
     scales = linear.weight_scale_inv.detach()
@@ -131,7 +141,9 @@ def _mxfp8_pair(linear: torch.nn.Module) -> _WeightPair:
     return weight.T.contiguous(), paired_scales.squeeze(-1)
 
 
-def _stage_activations(buffer, hidden_states, quantize) -> None:
+def _stage_activations(
+    buffer: SymmBuffer, hidden_states: torch.Tensor, quantize: Callable
+) -> None:
     num_rows = hidden_states.shape[0]
     quantized_states, scales = quantize(
         hidden_states.contiguous(),
@@ -148,7 +160,13 @@ def _stage_activations(buffer, hidden_states, quantize) -> None:
     scale_buffer.copy_(paired_scales.view_as(scale_buffer))
 
 
-def _stage_tile(buffer, hidden_states, topk_ids, topk_weights, quantize) -> None:
+def _stage_tile(
+    buffer: SymmBuffer,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    quantize: Callable,
+) -> None:
     """Stage only the inputs that MegaMHC and MegaGate did not write directly."""
     num_rows = hidden_states.shape[0]
     if num_rows == 0:
@@ -158,7 +176,7 @@ def _stage_tile(buffer, hidden_states, topk_ids, topk_weights, quantize) -> None
     if not mega_moe_input_in_buffer(hidden_states, buffer, num_rows):
         _stage_activations(buffer, hidden_states, quantize)
 
-    # MegaGate can write IDs and weights directly into these workspace slices.
+    # Direct MegaGate outputs are contiguous prefix views from route_slots().
     if topk_ids.data_ptr() != buffer.topk_idx.data_ptr():
         buffer.topk_idx[:num_rows].copy_(topk_ids)
     if topk_weights.data_ptr() != buffer.topk_weights.data_ptr():
@@ -166,7 +184,11 @@ def _stage_tile(buffer, hidden_states, topk_ids, topk_weights, quantize) -> None
 
 
 class DeepGemmMegaMoE:
-    """Own one layer's packed weights and share the EP buffer across layers."""
+    """Pack one layer's experts and use the EP group's shared workspace.
+
+    configure_layer binds the shared FFN and Combine policy before loading.
+    Pack routed weights at load time and shared weights after linear postprocessing.
+    """
 
     def __init__(self, config: MoeRunnerConfig, capacity: int):
         from deep_gemm import get_num_sms
@@ -174,15 +196,13 @@ class DeepGemmMegaMoE:
 
         parallel = get_parallel()
         _validate_runtime_config(config, parallel)
-        # Older MegaMoE kernels assert 32 AI cores only at the first launch.
-        # Check the launch API before replacing the checkpoint weights.
-        if (
-            get_num_sms() == 28
-            and "num_ai_cores" not in signature(inference.fp8_fp4_mega_moe).parameters
-        ):
+        # Fixed-grid builds check the core count only at launch, after weight packing.
+        cores = get_num_sms()
+        params = _mega_moe_parameters(inference.fp8_fp4_mega_moe)
+        if "num_ai_cores" not in params and cores != 32:
             raise ValueError(
-                "28-core MegaMoE requires a DeepGEMM-Ascend build with num_ai_cores "
-                "support. Install a compatible build or select the CANN provider."
+                f"This DeepGEMM build requires 32 AI cores, got {cores}. "
+                "Use a build with num_ai_cores support or select the CANN provider."
             )
 
         self.ops = inference
@@ -200,22 +220,6 @@ class DeepGemmMegaMoE:
         self.routed: _ExpertWeights | None = None
         self.shared: _ExpertWeights | None = None
         self._shared_expert: torch.nn.Module | None = None
-
-    def pack_routed_weights(self, layer: torch.nn.Module) -> None:
-        """Keep the checkpoint parameters registered and reuse their packed views."""
-        if self.routed is not None:
-            raise RuntimeError("DeepGEMM weights can only be packed once")
-
-        gate_up = (layer.w13_weight, layer.w13_weight_scale_inv)
-        down = (layer.w2_weight, layer.w2_weight_scale_inv)
-        packed = self.ops.transform_weights_for_mega_moe(
-            _fp4_pair(*gate_up), _fp4_pair(*down)
-        )
-        self.routed = _install_packed_weights((gate_up, down), packed)
-        layer._derived_weight_cache_error = (
-            "Online weight updates are unsupported for packed Ascend DeepGEMM weights. "
-            "Restart the worker to load a different checkpoint."
-        )
 
     def configure_layer(self, moe) -> None:
         if not moe._shared_expert_tp1 or moe.n_shared_experts not in (1, 2):
@@ -237,40 +241,21 @@ class DeepGemmMegaMoE:
             )
         self._shared_expert = moe.shared_experts
 
-    def buffer_key(self, is_draft: bool):
-        return self.group, "deepgemm", is_draft, self.low_latency
+    def pack_routed_weights(self, layer: torch.nn.Module) -> None:
+        """Keep the checkpoint parameters registered and reuse their packed views."""
+        if self.routed is not None:
+            raise RuntimeError("DeepGEMM weights can only be packed once")
 
-    def bind_mhc_input(self):
-        """Use the same MXFP8 scale rule whether or not a batch fits in one tile."""
-        # MegaMHC uses ceil(log2(max(amax, 1e-4) / 448)) per block.
-        self._quantize = partial(
-            torch.ops.npu.npu_dynamic_mx_quant, scale_alg=1, max_low_bound=1e-4
+        gate_up = (layer.w13_weight, layer.w13_weight_scale_inv)
+        down = (layer.w2_weight, layer.w2_weight_scale_inv)
+        packed = self.ops.transform_weights_for_mega_moe(
+            _routed_fp4_pair(*gate_up), _routed_fp4_pair(*down)
         )
-        return self.mhc_input
-
-    def mhc_input(self, x: torch.Tensor) -> MegaMoeInput | None:
-        """Borrow activation slots for the target model's next single-tile MoE."""
-        rows = x.shape[0]
-        if rows > self.capacity:
-            return None
-        buffer = self._registered_buffer(is_draft=False)
-        if buffer is None:
-            return None
-        # On Ascend the shared and routed experts read the same MXFP8 scales.
-        return MegaMoeInput(buffer, rows, buffer.x[:rows], buffer.x_sf[:rows], None, 0)
-
-    def _registered_buffer(self, is_draft: bool):
-        """Borrow existing slots. Only a collective call can allocate the buffer."""
-        entry = get_buffer(_BUFFER_NAME, dict).get(self.buffer_key(is_draft))
-        if entry is None or entry[0] != self.geometry:
-            return None
-        return entry[1]
-
-    def route_slots(self, is_draft: bool, rows: int):
-        buffer = self._registered_buffer(is_draft)
-        if buffer is None:
-            return None
-        return buffer.topk_idx[:rows], buffer.topk_weights[:rows]
+        self.routed = _install_packed_weights((gate_up, down), packed)
+        layer._derived_weight_cache_error = (
+            "Online weight updates are unsupported for packed Ascend DeepGEMM weights. "
+            "Restart the worker to load a different checkpoint."
+        )
 
     def pack_shared_weights(self) -> None:
         """Pack each shared FFN once after checkpoint processing, before KV sizing."""
@@ -287,7 +272,7 @@ class DeepGemmMegaMoE:
         gate_up = self._shared_expert.gate_up_proj
         down = self._shared_expert.down_proj
         packed = self.ops.transform_weights_for_mega_moe(
-            _mxfp8_pair(gate_up), _mxfp8_pair(down)
+            _shared_mxfp8_pair(gate_up), _shared_mxfp8_pair(down)
         )
         self.shared = _install_packed_weights(
             (
@@ -298,8 +283,45 @@ class DeepGemmMegaMoE:
         )
         self._shared_expert = None
 
+    def buffer_key(self, is_draft: bool):
+        return self.group, "deepgemm", is_draft, self.low_latency
+
+    def _registered_buffer(self, *, is_draft: bool, rows: int) -> SymmBuffer | None:
+        """Borrow existing slots. Only a collective call can allocate the buffer."""
+        if rows > self.capacity:
+            return None
+        entry = get_buffer(_BUFFER_NAME, dict).get(self.buffer_key(is_draft))
+        if entry is None or entry[0] != self.geometry:
+            return None
+        return entry[1]
+
+    def route_slots(
+        self, is_draft: bool, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        buffer = self._registered_buffer(is_draft=is_draft, rows=rows)
+        if buffer is None:
+            return None
+        return buffer.topk_idx[:rows], buffer.topk_weights[:rows]
+
+    def bind_mhc_input(self) -> Callable[[torch.Tensor], MegaMoeInput | None]:
+        """Use the same MXFP8 scale rule whether or not a batch fits in one tile."""
+        # MegaMHC uses ceil(log2(max(amax, 1e-4) / 448)) per block.
+        self._quantize = partial(
+            torch.ops.npu.npu_dynamic_mx_quant, scale_alg=1, max_low_bound=1e-4
+        )
+        return self.mhc_input
+
+    def mhc_input(self, x: torch.Tensor) -> MegaMoeInput | None:
+        """Borrow activation slots for the target model's next single-tile MoE."""
+        rows = x.shape[0]
+        buffer = self._registered_buffer(is_draft=False, rows=rows)
+        if buffer is None:
+            return None
+        # On Ascend the shared and routed experts read the same MXFP8 scales.
+        return MegaMoeInput(buffer, rows, buffer.x[:rows], buffer.x_sf[:rows], None, 0)
+
     def run(
-        self, x: torch.Tensor, buffer, state: _MegaMoEState, max_rows: int
+        self, x: torch.Tensor, buffer: SymmBuffer, state: _MegaMoEState, max_rows: int
     ) -> torch.Tensor:
         if (
             x.dtype != torch.bfloat16
@@ -308,15 +330,16 @@ class DeepGemmMegaMoE:
         ):
             raise ValueError("DeepGEMM expects token-major BF16 input")
 
-        if max_rows <= state.buffer_capacity:
-            output = x.new_empty(x.shape)
-            self._run_tile(buffer, x, state.topk_ids, state.topk_weights, output)
-            return output
+        return _run_tiles(
+            x,
+            state,
+            max_rows,
+            device_group=self.group,
+            buffer=buffer,
+            run_tile=self._run_tile,
+        )
 
-        run_tile = partial(self._run_tile, buffer)
-        return _run_prefill_tiles(x, state, max_rows, self.group, run_tile)
-
-    def _run_tile(self, buffer, x, ids, weights, out):
+    def _run_tile(self, buffer: SymmBuffer, x, ids, weights, out) -> None:
         _stage_tile(buffer, x, ids, weights, self._quantize)
         gate_up, down = self.routed
         shared_gate_up, shared_down = self.shared
@@ -332,24 +355,40 @@ class DeepGemmMegaMoE:
         )
 
 
-def _run_prefill_tiles(x, state, max_rows, device_group, run_tile):
+def _run_tiles(
+    x: torch.Tensor,
+    state: _MegaMoEState,
+    max_rows: int,
+    *,
+    device_group: dist.ProcessGroup,
+    buffer: SymmBuffer,
+    run_tile: Callable,
+) -> torch.Tensor:
     """Every EP rank serves the longest peer, even after exhausting its own rows."""
+    capacity = state.buffer_capacity
+    if max_rows <= capacity:
+        output = x.new_empty(x.shape)
+        run_tile(buffer, x, state.topk_ids, state.topk_weights, output)
+        return output
+
     if torch.npu.is_current_stream_capturing():
         raise RuntimeError(
             f"DeepGEMM graph needs {max_rows} rows per rank, but the workspace "
-            f"holds {state.buffer_capacity}. Use smaller graph buckets."
+            f"holds {capacity}. Use smaller graph buckets."
         )
     if device_group is None:
         raise RuntimeError("Tiled MegaMoE requires a TP device group")
     output = x.new_empty(x.shape)
     stream = torch.npu.current_stream(x.device)
-    capacity = state.buffer_capacity
     for start in range(0, max_rows, capacity):
         tile = slice(start, start + capacity)
         # A longer peer can force tiling even if all local rows fit. A slice
         # would lose the tag that identifies MegaMHC's prequantized input.
-        local = x if start == 0 and x.shape[0] <= capacity else x[tile]
-        run_tile(local, state.topk_ids[tile], state.topk_weights[tile], output[tile])
+        reuse_input = start == 0 and x.shape[0] <= capacity
+        local = x if reuse_input else x[tile]
+        run_tile(
+            buffer, local, state.topk_ids[tile], state.topk_weights[tile], output[tile]
+        )
         # Finish local reads, then rendezvous on the same HCCL group as the
         # workspace. Even ranks with no rows must wait before reusing it.
         stream.synchronize()
