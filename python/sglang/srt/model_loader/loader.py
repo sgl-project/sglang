@@ -1436,10 +1436,12 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
     @staticmethod
-    def postprocess_weights(model, target_device):
+    def postprocess_weights(model, target_device, experts_only=False):
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
         for module, quant_method in _modules_with_quant_method(model):
+            if experts_only and not hasattr(module, "w13_weight"):
+                continue
             # When quant methods need to process weights after loading
             # (for repacking, quantizing, etc), they expect parameters
             # to be on the global target device. This scope is for the
@@ -1450,11 +1452,13 @@ class DefaultModelLoader(BaseModelLoader):
         finalize_gfx115_weight_padding(model)
 
     @staticmethod
-    def restore_weights_before_loading(model, target_device):
+    def restore_weights_before_loading(model, target_device, experts_only=False):
         """Undo in-place quant packing so fresh weights can be loaded."""
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
         for module, quant_method in _modules_with_quant_method(model):
+            if experts_only and not hasattr(module, "w13_weight"):
+                continue
             # AMX packing and the MXFP4 backend wrappers are duck-typed and cannot restore
             if isinstance(quant_method, QuantizeMethodBase):
                 with device_loading_context(module, target_device):

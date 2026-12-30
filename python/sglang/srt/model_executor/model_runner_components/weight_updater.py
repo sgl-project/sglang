@@ -277,7 +277,18 @@ class WeightUpdater:
             # with this load's other half.
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
-            DefaultModelLoader.restore_weights_before_loading(model, target_device)
+            # EPLB reloads only routed experts. Repacking untouched FP8 linear
+            # weights would transpose the inference layout a second time.
+            experts_only = (
+                weight_name_filter is not None
+                and type(active_loader) is DefaultModelLoader
+                and any(
+                    hasattr(module, "_fp8_reload_scales") for module in model.modules()
+                )
+            )
+            DefaultModelLoader.restore_weights_before_loading(
+                model, target_device, experts_only=experts_only
+            )
             with _model_source_scope(self.model_config, original_model_path):
                 if (
                     weight_name_filter is not None
@@ -287,7 +298,9 @@ class WeightUpdater:
                         DefaultModelLoader.load_weights_only(
                             model, iter, target_device, validate_complete=False
                         )
-                    DefaultModelLoader.postprocess_weights(model, target_device)
+                    DefaultModelLoader.postprocess_weights(
+                        model, target_device, experts_only=experts_only
+                    )
                 else:
                     active_loader.load_weights_and_postprocess(
                         model, iter, target_device

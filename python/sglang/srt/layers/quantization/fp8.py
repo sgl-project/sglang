@@ -3190,6 +3190,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        for name, (original, fused) in getattr(layer, "_fp8_reload_scales", {}).items():
+            if getattr(layer, name) is fused:
+                # A partial reload leaves the other experts in fused form.
+                # Seed both gate/up scales from the current (possibly moved) slot.
+                original.data.copy_(fused.unsqueeze(-1) if fused.ndim else fused)
+                setattr(layer, name, original)
         if self._bi_state is not None:
             self._bi_state.restore_before_loading(layer, self.moe_runner_config)
         if not self._stages_deepgemm_scales():
@@ -3503,6 +3509,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # BF16 Marlin scales are faster than the E8M0-scale kernel.
         prepare_moe_fp8_layer_for_marlin(layer, [1, 32], torch.bfloat16)
 
+    @staticmethod
+    def _install_fused_scale(layer, name, value):
+        # Keep the checkpoint parameter with its loader, and the inference
+        # parameter at the address captured by CUDA graphs.
+        if not hasattr(layer, "_fp8_reload_scales"):
+            layer._fp8_reload_scales = {}
+        scales = layer._fp8_reload_scales
+        if name not in scales:
+            scales[name] = (getattr(layer, name), Parameter(value, requires_grad=False))
+        else:
+            scales[name][1].data.copy_(value)
+        setattr(layer, name, scales[name][1])
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.use_marlin:
             self._process_weights_for_marlin(layer)
@@ -3539,11 +3558,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         "fp8 MoE layer. Using the maximum across experts "
                         "for each layer. "
                     )
-                layer.w13_input_scale = torch.nn.Parameter(
-                    layer.w13_input_scale.max(), requires_grad=False
+                self._install_fused_scale(
+                    layer, "w13_input_scale", layer.w13_input_scale.max()
                 )
-                layer.w2_input_scale = torch.nn.Parameter(
-                    layer.w2_input_scale.max(), requires_grad=False
+                self._install_fused_scale(
+                    layer, "w2_input_scale", layer.w2_input_scale.max()
                 )
 
             # If ROCm, normalize the weights and scales to e4m3fnuz
@@ -3597,9 +3616,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         ) = scaled_fp8_quant(dq_weight, max_w13_scales[expert_id])
                         start += shard_size
 
-            layer.w13_weight_scale = torch.nn.Parameter(
-                max_w13_scales, requires_grad=False
-            )
+            self._install_fused_scale(layer, "w13_weight_scale", max_w13_scales)
 
             if _is_hip:
                 self.process_weights_hip_scale_padding(layer)
