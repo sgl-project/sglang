@@ -111,13 +111,7 @@ def _restore_hicache_l3_keys(snapshot: Optional[_HiCacheL3Snapshot]) -> None:
         runner.clear_hicache_storage()
     if not snapshot.saved_keys:
         return
-    is_sqlite = (
-        _is_sqlite_file(snapshot.keys_path)
-        if os.path.exists(snapshot.keys_path)
-        and os.path.getsize(snapshot.keys_path) > 0
-        else snapshot.is_sqlite
-    )
-    if is_sqlite:
+    if _is_sqlite_file(snapshot.keys_path) or snapshot.is_sqlite:
         with _l3_sqlite_conn(snapshot.keys_path) as conn, _l3_write_tx(conn):
             conn.executemany(
                 "INSERT OR IGNORE INTO hicache_entries (storage_key) VALUES (?)",
