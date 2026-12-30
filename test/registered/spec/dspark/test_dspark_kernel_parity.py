@@ -210,13 +210,12 @@ def _case_accept_sampling_split_gate(tc):
     gate = dspark_accept._split_eligible
     # Far above any threshold, so only the group and sampling checks can refuse.
     many = 10**12
-    for field in ("request_filtered_rows", "sampling_mask_batch_indices"):
-        info = SamplingBatchInfo(
-            vocab_size=VOCAB,
-            facts=dense.facts,
-            **{field: torch.tensor([1], device=DEVICE)},
-        )
-        tc.assertFalse(gate(group=group, sampling_info=info, num_logits=many))
+    captured = SamplingBatchInfo(
+        vocab_size=VOCAB,
+        facts=SamplingFacts(need_top_p=True, top_p_one_skips_renorm=True),
+        sampling_mask_batch_indices=torch.tensor([1], device=DEVICE),
+    )
+    tc.assertTrue(gate(group=group, sampling_info=captured, num_logits=many))
     seeded = SamplingBatchInfo(
         vocab_size=VOCAB, facts=SamplingFacts(need_top_p=True, seeded=True)
     )

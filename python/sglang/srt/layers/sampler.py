@@ -451,7 +451,7 @@ class Sampler(nn.Module):
                         probs = request_top_p_renorm(
                             probs,
                             sampling_info.top_ps,
-                            sampling_info,
+                            sampling_info.facts,
                             top_p_renorm_prob,
                         )
                     if sampling_info.facts.need_top_k:
@@ -505,9 +505,8 @@ class Sampler(nn.Module):
                             top_p_probs = request_top_p_renorm(
                                 capture_probs,
                                 capture_top_ps,
-                                sampling_info,
+                                sampling_info.facts,
                                 top_p_renorm_prob,
-                                capture_indices=capture_rows,
                             )
                             if filtered_probs is capture_probs:
                                 filtered_probs = top_p_probs

@@ -333,7 +333,9 @@ class TestSynthIDEngine(CustomTestCase):
             with self.subTest(rows=rows.tolist()):
                 adjusted = _without_request_filters(info, rows)
                 expected = baseline.clone().view(batch_size, width, 2)
-                expected[rows] = base.view_as(expected)[rows]
+                # Row 0 has top_p=1, so nothing filters it either.
+                kept = [0, *rows.tolist()]
+                expected[kept] = base.view_as(expected)[kept]
                 eagle = eagle_utils._apply_joint_top_k_top_p(
                     base, adjusted, width, None, renorm
                 )

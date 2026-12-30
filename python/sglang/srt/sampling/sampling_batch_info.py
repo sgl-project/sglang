@@ -45,6 +45,9 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     need_top_k: bool = False
     need_top_p: bool = False
     need_min_p: bool = False
+    # A top_p=1 row skips the top-p kernel, whose rounded prefix sums can drop its
+    # tail: some such row is captured, or its watermark already filtered it.
+    top_p_one_skips_renorm: bool = False
     # Whether torch_npu.npu_top_k_top_p takes every row.
     npu_top_k_top_p_eligible: bool = False
     # The largest top_k, or None when some row samples from the whole vocabulary.
@@ -111,7 +114,6 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
     penalties: Optional[PenaltyRows] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.
     watermark: Optional[WatermarkRows] = None
-    request_filtered_rows: Optional[torch.Tensor] = None
     # The rows' logit_bias entries, None unless some row has a logit_bias.
     logit_bias: Optional[LogitBiasRows] = None
 
@@ -261,6 +263,8 @@ class SamplingBatchInfo(msgspec.Struct, frozen=True, eq=False):
 
         facts = msgspec.structs.replace(
             facts,
+            top_p_one_skips_renorm=facts.need_top_p
+            and any(reqs[i].sampling_params.top_p == 1.0 for i in mask_rows),
             grammar=grammars is not None,
             watermark=watermark is not None,
             penalties=penalties is not None,

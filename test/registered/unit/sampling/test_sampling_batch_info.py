@@ -448,6 +448,26 @@ class TestStepBuilds(CustomTestCase):
         self.assertIsNone(info.sampling_mask_batch_indices)
         self.assertIsNone(info.sampling_mask_top_ks)
 
+    def test_only_a_captured_top_p_one_row_skips_the_renorm(self):
+        for top_ps, captured, skips in (
+            ((1.0, 0.9), 0, True),
+            ((1.0, 0.9), 1, False),
+            ((0.8, 0.9), 0, False),
+        ):
+            with self.subTest(top_ps=top_ps, captured=captured):
+                info = SamplingBatchInfo.for_launch(
+                    [
+                        make_sampling_req(
+                            top_p=top_p, return_sampling_logprobs=i == captured
+                        )
+                        for i, top_p in enumerate(top_ps)
+                    ],
+                    vocab_size=VOCAB_SIZE,
+                    device=DEVICE,
+                    facts=SamplingFacts(need_top_p=True),
+                )
+                self.assertEqual(info.facts.top_p_one_skips_renorm, skips)
+
     def test_builtin_page_guard_runs_without_external_processor_flag(self):
         page_guard_req = make_sampling_req(
             origin_input_ids=[7, 20],

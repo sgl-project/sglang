@@ -26,7 +26,7 @@ import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 try:
     import flashinfer.sampling as _flashinfer_sampling
@@ -68,28 +68,13 @@ def renorm_deterministic() -> bool:
 def request_top_p_renorm(
     probs: torch.Tensor,
     top_ps: torch.Tensor,
-    sampling_info: object,
+    facts: SamplingFacts,
     renorm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-    *,
-    capture_indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     filtered = renorm(probs, top_ps)
-    if not isinstance(sampling_info, SamplingBatchInfo):
+    if not facts.top_p_one_skips_renorm:
         return filtered
-    if sampling_info.sampling_mask_batch_indices is not None:
-        # The kernel's rounded prefix sums can drop the tail of a top_p=1 row, whose
-        # sampled token would then have no probability to return.
-        torch.where(top_ps.view(-1, 1) < 1, filtered, probs, out=filtered)
-    rows = sampling_info.request_filtered_rows
-    if rows is None:
-        return filtered
-    mask = torch.zeros_like(sampling_info.top_ps, dtype=torch.bool)
-    mask.index_fill_(0, rows, True)
-    if capture_indices is not None:
-        mask = mask.index_select(0, capture_indices)
-    elif probs.shape[0] != mask.shape[0]:
-        mask = mask.repeat_interleave(probs.shape[0] // mask.shape[0])
-    return torch.where(mask.view(-1, 1), probs, filtered)
+    return torch.where(top_ps.view(-1, 1) < 1, filtered, probs)
 
 
 def _top_p_renorm_prob(

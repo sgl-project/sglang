@@ -767,7 +767,7 @@ def _apply_top_p(probs, sampling_info, draft_token_num, top_p_renorm_prob):
         probs = request_top_p_renorm(
             probs,
             torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
-            sampling_info,
+            sampling_info.facts,
             top_p_renorm_prob,
         )
         maybe_detect_nan(probs, "verify: target_probs after top_p_renorm")
