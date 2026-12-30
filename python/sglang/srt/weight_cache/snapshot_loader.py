@@ -1236,15 +1236,16 @@ class WeightSnapshotLoader(BaseModelLoader):
         """Owner: export and attest ``model`` right after its raw load."""
         try:
             # Freeze the reference before export can mutate the raw model.
-            attestation = validator.attest(model=model, spec=spec)
+            reference = validator.observe(model=model, spec=spec)
             storages, payload = load_diff.export(
                 model=model, constructed=constructed, spec=spec
             )
+            reference.check_storages(storages)
             return Exported(
                 storages=storages,
                 shared=_shareable_storages(model, storages),
                 load_diff=payload,
-                attestation=attestation,
+                attestation=reference.attestation,
             )
         except Exception as e:  # synced in publish_snapshot, so no rank waits
             logger.exception("Snapshot export failed")

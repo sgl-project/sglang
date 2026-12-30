@@ -31,7 +31,6 @@ from .format import (
     decode_manifest,
     encode_manifest,
     encode_path,
-    storage_digests,
     walk_model,
 )
 from .memory import (
@@ -68,15 +67,15 @@ def export(
         )
     tic = time.perf_counter()
     device = _model_device(model)
-    after = walk_model(model, module_level=constructed.module_level, keep_objects=True)
-    modules_now, removed, problems = _module_changes(constructed, after, model)
+    after = walk_model(model, module_level=constructed.module_level)
+    removed, problems = _module_changes(constructed, after)
     problems += _localize(after, device)
 
     table = build_storage_table(after.tensors, device)
     problems += table.problems
     tensor_ids, tensors = _tensor_entries(after, table)
     ctx = _encode_context(constructed, after, table, tensor_ids, device)
-    ops = _diff(constructed, after, ctx, modules_now, problems)
+    ops = _diff(constructed, after, ctx, problems)
 
     problems += _address_keys(after, ctx)
     problems += _local_address_keys(after, ctx)
@@ -84,16 +83,10 @@ def export(
     if problems:
         raise SnapshotError("cannot hand the loaded model to a reader", problems)
 
-    t_digest = time.perf_counter()
-    digests = storage_digests([whole for _, _, whole in table.storages])
-    digest_s = time.perf_counter() - t_digest
     manifest = Manifest(
         version=FORMAT_VERSION,
         structure=Structure(*constructed.structure),
-        storages=[
-            StorageEntry(nbytes, where, digest)
-            for (where, nbytes, _), digest in zip(table.storages, digests)
-        ],
+        storages=[StorageEntry(nbytes, where) for where, nbytes, _ in table.storages],
         tensors=tensors,
         registered=_registries(after, tensor_ids),
         places=_places(after, tensor_ids),
@@ -113,7 +106,6 @@ def export(
         "ops": len(ops),
         "local": len(manifest.local),
         "manifest_bytes": len(payload),
-        "digest_s": digest_s,
         "export_s": time.perf_counter() - tic,
     }
     logger.info("load-diff: exported %s", stats)

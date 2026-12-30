@@ -92,7 +92,10 @@ export transport consumes and repacks its storages.
 
 ## Core Load-Diff Pipeline (Part D1)
 
-`load_diff` drives snapshot export on the owner and zero-post-processing installation on the reader using a single generic model walk (`load_diff.format.walk_model`) with no per-model code:
+The owner builds a replay plan from the changes between construction and
+checkpoint loading. After post-processing, it also observes the raw model
+before export. The reader replays the plan and then validates the installed
+model against that observation. Only the validator hashes weight bytes.
 
 ```text
 Owner (raw load)                                  Reader (snapshot hit)
@@ -103,7 +106,7 @@ Owner (raw load)                                  Reader (snapshot hit)
    - ordered child module keys & hook tables
    - initial plain attributes & module-level ids
 3. DefaultModelLoader.load_weights() (incl. postprocess)
-4. validator.attest(model, spec)
+4. validator.observe(model, spec)
 5. export(model, constructed, spec)               1. _build_skeleton() on meta device
    - walk_model() after post-processing           2. check_install(skeleton, manifest, spec)
    - reject unsupported module edits, hook edits,    - decode & validate manifest format
@@ -111,19 +114,34 @@ Owner (raw load)                                  Reader (snapshot hit)
      tables, scratch/tensor overlaps                 - dry-run reachability, writability & ref guards
    - pack unique storages (preserving aliases,       - leaves skeleton & process state untouched
      offsets, dtypes, shapes, strides)            3. transport.fetch() -> uint8 storages
-   - compute per-storage BLAKE3 digests           4. install(skeleton, manifest, storages, spec)
-   - emit msgpack Manifest (FORMAT_VERSION)          - rebuild tensor views & swap_tensors() when possible
+   - emit msgpack Manifest (FORMAT_VERSION)       4. install(skeleton, manifest, storages, spec)
+                                                     - rebuild tensor views & swap_tensors() when possible
                                                      - update parameter/buffer registries
                                                      - allocate zeroed reader-owned process-local tensors
                                                      - replay attribute ops (set / fill / del)
-                                                     - _verify_install() self-check (views, ops, BLAKE3)
+                                                     - verify tensor bindings after replay
                                                   5. validator.validate(model, storages, attestation, spec)
 ```
 
 ### Where to read the code
 
 Start with the four entry points in [`load_diff/`](load_diff/__init__.py).
-The [model walk and manifest format](load_diff/format.py) are shared by the owner and reader.
+[`walk.py`](walk.py) contains `ModelWalker` and the common and model-specific
+handlers. Each pass creates a fresh walker and one visitor.
+
+- [`ExportVisitor`](load_diff/format.py) gives registered tensors their
+  canonical paths first. It revisits shared containers so that replay can
+  bind every path to each tensor. It stops at cycles and module-level objects.
+- [`ValidationVisitor`](validator.py) fingerprints the live graph in field
+  order. It records a reference on every repeat, so two paths to one list
+  are distinguishable from two lists containing the same tensor. It never
+  consumes the exporter's paths, IDs or change list.
+
+The visitors share traversal code, so a bug in child enumeration could affect
+both. Roundtrip tests also check the tensor bindings and alias relationships
+directly.
+
+### Snapshot construction and replay
 
 - **Owner.** [`construction.py`](load_diff/construction.py) records the baseline.
   [`exporter.py`](load_diff/exporter.py) builds the storage and tensor tables and
@@ -131,8 +149,8 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
 - **Reader.** [`installer.py`](load_diff/installer.py) runs the
   [compatibility checks](load_diff/checks.py) before fetch, then rebuilds tensor
   views and registries after fetch. [`replay.py`](load_diff/replay.py) binds the
-  remaining paths and applies the operations. [`verify.py`](load_diff/verify.py)
-  checks the installed model against the manifest.
+  remaining paths, applies the operations and checks that later operations
+  have preserved each tensor binding.
 - **Shared rules.** [`memory.py`](load_diff/memory.py) handles scratch storage
   and process-specific pointers. [`guards.py`](load_diff/guards.py) checks
   references and writes during both preflight and replay.
@@ -146,13 +164,15 @@ The [model walk and manifest format](load_diff/format.py) are shared by the owne
 3. **Process-local scratch tensors are never shipped.**
    Fields declared via `_process_local_fields` (e.g., mutable kernel workspaces) contribute no storage bytes. `_localize()` rejects any overlap between scratch byte ranges and exported storages (including zero-element views, sliced storages, and distinct storage wrappers over overlapping bytes). Each reader allocates its own zeroed tensor of the recorded dtype/shape/device and binds all of its alias places.
 4. **Write and reference guards.**
-   - `_writable()` and `validate_manifest()` forbid modifying PyTorch bookkeeping (`_parameters`, `_buffers`, `_modules`, hook tables, reserved `MODULE_FIELDS` names), boundaries, or process-global module-level objects (`is_module_level_object`).
+   - `_writable()` and `validate_manifest()` forbid modifying PyTorch bookkeeping (`_parameters`, `_buffers`, `_modules`, hook tables, reserved `MODULE_FIELDS` names), boundaries, or process-global objects. Preflight and replay each build a fresh `ModuleLevel` index on the first lookup that needs it. Direct parameter and buffer registrations skip that lookup. The owner still records globals before loading weights.
    - `_valid_ref_path()` and `_protected_ids()` prevent `["ref", path]` operations from aliasing a protected bookkeeping dict or global object under a new attribute.
    - `_address_keys()`, `_local_address_keys()`, and `_address_tensors()` reject raw pointer addresses stored as dict keys (including inside tuple keys) or 64-bit integer pointer tables.
-5. **Self-test vs. independent validation.**
-   `_verify_install()` checks replay against the export manifest.
-   [The validator](validator.py) compares the installed model against a
-   separate observation of the raw model, including fields export may miss.
+5. **Final-state validation.**
+   `load_diff.install()` checks that rebuilt tensors use the supplied storage
+   and that each replayed path still points to its intended tensor. Callers
+   must run [the validator](validator.py) after `eval()` and before inference
+   or write-back. Validation compares the live model with the raw observation,
+   including fields that the exporter may have missed.
 
 ## Final-state validation (Part E1, draft)
 
@@ -162,8 +182,9 @@ another model, exercise its checkpoint loader and post-processing, then
 check export, installation on meta, and validation against the raw model.
 An object can be readable by the validator but impossible to replay.
 
-The owner calls `attest` after post-processing and before export. Only the
-exporter records construction state. The reader checks the format before
+The owner calls `observe` after post-processing and before export. It
+checks each exported allocation against the ranges covered by the
+observation. Addresses stay local to the owner. The reader checks the format before
 fetching bytes, then calls `validate` after install and evaluation setup.
 The two processes never need simultaneous access to the reference model.
 The manifest binds the reference to a load specification and rank.
@@ -183,13 +204,15 @@ BLAKE3 digests. Mismatches identify the affected categories.
   inside it. CUDA hashing runs on the current stream. The caller must finish
   writes on other streams before observation. Scratch declared through
   `_process_local_fields` keeps its layout and aliases. Reader scratch must
-  start zeroed and must not overlap fetched storage.
+  start zeroed and must not overlap fetched storage. Every fetched allocation
+  must match a distinct live non-scratch range, since a write-back can
+  republish the entire set. The model may own additional allocations.
 
 The Python fingerprint assumes trusted, identical code in both processes.
 It preserves instance field order because a forward pass can iterate
 `vars(self)`. Supported helpers include enums, ranges, named tuples,
 `msgspec.Struct` records, partial functions, dictionary-backed dataclasses
-and the explicit helper types in `validator.py`. Function references include
+and the explicit helper types in `walk.py`. Function references include
 their identity in that build, defaults and captured state. Validation never
 calls a model function to discover its value.
 
@@ -198,14 +221,22 @@ are compared in sorted key order. Checkpoint paths and the top-level serving
 limit (`context_len`) stay local to the reader. Derived fields on model layers
 still participate in validation, including the order of ordinary mappings.
 
-`_Walk.visit` compares immutable values by content before tracking references.
-The dispatcher starts with common `_HANDLERS` and looks up a lazy handler
-factory in `_MODEL_HANDLERS` by `LoadSpec.model_class`. Register an exact
-class with `_fields` when all its state lives in `vars(obj)`. Otherwise give
-it a dedicated handler and call `visit` on its children to preserve aliases
-and cycles. Modules, dataclasses, HF configs and `msgspec.Struct` records
-have generic handlers. Unknown types raise `ValidationError` with the field
-path.
+The validation visitor compares immutable values by content and collects
+distinct tensors in graph order. A later tensor can contain an earlier view,
+so the layout pass resolves storage ranges after the walk. The visitor batches
+MessagePack records without changing their byte order and tracks references
+before reusing the encoding of empty hook dictionaries.
+
+### Adding handlers
+
+Keep handlers in [`walk.py`](walk.py). Both visitors use `COMMON_HANDLERS`.
+Validation also uses `_STATE_HANDLERS` and a lazy factory selected from
+`_MODEL_HANDLERS` by `LoadSpec.model_class`. Map an exact helper class to
+`ModelWalker.fields` if `vars(obj)` fully describes it. For runtime objects,
+write a handler that emits their logical state and calls `walk.visit` for
+children. A validation handler alone cannot make a value replayable.
+Export only follows paths it can reconstruct and keeps callable objects
+opaque. Unknown validation types raise `ValidationError` with the field path.
 
 Transformers can set `_is_hf_initialized` on modules during ordinary
 construction and leave it absent on meta. The exporter replays the owner's
@@ -231,17 +262,17 @@ provenance. A matching digest alone cannot prove zero-copy sharing.
 
 ## Rebuildable NamedTuples & Shared Scratch Storage (Part D1 Extension)
 
-The load-diff format stays at version 1. Readers accept existing snapshots, and
-writers keep the original four-field `Local` array unless an entry shares
-storage with an earlier one. Older readers reject snapshots that use the fifth
-`same_as` field or the new `ntuple` tag.
+Load-diff format 2 stores only size and device placement per storage. The
+attestation covers the bytes once per side. Snapshot revision 6 gives older
+entries a different lookup key. The fifth field of each `Local` entry is
+the index of the scratch allocation it shares, or `None` for the root.
 
 The model walk rejects NamedTuples with an instance `__dict__`, even when
 loading retains the original tuple. Otherwise changes to attributes outside
 the tuple items would be lost. Readers also reject such classes before rebuilding them.
 
 - **Rebuildable NamedTuples (`["ntuple", mod, qual, items]`)**: Some models (e.g. DeepSeek-V4.1 `HcSubLayer`) rebuild lightweight `NamedTuple` holders after weight loading. Reconstruction is restricted strictly to `REBUILDABLE_CLASSES` already loaded in `sys.modules` via `tuple.__new__` (never running custom constructors, rejecting instances with `__dict__`). `check_install()` validates allowlist membership, exact `_fields` arity, and any nested `["ref", ...]` / `["module", ...]` targets before bytes move; during `install()`, allowlist membership, `_fields` arity, and nested `["ref", ...]` paths are re-checked before decoding each operation (nested `["module", ...]` targets resolve during decoding). Shared rebuilt `NamedTuple` instances preserve identity via `["ref", ...]`.
-- **Process-local `same_as` sharing**: `Local.same_as` preserves distinct tensor objects (e.g. `workspace` and `workspace.detach()`) backed by a single reader-owned scratch storage, enforcing canonical root references and matching `(dtype, shape, where)` in `validate_manifest()` and verifying storage sharing in `_verify_install()`.
+- **Process-local `same_as` sharing**: `Local.same_as` preserves distinct tensor objects (e.g. `workspace` and `workspace.detach()`) backed by a single reader-owned scratch storage, enforcing canonical root references and matching `(dtype, shape, where)` in `validate_manifest()` and verifying storage sharing in the validator's layout digest.
 
 ## Coordinating weight loads (Part C)
 
