@@ -11,7 +11,9 @@ from typing import Any, Awaitable, Callable
 
 from tqdm.auto import tqdm
 
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.nomas import NomasPipelineConfig
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
     has_realtime_model_adapter,
 )
@@ -131,6 +133,168 @@ def auto_residency_skip_reason(server_args: ServerArgs) -> str | None:
     return None
 
 
+def _auto_residency_status(response: OutputBatch) -> str | None:
+    if isinstance(response.output, dict):
+        return response.output.get("status")
+    return None
+
+
+def allows_explicit_warmup_residency_calibration(server_args: ServerArgs) -> bool:
+    """Whether startup may run residency calibration with explicit resolutions."""
+    if server_args.warmup_resolutions is None:
+        return True
+    config = server_args.pipeline_config
+    return (
+        isinstance(config, PipelineConfig)
+        and config.calibrate_auto_residency_with_explicit_warmup_resolutions
+    )
+
+
+def _short_validation_step_limit(server_args: ServerArgs) -> int:
+    """Steps for the resident-only validation pass: one, unless the pipeline
+    requires a higher minimum step count."""
+    pipeline_class_name = server_args.pipeline_class_name
+    if pipeline_class_name:
+        from sglang.multimodal_gen.registry import get_pipeline_config_classes
+
+        config_classes = get_pipeline_config_classes(pipeline_class_name)
+        if config_classes is not None:
+            _, sampling_params_cls = config_classes
+            return max(1, int(sampling_params_cls.min_num_inference_steps))
+    return 1
+
+
+async def maybe_apply_auto_residency(
+    server_args: ServerArgs,
+    forward: Callable[[Any], Awaitable[OutputBatch]],
+) -> None:
+    """Adjust implicit component residency after warmup, then re-warm.
+
+    Runs between the synthetic warmup and the ready signal, so the residency
+    is frozen before ``/health`` turns 200. If an adjustment or its calibration
+    fails, the workers roll back that round and retain the last calibrated
+    placement; only a failed rollback raises and aborts startup.
+    """
+    from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+        AutoResidencyReq,
+    )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+        PLACEMENT_STATUS_ADJUSTED,
+        PLACEMENT_STATUS_ROLLBACK_FAILED,
+        PLACEMENT_STATUS_ROLLED_BACK,
+        PLACEMENT_STATUS_VALIDATED,
+    )
+
+    skip_reason = auto_residency_skip_reason(server_args)
+    if skip_reason is not None:
+        # Whoever asked for auto needs to hear why it did nothing; on any other
+        # server this is just a note about a mode they did not pick.
+        log = logger.info if server_args.performance_mode == "auto" else logger.debug
+        log("Auto residency: skipped (%s)", skip_reason)
+        return
+
+    logger.info(
+        "Server warmup complete; adjusting component residency for the "
+        "default workload (--performance-mode auto)."
+    )
+    # An optional placement adjustment may fail before changing any weights.
+    fail_open = allows_explicit_warmup_residency_calibration(server_args)
+
+    async def rollback_and_rewarm(error: Exception) -> None:
+        logger.warning(
+            "Post-adjustment calibration failed (%s); rolling back auto residency",
+            error,
+        )
+        rollback = await forward(AutoResidencyReq(action="rollback"))
+        if (
+            rollback.error is not None
+            or _auto_residency_status(rollback) != PLACEMENT_STATUS_ROLLED_BACK
+        ):
+            raise RuntimeError(
+                f"auto residency rollback failed: {rollback.error}"
+            ) from error
+        # Restore warm caches for the previous calibrated placement before
+        # turning ready. Once placement was mutated, failure to revalidate the
+        # restored state is unsafe to ignore.
+        await run_async_client_warmup(server_args, forward, rewarm=True)
+
+    try:
+        response = await forward(AutoResidencyReq(action="apply"))
+    except Exception as error:
+        if not fail_open:
+            raise
+        logger.warning(
+            "Auto residency apply request failed; continuing on the original "
+            "strategy: %s",
+            error,
+        )
+        return
+    status = _auto_residency_status(response)
+    recovering_from_oom = bool(
+        isinstance(response.output, dict) and response.output.get("recovering_from_oom")
+    )
+    if status == PLACEMENT_STATUS_ROLLBACK_FAILED:
+        raise RuntimeError(f"auto residency rollback failed: {response.error}")
+    if response.error is not None:
+        if status == PLACEMENT_STATUS_ROLLED_BACK:
+            await run_async_client_warmup(server_args, forward, rewarm=True)
+        logger.warning(
+            "Auto residency adjustment not applied; continuing on the original "
+            "strategy: %s",
+            response.error,
+        )
+        return
+    if status != PLACEMENT_STATUS_ADJUSTED:
+        if recovering_from_oom:
+            raise RuntimeError(
+                "default workload exceeds the VRAM budget and auto residency "
+                "found no feasible placement"
+            )
+        return
+
+    short_validation = bool(
+        isinstance(response.output, dict) and response.output.get("short_validation")
+    )
+    # This pass physically realizes the selected placement and measures phases
+    # that overlap under it. Resident-only changes need one minimum-step
+    # full-shape pass for memory safety; other changes retain the longer
+    # regression timing sample.
+    try:
+        validation_options = (
+            {"step_limit": _short_validation_step_limit(server_args)}
+            if short_validation
+            else {}
+        )
+        await run_async_client_warmup(
+            server_args,
+            forward,
+            rewarm=True,
+            **validation_options,
+        )
+    except Exception as error:
+        await rollback_and_rewarm(error)
+        return
+
+    try:
+        validation = await forward(AutoResidencyReq(action="validate"))
+    except Exception as error:
+        await rollback_and_rewarm(error)
+        return
+    validation_status = _auto_residency_status(validation)
+    if validation_status == PLACEMENT_STATUS_ROLLBACK_FAILED:
+        raise RuntimeError(f"auto residency rollback failed: {validation.error}")
+    if validation_status == PLACEMENT_STATUS_ROLLED_BACK:
+        await run_async_client_warmup(server_args, forward, rewarm=True)
+        return
+    if validation.error is not None or validation_status != PLACEMENT_STATUS_VALIDATED:
+        await rollback_and_rewarm(
+            RuntimeError(
+                validation.error
+                or "post-adjustment calibration returned no validation result"
+            )
+        )
+
+
 # Enough to clear a probe that overshot the card, few enough that a failure
 # which is not about probe size gives up quickly instead of walking the
 # workload down to nothing.
@@ -216,6 +380,7 @@ def build_client_warmup_reqs(
             warmup_audio_path=warmup_audio_path,
             return_warmup_result=True,
             server_based_warmup=True,
+            include_secondary_probe=not rewarm,
         )
 
     warmup_reqs = build_case(server_args)
@@ -233,12 +398,24 @@ def build_client_warmup_reqs(
         if req.is_warmup:
             req.extra["warmup_total"] = warmup_total
             if step_limit is not None:
-                req.num_inference_steps = min(req.num_inference_steps, step_limit)
+                floor = (
+                    int(type(req.sampling_params).min_num_inference_steps)
+                    if isinstance(req, Req)
+                    and isinstance(req.sampling_params, SamplingParams)
+                    else 1
+                )
+                req.num_inference_steps = min(
+                    req.num_inference_steps, max(step_limit, floor)
+                )
         if rewarm:
             # a repeat pass after an auto-residency change: keep it out of
             # the scheduler's warmup progress accounting (already at N/N)
             req.extra["server_warmup_rewarm"] = True
     return warmup_reqs
+
+
+class AutoResidencyProbeOOM(RuntimeError):
+    """An eligible GPU worker ran out of memory during its warmup probe."""
 
 
 async def _warm_replica(
@@ -252,6 +429,9 @@ async def _warm_replica(
         for _ in range(MAX_WARMUP_DEGRADE_ATTEMPTS):
             if response.error is None or not _is_out_of_memory(response.error):
                 break
+            # preserve the planner's failed target-shape measurement per replica
+            if auto_residency_skip_reason(server_args) is None:
+                raise AutoResidencyProbeOOM(response.error)
             lighter = _degrade_after_oom(server_args, req)
             if lighter is None:
                 break
@@ -299,8 +479,15 @@ async def run_async_client_warmup(
             ),
             return_exceptions=True,
         )
+        # Only a worker's probe OOM is recoverable. Never hide a different
+        # replica's fatal error behind the first replica's OOM.
         for result in results:
-            if isinstance(result, BaseException):
+            if isinstance(result, BaseException) and not isinstance(
+                result, AutoResidencyProbeOOM
+            ):
+                raise result
+        for result in results:
+            if isinstance(result, AutoResidencyProbeOOM):
                 raise result
     except Exception:
         if check_backend is not None:
@@ -318,6 +505,9 @@ def _warm_replica_sync(
         response = forward(req, replica=replica)
         for _ in range(MAX_WARMUP_DEGRADE_ATTEMPTS):
             if response.error is None or not _is_out_of_memory(response.error):
+                break
+            # preserve the planner's failed target-shape measurement per replica
+            if auto_residency_skip_reason(server_args) is None:
                 break
             lighter = _degrade_after_oom(server_args, req)
             if lighter is None:

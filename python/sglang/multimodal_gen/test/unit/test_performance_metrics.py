@@ -1106,6 +1106,7 @@ def _residency_report_worker(
     worker.rank = 0
     worker.is_output_rank = True
     worker._auto_residency_reference_request_duration_ns = None
+    worker._auto_residency_reference_probe_duration_ns = None
     worker._auto_residency_reference_peak_bytes = None
     worker._auto_residency_reference_phase_peaks = {}
     worker._auto_residency_reference_stage_duration_ns = {}
