@@ -530,14 +530,7 @@ Use [GPTQ INT4](https://huggingface.co/RadixArk/MAGI-2-INT4) or [NVFP4 W4A4](htt
   </tbody>
 </table>
 
-**GPTQ INT4 + FA** completed all 16 steps on both GPUs under a **32 GiB cgroup limit** with swap disabled. The limits apply to the job. A PC with 32 GB of physical RAM remains untested. **—** means no low-memory test.
-
-<Accordion title="Host memory measurements and file caching">
-VRAM uses NVML. Peak process memory includes mapped files. PSS apportions shared pages and RSS counts them in full. PSS can exceed the cgroup limit when another cgroup already accounts for cached pages.
-
-- **RTX 5090** used a 64 GB host (59.2 GiB visible to Linux). INT4 + FA read 4.27 TiB from local NVMe and peaked at 12.77 GiB in the cgroup (12.14 GiB PSS). NVFP4 peaked at 17.90 GiB PSS with FA and 45.08 GiB with Sol D2 + S7.
-- **RTX PRO 6000** ran INT4 + FA on a 499 GiB host with 271 GiB of weights already cached. The cgroup peaked at 7.41 GiB (50.96 GiB PSS, including 44.73 GiB of file mappings). The INT4 Sol runs used a 340 GiB limit and peaked at 90.82 GiB PSS with D4 + S6 and 49.98 GiB with D2 + S7. NVFP4 + FA peaked at 300.27 GiB RSS.
-</Accordion>
+Both GPUs completed 16 steps of **GPTQ INT4 + FA** with a **32 GiB host RAM limit** per job and swap disabled. The RTX 5090 streamed weights from local NVMe. The RTX PRO 6000 used cached weights. Neither test used a PC with 32 GB of physical RAM. **—** means no low-memory test.
 
 Set `MODEL_PATH` to the [assembled checkpoint](#prepare-the-checkpoint). Use local NVMe if the weights exceed host RAM. These examples generate a 5-second clip with audio.
 
