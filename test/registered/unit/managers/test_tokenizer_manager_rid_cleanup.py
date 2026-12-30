@@ -349,7 +349,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     return tm
 
 
-def _make_req_state(rid: str = "test_rid", **obj_fields) -> ReqState:
+def _make_req_state(rid: str = "test_rid") -> ReqState:
     """Create a minimal ReqState for testing."""
     obj = Mock(spec=GenerateReqInput)
     obj.rid = rid
@@ -360,8 +360,6 @@ def _make_req_state(rid: str = "test_rid", **obj_fields) -> ReqState:
     obj.return_sampling_mask = False
     obj.lora_path = None
     obj.log_metrics = False
-    for name, value in obj_fields.items():
-        setattr(obj, name, value)
     return ReqState(
         out_list=[],
         finished=False,
@@ -646,10 +644,8 @@ class TestAbortOutputPayload(CustomTestCase):
             token_ids=np.asarray([5, 7, 9, 2], dtype=np.int32),
             support_logprobs=np.asarray([-0.5, -1.5, -2.0, -1.0], dtype=np.float32),
         )
-        for flat, routed_experts, filters in itertools.product((False, True), repeat=3):
-            with self.subTest(
-                flat=flat, routed_experts=routed_experts, filters=filters
-            ):
+        for flat, routed_experts in itertools.product((False, True), repeat=2):
+            with self.subTest(flat=flat, routed_experts=routed_experts):
                 tm = _make_tokenizer_manager(self)
                 obj = GenerateReqInput(
                     text="hi",
@@ -666,7 +662,6 @@ class TestAbortOutputPayload(CustomTestCase):
                     obj=obj,
                     time_stats=APIServerReqTimeStats(),
                 )
-                state.emits_sampling_output = filters
                 state.output_ids = [5, 2]
                 _add_sampling_output_to_meta_info({}, state, chunk, finished=False)
                 tm.rid_to_state[obj.rid] = state
@@ -674,9 +669,6 @@ class TestAbortOutputPayload(CustomTestCase):
                 tm._handle_abort_req(_make_abort_req(obj.rid))
 
                 meta_info = state.out_list[-1]["meta_info"]
-                if not filters:
-                    self.assertFalse([key for key in meta_info if "sampling" in key])
-                    continue
                 num_tokens = len(state.out_list[-1]["output_ids"])
                 self.assertEqual(
                     len(meta_info["output_token_sampling_logprobs"]), num_tokens
@@ -2353,21 +2345,14 @@ class TestAbortBeforeDispatch(CustomTestCase):
         # Feature publication is the last await before dispatch. Meanwhile
         # /v1/loads counts the request as unsent with its input ids, until
         # the abort ends it.
-        for stage, filters in itertools.product(("tokenize", "publish"), (True, False)):
-            with self.subTest(stage=stage, filters=filters):
+        for stage in ("tokenize", "publish"):
+            with self.subTest(stage=stage):
                 tm = self._make_tm(self)
                 tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
                 rid = f"abort_during_{stage}"
-                obj = GenerateReqInput(
-                    input_ids=[5, 6, 7],
-                    rid=rid,
-                    sampling_params={},
-                    return_sampling_logprobs=True,
-                    return_sampling_mask=True,
-                )
+                obj = GenerateReqInput(input_ids=[5, 6, 7], rid=rid, sampling_params={})
                 tokenized = MagicMock()
                 tokenized.rid = rid
-                tokenized.sampling_params.filters_sampling.return_value = filters
                 tokenized.mm_inputs = self._mm_inputs()
                 prepared = [Mock()]
 
@@ -2397,11 +2382,6 @@ class TestAbortBeforeDispatch(CustomTestCase):
 
                 self._assert_finished_as_aborted(tm, rid, out)
                 self.assertEqual(tm.unsent_to_ranks.totals()[0], (0, 0))
-                for field in (
-                    "output_token_sampling_logprobs",
-                    "output_sampling_mask_logprobs",
-                ):
-                    self.assertEqual(field in out["meta_info"], filters)
                 tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with(
                     prepared
                 )
@@ -2481,7 +2461,7 @@ class TestAbortBeforeDispatch(CustomTestCase):
         tm.unsent_to_ranks = UnsentToRanks(num_dp_ranks=1)
         kept, aborted = "batch_kept", "batch_aborted"
         for rid in (kept, aborted):
-            tm.rid_to_state[rid] = _make_req_state(rid, return_sampling_logprobs=True)
+            tm.rid_to_state[rid] = _make_req_state(rid)
             tm.rid_to_state[rid].obj.routed_dp_rank = None
             tm.rid_to_state[rid].obj.input_ids = [0] * 4
         tm._count_unsent(tm.rid_to_state.values())
@@ -2489,7 +2469,6 @@ class TestAbortBeforeDispatch(CustomTestCase):
         for rid in (kept, aborted):
             tokenized = MagicMock()
             tokenized.rid = rid
-            tokenized.sampling_params.filters_sampling.return_value = False
             tokenized.mm_inputs = self._mm_inputs()
             tokenized_objs.append(tokenized)
 
@@ -2510,7 +2489,6 @@ class TestAbortBeforeDispatch(CustomTestCase):
         out = asyncio.run(drive())
 
         self._assert_finished_as_aborted(tm, aborted, out)
-        self.assertNotIn("output_token_sampling_logprobs", out["meta_info"])
         tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once_with(
             tokenized_objs[1].mm_inputs.mm_items
         )

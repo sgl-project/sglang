@@ -791,6 +791,19 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             [(True, False), (False, True)],
         )
 
+    def test_return_sampling_logprobs_sets_return_logprob(self):
+        single = GenerateReqInput(text="hi", return_sampling_logprobs=True)
+        single.normalize_batch_and_arguments()
+        self.assertIs(single.return_logprob, True)
+
+        batch = GenerateReqInput(
+            text=["a", "b", "c"],
+            return_logprob=[False, False, True],
+            return_sampling_logprobs=[True, False, False],
+        )
+        batch.normalize_batch_and_arguments()
+        self.assertEqual([item.return_logprob for item in batch], [True, False, True])
+
     def test_per_prompt_logprob_list_must_cover_the_batch(self):
         for name in ("return_logprob", "return_sampling_logprobs"):
             with self.subTest(name=name):

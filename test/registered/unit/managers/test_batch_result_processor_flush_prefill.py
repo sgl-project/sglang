@@ -49,8 +49,7 @@ PROMPT = 12
 
 
 def _req(rid, max_new_tokens=8, *, mask=False):
-    # A mask is captured only under a sampling filter.
-    params = SamplingParams(max_new_tokens=max_new_tokens, top_k=8 if mask else -1)
+    params = SamplingParams(max_new_tokens=max_new_tokens)
     params.normalize(None)
     req = Req(
         rid,

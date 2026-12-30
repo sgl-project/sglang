@@ -280,6 +280,17 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
+                if return_sampling_mask:
+                    sampling_mask_capture = _SamplingMaskCapture(
+                        weights=_select_sampling_mask_rows(
+                            logprobs_via_logsoftmax_kernel, sampling_mask_batch_indices
+                        )
+                        .float()
+                        .exp(),
+                        token_ids=None,
+                        selected_weight=None,
+                        batch_rows=sampling_mask_batch_indices,
+                    )
             elif self.use_mlu_backend and sampling_info.sampling_seeds is not None:
                 batch_next_token_ids, logprobs, sampling_mask_capture = (
                     self._forward_mlu_backend(
@@ -729,6 +740,8 @@ class Sampler(nn.Module):
                 ).view(-1)
             else:
                 batch_next_token_ids = torch.multinomial(probs, num_samples=1).view(-1)
+            if return_sampling_mask:
+                filtered_probs = probs
         else:
             assert self.use_ascend_backend, (
                 "Only ascend backend supports sampling from logits"

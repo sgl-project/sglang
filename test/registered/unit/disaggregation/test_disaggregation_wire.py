@@ -5359,7 +5359,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         )
 
     @staticmethod
-    def _commit_sampling_handoff(buffers, *, captures_sampling, max_new_tokens=8):
+    def _commit_sampling_handoff(buffers, *, returns_mask=True, max_new_tokens=8):
         """Commit slot 0 on a decode worker; return its request and abort reasons."""
         aborted = []
         fields = dict.fromkeys(
@@ -5390,8 +5390,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             _is_reasoning_over=True,
             return_logprob=False,
             return_sampling_logprobs=True,
-            return_sampling_mask=True,
-            captures_sampling=captures_sampling,
+            return_sampling_mask=returns_mask,
+            captures_sampling=True,
             sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
             sampling_mask_rows=SamplingMaskRows(),
             time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
@@ -5468,7 +5468,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     )
                 )
                 req, aborted = self._commit_sampling_handoff(
-                    buffers, captures_sampling=True
+                    buffers, returns_mask=bool(mask)
                 )
 
                 self.assertEqual(aborted, [])
@@ -5479,35 +5479,36 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     ([logprob], [mask], [mask_logprobs]),
                 )
 
-    def test_sampling_capture_mismatch_aborts_the_request(self):
-        """The slot held a captured row before: neither side may read it as this one's."""
-        row = dict(
-            sampling_logprob=-0.5, sampling_mask=[7], sampling_mask_logprobs=[-0.5]
-        )
-        for prefill_captures in (False, True):
+    def test_decode_refuses_a_handoff_without_the_mask_it_returns(self):
+        """The slot held a mask before; decode must not take it for this request's."""
+        for row in ({}, {"sampling_logprob": -0.75}):
             with (
-                self.subTest(prefill_captures=prefill_captures),
+                self.subTest(row=row),
                 envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
             ):
                 buffers = self._sampling_mask_buffers(max_sampling_mask_tokens=4)
-                buffers.set_buf(self._make_req(None, **row))
-                buffers.clear_slot(0)
-                self.assertEqual(
-                    buffers.output_token_sampling_mask_len[0].tolist(), [0] * 16
-                )
-                buffers.set_buf(self._make_req(None, **row))
                 buffers.set_buf(
-                    self._make_req(None, **(row if prefill_captures else {}))
+                    self._make_req(
+                        None,
+                        sampling_logprob=-0.5,
+                        sampling_mask=[7],
+                        sampling_mask_logprobs=[-0.5],
+                    )
                 )
+                buffers.set_buf(self._make_req(None, **row))
 
-                req, aborted = self._commit_sampling_handoff(
-                    buffers, captures_sampling=not prefill_captures
-                )
+                req, aborted = self._commit_sampling_handoff(buffers)
 
                 (reason,) = aborted
-                self.assertIn("sampling capture mismatch", reason.message)
+                self.assertIn("returned no sampling mask", reason.message)
                 self.assertEqual(req.output_ids, [])
-                self.assertEqual(req.sampling_mask_rows.take().lengths.tolist(), [])
+
+        # The same handoff serves a request that returns the logprob alone.
+        req, aborted = self._commit_sampling_handoff(buffers, returns_mask=False)
+        self.assertEqual(aborted, [])
+        chunk = req.sampling_mask_rows.take()
+        self.assertEqual(chunk.selected_logprobs.tolist(), [-0.75])
+        self.assertEqual(chunk.lengths.tolist(), [0])
 
     def test_zero_budget_decode_accepts_captured_prefill(self):
         """Decode's clamps can leave a zero budget, which drops its capture, where
@@ -5522,9 +5523,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     sampling_mask_logprobs=[-0.5],
                 )
             )
-            req, aborted = self._commit_sampling_handoff(
-                buffers, captures_sampling=True, max_new_tokens=0
-            )
+            req, aborted = self._commit_sampling_handoff(buffers, max_new_tokens=0)
         self.assertEqual(aborted, [])
         self.assertEqual(req.sampling_mask_rows.take().lengths.tolist(), [])
 

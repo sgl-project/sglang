@@ -4506,7 +4506,7 @@ class Scheduler(
             )
             return
 
-        if returns_sampling_output(req):
+        if req.captures_sampling:
             error_msg = validate_sampling_mask_request(
                 req,
                 max_tokens=self.server_args.sampling_mask_max_tokens,

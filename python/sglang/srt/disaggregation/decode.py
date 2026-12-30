@@ -184,7 +184,6 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.sampling.watermarking.runtime import (
     pd_watermark_policy,
     seed_pd_watermark,
@@ -2694,29 +2693,23 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if (
             not is_fake
             and not decode_req.is_rebootstrap
-            and output_token_sampling_mask_len is not None
-            # A zero budget on decode clears its flags; prefill always budgets one token.
-            and returns_sampling_output(decode_req.req)
+            and decode_req.req.return_sampling_mask
+            and output_token_sampling_mask_len[0] == 0
         ):
-            prefill_captured = bool(output_token_sampling_mask_len[1].item())
-            decode_captures = decode_req.req.captures_sampling
-            if prefill_captured != decode_captures:
-                error_msg = (
-                    "Disaggregation sampling capture mismatch: "
-                    f"prefill captured={prefill_captured}, "
-                    f"decode captures={decode_captures}. "
-                    "Configure --preferred-sampling-params and --sampling-defaults "
-                    "identically on prefill and decode."
-                )
-                logger.error(error_msg)
-                prepare_abort(
-                    decode_req.req,
-                    error_msg,
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
-                decode_req.kv_receiver.clear()
-                decode_req.kv_receiver = None
-                return
+            error_msg = (
+                "Prefill returned no sampling mask for a request that filters sampling "
+                "on decode. Configure --preferred-sampling-params and "
+                "--sampling-defaults identically on prefill and decode."
+            )
+            logger.error(error_msg)
+            prepare_abort(
+                decode_req.req,
+                error_msg,
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            return
 
         self._commit_hicache_local_restore_to_req(decode_req)
         if self._on_disagg_decode_commit is not None:

@@ -37,11 +37,7 @@ def validate_spec_sampling_mask_request(
         )
 
     # These verifiers size mask capture from the request's finite top-k.
-    if (
-        req.captures_sampling
-        and req.return_sampling_mask
-        and req.sampling_params.top_k == TOP_K_ALL
-    ):
+    if req.return_sampling_mask and req.sampling_params.top_k == TOP_K_ALL:
         return "DFlash/DSpark sampling masks require a finite top_k."
 
     if envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:

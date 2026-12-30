@@ -18,7 +18,6 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
-from sglang.srt.sampling.sampling_mask import returns_sampling_output
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -334,7 +333,7 @@ class SchedulerInternalStateController:
 
     def _has_active_sampling_output_request(self) -> bool:
         return any(
-            returns_sampling_output(req) and not req.finished()
+            req.captures_sampling and not req.finished()
             for reqs in self.scheduler.request_lists().values()
             for req in reqs
         )

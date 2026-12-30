@@ -26,7 +26,7 @@ def validate_sampling_mask_request(
     disaggregation_mode: DisaggregationMode,
     transfer_backend: TransferBackend,
 ) -> Optional[str]:
-    """Return an error when this server cannot serve the request's sampling flags.
+    """Return an error when this server cannot capture the requested sampling rows.
 
     The sampler, not this check, enforces each row's exact size."""
     if disaggregation_mode == DisaggregationMode.DECODE:
@@ -52,8 +52,7 @@ def validate_sampling_mask_request(
         return "The MLX backend does not support return_sampling_logprobs or return_sampling_mask."
 
     if (
-        req.captures_sampling
-        and disaggregation_mode != DisaggregationMode.NULL
+        disaggregation_mode != DisaggregationMode.NULL
         and not lacks_decode_peer(
             req,
             disaggregation_mode=disaggregation_mode,
@@ -66,15 +65,12 @@ def validate_sampling_mask_request(
             "both prefill and decode servers when using disaggregated serving."
         )
 
-    if req.captures_sampling and req.return_sampling_mask:
+    error_msg = None
+    if req.return_sampling_mask:
         error_msg = _validate_support_bound(req.sampling_params, max_tokens)
-        if error_msg is not None:
-            return error_msg
-    # An unfiltered request reads the output token logprob instead, which describes
-    # the draw only under the same exact acceptance.
-    if not spec_algorithm.is_none():
-        return validate_spec_sampling_mask_request(req, spec_algorithm)
-    return None
+    if error_msg is None and not spec_algorithm.is_none():
+        error_msg = validate_spec_sampling_mask_request(req, spec_algorithm)
+    return error_msg
 
 
 def _validate_support_bound(

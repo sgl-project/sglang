@@ -1345,9 +1345,7 @@ def _full_manager(budget_bytes: int, *, feature_bytes: int = 64):
             mm_inputs=MultimodalProcessorOutput(mm_items=[item]),
             token_type_ids=None,
             sampling_params=SamplingParams(
-                max_new_tokens=2,
-                top_k=sub.sampling_params.get("top_k", -1),
-                custom_params=sub.sampling_params.get("custom_params"),
+                max_new_tokens=2, custom_params=sub.sampling_params.get("custom_params")
             ),
             return_logprob=False,
             logprob_start_len=0,
@@ -2083,10 +2081,7 @@ async def test_colocated_batch_undispatched_paths_cancel_cuda_ipc_leases(
 
         manager._tokenize_one_request = tokenize_with_ipc
         batch = GenerateReqInput(
-            text=["p0", "p1"],
-            rid=["b0", "b1"],
-            sampling_params=[{"max_new_tokens": 2, "top_k": 8}, {"max_new_tokens": 2}],
-            return_sampling_mask=True,
+            text=["p0", "p1"], rid=["b0", "b1"], sampling_params={"max_new_tokens": 2}
         )
         if mode == "tokenize_fail":
             with pytest.raises(ValueError, match="second item failed"):
@@ -2121,9 +2116,6 @@ async def test_colocated_batch_undispatched_paths_cancel_cuda_ipc_leases(
                 manager.abort_request(abort_all=True)
                 outputs = await asyncio.wait_for(task, timeout=3)
                 assert [o["meta_info"]["id"] for o in outputs] == ["b0", "b1"]
-                assert [
-                    "output_sampling_mask_logprobs" in o["meta_info"] for o in outputs
-                ] == [True, False]
             finally:
                 holder.release()
         pool._pool._recycle_ready_leases_locked()

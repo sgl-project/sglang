@@ -41,7 +41,7 @@ class TestEmbeddingRestart(CustomTestCase):
             "restart",
             "",
             array("q", [1, 2, 3]),
-            SamplingParams(top_k=4),
+            SamplingParams(),
             input_embeds=[[0.0]] * 3,
             return_logprob=True,
             return_sampling_mask=True,

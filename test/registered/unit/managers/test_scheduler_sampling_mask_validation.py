@@ -23,10 +23,6 @@ from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.internal_state import (
-    SchedulerInternalStateController,
-    UpdateRejected,
-)
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.sampling.sampling_mask import returns_sampling_output
@@ -138,6 +134,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
             (null, None, none, {"top_k": 64, "min_p": 0.2}, None),
             (null, None, none, {"top_k": 65, "top_p": 0.7}, "1 <= top_k <= 64"),
             (null, None, none, top_p_only, None),
+            (null, None, none, {"top_p": 1.0}, "1 <= top_k <= 64"),
             (null, None, none, {"top_p": 0.7, "min_p": 0.1}, "1 <= top_k <= 64"),
             (null, None, dflash, top_p_only, "finite top_k"),
             (prefill, None, none, top_p_only, None),
@@ -159,34 +156,23 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 else:
                     self.assertIn(error, message)
 
-    def test_capture_limits_skip_requests_that_do_not_need_them(self):
-        """The support bound is for masks; the PD metadata switch is for captures."""
+    def test_logprobs_alone_have_no_support_bound(self):
         enter_scope(self, published_topology())
         null, decode = DisaggregationMode.NULL, DisaggregationMode.DECODE
         none, dspark = SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.DSPARK
         eagle = SpeculativeAlgorithm.EAGLE
-        logprobs, mask = {"logprobs": True}, {"mask": True}
-        for mode, spec, mlx, params, flags, error in (
-            (null, none, False, {"top_k": 65}, logprobs, None),
-            (null, none, False, {"top_p": 0.7, "min_p": 0.1}, logprobs, None),
-            (null, dspark, False, {"top_p": 0.7}, logprobs, None),
-            (null, none, False, {}, mask, None),
-            (null, dspark, False, {}, mask, None),
-            # MLX may draw by argmax and return no output token logprob to read instead.
-            (null, none, True, {}, logprobs, "MLX"),
-            (decode, none, False, {}, logprobs, None),
-            # Acceptance must be exact for the output token logprob as well.
-            (null, eagle, False, {}, logprobs, "speculative decoding"),
+        for mode, spec, params, error in (
+            (null, none, {}, None),
+            (null, none, {"top_k": 65}, None),
+            (null, none, {"top_p": 0.7, "min_p": 0.1}, None),
+            (null, dspark, {}, None),
+            (null, dspark, {"top_p": 0.7}, None),
+            (null, eagle, {}, "speculative decoding"),
+            (decode, none, {}, "SGLANG_ENABLE_DISAGG_SAMPLING_MASK"),
         ):
-            with (
-                self.subTest(mode=mode, spec=spec, mlx=mlx, params=params, flags=flags),
-                patch(
-                    "sglang.srt.sampling.sampling_mask_validation.use_mlx",
-                    return_value=mlx,
-                ),
-            ):
+            with self.subTest(mode=mode, spec=spec, params=params):
                 message = validate_sampling_mask_request(
-                    _sampling_req(params, **flags, bootstrap_host="127.0.0.1"),
+                    _sampling_req(params, logprobs=True, bootstrap_host="127.0.0.1"),
                     max_tokens=64,
                     spec_algorithm=spec,
                     disaggregation_mode=mode,
@@ -196,31 +182,6 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                     self.assertIsNone(message)
                 else:
                     self.assertIn(error, message)
-
-    def test_unfiltered_request_still_needs_exact_acceptance(self):
-        """Admission and threshold updates count requests that capture nothing."""
-        enter_scope(self, published_topology())
-        for flags in ({"logprobs": True}, {"mask": True}):
-            with self.subTest(flags=flags):
-                req = _sampling_req({}, **flags)
-                self.assertFalse(req.captures_sampling)
-                controller = SchedulerInternalStateController(
-                    SimpleNamespace(
-                        spec_algorithm=SpeculativeAlgorithm.DFLASH,
-                        request_lists=lambda req=req: {"running": [req]},
-                    ),
-                    record_step_time=False,
-                )
-                with self.assertRaises(UpdateRejected):
-                    controller._validate_accept_threshold(
-                        "speculative_accept_threshold_acc", 0.9
-                    )
-                abort, _, _ = _handle_request(
-                    DisaggregationMode.NULL,
-                    req,
-                    spec_algorithm=SpeculativeAlgorithm.EAGLE,
-                )
-                self.assertIn("speculative decoding", abort.call_args.args[1])
 
     def test_backends_without_mask_capture_refuse_the_request(self):
         enter_scope(self, published_topology())
@@ -360,8 +321,8 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         evict_attention_keep_first_token_ids=None,
                         mrope_positions=None,
                     ),
-                    # This top_k exceeds the sampling mask limit.
-                    sampling_params=SamplingParams(max_new_tokens=8, top_k=65),
+                    # The default top_k is invalid together with a sampling mask.
+                    sampling_params=SamplingParams(max_new_tokens=8),
                     return_sampling_logprobs=False,
                     return_sampling_mask=name == "sampling_mask",
                     return_logprob=False,

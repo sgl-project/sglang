@@ -427,7 +427,7 @@ class ReqState:
     text_chunks: List[str] = dataclasses.field(default_factory=list)
 
     # Whether responses carry the sampling fields; read for every streamed row, so
-    # it is decided before dispatch.
+    # it is decided once.
     emits_sampling_output: bool = dataclasses.field(init=False, default=False)
 
     def __post_init__(self):
@@ -2814,25 +2814,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Build return object
         if isinstance(obj, GenerateReqInput):
-            if obj.return_sampling_logprobs and not sampling_params.filters_sampling():
-                if not obj.return_logprob:
-                    raise ValueError(
-                        "return_sampling_logprobs without top-k/top-p/min-p sampling "
-                        "requires return_logprob=true, because unfiltered requests omit "
-                        "output_token_sampling_logprobs and fall back to "
-                        "output_token_logprobs."
-                    )
-                if (
-                    envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
-                    or watermark_request_enabled(sampling_params)
-                ):
-                    raise ValueError(
-                        "return_sampling_logprobs without top-k/top-p/min-p sampling "
-                        "is not supported with watermarking or "
-                        "SGLANG_RETURN_ORIGINAL_LOGPROB=1, because output_token_logprobs "
-                        "then does not describe the distribution the token was sampled "
-                        "from."
-                    )
+            if not sampling_params.filters_sampling():
+                # Every token is a candidate, so there is no mask to return.
+                obj.return_sampling_mask = False
+                obj.return_flat_raw_sampling_mask = False
             session_params = (
                 SessionParams(**obj.session_params) if obj.session_params else None
             )
@@ -3386,7 +3371,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     (tokenized_obj.mm_inputs,)
                 )
             )
-            self._omit_unfiltered_sampling_output(tokenized_obj)
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
             after_rid = _uocr_doc_after_rid(tokenized_obj)
@@ -3691,15 +3675,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Tell the DPC the retiring slots are staying, so it routes to them again."""
         self._dispatch_to_scheduler(ElasticDrainClearReq())
 
-    def _omit_unfiltered_sampling_output(
-        self,
-        tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
-    ) -> None:
-        # Called before the abort check: a request aborted before dispatch still answers.
-        state = self.rid_to_state.get(tokenized_obj.rid)
-        if state is not None and not tokenized_obj.sampling_params.filters_sampling():
-            state.emits_sampling_output = False
-
     def _mark_state_dispatched(self, rid: str):
         """Record that *rid* reached the scheduler.
 
@@ -3754,8 +3729,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.mm_inputs for tokenized_obj in tokenized_objs
                 )
             )
-            for tokenized_obj in tokenized_objs:
-                self._omit_unfiltered_sampling_output(tokenized_obj)
             tokenized_objs = self._drop_aborted_before_dispatch(tokenized_objs)
             if not tokenized_objs:
                 return
@@ -4108,7 +4081,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             state = self.rid_to_state[tmp_obj.rid]
                             if tmp_obj.return_prompt_token_ids:
                                 state.prompt_token_ids = list(tokenized_obj.input_ids)
-                            self._omit_unfiltered_sampling_output(tokenized_obj)
                         except BaseException:
                             self._cancel_cuda_ipc_features((tokenized_obj,))
                             raise
@@ -6054,7 +6026,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         return_b64=state.obj.return_flat_raw_top_logprobs_b64,
                     )
                 )
-            if state.emits_sampling_output and state.obj.return_flat_raw_sampling_mask:
+            if state.obj.return_flat_raw_sampling_mask:
                 meta_info.update(
                     _build_flat_sampling_mask_fields(
                         [], return_b64=state.obj.return_flat_raw_sampling_mask_b64

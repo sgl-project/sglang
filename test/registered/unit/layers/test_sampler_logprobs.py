@@ -406,6 +406,54 @@ class TestSamplerLogprobs(unittest.TestCase):
                 )
             )
 
+    def test_unfiltered_draw_returns_its_sampling_logprob(self):
+        gen = torch.Generator().manual_seed(43)
+        bs, vocab, temp = 4, 64, 0.8
+        logits = torch.randn((bs, vocab), generator=gen) * 2.5
+        rows = torch.tensor([1, 3])
+        for path in ("standard", "rl_on_policy", "ascend"):
+            rl = path == "rl_on_policy"
+            sampler = _make_sampler(
+                enable_deterministic=rl, rl_on_policy_target="fsdp" if rl else None
+            )
+            sampler.use_ascend_backend = path == "ascend"
+            info = _make_sampling_info(
+                bs,
+                temperature=temp,
+                sampling_seeds=torch.tensor([5, 17, 61, 7]) if rl else None,
+            )
+            info.sampling_mask_batch_indices = rows
+            out = LogitsProcessorOutput(next_token_logits=logits.clone())
+            with (
+                self.subTest(path=path),
+                mock.patch.object(
+                    sampler_module,
+                    "multinomial_with_seed",
+                    sampler_module.multinomial_with_seed.__wrapped__,
+                ),
+                mock.patch.object(
+                    sampler_module, "murmur_hash32", _deterministic_cpu_hash32
+                ),
+                torch.random.fork_rng(devices=[]),
+            ):
+                torch.manual_seed(3)
+                tokens = sampler.forward(
+                    out, info, False, [0] * bs, [None] * bs, torch.arange(bs)
+                )
+                drawn_from = logits / temp
+                if rl:
+                    drawn_from = torch.log_softmax(
+                        logits.bfloat16().div(info.temperatures).bfloat16(), dim=-1
+                    ).float()
+                expected = torch.log_softmax(drawn_from, dim=-1)
+                torch.testing.assert_close(
+                    out.sampling_mask_output.selected_logprobs,
+                    expected[rows, tokens[rows].long()],
+                    rtol=0,
+                    atol=1e-5,
+                )
+                self.assertIsNone(out.sampling_mask_output.support_logprobs)
+
 
 if __name__ == "__main__":
     unittest.main()

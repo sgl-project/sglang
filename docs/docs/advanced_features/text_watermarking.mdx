@@ -326,7 +326,7 @@ A detector written from scratch instead of reusing this package must implement t
 | JSON schema and regex grammars | Verified | Grammar masking runs before watermark selection; strict outputs remain valid and detectable. |
 | Streaming chat completions | Verified | Streaming and non-streaming requests use the same watermark state and token selection. |
 | Parallel sampling (`n > 1`) | Verified | Each generated choice owns independent request state and history. |
-| Output log probabilities | Verified | Ordinary and speculative decode report the pre-watermark target distribution. Logits are cloned for requests that ask for log probabilities and for entropy-gated (`max_probability < 1.0`) block verification. |
+| Output log probabilities | Verified | Ordinary and speculative decode report the pre-watermark target distribution. Returned sampling logprobs and sampling masks describe the watermarked draw instead: a watermarked position has a sampling logprob of 0 and a mask that holds only the drawn token. Logits are cloned for requests that ask for log probabilities and for entropy-gated (`max_probability < 1.0`) block verification. |
 | Top-k, top-p, and min-p | Verified | The selector reproduces SGLang's combined truncation support before keyed selection. |
 | Maximum-probability gate | Verified | Positions above `max_probability` use ordinary sampling and do not consume the repeated-context budget. |
 | Logit bias and frequency, presence, and repetition penalties | Verified | These transforms run before watermark selection. |

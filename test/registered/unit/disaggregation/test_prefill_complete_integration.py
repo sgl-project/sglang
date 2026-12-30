@@ -529,7 +529,7 @@ class TestAllocationIntegration(CustomTestCase):
             "retry",
             "",
             array("q", range(32)),
-            SamplingParams(top_k=4),
+            SamplingParams(),
             return_logprob=True,
             return_sampling_logprobs=True,
         )

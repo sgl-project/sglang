@@ -779,37 +779,38 @@ class SpecSamplingMaskKit:
                     self.assertEqual(support, {output_id: 0.0})
 
     def test_sampling_logprobs_without_mask(self):
-        top_p = 0.7
-        response = requests.post(
-            self.base_url + "/generate",
-            json={
-                "text": "Tell me a story about the capital of France.",
-                "sampling_params": {
-                    "temperature": 0.9,
-                    "top_k": -1,
-                    "top_p": top_p,
-                    "max_new_tokens": 64,
-                    "ignore_eos": True,
-                },
-                "return_logprob": True,
-                "return_sampling_logprobs": True,
-            },
-            timeout=600 if is_sail() else 60,
-        )
-        self.assertEqual(response.status_code, 200, response.text)
-        meta_info = response.json()["meta_info"]
-        gains = [
-            sampling_logprob - logprob
-            for sampling_logprob, (logprob, _, _) in zip(
-                meta_info["output_token_sampling_logprobs"],
-                meta_info["output_token_logprobs"],
-                strict=True,
-            )
-        ]
-        self.assertEqual(len(gains), 64)
-        # The nucleus holds at least top_p of the mass, so renormalizing over it
-        # raises a logprob by 0 to -log(top_p).
-        self.assertGreaterEqual(min(gains), -1e-3)
-        self.assertLessEqual(max(gains), -math.log(top_p) + 1e-3)
-        # The first token comes from prefill, not from a verified draft.
-        self.assertGreater(max(gains[1:]), 0.01)
+        for top_p in (0.7, 1.0):
+            with self.subTest(top_p=top_p):
+                response = requests.post(
+                    self.base_url + "/generate",
+                    json={
+                        "text": "Tell me a story about the capital of France.",
+                        "sampling_params": {
+                            "temperature": 0.9,
+                            "top_k": -1,
+                            "top_p": top_p,
+                            "max_new_tokens": 64,
+                            "ignore_eos": True,
+                        },
+                        "return_sampling_logprobs": True,
+                    },
+                    timeout=600 if is_sail() else 60,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                meta_info = response.json()["meta_info"]
+                gains = [
+                    sampling_logprob - logprob
+                    for sampling_logprob, (logprob, _, _) in zip(
+                        meta_info["output_token_sampling_logprobs"],
+                        meta_info["output_token_logprobs"],
+                        strict=True,
+                    )
+                ]
+                self.assertEqual(len(gains), 64)
+                # The nucleus holds at least top_p of the mass, so renormalizing over
+                # it raises a logprob by 0 to -log(top_p).
+                self.assertGreaterEqual(min(gains), -1e-3)
+                self.assertLessEqual(max(gains), -math.log(top_p) + 1e-3)
+                if top_p < 1:
+                    # The first token comes from prefill, not from a verified draft.
+                    self.assertGreater(max(gains[1:]), 0.01)
