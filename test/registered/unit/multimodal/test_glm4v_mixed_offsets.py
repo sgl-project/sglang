@@ -38,6 +38,88 @@ def _processor():
     return processor
 
 
+def test_glm4v_get_mm_data_slices_precomputed_embeddings_per_image(monkeypatch):
+    processor = _processor()
+    processor.hf_config = SimpleNamespace(rope_scaling={"mrope_section": [1, 1, 1]})
+    processor.IM_START_TOKEN_ID = 1
+    processor.IM_END_TOKEN_ID = 2
+    processor.IM_TOKEN_ID = 99
+    processor.VIDEO_START_TOKEN_ID = 7
+
+    monkeypatch.setattr(
+        processor,
+        "build_input_ids",
+        lambda prompt, **kwargs: (
+            [1, 99, 99, 2, 99, 99, 3],
+            [(1, 2), (4, 5)],
+            [Modality.IMAGE, Modality.IMAGE],
+        ),
+    )
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding,
+        "get_rope_index_glm4v",
+        staticmethod(
+            lambda **kwargs: (
+                torch.zeros(1, 1, 3, dtype=torch.long),
+                0,
+            )
+        ),
+    )
+
+    embeddings = torch.arange(16, dtype=torch.float32).view(4, 4)
+    out = processor.get_mm_data(
+        [1, 99, 99, 2, 99, 99, 3],
+        {Modality.IMAGE: embeddings},
+        img_grid_thw=torch.tensor([[1, 1, 1]]),
+    )
+
+    assert len(out.mm_items) == 2
+    assert [item.offsets for item in out.mm_items] == [[(1, 2)], [(4, 5)]]
+    assert out.mm_items[0].precomputed_embeddings.shape == (2, 4)
+    assert out.mm_items[1].precomputed_embeddings.shape == (2, 4)
+    assert torch.equal(out.mm_items[0].precomputed_embeddings, embeddings[:2])
+    assert torch.equal(out.mm_items[1].precomputed_embeddings, embeddings[2:])
+
+
+def test_glm4v_get_mm_data_accepts_precomputed_embeddings(monkeypatch):
+    processor = _processor()
+    processor.hf_config = SimpleNamespace(rope_scaling={"mrope_section": [1, 1, 1]})
+    processor.IM_START_TOKEN_ID = 1
+    processor.IM_END_TOKEN_ID = 2
+    processor.IM_TOKEN_ID = 99
+    processor.VIDEO_START_TOKEN_ID = 7
+
+    monkeypatch.setattr(
+        processor,
+        "build_input_ids",
+        lambda prompt, **kwargs: ([1, 99, 2], [(1, 1)], [Modality.IMAGE]),
+    )
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding,
+        "get_rope_index_glm4v",
+        staticmethod(
+            lambda **kwargs: (
+                torch.zeros(1, 1, 3, dtype=torch.long),
+                0,
+            )
+        ),
+    )
+
+    embeddings = torch.zeros(1, 4)
+    out = processor.get_mm_data(
+        "prompt", {Modality.IMAGE: embeddings}, img_grid_thw=torch.tensor([[1, 1, 1]])
+    )
+
+    assert out.input_ids == [1, 99, 2]
+    assert torch.equal(out.mm_items[0].precomputed_embeddings, embeddings)
+    assert out.mm_items[0].modality == Modality.IMAGE
+    assert out.mm_items[0].offsets == [(1, 1)]
+    assert tuple(out.mrope_positions.shape) == (1, 3)
+    assert out.mrope_position_delta == 0
+
+
 def test_glm4v_partitions_shared_image_and_video_token_offsets():
     processor = _processor()
     mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)

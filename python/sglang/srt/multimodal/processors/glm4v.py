@@ -637,6 +637,24 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         result["attention_mask"] = torch.ones_like(result["input_ids"])
         return result
 
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        output = super().get_mm_data(prompt, embeddings, **kwargs)
+        if not _glm4v_uses_mrope(self.hf_config):
+            return output
+
+        input_ids = torch.tensor(output.input_ids, dtype=torch.long).unsqueeze(0)
+        attention_mask = torch.ones_like(input_ids)
+        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=input_ids,
+            hf_config=self.hf_config,
+            image_grid_thw=kwargs.get("img_grid_thw"),
+            video_grid_thw=kwargs.get("video_grid_thw"),
+            attention_mask=attention_mask,
+        )
+        output.mrope_positions = mrope_positions.squeeze(1)
+        output.mrope_position_delta = mrope_position_delta
+        return output
+
     def compute_mrope_positions(self, input_ids, mm_items):
         if not _glm4v_uses_mrope(self.hf_config):
             return None, None
