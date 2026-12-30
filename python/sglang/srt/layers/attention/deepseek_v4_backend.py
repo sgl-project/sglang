@@ -4716,8 +4716,15 @@ class DeepseekV4AttnBackend(
                     extra_topk_lengths=extra_topk_lengths,
                 )
 
+            from sglang.srt.batch_invariant_ops import (
+                is_batch_invariant_mode_enabled,
+            )
+
+            batch_invariant = is_batch_invariant_mode_enabled()
+
             if (
-                self.is_dsv41
+                not batch_invariant
+                and self.is_dsv41
                 and get_platform().is_sm100
                 and can_use_swapab_attention(
                     q,
@@ -4781,12 +4788,16 @@ class DeepseekV4AttnBackend(
                 else:
                     flash_mla_with_kvcache = self._flash_mla_with_kvcache
 
-                if self.is_dsv41 and (
-                    not self._swa_interleaved
-                    or _flashmla_v41_splits_kv(
-                        swa_page_indices,
-                        extra_indices,
-                        self._flashmla_split_kv_min_topk,
+                if (
+                    not batch_invariant
+                    and self.is_dsv41
+                    and (
+                        not self._swa_interleaved
+                        or _flashmla_v41_splits_kv(
+                            swa_page_indices,
+                            extra_indices,
+                            self._flashmla_split_kv_min_topk,
+                        )
                     )
                 ):
                     _maybe_precompute_flashmla_sched_meta(
@@ -4797,6 +4808,11 @@ class DeepseekV4AttnBackend(
                         extra_indices=extra_indices,
                         extra_topk_length=extra_topk_lengths,
                     )
+                extra_kwargs = (
+                    {"enable_batch_invariant": True}
+                    if batch_invariant and not _is_xpu
+                    else {}
+                )
                 o = flash_mla_with_kvcache(
                     q=q,
                     k_cache=swa_k_cache,
@@ -4812,6 +4828,7 @@ class DeepseekV4AttnBackend(
                     extra_k_cache=extra_k_cache,
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
+                    **extra_kwargs,
                 )[0]
 
             o = o.squeeze(1)

@@ -294,6 +294,29 @@ def test_hopper_compensated_mhc(num_tokens):
         assert layer._hc_attn_bf16_parts is None
 
 
+def test_hopper_mhc_mix_stats_batch_invariant_t1_vs_batch():
+    from unittest.mock import patch
+
+    from sglang.srt.models import deepseek_v4_mhc as model_mhc
+    from sglang.srt.models.deepseek_v4 import DeepseekV4DecoderLayer
+    from sglang.srt.utils import is_sm90_supported
+
+    if not is_sm90_supported():
+        pytest.skip("Hopper SM90 only")
+    x, w, scale, base = _mhc_mix_inputs(8)
+    norm = SimpleNamespace(weight=torch.ones(5120, device="cuda", dtype=torch.bfloat16))
+    layer = _hopper_mhc_layer(norm, w, scale, base)
+    DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache(layer)
+    with patch(
+        "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+        return_value=True,
+    ):
+        t1 = model_mhc.mix_stats(layer.attn_hc, x[:1])
+        t8 = model_mhc.mix_stats(layer.attn_hc, x)
+    for a, b in zip(t1, t8):
+        torch.testing.assert_close(a, b[:1], rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("num_tokens", [32, 100, 256, 512, 1024])
 def test_deepgemm_prenorm_dual_matches_two_calls(num_tokens):
     from unittest.mock import patch
