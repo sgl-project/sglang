@@ -149,6 +149,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
     # Set when this rank's KV objects are several head groups per page.
     page_staging: LinkerPageStaging | None = None
+    session_refresh_seconds = 0.0
 
     def __init__(
         self,
@@ -190,6 +191,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        interval = extra_config.pop("layerwise_session_refresh_seconds", 0)
+        if type(interval) not in (int, float) or not 0 <= interval <= 60:
+            raise ValueError(
+                "layerwise_session_refresh_seconds must be between 0 and 60"
+            )
+        self.session_refresh_seconds = interval
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # A rank holding several head groups moves pages through GPU staging:
         # one range per object instead of one per (layer, K/V, token).
@@ -803,6 +810,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.lookup_queue.task_done()
 
+    def _start_layer_sessions(self, keys: list[str]) -> None:
+        result = list(self.storage.store.batch_get_session_start(keys))
+        if result != [0] * len(keys):
+            raise RuntimeError(
+                f"Mooncake get session start failed: keys={len(keys)}, "
+                f"result_sample={result[:8]}"
+            )
+
     def load_layer_wise(
         self,
         counter_index: int,
@@ -858,19 +873,23 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             # Track every submitted key: a failed batch can still open some sessions.
             session_keys = [key for keys, _ in batches.values() for key in keys]
             if session_keys:
-                result = self.storage.store.batch_get_session_start(session_keys)
-                if list(result) != [0] * len(session_keys):
-                    raise RuntimeError(
-                        f"Mooncake get session start failed: keys={len(session_keys)}, "
-                        f"results={result}"
-                    )
+                self._start_layer_sessions(session_keys)
             if self.staging is not None:
                 self._load_staged(batches)
                 for layer in range(self.num_layers):
                     self.layer_done_counter.complete(counter_index, layer)
                 return
             completed = 0
+            # Opening a session again reselects the replica. With promotion
+            # enabled, later groups can then use a newly completed DRAM copy.
+            # Drain each group in this opt-in mode so a refresh never replaces
+            # the session of an in-flight read from this load.
+            interval = self.session_refresh_seconds if session_keys else 0
+            deadline = time.monotonic() + interval if interval else None
             for group, group_reads in zip(groups, reads, strict=True):
+                if deadline is not None and completed and time.monotonic() >= deadline:
+                    self._start_layer_sessions(session_keys)
+                    deadline = time.monotonic() + interval
                 group_futures = []
                 futures.append(group_futures)
                 # Retain each future even if a later submit fails.
@@ -899,7 +918,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 # Publish groups that landed during this submit: the next submit
                 # can take longer than the earlier groups' reads.
                 completed = self._complete_groups(
-                    counter_index, groups, futures, completed, block=False
+                    counter_index,
+                    groups,
+                    futures,
+                    completed,
+                    block=deadline is not None,
                 )
             self._complete_groups(counter_index, groups, futures, completed, block=True)
         except BaseException as error:

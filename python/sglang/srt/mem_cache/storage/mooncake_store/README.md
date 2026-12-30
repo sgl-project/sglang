@@ -65,6 +65,22 @@ until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
 
+### Refresh layer-wise read sessions during SSD promotion
+
+If the store promotes SSD objects to DRAM in the background, set
+`"layerwise_session_refresh_seconds": 1` in
+`--unified-cache-external-linker-config` to let later layer groups reselect
+newly available replicas. The interval accepts 0 to 60 seconds. The default
+of 0 keeps concurrent submission across groups. A positive interval waits for
+each group to finish before submitting the next, retaining parallel reads
+within a group. Once the interval elapses the linker reopens the read sessions
+before starting another group. This adds metadata queries even on DRAM hits.
+
+This option does not initiate promotion. Leave it off for DRAM-only workloads.
+Both direct range reads and page-unified reads finish the current group
+before refreshing, including the scatter from page staging. Whole-object
+staged loads and `load_mode="prefetch"` bypass this loop.
+
 ### Staged loads
 
 Each load reads every page object's layers as separate ranges, one transfer per

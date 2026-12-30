@@ -5,6 +5,7 @@ import time
 import unittest
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError, wait
+from contextlib import nullcontext
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -122,6 +123,102 @@ def load(linker, request_transfers):
 
 
 class TestGroupedLoad(CustomTestCase):
+    def test_refresh_only_between_completed_groups(self):
+        for interval, expected in [(0, [0]), (1, [0, 2]), (10, [0])]:
+            with self.subTest(interval=interval):
+                store = FakeStore()
+                linker = make_linker(
+                    store,
+                    num_layers=3,
+                    layer_group=1,
+                    threads=2,
+                    pools={PoolName.KV: FakePool()},
+                )
+                self.addCleanup(linker.load_io_executor.shutdown)
+                linker.session_refresh_seconds = interval
+                starts = []
+
+                def start(keys):
+                    starts.append(len(linker.layer_done_counter.order))
+                    self.assertEqual(len(store.calls), 2 * starts[-1])
+                    return [0] * len(keys)
+
+                store.batch_get_session_start = start
+                with patch(MooncakeDirectLinker.__module__ + ".time") as clock:
+                    clock.monotonic.side_effect = [0, 0.5, 1, 1]
+                    index = load(linker, [[transfer(PoolName.KV, ["a", "b"])]])
+                self.assertTrue(linker.layer_done_counter.finish(index))
+                self.assertEqual(starts, expected)
+                self.assertEqual(linker.layer_done_counter.order, [0, 1, 2])
+                self.assertEqual(len(store.calls), 6)
+                self.assertEqual(store.events[-1][0], "end")
+
+    def test_refresh_waits_for_page_scatter(self):
+        """A later group must not reopen sessions before earlier pages land."""
+        landed = []
+        snapshots = []
+
+        class PageStaging:
+            layout = SimpleNamespace(objects_per_page=2)
+
+            def slot_pages(self, layers):
+                return 1
+
+            def load_slot(self, layers):
+                return nullcontext(None)
+
+            def read_ranges(self, slot, pages, group):
+                return FakePool().get_prepared_layers_range_meta([0, 1], group)
+
+            def scatter(self, slot, locations, group):
+                landed.extend(group)
+
+        store = FakeStore()
+        linker = make_linker(
+            store,
+            num_layers=2,
+            layer_group=1,
+            threads=2,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        linker.page_staging = PageStaging()
+        linker.session_refresh_seconds = 1
+
+        def start(keys):
+            snapshots.append(list(landed))
+            return [0] * len(keys)
+
+        store.batch_get_session_start = start
+        page = transfer(PoolName.KV, ["a", "b"])
+        page.host_indices = [0]
+        with patch(MooncakeDirectLinker.__module__ + ".time") as clock:
+            clock.monotonic.side_effect = [0, 1, 1]
+            index = load(linker, [[page]])
+        self.assertTrue(linker.layer_done_counter.finish(index))
+        self.assertEqual(snapshots, [[], [0]])
+        self.assertEqual(landed, [0, 1])
+        self.assertEqual(store.calls, [["a", "b"], ["a", "b"]])
+
+    def test_refresh_failure_stops_reads_and_closes_sessions(self):
+        store = FakeStore()
+        linker = make_linker(
+            store,
+            num_layers=3,
+            layer_group=1,
+            threads=1,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        linker.session_refresh_seconds = 1
+        store.batch_get_session_start = MagicMock(side_effect=[[0], [-1]])
+        with patch(MooncakeDirectLinker.__module__ + ".time") as clock:
+            clock.monotonic.side_effect = [0, 1]
+            index = load(linker, [[transfer(PoolName.KV, ["k"])]])
+        self.assertFalse(linker.layer_done_counter.finish(index))
+        self.assertEqual(linker.layer_done_counter.order, [0])
+        self.assertEqual([event for event, _ in store.events], ["get", "end"])
+
     def test_every_layer_range_is_read_once_per_key(self):
         store = FakeStore()
         linker = make_linker(
