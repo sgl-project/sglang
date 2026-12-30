@@ -569,6 +569,7 @@ for _mod, _fn in (
     ("qk_norm_rope_cache", "qk_norm_rope_cache"),
     # QKV+gate split-K projection with the QK-norm/RoPE/FP8-cache epilogue
     ("qk_norm_rope_cache", "qkv_proj_qk_norm_rope_cache"),
+    ("qk_norm_rope_cache", "qkv_fp8_qk_norm_rope_cache"),
     # 8-token GQA-8 verify on a 2047-token window, split-KV, FP8 KV page 16
     ("swa_verify_splitkv", "swa_verify_splitkv"),
     # 8-token GQA-8 verify, one 64-row tile per (request, KV head), split-KV

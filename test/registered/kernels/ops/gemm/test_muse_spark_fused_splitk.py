@@ -12,7 +12,21 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.test.ci.ci_register import register_amd_ci
+
+register_amd_ci(est_time=150, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
+
+if (
+    torch.version.hip is None
+    or not torch.cuda.is_available()
+    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
+):
+    pytest.skip("gfx950 only", allow_module_level=True)
+
+
 from sglang.kernels.ops.attention.qk_norm_rope_cache import (  # noqa: E402
+    qk_norm_rope_cache,
+    qkv_fp8_qk_norm_rope_cache,
     qkv_proj_qk_norm_rope_cache,
 )
 from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (  # noqa: E402
@@ -22,20 +36,18 @@ from sglang.kernels.ops.gemm import splitk_tile  # noqa: E402
 from sglang.kernels.ops.gemm.bf16_splitk_gemm import (  # noqa: E402
     bf16_splitk_gemm_partials,
 )
+from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (  # noqa: E402
+    fp8_gemm,
+    fp8_gemm_applies,
+)
+from sglang.kernels.ops.gemm.stream_small_m_gemm import (  # noqa: E402
+    stream_gemm_partials,
+    stream_launch,
+)
 from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (  # noqa: E402
     joint_router_pooler_topk_fused,
 )
 from sglang.kernels.ops.moe.router_pooler_topk import _joint_finish  # noqa: E402
-from sglang.test.ci.ci_register import register_amd_ci
-
-register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
-
-if (
-    not torch.cuda.is_available()
-    or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName
-):
-    pytest.skip("gfx950 only", allow_module_level=True)
-
 
 _K = 8192
 _SLOTS = 2048
@@ -119,6 +131,70 @@ def test_qkv_fused_bitwise(use_tlx, hq, hk, m, with_map):
         )
         for name, r, o in zip(("q", "k", "v", "gate", "k_cache", "v_cache"), ref, got):
             assert torch.equal(_bits(r), _bits(o)), name
+
+
+@pytest.mark.parametrize("n,k", [(4608, 8192), (8192, 4096)])
+@pytest.mark.parametrize("m", [1, 16, 17, 24, 25, 32])
+def test_stream_partials_match_splitk(m, n, k):
+    # Compare every split before the epilogue can hide a transposed tile or a missing row.
+    g = torch.Generator(device="cuda").manual_seed(m)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=g)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.bfloat16, generator=g)
+    cfg = stream_launch(n, k, m)
+    got = stream_gemm_partials(x, weight, n, k, cfg)
+    ref = bf16_splitk_gemm_partials(
+        x, weight, torch.empty_like(got), block_n=64, block_k=128, split_k=cfg.sk
+    )
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("m", [129, 256, 257, 512])
+def test_fp8_qkv_wide_gemm_and_epilogue(m):
+    # Integer FP8 codes keep the FP32 dot exact regardless of split or tile order.
+    # Vary both scale vectors so swapping row and channel indices is observable.
+    g = torch.Generator(device="cuda").manual_seed(m)
+
+    def operand(rows):
+        codes = torch.randint(
+            -8, 9, (rows, _K), device="cuda", dtype=torch.float32, generator=g
+        )
+        scales = torch.rand(rows, device="cuda", generator=g) * 0.02 + 0.01
+        return codes.to(torch.float8_e4m3fn), scales
+
+    x, xs = operand(m)
+    w, ws = operand(4608)
+    assert fp8_gemm_applies(x, (w, ws))
+    projected = fp8_gemm(x, xs, (w, ws))
+    ref = (x.float() @ w.float().T) * xs[:, None] * ws
+    assert torch.equal(projected, ref.bfloat16())
+
+    # Compare the fused outputs and mapped FP8 pages against doing the store
+    # after a separately materialized BF16 projection.
+    positions = torch.arange(m, device="cuda")
+    cos_sin = torch.randn(m, 64, device="cuda", generator=g)
+    slots = torch.randperm(_SLOTS, device="cuda", generator=g)[:m]
+    slots[::7] = -1
+    mapping = torch.randperm(_SLOTS, device="cuda", generator=g)
+    scales = torch.tensor([0.5], device="cuda"), torch.tensor([0.25], device="cuda")
+    args = slots, mapping, 1e-6, 0.125, *scales
+    caches = torch.zeros(4, _SLOTS, 4, 64, device="cuda", dtype=torch.float8_e4m3fn)
+    q, k, v, gate = projected.split((2048, 256, 256, 2048), dim=1)
+    q, k = qk_norm_rope_cache(q, k, v, positions, cos_sin, caches[0], caches[1], *args)
+    got = qkv_fp8_qk_norm_rope_cache(
+        x,
+        xs,
+        (w, ws),
+        positions,
+        cos_sin,
+        caches[2],
+        caches[3],
+        *args,
+        num_heads=32,
+        num_kv_heads=4,
+    )
+    for name, actual, expected in zip(("q", "k", "v", "gate"), got, (q, k, v, gate)):
+        assert torch.equal(_bits(actual), _bits(expected)), name
+    assert torch.equal(_bits(caches[:2]), _bits(caches[2:])), "KV cache"
 
 
 def _joint_reference(x, packed, bias, norm, quant_out):
