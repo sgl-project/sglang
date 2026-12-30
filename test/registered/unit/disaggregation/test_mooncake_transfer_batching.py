@@ -1040,7 +1040,7 @@ class TestMooncakeEarlySend(CustomTestCase):
                 MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
 
                 manager.send_kvcache.assert_called_once()
-                _, src, _, dst, *_ = manager.send_kvcache.call_args.args
+                _, src, dst, *_ = manager.send_kvcache.call_args.args
                 self.assertIsInstance(src, np.ndarray)
                 np.testing.assert_array_equal(src, local_pages)
                 np.testing.assert_array_equal(dst, destinations)
