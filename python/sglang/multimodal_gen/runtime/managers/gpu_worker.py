@@ -169,6 +169,9 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
 )
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
 from sglang.multimodal_gen.runtime.utils.device_errors import (
+    FatalDistributedForward as _FatalDistributedForward,
+)
+from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
@@ -307,10 +310,6 @@ def _probe_workload_units(req: Req) -> int:
         * max(1, int(req.height or 1))
         * max(1, int(req.num_frames or 1))
     )
-
-
-class _FatalDistributedForward(SystemExit):
-    """Escape request-level recovery when ranks can no longer run in lockstep."""
 
 
 class _FatalDeviceError(SystemExit):
@@ -1043,6 +1042,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 output_batch = OutputBatch()
             output_batch.error = str(e)
             output_batch.cancelled = True
+        except _FatalDistributedForward:
+            measure_server_warmup = False
+            raise
         except Exception as e:
             if SdmaTransferError.caused(e):
                 measure_server_warmup = False
