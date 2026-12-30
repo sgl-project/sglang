@@ -156,7 +156,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 self.assertIsNone(backend.forward_metadata.conv_block_table)
 
     def test_mis_requires_triton_prefill_backend(self):
-        runner = make_runner(self, enable_mis=True)
+        make_runner(self, enable_mis=True)
         with self.assertRaisesRegex(ValueError, "Triton linear-attention prefill"):
             validate_gdn_mis_backend(LinearAttnKernelBackend.FLASHINFER)
 
