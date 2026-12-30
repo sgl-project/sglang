@@ -928,28 +928,14 @@ class SchedulerPPMixin:
                         )
                     )
 
-                send_consensus_retract_work, consensus_retract_rids = (
-                    self._pp_pd_send_consensus_bootstrapped_ids(
-                        rmbs,
-                        next_first_rank_mb_id,
-                        consensus_retract_rids,
-                        retract_rids,
-                    )
+                send_consensus_retract_work = self._pp_pd_send_consensus(
+                    rmbs[next_first_rank_mb_id], consensus_retract_rids
                 )
-
-                send_consensus_prealloc_work, consensus_prealloc_rids = (
-                    self._pp_pd_send_consensus_bootstrapped_ids(
-                        pmbs,
-                        next_first_rank_mb_id,
-                        consensus_prealloc_rids,
-                        prealloc_rids,
-                    )
+                send_consensus_prealloc_work = self._pp_pd_send_consensus(
+                    pmbs[next_first_rank_mb_id], consensus_prealloc_rids
                 )
-
-                send_release_work, release_rids = (
-                    self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
-                    )
+                send_release_work = self._pp_pd_send_consensus(
+                    tmbs[next_first_rank_mb_id], release_rids
                 )
 
                 if get_disagg().disaggregation_decode_enable_offload_kvcache:
@@ -1285,47 +1271,13 @@ class SchedulerPPMixin:
         else:
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
 
-    def _pp_pd_send_consensus_bootstrapped_ids(
-        self: Scheduler,
-        bmbs: List[List[str]],
-        next_first_rank_mb_id: int,
-        consensus_bootstrapped_rids: List[str],
-        bootstrapped_rids: List[str],
-    ):
-        send_consensus_bootstrapped_work = []
-        if self.pp_group.is_last_rank:
-            if bmbs[next_first_rank_mb_id] is not None:
-                consensus_bootstrapped_rids = bootstrapped_rids
-                send_consensus_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
-                    consensus_bootstrapped_rids, async_send=True
-                )
-        else:
-            if consensus_bootstrapped_rids is not None:
-                send_consensus_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
-                    consensus_bootstrapped_rids, async_send=True
-                )
-        return send_consensus_bootstrapped_work, consensus_bootstrapped_rids
-
-    def _pp_pd_send_consensus_release_ids(
-        self: Scheduler,
-        tmbs: List[List[str]],
-        next_first_rank_mb_id: int,
-        release_rids: List[str],
-        transferred_rids: List[str],
-    ):
-        send_release_work = []
-        if self.pp_group.is_last_rank:
-            if tmbs[next_first_rank_mb_id] is not None:
-                release_rids = transferred_rids
-                send_release_work = self._pp_send_pyobj_to_next_stage(
-                    release_rids, async_send=True
-                )
-        else:
-            if release_rids is not None:
-                send_release_work = self._pp_send_pyobj_to_next_stage(
-                    release_rids, async_send=True
-                )
-        return send_release_work, release_rids
+    def _pp_pd_send_consensus(self: Scheduler, slot, forwarded) -> List[P2PWork]:
+        # With async PP the last stage returns an earlier slot, even when
+        # pause or shutdown has stopped the current slot from opening.
+        data = slot if self.pp_group.is_last_rank else forwarded
+        if data is None:
+            return []
+        return self._pp_send_pyobj_to_next_stage(data, async_send=True)
 
     def _pp_record_comm_event(self: Scheduler) -> Optional[torch.Event]:
         """Mark the tail of the PP comm stream; None when not overlapping."""
