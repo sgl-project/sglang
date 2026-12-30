@@ -143,7 +143,7 @@ class TestFdfoAbortRelease(CustomTestCase):
         self.manager.add_waiting_reqs([req])
         return req
 
-    def launch(self, reqs, prediction=7):
+    def launch(self, reqs, prediction=7, *, logits=None):
         """Launch one denoising round through the real alloc_for_extend."""
         for req in reqs:
             req.extend_end = req.prefix_len + BLOCK
@@ -167,8 +167,9 @@ class TestFdfoAbortRelease(CustomTestCase):
             dllm_input_preparation_state=None,
             rids=[req.rid for req in reqs],
         )
-        logits = torch.zeros(len(reqs) * BLOCK, VOCAB)
-        logits[:, prediction] = 20
+        if logits is None:
+            logits = torch.zeros(len(reqs) * BLOCK, VOCAB)
+            logits[:, prediction] = 20
         self.worker.model_runner.forward.return_value = SimpleNamespace(
             logits_output=LogitsProcessorOutput(
                 next_token_logits=None, full_logits=logits
@@ -222,10 +223,26 @@ class TestFdfoAbortRelease(CustomTestCase):
 
     def test_abort_between_rounds_releases_retained_block_once(self):
         req = self.req([1])
-        self.consume(self.launch([req]))
+        step = self.launch([req])
+        self.consume(step)
+        self.assertEqual(step[1].next_token_ids.tolist(), [[1, 7, 7, 7]])
+        self.assert_abort_releases_incomplete_block(req)
 
-        # Unresolved: the block keeps its row and KV slots for the next round.
+    def test_abort_with_masks_remaining_releases_retained_block_once(self):
+        req = self.req([1])
+        logits = torch.zeros(BLOCK, VOCAB)
+        logits[1, 7] = 20
+        step = self.launch([req], logits=logits)
+        self.consume(step)
+        self.assertEqual(step[1].next_token_ids.tolist(), [[1, 7, MASK, MASK]])
+        self.assert_abort_releases_incomplete_block(req)
+
+    def assert_abort_releases_incomplete_block(self, req):
         self.assertFalse(req.finished())
+        self.assertIsNotNone(req.dllm_block)
+        self.assertFalse(req.dllm_block.done)
+        self.assertTrue(req.dllm_incomplete_ids)
+        self.assertFalse(req.output_ids)
         self.assertTrue(req.kv.holds_kv)
         self.assertLess(self.allocator.available_size(), self.free_kv_at_start)
 
