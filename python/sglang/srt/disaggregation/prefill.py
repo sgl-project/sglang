@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
 )
+from sglang.srt.disaggregation.decode_readiness import DecodeReadinessPacer
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
@@ -636,6 +637,7 @@ class PrefillBootstrapQueue:
 
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
+    readiness_pacer: Optional[DecodeReadinessPacer] = None
 
     def __init__(
         self,
@@ -703,6 +705,17 @@ class PrefillBootstrapQueue:
             abort=self._abort_room_waiters,
             req_of=lambda waiter: waiter[0],
         )
+        # Readiness from any PP stage admits a room, and stage 0 schedules first.
+        if (
+            get_disagg().disaggregation_decode_allocation_policy == "just_in_time"
+            and self.pp_rank == 0
+        ):
+            sizer = self.scheduler.dynamic_chunk_sizer
+            self.readiness_pacer = DecodeReadinessPacer(
+                chunk_tokens=self.scheduler.chunked_prefill_size,
+                next_chunk_tokens=sizer.predict if sizer is not None else None,
+                pipelined=self.pp_size > 1,
+            )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -952,6 +965,8 @@ class PrefillBootstrapQueue:
             return False
 
         req.time_stats.set_bootstrap_done_time()
+        if self.readiness_pacer is not None:
+            self.readiness_pacer.on_bootstrap_done(req)
         self.init_sender(req, req.disagg_kv_sender.pop_decode_prefix_len())
         req.pending_bootstrap = False
         return True
@@ -1300,6 +1315,12 @@ class SchedulerDisaggregationPrefillMixin:
                 # pending and the post-forward check resolves it.
                 self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
 
+    def pace_decode_readiness(self: Scheduler, batch: Optional[ScheduleBatch]) -> None:
+        """Signal decode readiness for pending requests whose prefill nears its end."""
+        pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+        if pacer is not None:
+            pacer.on_round(batch.reqs if batch is not None else [])
+
     def has_bootstrapped_parked_chunk(self: Scheduler) -> bool:
         """A bootstrapped request between two chunks that got no chunk in the
         last admission pass: its extend_end stays at prefix_len."""
@@ -1409,6 +1430,7 @@ class SchedulerDisaggregationPrefillMixin:
         batch = prefill_plan.batch_to_run
         running_batch = prefill_plan.running_batch
         self.signal_prefill_start_decode_readiness(batch)
+        self.pace_decode_readiness(batch)
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
 
         if batch:
@@ -1938,6 +1960,9 @@ class SchedulerDisaggregationPrefillMixin:
                         i, req, logits_output
                     )
                 if defers_decode_allocation():
+                    pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+                    if pacer is not None:
+                        pacer.on_prefill_finished(req)
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
                         if auxiliary_output is None or answered_by_prefill(
                             req,
@@ -2377,6 +2402,9 @@ class SchedulerDisaggregationPrefillMixin:
         """The room left Bootstrapping with the held send queued, or failed; only
         the bookkeeping is left."""
         req.time_stats.set_bootstrap_done_time()
+        pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+        if pacer is not None:
+            pacer.on_bootstrap_done(req)
         req.pending_bootstrap = False
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:

@@ -3,8 +3,9 @@ import sys
 
 import pytest
 import torch
-from sgl_kernel import moe_align_block_size, moe_sum
+from sgl_kernel import moe_sum
 
+from sglang.kernels.ops.moe import moe_align_block_size
 from sglang.test.kernels.moe_align import moe_align_block_size_triton
 
 
@@ -33,7 +34,7 @@ def test_moe_align_block_size_compare_implementations(
 
     topk_ids = torch.argsort(torch.rand(num_tokens, num_experts, device="cuda"), dim=1)[
         :, :topk
-    ]
+    ].contiguous()
 
     max_num_tokens_padded = topk_ids.numel() + (num_experts + 1) * (block_size - 1)
     if topk_ids.numel() < num_experts + 1:

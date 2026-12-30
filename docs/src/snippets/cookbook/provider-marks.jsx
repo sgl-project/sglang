@@ -56,7 +56,7 @@ export const providerMarks = {
   "StepFun": { light: "/cards/providers/stepfun-light.svg", dark: "/cards/providers/stepfun-dark.svg", ratio: 1.0 },
   "Tencent": { light: "/cards/providers/tencent.svg", ratio: 0.994 },
   "Thinking Machines": { light: "/cards/providers/thinkingmachines-light.svg", dark: "/cards/providers/thinkingmachines-dark.svg", ratio: 2.7 },
-  "Tongyi-MAI": { light: "/cards/providers/tongyimai.png", ratio: 1.008 },
+  "Tongyi-MAI": { light: "/cards/providers/wan.png", ratio: 1.008 },
   "Wan": { light: "/cards/providers/wan.png", ratio: 1.008 },
   "Xiaomi": { light: "/cards/providers/xiaomi.png", ratio: 1.0 },
   "Zyphra": { light: "/cards/providers/zyphra-light.svg", dark: "/cards/providers/zyphra-dark.svg", ratio: 1.367 },

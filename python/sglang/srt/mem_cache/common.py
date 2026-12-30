@@ -65,8 +65,11 @@ class RetractionBackup(NamedTuple):
     draft_cpu_tensors: tuple[Any, ...] = ()
 
 
-def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
-    return (kv_indices[::page_size] // page_size).cpu().numpy()
+def kv_to_page_indices(
+    kv_indices: torch.Tensor, page_size: int, *, on_device: bool = False
+) -> np.ndarray | torch.Tensor:
+    pages = kv_indices[::page_size] // page_size
+    return pages if on_device else pages.cpu().numpy()
 
 
 def suffix_page_indices(
@@ -77,7 +80,8 @@ def suffix_page_indices(
     page_size: int,
     *,
     allocator,
-) -> np.ndarray:
+    on_device: bool = False,
+) -> np.ndarray | torch.Tensor:
     """Pages of a request's tokens [prefix_len, seq_len), as the PD transfer
     engine addresses them.
 
@@ -89,7 +93,9 @@ def suffix_page_indices(
     """
     tokens = req_to_token[req_pool_idx, prefix_len:seq_len]
     return kv_to_page_indices(
-        allocator.translate_kv_indices_for_transfer(tokens), page_size
+        allocator.translate_kv_indices_for_transfer(tokens),
+        page_size,
+        on_device=on_device,
     )
 
 
