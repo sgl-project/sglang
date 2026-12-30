@@ -203,7 +203,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             with cpu_only_media_tasks():
                 prompt = self.io_executor.submit(tokenize_prompt)
         try:
-            media_items, item_features = await self._prepare_media(
+            media_items, item_features, image_cache_keys = await self._prepare_media(
                 sources,
                 video_metadata,
                 image_device,
@@ -235,6 +235,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             self._build_output,
             media_items=media_items,
             item_features=item_features,
+            image_cache_keys=image_cache_keys,
             input_ids=input_ids,
             mm_token_expansion_start_len=mm_token_expansion_start_len,
             compute_mrope_positions=compute_mrope_positions,
@@ -271,13 +272,14 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             if cache_images:
                 loaded = (image_data, loaded[1], loaded[2])
             media_items = self._list_media_items(sources, loaded, video_metadata)
-            return media_items, await self._process_items(
+            item_features, image_cache_keys = await self._process_items(
                 media_items,
                 request_options,
                 gpu_image_decode,
                 len(image_data or ()),
                 cache_salt=cache_salt,
             )
+            return media_items, item_features, image_cache_keys
         finally:
             for video in loaded[1]:
                 _close_video_decoder(video)
@@ -371,7 +373,18 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             for failure in failures[1:]:
                 logger.warning("Another media item also failed", exc_info=failure)
             raise failures[0]
-        return item_features
+        if not cache_images:
+            return item_features, None
+        unpacked_features = []
+        image_cache_keys = []
+        for (modality, *_), result in zip(media_items, item_features):
+            if modality == Modality.IMAGE:
+                features, cache_key = result
+                unpacked_features.append(features)
+                image_cache_keys.append(cache_key)
+            else:
+                unpacked_features.append(result)
+        return unpacked_features, image_cache_keys
 
     @classmethod
     def _snapshot_image(cls, source):
@@ -389,7 +402,9 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 data = media_io._apply_exif_orientation(data)
             if not isinstance(data, (bytes, Image.Image)):
                 raise ValueError("Invalid image")
-            return snapshot_media(data)
+            return snapshot_media(
+                data, apply_exif_orientation=cls.apply_exif_orientation
+            )
         except media_io.CLIENT_MEDIA_EXCEPTIONS as exc:
             error, cause = media_load_error(ValueError, Modality.IMAGE, source, exc)
         except Exception as exc:
@@ -433,15 +448,16 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         if gpu_image_decode is None:
             gpu_image_decode = self.gpu_image_decode
         flight = stored = None
+        cache_key = None
         owner = False
 
         def load():
-            nonlocal flight, owner, stored
+            nonlocal cache_key, flight, owner, stored
             snapshot = self._snapshot_image(source)
-            key = self._image_key(
+            cache_key = self._image_key(
                 snapshot, options, request_options, gpu_image_decode, cache_salt
             )
-            flight, owner, stored = cache.lookup(key)
+            flight, owner, stored = cache.lookup(cache_key)
             if owner:
                 read = cache.read_external(flight)
                 if read is not None:
@@ -533,10 +549,13 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 features, write = await self._run_mm_processor(process, image=image)
                 if write is not None:
                     await flight.wait()
-                return features
+                # drop cache_key on PIL/CPU-OOM fallbacks (retain=False) so serving hashes actual pixels
+                return features, (cache_key if flight.retain else None)
             if stored is None:
                 stored = await flight.wait()
-            return await self._run_mm_processor(restore)
+            restored = await self._run_mm_processor(restore)
+            retained = True if flight is None else flight.retain
+            return restored, (cache_key if retained else None)
         except BaseException as exc:
             if owner:
                 cache.finish(flight, error=exc)
@@ -593,6 +612,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         compute_mrope_positions,
         processor,
         package_output=None,
+        image_cache_keys=None,
     ):
         # On a worker thread `processor` is its own clone; see TokenSpaceProcessStrategy.
         media_features = self.strategy.merge_media(media_items, item_features)
@@ -622,6 +642,8 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
                 output["mrope_positions"] = mrope_positions
                 output["mrope_position_delta"] = mrope_position_delta
         if package_output is not None:
+            if image_cache_keys is not None:
+                output["_sglang_image_cache_keys"] = image_cache_keys
             return package_output(output)
         if self.strategy.trainer_mm_token_type_ids:
             output["mm_token_type_ids"] = torch.tensor(
