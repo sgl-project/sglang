@@ -56,6 +56,10 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
+    # Only the stock worker can authorize a greedy verify graph for this round.
+    fold_greedy_accept: bool = False
+    # Set by the runner only after the selected graph actually ran.
+    replayed_greedy_accept: bool = False
 
     # The draft sees up to this many prefix tokens plus the full bidirectional
     # block. Target verification still uses the full prefix.
