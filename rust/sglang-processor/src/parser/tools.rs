@@ -11,7 +11,9 @@ use dynamo_parsers::{
     try_tool_call_parse_aggregate_finalize,
 };
 use dynamo_parsers_v2::tool_calling::traits::Result as ParseResult;
-use dynamo_parsers_v2::{self as v2, Tool, ToolParseResult, ToolParser, UnifiedParserExt};
+use dynamo_parsers_v2::{
+    self as v2, Tool, ToolParseResult, ToolParser, UnifiedParserEvent as Event, UnifiedParserExt,
+};
 use dynamo_protocols::types::{
     ChatChoiceStream, ChatCompletionMessageContent, ChatCompletionMessageToolCallChunk,
     ChatCompletionRequestMessage, ChatCompletionTool, ChatCompletionToolChoiceOption,
@@ -261,8 +263,8 @@ impl ToolCallOptions {
         if let Some(ChatCompletionToolChoiceOption::Named(choice)) = &self.choice {
             return name == choice.function.name;
         }
-        // GLM also recognizes undeclared calls. Drop them before numbering.
-        if (family == "glm47" && !tools.is_empty())
+        // Drop undeclared calls before numbering.
+        if (matches!(family, "glm47" | "hermes") && !tools.is_empty())
             || matches!(self.choice, Some(ChatCompletionToolChoiceOption::Required))
         {
             return tools.iter().any(|tool| tool.name == name);
@@ -309,12 +311,19 @@ impl V2Parser {
         Ok(Self::Unified(parser, None))
     }
 
-    fn parse(&mut self, part: Option<&str>) -> ParseResult<ToolParseResult> {
-        match self {
-            Self::Native(parser) => match part {
-                Some(text) => parser.push(text),
-                None => parser.finish(),
-            },
+    fn parse(
+        &mut self,
+        part: Option<&str>,
+        markers: &[&str],
+    ) -> ParseResult<impl Iterator<Item = Event> + use<>> {
+        let (native, events) = match self {
+            Self::Native(parser) => {
+                let result = match part {
+                    Some(text) => parser.push(text)?,
+                    None => parser.finish()?,
+                };
+                (result, Vec::new())
+            }
             Self::Unified(parser, separator) => {
                 let mut events = match part {
                     Some(text) => parser.push(text)?,
@@ -324,12 +333,15 @@ impl V2Parser {
                 // if the next event is prose or EOF, even across chunk boundaries.
                 for event in &mut events {
                     match event {
-                        v2::UnifiedParserEvent::ToolCall(call) => {
+                        Event::ToolCall(call) => {
                             *separator = call.complete.then(String::new);
                         }
-                        v2::UnifiedParserEvent::Text(text) => {
+                        Event::Text(text) => {
                             if let Some(prefix) = separator {
-                                if text.trim().is_empty() {
+                                if markers.contains(&text.trim()) {
+                                    text.clear();
+                                    *separator = None;
+                                } else if text.trim().is_empty() {
                                     prefix.push_str(text);
                                     text.clear();
                                 } else {
@@ -341,15 +353,20 @@ impl V2Parser {
                         _ => {}
                     }
                 }
-                let mut result = ToolParseResult::from_deltas(events);
                 if part.is_none()
                     && let Some(tail) = separator.take()
+                    && !tail.is_empty()
                 {
-                    result.normal_text.push_str(&tail);
+                    events.push(Event::Text(tail));
                 }
-                Ok(result)
+                (ToolParseResult::default(), events)
             }
-        }
+        };
+        let prefix = (!native.normal_text.is_empty()).then_some(Event::Text(native.normal_text));
+        Ok(prefix
+            .into_iter()
+            .chain(native.calls.into_iter().map(Event::ToolCall))
+            .chain(events))
     }
 
     fn id(&self, index: usize) -> String {
@@ -398,23 +415,41 @@ impl ToolStream {
             });
         };
         let mut normal = String::new();
-        // Every supported closing marker ends in '>'. Advance up to each possible
-        // boundary so V2 cannot coalesce text before and after a call.
+        // Only native parsers flatten text around calls. Split at possible closing
+        // markers there, but let unified parsers return their ordered events.
+        let native = matches!(self.parser, V2Parser::Native(_));
         for part in text
-            .split_inclusive('>')
+            .split_inclusive(|c| native && c == '>')
             .map(Some)
             .chain(finish.map(|_| None))
         {
-            let result = self.parser.parse(part).unwrap_or_else(|error| {
-                tracing::warn!(%error, "tool call parsing failed");
-                ToolParseResult::default()
-            });
-            if normal.is_empty() {
-                normal = result.normal_text;
-            } else {
-                normal.push_str(&result.normal_text);
-            }
-            for delta in result.calls {
+            // A recovered Hermes call and its trailing prose can arrive in one push.
+            let Ok(events) = self
+                .parser
+                .parse(part, markers)
+                .inspect_err(|error| tracing::warn!(%error, "tool call parsing failed"))
+            else {
+                continue;
+            };
+            for event in events {
+                let delta = match event {
+                    Event::Text(text) | Event::Reasoning(text) => {
+                        if normal.is_empty() {
+                            normal = text;
+                        } else {
+                            normal.push_str(&text);
+                        }
+                        continue;
+                    }
+                    Event::ToolCall(call) => call,
+                    Event::ToolCallAbandoned { tool_index } => {
+                        if self.pending.as_ref().is_some_and(|(i, _)| *i == tool_index) {
+                            self.pending = None;
+                        }
+                        continue;
+                    }
+                    Event::MessageStart(_) | Event::MessageEnd => continue,
+                };
                 let index = delta.tool_index;
                 // These scanners advance monotonically. A new index abandons the previous call.
                 if self.pending.as_ref().is_some_and(|(i, _)| *i != index) {
@@ -644,11 +679,15 @@ impl ToolCallOptions {
         }
         if let Some(family) = self.family(parser) {
             let schemas = v2_tools(tools.into_iter().flatten().cloned());
+            let markers = post_tool_terminal_markers(Some(parser));
             let mut parser =
                 V2Parser::new(family, &schemas, self.guided()).map_err(|e| e.to_string())?;
-            let mut result = parser.parse(Some(text)).map_err(|e| e.to_string())?;
-            result.append(parser.parse(None).map_err(|e| e.to_string())?);
-            let result = result.coalesce_calls();
+            let events = parser
+                .parse(Some(text), markers)
+                .map_err(|e| e.to_string())?;
+            let tail = parser.parse(None, markers).map_err(|e| e.to_string())?;
+            let result =
+                ToolParseResult::from_deltas(events.chain(tail).collect()).coalesce_calls();
             let calls = result
                 .calls
                 .into_iter()
@@ -732,31 +771,92 @@ mod tests {
         assert_eq!(dynamo_tool_parser_name("deepseekv4"), "deepseekv4");
     }
 
-    #[test]
-    fn minimax_m2_cli_name_streams_split_tool_calls() {
+    fn stream_weather(parser: &str, chunks: &[&str]) -> Vec<ChatChoiceStream> {
         use crate::parser::{annotated_choices, chat_delta};
 
-        let parser = "minimax-m2";
+        let input = chunks
+            .iter()
+            .map(|text| {
+                annotated_choices(vec![ChatChoiceStream {
+                    index: 0,
+                    delta: chat_delta(Some((*text).into()), None, None),
+                    finish_reason: None,
+                    logprobs: None,
+                    token_ids: None,
+                }])
+            })
+            .collect::<Vec<_>>();
         let tools = vec![tool("get_weather", false)];
+        let stream = tool_call_stream(
+            parser,
+            None,
+            Some(tools),
+            false,
+            futures::stream::iter(input),
+        );
+        futures::executor::block_on(
+            stream
+                .map(|item| item.data.unwrap().choices.remove(0))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn recovered_qwen_call_keeps_prose_in_order_and_drops_the_terminal_marker() {
+        let call = "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{}}";
+        let frames = stream_weather("qwen", &[&format!("Before {call} After")]);
+        assert_eq!(frames.len(), 3);
+        let text = |s: &str| Some(ChatCompletionMessageContent::Text(s.into()));
+        assert_eq!(frames[0].delta.content, text("Before "));
+        assert!(frames[1].delta.tool_calls.is_some());
+        assert_eq!(frames[2].delta.content, text(" After"));
+
+        let text = format!("{call}<|im_end|>");
+        let frames = stream_weather("qwen", &[&text]);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].delta.tool_calls.is_some());
+        let (_, normal) =
+            futures::executor::block_on(parse_tool_calls("qwen", &text, None)).unwrap();
+        assert_eq!(normal.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn undeclared_hermes_calls_do_not_take_a_wire_index() {
+        let unknown = r#"<tool_call>{"name":"other","arguments":{}}</tool_call>"#;
+        let known = r#"<tool_call>{"name":"get_weather","arguments":{}}</tool_call>"#;
+        for parser in ["qwen", "qwen25", "hermes"] {
+            let tools = [tool("get_weather", false)];
+            let (calls, normal) =
+                futures::executor::block_on(parse_tool_calls(parser, unknown, Some(&tools)))
+                    .unwrap();
+            assert!(calls.is_empty());
+            assert_eq!(normal.as_deref(), Some(""));
+            let frames = stream_weather(parser, &[unknown, known]);
+            assert_eq!(frames.len(), 1);
+            let calls = frames[0].delta.tool_calls.as_ref().unwrap();
+            assert_eq!(calls[0].index, 0);
+            assert_eq!(
+                calls[0].function.as_ref().unwrap().name.as_deref(),
+                Some("get_weather")
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_m2_cli_name_streams_split_tool_calls() {
+        let parser = "minimax-m2";
+        let tools = [tool("get_weather", false)];
         tool_constraint(Some(parser), &ToolChoice::Auto, &tools, None).unwrap();
         assert_eq!(v2_family(parser), Some("minimax_m2"));
 
-        let input = futures::stream::iter([
-            r#"<minimax:tool_call><invoke name="get_weather"><parameter name="city">Pa"#,
-            "ris</parameter></invoke></minimax:tool_call>",
-        ])
-        .map(|text| {
-            annotated_choices(vec![ChatChoiceStream {
-                index: 0,
-                delta: chat_delta(Some(text.into()), None, None),
-                finish_reason: None,
-                logprobs: None,
-                token_ids: None,
-            }])
-        });
-        let mut output = tool_call_stream(parser, None, Some(tools), false, input);
-        let frame = futures::executor::block_on(output.next()).unwrap();
-        let choice = &frame.data.unwrap().choices[0];
+        let frames = stream_weather(
+            parser,
+            &[
+                r#"<minimax:tool_call><invoke name="get_weather"><parameter name="city">Pa"#,
+                "ris</parameter></invoke></minimax:tool_call>",
+            ],
+        );
+        let choice = &frames[0];
         let calls = choice.delta.tool_calls.as_ref().unwrap();
         assert_eq!(calls.len(), 1);
         let function = calls[0].function.as_ref().unwrap();
