@@ -9,6 +9,7 @@ moe.w4a16_experts_gfx942; everything else must stay.
 """
 
 import importlib
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -238,7 +239,8 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
 
 
 class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
-    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
+    # A shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4,
+    # Mistral-Large-4 at TP8.
     COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
 
     @classmethod
@@ -252,6 +254,16 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         cls.weights = _random_weights(
             seed=2, hidden=cls.COVERED_HIDDEN, intermediate=cls.COVERED_INTERMEDIATE
         )
+
+    # The weights stay in triton_kernels' layout where AITER has no grouped GEMMs.
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942.grouped.covers",
+            return_value=False,
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
 
     # (scheme, layer) over the covered shape, SwiGLU-OAI unless config says otherwise.
     def _covered(self, **config):
@@ -335,10 +347,13 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
     def test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them(self):
         # The kernel reads w13 in place, as the loader leaves it: gate rows first;
         # a loader that reorders the rows must fail here, in both forms of gate/up.
-        scheme, layer = self._covered()
-        for num_tokens in (1, 33):  # every slot one pair; slots of up to 16 pairs
+        plain = dict(gemm1_alpha=None, gemm1_clamp_limit=None)  # Mistral-Large-4
+        alpha_only = dict(gemm1_clamp_limit=None)  # plain too: alpha alone is ignored
+        # num_tokens: every slot one pair; slots of up to 16 pairs
+        for config, num_tokens in itertools.product(({}, plain, alpha_only), (1, 33)):
+            scheme, layer = self._covered(**config)
             batch = self._batch(num_tokens)
-            with self.subTest(num_tokens=num_tokens):
+            with self.subTest(config=config, num_tokens=num_tokens):
                 with self._kernel_calls() as kernel:
                     from_kernel = _run(scheme, layer, **batch)
                     self.assertEqual(kernel.call_count, 1)
@@ -374,10 +389,9 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
         self.assertIsNone(scheme._w4a16_experts)
 
     def test_what_the_kernel_is_not_for_stays_on_triton_kernels(self):
-        # The kernel is SwiGLU-OAI with a clamp, takes top_k columns alone,
-        # and is not batch invariant: its sums follow the batch's routing.
+        # The kernel takes top_k columns alone and is not batch invariant:
+        # its sums follow the batch's routing.
         for name, config, deterministic in (
-            ("no clamp", dict(gemm1_alpha=None, gemm1_clamp_limit=None), False),
             ("fused shared experts", dict(num_fused_shared_experts=1), False),
             ("deterministic inference", {}, True),
         ):
@@ -408,6 +422,74 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 out = _run(scheme, layer, **case)
                 self.assertEqual(kernel.call_count, 0)
                 self.assertEqual(out.dtype, case["hidden_states"].dtype)
+
+
+class TestQuarkMxfp4MoeW4A16Preshuffled(TestQuarkMxfp4MoeW4A16SmallBatchKernel):
+    # MiniMax-M3.1 at TP2: AITER's weight layout, no triton_kernels copy.
+    COVERED_INTERMEDIATE = 1536
+    LIMIT = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GFX942_PRESHUFFLED_MAX_ROWS
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.grouped = importlib.import_module(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942.grouped"
+        )
+        if not cls.grouped.covers(cls.COVERED_INTERMEDIATE, 1.702, 7.0):
+            raise unittest.SkipTest("this AITER has no BF16 x MXFP4 grouped GEMMs")
+
+    def setUp(self):
+        CustomTestCase.setUp(self)
+
+    # The same layer on triton_kernels.
+    def _on_triton(self):
+        with mock.patch.object(self.grouped, "covers", return_value=False):
+            scheme, layer = self._covered()
+        scheme._w4a16_experts = None
+        return scheme, layer
+
+    def test_every_batch_runs_from_the_one_preshuffled_copy(self):
+        scheme, layer = self._covered()
+        self.assertTrue(scheme._w4a16_experts.preshuffled)
+        self.assertFalse(hasattr(scheme, "w13_triton_weight"))
+        self.assertFalse(hasattr(layer, "w13_weight"))
+        stock = self._on_triton()
+        for num_tokens in (1, self.LIMIT, self.LIMIT + 1, 300):
+            batch = self._batch(num_tokens)
+            with self.subTest(num_tokens=num_tokens), self._kernel_calls() as kernel:
+                got = _run(scheme, layer, **batch)
+                self.assertEqual(kernel.call_count, int(num_tokens <= self.LIMIT))
+                want = _run(*stock, **batch)
+                error = (got.double() - want.double()).norm() / want.double().norm()
+                self.assertLess(float(error), 1e-2)
+
+    def test_other_ranks_experts_and_padded_rows_add_nothing(self):
+        scheme, layer = self._covered()
+        stock = self._on_triton()
+        for num_tokens in (8, self.LIMIT + 1):
+            batch = self._batch(num_tokens)
+            batch["topk_ids"].view(-1)[::3] = -1
+            batch["topk_ids"][num_tokens // 2 :] = -1
+            batch["topk_weights"][num_tokens // 2 :] = 0.0
+            with self.subTest(num_tokens=num_tokens):
+                got = _run(scheme, layer, **batch).double()
+                want = _run(*stock, **batch).double()
+                self.assertTrue(bool((got[num_tokens // 2 :] == 0).all()))
+                self.assertLess(float((got - want).norm() / want.norm()), 1e-2)
+
+    def test_other_dtypes_come_back_in_their_own(self):
+        scheme, layer = self._covered()
+        batch = self._batch(8)
+        batch["hidden_states"] = batch["hidden_states"].to(torch.float16)
+        self.assertEqual(_run(scheme, layer, **batch).dtype, torch.float16)
+
+    # The base class's cases about the choice between the kernel and triton_kernels.
+    test_only_batches_up_to_the_row_limit_take_the_kernel = None
+    test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them = None
+    test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does = None
+    test_a_batch_the_kernel_does_not_take_stays_on_triton_kernels = None
+    test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed = None
+    test_other_shapes_stay_on_triton_kernels = None
 
 
 if __name__ == "__main__":
