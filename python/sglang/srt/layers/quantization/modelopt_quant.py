@@ -842,6 +842,30 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
         )
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        group_size = self.quant_config.group_size
+        if (
+            is_cuda()
+            and input_.is_cuda
+            and layer.weight.is_cuda
+            and layer.weight_scale.is_cuda
+            and layer.weight_scale_2.is_cuda
+            and group_size % 2 == 0
+            and layer.weight.stride(1) == 1
+            and layer.weight_scale.stride(1) == 1
+        ):
+            from sglang.kernels.ops.embeddings.nvfp4_embedding import (
+                nvfp4_embedding_lookup,
+            )
+
+            return nvfp4_embedding_lookup(
+                layer.weight,
+                layer.weight_scale,
+                layer.weight_scale_2,
+                input_,
+                group_size=group_size,
+                output_dtype=self.params_dtype,
+            )
+
         index_shape = input_.shape
         flat = input_.reshape(-1)
         packed = layer.weight[flat]  # [T, H/2] uint8
@@ -856,7 +880,6 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
         mag = layer.e2m1_lut[(codes & 0x7).long()]
         vals = torch.where(codes & 0x8 != 0, -mag, mag)
 
-        group_size = self.quant_config.group_size
         eff = scale.float() * layer.weight_scale_2.float()
         out = vals.view(rows, hidden // group_size, group_size) * eff.unsqueeze(-1)
         return out.view(*index_shape, hidden).to(self.params_dtype)

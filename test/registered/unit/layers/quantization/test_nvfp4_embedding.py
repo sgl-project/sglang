@@ -108,6 +108,49 @@ class TestNvFp4Embedding(CustomTestCase):
             atol=0,
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_triton_matches_reference_dequant(self):
+        for hidden_size in (64, 128, 160, 2048):
+            vocab_size = 32
+            layer = build_layer(self.method, vocab_size, hidden_size).cuda()
+            ids = torch.tensor([[0, 7, 7, 31], [15, 2, 0, 19]], device="cuda")
+            got = self.method.embedding(layer, ids)
+            expected = reference_dequant(
+                layer.weight.cpu()[ids.cpu().reshape(-1)],
+                layer.weight_scale.cpu()[ids.cpu().reshape(-1)].float(),
+                float(layer.weight_scale_2.cpu()),
+            )
+            self.assertEqual(tuple(got.shape), (2, 4, hidden_size))
+            self.assertEqual(got.dtype, torch.bfloat16)
+            torch.testing.assert_close(
+                got.cpu().reshape(-1, hidden_size).float(),
+                expected.to(torch.bfloat16).float(),
+                rtol=0,
+                atol=0,
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_graph_capture_and_replay(self):
+        vocab_size, hidden_size = 64, 128
+        layer = build_layer(self.method, vocab_size, hidden_size).cuda()
+        static_ids = torch.tensor([1, 5, 19, 63], dtype=torch.int64, device="cuda")
+        # Warmup Triton JIT before capture
+        ref0 = self.method.embedding(layer, static_ids)
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = self.method.embedding(layer, static_ids)
+
+        graph.replay()
+        torch.testing.assert_close(static_out, ref0, rtol=0, atol=0)
+
+        new_ids = torch.tensor([0, 12, 33, 47], dtype=torch.int64, device="cuda")
+        static_ids.copy_(new_ids)
+        graph.replay()
+        ref1 = self.method.embedding(layer, new_ids)
+        torch.testing.assert_close(static_out, ref1, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
