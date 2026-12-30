@@ -9,6 +9,10 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from sglang.media_input.vision_grid import (
+    compute_cu_seqlens_from_grid_numpy,
+    vision_position_ids,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
     PackedSequenceMetadata,
     qwen_vl_vision_attention,
@@ -18,10 +22,6 @@ from sglang.srt.models.qwen3_vl import (
     Qwen3_VisionMLP,
     Qwen3VLMoeVisionPatchMerger,
     Qwen3VLVisionPatchEmbed,
-)
-from sglang.srt.models.utils import (
-    compute_cu_seqlens_from_grid_numpy,
-    vision_position_ids,
 )
 from sglang.srt.runtime_context import get_parallel
 
