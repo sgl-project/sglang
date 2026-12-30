@@ -22,6 +22,9 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.decode_token_estimator import (
+    DecodeTokenEstimator,
+)
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     BlockConstraint,
@@ -229,7 +232,7 @@ class TestPrefillAdder(CustomTestCase):
             tree_cache=self.mock_tree_cache,
             token_to_kv_pool_allocator=self.mock_token_allocator,
             running_batch=running_batch,
-            new_token_ratio=1.0,
+            estimator=DecodeTokenEstimator.fixed(1.0),
             rem_input_tokens=10000,
             rem_chunk_tokens=None,
             num_mixed_decode_tokens=0,
@@ -1464,7 +1467,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_token_allocator.available_size.return_value = 1000
-        adder = self.create_adder(new_token_ratio=0.3)
+        adder = self.create_adder(estimator=DecodeTokenEstimator.fixed(0.3))
         reqs = []
         for rid, max_new_tokens, ignore_eos in (
             ("first", 10, True),
@@ -1508,7 +1511,8 @@ class TestPrefillAdder(CustomTestCase):
         def admits(available, running, candidate, new_token_ratio):
             self.mock_token_allocator.available_size.return_value = available
             adder = self.create_adder(
-                self.create_running_batch([running]), new_token_ratio=new_token_ratio
+                self.create_running_batch([running]),
+                estimator=DecodeTokenEstimator.fixed(new_token_ratio),
             )
             _add_req(adder, candidate)
             return candidate in adder.can_run_list

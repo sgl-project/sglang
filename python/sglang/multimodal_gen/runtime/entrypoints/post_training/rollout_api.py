@@ -98,7 +98,8 @@ def _build_response(
     """
     rollout: bool - set to False when evaluating the model
     """
-    batch_size = result.output.shape[0]
+    # AV decoders can return one (frames, waveform) pair per sample.
+    batch_size = len(result.output)
     inference_time_s = (
         result.metrics.total_duration_s
         if result.metrics and result.metrics.total_duration_s > 0

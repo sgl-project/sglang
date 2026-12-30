@@ -130,14 +130,13 @@ class TestHeldRowAdmission(CustomTestCase):
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.get_prefill_adder_class = lambda: adder_class
+        s._create_prefill_adder = lambda **kwargs: adder_class()
         s.page_size = 1
         s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
         s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
-        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False
         s.priority_scheduling_preemption_threshold = 0
