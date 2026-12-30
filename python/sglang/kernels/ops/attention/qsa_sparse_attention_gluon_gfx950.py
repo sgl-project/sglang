@@ -118,6 +118,7 @@ def _load_positions(
 def _load_slots(
     row_slots,
     position,
+    spare_position,
     row_length,
     tile,
     last,
@@ -125,45 +126,32 @@ def _load_slots(
     BLOCK_N: gl.constexpr,
     WIDTH: gl.constexpr,
 ):
-    # The slots of one tile, and which of them hold a token to attend to.
+    # The slots of one tile, and which of them hold a token to attend to. The
+    # other lanes get the spare position's slot, so the K/V gathers need no mask.
     in_split = (tile < last) & (_tile_columns(tile, layout, BLOCK_N) < WIDTH)
     valid = in_split & (position >= 0) & (position < row_length)
-    return cdna4.buffer_load(row_slots, gl.where(valid, position, 0)), valid
+    return cdna4.buffer_load(
+        row_slots, gl.where(valid, position, spare_position)
+    ), valid
 
 
 @gluon.jit
-def _gather_rows(
-    cache_words,
-    slots,
-    row_words,
-    layout: gl.constexpr,
-    DIM_WORDS: gl.constexpr,
-):
-    # The cache rows of one head at ``slots`` as 32-bit words, 16 bytes a
-    # lane with consecutive lanes on one row, so every load instruction
-    # reads whole cache lines. Words keep FP8 values packed across the loop.
-    # 64-bit addressing: per-layer caches exceed the 2 GiB reach of buffer
-    # loads.
-    d = gl.arange(0, DIM_WORDS, layout=gl.SliceLayout(0, layout))
-    return gl.load(cache_words + slots.to(gl.int64)[:, None] * row_words + d[None, :])
-
-
-@gluon.jit
-def _load_tile(
-    k_words,
-    v_words,
-    slots,
-    k_row_words,
-    v_row_words,
-    k_load: gl.constexpr,
-    v_load: gl.constexpr,
-    K_WORDS: gl.constexpr,
-    V_WORDS: gl.constexpr,
-):
+def _tile_rows(k_words, v_words, slots, k_row_words, v_row_words, v_load: gl.constexpr):
+    # The K and V cache rows at ``slots``. 64-bit addressing: per-layer caches
+    # exceed the 2 GiB reach of buffer loads.
     v_slots = gl.convert_layout(slots, gl.SliceLayout(1, v_load))
-    keys = _gather_rows(k_words, slots, k_row_words, k_load, K_WORDS)
-    values = _gather_rows(v_words, v_slots, v_row_words, v_load, V_WORDS)
-    return keys, values
+    k_rows = k_words + slots.to(gl.int64) * k_row_words
+    v_rows = v_words + v_slots.to(gl.int64) * v_row_words
+    return k_rows, v_rows
+
+
+@gluon.jit
+def _load_rows(rows, layout: gl.constexpr, DIM_WORDS: gl.constexpr):
+    # One head of each cache row as 32-bit words, 16 bytes a lane with
+    # consecutive lanes on one row, so every load instruction reads whole
+    # cache lines. Words keep FP8 values packed across the loop.
+    d = gl.arange(0, DIM_WORDS, layout=gl.SliceLayout(0, layout))
+    return gl.load(rows[:, None] + d[None, :])
 
 
 @gluon.jit
@@ -297,6 +285,11 @@ def gluon_qsa_sparse_attention_gfx950(
     row_positions = positions + row.to(gl.int64) * stride_p_n
     row_slots = slot_table + gl.load(table_rows + row).to(gl.int64) * stride_t_n
     row_length = gl.load(row_lengths + row).to(gl.int32)
+    # The row's first selected token. The slot of any other token can hold NaN,
+    # which a zero weight does not remove.
+    first_position = gl.load(row_positions)
+    has_token = (first_position >= 0) & (first_position < row_length)
+    spare_position = gl.where(has_token, first_position, 0)
     num_tiles: gl.constexpr = (WIDTH + BLOCK_N - 1) // BLOCK_N
     per_split = gl.cdiv(num_tiles, num_splits)
     first = split * per_split
@@ -336,28 +329,33 @@ def gluon_qsa_sparse_attention_gfx950(
     pos_0 = _load_positions(row_positions, first, slot_layout, BLOCK_N, WIDTH)
     pos_1 = _load_positions(row_positions, first + 1, slot_layout, BLOCK_N, WIDTH)
     pos_2 = _load_positions(row_positions, first + 2, slot_layout, BLOCK_N, WIDTH)
-    # The slot of the request's first token, so it holds real data. An unused
-    # slot can hold NaN, which a zero weight does not remove.
-    spare_slot = gl.load(row_slots)
     slot_0, valid_0 = _load_slots(
-        row_slots, pos_0, row_length, first, last, slot_layout, BLOCK_N, WIDTH
+        row_slots,
+        pos_0,
+        spare_position,
+        row_length,
+        first,
+        last,
+        slot_layout,
+        BLOCK_N,
+        WIDTH,
     )
     slot_1, valid_1 = _load_slots(
-        row_slots, pos_1, row_length, first + 1, last, slot_layout, BLOCK_N, WIDTH
+        row_slots,
+        pos_1,
+        spare_position,
+        row_length,
+        first + 1,
+        last,
+        slot_layout,
+        BLOCK_N,
+        WIDTH,
     )
-    # Lanes without a token read the spare slot, so the gathers need no mask.
-    slots = gl.where(valid_0, slot_0, spare_slot)
-    k_tile, v_tile = _load_tile(
-        k_words,
-        v_words,
-        slots,
-        k_row_words,
-        v_row_words,
-        k_load,
-        v_load,
-        K_WORDS,
-        V_WORDS,
+    k_rows, v_rows = _tile_rows(
+        k_words, v_words, slot_0, k_row_words, v_row_words, v_load
     )
+    k_tile = _load_rows(k_rows, k_load, K_WORDS)
+    v_tile = _load_rows(v_rows, v_load, V_WORDS)
     for i in range(first, last):
         # Each load reuses the registers of the value it replaces, after the
         # last use of that value. With two values live at once, the loop would
@@ -365,25 +363,26 @@ def gluon_qsa_sparse_attention_gfx950(
         k_word_smem.store(k_tile)
         v_word_smem.store(v_tile)
         s_valid = gl.convert_layout(valid_0, s_layout)
-        slots = gl.where(valid_1, slot_1, spare_slot)
+        k_rows, v_rows = _tile_rows(
+            k_words, v_words, slot_1, k_row_words, v_row_words, v_load
+        )
+        valid_0 = valid_1
         # Slots and positions load before K and V: a wait for a load also waits
         # for every load issued before it.
-        valid_0 = valid_1
         slot_1, valid_1 = _load_slots(
-            row_slots, pos_2, row_length, i + 2, last, slot_layout, BLOCK_N, WIDTH
+            row_slots,
+            pos_2,
+            spare_position,
+            row_length,
+            i + 2,
+            last,
+            slot_layout,
+            BLOCK_N,
+            WIDTH,
         )
         pos_2 = _load_positions(row_positions, i + 3, slot_layout, BLOCK_N, WIDTH)
-        k_tile, v_tile = _load_tile(
-            k_words,
-            v_words,
-            slots,
-            k_row_words,
-            v_row_words,
-            k_load,
-            v_load,
-            K_WORDS,
-            V_WORDS,
-        )
+        k_tile = _load_rows(k_rows, k_load, K_WORDS)
+        v_tile = _load_rows(v_rows, v_load, V_WORDS)
         m_i, l_i, acc = _attend_tile(
             q_op,
             s_valid,
@@ -494,13 +493,20 @@ def launch_gluon_qsa_sparse_attention_gfx950(
     *,
     scale: float,
 ) -> torch.Tensor:
-    """QSA sparse attention over an FP8 KV cache on GFX950.
+    """QSA sparse attention over a ``[slots, heads, dim]`` FP8 KV cache on GFX950.
 
     Row ``r`` attends to its ``positions[r]`` in ``[0, row_lengths[r])``; position
-    ``p`` is in KV slot ``slot_table[table_rows[r], p]``.
+    ``p`` is in KV slot ``slot_table[table_rows[r], p]``. A row that selects a token
+    has one in ``positions[r, 0]``; entries outside the range are skipped.
     """
 
     rows, num_heads, head_dim = q.shape
+    if k_cache.dim() != 3 or v_cache.dim() != 3:
+        raise ValueError("QSA K/V cache must be [slots, heads, dim]")
+    if k_cache.shape[:2] != v_cache.shape[:2] or k_cache.shape[2] != head_dim:
+        raise ValueError("QSA K/V slots and heads and Q/K widths must match")
+    if q.dtype != torch.bfloat16:
+        raise ValueError("QSA queries must be bfloat16")
     num_kv_heads = k_cache.shape[1]
     value_dim = v_cache.shape[-1]
     width = positions.shape[1]

@@ -2862,7 +2862,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if (
             gfx950_attention is not None
             and kv_scales is None
+            and k_buffer.dim() == 3
             and k_buffer.dtype == torch.float8_e4m3fn
+            and q.dtype == torch.bfloat16
         ):
             logger.info_once("QSA sparse decode runs on the gfx950 Gluon kernel")
             output = gfx950_attention(
@@ -2910,6 +2912,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
 
         if is_hip():
+            if k_buffer.dim() != 3:
+                raise NotImplementedError(
+                    "QSA sparse decode on ROCm needs the token-major KV layout, got "
+                    f"a {k_buffer.dim()}-D cache."
+                )
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
