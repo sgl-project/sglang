@@ -4,10 +4,9 @@ arm with its routing bookkeeping, the kernel arm with its slot table.
 
 Cold weights. A timed step runs LAYERS layers that each own their weights (MiniMax-M3.1:
 128 experts, 0.9 GB a layer at TP4), and reads the 7 MB of every expert it hits (twice
-that at TP2). Where a step
-hits few experts, consecutive steps route to disjoint pools of them, so that at every
-row count at least 3.9 GB of other weights go by between two reads of the same bytes:
-15 times MI300X's 256 MB Infinity Cache. A reported time is one step: LAYERS layers.
+that at TP2). Where a step hits few experts, consecutive steps route to disjoint pools of
+them, so that other weights go by between two reads of the same bytes: at least 3.9 GB of
+them at TP4, 15 times MI300X's 256 MB Infinity Cache. A reported time is one step: LAYERS layers.
 
 Routing: a row draws its top-k experts from a pool sized so that a step hits about as
 many experts as the decode steps of MiniMax-M3.1-Flash recorded under AgentX traffic
@@ -31,7 +30,7 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
 )
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=90, stage="base-a-jit-kernel-benchmark", runner_config="amd")
+register_amd_ci(est_time=240, stage="base-a-jit-kernel-benchmark", runner_config="amd")
 
 LAYERS = 10
 HIDDEN = 6144
