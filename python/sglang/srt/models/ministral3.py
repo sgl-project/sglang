@@ -116,8 +116,8 @@ class Ministral3DecoderLayer(LlamaDecoderLayer):
             start_layer=start_layer,
             rope_theta=config.rope_parameters["rope_theta"],
             rope_scaling=config.rope_parameters,  # rope_scaling is rope_parameters in Ministral3Config
-            max_position_embeddings=getattr(
-                config, "original_max_position_embeddings", 16384
+            max_position_embeddings=config.rope_parameters.get(
+                "original_max_position_embeddings", 16384
             ),
             quant_config=quant_config,
             prefix=add_prefix("self_attn", prefix),
