@@ -39,8 +39,11 @@ class _FakeLayerTransferCounter:
         self.waited_layers.append(layer_id)
 
 
-def _make_cpu_minimax_sparse_pool(start_layer: int = 4) -> MiniMaxSparseKVPool:
+def _make_cpu_minimax_sparse_pool(
+    start_layer: int = 4, *, mixed=False, enable_hisparse=False
+) -> MiniMaxSparseKVPool:
     end_layer = start_layer + 4
+    sparse_layers = [start_layer + 1, start_layer + 3]
     return MiniMaxSparseKVPool(
         size=8,
         page_size=4,
@@ -49,12 +52,87 @@ def _make_cpu_minimax_sparse_pool(start_layer: int = 4) -> MiniMaxSparseKVPool:
         head_dim=2,
         idx_head_dim=3,
         dense_layer_ids=[start_layer, start_layer + 2],
-        sparse_layer_ids=[start_layer + 1, start_layer + 3],
-        disable_value_sparse_layer_ids=[start_layer + 1, start_layer + 3],
+        sparse_layer_ids=sparse_layers,
+        disable_value_sparse_layer_ids=sparse_layers[:1] if mixed else sparse_layers,
+        enable_hisparse=enable_hisparse,
         device="cpu",
         start_layer=start_layer,
         end_layer=end_layer,
     )
+
+
+class TestMiniMaxSparseRetraction(CustomTestCase):
+    def _check_round_trip(self, pool, buffers, src, dst):
+        expected = []
+        for i, buffer in enumerate(buffers):
+            buffer.copy_(torch.arange(buffer.numel()).reshape(buffer.shape) + 100 * i)
+            restored = torch.full_like(buffer, 255)
+            restored[dst] = buffer[src]
+            expected.append(restored)
+
+        saved = pool.get_cpu_copy(src, mamba_indices=None, req_pool_index=1)
+        for buffer in buffers:
+            buffer.fill_(255)
+        pool.load_cpu_copy(saved, dst, mamba_indices=None, req_pool_index=2)
+        for buffer, restored in zip(buffers, expected, strict=True):
+            self.assertTrue(torch.equal(buffer, restored))
+
+    def test_k_only_chunked_cpu_copy(self):
+        """FP8 index bytes must survive a short final chunk without touching other slots."""
+        pool = MHATokenToKOnlyPool(
+            size=8,
+            page_size=4,
+            dtype=torch.float8_e4m3fn,
+            head_num=2,
+            head_dim=3,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        pool.cpu_offloading_chunk_size = 2
+        indices = [9, 2, 6, 1, 11]
+        self._check_round_trip(pool, pool.k_buffer, indices, indices)
+
+    def test_sparse_cpu_copy(self):
+        """Retraction must restore main and sparse index rows at newly assigned slots."""
+        for mixed, count in ((False, 5), (True, 5), (True, 0)):
+            with self.subTest(mixed=mixed, count=count):
+                pool = _make_cpu_minimax_sparse_pool(mixed=mixed)
+                buffers = [*pool.main_pool.k_buffer, *pool.main_pool.v_buffer]
+                buffers.extend(pool.index_k_pool.k_buffer)
+                if mixed:
+                    buffers.extend(pool.index_kv_pool.k_buffer)
+                    buffers.extend(pool.index_kv_pool.v_buffer)
+                src = torch.tensor([8, 4, 10, 7, 6], dtype=torch.int32)[:count]
+                dst = torch.tensor([5, 9, 11, 4, 8], dtype=torch.int32)[:count]
+                self._check_round_trip(pool, buffers, src, dst)
+
+    def test_hisparse_rejects_cpu_copy_before_secondary_pools(self):
+        pool = _make_cpu_minimax_sparse_pool(enable_hisparse=True)
+        indices = torch.tensor([4])
+        with patch.object(
+            pool.index_k_pool,
+            "get_cpu_copy",
+            side_effect=AssertionError("secondary pool copied before main rejection"),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "HiSparseMHAMainPool"):
+                pool.get_cpu_copy(indices)
+        with self.assertRaisesRegex(NotImplementedError, "HiSparseMHAMainPool"):
+            pool.load_cpu_copy({"main": []}, indices)
+
+    def test_non_nhd_main_pool_rejects_cpu_copy(self):
+        pool = _make_cpu_minimax_sparse_pool()
+        pool.main_pool.kv_cache_layout = "vectorized_5d"
+        indices = torch.tensor([4])
+        with patch.object(
+            pool.index_k_pool,
+            "get_cpu_copy",
+            side_effect=AssertionError("secondary pool copied before layout check"),
+        ):
+            with self.assertRaisesRegex(AssertionError, "non-NHD"):
+                pool.get_cpu_copy(indices)
+        with self.assertRaisesRegex(AssertionError, "non-NHD"):
+            pool.load_cpu_copy({"main": []}, indices)
 
 
 class TestMiniMaxSparseHiCacheIntegration(CustomTestCase):

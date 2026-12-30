@@ -3368,9 +3368,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         return ptrs, lens, item_lens
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
-        assert not self.use_hnd, (
-            "CPU KV offload indexes by slot (NHD); HND KV cache "
-            "(SGLANG_USE_HND_KVCACHE) is not supported with CPU offload yet."
+        assert not self.use_hnd and getattr(self, "kv_cache_layout", "nhd") == "nhd", (
+            "CPU KV offload indexes by slot (NHD); non-NHD KV cache "
+            f"(use_hnd={self.use_hnd}, layout={getattr(self, 'kv_cache_layout', 'nhd')!r}) "
+            "is not supported with CPU offload yet."
         )
         current_platform.synchronize()
         kv_cache_cpu = []
@@ -3404,9 +3405,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
     def load_cpu_copy(
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
-        assert not self.use_hnd, (
-            "CPU KV offload indexes by slot (NHD); HND KV cache "
-            "(SGLANG_USE_HND_KVCACHE) is not supported with CPU offload yet."
+        assert not self.use_hnd and getattr(self, "kv_cache_layout", "nhd") == "nhd", (
+            "CPU KV offload indexes by slot (NHD); non-NHD KV cache "
+            f"(use_hnd={self.use_hnd}, layout={getattr(self, 'kv_cache_layout', 'nhd')!r}) "
+            "is not supported with CPU offload yet."
         )
         current_platform.synchronize()
         chunk_size = self.cpu_offloading_chunk_size
@@ -7250,6 +7252,11 @@ class MHATokenToKOnlyPool(KVCache):
     """K-only pool for MiniMax sparse layers whose index branch never reads V
     (``sparse_disable_index_value``); allocating V would waste memory."""
 
+    def _key_rows(self):
+        # NPU stores these rows with an explicit physical page axis.
+        for buffer in self.k_buffer:
+            yield buffer.view(-1, self.head_num, self.head_dim)
+
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import (
             DevicePoolInfo,
@@ -7267,11 +7274,7 @@ class MHATokenToKOnlyPool(KVCache):
                     page_size=self.page_size,
                     compress_ratio=1,
                     key_layout=IndexKeyLayout.KEY_ROWS,
-                    # NPU stores these rows with an explicit physical page axis.
-                    buffers=tuple(
-                        buffer.view(-1, self.head_num, self.head_dim)
-                        for buffer in self.k_buffer
-                    ),
+                    buffers=tuple(self._key_rows()),
                 ),
             ),
         )
@@ -7346,6 +7349,32 @@ class MHATokenToKOnlyPool(KVCache):
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)
         self.k_buffer[layer_id][loc] = cache_k
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        current_platform.synchronize()
+        chunk_size = self.cpu_offloading_chunk_size
+        kv_cache_cpu = []
+        for rows in self._key_rows():
+            chunks = []
+            for i in range(0, len(indices), chunk_size):
+                chunk_indices = indices[i : i + chunk_size]
+                chunks.append(rows[chunk_indices].to("cpu", non_blocking=True))
+            kv_cache_cpu.append(chunks)
+        current_platform.synchronize()
+        return kv_cache_cpu
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        current_platform.synchronize()
+        chunk_size = self.cpu_offloading_chunk_size
+        for rows, chunks in zip(self._key_rows(), kv_cache_cpu, strict=True):
+            for i in range(0, len(indices), chunk_size):
+                chunk_indices = indices[i : i + chunk_size]
+                k_cpu = chunks[i // chunk_size]
+                assert k_cpu.shape[0] == len(chunk_indices)
+                rows[chunk_indices] = k_cpu.to(rows.device, non_blocking=True)
+        current_platform.synchronize()
 
     def move_k_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         """Copy K rows to new token slots in every layer."""
@@ -7836,14 +7865,29 @@ class MiniMaxSparseKVPool(KVCache):
                 idx_v_scale,
             )
 
+    def _named_sub_pools(self):
+        # HiSparse must reject CPU copies before any secondary pool transfers.
+        yield "main", self.main_pool
+        if self.dense_pool is not None:
+            yield "dense", self.dense_pool
+        if self.index_kv_pool is not None:
+            yield "index_kv", self.index_kv_pool
+        if self.index_k_pool is not None:
+            yield "index_k", self.index_k_pool
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        return {
+            name: pool.get_cpu_copy(indices) for name, pool in self._named_sub_pools()
+        }
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        for name, pool in self._named_sub_pools():
+            pool.load_cpu_copy(kv_cache_cpu[name], indices)
+
     def get_kv_size_bytes(self):
-        sub_pools = [
-            self.main_pool,
-            self.dense_pool,
-            self.index_kv_pool,
-            self.index_k_pool,
-        ]
-        sizes = [p.get_kv_size_bytes() for p in sub_pools if p is not None]
+        sizes = [pool.get_kv_size_bytes() for _, pool in self._named_sub_pools()]
         return sum(k for k, _ in sizes), sum(v for _, v in sizes)
 
     def get_contiguous_buf_infos(self):
