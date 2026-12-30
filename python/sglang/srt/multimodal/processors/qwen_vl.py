@@ -135,14 +135,16 @@ _is_cpu = is_cpu()
 _is_cuda = is_cuda()
 if _is_cpu and _is_cpu_amx_available:
     try:
-        import transformers
+        from transformers import Qwen2VLImageProcessor
 
-        from sglang.srt.layers.amx_utils import fast_preprocess_cpu
+        from sglang.srt.layers.amx_utils import cpu_wrapper_preprocess
 
-        transformers.models.qwen2_vl.image_processing_qwen2_vl_fast.Qwen2VLImageProcessorFast._preprocess = fast_preprocess_cpu
+        Qwen2VLImageProcessor._preprocess = cpu_wrapper_preprocess(
+            Qwen2VLImageProcessor._preprocess
+        )
     except Exception as e:
         logger.warning(
-            f"Failed to hack Qwen2VLImageProcessorFast with AMX optimization: {e}"
+            f"Failed to hack Qwen2VLImageProcessor with AMX optimization: {e}"
         )
 
 
