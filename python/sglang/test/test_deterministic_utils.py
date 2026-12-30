@@ -28,6 +28,10 @@ class TestDeterministicBase(CustomTestCase):
         return DEFAULT_MODEL
 
     @classmethod
+    def get_server_env(cls):
+        return None
+
+    @classmethod
     def setUpClass(cls):
         cls.model = cls.get_model()
         cls.base_url = DEFAULT_URL_FOR_TEST
@@ -41,6 +45,7 @@ class TestDeterministicBase(CustomTestCase):
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=cls.get_server_args(),
+            env=cls.get_server_env(),
         )
 
     @classmethod
@@ -49,6 +54,14 @@ class TestDeterministicBase(CustomTestCase):
 
     def _extract_host_and_port(self, url):
         return url.split("://")[-1].split(":")[0], int(url.split(":")[-1])
+
+    def run_test_mode(self, test_mode, n_trials):
+        args = BenchArgs()
+        args.host, args.port = self._extract_host_and_port(DEFAULT_URL_FOR_TEST)
+        args.test_mode = test_mode
+        args.n_trials = n_trials
+        for result in test_deterministic(args):
+            assert result == 1
 
     def test_single(self):
         args = BenchArgs()

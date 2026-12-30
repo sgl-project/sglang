@@ -71,6 +71,7 @@ def _backend(wrappers, kv_cache, *, use_ragged=False):
     )
     backend.forward_metadata = fb.PrefillMetadata(wrappers, use_ragged, False)
     backend.is_dllm_model = False
+    backend.kv_page_size = 1
     return backend
 
 
