@@ -830,18 +830,14 @@ class SchedulerPPMixin:
     def event_loop_pp_disagg_decode(self: Scheduler):
         self.init_pp_loop_state()
 
-        rmbs = [None] * self.pp_loop_size
-        pmbs = [None] * self.pp_loop_size
-        tmbs = [None] * self.pp_loop_size
-        consensus_retract_rids: Optional[List[str]] = None
-        consensus_prealloc_rids: Optional[List[str]] = None
-        release_rids: Optional[Dict[str, bool]] = None  # consensus {rid: failed}
+        # A poll returns to PP0 after pp_size - 1 hops, independently of how
+        # many extra microbatches the last stage buffers for model outputs.
+        pp_size = get_parallel().pp_size
+        polled = [False] * self.pp_loop_size
+        consensus_sends = PPSyncSendWindow(self.pp_loop_size)
         send_retract_work = []
         send_prealloc_work = []
         send_transfer_work = []
-        send_consensus_retract_work = []
-        send_consensus_prealloc_work = []
-        send_release_work = []
 
         while True:
             server_is_idle = True
@@ -849,15 +845,10 @@ class SchedulerPPMixin:
                 self.increment_scheduler_iterations()
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
-                next_first_rank_mb_id = (
-                    mb_id + get_parallel().pp_size
-                ) % self.pp_loop_size
+                next_first_rank_mb_id = (mb_id + pp_size) % self.pp_loop_size
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
 
                 next_pp_outputs = None
-                next_consensus_retract_rids = None
-                next_consensus_prealloc_rids = None
-                next_release_rids = None
                 d2h_event = None
                 next_batch_result = None
 
@@ -876,12 +867,15 @@ class SchedulerPPMixin:
                     retract_rids = self._pp_pd_get_retract_ids(mb_id)
                     prealloc_rids = self._pp_pd_get_prealloc_ids()
                     transferred_rids = self._pp_pd_get_decode_transferred_ids()
-                rmbs[mb_id] = retract_rids
+                polled[mb_id] = may_launch
                 self._pp_commit_comm_work(send_retract_work)
-                pmbs[mb_id] = prealloc_rids
                 self._pp_commit_comm_work(send_prealloc_work)
-                tmbs[mb_id] = transferred_rids
                 self._pp_commit_comm_work(send_transfer_work)
+                consensus_sends.begin_round()
+                if self.pp_group.is_last_rank and may_launch:
+                    self._pp_pd_send_consensus(
+                        consensus_sends, retract_rids, prealloc_rids, transferred_rids
+                    )
 
                 batch = None
                 if may_launch:
@@ -928,39 +922,20 @@ class SchedulerPPMixin:
                         )
                     )
 
-                send_consensus_retract_work = self._pp_pd_send_consensus(
-                    rmbs[next_first_rank_mb_id], consensus_retract_rids
-                )
-                send_consensus_prealloc_work = self._pp_pd_send_consensus(
-                    pmbs[next_first_rank_mb_id], consensus_prealloc_rids
-                )
-                send_release_work = self._pp_pd_send_consensus(
-                    tmbs[next_first_rank_mb_id], release_rids
-                )
-
                 if get_disagg().disaggregation_decode_enable_offload_kvcache:
                     self.decode_offload_manager.check_offload_progress()
 
-                if rmbs[next_mb_id] is not None:
-                    next_consensus_retract_rids = self._pp_recv_pyobj_from_prev_stage()
-                    next_consensus_retract_rids = self.process_retract_queue(
-                        next_consensus_retract_rids
+                receive_consensus = polled[(mb_id + 1 - pp_size) % self.pp_loop_size]
+                if receive_consensus:
+                    resumed = self.process_retract_queue(
+                        self._pp_recv_pyobj_from_prev_stage()
                     )
-                self._pp_commit_comm_work(send_consensus_retract_work)
-
-                if pmbs[next_mb_id] is not None:
-                    next_consensus_prealloc_rids = self._pp_recv_pyobj_from_prev_stage()
-                    next_consensus_prealloc_rids = self.process_prealloc_queue(
-                        next_consensus_prealloc_rids
+                    allocated = self.process_prealloc_queue(
+                        self._pp_recv_pyobj_from_prev_stage()
                     )
-                self._pp_commit_comm_work(send_consensus_prealloc_work)
-
-                if tmbs[next_mb_id] is not None:
-                    next_release_rids = self._pp_recv_pyobj_from_prev_stage()
-                    next_release_rids = self.process_decode_transfer_queue(
-                        next_release_rids
+                    released = self.process_decode_transfer_queue(
+                        self._pp_recv_pyobj_from_prev_stage()
                     )
-                self._pp_commit_comm_work(send_release_work)
 
                 if self.mbs[next_mb_id] is not None:
                     if not self.mbs[next_mb_id].forward_mode.is_prebuilt():
@@ -992,14 +967,17 @@ class SchedulerPPMixin:
                         send_transfer_work = []
                     if cur_batch and not cur_batch.forward_mode.is_prebuilt():
                         self._pp_send_proxy_to_next_stage(result)
+                    # Relay this turn's decisions after its requests and polls.
+                    # A flush can synchronize stages before the next turn.
+                    if receive_consensus:
+                        self._pp_pd_send_consensus(
+                            consensus_sends, resumed, allocated, released
+                        )
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()
 
                 self.pp_outputs = next_pp_outputs
-                release_rids = next_release_rids
-                consensus_retract_rids = next_consensus_retract_rids
-                consensus_prealloc_rids = next_consensus_prealloc_rids
                 if cur_batch:
                     self._pp_apply_war_barrier()
 
@@ -1007,16 +985,8 @@ class SchedulerPPMixin:
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
-                if (
-                    self._pp_should_exit()
-                    and all(x is None for x in rmbs)
-                    and all(x is None for x in pmbs)
-                    and all(x is None for x in tmbs)
-                    and consensus_retract_rids is None
-                    and consensus_prealloc_rids is None
-                    and release_rids is None
-                ):
-                    self._pp_finish_shutdown()
+                if self._pp_should_exit() and not any(polled):
+                    self._pp_finish_shutdown(extra_send_windows=(consensus_sends,))
                     return
 
             queue_size = (
@@ -1271,13 +1241,12 @@ class SchedulerPPMixin:
         else:
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
 
-    def _pp_pd_send_consensus(self: Scheduler, slot, forwarded) -> List[P2PWork]:
-        # With async PP the last stage returns an earlier slot, even when
-        # pause or shutdown has stopped the current slot from opening.
-        data = slot if self.pp_group.is_last_rank else forwarded
-        if data is None:
-            return []
-        return self._pp_send_pyobj_to_next_stage(data, async_send=True)
+    def _pp_pd_send_consensus(
+        self: Scheduler, window: PPSyncSendWindow, retract_rids, prealloc_rids, outcomes
+    ) -> None:
+        # The first stage may not post its receives until a later turn.
+        for data in (retract_rids, prealloc_rids, outcomes):
+            window.add(self._pp_send_pyobj_to_next_stage(data, async_send=True))
 
     def _pp_record_comm_event(self: Scheduler) -> Optional[torch.Event]:
         """Mark the tail of the PP comm stream; None when not overlapping."""
