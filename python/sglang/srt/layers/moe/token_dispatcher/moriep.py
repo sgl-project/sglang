@@ -27,7 +27,7 @@ from sglang.srt.layers.moe.utils import (
     DeepEPMode,
     is_tbo_enabled,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import (
     get_bool_env_var,
     get_int_env_var,
@@ -1490,9 +1490,14 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
         )
         # Keep logical caps on the power-of-two ladder init_mori_epv2_op pre-compiled.
         self._recv_cap_pow2_buckets = _supports_dynamic_recv_cap(self._mori_op)
+        # The internode op would switch kernel family on it, up to 512 rows a rank;
+        # TBO and speculative decoding are not validated with LL128.
         self._passes_peak_rows = (
             "max_num_inp_token_across_ranks"
             in inspect.signature(self._mori_op.dispatch).parameters
+            and not getattr(self._mori_op.cfg, "is_internode", True)
+            and not self._tbo_enabled
+            and get_spec().speculative_algorithm is None
         )
 
     @property
