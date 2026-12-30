@@ -6,6 +6,7 @@ description: "Every SGLang cookbook model, grouped by the modality it outputs: t
 ---
 
 import { cookbookModelIndex } from "/src/snippets/cookbook/model-index.jsx";
+import { providerMarks } from "/src/snippets/cookbook/provider-marks.jsx"
 import { ModelDirectory } from "/src/snippets/_model_directory.jsx"
 
 <div className="sgc-anchor-targets" aria-hidden="true">
@@ -19,4 +20,4 @@ import { ModelDirectory } from "/src/snippets/_model_directory.jsx"
 
 Models appear under each modality they **output**. For models that take images or speech as input and respond in language, see [VLM / MLLM](/cookbook/browse/by-use-case#vlm-mllm). Robot action policies use the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sglang-extension).
 
-<ModelDirectory index={cookbookModelIndex} mode="modalities" />
+<ModelDirectory index={cookbookModelIndex} mode="modalities" marks={providerMarks} />
