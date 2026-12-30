@@ -329,9 +329,9 @@ mod tests {
             (
                 &[
                     "<|open|>response<|sep|>42",
-                    "caf\u{00e9}<|close|>response<|sep|><|close|>",
+                    "test\u{00e9}<|close|>response<|sep|><|close|>",
                 ],
-                "42caf\u{00e9}",
+                "42test\u{00e9}",
             ),
             (&["<|open|>res", "ponse<|sep|>  "], "  "),
         ];
