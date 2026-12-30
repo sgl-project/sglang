@@ -106,7 +106,6 @@ class TestQueuedLimitAbort(CustomTestCase):
                 device=torch.device("cpu"),
                 forward_stream=None,
                 tp_size=1,
-                decode_graph_io=lambda: None,
                 crop_transfer=None,
                 abort_windows=lambda *args, **kwargs: None,
             )

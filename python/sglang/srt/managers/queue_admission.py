@@ -23,6 +23,8 @@ def select_queue_evictions(
         if max_requests <= 0:
             return None
         excess_requests = len(waiting_queue) + 1 - max_requests
+        if excess_requests > 0 and not enable_priority:
+            return None
     excess_tokens = 0
     if max_tokens is not None:
         remaining = max_tokens - len(incoming.origin_input_ids)
