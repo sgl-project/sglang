@@ -1728,7 +1728,9 @@ class DeepseekV2MoE(nn.Module):
             and not _is_musa
             and not _is_xpu
             and not _is_mlu
-            and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
+            and not (
+                (_use_aiter or _is_cpu) and self.routed_scaling_factor_fused_in_topk
+            )
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -1842,7 +1844,11 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj.weight,
             self.shared_experts.down_proj.weight,
             fused_experts_out,
-            self.routed_scaling_factor,
+            (
+                1.0
+                if self.routed_scaling_factor_fused_in_topk
+                else self.routed_scaling_factor
+            ),
             True,  # inplace
             self.shared_experts_is_int8,  # use_int8_w8a8
             self.shared_experts_is_fp8,  # use_fp8_w8a16

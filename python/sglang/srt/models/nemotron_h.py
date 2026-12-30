@@ -105,7 +105,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     get_current_device_stream_fast,
-    is_cpu,
     is_cuda,
     is_sm100_supported,
     is_sm120,
@@ -114,7 +113,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
 
-_is_cpu = is_cpu()
 _is_cuda = is_cuda()
 
 if _is_cuda:
@@ -314,11 +312,7 @@ class NemotronHMoE(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=(
-                True
-                if _is_cpu
-                else self.experts.should_fuse_routed_scaling_factor_in_topk
-            ),
+            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,

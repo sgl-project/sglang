@@ -17,6 +17,10 @@ prepack = True
 alpha = 1.702
 limit = 7.0
 
+from sglang.srt.configs.bailing_moe_v2 import BailingMoeV2Config
+from sglang.srt.models.bailing_moe import BailingMoESparseMoeBlock
+from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import (
     BLOCK_K,
@@ -33,6 +37,7 @@ from sglang.test.cpu_test_utils import (
     torch_w8a8_per_column_fused_moe,
     unpack_and_dequant_awq,
 )
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=7, suite="extra-test-cpu-intel")
 
@@ -1008,6 +1013,52 @@ class TestFusedExperts:
         else:
             atol = rtol = precision[dtype]
             torch.testing.assert_close(ref_out, out, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("block_cls", [BailingMoESparseMoeBlock, DeepseekV2MoE])
+def test_routed_scaling_factor(block_cls):
+    """An expert block scales its routed output by routed_scaling_factor exactly once."""
+
+    def run(factor):
+        config = BailingMoeV2Config(
+            hidden_size=64,
+            num_attention_heads=1,
+            moe_intermediate_size=64,
+            num_experts=32,
+            num_shared_experts=1,
+            n_group=1,
+            topk_group=1,
+            routed_scaling_factor=factor,
+            moe_router_enable_expert_bias=True,
+            # The names DeepSeek uses for the same settings.
+            n_routed_experts=32,
+            n_shared_experts=1,
+            topk_method="noaux_tc",
+            scoring_func="sigmoid",
+        )
+        torch.set_default_dtype(dtype)
+        try:
+            block = block_cls(layer_id=0, config=config)
+        finally:
+            torch.set_default_dtype(torch.float32)
+        generator = torch.Generator().manual_seed(0)
+        for name, param in block.named_parameters():
+            if "shared" in name or "bias" in name:
+                param.data.zero_()
+            else:
+                param.data.normal_(0, 0.1, generator=generator)
+        for module in block.modules():
+            if hasattr(module, "quant_method"):
+                module.quant_method.process_weights_after_loading(module)
+        return block(x.clone()).float()
+
+    x = torch.randn(8, 64, dtype=dtype)
+    with (
+        published_topology(device="cpu"),
+        get_parallel().override(tp_group=None, attn_tp_group=None),
+        torch.no_grad(),
+    ):
+        torch.testing.assert_close(run(2.5), 2.5 * run(1.0), atol=0.02, rtol=0.02)
 
 
 if __name__ == "__main__":

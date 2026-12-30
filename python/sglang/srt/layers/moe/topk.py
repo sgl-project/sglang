@@ -1572,11 +1572,10 @@ def grouped_topk_cpu(
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
     scoring_func: str = "softmax",
 ):
-    assert not apply_routed_scaling_factor_on_output
     if scoring_func != "softmax":
         raise ValueError(f"Unsupported scoring function: {scoring_func}")
 
-    return torch.ops.sgl_kernel.grouped_topk_cpu(
+    topk_weights, topk_ids = torch.ops.sgl_kernel.grouped_topk_cpu(
         hidden_states,
         gating_output,
         topk,
@@ -1584,10 +1583,13 @@ def grouped_topk_cpu(
         num_expert_group,
         topk_group,
         num_fused_shared_experts,
-        routed_scaling_factor,
+        None,  # routed_scaling_factor is not supported in kernel
         # num_token_non_padded must be None since it is not supported in kernel
         num_token_non_padded=None,
     )
+    if apply_routed_scaling_factor_on_output and routed_scaling_factor is not None:
+        topk_weights *= routed_scaling_factor
+    return topk_weights, topk_ids
 
 
 def grouped_topk_xpu(
