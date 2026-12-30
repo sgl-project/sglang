@@ -23,7 +23,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     default_cuda_graph_config,
     with_phase,
 )
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -523,9 +523,9 @@ def apply_unlimited_ocr_v2_cuda_graph_default(server_args: Any):
         )
 
 
-# Token counts of Mistral-Large-4's prefill graphs on gfx942. Up to about 1K tokens an
-# eager prefill waits on the host launching its kernels, not on the GPU; above that a
-# graph is no faster.
+# Token counts of Mistral-Large-4's prefill graphs on gfx942. An eager prefill this short
+# waits on the host launching its kernels, not on the GPU. 1,024 is the largest size
+# measured (MI300X, TP4); longer prefills stay eager.
 _GFX942_MISTRAL_LARGE_4_PREFILL_GRAPH_TOKENS = (
     4, 8, 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
 )  # fmt: skip
@@ -534,15 +534,18 @@ _GFX942_MISTRAL_LARGE_4_PREFILL_GRAPH_TOKENS = (
 def apply_mistral_large_4_gfx942_prefill_graph_default(server_args: Any):
     """Breakable graphs for the short prefills of Mistral-Large-4 on gfx942.
 
-    ROCm has no prefill graphs by default. Any prefill graph flag leaves this default
-    out. Runs before apply_cuda_graph_compatibility, whose rules still apply to it."""
+    ROCm has no prefill graphs by default. Any prefill graph flag wins over this
+    default; data parallelism and LoRA are not measured and stay eager. Runs before
+    apply_cuda_graph_compatibility, whose rules still apply."""
     cfg = resolving_view(server_args)
     if (
         not get_platform().is_gfx942
         or any(
             phase == Phase.PREFILL for phase, _ in server_args._cuda_graph_config_locked
         )
+        or cfg.disable_cuda_graph_padding
         or cfg.dp_size > 1
+        or attn_dp_enabled_of(resolved_view(server_args))
         or cfg.enable_lora
         or cfg.lora_paths
         or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
@@ -552,6 +555,22 @@ def apply_mistral_large_4_gfx942_prefill_graph_default(server_args: Any):
 
     if not is_mistral_large_4(model_config_of(server_args).hf_config):
         return
+    # Unset is None; a chunk size of -1 turns chunking off.
+    limits = [
+        n for n in (cfg.chunked_prefill_size, cfg.max_total_tokens) if n and n > 0
+    ]
+    sizes = [
+        n
+        for n in _GFX942_MISTRAL_LARGE_4_PREFILL_GRAPH_TOKENS
+        if all(n <= limit for limit in limits)
+    ]
+    if not sizes:
+        return
+    logger.info(
+        "Mistral-Large-4 on gfx942: capturing prefill CUDA graphs up to %d tokens. "
+        "--disable-prefill-cuda-graph turns them off.",
+        sizes[-1],
+    )
     declare_resolution(
         server_args,
         "_apply_mistral_large_4_gfx942_prefill_graph_default",
@@ -559,7 +578,8 @@ def apply_mistral_large_4_gfx942_prefill_graph_default(server_args: Any):
             cfg.cuda_graph_config,
             Phase.PREFILL,
             backend=Backend.BREAKABLE,
-            bs=list(_GFX942_MISTRAL_LARGE_4_PREFILL_GRAPH_TOKENS),
+            bs=sizes,
+            max_bs=sizes[-1],
         ),
     )
 
