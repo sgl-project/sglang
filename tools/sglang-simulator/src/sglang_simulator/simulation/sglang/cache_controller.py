@@ -108,6 +108,8 @@ def _operation_bytes_per_token(controller, operation, storage_hit_count: int) ->
 def _intra_stage_hits_sync_groups(controller) -> list:
     raw = getattr(controller, "prefetch_hits_sync_groups", None)
     pp_group = getattr(controller, "pp_group", None)
+    if raw is not None and pp_group is None:
+        return raw
     cached = getattr(controller, "_sim_intra_hits_sync_cache", None)
     if cached is not None and cached[0] is raw and cached[1] is pp_group:
         return cached[2]

@@ -8,17 +8,26 @@ from sglang_simulator.simulation.sglang.cache_controller import (
 )
 
 
-def _min_reduce_storage_votes(cache, controller, votes: torch.Tensor) -> None:
+def _active_completion_sync_groups(cache, controller) -> list:
     groups = getattr(controller, "prefetch_completion_sync_groups", None)
+    if not groups:
+        return []
+    if (
+        getattr(cache, "pp_size", 1) > 1
+        and getattr(cache, "host_memory_mode", "cache") == "buffer_only"
+    ):
+        return list(_intra_stage_hits_sync_groups(controller))
+    return list(groups)
+
+
+def _min_reduce_storage_votes(cache, controller, votes: torch.Tensor) -> None:
     ctrl_reduce = getattr(controller, "_all_reduce", None)
-    if groups and callable(ctrl_reduce):
-        if (
-            getattr(cache, "pp_size", 1) > 1
-            and getattr(cache, "host_memory_mode", "cache") == "buffer_only"
-        ):
-            groups = _intra_stage_hits_sync_groups(controller)
+    if getattr(controller, "prefetch_completion_sync_groups", None) and callable(
+        ctrl_reduce
+    ):
+        groups = _active_completion_sync_groups(cache, controller)
         if groups:
-            ctrl_reduce(votes, torch.distributed.ReduceOp.MIN, list(groups))
+            ctrl_reduce(votes, torch.distributed.ReduceOp.MIN, groups)
         return
     cache._all_reduce_storage_drain(votes)
 
@@ -85,31 +94,56 @@ class C_UnifiedRadixCacheHook(BaseHook):
                     if len(hit_queue.queue) < n_storage_hit:
                         handle_pending_operations(controller)
                     ops = list(hit_queue.queue)[:n_storage_hit]
+                    sync_fn = getattr(controller, "_sync_prefetch_hit_query", None)
+                    pp_size = getattr(self, "pp_size", 1)
                     if len(ops) == n_storage_hit:
-                        votes = torch.tensor(
-                            [int(op.storage_hit_count) for op in ops],
-                            dtype=torch.int64,
-                            device="cpu",
-                        )
-                        _min_reduce_storage_votes(self, controller, votes)
-                        for op, agreed in zip(ops, votes.tolist()):
-                            agreed_tokens = (
-                                min(int(op.storage_hit_count), int(agreed))
-                                // self.page_size
-                                * self.page_size
-                            )
-                            if agreed_tokens < op.storage_hit_count:
-                                agreed_pages = agreed_tokens // self.page_size
-                                op.storage_hit_count = agreed_tokens
-                                op.hash_value = op.hash_value[:agreed_pages]
-                                query_hits = getattr(op, "query_pool_hit_pages", None)
-                                if query_hits:
-                                    for pool_key, pages in list(query_hits.items()):
-                                        if pages > agreed_pages:
-                                            query_hits[pool_key] = agreed_pages
-                                _record_req_storage_stat(
-                                    op, "recv_storage_hit_len", agreed_tokens
+                        if pp_size > 1 and callable(sync_fn):
+                            for op in ops:
+                                prev_hit = int(op.storage_hit_count)
+                                agreed_tokens = (
+                                    int(sync_fn(op, prev_hit))
+                                    // self.page_size
+                                    * self.page_size
                                 )
+                                full_hashes = (
+                                    getattr(op, "all_hash_values", None)
+                                    or op.hash_value
+                                )
+                                op.storage_hit_count = agreed_tokens
+                                op.hash_value = full_hashes[
+                                    : (agreed_tokens // self.page_size)
+                                ]
+                                if agreed_tokens != prev_hit:
+                                    _record_req_storage_stat(
+                                        op, "recv_storage_hit_len", agreed_tokens
+                                    )
+                        elif pp_size > 1 or not callable(sync_fn):
+                            votes = torch.tensor(
+                                [int(op.storage_hit_count) for op in ops],
+                                dtype=torch.int64,
+                                device="cpu",
+                            )
+                            _min_reduce_storage_votes(self, controller, votes)
+                            for op, agreed in zip(ops, votes.tolist()):
+                                agreed_tokens = (
+                                    min(int(op.storage_hit_count), int(agreed))
+                                    // self.page_size
+                                    * self.page_size
+                                )
+                                if agreed_tokens < op.storage_hit_count:
+                                    agreed_pages = agreed_tokens // self.page_size
+                                    op.storage_hit_count = agreed_tokens
+                                    op.hash_value = op.hash_value[:agreed_pages]
+                                    query_hits = getattr(
+                                        op, "query_pool_hit_pages", None
+                                    )
+                                    if query_hits:
+                                        for pool_key, pages in list(query_hits.items()):
+                                            if pages > agreed_pages:
+                                                query_hits[pool_key] = agreed_pages
+                                    _record_req_storage_stat(
+                                        op, "recv_storage_hit_len", agreed_tokens
+                                    )
                 return original_drain_queues(self, n_storage_hit, *args, **kwargs)
 
             target._drain_storage_control_queues_impl = (
@@ -122,18 +156,51 @@ class C_UnifiedRadixCacheHook(BaseHook):
                 controller = getattr(self, "cache_controller", None)
                 local_tokens = resolve_multi_rank_prefetch_tokens(controller, operation)
                 if local_tokens is not None:
-                    vote = torch.tensor([local_tokens], dtype=torch.int64, device="cpu")
-                    _min_reduce_storage_votes(self, controller, vote)
-                    agreed_tokens = min(local_tokens, int(vote[0].item()))
-                    operation.completed_tokens = agreed_tokens
-                    full_kv_tokens = len(operation.hash_value) * self.page_size
                     matched_ack = None
                     for ack in list(controller.ack_prefetch_queue.queue):
                         if ack is not None and ack.operation is operation:
-                            ack.completed_tokens = agreed_tokens
-                            if agreed_tokens < full_kv_tokens:
-                                ack.pool_hits = None
                             matched_ack = ack
+                    has_pool_hits = int(
+                        matched_ack is not None and matched_ack.pool_hits is not None
+                    )
+                    vote = torch.tensor(
+                        [local_tokens, has_pool_hits], dtype=torch.int64, device="cpu"
+                    )
+                    _min_reduce_storage_votes(self, controller, vote)
+                    agreed_tokens = min(local_tokens, int(vote[0].item()))
+                    agreed_has_pool_hits = bool(vote[1].item())
+                    operation.completed_tokens = agreed_tokens
+                    full_kv_tokens = len(operation.hash_value) * self.page_size
+                    if matched_ack is not None:
+                        matched_ack.completed_tokens = agreed_tokens
+                        if agreed_tokens < full_kv_tokens or not agreed_has_pool_hits:
+                            matched_ack.pool_hits = None
+                    if agreed_tokens == full_kv_tokens and agreed_has_pool_hits:
+                        schema_fn = getattr(controller, "_host_pool_schema", None)
+                        ctrl_reduce = getattr(controller, "_all_reduce", None)
+                        sync_groups = _active_completion_sync_groups(self, controller)
+                        if (
+                            callable(schema_fn)
+                            and callable(ctrl_reduce)
+                            and sync_groups
+                        ):
+                            names = schema_fn(
+                                controller.prefetch_completion_sync_groups
+                            )
+                            if names:
+                                packed = torch.tensor(
+                                    [
+                                        int(matched_ack.pool_hits.get(name, 0))
+                                        for name in names
+                                    ],
+                                    dtype=torch.int64,
+                                    device="cpu",
+                                )
+                                ctrl_reduce(
+                                    packed, torch.distributed.ReduceOp.MIN, sync_groups
+                                )
+                                for name, pages in zip(names, packed.tolist()):
+                                    matched_ack.pool_hits[name] = int(pages)
                     if agreed_tokens < full_kv_tokens:
                         operation.pool_transfers_done = False
                         pool_res = getattr(operation, "pool_storage_result", None)

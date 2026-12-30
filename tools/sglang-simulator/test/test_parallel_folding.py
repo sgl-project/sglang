@@ -1087,6 +1087,7 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
     assert pp_cache_op.pool_transfers_done is False
     ctrl.ack_prefetch_queue.get_nowait()
 
+    monkeypatch.setattr(cc_mod, "is_pp_rank_zero", lambda: True)
     hit_op = SimpleNamespace(
         request_id="r_pp_asym",
         storage_hit_count=32,
@@ -1106,6 +1107,56 @@ def test_controller_folded_cp_blocking_pacing_and_chunked_prefetch(
         )
         ctrl.prefetch_hit_queue.get_nowait()
     finally:
+        del ctrl._all_reduce
+
+    # Multi-stage PP delegates hit-query reduction to _sync_prefetch_hit_query
+    # (preserving sparse TRAILING_PAGES checkpoints) and MIN-reduces sidecar
+    # pool_hits across ranks when full KV hits on every rank.
+    ucache.pp_size = 2
+    sparse_op = SimpleNamespace(
+        request_id="r_pp_sparse",
+        storage_hit_count=48,
+        all_hash_values=["h0", "h1", "h2"],
+        hash_value=["h0", "h1", "h2"],
+    )
+    ctrl._sync_prefetch_hit_query = lambda _op, _count: 16
+    ctrl._host_pool_schema = lambda _groups: [PoolName.SWA]
+    ctrl._all_reduce = lambda tensor, _op, _groups: (
+        tensor.__setitem__(0, 0) if tensor.numel() == 1 else None
+    )
+    try:
+        ctrl.prefetch_hit_queue.put(sparse_op)
+        assert ucache._drain_storage_control_queues_impl(n_storage_hit=1) == 1
+        assert sparse_op.storage_hit_count == 16 and sparse_op.hash_value == ["h0"]
+        assert (
+            request_stats_manager.get_req_stats("r_pp_sparse").recv_storage_hit_len
+            == 16
+        )
+        ctrl.prefetch_hit_queue.get_nowait()
+
+        full_kv_op = SimpleNamespace(
+            request_id="r_pp_sidecar_min",
+            _terminated_flag=False,
+            completed_tokens=0,
+            host_indices=torch.arange(32),
+            hash_value=["h0", "h1"],
+            pool_storage_result=PoolTransferResult.empty(),
+            pool_transfers_done=False,
+        )
+        full_ack = SimpleNamespace(
+            operation=full_kv_op,
+            completed_tokens=32,
+            pool_hits={PoolName.SWA: 2},
+        )
+        ctrl.ack_prefetch_queue.put(full_ack)
+        ucache._handle_prefetch_result(full_kv_op)
+        assert full_ack.pool_hits == {PoolName.SWA: 0}
+        assert full_kv_op.pool_storage_result.extra_pool_hit_pages == {PoolName.SWA: 0}
+        ctrl.ack_prefetch_queue.get_nowait()
+    finally:
+        ucache.pp_size = 1
+        del ctrl._sync_prefetch_hit_query
+        del ctrl._host_pool_schema
         del ctrl._all_reduce
 
     # assume_stored=True verifies L3 presence on transfer and fails soft on L3 clear.
