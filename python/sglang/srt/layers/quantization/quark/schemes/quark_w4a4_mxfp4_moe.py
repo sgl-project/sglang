@@ -1548,14 +1548,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             return False
         from sglang.kernels.ops.moe.w4a16_experts_gfx942 import grouped
 
-        if not grouped.covers(self.intermediate_size, self._w4a16_alpha):
+        limit = self._w4a16_clamp_limit
+        if not limit or not grouped.covers(self.intermediate_size, self._w4a16_alpha):
             return False
         experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows, preshuffle=True
         )
         if experts is None:
             return False
-        grouped.build(experts, self.num_experts, self._w4a16_clamp_limit)
+        grouped.build(experts, self.num_experts, limit)
         self._w4a16_experts = experts
         return True
 
@@ -1563,11 +1564,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         self, layer: torch.nn.Module, *, w13_rows: str, preshuffle: bool = False
     ):
         cfg = self.moe_runner_config
-        # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
-        # its sums follow the batch's routing, so deterministic inference skips it.
+        # The kernel takes top_k routed columns alone, and its sums follow the batch's
+        # routing, so deterministic inference skips it.
         if (
             _arch != "gfx942"
-            or not self._w4a16_clamp_limit
             or cfg.num_fused_shared_experts
             or batch_invariant_or_deterministic()
         ):
@@ -1575,6 +1575,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
 
         assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
+        # Without a clamp the layer runs plain SwiGLU and ignores alpha.
+        clamped = bool(self._w4a16_clamp_limit)
         if preshuffle:
             weights = {
                 short: getattr(layer, name).data.transpose(1, 2)
@@ -1600,8 +1602,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             hidden_size=2 * layer.w13_weight.shape[2],
             intermediate_size=self.intermediate_size,
             top_k=cfg.top_k,
-            alpha=self._w4a16_alpha,
-            limit=self._w4a16_clamp_limit,
+            alpha=self._w4a16_alpha if clamped else None,
+            limit=self._w4a16_clamp_limit if clamped else None,
             preshuffle=preshuffle,
         )
         if experts is not None:

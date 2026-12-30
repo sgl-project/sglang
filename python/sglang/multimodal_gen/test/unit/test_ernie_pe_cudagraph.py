@@ -20,8 +20,10 @@ from sglang.multimodal_gen.runtime.models.encoders.mistral_3 import (
     Ministral3ForCausalLM,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+requires_sm90 = pytest.mark.skipif(
+    torch.version.hip is not None
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] != 9,
     reason="Requires Hopper SM90 CUDA GPU (sgl_fa3)",
 )
 
@@ -61,6 +63,7 @@ def _build_tiny_ministral3(device: torch.device) -> Ministral3ForCausalLM:
     return model
 
 
+@requires_sm90
 def test_ministral3_cuda_graph_step_logits_match_eager():
     """Verify every CUDA Graph decode step matches eager forward logits tightly."""
     device = torch.device("cuda", torch.cuda.current_device())
@@ -105,6 +108,7 @@ def test_ministral3_cuda_graph_step_logits_match_eager():
             dec.static_seqlens.add_(1)
 
 
+@requires_sm90
 def test_ministral3_cuda_graph_generate_and_kv_overwrite():
     """Verify end-to-end generate() matches greedy eager across back-to-back variable prompts."""
     device = torch.device("cuda", torch.cuda.current_device())
@@ -133,6 +137,7 @@ def test_ministral3_cuda_graph_generate_and_kv_overwrite():
             assert cg_ids == ref_ids
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a GPU")
 def test_sample_next_token_greedy_temperature_top_p():
     device = torch.device("cuda")
     logits = torch.tensor([[1.0, 5.0, 2.0, -3.0]], device=device, dtype=torch.bfloat16)
@@ -154,6 +159,7 @@ def test_sample_next_token_greedy_temperature_top_p():
         assert tok == 1
 
 
+@requires_sm90
 def test_pe_wrapper_device_move_invalidates_decoder():
     device = torch.device("cuda", torch.cuda.current_device())
     model = _build_tiny_ministral3(device)

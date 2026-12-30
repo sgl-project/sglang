@@ -25,11 +25,12 @@ register_amd_ci(est_time=240, stage="base-a-jit-kernel-unit", runner_config="amd
 # The shapes the kernel covers; the expert count is free up to 128.
 EXPERTS, MAX_EXPERTS, HIDDEN, TOP_K = 8, 128, 6144, 4
 INTERS = (384, 768, 1536)  # MiniMax-M3.1 at TP8, TP4 and TP2
-GROUPED_INTERS = (768, 1536)  # those whose larger batches run in AITER's GEMMs
-# (intermediate columns, whether the weights are in AITER's preshuffled layout)
-SHAPES = [(inter, False) for inter in INTERS] + [
-    (inter, True) for inter in GROUPED_INTERS
-]
+# The layers whose larger batches run in AITER's GEMMs: (intermediate columns, SwiGLU).
+# SwiGLU-OAI is MiniMax-M3.1's activation, plain SwiGLU Mistral-Large-4's (768, TP8).
+GROUPED = [(768, "oai"), (1536, "oai")]
+# (intermediate columns, whether the weights are in AITER's preshuffled layout, SwiGLU)
+SHAPES = [(inter, False, "oai") for inter in INTERS] + [(768, False, "plain")]
+SHAPES += [(inter, True, swiglu) for inter, swiglu in GROUPED]
 ALPHA, LIMIT = 1.702, 7.0
 _MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 # The order the kernels keep the 8 K of a weight dword in between their launches.
@@ -76,6 +77,7 @@ def _experts(
     seed: int,
     inter: int,
     scale_codes,
+    swiglu: str,
     identity=False,
     count=EXPERTS,
     preshuffle=False,
@@ -100,10 +102,15 @@ def _experts(
         # E2M1 code 2 is 1.0 and E8M0 code 127 is 2^0; the low nibble is the even K.
         w13[0, n, n // 2] = (2 << (4 * (n % 2))).to(torch.uint8)
         s13[0] = 127
-    layer = _prepare((w13, s13, w2, s2), preshuffle=preshuffle)
+    changes = {} if swiglu == "oai" else dict(alpha=None, limit=None)
+    layer = _prepare((w13, s13, w2, s2), preshuffle=preshuffle, **changes)
     assert layer is not None
     return SimpleNamespace(
-        layer=layer, packed=(w13, s13, w2, s2), count=count, inter=inter
+        layer=layer,
+        packed=(w13, s13, w2, s2),
+        count=count,
+        inter=inter,
+        swiglu=_SWIGLU[swiglu],
     )
 
 
@@ -116,20 +123,25 @@ def _values(experts, e: int):
 @pytest.fixture(scope="module", params=SHAPES, ids=str)
 def experts(request):
     # Scales that keep a random activation's products near one.
-    inter, preshuffle = request.param
+    inter, preshuffle, swiglu = request.param
     return _experts(
-        seed=0, inter=inter, scale_codes=range(116, 122), preshuffle=preshuffle
+        seed=0,
+        inter=inter,
+        preshuffle=preshuffle,
+        swiglu=swiglu,
+        scale_codes=range(116, 122),
     )
 
 
 @pytest.fixture(scope="module", params=SHAPES, ids=str)
 def edge_experts(request):
     # Both ends of the range the decode covers (2 .. 252), and both parities.
-    inter, preshuffle = request.param
+    inter, preshuffle, swiglu = request.param
     return _experts(
         seed=1,
         inter=inter,
         preshuffle=preshuffle,
+        swiglu=swiglu,
         scale_codes=(2, 3, 120, 121, 251, 252),
         identity=True,
     )
@@ -138,11 +150,12 @@ def edge_experts(request):
 @pytest.fixture(scope="module", params=SHAPES, ids=str)
 def all_experts(request):
     # As many experts as the model has: the slot table gives a lane two of them.
-    inter, preshuffle = request.param
+    inter, preshuffle, swiglu = request.param
     return _experts(
         seed=2,
         inter=inter,
         preshuffle=preshuffle,
+        swiglu=swiglu,
         scale_codes=range(116, 122),
         count=MAX_EXPERTS,
     )
@@ -200,6 +213,19 @@ def _clamped_swiglu_oai(gate_up: torch.Tensor) -> torch.Tensor:
     return swiglu.to(torch.bfloat16)
 
 
+def _plain_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
+    from sgl_kernel import silu_and_mul
+
+    shape = len(gate_up), gate_up.shape[1] // 2
+    out = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    silu_and_mul(gate_up.contiguous(), out)
+    return out
+
+
+# What the triton_kernels path applies to a BF16 gate/up product.
+_SWIGLU = {"oai": _clamped_swiglu_oai, "plain": _plain_swiglu}
+
+
 # The kernel's first two launches alone: the SwiGLU of the gate/up product,
 # BF16 [4 S, I] in K order, zeros for a pair without a slot.
 def _gate_up(*, layer, x, ids, weights) -> torch.Tensor:
@@ -217,7 +243,7 @@ def _gate_up(*, layer, x, ids, weights) -> torch.Tensor:
         rows, stream,
     )  # fmt: skip
     k.gate_up(
-        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.sigmoid.data_ptr(),
+        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.act_table.data_ptr(),
         act.data_ptr(), stream,
     )  # fmt: skip
     torch.cuda.synchronize()
@@ -243,16 +269,17 @@ def test_gate_up_of_a_one_hot_activation_is_the_swiglu_of_a_weight_column(
         columns = torch.stack(
             [gate_up_of[int(e)][:, hot[t]] for t in range(rows) for e in ids[t]]
         )
-        want = _clamped_swiglu_oai((64.0 * columns).to(torch.bfloat16))
+        want = experts.swiglu((64.0 * columns).to(torch.bfloat16))
         assert torch.equal(act.float(), want.float())
 
 
-# A BF16 gate whose SwiGLU with up = 0 is exactly 1.
-def _unit_gate() -> float:
+# A BF16 gate whose SwiGLU with this up is exactly 1.
+def _unit_gate(swiglu, up: float) -> float:
     gates = torch.arange(1.0, 1.5, 1 / 128, device="cuda").to(torch.bfloat16)
     gate_up = torch.zeros((1, 2 * INTERS[0]), dtype=torch.bfloat16, device="cuda")
     gate_up[0, : len(gates)] = gates
-    unit = gates[_clamped_swiglu_oai(gate_up)[0, : len(gates)] == 1.0]
+    gate_up[0, INTERS[0] :] = up
+    unit = gates[swiglu(gate_up)[0, : len(gates)] == 1.0]
     assert len(unit) > 0
     return float(unit[0])
 
@@ -263,12 +290,14 @@ def test_block_of_a_one_hot_activation_is_a_down_weight_column(edge_experts):
     rows = 64
     g = torch.Generator().manual_seed(7)
     ids, weights = _only_expert_0(rows)
-    gate = _unit_gate()
+    up = 0.0 if edge_experts.swiglu is _clamped_swiglu_oai else 1.0
+    gate = _unit_gate(edge_experts.swiglu, up)
     down = _values(edge_experts, 0)[1]
     for _ in range(4):
         hot = torch.randint(0, edge_experts.inter, (rows,), generator=g).cuda()
         x = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
         x[torch.arange(rows), hot] = gate
+        x[torch.arange(rows), edge_experts.inter + hot] = up
         out = w4a16_experts_gfx942(
             layer=edge_experts.layer, x=x, topk_ids=ids, topk_weights=weights
         )
@@ -294,7 +323,7 @@ def test_swiglu_is_identical_to_the_stock_one_on_every_bf16_gate(edge_experts, r
             x[: len(chunk), :inter] = chunk
             x[: len(chunk), inter : 2 * inter] = up
             act = _gate_up(layer=layer, x=x, ids=ids, weights=weights)[::TOP_K]
-            want = _clamped_swiglu_oai(x[:, : 2 * inter])
+            want = edge_experts.swiglu(x[:, : 2 * inter])
             # By value: the product of a -0 activation is +0.
             assert torch.equal(act.float(), want.float()), (up, first)
 
@@ -309,7 +338,7 @@ def _reference(*, experts, x, ids, weights):
         gate_up_weight, down_weight = _values(experts, e)
         for token, j in ((ids == e) & routed).nonzero().tolist():
             gate_up = (gate_up_weight @ x[token].double()).to(torch.bfloat16)
-            act = _clamped_swiglu_oai(gate_up[None])[0]
+            act = experts.swiglu(gate_up[None])[0]
             term = (down_weight @ act.double()) * weights[token, j].double()
             terms[token, j] = term.float()
     out = terms[:, 0]
@@ -386,7 +415,7 @@ def _block_over_nan_buffers(*, layer, x, ids, weights) -> torch.Tensor:
         rows, stream,
     )  # fmt: skip
     k.gate_up(
-        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.sigmoid.data_ptr(),
+        layer.w13, layer.s13, xp.data_ptr(), tab.data_ptr(), layer.act_table.data_ptr(),
         act.data_ptr(), stream,
     )  # fmt: skip
     k.down(
@@ -487,18 +516,24 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
 
 
 # The layers whose larger batches run in AITER's grouped GEMMs.
-@pytest.fixture(scope="module", params=GROUPED_INTERS)
+@pytest.fixture(scope="module", params=GROUPED, ids=str)
 def grouped_experts(request):
-    if not grouped.covers(request.param, ALPHA):
+    inter, swiglu = request.param
+    if not grouped.covers(inter, ALPHA):
         pytest.skip("this AITER has no BF16 x MXFP4 grouped GEMMs")
     return _experts(
-        seed=3, inter=request.param, scale_codes=range(116, 122), preshuffle=True
+        seed=3,
+        inter=inter,
+        preshuffle=True,
+        swiglu=swiglu,
+        scale_codes=range(116, 122),
     )
 
 
 def _grouped(experts, x, ids, weights):
+    limit = LIMIT if experts.swiglu is _clamped_swiglu_oai else None
     return grouped.grouped_experts_gfx942(
-        experts.layer, x, ids, weights, num_experts=experts.count, limit=LIMIT
+        experts.layer, x, ids, weights, num_experts=experts.count, limit=limit
     )
 
 
@@ -509,8 +544,11 @@ def _exact(*, experts, x, ids, weights):
         gate_up_weight, down_weight = _values(experts, e)
         token, j = (ids == e).nonzero(as_tuple=True)
         gate, up = (x[token].double() @ gate_up_weight.T).chunk(2, dim=1)
-        gate, up = gate.clamp(max=LIMIT), up.clamp(min=-LIMIT, max=LIMIT)
-        act = gate * torch.sigmoid(ALPHA * gate) * (up + 1)
+        if experts.swiglu is _clamped_swiglu_oai:
+            gate, up = gate.clamp(max=LIMIT), up.clamp(min=-LIMIT, max=LIMIT)
+            act = gate * torch.sigmoid(ALPHA * gate) * (up + 1)
+        else:
+            act = gate * torch.sigmoid(gate) * up
         rows = (act @ down_weight.T) * weights[token, j].double()[:, None]
         out.index_add_(0, token, rows)
     return out
@@ -600,6 +638,8 @@ def test_grouped_batches_past_the_pass_limit_are_cut(grouped_experts, monkeypatc
         "s2 scale 253",
         "s2 scale 255",
         "limit",
+        "limit without alpha",
+        "alpha without limit",
     ],
 )
 def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
@@ -629,6 +669,10 @@ def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
         changes[which] = scales.transpose(1, 2)
     elif change == "limit":  # torch would clamp at the BF16 of 7.3, the kernel at 7.3
         changes["limit"] = 7.3
+    elif change == "limit without alpha":  # a clamped SiLU, not SwiGLU-OAI
+        changes["alpha"] = None
+    elif change == "alpha without limit":
+        changes["limit"] = None
     assert _prepare(packed, **changes) is None
 
 
