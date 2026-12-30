@@ -1645,7 +1645,8 @@ def dspark_verify_target_probs(
 ) -> torch.Tensor:
     """The distribution ``accept_draft_tokens`` verified against. The seeded draw
     cuts tied tokens in sorted order, unlike the renorm kernels."""
-    if not (_is_cuda and sampling_info.facts.seeded):
+    facts = sampling_info.facts
+    if not (_is_cuda and facts.seeded and facts.truncates):
         return build_speculative_verify_target_probs(
             next_token_logits=next_token_logits,
             sampling_info=sampling_info,
@@ -1675,7 +1676,7 @@ def dspark_verify_target_probs(
             top_ks[span],
             top_ps[span],
             min_ps[span],
-            sampling_info.facts.need_min_p,
+            facts.need_min_p,
         )
         weights /= weights.sum(dim=-1, keepdim=True)
         target_probs[span].scatter_(1, indices, weights)

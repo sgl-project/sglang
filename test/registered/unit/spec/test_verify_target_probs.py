@@ -30,6 +30,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     dspark_verify_target_probs,
 )
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
+from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
@@ -325,7 +326,7 @@ def test_dspark_capture_describes_the_top_p_accept():
         torch.testing.assert_close(output.selected_logprobs, drawn[..., token].log())
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="seeded accept is CUDA only")
+@pytest.mark.skipif(not is_cuda(), reason="the seeded accept is CUDA only")
 @pytest.mark.parametrize("top_k, top_p, kept", [(TOP_K_ALL, 0.3, 1), (2, 1.0, 2)])
 def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept):
     """Three tokens tie for the largest logit and the filter keeps ``kept`` of them."""
@@ -364,6 +365,30 @@ def test_dspark_capture_cuts_ties_like_the_seeded_draw(top_k, top_p, kept):
     )
     want = torch.full((bs, width), -math.log(kept), device="cuda")
     torch.testing.assert_close(output.selected_logprobs, want, rtol=0, atol=1e-5)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="the seeded accept is CUDA only")
+def test_dspark_capture_keeps_the_tail_of_an_unfiltered_seeded_draw():
+    """In some rows the first two probabilities round to a sum above 1, yet the draw
+    can still return the third token."""
+    bs, width, vocab = 1024, 4, 3
+    logits = torch.zeros((bs * width, vocab), device="cuda")
+    logits[:, 1] = -torch.linspace(1, 5, bs * width, device="cuda")
+    logits[:, 2] = -19
+    info = SimpleNamespace(
+        temperatures=torch.ones((bs, 1), device="cuda"),
+        top_ks=torch.full((bs,), TOP_K_ALL, dtype=torch.int32, device="cuda"),
+        top_ps=torch.ones(bs, device="cuda"),
+        min_ps=torch.zeros(bs, device="cuda"),
+        facts=SamplingFacts(seeded=True),
+    )
+    probs = dspark_verify_target_probs(
+        next_token_logits=logits, sampling_info=info, draft_token_num=width, bs=bs
+    )
+    want = torch.softmax(logits, dim=-1).view(bs, width, vocab)
+    assert (want.cumsum(dim=-1)[..., 1] > 1).any()
+    assert torch.all(probs[..., 2] > 0)
+    torch.testing.assert_close(probs, want)
 
 
 if __name__ == "__main__":
