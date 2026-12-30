@@ -531,6 +531,7 @@ def get_input_length_error(
     *,
     is_multimodal: bool,
     is_bidir: bool = False,
+    suggest_auto_truncate: bool = True,
 ) -> Optional[str]:
     """The rejection of a prompt over max_req_input_len, or None.
 
@@ -554,6 +555,8 @@ def get_input_length_error(
             f"{error_msg}Use a shorter input because "
             "a bidir_prefix_len prompt is never truncated."
         )
+    if not suggest_auto_truncate:
+        return f"{error_msg}Use a shorter input."
     return f"{error_msg}Use a shorter input or enable --allow-auto-truncate."
 
 

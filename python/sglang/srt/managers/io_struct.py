@@ -414,6 +414,8 @@ class GenerateReqInput:
 
     # For background responses (OpenAI responses API)
     background: bool = False
+    # False disables input truncation. True and None inherit the server setting.
+    allow_auto_truncate: Optional[bool] = field(default=None, kw_only=True)
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
     # Single-source initial reasoning state computed at serving ingress
@@ -1272,6 +1274,7 @@ class GenerateReqInput:
             disagg_prefill_dp_rank=self.disagg_prefill_dp_rank,
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
+            allow_auto_truncate=self.allow_auto_truncate,
             require_reasoning=self.require_reasoning,
             initial_reasoning_state=self.initial_reasoning_state,
             max_thinking_tokens=self.max_thinking_tokens,

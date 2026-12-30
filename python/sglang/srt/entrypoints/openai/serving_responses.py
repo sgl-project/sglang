@@ -756,6 +756,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(
                 "background=true requires store=true.", param="store"
             )
+        if request.truncation == "auto":
+            return self.create_error_response(
+                "truncation='auto' is not supported yet; use truncation='disabled'.",
+                param="truncation",
+            )
 
         model_error = self._validate_model(request.model)
         if model_error is not None:
@@ -1195,6 +1200,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
             background=background,
             require_reasoning=require_reasoning,
+            allow_auto_truncate=False,
         )
 
     async def _make_request(
@@ -4180,6 +4186,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return_hidden_states=adapted_request.return_hidden_states,
                 background=adapted_request.background,
                 require_reasoning=adapted_request.require_reasoning,
+                allow_auto_truncate=adapted_request.allow_auto_truncate,
             )
 
     def _web_tool_config(self, request: ResponsesRequest) -> Optional[WebToolConfig]:

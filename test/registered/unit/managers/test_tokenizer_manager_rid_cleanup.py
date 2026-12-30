@@ -222,6 +222,56 @@ class TestSamplingParamsTruncation(CustomTestCase):
         )
         return manager
 
+    def test_tokenizer_manager_respects_per_request_allow_auto_truncate_override(self):
+        """Disabling input truncation must preserve the server's output budget policy."""
+        tm = self._manager_with_reservation(0, allow_auto_truncate=True)
+        tm.max_req_input_len = 4
+        tm.max_req_len = 6
+
+        # Either side can disable input truncation. A request cannot turn it on.
+        for server, request in ((True, False), (False, True), (False, None)):
+            with self.subTest(server=server, request=request):
+                tm.allow_auto_truncate = server
+                ids = [1, 2, 3, 4, 5, 6]
+                req = GenerateReqInput(
+                    input_ids=ids, sampling_params={}, allow_auto_truncate=request
+                )
+                with self.assertRaisesRegex(ValueError, "Input length") as exc:
+                    tm._validate_one_request(req, ids)
+                self.assertEqual(ids, [1, 2, 3, 4, 5, 6])
+                if request is False:
+                    self.assertIn("Use a shorter input.", str(exc.exception))
+                    self.assertNotIn("--allow-auto-truncate", str(exc.exception))
+                else:
+                    self.assertIn("--allow-auto-truncate", str(exc.exception))
+
+                # Only the server setting controls output budget reduction.
+                ids = [1, 2, 3, 4]
+                req = GenerateReqInput(
+                    input_ids=ids,
+                    sampling_params={"max_new_tokens": 5},
+                    allow_auto_truncate=request,
+                )
+                if server:
+                    tm._validate_one_request(req, ids)
+                    self.assertEqual(req.sampling_params["max_new_tokens"], 2)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Requested token count"):
+                        tm._validate_one_request(req, ids)
+                    self.assertEqual(req.sampling_params["max_new_tokens"], 5)
+                self.assertEqual(ids, [1, 2, 3, 4])
+
+        # Requests without an override inherit the server setting.
+        tm.allow_auto_truncate = True
+        ids_default = [1, 2, 3, 4, 5, 6]
+        req_default = GenerateReqInput(
+            input_ids=ids_default,
+            sampling_params={"max_new_tokens": 5},
+        )
+        tm._validate_one_request(req_default, ids_default)
+        self.assertEqual(ids_default, [1, 2, 3, 4])
+        self.assertEqual(req_default.sampling_params["max_new_tokens"], 2)
+
     def test_speculative_context_boundary(self):
         manager = self._manager_with_reservation(4, allow_auto_truncate=False)
         req = GenerateReqInput(

@@ -53,6 +53,7 @@ from sglang.srt.entrypoints.search.web_tools import (
 )
 from sglang.srt.entrypoints.tool import Tool
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -70,6 +71,62 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+class TruncationTestCase(CustomTestCase):
+    def test_truncation_auto_returns_400(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        for stream, use_harmony in (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            with self.subTest(stream=stream, use_harmony=use_harmony):
+                serving = make_serving()
+                serving.use_harmony = use_harmony
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    store=False,
+                    stream=stream,
+                    truncation="auto",
+                )
+                response = asyncio.run(serving.create_responses(request))
+                self.assertEqual(response.status_code, 400)
+                error = meteorjson.loads(response.body)["error"]
+                self.assertEqual(error["param"], "truncation")
+                self.assertIn("truncation='auto'", error["message"])
+                serving.tokenizer_manager.generate_request.assert_not_called()
+
+    def test_truncation_disabled_sets_allow_auto_truncate_false(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        serving = make_serving()
+        for fields in ({}, {"truncation": "disabled"}, {"truncation": None}):
+            with self.subTest(fields=fields):
+                request = ResponsesRequest(model="x", input="hi", store=False, **fields)
+                adapted = serving._adapted_request(
+                    request,
+                    engine_prompt=[1, 2, 3],
+                    processed_messages=None,
+                    sampling_params={},
+                    raw_request=None,
+                    stream=False,
+                    background=False,
+                    require_reasoning=False,
+                )
+                self.assertIs(adapted.allow_auto_truncate, False)
+
+        batch_req = GenerateReqInput(
+            input_ids=[[1, 2], [3, 4]],
+            sampling_params={},
+            allow_auto_truncate=False,
+        )
+        batch_req.normalize_batch_and_arguments()
+        self.assertIs(batch_req[0].allow_auto_truncate, False)
+        self.assertIs(batch_req[1].allow_auto_truncate, False)
 
 
 class RequestChatTemplateTrustTestCase(CustomTestCase):
@@ -1840,6 +1897,7 @@ def test_harmony_continuation_spends_only_the_remaining_output_budget():
     assert response.status == "incomplete"
     assert response.incomplete_details == {"reason": "max_output_tokens"}
     continuation = serving.tokenizer_manager.generate_request.call_args.args[0]
+    assert continuation.allow_auto_truncate is False
     assert continuation.sampling_params["max_new_tokens"] == len(call)
     assert continuation.sampling_params["min_new_tokens"] == 0
     assert response.output[-1].status == "failed"
