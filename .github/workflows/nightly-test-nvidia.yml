@@ -16,7 +16,7 @@ on:
         # A free-text field rather than a choice: `on:` blocks take no
         # expressions, so an options list would be a second copy of the matrix
         # below to keep in sync. Matched in _pr-test-stage.yml.
-        description: 'runner_config to run alone, "diffusion" or "magi2" (empty or "all" runs every one)'
+        description: 'runner_config to run alone, "diffusion", "magi2" or "magi2-baseline" (empty or "all" runs every one)'
         required: false
         type: string
         default: 'all'
@@ -40,7 +40,7 @@ on:
         type: string
         default: ''
       runner_filter:
-        description: 'Select a runner_config, "diffusion" or "magi2" (leave empty or "all" to run all)'
+        description: 'Select a runner_config, "diffusion", "magi2" or "magi2-baseline" (leave empty or "all" to run all)'
         required: false
         type: string
         default: 'all'
@@ -192,7 +192,7 @@ jobs:
   nightly-test-magi2:
     if: >-
       github.repository == 'sgl-project/sglang' &&
-      (inputs.runner_filter == 'magi2' ||
+      (inputs.runner_filter == 'magi2' || inputs.runner_filter == 'magi2-baseline' ||
        ((inputs.runner_filter == '' || inputs.runner_filter == 'all') && vars.MAGI2_MODEL_PATH != ''))
     runs-on: 4-gpu-b200
     timeout-minutes: 60
@@ -208,9 +208,36 @@ jobs:
           SGLANG_IS_IN_CI: true
           HF_HUB_OFFLINE: "1"
           MAGI2_MODEL_PATH: ${{ vars.MAGI2_MODEL_PATH }}
+          GPU_CONFIG: 4-gpu-b200
+          SGLANG_PERF_LOG_DIR: ${{ github.workspace }}/magi2-perf
+          SGLANG_GEN_BASELINE: ${{ inputs.runner_filter == 'magi2-baseline' && '1' || '0' }}
+          SGLANG_GT_OUTPUT_DIR: ${{ inputs.runner_filter == 'magi2-baseline' && format('{0}/magi2-gt', github.workspace) || '' }}
         run: |
           export MAGI2_MODEL_PATH="${MAGI2_MODEL_PATH:-${SGLANG_DIFFUSION_CACHE_ROOT}/MAGI-2}"
           python3 -m pytest -s -q python/sglang/multimodal_gen/test/server/test_server_magi2_base.py
+      - name: Upload MAGI-2 measurements
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: magi2-performance
+          path: |
+            diffusion-results.json
+            magi2-perf/performance.log
+          retention-days: 7
+      - name: Validate MAGI-2 reference frames and audio
+        if: inputs.runner_filter == 'magi2-baseline'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SGLANG_DIFFUSION_GT_PER_PLATFORM: "1"
+        run: python3 scripts/ci/utils/diffusion/publish_diffusion_gt.py --source-dir magi2-gt --check-only
+      - name: Upload MAGI-2 reference frames and audio for review
+        if: inputs.runner_filter == 'magi2-baseline'
+        uses: actions/upload-artifact@v4
+        with:
+          name: magi2-gt-b200
+          path: magi2-gt/
+          if-no-files-found: error
+          retention-days: 7
       - name: Clean up per-job venv
         if: always()
         run: bash scripts/ci/cuda/ci_cleanup_venv.sh
