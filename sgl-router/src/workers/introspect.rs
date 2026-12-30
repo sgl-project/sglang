@@ -90,6 +90,9 @@ pub struct ServerInfo {
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
+    /// `/model_info`'s `has_*_understanding` verdicts; all `None` when the
+    /// endpoint did not answer or the engine predates the fields.
+    pub modality_support: crate::workers::worker::ModalitySupport,
     pub server_info_missing: bool,
 }
 
@@ -179,6 +182,14 @@ impl WorkerIntrospector {
         // `/model_info` is the effective identity; `/server_info` is the launch
         // record, kept as the fallback for workers that predate the field
         // there. An empty string is the same as absent on either.
+        let modality_support = model_info
+            .as_ref()
+            .map(|body| crate::workers::worker::ModalitySupport {
+                image: body.has_image_understanding,
+                audio: body.has_audio_understanding,
+                video: body.has_video_understanding,
+            })
+            .unwrap_or_default();
         let non_empty = |name: String| Some(name).filter(|name| !name.is_empty());
         let served_model_name = model_info
             .and_then(|body| body.served_model_name)
@@ -237,6 +248,7 @@ impl WorkerIntrospector {
                         .map(|mb| mb.saturating_mul(1 << 20)),
                 }
             }),
+            modality_support,
             server_info_missing,
         }
     }
@@ -574,6 +586,14 @@ fn validate_concrete_tcp_endpoint(raw: &str, allow_loopback: bool) -> Option<Str
 struct ModelInfoBody {
     #[serde(default)]
     served_model_name: Option<String>,
+    /// Modality verdicts; absent is "no claim" (sglang#62720), kept as `None`
+    /// so the router never gates on a field the engine did not send.
+    #[serde(default)]
+    has_image_understanding: Option<bool>,
+    #[serde(default)]
+    has_audio_understanding: Option<bool>,
+    #[serde(default)]
+    has_video_understanding: Option<bool>,
 }
 
 /// Projection of `/server_info` used by the introspector. Every field is
@@ -1047,6 +1067,23 @@ mod tests {
             got.served_model_name.as_deref(),
             Some("after-weight-update")
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_modality_support_and_keeps_absent_fields_as_no_claim() {
+        let (url, _shutdown) = spawn_fake_worker_with_model_info(
+            json!({}),
+            Some(json!({
+                "served_model_name": "vlm",
+                "has_image_understanding": true,
+                "has_video_understanding": false,
+            })),
+        )
+        .await;
+        let got = fast_introspector().fetch(&url).await;
+        assert_eq!(got.modality_support.image, Some(true));
+        assert_eq!(got.modality_support.video, Some(false));
+        assert_eq!(got.modality_support.audio, None);
     }
 
     #[tokio::test]
