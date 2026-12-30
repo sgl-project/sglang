@@ -308,6 +308,34 @@ On NVIDIA and AMD, use `"scm_preset": "magi2_s5"` for Balanced and Fast. The cac
 
 For dialogue or multiple references, generate a Reference clip with the same prompt, seed and inputs. Compare spoken words, timing, motion and subject identity before choosing a faster profile.
 
+### Try SSA2 on CUDA
+
+For text-to-video generation with `--quality high`, keep FlashAttention as the
+dense backend. Add these options to the BF16 recipe.
+
+```bash
+--attention-backend fa \
+--attention-backend-config '{"ssa2":true}'
+```
+
+[SSA2](https://github.com/sgl-project/sglang/pull/61263) extends
+[Subblock Sparse Attention](https://github.com/sgl-project/sglang/pull/34148).
+By default, SSA2 keeps the first two steps dense and targets 80% sparsity
+on later steps. Set `dense_steps` and `sparsity` in `--attention-backend-config`
+to override these defaults. Each query head selects video blocks and
+estimates the contribution of omitted blocks.
+All frames participate. Only the incomplete final block of video tokens
+stays dense alongside audio and text. For the default 10-second clip, this
+leaves 48 video tokens in the dense suffix. Each learned sink contributes
+once to the normalization.
+
+Use SM90, SM100, SM103 or SM120. SSA2 runs eagerly and requires a BF16
+video prefix with at least 16 spatial tokens per frame and a multiple of
+16 tokens per frame. Unsupported shapes use dense attention. Reference
+conditioning, rollout, `exact` and `lossless` keep the dense path.
+Leave Cache-DiT off when measuring the effect of attention alone. For a
+Sol comparison, use the same prompt, seed, quality and dense step count.
+
 <a id="try-sol-on-four-nvidia-gpus" />
 
 ### Try Sol on NVIDIA GPUs
