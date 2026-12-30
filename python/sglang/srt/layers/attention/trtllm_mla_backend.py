@@ -254,6 +254,34 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             return super().physical_rows(batch, sub_pool=sub_pool)
         return None
 
+    def canary_physical_rows_refusal(
+        self,
+        forward_mode: ForwardMode,
+        *,
+        sub_pool: str = IdSpaceKind.FULL,
+    ) -> Optional[str]:
+        if sub_pool != IdSpaceKind.FULL:
+            return (
+                f"{type(self).__name__} does not expose physical rows for "
+                f"{sub_pool!r} attention"
+            )
+        if (
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or forward_mode.is_draft_extend_v2()
+        ):
+            return None
+        # Regular EXTEND / DRAFT_EXTEND only falls back to FlashInfer's paged
+        # row view when chunked prefix cache is disabled and a prefix exists, or
+        # under a captured prefill graph; uncached eager extend returns None.
+        return (
+            f"{type(self).__name__} cannot guarantee physical rows for all "
+            f"reachable {forward_mode.name} forwards (uncached eager extend "
+            "omits the cached address table). For draft extend, pass "
+            "--speculative-draft-attention-backend flashinfer or select "
+            "--speculative-attention-mode prefill with a supported prefill backend."
+        )
+
     def __init__(
         self,
         model_runner: ModelRunner,

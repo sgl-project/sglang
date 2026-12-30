@@ -143,7 +143,7 @@ def flip_random_source_byte_and_log(
             source_pick,
         )
         return
-    row, col, original_byte = flip_result
+    row, col, original_byte, new_byte = flip_result
     logger.info(
         "kv_canary perturb %s: group=%s source_idx=%d slot=%d row=%d col=%d "
         "original_byte=0x%02X new_byte=0x%02X",
@@ -154,7 +154,7 @@ def flip_random_source_byte_and_log(
         row,
         col,
         original_byte,
-        original_byte ^ 0xFF,
+        new_byte,
     )
 
 
@@ -164,13 +164,13 @@ def flip_first_byte_in_source(
     source: RealKvSource,
     slot_idx: int,
     slot_is_physical: bool = False,
-) -> Optional[tuple[int, int, int]]:
-    """XOR 0xFF on byte 0 of slot_idx's tile in source.tensor (column
+) -> Optional[tuple[int, int, int, int]]:
+    """Flip a low bit in byte 0 of slot_idx's tile in source.tensor (column
     `(physical_slot % page_size) * token_stride_bytes`, not row offset 0).
 
     Unless ``slot_is_physical``, slot_idx is a request-table id, resolved to the group's
     label row as the plan kernels resolve it before computing (row, col). Returns (row, col,
-    original_byte) for logging, or None if the slot is out-of-range / source is degenerate.
+    original_byte, new_byte) for logging, or None if the slot is out-of-range / source is degenerate.
     """
     if source.token_stride_bytes <= 0 or source.read_bytes_per_segment <= 0:
         return None
@@ -195,8 +195,12 @@ def flip_first_byte_in_source(
         return None
 
     original_byte = int(flat[row, col].item())
-    flat[row, col] = original_byte ^ 0xFF
-    return row, col, original_byte
+    # Keep finite KV values finite. Flipping the low mantissa bit of E4M3
+    # at either signed maximum (0x7e, 0xfe) would produce NaN.
+    mask = 2 if (original_byte & 0x7F) == 0x7E else 1
+    new_byte = original_byte ^ mask
+    flat[row, col] = new_byte
+    return row, col, original_byte, new_byte
 
 
 def advance_delivered_counts(
