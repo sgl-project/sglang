@@ -5517,6 +5517,11 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 bootstrap_host="127.0.0.1",
                 bootstrap_room=9,
                 output_ids=[5, 6],
+                cached_tokens=12,
+                already_computed=0,
+                cached_tokens_device=6,
+                cached_tokens_host=4,
+                cached_tokens_storage=2,
                 customized_info={"token_ids": [5, 6]},
                 return_logprob=False,
                 return_sampling_mask=True,
@@ -5536,6 +5541,11 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
 
             self.assertEqual(tail, dict(slot=2, seq_len=68, is_fake_transfer=False))
             self.assertEqual(req.output_ids, [5, 6])
+            self.assertEqual(req.cached_tokens, 12)
+            self.assertEqual(req.already_computed, 0)
+            self.assertEqual(req.cached_tokens_device, 6)
+            self.assertEqual(req.cached_tokens_host, 4)
+            self.assertEqual(req.cached_tokens_storage, 2)
             self.assertEqual(req.customized_info, {"token_ids": [5, 6]})
             self.assertEqual(
                 req.sampling_mask_rows.take().to_lists(support_logprobs=True),

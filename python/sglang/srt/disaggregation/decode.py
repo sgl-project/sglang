@@ -2864,17 +2864,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 sampling_mask_idx=sampling_mask_idx,
                 sampling_mask_logprobs=sampling_mask_logprobs,
             )
-        decode_req.req.cached_tokens = cached_tokens[0].item()
-        # The prefill node already reported its prefix-cache hit in
-        # cached_tokens[0]. Seed already_computed with it so that
-        # prepare_for_prebuilt's `cached_tokens += pre_len - already_computed`
-        # only adds decode-side reuse *beyond* what prefill counted, instead of
-        # double-counting the shared prompt prefix (which would make
-        # cached_tokens exceed prompt_tokens when decode radix cache is on).
-        decode_req.req.already_computed = decode_req.req.cached_tokens
-        decode_req.req.cached_tokens_device = cached_tokens[1].item()
-        decode_req.req.cached_tokens_host = cached_tokens[2].item()
-        decode_req.req.cached_tokens_storage = cached_tokens[3].item()
+            # A rebootstrap can hit the request's own output in the prefill
+            # cache. Only the first handoff measures reuse of the prompt.
+            req.cached_tokens = cached_tokens[0].item()
+            # prepare_for_prebuilt adds only reuse beyond the prefill hit.
+            req.already_computed = req.cached_tokens
+            req.cached_tokens_device = cached_tokens[1].item()
+            req.cached_tokens_host = cached_tokens[2].item()
+            req.cached_tokens_storage = cached_tokens[3].item()
         # Multimodal prompt token counts packed into cached_tokens slots 4-6
         # by the prefill node (see MetadataBuffers.set_buf).
         decode_req.req.mm_image_tokens = cached_tokens[4].item()
