@@ -260,7 +260,6 @@ class AscendOpsDispatcher(BaseDispatcher):
                 self._fused_buffer_capacity, self._fused_decode_capacity
             )
             self.fused_experts = DeepGemmMegaMoE(config, capacity)
-            self.mega_gate_output = self.fused_experts.route_slots
 
     def _update_fused_buffer_capacity(self) -> None:
         self._fused_buffer_capacity = max(

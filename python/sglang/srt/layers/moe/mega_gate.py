@@ -17,7 +17,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
-from sglang.srt.utils import get_device_sm
+from sglang.srt.utils import get_device_sm, is_npu
 
 _device_sm = get_device_sm()
 
@@ -109,6 +109,22 @@ def _captures_routed_experts(moe) -> bool:
 @functools.lru_cache
 def _ones(num_experts: int, device: torch.device) -> torch.Tensor:
     return torch.ones(num_experts, dtype=torch.int32, device=device)
+
+
+def _npu_route_slots(moe, rows, dispatch_info):
+    provider = moe.experts.dispatcher.fused_experts
+    if (
+        provider is None
+        or (
+            dispatch_info is not None
+            and dispatch_info.ep_dispatch_algorithm != "static"
+        )
+        or (not moe.is_hash and routing_simulation_enabled())
+        or _captures_routed_experts(moe)
+        or get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
+        return None
+    return provider.route_slots(moe.experts.is_draft, rows)
 
 
 def _physical_dispatch_maps(info) -> tuple[torch.Tensor, torch.Tensor]:
@@ -209,10 +225,15 @@ def run_mega_gate(
     routed_scaling_factor = float(moe.routed_scaling_factor)
     fused_in_topk = moe.routed_scaling_factor_fused_in_topk
     in_buffer = buf is not None and not _captures_routed_experts(moe)
+    out = None
+    if in_buffer:
+        out = (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
+    elif is_npu():
+        out = _npu_route_slots(moe, num_tokens, dispatch_info)
+
     to_physical_map = logical_count = None
-    if in_buffer and dispatch_info is not None:
-        # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
-        # under EPLB the gate must map logical ids in-kernel to stay on this path.
+    if out is not None and dispatch_info is not None:
+        # Both providers consume physical expert slots from their buffers.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
     weights, ids = bf16_mega_gate(
         hidden_states,
@@ -229,12 +250,13 @@ def run_mega_gate(
         hash_topk_ids=hash_ids,
         to_physical_map=to_physical_map,
         logical_count=logical_count,
-        out=(
-            (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
-            if in_buffer
-            else None
-        ),
+        out=out,
     )
+    if out is not None and not in_buffer:
+        # AscendOps still needs the views for dispatch. IDs are already physical.
+        return MegaGateRouting(
+            weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
+        )
     if not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]
         apply_routing_simulation(
