@@ -20,6 +20,7 @@ from typing import Dict, Optional, Tuple
 from transformers import PretrainedConfig, Qwen3Config
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
+from sglang.srt.configs.bailing_hybrid import BailingMoeV3VLConfig
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v41 import (
     DeepseekV41Config,
@@ -547,6 +548,9 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
+
+        if isinstance(config, BailingMoeV3VLConfig):
+            config.normalize_rope_after_override(model_override_args)
 
     # The head dims and factors are final only once the overrides are assigned.
     if isinstance(config, NexN3Config):

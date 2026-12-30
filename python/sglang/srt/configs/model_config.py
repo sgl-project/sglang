@@ -37,6 +37,7 @@ from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from sglang.srt.configs.ernie55 import ERNIE5_5_ARCHS
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.ling import LingSparseConfig, resolve_ling_sparse_config
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.configs.loop_plan import get_full_stack_loop_builder
 from sglang.srt.configs.nemotron_decision import (
@@ -1221,10 +1222,16 @@ class ModelConfig:
         # Key on the tower, not the attribute: several config classes default
         # vision_config to None, which presence alone would read as image-capable
         # (MuseGlimmerConfig's text-only layouts are one such case).
+        # Omni-style configs nest the tower under `thinker_config.vision_config`
+        # (Qwen2.5-Omni, Qwen3-Omni), so probe both levels; Qwen3-ASR's thinker
+        # carries no vision_config and stays image-incapable.
         # TODO: requires further polishing
-        self.is_image_understandable_model = (
-            self.is_multimodal
-            and getattr(self.hf_config, "vision_config", None) is not None
+        self.is_image_understandable_model = self.is_multimodal and (
+            getattr(self.hf_config, "vision_config", None) is not None
+            or getattr(
+                getattr(self.hf_config, "thinker_config", None), "vision_config", None
+            )
+            is not None
         )
         if self.is_multimodal and has_dsv41_vision:
             self.is_image_understandable_model = True
@@ -1505,6 +1512,10 @@ class ModelConfig:
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
+
+    @cached_property
+    def ling_sparse_config(self) -> Optional[LingSparseConfig]:
+        return resolve_ling_sparse_config(self.hf_config)
 
     @cached_property
     def bailing_has_linear_layers(self) -> bool:
