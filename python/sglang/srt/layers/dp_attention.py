@@ -18,6 +18,7 @@ from sglang.srt.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    is_symmetric_memory_enabled,
     use_symmetric_memory,
 )
 from sglang.srt.elastic_ep.topology import (
@@ -844,8 +845,15 @@ def _dp_gather_via_all_reduce(
         )
     else:
         reduced = tensor_model_parallel_all_reduce(global_tokens)
-        if take_reduced and fused and reduced is not global_tokens:
-            # An out-of-place all-reduce: hand its output on as it is.
+        if (
+            take_reduced
+            and fused
+            and reduced is not global_tokens
+            and not is_symmetric_memory_enabled()
+        ):
+            # An out-of-place all-reduce: hand its output on as it is. Not with
+            # symmetric memory, whose pool may hold global_tokens but never holds
+            # this output.
             return reduced
         global_tokens[:] = reduced
     return global_tokens

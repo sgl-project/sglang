@@ -160,21 +160,28 @@ class TestFusedDpRowMoves(CustomTestCase):
             dp_attention.memcpy_cpu(dst, src, 0, offset, size, offset_src)
 
         bf16, fp32 = torch.bfloat16, torch.float32
-        for hidden_dtype, residual_dtype, buffer_dtype, expected_moves in (
-            (bf16, bf16, bf16, 2),
-            (bf16, fp32, bf16, 0),
-            (fp32, fp32, bf16, 0),
-            (torch.double, torch.double, torch.double, 0),
+        for hidden_dtype, residual_dtype, buffer_dtype, symm_mem, expected_moves in (
+            (bf16, bf16, bf16, False, 2),
+            (bf16, bf16, bf16, True, 2),
+            (bf16, fp32, bf16, False, 0),
+            (fp32, fp32, bf16, False, 0),
+            (torch.double, torch.double, torch.double, False, 0),
         ):
             buf = torch.full((4, HIDDEN), PAD_VALUE, dtype=buffer_dtype)
             hidden = torch.full((3, HIDDEN), 2, dtype=hidden_dtype)
             residual = torch.full_like(hidden, 3, dtype=residual_dtype)
             with (
                 self.subTest(
-                    hidden=hidden_dtype, residual=residual_dtype, buf=buffer_dtype
+                    hidden=hidden_dtype,
+                    residual=residual_dtype,
+                    buf=buffer_dtype,
+                    symm_mem=symm_mem,
                 ),
                 dp_attention.envs.SGLANG_DP_FUSED_ROW_MOVES.override(True),
                 patch.object(dp_attention, "_is_cpu", False),
+                patch.object(
+                    dp_attention, "is_symmetric_memory_enabled", return_value=symm_mem
+                ),
                 patch.object(dp_attention, "get_parallel", return_value=parallel),
                 patch_communicator("get_parallel", lambda: parallel),
                 patch_communicator("get_global_dp_buffer", lambda group: buf),
@@ -201,7 +208,10 @@ class TestFusedDpRowMoves(CustomTestCase):
                 expected_back[2:] = 0
                 torch.testing.assert_close(back, expected_back)
                 self.assertEqual(moves.call_count, expected_moves)
-                if expected_moves:
+                if symm_mem:
+                    # Copied back: the buffer may be in the symmetric pool.
+                    torch.testing.assert_close(buf, expected)
+                elif expected_moves:
                     # The reduction result was consumed without a copy back.
                     torch.testing.assert_close(buf, expected - 1)
 

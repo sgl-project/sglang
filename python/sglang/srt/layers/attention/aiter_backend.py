@@ -3171,13 +3171,12 @@ class AiterAttnBackend(AttentionBackend):
         triton_mla_tables = triton_mla_seqused_k = None
         if forward_batch.forward_mode.is_decode_or_idle():
             if spec_info is None or forward_batch.forward_mode.is_idle():
-                kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
-                kv_indptr = kv_indptr[: bs + 1]
-
                 if self.asm_mla_skip_token_kv_indices:
                     # The asm decode reads the page table built below only.
-                    kv_indices = None
+                    kv_indptr = kv_indices = None
                 elif not self.decode_uses_page_table:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
                     kv_indices = self._get_kv_indices_scratch(
                         forward_batch.seq_lens_sum, forward_batch.seq_lens.device
                     )
@@ -3205,6 +3204,8 @@ class AiterAttnBackend(AttentionBackend):
                             bs,
                         )
                 else:
+                    kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
+                    kv_indptr = kv_indptr[: bs + 1]
                     max_q_len = 1
                     kv_indices = torch.zeros(
                         bs, batch_max_kv_len, dtype=torch.int32, device=self.device
