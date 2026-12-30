@@ -21,7 +21,7 @@ Standard CUDA graphs capture an entire forward pass as a single, opaque graph. T
 The simplest use case is debugging. The `--debug-cuda-graph` flag wraps the entire decode forward pass in a graph break, so every operation runs eagerly while still going through the full CUDA graph capture/replay code path. This lets you debug CUDA graph issues without changing model code. It requires the breakable backend for decode.
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Llama-3.1-8B-Instruct \
     --cuda-graph-backend-decode breakable \
     --debug-cuda-graph
@@ -88,7 +88,7 @@ def forward(self, x):
 Breakable CUDA graph is selected per phase. Prefill uses it by default on CUDA; to use it for decode (without debug mode), pass `--cuda-graph-backend-decode breakable`:
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model meta-llama/Llama-3.1-8B-Instruct \
     --cuda-graph-backend-decode breakable
 ```

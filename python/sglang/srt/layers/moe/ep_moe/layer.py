@@ -32,7 +32,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
@@ -106,6 +106,7 @@ class DeepEPMoE(FusedMoE):
             self.deprecate_flag = True
         elif deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and (
             isinstance(quant_config, Fp8Config)
+            or isinstance(self.quant_method, Fp8MoEMethod)
             or (
                 is_sail()
                 and backend is not None
@@ -125,16 +126,18 @@ class DeepEPMoE(FusedMoE):
             backend is not None
             and backend.is_flashinfer_cutedsl()
             and quant_config is not None
-            and quant_config.get_name()
-            in ("modelopt_fp4", "modelopt_mixed", "minimax_m3_nvfp4")
+            and (
+                quant_config.get_name()
+                in ("modelopt_fp4", "modelopt_mixed", "minimax_m3_nvfp4")
+                or isinstance(quant_config, Mxfp4Config)
+            )
         ):
             self.deprecate_flag = True
         elif (
             deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
             and backend is not None
             and backend.is_deep_gemm()
-            and quant_config is not None
-            and quant_config.get_name() == "mxfp4"
+            and isinstance(quant_config, Mxfp4Config)
         ):
             # MXFP4 experts (e.g. Kimi K3) on the DeepGEMM fp8_fp4 W4A8 path:
             # route through the modern FusedMoE runner (Mxfp4MoEMethod.apply).

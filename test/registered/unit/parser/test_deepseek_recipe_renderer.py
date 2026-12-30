@@ -326,6 +326,29 @@ class TestDeepSeekRecipe(CustomTestCase):
             delta = self._parser().finish(ids, {"type": "length"})
             self.assertEqual(delta.content, text)
 
+    def test_string_stop_preserves_preceding_split_character(self):
+        prefix, stop = "say 🧪", "END"
+        ids = self.tokenizer.encode(prefix + stop, add_special_tokens=False).ids
+        self.assertTrue(self.tokenizer.decode(ids[:-2]).endswith("\ufffd"))
+        for streaming in (False, True):
+            for keep_stop in (False, True):
+                with self.subTest(streaming=streaming, keep_stop=keep_stop):
+                    parser = DeepSeekRecipeOutputParser(
+                        self.deepseek_recipe,
+                        thinking_stage=None,
+                        parse_tool_calls=True,
+                        stop=[stop],
+                    )
+                    content = ""
+                    if streaming:
+                        content = "".join(parser.feed([i]).content for i in ids[:-1])
+                    content += parser.finish(
+                        ids[-1:] if streaming else ids,
+                        {"type": "stop", "matched": stop},
+                        keep_matched_stop=keep_stop,
+                    ).content
+                    self.assertEqual(content, prefix + (stop if keep_stop else ""))
+
 
 if __name__ == "__main__":
     unittest.main()

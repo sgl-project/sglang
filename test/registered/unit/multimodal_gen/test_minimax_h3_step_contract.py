@@ -43,8 +43,10 @@ from sglang.multimodal_gen.tools import (
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_cuda_ci(
+    est_time=15, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
+)
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @pytest.fixture(autouse=True)
@@ -148,14 +150,13 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     )
 
 
-def test_online_adaln_admission_capacity_boundary(admission):
+def test_online_adaln_admission_allows_steps_exceeding_slab_capacity(admission):
     server_args = SimpleNamespace(minimax_h3_adaln_online=True)
     with patch.dict(os.environ, {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "8"}):
-        for steps in (1, 8):
+        # Longer schedules chunk AdaLN plan preparation into <= max_plans windows.
+        for steps in (1, 8, 9):
             request = _request(steps)
             assert admission.forward(request, server_args) is request
-        with pytest.raises(ValueError, match="9 AdaLN plans.*slab holds 8"):
-            admission.forward(_request(9), server_args)
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -21,6 +22,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -31,6 +33,7 @@ NUM_ROWS = 4
 class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
+    session = None
 
     def __init__(
         self,
@@ -73,19 +76,24 @@ class _Adder(PrefillAdder):
         self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
+        self.remaining_mm_patches = None
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
+        self._chunked_hold = None
 
-    def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+    def add_chunked_req(
+        self, req, chunk_tokens, truncation_align_size=None, *, expandable=False
+    ):
         self._admit(req)
         return None
 
     def budget_state(self):
         return AddReqResult.CONTINUE
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
+        match.keep()
         self._admit(req)
-        return AddReqResult.CONTINUE
+        return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
 
 class _BatchBuilt(Exception):
@@ -95,6 +103,7 @@ class _BatchBuilt(Exception):
 class TestHeldRowAdmission(CustomTestCase):
     def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
         s = Scheduler.__new__(Scheduler)
+        s.device = "cpu"
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
@@ -109,22 +118,21 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.next_chunk_tokens.return_value = 8192
+        s.schedule_planner.plan_chunked_req.return_value = (8192, None)
+        s.schedule_planner.needs_consensus_clock = False
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.get_prefill_adder_class = lambda: adder_class
+        s._create_prefill_adder = lambda **kwargs: adder_class()
         s.page_size = 1
-        s.tree_cache = SimpleNamespace(
-            buffer_pipeline=None, storage_prefetch_retries=None
-        )
+        s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
-        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+        s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False
         s.priority_scheduling_preemption_threshold = 0

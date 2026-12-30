@@ -48,8 +48,19 @@ from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     names_gguf_checkpoint,
     read_gguf_tensor_meta,
 )
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    build_nvfp4_config_from_safetensors_list,
+    get_metadata_from_safetensors_file,
+    get_quant_config,
+    get_quant_config_from_safetensors_metadata,
+)
 from sglang.multimodal_gen.runtime.loader.utils import _list_safetensors_files
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    materialize_weight_set,
+    materialize_weight_set_config,
+    resolve_safetensors_weight_set,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     SNAPSHOT_OFFLOAD,
     ComponentResidencyError,
@@ -58,17 +69,6 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    build_nvfp4_config_from_safetensors_list,
-    get_metadata_from_safetensors_file,
-    get_quant_config,
-    get_quant_config_from_safetensors_metadata,
-)
-from sglang.multimodal_gen.runtime.weights.source import (
-    materialize_weight_set,
-    materialize_weight_set_config,
-    resolve_safetensors_weight_set,
-)
 from sglang.srt.hf_transformers import (
     check_gguf_file,
     resolve_hf_gguf_reference,
@@ -889,6 +889,32 @@ def _needs_device_weight_postprocess(
     )
 
 
+def is_streamable_online_quant_config(
+    quant_config: object | None, *, cpu_offload: bool = False
+) -> bool:
+    if not isinstance(quant_config, QuantizationConfig):
+        return False
+    sub_configs = quant_sub_configs(quant_config)
+    return bool(sub_configs) and all(
+        config.quantize_weights_on_load
+        and (not cpu_offload or config.supports_streaming_cpu_offload)
+        for config in sub_configs
+    )
+
+
+def checkpoint_has_fp8_weights(paths: list[str]) -> bool:
+    """Inspect headers before consuming any weights or running quantization hooks."""
+    for path in paths:
+        with safe_open(path, framework="pt", device="cpu") as checkpoint:
+            if any(
+                key.endswith(".weight")
+                and checkpoint.get_slice(key).get_dtype().startswith("F8_")
+                for key in checkpoint.keys()
+            ):
+                return True
+    return False
+
+
 def _config_needs_device_weight_postprocess(quant_config: QuantizationConfig) -> bool:
     quant_name = _get_quant_config_name(quant_config)
     if quant_name in (
@@ -1067,7 +1093,7 @@ def _resolve_weight_override_quantization(
                 len(description_config.fp8_layers),
             )
     if description_config is None and detected_quantized_tensors:
-        from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+        from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
             build_comfy_legacy_fp8_config,
         )
 

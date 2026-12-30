@@ -26,7 +26,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.mem_cache import kv_cache_configurator as kcc
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -43,11 +43,13 @@ def profile(
     mm_reservation,
     draft_ring,
     dfly_buffer=0.0,
+    indexpool_ring=0.0,
 ):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
     configurator.gpu_id = 0
     configurator.mambaish_config = None
+    configurator.post_capture_kv_active = False
     configurator.model_config = SimpleNamespace(is_multimodal=True)
     schedule = SimpleNamespace(
         mem_fraction_static=mem_fraction_static, prefill_max_requests=None
@@ -72,13 +74,13 @@ def profile(
         patch.object(kcc, "mm_runtime_reservation_gb", return_value=mm_reservation),
         patch.object(
             kcc.KVCacheConfigurator,
-            "_dflash_draft_kv_ring_bytes",
-            new=lambda self: int(draft_ring * (1 << 30)),
+            "_draft_fixed_kv_overhead_bytes",
+            new=lambda self: int((draft_ring + dfly_buffer) * (1 << 30)),
         ),
         patch.object(
             kcc.KVCacheConfigurator,
-            "_hyv4_dfly_buffer_bytes",
-            new=lambda self: int(dfly_buffer * (1 << 30)),
+            "_hy4_flash_indexpool_ring_bytes",
+            new=lambda self: int(indexpool_ring * (1 << 30)),
         ),
     ):
         return configurator._profile_available_bytes(pre)
@@ -114,6 +116,16 @@ class TestBudgetHint(CustomTestCase):
             mm_reservation=0.0,
             draft_ring=0.0,
             dfly_buffer=0.5,
+        )
+
+    def test_hy4_flash_indexpool_ring(self):
+        self.assert_hint_is_the_minimum(
+            0.10,
+            available=40.0,
+            pre=45.0,
+            mm_reservation=0.0,
+            draft_ring=0.0,
+            indexpool_ring=0.5,
         )
 
 

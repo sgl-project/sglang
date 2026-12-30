@@ -45,7 +45,7 @@ from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ResidencyState,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
 )
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
@@ -571,7 +571,7 @@ def test_reference_mode_cache_keys_pixels_and_vae_settings(monkeypatch):
 def test_encoder_component_offload_preserves_loaded_dtypes(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.managers.memory_managers."
-        "component_residency_strategies.get_local_torch_device",
+        "residency.strategies.get_local_torch_device",
         lambda: torch.device("cuda", torch.cuda.current_device()),
     )
     encoder = torch.nn.Module()
