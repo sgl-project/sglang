@@ -13,18 +13,24 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     GenerateReqInput,
     SessionParams,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
@@ -32,7 +38,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 VOCAB = 128
 
@@ -65,12 +71,13 @@ def _scheduler(sessions, queued):
     scheduler = Scheduler.__new__(_TaggedScheduler)
     scheduler.session_controller = sessions
     scheduler.enable_session_radix_cache = False
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.model_config = SimpleNamespace(
         hf_eos_token_id=None, vocab_size=VOCAB, token_id_vocab_size=VOCAB
     )
     scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-    scheduler.kv_events_publisher = SimpleNamespace(enable_kv_cache_events=False)
+    scheduler.kv_events_publisher = SimpleNamespace(
+        enable_kv_cache_events=False, storage_publishes_kv_events=False
+    )
     scheduler.tokenizer = None
     scheduler.dllm_config = None
     scheduler._maybe_namespace_elastic_radix_cache = lambda req: None
@@ -101,6 +108,7 @@ def _recv(rid, session_params=None):
 class TestRequestClassOverridePoints(CustomTestCase):
     def test_scheduler_builds_every_generation_request_through_the_factory(self):
         """Plain, session, and unknown-session paths all yield the subclass."""
+        enter_scope(self, published_topology())
         live = Session(capacity_of_str_len=0, session_id="live", streaming=True)
         paths = {
             "plain": (None, {}),
@@ -119,6 +127,30 @@ class TestRequestClassOverridePoints(CustomTestCase):
                 self.assertIsInstance(req, _TaggedReq)
                 self.assertEqual(req.source_rid, recv.rid)
                 self.assertEqual(req.rid, recv.rid)
+        dllm_cfg = DllmConfig(
+            algorithm="NemotronFastDiffuser",
+            algorithm_config={},
+            block_size=4,
+            mask_id=3,
+            max_running_requests=1,
+            first_done_first_out_mode=True,
+            requires_separate_context_encoding=True,
+        )
+        for dllm_config in (None, dllm_cfg):
+            with self.subTest(path="session", dllm_config=dllm_config is not None):
+                queued = []
+                scheduler = _scheduler({"live": Session(0, session_id="live")}, queued)
+                scheduler.dllm_config = dllm_config
+                recv = _recv("rid-session-dllm", SessionParams(id="live"))
+                with get_parallel().override(tp_rank=0):
+                    scheduler.handle_generate_request(recv, mm_input_error="stop")
+                (req,) = queued
+                self.assertIsInstance(req, _TaggedReq)
+                self.assertIs(req.dllm_config, dllm_config)
+                self.assertEqual(
+                    req.dllm_phase,
+                    DllmReqPhase.INCOMING_PREFILL if dllm_config else None,
+                )
 
     def test_tokenizer_manager_emits_the_subclass_wire_types(self):
         """Single and batched dispatch hand the subclass types to the scheduler."""

@@ -44,6 +44,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.idefics2 import Idefics2VisionTransformer
 from sglang.srt.models.minicpmv import MiniCPMBaseModel
@@ -1678,8 +1679,6 @@ class MiniCPMO(MiniCPMBaseModel):
             audio_embeddings = self.get_audio_embedding_streaming(items)
         else:
             audio_embeddings = self.get_audio_embedding(items, chunk_length)
-        bs = len(audio_embeddings)
-        # batch size
         audio_embs = torch.cat(flatten_nested_list(audio_embeddings), dim=0)
 
         return audio_embs
@@ -1702,14 +1701,7 @@ class MiniCPMO(MiniCPMBaseModel):
         return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:

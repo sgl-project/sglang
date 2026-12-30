@@ -26,6 +26,7 @@ from sglang.srt.multimodal.encoder_preprocessing import (
     EncoderPreprocessOutput,
     invoke_encoder_preprocessor,
 )
+from sglang.srt.multimodal.media_budget import decoding_admitted_media
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
@@ -143,7 +144,7 @@ class EncoderPreprocessor:
             use_image_processor_gpu and get_mm().image_processor_backend != "pil"
         )
 
-        self._load_mm_processor(server_args)
+        self._load_mm_processor()
         self._supported_modalities = frozenset(
             modality
             for modality, processor in (
@@ -168,7 +169,7 @@ class EncoderPreprocessor:
     # HF Processor Loading
     # ------------------------------------------------------------------
 
-    def _load_mm_processor(self, server_args: ServerArgs):
+    def _load_mm_processor(self):
         from transformers import AutoImageProcessor, AutoVideoProcessor
 
         image_processor_backend = get_mm().image_processor_backend
@@ -333,7 +334,16 @@ class EncoderPreprocessor:
                     if self.use_image_processor_gpu
                     else False
                 )
-                img, _ = load_image(data, gpu_image_decode)
+                with decoding_admitted_media(
+                    data if content_hash is not None else None
+                ):
+                    img, _ = load_image(
+                        data,
+                        gpu_image_decode,
+                        apply_exif_orientation=(
+                            self.encoder_media_processor_config.apply_exif_orientation
+                        ),
+                    )
                 if (
                     discard_alpha_channel
                     and not isinstance(img, torch.Tensor)
@@ -544,12 +554,11 @@ class EncoderPreprocessor:
         try:
             video_processor_kwargs = {}
             if "qwen" in self.model_type:
-                video_processed = [
-                    await preprocess_video(
-                        video, video_config=self.vision_config.get("video", {})
-                    )
-                    for video in video_items
-                ]
+                video_processed = await preprocess_video(
+                    video_items,
+                    self.io_executor,
+                    video_config=self.vision_config.get("video", {}),
+                )
                 videos, video_metadata = map(list, zip(*video_processed))
                 video_processor_kwargs["do_sample_frames"] = False
                 if video_metadata:
@@ -707,7 +716,7 @@ class EncoderPreprocessor:
         if not (self.image_processor or model_preprocessor):
             raise ValueError("No image processor available")
         images = await self._flatten_and_load_images(mm_items)
-        if self.model_type in ["kimi_k25", "kimi_k3", "kimi_vl"]:
+        if self.model_type in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl"):
             images = self._normalize_kimi_encoder_images(images)
         original_image_sizes = [_get_original_image_size(item) for item in images]
         if model_preprocessor:
@@ -744,7 +753,7 @@ class EncoderPreprocessor:
             self.preproc_executor,
             functools.partial(self.image_processor, images=images, **image_config),
         )
-        if self.model_type == "kimi_k3":
+        if self.model_type in ("kimi_k3", "kimi_k31"):
             processor_input["original_image_sizes"] = original_image_sizes
         return processor_input
 
@@ -897,7 +906,7 @@ class EncoderPreprocessor:
         if modality == Modality.IMAGE:
             # Kimi K2.5/K3 emit grid_thws, while Kimi-VL emits image_grid_hws.
             # Other model types keep the generic attr order above.
-            if model_type in ("kimi_k25", "kimi_k3"):
+            if model_type in ("kimi_k25", "kimi_k3", "kimi_k31"):
                 attrs = ("grid_thws", "image_grid_thw", "image_grid_hws")
             elif model_type == "kimi_vl":
                 attrs = ("image_grid_hws", "image_grid_thw", "grid_thws")
@@ -967,7 +976,7 @@ class EncoderPreprocessor:
             return self._get_feat_extract_output_lengths(input_length)
         else:
             if (
-                self.model_type in ["kimi_k25", "kimi_k3", "kimi_vl"]
+                self.model_type in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl")
                 and modality == Modality.IMAGE
             ):
                 return self._kimi_tokens_from_patch_grid(grid)
@@ -1071,7 +1080,7 @@ class EncoderPreprocessor:
         a leaf shaped {"type": "image", "image": [pil1, pil2, ...]} into N grids.
         """
         if (
-            self.model_type not in ("kimi_k25", "kimi_k3", "kimi_vl")
+            self.model_type not in ("kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl")
             or modality != Modality.IMAGE
         ):
             return [1] * len(leaves)
