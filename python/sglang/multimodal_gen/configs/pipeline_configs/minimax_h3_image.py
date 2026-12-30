@@ -14,6 +14,8 @@ from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    DEFAULT_ONLINE_ADALN_SLAB_GB,
+    DEFAULT_ONLINE_ADALN_WEIGHT_GB,
     MiniMaxH3PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
@@ -62,7 +64,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
     # The image decoder runs with BF16 weights under BF16 autocast.
     vae_decode_precision: str = "bf16"
     vae_sp: bool = False
-    supports_auto_residency: bool = False
+    supports_auto_residency: bool = True
     output_audio_sample_rate: int | None = None
     output_audio_channels: int | None = None
     output_av_drift_tolerance_s: float | None = None
@@ -91,6 +93,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         # nothing for CFG parallelism, so with no other
         # parallel flag `--num-gpus N` runs Ulysses N over the packed sequence.
         return ModelDeploymentConfig(
+            dit_layerwise_fallback_on_overflow=True,
             auto_auxiliary_layerwise_offload=False,
             # H200 keeps headroom even with AdaLN weights resident. GB10 uses
             # online AdaLN to fit native 4K in its shared pool; validation below
@@ -323,33 +326,51 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
             server_args.component_attention_backends["transformer"] = backend
             server_args._requested_component_attention_backends["transformer"] = backend
 
+    def _matches_auto_online_adaln_devices(self, server_args) -> bool:
+        if (
+            server_args.performance_mode not in ("auto", "speed")
+            or server_args.transformer_weights_path is not None
+            or server_args.component_paths.get("transformer")
+            or server_args.component_weights_paths.get("transformer")
+            or envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32
+            or not current_platform.is_cuda()
+        ):
+            return False
+        gpu_ids = server_args.gpu_ids or range(
+            server_args.base_gpu_id, server_args.base_gpu_id + server_args.num_gpus
+        )
+        device_names = [torch.cuda.get_device_name(i) for i in gpu_ids]
+        return any(
+            all(name.startswith(family) for name in device_names)
+            for family in (
+                "NVIDIA B300",
+                "NVIDIA H200",
+                "NVIDIA GB10",
+                "NVIDIA RTX PRO 6000 Blackwell",
+            )
+        )
+
+    def auto_resident_weight_savings_gb(self, server_args) -> float:
+        enabled = server_args.minimax_h3_adaln_online is True or (
+            server_args.minimax_h3_adaln_online is None
+            and self._matches_auto_online_adaln_devices(server_args)
+        )
+        if not enabled:
+            return 0.0
+        tp_size = server_args.tp_size or 1
+        return max(
+            0.0, DEFAULT_ONLINE_ADALN_WEIGHT_GB / tp_size - DEFAULT_ONLINE_ADALN_SLAB_GB
+        )
+
     def _configure_online_adaln(self, server_args) -> None:
         # Measured H200/B300, GB10 and RTX PRO 6000 Blackwell recipes avoid keeping
         # 24.2 GiB of constant AdaLN projections resident. Explicit choices and
         # custom weights win.
         if (
             server_args.minimax_h3_adaln_online is None
-            and server_args.performance_mode == "auto"
-            and server_args.transformer_weights_path is None
-            and not server_args.component_paths.get("transformer")
-            and not server_args.component_weights_paths.get("transformer")
-            and not envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32
-            and current_platform.is_cuda()
+            and self._matches_auto_online_adaln_devices(server_args)
         ):
-            gpu_ids = server_args.gpu_ids or range(
-                server_args.base_gpu_id, server_args.base_gpu_id + server_args.num_gpus
-            )
-            device_names = [torch.cuda.get_device_name(i) for i in gpu_ids]
-            if any(
-                all(name.startswith(family) for name in device_names)
-                for family in (
-                    "NVIDIA B300",
-                    "NVIDIA H200",
-                    "NVIDIA GB10",
-                    "NVIDIA RTX PRO 6000 Blackwell",
-                )
-            ):
-                server_args.minimax_h3_adaln_online = True
+            server_args.minimax_h3_adaln_online = True
         if server_args.minimax_h3_adaln_online is None:
             server_args.minimax_h3_adaln_online = False
         if not server_args.minimax_h3_adaln_online:

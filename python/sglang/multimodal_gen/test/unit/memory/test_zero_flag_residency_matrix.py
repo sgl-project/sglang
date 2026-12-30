@@ -5,16 +5,15 @@ Guards two contracts across single-card, multi-GPU, and datacenter GPU tiers
 without passing any explicit offload or residency CLI flags:
 
 1. ``ServerArgsAutoTuner`` (via ``ServerArgs.from_dict``) keeps sharded and
-   high-VRAM DiTs resident in ``speed`` / high-VRAM ``auto`` modes, uses
-   ``snapshot-offload`` for tight dual-expert deployments, and preserves online
-   AdaLN when eligible.
+   high-VRAM DiTs resident, keeps small VAEs resident while offloading large
+   VAEs, preserves activation headroom in ``speed`` mode, scales dual-expert
+   runtime headroom with parallelism, falls back to layerwise offload instead
+   of OOM/crashing on tight cards, and preserves online AdaLN when eligible.
 2. ``plan_auto_residency`` + ``estimate_candidate_latency_savings_ns`` +
    ``HostPinBudget`` promote components whose measured weights and activations
-   fit inside ``budget - reserve``, respect node-wide ``HostPin`` capacity, and
-   demote over-placed components when recovering from a warmup OOM.
-
-Known ``origin/main`` gaps discovered by the hardware x model audit are tracked
-separately with ``xfail(strict=True)`` so each flips to XPASS when fixed.
+   fit inside ``budget - reserve`` without saturating at the request latency
+   cap, respect node-wide ``HostPin`` capacity, and demote over-placed
+   components when recovering from a warmup OOM.
 """
 
 from __future__ import annotations
@@ -42,12 +41,18 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
     QwenImage21PipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+    ViduS3PipelineConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan2_2_T2V_A14B_Config,
     Wan2_2_TI2V_5B_Config,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.zimage import (
     ZImagePipelineConfig,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.registry import (
+    has_realtime_model_adapter,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
@@ -73,6 +78,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload i
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+    auto_residency_args_skip_reason,
+)
 
 
 class _DeviceCap(msgspec.Struct, frozen=True):
@@ -303,6 +311,40 @@ MODEL_LTX2 = _ModelProfile(
     denoise_act_gib=7.5,
     decode_act_gib=4.0,
     cuda_overhead_gib=2.2,
+)
+MODEL_H3_LARGE_FP32_VAE = _ModelProfile(
+    model_path="MiniMaxAI/MiniMax-H3",
+    config_cls=MiniMaxH3PipelineConfig,
+    components=(
+        _CompProfile("transformer", 61.73, 2, 50, 2.2, 2, is_dit=True),
+        _CompProfile("text_encoder", 48.0, 2, 50, 1.8, 1, is_encoder=True),
+        _CompProfile("video_vae", 9.8, 4, 8, 0.8, 1, is_vae=True),
+    ),
+    num_steps=50,
+    stage_ms=(("encode", 800.0), ("denoise", 45_000.0), ("decode", 4_000.0)),
+    encode_act_gib=3.5,
+    denoise_act_gib=10.5,
+    decode_act_gib=5.0,
+    cuda_overhead_gib=2.2,
+    model_variant="fl2va",
+)
+MODEL_VIDU_S3_MINI = _ModelProfile(
+    model_path="GensPI/Vidu-S3",
+    config_cls=ViduS3PipelineConfig,
+    components=(
+        _CompProfile("transformer", 15.6, 1, 32, 0.6, 1, is_dit=True),
+        _CompProfile("transformer_2", 15.6, 1, 32, 0.6, 1, is_dit=True),
+        _CompProfile("text_encoder", 17.2, 2, 42, 1.71, 1, is_encoder=True),
+        _CompProfile("vae", 0.5, 2, 6, 0.1, 1, is_vae=True),
+    ),
+    num_steps=20,
+    stage_ms=(("encode", 400.0), ("denoise", 4_500.0), ("decode", 1_000.0)),
+    encode_act_gib=2.0,
+    denoise_act_gib=8.5,
+    decode_act_gib=3.0,
+    cuda_overhead_gib=1.9,
+    dual_expert=True,
+    model_variant="editing-mini",
 )
 
 
@@ -912,17 +954,17 @@ def test_calibrated_planner_promotes_within_vram_and_hostpin_limits(
     assert node_pinned <= node_pin_cap
 
 
-def test_calibrated_planner_promotes_partial_dit_layers_and_resident_vae_on_5090_ltx2():
-    """When a 38 GiB DiT cannot fit whole on 32 GiB, planner keeps partial layers + resident VAE."""
+def test_calibrated_planner_promotes_partial_dit_layers_on_5090_ltx2():
+    """On 32 GiB, static auto keeps the 2 GiB VAE resident and planner maximizes DiT layers."""
     _args, init_modes = _derive_zero_flag_server_args(
         MODEL_LTX2, HW_5090_1_256H, performance_mode="auto"
     )
+    assert init_modes["vae"] == RESIDENT
     modes, layers, peak_gib, node_pinned, node_pin_cap = _run_calibrated_planner(
         MODEL_LTX2, HW_5090_1_256H, init_modes
     )
     assert modes["transformer"] == LAYERWISE_OFFLOAD
-    assert 12 <= layers["transformer"] <= 20
-    assert modes["vae"] == RESIDENT
+    assert 18 <= layers["transformer"] <= 24
     assert modes["text_encoder"] == LAYERWISE_OFFLOAD
     assert peak_gib <= HW_5090_1_256H.avail_vram_gib - 3.0
     assert node_pinned <= node_pin_cap
@@ -956,17 +998,10 @@ def test_calibrated_planner_recovers_from_warmup_oom_by_demoting_encoder():
 
 
 # ============================================================================
-# 2. Known origin/main Gaps (strict xfail — graduate to hard guards when fixed)
+# 2. Zero-Flag Residency Derivation & Planner Regression Guards
 # ============================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "RC-2 (auto_tune.py:1043,1133): 'auto' in dit_layerwise_offload_modes "
-        "ignores tp_size fit and auto sets encoder_ranks=1"
-    ),
-)
 @pytest.mark.parametrize(
     "model, hw, tp, ulysses, cfg",
     [
@@ -984,11 +1019,11 @@ def test_calibrated_planner_recovers_from_warmup_oom_by_demoting_encoder():
         "8x5090-wan22-tp4-cfg2",
     ],
 )
-def test_gap_auto_sharded_multi_gpu_keeps_fitting_dit_out_of_layerwise(
+def test_auto_sharded_multi_gpu_keeps_fitting_dit_out_of_layerwise(
     model, hw, tp, ulysses, cfg
 ):
-    """Sharded multi-GPU auto launches should not force a fitting DiT into layerwise."""
-    _args, modes = _derive_zero_flag_server_args(
+    """Sharded multi-GPU auto launches keep a fitting DiT out of layerwise offload."""
+    args, modes = _derive_zero_flag_server_args(
         model,
         hw,
         performance_mode="auto",
@@ -997,39 +1032,36 @@ def test_gap_auto_sharded_multi_gpu_keeps_fitting_dit_out_of_layerwise(
         cfg_parallel_degree=cfg,
     )
     assert modes["transformer"] != LAYERWISE_OFFLOAD
+    if model is MODEL_H3:
+        assert args.minimax_h3_adaln_online is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "RC-6 (auto_tune.py:972, wan.py:182, ltx_2.py:217): default layerwise "
-        "group pushes tiny <=2 GiB VAEs into layerwise-offload"
-    ),
-)
 @pytest.mark.parametrize(
-    "model, hw",
+    "model, hw, expected_vae_mode",
     [
-        (MODEL_H3, HW_4090_1),
-        (MODEL_WAN22_5B, HW_5090_1),
-        (MODEL_LTX2, HW_H100_1),
+        (MODEL_H3, HW_4090_1, RESIDENT),
+        (MODEL_WAN22_5B, HW_5090_1, RESIDENT),
+        (MODEL_LTX2, HW_H100_1, RESIDENT),
+        (MODEL_H3_LARGE_FP32_VAE, HW_4090_1, LAYERWISE_OFFLOAD),
+        (MODEL_H3_LARGE_FP32_VAE, HW_5090_1, LAYERWISE_OFFLOAD),
+        (MODEL_H3_LARGE_FP32_VAE, HW_H100_1, RESIDENT),
     ],
-    ids=["4090-h3-vae", "5090-wan22-5b-vae", "1xh100-ltx2-vae"],
+    ids=[
+        "4090-h3-small-vae",
+        "5090-wan22-5b-vae",
+        "1xh100-ltx2-vae",
+        "4090-h3-9.8g-fp32-vae",
+        "5090-h3-9.8g-fp32-vae",
+        "1xh100-h3-9.8g-fp32-vae",
+    ],
 )
-def test_gap_auto_never_puts_tiny_vae_in_layerwise_offload(model, hw):
-    """Tiny <=2 GiB VAEs should remain resident instead of entering layerwise offload."""
+def test_auto_vae_residency_follows_sized_vram_share(model, hw, expected_vae_mode):
+    """Small VAEs stay resident while large fp32 VAEs still stream on tight cards."""
     _args, modes = _derive_zero_flag_server_args(model, hw, performance_mode="auto")
     vae_name = next(c.name for c in model.components if c.is_vae)
-    assert modes[vae_name] == RESIDENT
+    assert modes[vae_name] == expected_vae_mode
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "RC-1 (workload.py:575 + planner.py:780): complete-state latency cap "
-        "clips partial layerwise and resident to equal request_duration_ns, and "
-        "preference_cost tie-break prefers staying in layerwise"
-    ),
-)
 @pytest.mark.parametrize(
     "hw, tp, ulysses",
     [
@@ -1039,10 +1071,10 @@ def test_gap_auto_never_puts_tiny_vae_in_layerwise_offload(model, hw):
     ],
     ids=["2xh100-h3-tp2", "4xh100-h3-tp2-u2", "4xpro6000-h3-tp2-u2"],
 )
-def test_gap_planner_promotes_layerwise_dit_to_resident_when_it_fits_with_headroom(
+def test_planner_promotes_layerwise_dit_to_resident_when_it_fits_with_headroom(
     hw, tp, ulysses
 ):
-    """Planner must promote a layerwise DiT to RESIDENT whenever full DiT fits inside budget."""
+    """Planner promotes a layerwise DiT to RESIDENT whenever full DiT fits inside budget."""
     init_modes = {
         "transformer": LAYERWISE_OFFLOAD,
         "text_encoder": LAYERWISE_OFFLOAD,
@@ -1054,30 +1086,23 @@ def test_gap_planner_promotes_layerwise_dit_to_resident_when_it_fits_with_headro
     assert modes["transformer"] == RESIDENT
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "RC-4 (minimax_h3_image.py:92 + auto_tune.py:1314): MiniMax-H3-Image "
-        "leaves dit_layerwise_offload_modes=() so 24 GiB cards pick component-offload"
-    ),
-)
-def test_gap_minimax_h3_image_on_24g_card_streams_dit_layerwise():
-    """A 61.7 GiB DiT on a 24 GiB GPU must select layerwise offload, not component offload."""
-    _args, modes = _derive_zero_flag_server_args(
+def test_minimax_h3_image_on_24g_card_streams_overflowing_dit_and_encoder_layerwise():
+    """A 61.7 GiB DiT and 48 GiB encoder on a 24 GiB GPU stream layerwise instead of OOMing."""
+    args, modes = _derive_zero_flag_server_args(
         MODEL_H3_IMAGE, HW_4090_1, performance_mode="auto"
     )
     assert modes["transformer"] == LAYERWISE_OFFLOAD
+    assert modes["text_encoder"] == LAYERWISE_OFFLOAD
+    assert modes["video_vae"] == RESIDENT
+    assert args.pipeline_config.supports_auto_residency is True
+    with patch.object(current_platform, "is_cuda", return_value=True):
+        assert (
+            auto_residency_args_skip_reason(args) == "residency planner not available"
+        )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "RC-4 (minimax_h3_image.py:356): auto online AdaLN is gated to "
-        "performance_mode=='auto', raising ValueError in speed mode on GB10"
-    ),
-)
-def test_gap_minimax_h3_image_speed_mode_on_gb10_enables_online_adaln():
-    """GB10 speed mode for MiniMax-H3-Image should auto-enable online AdaLN instead of crashing."""
+def test_minimax_h3_image_speed_mode_on_gb10_enables_online_adaln():
+    """GB10 speed mode for MiniMax-H3-Image auto-enables online AdaLN instead of crashing."""
     args, modes = _derive_zero_flag_server_args(
         MODEL_H3_IMAGE, HW_GB10_1, performance_mode="speed"
     )
@@ -1085,38 +1110,93 @@ def test_gap_minimax_h3_image_speed_mode_on_gb10_enables_online_adaln():
     assert modes["transformer"] == RESIDENT
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "RC-7/RC-8 (auto_tune.py:66,1182,1260): speed checks 1.0x weights with "
-        "zero activation headroom and uses unsharded 24 GiB dual-expert headroom"
-    ),
-)
+def test_vidu_s3_24g_falls_back_to_layerwise_and_editing_is_not_realtime():
+    """Vidu-S3 editing-mini streams DiTs below 28 GiB and stays eligible for offline warmup."""
+    args, modes = _derive_zero_flag_server_args(
+        MODEL_VIDU_S3_MINI, HW_4090_1, performance_mode="auto"
+    )
+    assert modes["transformer"] == LAYERWISE_OFFLOAD
+    assert modes["transformer_2"] == LAYERWISE_OFFLOAD
+    assert modes["vae"] == RESIDENT
+    assert modes["text_encoder"] != LAYERWISE_OFFLOAD
+    assert not has_realtime_model_adapter(args)
+    with patch.object(current_platform, "is_cuda", return_value=True):
+        assert (
+            auto_residency_args_skip_reason(args) == "residency planner not available"
+        )
+
+    avatar_model = msgspec.structs.replace(
+        MODEL_VIDU_S3_MINI, model_variant="avatar-mini"
+    )
+    avatar_args, _avatar_modes = _derive_zero_flag_server_args(
+        avatar_model, HW_5090_1, performance_mode="auto"
+    )
+    assert has_realtime_model_adapter(avatar_args)
+    with patch.object(current_platform, "is_cuda", return_value=True):
+        assert (
+            auto_residency_args_skip_reason(avatar_args)
+            == "realtime serving has no representative synthetic warmup"
+        )
+
+
 @pytest.mark.parametrize(
-    "model, hw, tp, cfg, forbidden_all_resident",
+    "model, hw, tp, ulysses, cfg, forbidden_all_resident",
     [
-        (MODEL_QWEN_IMAGE_21, HW_5090_1, 1, 1, True),
-        (MODEL_QWEN_IMAGE, HW_5090_2, 2, 1, True),
-        (MODEL_WAN22_A14B, HW_4090_8, 4, 2, False),
+        (MODEL_ZIMAGE_TURBO, HW_4090_1, 1, 1, 1, True),
+        (MODEL_WAN22_5B, HW_5090_1, 1, 1, 1, True),
+        (MODEL_QWEN_IMAGE_21, HW_5090_1, 1, 1, 1, True),
+        (MODEL_QWEN_IMAGE, HW_5090_2, 2, 1, 1, True),
+        (MODEL_H3, HW_PRO6000_4, 1, 4, 1, True),
+        (MODEL_WAN22_A14B, HW_4090_8, 4, 1, 2, False),
     ],
     ids=[
+        "4090-zimage-speed-oom",
+        "5090-wan22-5b-speed-oom",
         "5090-qwen21-speed-oom",
         "2x5090-tp2-qwen-image-speed-oom",
+        "4xpro6000-u4-h3-no-p2p-speed-oom",
         "8x4090-tp4cfg2-wan22-speed-oom",
     ],
 )
-def test_gap_speed_mode_does_not_overplace_beyond_activation_headroom(
-    model, hw, tp, cfg, forbidden_all_resident
+def test_speed_mode_does_not_overplace_beyond_activation_headroom(
+    model, hw, tp, ulysses, cfg, forbidden_all_resident
 ):
-    """Speed mode must not leave weights resident with insufficient VRAM for activations."""
+    """Speed mode leaves activation headroom and uses sharded dual-expert snapshot offload."""
     _args, modes = _derive_zero_flag_server_args(
         model,
         hw,
         performance_mode="speed",
         tp_size=tp,
+        ulysses_degree=ulysses,
         cfg_parallel_degree=cfg,
     )
     if forbidden_all_resident:
         assert not all(modes[c.name] == RESIDENT for c in model.components)
     else:
-        assert modes["transformer"] != RESIDENT
+        assert modes["transformer"] == SNAPSHOT_OFFLOAD
+        assert modes["transformer_2"] == SNAPSHOT_OFFLOAD
+        assert modes["text_encoder"] == SNAPSHOT_OFFLOAD
+
+
+@pytest.mark.parametrize(
+    "hw, tp, ulysses, cfg",
+    [
+        (HW_4090_8, 8, 1, 1),
+        (HW_H100_8, 1, 4, 2),
+    ],
+    ids=["8x4090-tp8-wan22", "8xh100-cfg2u4-wan22"],
+)
+def test_speed_mode_sharded_dual_expert_headroom_keeps_fitting_components_resident(
+    hw, tp, ulysses, cfg
+):
+    """Sharded dual-expert speed deployments avoid unnecessary offload when headroom fits."""
+    _args, modes = _derive_zero_flag_server_args(
+        MODEL_WAN22_A14B,
+        hw,
+        performance_mode="speed",
+        tp_size=tp,
+        ulysses_degree=ulysses,
+        cfg_parallel_degree=cfg,
+    )
+    for comp in MODEL_WAN22_A14B.components:
+        assert modes[comp.name] == RESIDENT

@@ -39,6 +39,8 @@ logger = init_logger(__name__)
 DEFAULT_ONLINE_ADALN_HOST_CACHE_GB: float = 8.0
 # Resident adaln_proj is ~24.2 GiB / tp_size while the online GPU slab is
 # ~2.30 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
+DEFAULT_ONLINE_ADALN_WEIGHT_GB: float = 24.2
+DEFAULT_ONLINE_ADALN_SLAB_GB: float = 2.3
 DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
 
 
@@ -322,51 +324,69 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
         del server_args
         return True
 
-    def _configure_online_adaln(self, server_args) -> None:
+    def _is_auto_online_adaln_eligible(
+        self, server_args, *, check_residency: bool = True
+    ) -> bool:
         from sglang.multimodal_gen.runtime.loader.gguf_weights import (
             names_gguf_checkpoint,
         )
 
-        if server_args.minimax_h3_adaln_online is None:
-            dit_components = ("transformer", *self.extra_dit_components(server_args))
-            weights_override = server_args.transformer_weights_path
-            is_gguf_override = bool(
-                weights_override
-                and names_gguf_checkpoint(os.path.expanduser(weights_override))
+        dit_components = ("transformer", *self.extra_dit_components(server_args))
+        weights_override = server_args.transformer_weights_path
+        is_gguf_override = bool(
+            weights_override
+            and names_gguf_checkpoint(os.path.expanduser(weights_override))
+        )
+        component_quant_ok = all(
+            server_args.component_quantizations.get(comp) is None
+            for comp in dit_components
+        )
+        residency_ok = not check_residency or all(
+            server_args.residency_mode(comp) != LAYERWISE_OFFLOAD
+            for comp in dit_components
+        )
+        return (
+            self._supports_auto_online_adaln(server_args)
+            and (current_platform.is_cuda() or current_platform.is_rocm())
+            and server_args.performance_mode != "manual"
+            and server_args.minimax_h3_adaln_cache_path is None
+            and server_args.admin_api_key is None
+            and server_args.lora_path is None
+            and not server_args.lora_paths
+            and not server_args.allow_request_lora_paths
+            and not server_args.comfyui_mode
+            and not server_args.use_fsdp_inference
+            and (server_args.tp_size or 1) <= DEFAULT_ONLINE_ADALN_MAX_TP_SIZE
+            and residency_ok
+            and server_args.quantization is None
+            and not server_args.quantization_overrides
+            and component_quant_ok
+            and not is_gguf_override
+        )
+
+    def auto_resident_weight_savings_gb(self, server_args) -> float:
+        enabled = server_args.minimax_h3_adaln_online is True or (
+            server_args.minimax_h3_adaln_online is None
+            and self._is_auto_online_adaln_eligible(server_args, check_residency=False)
+        )
+        if not enabled:
+            return 0.0
+        tp_size = server_args.tp_size or 1
+        return max(
+            0.0, DEFAULT_ONLINE_ADALN_WEIGHT_GB / tp_size - DEFAULT_ONLINE_ADALN_SLAB_GB
+        )
+
+    def _configure_online_adaln(self, server_args) -> None:
+        if server_args.minimax_h3_adaln_online is None and (
+            self._is_auto_online_adaln_eligible(server_args, check_residency=True)
+        ):
+            server_args.minimax_h3_adaln_online = True
+            server_args.minimax_h3_adaln_online_auto = True
+            logger.info(
+                "Auto-enabled MiniMax H3 online AdaLN rebuild to avoid keeping "
+                "24.2 GiB of constant adaln_proj weights resident; pass "
+                "--minimax-h3-adaln-online false to keep them resident."
             )
-            component_quant_ok = all(
-                server_args.component_quantizations.get(comp) is None
-                for comp in dit_components
-            )
-            residency_ok = all(
-                server_args.residency_mode(comp) != LAYERWISE_OFFLOAD
-                for comp in dit_components
-            )
-            if (
-                self._supports_auto_online_adaln(server_args)
-                and current_platform.is_cuda_alike()
-                and server_args.performance_mode != "manual"
-                and server_args.minimax_h3_adaln_cache_path is None
-                and server_args.admin_api_key is None
-                and server_args.lora_path is None
-                and not server_args.lora_paths
-                and not server_args.allow_request_lora_paths
-                and not server_args.comfyui_mode
-                and not server_args.use_fsdp_inference
-                and (server_args.tp_size or 1) <= DEFAULT_ONLINE_ADALN_MAX_TP_SIZE
-                and residency_ok
-                and server_args.quantization is None
-                and not server_args.quantization_overrides
-                and component_quant_ok
-                and not is_gguf_override
-            ):
-                server_args.minimax_h3_adaln_online = True
-                server_args.minimax_h3_adaln_online_auto = True
-                logger.info(
-                    "Auto-enabled MiniMax H3 online AdaLN rebuild to avoid keeping "
-                    "24.2 GiB of constant adaln_proj weights resident; pass "
-                    "--minimax-h3-adaln-online false to keep them resident."
-                )
         if server_args.minimax_h3_adaln_online is None:
             server_args.minimax_h3_adaln_online = False
         if (

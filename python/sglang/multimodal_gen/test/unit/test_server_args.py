@@ -2652,7 +2652,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 unsized = self._zimage_turbo(
                     memory_gb=memory_gb, available_memory_gb=available_gb
                 )
-                self.assertEqual(self._residency(sized), self._residency(unsized))
+                # Sized tiny VAEs (<=15% of free VRAM) stay resident on consumer
+                # GPUs while DiT and encoder placement keeps the per-model policy.
+                self.assertEqual(sized.residency_mode("vae"), RESIDENT)
+                for name in ("transformer", "text_encoder", "image_encoder"):
+                    self.assertEqual(
+                        sized.residency_mode(name), unsized.residency_mode(name)
+                    )
                 self.assertNotEqual(sized.residency_mode("text_encoder"), RESIDENT)
 
     def test_auto_tier_skips_batching_shared_memory_and_unsized_checkpoints(self):
