@@ -586,23 +586,36 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
     def index_kv_view(self, layer_id: int) -> torch.Tensor:
         """Index side cache as ``[num_pages, block_size, idx_head_dim]``."""
         buf = self.kv_pool.get_index_k_buffer(layer_id)
-        # Index K is single-head, so the flat GPU cache and the paged NPU
-        # cache both reshape by total elements into [pages, block, dim].
-        return buf.reshape(-1, self.block_size, self.idx_head_dim)
+        if buf.dim() == 3:
+            # GPU K-only pool: [slots, 1, idx_head_dim].
+            return buf.view(-1, self.block_size, self.idx_head_dim)
+        if buf.dim() == 4:
+            # NPU paged K-only pool: [pages, block, 1, dim] or
+            # [slots, 1, 1, dim]; collapse the head axes into the page view.
+            return buf.reshape(-1, self.block_size, self.idx_head_dim)
+        raise ValueError(
+            "Unlimited-OCR-2 index KV expects a 3D token-major view or a "
+            "4D paged view, "
+            f"got shape {tuple(buf.shape)}"
+        )
 
     def main_kv_view(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Main K/V as ``[num_pages, block_size, num_kv_heads, head_dim]``."""
         k, v = self.kv_pool.get_kv_buffer(layer_id)
-        if k.dim() not in (3, 4):
-            raise ValueError(
-                "Unlimited-OCR-2 main KV expects a token-major or paged view, "
-                f"got shape {tuple(k.shape)}"
-            )
-        # Token-major [slots, H, D] and paged [pages, block, H, D] both keep
-        # heads and head_dim on the last two axes.
-        heads, dim = k.shape[-2], k.shape[-1]
-        shape = (-1, self.block_size, heads, dim)
-        return k.reshape(shape), v.reshape(shape)
+        if k.dim() == 3:
+            heads, dim = k.shape[1], k.shape[2]
+            shape = (-1, self.block_size, heads, dim)
+            return k.view(shape), v.view(shape)
+        if k.dim() == 4:
+            # Paged NHD views keep heads and head_dim on the last two axes.
+            heads, dim = k.shape[-2], k.shape[-1]
+            shape = (-1, self.block_size, heads, dim)
+            return k.reshape(shape), v.reshape(shape)
+        raise ValueError(
+            "Unlimited-OCR-2 main KV expects a token-major NHD view or a "
+            "paged NHD view, "
+            f"got shape {tuple(k.shape)}"
+        )
 
     # ------------------------------------------------------------------
     # page2d RoPE
