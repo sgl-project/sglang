@@ -436,7 +436,9 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                         ):
                             f.seek(off)
                             data = f.read(size)
-                            buf = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+                            buf = torch.frombuffer(
+                                bytearray(data), dtype=torch.uint8
+                            ).view(1, -1)
                             chunks.append((req.id, chunk_idx, buf))
                 if reverse_chunks:
                     chunks.reverse()
@@ -1210,7 +1212,7 @@ class TestRunaiModelStreamerLoader(CustomTestCase):
                     self._req = requests[0]
 
                 def get_chunks(self):
-                    yield self._req.id, 0, torch.zeros(1, dtype=torch.uint8)
+                    yield self._req.id, 0, torch.zeros((1, 1), dtype=torch.uint8)
 
             trunc_mod = SimpleNamespace(
                 FileChunks=fake_mod.FileChunks,

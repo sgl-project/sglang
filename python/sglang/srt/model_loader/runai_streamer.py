@@ -311,6 +311,12 @@ def _read_local_safetensors_header(path: str) -> Tuple[int, Dict[str, object]]:
     return 8 + header_len, json.loads(raw)
 
 
+def _iter_flat_chunks(fs) -> Generator[Tuple[int, int, torch.Tensor], None, None]:
+    # FileStreamer.get_chunks() yields [1, N] uint8 views.
+    for file_idx, chunk_idx, buf in fs.get_chunks():
+        yield file_idx, chunk_idx, buf.reshape(-1)
+
+
 def _read_remote_safetensors_headers(
     fs, paths: Sequence[str]
 ) -> Dict[str, Tuple[int, Dict[str, object]]]:
@@ -326,7 +332,7 @@ def _read_remote_safetensors_headers(
         memory_limit=_CPU_SLICE_MEMORY_LIMIT,
     )
     header_lens: Dict[int, int] = {}
-    for file_idx, _, buf in fs.get_chunks():
+    for file_idx, _, buf in _iter_flat_chunks(fs):
         if buf.numel() < 8:
             raise ValueError(
                 f"Truncated safetensors header length in {paths[file_idx]}"
@@ -349,7 +355,7 @@ def _read_remote_safetensors_headers(
         memory_limit=_CPU_SLICE_MEMORY_LIMIT,
     )
     headers: Dict[str, Tuple[int, Dict[str, object]]] = {}
-    for file_idx, _, buf in fs.get_chunks():
+    for file_idx, _, buf in _iter_flat_chunks(fs):
         expected = header_lens[file_idx]
         if buf.numel() < expected:
             raise ValueError(f"Truncated safetensors header body in {paths[file_idx]}")
@@ -499,7 +505,7 @@ def _stream_cpu_slices(
                 )
                 total_chunks = sum(len(t) for t in chunk_targets.values())
                 received = 0
-                for file_idx, chunk_idx, buf in fs.get_chunks():
+                for file_idx, chunk_idx, buf in _iter_flat_chunks(fs):
                     dst_bytes, dst_offset, expected_size = chunk_targets[file_idx][
                         chunk_idx
                     ]
