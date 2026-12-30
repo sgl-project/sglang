@@ -2,10 +2,10 @@
 
 The table only changes which tiles triton_kernels picks, so the existing W4A16
 tests (8 experts, hidden 512) never reach it. These tests pin the lookup for the
-two MiniMax-M3.1-Flash shapes, check which constraints each GEMM call sees, check
+MiniMax-M3.1-Flash shapes, check which constraints each GEMM call sees, check
 that a caller's own triton_kernels flags or constraints take precedence, and on
 gfx942 compare tuned and default outputs across the 512 / 513 token cutoff, where
-the tile size changes.
+the tile size changes, and at TP8 in every bucket.
 """
 
 import sys
@@ -19,7 +19,7 @@ import torch
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=80, stage="base-b", runner_config="1-gpu-small-amd")
 
 try:
     import triton_kernels  # noqa: F401
@@ -43,10 +43,11 @@ if is_hip():
     )
 
 NUM_EXPERTS, HIDDEN, TOP_K = 128, 6144, 4
-TP2_INTERMEDIATE, TP4_INTERMEDIATE = 1536, 768
+TP2_INTERMEDIATE, TP4_INTERMEDIATE, TP8_INTERMEDIATE = 1536, 768, 384
 SHAPES = {
     "tp2": (NUM_EXPERTS, HIDDEN, TP2_INTERMEDIATE),
     "tp4": (NUM_EXPERTS, HIDDEN, TP4_INTERMEDIATE),
+    "tp8": (NUM_EXPERTS, HIDDEN, TP8_INTERMEDIATE),
 }
 GEMMS = ("w13", "w2")
 
@@ -81,6 +82,7 @@ EMPTY_ENTRIES = (
     ("tp4", "w2", 1),
     ("tp4", "w2", 8),
     ("tp4", "w2", 32),
+    ("tp8", "w13", 2048),
 )
 
 _needs_hip_triton_kernels = unittest.skipUnless(
@@ -179,7 +181,7 @@ def _apply_with_stub(scheme, hidden, intermediate, num_tokens, fail_on=None):
 
 @_needs_hip_triton_kernels
 class TestGfx942TileTableLookup(unittest.TestCase):
-    def test_every_bucket_of_both_shapes_and_gemms(self):
+    def test_every_bucket_of_every_shape_and_gemm(self):
         for shape in SHAPES:
             table = _gfx942_table(shape)
             self.assertIs(table, _GFX942_W4A16_OPT_FLAGS[SHAPES[shape]])
@@ -232,8 +234,8 @@ class TestGfx942TileTableLookup(unittest.TestCase):
             ):
                 self.assertIsNone(_w4a16_opt_flags_table(*SHAPES["tp2"]))
         with mock.patch.object(quark_w4a4_mxfp4_moe, "_arch", "gfx942"):
-            # The existing W4A16 fixture, its EP shard, and MiniMax-M3.1 at TP8.
-            for shape in ((8, 512, 256), (4, 512, 256), (128, 6144, 384)):
+            # The existing W4A16 fixture, its EP shard, and MiniMax-M3.1 at TP1.
+            for shape in ((8, 512, 256), (4, 512, 256), (128, 6144, 3072)):
                 with self.subTest(shape=shape):
                     self.assertIsNone(_w4a16_opt_flags_table(*shape))
         self.assertEqual(_w4a16_opt_flags(None, "w13", 32), {})
@@ -465,6 +467,29 @@ class TestGfx942TunedTilesOnDevice(unittest.TestCase):
                         self.assertEqual(tuned_spy.tiles[0][2], 256)
                     else:
                         self.assertNotEqual(tuned_spy.tiles[0][2], 256)
+
+    def test_tp8_matches_default_in_every_bucket(self):
+        # 513 stands for the 1024 bucket; 32768 is past the last bucket's own size.
+        table = self.layers["tp8"][0]._w4a16_tile_table
+        for num_tokens in (1, 8, 32, 128, 512, 513, 2048, 4096, 8192, 16384, 32768):
+            with self.subTest(num_tokens=num_tokens):
+                default, default_spy = self._run("tp8", num_tokens, tuned=False)
+                tuned, tuned_spy = self._run("tp8", num_tokens, tuned=True)
+                self.assertEqual(len(default_spy.flags), len(GEMMS))
+                self.assertEqual(len(tuned_spy.flags), len(GEMMS))
+                for gemm, default_flags, flags in zip(
+                    GEMMS, default_spy.flags, tuned_spy.flags
+                ):
+                    entry = _w4a16_opt_flags(table, gemm, num_tokens)
+                    if not entry:
+                        self.assertEqual(flags, default_flags, gemm)
+                    for key, want in entry.items():
+                        self.assertEqual(getattr(flags, key), want, (gemm, key))
+                self.assertTrue(torch.isfinite(default).all())
+                scale = default.float().abs().max().item()
+                torch.testing.assert_close(
+                    tuned.float(), default.float(), rtol=2e-2, atol=2e-2 * scale
+                )
 
     def test_outer_explicit_flags_run_unchanged(self):
         # Before the fix, the inner table scope made make_opt_flags assert here.
