@@ -495,10 +495,16 @@ class DataParallelController:
         items = batch_req.batch
         start = width
         while len(items) - start >= 3 * width:
-            rounds = min(8, (len(items) - start) // width)
-            end = start + rounds * width
-            if not all(self._can_group_request(req) for req in items[start:end]):
-                break
+            limit = min(start + 8 * width, len(items))
+            end = start
+            while end < limit and self._can_group_request(items[end]):
+                end += 1
+            if end - start < 3 * width:
+                # Send through the first ineligible request, then resume at the new cursor.
+                self._dispatch_individually(items[start : end + 1])
+                start = end + 1
+                continue
+            end -= (end - start) % width
             # The active set may have shrunk since the last automatic pick.
             self.round_robin_counter %= width
             for i in range(width):
