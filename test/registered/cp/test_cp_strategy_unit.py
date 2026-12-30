@@ -881,10 +881,11 @@ class TestCPInterleaveStrategy(CustomTestCase):
                 return_value=full_latent,
             ) as gather,
             patch(
-                "sglang.srt.layers.cp.interleave.torch.cuda.current_stream",
-                return_value=None,
-            ),
+                "sglang.srt.layers.cp.interleave.get_device_module"
+            ) as mock_device_module,
         ):
+            mock_device_module.return_value.current_stream.return_value = None
+
             full_k_nope, full_k_rope = strategy.materialize_full_mla_kv(
                 forward_batch,
                 layer,
