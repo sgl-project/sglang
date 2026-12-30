@@ -2395,7 +2395,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         )
         self.assertEqual(hsdp.hsdp_shard_dim, 2)
 
-        # Pure TP or pure DP leaves no redundant same-(dp, pp, tp) ranks to FSDP-shard.
+        # Pure TP leaves no redundant same-(dp, pp, tp) ranks to FSDP-shard, and
+        # hsdp_shard_dim must never exceed sp_degree * cfg_parallel_degree.
         for invalid in (
             {
                 "num_gpus": 2,
@@ -2407,6 +2408,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 "num_gpus": 2,
                 "dp_size": 2,
                 "enable_cfg_parallel": False,
+                "hsdp_shard_dim": 2,
                 "use_fsdp_inference": True,
             },
             {

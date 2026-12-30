@@ -1947,7 +1947,7 @@ class ServerArgs(DisaggServerArgsMixin):
 
         if (
             self.use_fsdp_inference
-            and (self.tp_size > 1 or self.dp_size > 1)
+            and self.tp_size > 1
             and fsdp_domain_size == 1
             and not self.is_arg_explicitly_set("use_fsdp_inference")
         ):
@@ -4624,11 +4624,10 @@ class ServerArgs(DisaggServerArgsMixin):
 
         fsdp_domain_size = self.sp_degree * self.cfg_parallel_degree
         if self.tp_size > 1 or self.dp_size > 1:
-            if self.use_fsdp_inference and fsdp_domain_size == 1:
+            if self.use_fsdp_inference and self.tp_size > 1 and fsdp_domain_size == 1:
                 raise ValueError(
-                    "--use-fsdp-inference cannot shard across --tp-size or "
-                    "--dp-size boundaries and requires "
-                    "sp_degree * cfg_parallel_degree > 1 "
+                    "--use-fsdp-inference cannot shard across --tp-size "
+                    "boundaries and requires sp_degree * cfg_parallel_degree > 1 "
                     f"(got tp_size={self.tp_size}, dp_size={self.dp_size}, "
                     f"sp_degree={self.sp_degree}, "
                     f"cfg_parallel_degree={self.cfg_parallel_degree})"
