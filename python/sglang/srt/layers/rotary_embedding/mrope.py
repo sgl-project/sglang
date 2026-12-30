@@ -15,9 +15,8 @@ from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.rotary_embedding.yarn import (
     _extend_yarn_cache,
-    yarn_find_correction_range,
+    _yarn_inv_freq,
     yarn_get_mscale_simple,
-    yarn_linear_ramp_mask,
 )
 from sglang.srt.runtime_context import attention_backends
 from sglang.srt.utils import (
@@ -116,7 +115,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         assert len(section) == 3 and sum(section) == num_pairs, (
             f"mrope_section {section} must be three axes summing to {num_pairs}"
         )
-        if self.mrope_interleaved_glm:
+        if self.mrope_interleaved and self.mrope_interleaved_glm:
             axes = []
             spent = [0, 0, 0]
             for lane in range(num_pairs):
@@ -138,6 +137,9 @@ class MRotaryEmbedding(RotaryEmbedding):
     def _legacy_axis_map(self) -> Optional[torch.Tensor]:
         """The map only where the older rope kernels read it; one is out of tree."""
         return self.axis_map if self.mrope_interleaved_glm else None
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
 
     def get_cos_sin_with_position(self, positions):
         if positions.ndim == 1:
@@ -262,6 +264,17 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
+        if (
+            self.mrope_section
+            and fused_set_kv_buffer_arg is None
+            and positions.is_contiguous()
+            and query.ndim == 2
+            and key.ndim == 2
+        ):
+            # Text positions are M-RoPE positions with equal rows: the fused kernel
+            # then rotates every frequency by the token's position, as the native
+            # path does, in one launch instead of ~10.
+            return self.forward_triton(positions.unsqueeze(0).expand(3, -1), query, key)
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(
@@ -272,6 +285,8 @@ class MRotaryEmbedding(RotaryEmbedding):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
         self._match_cos_sin_cache_dtype(query)
+        if self.axis_map is not None and self.axis_map.device != query.device:
+            self.axis_map = self.axis_map.to(query.device)
         triton_mrope_fused(
             query,
             key,
@@ -283,7 +298,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.mrope_interleaved,
             self.mrope_interleaved_glm,
             self.is_neox_style,
-            self._legacy_axis_map,
+            self.axis_map,
         )
         return query, key
 
@@ -496,28 +511,7 @@ class YaRNScalingMRotaryEmbedding(MRotaryEmbedding):
         )
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
-        )
-        inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
-        low, high = yarn_find_correction_range(
-            self.beta_fast,
-            self.beta_slow,
-            self.rotary_dim,
-            self.base,
-            self.max_position_embeddings,
-            self.truncate,
-        )
-        inv_freq_mask = (
-            1
-            - yarn_linear_ramp_mask(low, high, self.rotary_dim // 2, dtype=torch.float)
-        ) * self.extrapolation_factor
-        inv_freq = (
-            inv_freq_interpolation * (1 - inv_freq_mask)
-            + inv_freq_extrapolation * inv_freq_mask
-        )
-        return inv_freq
+        return _yarn_inv_freq(self, scaling_factor)
 
     def _ensure_cos_sin_cache_length(self, needed_max_pos: int):
         self.cos_sin_cache, _ = _extend_yarn_cache(

@@ -5,13 +5,6 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
-from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
-from sglang.srt.layers.quantization.base_config import LinearMethodBase
-from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
-
-if TYPE_CHECKING:
-    from sglang.srt.layers.quantization.base_config import QuantizationConfig
-
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float4_e2m1fn_x2_dtype,
@@ -23,7 +16,17 @@ from sglang.srt.hardware_backend.npu.quantization.linear_utils import (
     get_linear_bias_fp32,
     prepare_w8a8_int8_linear_weights,
 )
+from sglang.srt.hardware_backend.npu.utils import (
+    NPUACLFormat,
+    npu_format_cast,
+)
+from sglang.srt.layers.quantization.base_config import LinearMethodBase
+from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
+from sglang.srt.platforms import current_platform
 from sglang.srt.utils.device import is_npu
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 if is_npu():
     from sgl_kernel_npu.operators import matmul as npu_matmul_ops
@@ -52,6 +55,17 @@ def _prepare_mxfp4_w4a8_bias(
         return None
     bias = bias.to(torch.bfloat16)
     return bias.unsqueeze(0) if bias.ndim == 1 else bias
+
+
+def _prepare_dual_level_weight_l0_scale(
+    weight_l0_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Transpose online weight L0 scales without dropping singleton dimensions."""
+    return (
+        weight_l0_scale.reshape(weight_l0_scale.shape[0], -1)
+        .transpose(0, 1)
+        .contiguous()
+    )
 
 
 class _NPULinearMethodBase(LinearMethodBase):
@@ -170,6 +184,134 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
         if x.ndim > 2:
             out = out.reshape(*original_shape[:-1], out.shape[-1])
         return out
+
+
+class NPUW8A8Int8OnlineDynamicLinearMethod(NPUW8A8Int8DynamicLinearMethod):
+    """Online per-channel symmetric INT8 weight + dynamic per-token INT8 activation linear method for Ascend NPU arch22 (A2/A3)."""
+
+    # FRACTAL_NZ requires n % 32 == 0 for int8 weights (_is_nz_aligned).
+    _NPU_INT8_NZ_N_ALIGN = 32
+    _QUANT_ROW_CHUNK = 1024
+    _SUPPORTED_ACT_DTYPES = (torch.bfloat16, torch.half)
+
+    def __init__(
+        self,
+        quant_config: Optional["QuantizationConfig"] = None,
+    ) -> None:
+        super().__init__(quant_config)
+        self._quantized = False
+        self._unpadded_out_dim = 0
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        if params_dtype not in self._SUPPORTED_ACT_DTYPES:
+            raise ValueError(
+                "Online W8A8 INT8 quantization on Ascend NPU supports only "
+                f"{list(self._SUPPORTED_ACT_DTYPES)}, got {params_dtype}"
+            )
+
+        self._quantized = False
+        self._unpadded_out_dim = sum(output_partition_sizes)
+        create_unquantized_linear_weight(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self._quantized:
+            return
+        w = layer.weight.data
+        orig_dtype = w.dtype
+        out_dim, in_dim = w.shape
+        self._unpadded_out_dim = out_dim
+        pad = -out_dim % self._NPU_INT8_NZ_N_ALIGN
+        padded_out_dim = out_dim + pad
+        scale_dtype = torch.float32 if orig_dtype == torch.float16 else orig_dtype
+
+        # Quantize in bounded row chunks to avoid materializing full-matrix FP32 temporaries.
+        q_weight = torch.empty(
+            (padded_out_dim, in_dim), dtype=torch.int8, device=w.device
+        )
+        scale = torch.empty((padded_out_dim,), dtype=scale_dtype, device=w.device)
+        for start in range(0, out_dim, self._QUANT_ROW_CHUNK):
+            end = min(start + self._QUANT_ROW_CHUNK, out_dim)
+            chunk_f32 = w[start:end].float()
+            chunk_scale = (
+                chunk_f32.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+            )
+            q_weight[start:end] = torch.clamp(
+                torch.round(chunk_f32 / chunk_scale), -128, 127
+            ).to(torch.int8)
+            scale[start:end] = chunk_scale.squeeze(-1).to(scale_dtype)
+            del chunk_f32, chunk_scale
+        del w
+
+        if pad:
+            q_weight[out_dim:].zero_()
+            scale[out_dim:].fill_(1.0)
+
+        layer.weight = Parameter(q_weight, requires_grad=False)
+        layer.weight_scale = Parameter(scale, requires_grad=False)
+        del q_weight, scale
+
+        super().process_weights_after_loading(layer)
+        current_platform.empty_cache()
+
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported for projections quantized at load."
+        )
+        layer._weight_export_error = (
+            "Weight export is not supported for projections quantized at load."
+        )
+        self._quantized = True
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        needs_slice = 0 < self._unpadded_out_dim < layer.weight.shape[1]
+        out = super().apply(layer, x, None if needs_slice else bias)
+        if needs_slice:
+            out = out[..., : self._unpadded_out_dim]
+            if bias is not None:
+                out = out + bias
+        return out
+
+
+def _npu_w8a8_mxfp8_quant_matmul(
+    quantized_x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Execute the shared Ascend 950 W8A8 MXFP8 quantized matmul."""
+    e8m0_dtype = _get_float8_e8m0fnu_dtype()
+    return npu_matmul_ops.quant_matmul(
+        quantized_x,
+        weight,
+        scale=weight_scale,
+        scale_dtype=e8m0_dtype,
+        pertoken_scale=input_scale,
+        pertoken_scale_dtype=e8m0_dtype,
+        bias=bias,
+        output_dtype=output_dtype,
+        group_sizes=(1, 1, MXFP8_BLOCK_SIZE),
+    )
 
 
 class NPUMXFP8LinearMethod(_NPULinearMethodBase):
@@ -291,17 +433,13 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         # to per-call conversion if the cache was bypassed (e.g. dynamic bias).
         quant_bias = get_linear_bias_fp32(layer, bias)
 
-        e8m0_dtype = _get_float8_e8m0fnu_dtype()
-        output = npu_matmul_ops.quant_matmul(
+        output = _npu_w8a8_mxfp8_quant_matmul(
             qx,
             layer.weight,
             layer.weight_scale_inv,
-            scale_dtype=e8m0_dtype,
-            pertoken_scale=input_scale,
-            pertoken_scale_dtype=e8m0_dtype,
-            bias=quant_bias,
+            input_scale,
             output_dtype=original_dtype,
-            group_sizes=[1, 1, MXFP8_BLOCK_SIZE],
+            bias=quant_bias,
         )
 
         # Restore original shape (replace last dim with output features)
@@ -341,22 +479,18 @@ def npu_w8a8_mxfp8_linear(
     x_fp8, x_scale = npu_quant_ops.dynamic_mx_quant(
         input_2d, dst_type=torch.float8_e4m3fn
     )
-    e8m0_dtype = _get_float8_e8m0fnu_dtype()
     quant_bias = (
         bias.to(torch.float32)
         if bias is not None and bias.dtype != torch.float32
         else bias
     )
-    output_2d = npu_matmul_ops.quant_matmul(
+    output_2d = _npu_w8a8_mxfp8_quant_matmul(
         x_fp8,
         weight,
-        scale=weight_scale,
-        scale_dtype=e8m0_dtype,
-        pertoken_scale=x_scale,
-        pertoken_scale_dtype=e8m0_dtype,
-        bias=quant_bias,
+        weight_scale,
+        x_scale,
         output_dtype=original_dtype,
-        group_sizes=(1, 1, MXFP8_BLOCK_SIZE),
+        bias=quant_bias,
     )
 
     return output_2d.reshape(*orig_shape[:-1], output_2d.shape[-1])
@@ -394,6 +528,55 @@ class NPU_W4A4DynamicLinearMethod(_NPULinearMethodBase):
             bias=bias,
             output_dtype=original_dtype,
         )
+
+
+def npu_w4a8_mxfp4_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Execute W4A8 with a prepared packed-FP4 weight and paired UE8M0 scales.
+
+    Online and offline callers prepare the FRACTAL_NZ transposed weight and
+    transposed scales in their own post-load paths. This function only quantizes
+    activations to MXFP8 and runs the matmul; it does not quantize or repack weights.
+    """
+    e8m0_dtype = _get_float8_e8m0fnu_dtype()
+    fp4_dtype = _get_float4_e2m1fn_x2_dtype()
+
+    original_dtype = x.dtype
+    if original_dtype not in (torch.float16, torch.bfloat16):
+        x = x.to(torch.bfloat16)
+        original_dtype = torch.bfloat16
+
+    # Flatten to 2D [tokens, hidden] for npu_dynamic_mx_quant.
+    input_shape = x.shape
+    x_2d = x.reshape(-1, x.shape[-1])
+
+    # Dynamic MXFP8 activation quantisation (A8 — FP8, not FP4).
+    quantized_x, dynamic_scale = npu_quant_ops.dynamic_mx_quant(
+        x_2d, dst_type=torch.float8_e4m3fn
+    )
+
+    # A8W4 requires BF16 bias with shape [1, out_features].
+    quant_bias = _prepare_mxfp4_w4a8_bias(bias)
+    output = npu_matmul_ops.quant_matmul(
+        quantized_x,
+        weight,
+        weight_scale,
+        scale_dtype=e8m0_dtype,
+        pertoken_scale=dynamic_scale,
+        pertoken_scale_dtype=e8m0_dtype,
+        bias=quant_bias,
+        output_dtype=original_dtype,
+        x2_dtype=fp4_dtype,
+        group_sizes=[0, 0, MXFP4_BLOCK_SIZE],
+    )
+
+    # Restore original shape (replace last dim with output features).
+    output_shape = list(input_shape[:-1]) + [output.shape[-1]]
+    return output.reshape(output_shape)
 
 
 class NPUMXFP4W4A8LinearMethod(_NPULinearMethodBase):
@@ -485,42 +668,7 @@ class NPUMXFP4W4A8LinearMethod(_NPULinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        e8m0_dtype = _get_float8_e8m0fnu_dtype()
-        fp4_dtype = _get_float4_e2m1fn_x2_dtype()
-
-        original_dtype = x.dtype
-        if original_dtype not in (torch.float16, torch.bfloat16):
-            x = x.to(torch.bfloat16)
-            original_dtype = torch.bfloat16
-
-        # Flatten to 2D [tokens, hidden] for npu_dynamic_mx_quant.
-        input_shape = x.shape
-        x_2d = x.reshape(-1, x.shape[-1])
-
-        # Dynamic MXFP8 activation quantisation (A8 — FP8, not FP4).
-        quantized_x, dynamic_scale = npu_quant_ops.dynamic_mx_quant(
-            x_2d, dst_type=torch.float8_e4m3fn
-        )
-
-        quant_bias = _prepare_mxfp4_w4a8_bias(bias)
-
-        # True W4(weight)A8(activation) matmul, identical to the offline path.
-        output = npu_matmul_ops.quant_matmul(
-            quantized_x,
-            layer.weight,
-            layer.weight_scale,
-            scale_dtype=e8m0_dtype,
-            pertoken_scale=dynamic_scale,
-            pertoken_scale_dtype=e8m0_dtype,
-            bias=quant_bias,
-            output_dtype=original_dtype,
-            x2_dtype=fp4_dtype,
-            group_sizes=[0, 0, MXFP4_BLOCK_SIZE],
-        )
-
-        # Restore original shape (replace last dim with output features).
-        output_shape = list(input_shape[:-1]) + [output.shape[-1]]
-        return output.reshape(output_shape)
+        return npu_w4a8_mxfp4_linear(x, layer.weight, layer.weight_scale, bias)
 
 
 class NPUMXFP4W4A8OfflineLinearMethod(_NPULinearMethodBase):
@@ -597,42 +745,7 @@ class NPUMXFP4W4A8OfflineLinearMethod(_NPULinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        e8m0_dtype = _get_float8_e8m0fnu_dtype()
-        fp4_dtype = _get_float4_e2m1fn_x2_dtype()
-
-        original_dtype = x.dtype
-        if original_dtype not in (torch.float16, torch.bfloat16):
-            x = x.to(torch.bfloat16)
-            original_dtype = torch.bfloat16
-
-        # Flatten to 2D [tokens, hidden] for npu_dynamic_mx_quant.
-        input_shape = x.shape
-        x_2d = x.reshape(-1, x.shape[-1])
-
-        # Dynamic MXFP8 activation quantisation (A8).
-        quantized_x, dynamic_scale = npu_quant_ops.dynamic_mx_quant(
-            x_2d, dst_type=torch.float8_e4m3fn
-        )
-
-        quant_bias = _prepare_mxfp4_w4a8_bias(bias)
-
-        # W4(weight)A8(activation) matmul.
-        output = npu_matmul_ops.quant_matmul(
-            quantized_x,
-            layer.weight,
-            layer.weight_scale,
-            scale_dtype=e8m0_dtype,
-            pertoken_scale=dynamic_scale,
-            pertoken_scale_dtype=e8m0_dtype,
-            bias=quant_bias,
-            output_dtype=original_dtype,
-            x2_dtype=fp4_dtype,
-            group_sizes=[0, 0, MXFP4_BLOCK_SIZE],
-        )
-
-        # Restore original shape (replace last dim with output features).
-        output_shape = list(input_shape[:-1]) + [output.shape[-1]]
-        return output.reshape(output_shape)
+        return npu_w4a8_mxfp4_linear(x, layer.weight, layer.weight_scale, bias)
 
 
 class NPUSingleLevelMXFP4LinearMethod(_NPULinearMethodBase):
@@ -840,8 +953,8 @@ class NPUDualLevelMXFP4LinearMethod(NPUSingleLevelMXFP4LinearMethod):
             customize_dtype=torch.int8,
         )
 
-        # L0 scale -> [in//l0_block, out] (op returns [out, in//l0_block, 1]).
-        w_l0_scale = w_l0_scale.squeeze(-1).transpose(0, 1).contiguous()
+        # Accept both [out, in//l0_block] and [out, in//l0_block, 1].
+        w_l0_scale = _prepare_dual_level_weight_l0_scale(w_l0_scale)
 
         layer.weight = Parameter(qw_nz, requires_grad=False)
         layer.weight_l0_scale = Parameter(w_l0_scale, requires_grad=False)

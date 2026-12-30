@@ -3,7 +3,7 @@
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -17,15 +17,44 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.test_utils import CustomTestCase
 
 
+def _topk_config():
+    return TopKConfig(
+        top_k=4,
+        shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
+        routed_scaling_factor=1.0,
+    )
+
+
+def _process_per_rank_ids(
+    topk_ids, topk_weights, topk_config, dispatch_info, fake_eplb_postprocess
+):
+    with (
+        patch.object(topk_module, "_is_cuda", True),
+        patch.object(topk_module, "_use_aiter", False),
+        patch.object(topk_module, "has_per_rank_fused_shared_slots", return_value=True),
+        get_parallel().override(moe_ep_size=8, moe_ep_rank=7),
+        patch.object(
+            topk_module,
+            "_biased_grouped_topk_postprocess",
+            side_effect=fake_eplb_postprocess,
+        ),
+    ):
+        processed_ids, _, recorder_ids = topk_module._post_process_topk_ids(
+            topk_ids=topk_ids.clone(),
+            topk_weights=topk_weights.clone(),
+            topk_config=topk_config,
+            router_logits=torch.empty((1, 256)),
+            layer_id=0,
+            expert_location_dispatch_info=dispatch_info,
+        )
+    return processed_ids, recorder_ids
+
+
 class TestWaterfillEPLB(CustomTestCase):
     def test_topk_recorder_ids_exclude_per_rank_fused_shared_slots(self):
         topk_ids = torch.tensor([[0, 33, 263, 256]], dtype=torch.int32)
         topk_weights = torch.ones_like(topk_ids, dtype=torch.float32)
-        topk_config = TopKConfig(
-            top_k=4,
-            shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
-            routed_scaling_factor=1.0,
-        )
+        topk_config = _topk_config()
         dispatch_info = SimpleNamespace(
             num_physical_experts=264, ep_dispatch_algorithm="static"
         )
@@ -35,27 +64,9 @@ class TestWaterfillEPLB(CustomTestCase):
         ):
             return ids
 
-        with (
-            patch.object(topk_module, "_is_cuda", True),
-            patch.object(topk_module, "_use_aiter", False),
-            patch.object(
-                topk_module, "has_per_rank_fused_shared_slots", return_value=True
-            ),
-            get_parallel().override(moe_ep_size=8, moe_ep_rank=7),
-            patch.object(
-                topk_module,
-                "_biased_grouped_topk_postprocess",
-                side_effect=fake_eplb_postprocess,
-            ),
-        ):
-            processed_ids, _, recorder_ids = topk_module._post_process_topk_ids(
-                topk_ids=topk_ids.clone(),
-                topk_weights=topk_weights.clone(),
-                topk_config=topk_config,
-                router_logits=torch.empty((1, 256)),
-                layer_id=0,
-                expert_location_dispatch_info=dispatch_info,
-            )
+        processed_ids, recorder_ids = _process_per_rank_ids(
+            topk_ids, topk_weights, topk_config, dispatch_info, fake_eplb_postprocess
+        )
 
         self.assertTrue(torch.equal(processed_ids, torch.tensor([[0, 34, 270, 271]])))
         self.assertTrue(torch.equal(recorder_ids, torch.tensor([[0, 33, 263]])))
@@ -64,11 +75,7 @@ class TestWaterfillEPLB(CustomTestCase):
         """EPLB must remap all routed columns before shared-slot append and capture."""
         topk_ids = torch.tensor([[0, 33, 262]], dtype=torch.int32)
         topk_weights = torch.ones_like(topk_ids, dtype=torch.float32)
-        topk_config = TopKConfig(
-            top_k=4,
-            shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
-            routed_scaling_factor=1.0,
-        )
+        topk_config = _topk_config()
         dispatch_info = SimpleNamespace(
             num_physical_experts=264, ep_dispatch_algorithm="static"
         )
@@ -78,27 +85,9 @@ class TestWaterfillEPLB(CustomTestCase):
         ):
             return ids + 1
 
-        with (
-            patch.object(topk_module, "_is_cuda", True),
-            patch.object(topk_module, "_use_aiter", False),
-            patch.object(
-                topk_module, "has_per_rank_fused_shared_slots", return_value=True
-            ),
-            get_parallel().override(moe_ep_size=8, moe_ep_rank=7),
-            patch.object(
-                topk_module,
-                "_biased_grouped_topk_postprocess",
-                side_effect=fake_eplb_postprocess,
-            ),
-        ):
-            processed_ids, _, recorder_ids = topk_module._post_process_topk_ids(
-                topk_ids=topk_ids.clone(),
-                topk_weights=topk_weights.clone(),
-                topk_config=topk_config,
-                router_logits=torch.empty((1, 256)),
-                layer_id=0,
-                expert_location_dispatch_info=dispatch_info,
-            )
+        processed_ids, recorder_ids = _process_per_rank_ids(
+            topk_ids, topk_weights, topk_config, dispatch_info, fake_eplb_postprocess
+        )
 
         # Physical ids 1, 34, 263 in the EP8 per-rank layout; 271 is rank 7's shared slot.
         self.assertTrue(torch.equal(processed_ids, torch.tensor([[1, 35, 270, 271]])))
@@ -107,11 +96,7 @@ class TestWaterfillEPLB(CustomTestCase):
     def test_topk_recorder_ids_exclude_global_fused_shared_slot(self):
         topk_ids = torch.tensor([[0, 33, 200, 256]], dtype=torch.int32)
         topk_weights = torch.ones_like(topk_ids, dtype=torch.float32)
-        topk_config = TopKConfig(
-            top_k=4,
-            shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
-            routed_scaling_factor=1.0,
-        )
+        topk_config = _topk_config()
         dispatch_info = SimpleNamespace(
             num_physical_experts=256, ep_dispatch_algorithm="static"
         )

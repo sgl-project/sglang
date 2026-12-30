@@ -157,7 +157,7 @@ def _build_runner(plan, launch_config, base_gemm_rows: str, gpu, num_experts: in
     from sglang.srt.lora.moe.quant_info import MoeLoraBf16QuantInfo
     from sglang.srt.lora.moe.runner import MoeLoraRunner
 
-    provider = select_provider_cls(base_gemm_rows, "bf16")(
+    provider = select_provider_cls(base_gemm_rows, "bf16", "cutedsl")(
         MoeLoraBf16QuantInfo(
             w13_weight=gpu["w13_weight"],
             w2_weight=gpu["w2_weight"],
@@ -207,7 +207,10 @@ def _run_once(runner, gpu, token_lora_mapping, *, use_cuda_graph=False):
 
 
 def _workspace_buffer_names(runner) -> set[str]:
+    """Stage buffers of the runner's last forward and what its workspace keeps."""
     workspace = runner.workspace
-    return {key[0] for key in workspace._eager_buffers} | {
-        key[0] for key in workspace._graph_storage
-    }
+    return (
+        set(runner._stage_layout_cache[-1].slots)
+        | {key[0] for key in workspace._eager_buffers}
+        | {key[0] for key in workspace._graph_storage}
+    )

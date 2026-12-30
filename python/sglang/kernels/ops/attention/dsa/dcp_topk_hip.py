@@ -19,11 +19,12 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 TOPK = 2048
-# Scores per thread held in registers (1024 threads); longer rows re-read the excess
-# per pass. 16 covers a DCP8 rank's share of a 131K context; 32 spills on gfx950.
+# Scores per thread of one chunk (1024 threads): a chunk is 16384 scores. A block keeps
+# three chunks' worth of a row resident, half in registers and half in LDS (more
+# registers spill on gfx950), and re-reads only what lies past that.
 _LOCAL_PER_THREAD = 16
-# A row needing fewer chunks stays in one block: below 3 chunks the merge costs more than
-# the shorter re-reads save on MI355X.
+# A row needing fewer chunks stays in one block; a row of 3 or more is split into chunks
+# and merged.
 _LOCAL_MIN_CHUNKS = 3
 
 
@@ -57,6 +58,17 @@ def _global_module(world: int) -> Module:
         *args,
         cuda_files=["dsa/dcp_topk_hip.cuh"],
         cuda_wrappers=[("run", f"DcpGlobalSlotsHip<{args}>::run")],
+    )
+
+
+@cache_once
+def _global_localized_module(world: int) -> Module:
+    args = make_cpp_args(world)
+    return load_jit(
+        "dcp_global_slots_localized_hip",
+        *args,
+        cuda_files=["dsa/dcp_topk_hip.cuh"],
+        cuda_wrappers=[("run", f"DcpGlobalSlotsLocalizedHip<{args}>::run")],
     )
 
 
@@ -123,6 +135,26 @@ def dcp_global_slots_hip(
     ranks' outputs are disjoint and their union is the global top-k."""
     _global_module(world).run(
         gathered, positions, global_lens, page_table, out, span, rank
+    )
+    return out
+
+
+def dcp_global_slots_localized_hip(
+    gathered: torch.Tensor,
+    positions: torch.Tensor,
+    global_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    out: torch.Tensor,
+    local_lens: torch.Tensor,
+    span: int,
+    world: int,
+    rank: int,
+) -> torch.Tensor:
+    """``dcp_global_slots_hip``, then ``dcp_localize_compact`` of those slots, in one
+    launch: writes this rank's rows (slot // world) compacted to the front of ``out``,
+    -1 after, and their int32 counts to ``local_lens``; returns ``out``."""
+    _global_localized_module(world).run(
+        gathered, positions, global_lens, page_table, out, local_lens, span, rank
     )
     return out
 

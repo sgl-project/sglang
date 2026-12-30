@@ -14,6 +14,7 @@ import PIL
 import torch
 from einops import rearrange
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models import (
     DiTConfig,
     EncoderConfig,
@@ -27,7 +28,6 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 )
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.configs.utils import update_config_from_args
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
@@ -112,7 +112,9 @@ def shard_rotary_emb_for_sp(emb):
     lengths pad by repeating the last row (position labels, never attention
     K/V, so the pad value only needs to stay finite)."""
     try:
-        from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import shard_seq
+        from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
+            shard_seq,
+        )
 
         return shard_seq(emb, dim=0, pad_mode="repeat_last")[0]
     except Exception:
@@ -180,9 +182,19 @@ class PipelineConfig:
     vae_config: VAEConfig = field(default_factory=VAEConfig)
     vae_precision: str = "fp32"
     vae_decode_precision: str | None = None
+    # Optional light decoder loaded beside the VAE; requests pick one with
+    # SamplingParams.vae_decoder. Models set light_decoder_arch to the
+    # architecture that matches their latent space.
+    light_decoder_path: str | None = None
+    light_decoder_arch: str | None = None
+    default_vae_decoder: str = "full"
     # Optional request-scoped override. The loader keeps the reference decode
     # dtype resident so lossless requests never consume pre-rounded weights.
     vae_decode_precision_high: str | None = None
+    # SamplingParams.step_precision for quality="high" requests that send none,
+    # once validated for this model; None keeps every step on the server's
+    # precision.
+    high_quality_step_precision: dict | None = None
     vae_tiling: bool = True
     vae_slicing: bool = False
     vae_sp: bool = True
@@ -241,11 +253,22 @@ class PipelineConfig:
         del server_args
         return ()
 
+    def resident_component_gb(self, server_args: Any) -> dict[str, float]:
+        """GiB per GPU of auxiliary components the automatic memory policy keeps
+        resident once keep_resident_min_available_gb plus that much is free."""
+        del server_args
+        return {}
+
     def unloaded_checkpoint_components(self, server_args: Any) -> tuple[str, ...]:
         """model_index.json components this deployment does not load, for the
         automatic memory policy."""
         del server_args
         return ()
+
+    def checkpoint_subfolder(self, server_args: Any) -> str | None:
+        """Repository subfolder holding the model_index.json this deployment
+        loads, for sizing the checkpoint before the pipeline resolves it."""
+        return server_args.model_subfolder
 
     def get_supported_task_types(self) -> tuple[ModelTaskType, ...]:
         """Return the tasks implemented by this configured pipeline.
@@ -836,7 +859,8 @@ class PipelineConfig:
     def _unpad_and_unpack_latents(self, latents, audio_latents, batch, vae, audio_vae):
         raise NotImplementedError("not yet implemented")
 
-    def gather_denoising_env_static_for_sp(self, batch, cond_kwargs: dict | None):
+    def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
+        """Restore full conditioning for trainer replay after sequence parallelism."""
         return cond_kwargs
 
     @staticmethod
@@ -928,6 +952,30 @@ class PipelineConfig:
         )
 
         # VAE configuration
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-path",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_path",
+            default=PipelineConfig.light_decoder_path,
+            help="Weights of a light decoder (TAESD/TAEHV family) to load beside "
+            "the VAE. Requests opt in with vae_decoder='light'.",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}light-decoder-arch",
+            type=str,
+            dest=f"{prefix_with_dot.replace('-', '_')}light_decoder_arch",
+            default=None,
+            help="Light decoder architecture, e.g. taef1, taew2_1 or taeh3; "
+            "defaults to the model's own",
+        )
+        parser.add_argument(
+            f"--{prefix_with_dot}default-vae-decoder",
+            type=str,
+            choices=["full", "light"],
+            dest=f"{prefix_with_dot.replace('-', '_')}default_vae_decoder",
+            default=None,
+            help="Decoder for requests that do not set vae_decoder (default: full)",
+        )
         parser.add_argument(
             f"--{prefix_with_dot}vae-precision",
             type=str,
@@ -1122,19 +1170,17 @@ class PipelineConfig:
                     model_path,
                     backend=kwargs.get("backend"),
                     model_id=kwargs.get("model_id"),
+                    revision=kwargs.get("revision"),
                 )
                 if model_info is None:
                     from sglang.multimodal_gen.registry import (
-                        _PIPELINE_CONFIG_REGISTRY,
-                        _discover_and_register_pipelines,
+                        get_declared_pipeline_names,
                     )
 
-                    _discover_and_register_pipelines()
-                    available_pipelines = list(_PIPELINE_CONFIG_REGISTRY.keys())
                     raise ValueError(
                         f"Could not get model info for '{model_path}'. "
                         f"If using a safetensors file, please specify a valid pipeline_class_name. "
-                        f"Available pipelines with config classes: {available_pipelines}"
+                        f"Known pipelines: {get_declared_pipeline_names()}"
                     )
                 pipeline_config_cls = model_info.pipeline_config_cls
         else:
@@ -1143,6 +1189,7 @@ class PipelineConfig:
                     model_path,
                     backend=kwargs.get("backend"),
                     model_id=kwargs.get("model_id"),
+                    revision=kwargs.get("revision"),
                 )
             except (ValueError, OSError):
                 if (
