@@ -2318,7 +2318,7 @@ class TritonAttnBackend(AttentionBackend):
         # sliding-window / ragged / topk>1), so we fall through to
         # extend_attention_fwd below. Correctness is never at risk.
         # Route target-verify to the grouped-head kernel when eligible, else the
-        # per-head split-KV kernel.
+        # per-head split-KV kernel. None of them returns the lse.
         verify_options = {}
         if self.verify_mla_draft_fwd is not None:
             verify_fwd = self.verify_mla_draft_fwd
@@ -2332,6 +2332,7 @@ class TritonAttnBackend(AttentionBackend):
         if (
             verify_fwd is not None
             and score_mod is None
+            and not return_lse
             and forward_batch.forward_mode.is_target_verify()
             and verify_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),

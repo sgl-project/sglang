@@ -5,6 +5,7 @@ it, so this combine merges the prefix splits and the draft keys in one pass, sev
 draft rows per program.
 """
 
+import torch
 import triton
 import triton.language as tl
 
@@ -115,7 +116,11 @@ def _verify_window_combine_stage2(
             other=0.0,
         ).to(tl.float32)
         l_acc = tl.sum(w, axis=0)
-        o_prefix = tl.sum(o_s * w[:, :, None], axis=0) / l_acc[:, None]
+        # a request can have no prefix key at all: weight 0 below (lse -inf), not 0 / 0
+        o_prefix = (
+            tl.sum(o_s * w[:, :, None], axis=0)
+            / tl.where(l_acc > 0, l_acc, 1.0)[:, None]
+        )
         lse_prefix = m + tl.log(l_acc)
 
         # ---- (b) these rows against the draft keys ----------------------------
@@ -177,6 +182,33 @@ class WindowedVerifyMLA(VerifyMLA):
     @staticmethod
     def block_config(head_dim):
         return _BLOCK_CONFIG.get(head_dim) or VerifyMLA.block_config(head_dim)
+
+    def _alloc(self, max_bs):
+        self.max_bs = max_bs
+        # bs x _num_splits(bs) peaks well below max_bs x MAX_N_SPLITS, so the partials
+        # are flat and viewed per launch. Allocated once: captured graphs keep the address.
+        pairs = max(bs * self._num_splits(bs) for bs in range(1, max_bs + 1))
+        rows = pairs * self.h_q * self.l_pad
+        self._flat_out = torch.empty(
+            rows * self.v_head_dim, dtype=torch.float32, device=self.device
+        )
+        self._flat_lse = torch.empty(rows, dtype=torch.float32, device=self.device)
+
+    def _partials(self, bs, num_splits):
+        """One launch's views, [bs, H_Q, num_splits, L_PAD, Dv] and [bs, H_Q, num_splits,
+        L_PAD]. Heads are inside splits in memory, so whether a stride is a multiple of 16,
+        which Triton compiles for, does not depend on num_splits."""
+        shape = (bs, num_splits, self.h_q, self.l_pad)
+        rows = bs * num_splits * self.h_q * self.l_pad
+        att_out = self._flat_out[: rows * self.v_head_dim].view(*shape, self.v_head_dim)
+        return att_out.transpose(1, 2), self._flat_lse[:rows].view(shape).transpose(
+            1, 2
+        )
+
+    def _run_prefix_kernel(self, bs, num_splits, *args, **kwargs):
+        # the combine of the same launch reads the views set here
+        self.att_out, self.att_lse = self._partials(bs, num_splits)
+        super()._run_prefix_kernel(bs, num_splits, *args, **kwargs)
 
     def _run_combine_kernel(
         self,
