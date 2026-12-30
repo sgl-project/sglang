@@ -16,7 +16,7 @@ def create_peer_transport(
 ):
     backend = config.remote_instance_weight_loader_backend
     if backend == RemoteInstanceWeightLoaderBackend.TRANSFER_ENGINE:
-        from .mooncake_transport import MooncakeTransport
+        from .mooncake import MooncakeTransport
 
         engine = config.remote_instance_weight_loader_transfer_engine
         if engine is None:

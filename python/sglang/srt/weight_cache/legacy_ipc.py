@@ -15,7 +15,7 @@ from sglang.srt.model_loader.loader import _initialize_model
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 
 from .coordinator import sync_result
-from .transport import TORCH_IPC_BACKEND, WeightCacheTransportBackend
+from .transports.ipc import TORCH_IPC_BACKEND, WeightCacheTransportBackend
 from .utils import daemon_alive
 
 logger = logging.getLogger(__name__)

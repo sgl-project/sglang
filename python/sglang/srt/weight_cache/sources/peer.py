@@ -14,7 +14,6 @@ from sglang.srt.utils.auth import bearer_auth_headers
 from sglang.srt.utils.network import NetworkAddress
 
 from ..config import qwen3_snapshot_support
-from ..peer_transport import create_peer_transport
 from ..schema import SnapshotManifest
 from ..snapshot_loader import (
     SnapshotLookupResult,
@@ -22,6 +21,7 @@ from ..snapshot_loader import (
     SnapshotSource,
     _group_tag,
 )
+from ..transports.factory import create_peer_transport
 
 logger = logging.getLogger(__name__)
 
