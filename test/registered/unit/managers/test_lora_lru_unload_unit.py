@@ -26,7 +26,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
+from sglang.srt.lora.lora_registry import ConcurrentCounter, LoRARef, LoRARegistry
 from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
@@ -232,14 +232,15 @@ class TestSchedulerLoRAUnload(CustomTestCase):
 
 class TestLoRARegistryAcquireRace(CustomTestCase):
     def test_acquire_and_unload_no_toctou_race(self):
-        async def scenario(as_list: bool):
+        """An unload racing an in-flight acquire must wait until the acquired
+        adapter is released instead of unloading it early or breaking release."""
+
+        async def scenario(target, expected_ids):
             ref = LoRARef(lora_id="id-1", lora_name="adapter-a", lora_path="/a")
             registry = LoRARegistry([ref])
-            unregistered = asyncio.Event()
             unloaded = asyncio.Event()
 
             async def do_acquire():
-                target = ["adapter-a"] if as_list else "adapter-a"
                 lora_id = await registry.acquire(target)
                 await asyncio.sleep(0)
                 self.assertFalse(unloaded.is_set())
@@ -248,33 +249,51 @@ class TestLoRARegistryAcquireRace(CustomTestCase):
 
             async def do_unload():
                 removed_id = await registry.unregister("adapter-a")
-                unregistered.set()
                 await registry.wait_for_unload(removed_id)
                 unloaded.set()
                 return removed_id
 
-            # Hold the counter condition so acquire() pauses at increment();
-            # unregister() must remain blocked until acquire() increments and releases writer_lock.
-            async with registry._counters["id-1"]._condition:
+            orig_increment = ConcurrentCounter.increment
+            yielded = False
+
+            async def yielding_increment(counter_self, n=1, notify_all=True):
+                nonlocal yielded
+                if not yielded:
+                    yielded = True
+                    await asyncio.sleep(0)
+                await orig_increment(counter_self, n=n, notify_all=notify_all)
+
+            with patch.object(ConcurrentCounter, "increment", yielding_increment):
                 acquire_task = asyncio.create_task(do_acquire())
-                await asyncio.sleep(0)
                 unload_task = asyncio.create_task(do_unload())
-                await asyncio.sleep(0)
-                self.assertFalse(unregistered.is_set())
+                try:
+                    acquired, removed = await asyncio.wait_for(
+                        asyncio.gather(acquire_task, unload_task),
+                        timeout=STEP_TIMEOUT_S,
+                    )
+                finally:
+                    for task in (acquire_task, unload_task):
+                        task.cancel()
+                    await asyncio.gather(
+                        acquire_task, unload_task, return_exceptions=True
+                    )
 
-            acquired, removed = await asyncio.wait_for(
-                asyncio.gather(acquire_task, unload_task),
-                timeout=STEP_TIMEOUT_S,
-            )
             self.assertEqual(removed, "id-1")
-            self.assertEqual(acquired, ["id-1"] if as_list else "id-1")
-            self.assertNotIn("id-1", registry._counters)
+            self.assertEqual(acquired, expected_ids)
+            self.assertTrue(unloaded.is_set())
 
-        for as_list in (False, True):
-            with self.subTest(as_list=as_list):
-                asyncio.run(scenario(as_list))
+        cases = (
+            ("str", "adapter-a", "id-1"),
+            ("list", ["adapter-a", None, "adapter-a"], ["id-1", None, "id-1"]),
+        )
+        for name, target, expected_ids in cases:
+            with self.subTest(case=name):
+                asyncio.run(scenario(target, expected_ids))
 
     def test_wait_for_unload_asserts_unregistered_by_lora_id(self):
+        """wait_for_unload must reject an adapter that is still registered,
+        even when its lora_id differs from its lora_name."""
+
         async def scenario():
             ref = LoRARef(lora_id="id-1", lora_name="adapter-a", lora_path="/a")
             registry = LoRARegistry([ref])

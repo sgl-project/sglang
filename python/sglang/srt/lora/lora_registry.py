@@ -14,7 +14,7 @@
 
 
 import asyncio
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from typing import Callable, Dict, List, Optional, Union
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -233,15 +233,11 @@ class LoRARegistry:
         elif isinstance(lora_name, list):
             async with self._registry_lock.writer_lock:
                 lora_ids = [_lookup(name) for name in lora_name]
-                # Increment the counters while still holding the lock so a concurrent
-                # unregister() + wait_for_unload() cannot observe count == 0 and delete them.
-                await asyncio.gather(
-                    *[
-                        self._counters[id].increment(notify_all=False)
-                        for id in lora_ids
-                        if id is not None
-                    ]
-                )
+                # Hold writer_lock across increment so unload cannot observe count == 0.
+                for lora_id, count in Counter(
+                    lora_id for lora_id in lora_ids if lora_id is not None
+                ).items():
+                    await self._counters[lora_id].increment(n=count, notify_all=False)
             return lora_ids
         else:
             raise TypeError("lora_name must be either a string or a list of strings.")
