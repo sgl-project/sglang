@@ -29,7 +29,6 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.cube_sparse_attn im
     CubeSparseAttentionMetadata,
     CubeSparseAttentionMetadataBuilder,
 )
-from sglang.multimodal_gen.runtime.loader.skipped_component import is_skipped_component
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -1085,8 +1084,6 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             else "transformer"
         )
         transformer = getattr(self, name)
-        if is_skipped_component(transformer):
-            transformer.raise_unavailable(stage_role=self.role_affinity)
         manager = self._component_residency_manager
         if manager is None:
             return transformer

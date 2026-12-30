@@ -1854,8 +1854,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             strength: LoRA strength(s) for merge, default 1.0. Can be a float or a list of floats.
             merge_mode: Optional per-request LoRA merge mode.
         """
-        if err := self._skip_dit_load_error("set LoRA adapters"):
-            return OutputBatch(error=err)
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
@@ -1886,8 +1884,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             target: Which transformer(s) to merge.
             strength: LoRA strength for merge, default 1.0.
         """
-        if err := self._skip_dit_load_error("merge LoRA weights"):
-            return OutputBatch(error=err)
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
@@ -1905,8 +1901,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         Args:
             target: Which transformer(s) to unmerge.
         """
-        if err := self._skip_dit_load_error("unmerge LoRA weights"):
-            return OutputBatch(error=err)
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:

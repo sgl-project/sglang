@@ -70,8 +70,6 @@ class GPUWorkerPostTrainingMixin:
     def init_weights_update_group(
         self, req: InitWeightsUpdateGroupReqInput
     ) -> tuple[bool, str]:
-        if err := self._skip_dit_load_error("initialize a DiT weight update group"):
-            return False, err
         if req.group_name in self._weights_update_groups:
             return False, f"Group {req.group_name} already exists"
         engine_world = get_world_group()
@@ -88,16 +86,9 @@ class GPUWorkerPostTrainingMixin:
         )
         return True, "Initialized weight update group"
 
-    def _skip_dit_load_error(self, action: str) -> str | None:
-        if not self.server_args.skip_dit_load:
-            return None
-        return f"Cannot {action} when server was started with --skip-dit-load"
-
     def update_weights_from_distributed(
         self, req: UpdateWeightsFromDistributedReqInput
     ) -> tuple[bool, str]:
-        if err := self._skip_dit_load_error("update DiT weights"):
-            return False, err
         group = self._weights_update_groups.get(req.group_name)
         if group is None:
             return False, f"Unknown weight update group {req.group_name}"
@@ -126,8 +117,6 @@ class GPUWorkerPostTrainingMixin:
     ) -> tuple[bool, str]:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
-        if err := self._skip_dit_load_error("update DiT weights"):
-            return False, err
 
         self._restore_server_lora()
         updater = WeightsUpdater(self.pipeline)
@@ -147,8 +136,6 @@ class GPUWorkerPostTrainingMixin:
     ) -> tuple[bool, str]:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
-        if err := self._skip_dit_load_error("update DiT weights"):
-            return False, err
 
         payload, error = self._select_own_gpu_payload(
             payloads=req.serialized_named_tensors,
@@ -180,8 +167,6 @@ class GPUWorkerPostTrainingMixin:
     ) -> tuple[bool, str]:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
-        if err := self._skip_dit_load_error("check DiT weights"):
-            return False, err
 
         checker = TensorUpdateChecker(self.pipeline)
         result = checker.verify_across_tp(
@@ -239,8 +224,6 @@ class GPUWorkerPostTrainingMixin:
     ) -> dict[str, str]:
         if not self.pipeline:
             return {"error": "Pipeline is not initialized"}
-        if err := self._skip_dit_load_error("compute DiT weight checksums"):
-            return {"error": err}
 
         all_modules = get_updatable_modules(self.pipeline)
         names = module_names if module_names is not None else list(all_modules.keys())

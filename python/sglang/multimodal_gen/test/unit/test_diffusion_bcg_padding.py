@@ -1509,7 +1509,6 @@ class TestBCGWeightChangeAfterCapture(unittest.TestCase):
         stage._bcg_runners = {(id(eager), "lossless"): self.runner}
         self.worker = GPUWorker.__new__(GPUWorker)
         self.worker.metrics = None
-        self.worker.server_args = SimpleNamespace(skip_dit_load=False)
         self.worker.pipeline = MagicMock(spec=LoRAPipeline)
         self.worker.pipeline.stages = [stage]
 
