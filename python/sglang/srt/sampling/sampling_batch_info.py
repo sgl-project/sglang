@@ -223,12 +223,7 @@ class SamplingBatchInfo:
             self.sampling_mask_batch_indices = None
             self.sampling_support_logprobs_capture_indices = None
         self.sampling_mask_top_ks = (
-            [
-                r.sampling_params.top_k
-                if r.captures_sampling and r.return_sampling_mask
-                else 1
-                for r in reqs
-            ]
+            [r.sampling_params.top_k if r.return_sampling_mask else 1 for r in reqs]
             if mask_rows
             else None
         )
