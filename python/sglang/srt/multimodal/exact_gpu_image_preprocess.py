@@ -244,32 +244,44 @@ def _device_normalization_table(
         torch.cuda.current_device() if device.index is None else int(device.index)
     )
     resolved_device = torch.device("cuda", device_index)
+    consumer_stream = torch.cuda.current_stream(resolved_device)
     cache_key = (lut_key, device_index, target_dtype)
     with _DEVICE_LUT_CACHE_LOCK:
         cached = _DEVICE_LUT_CACHE.get(cache_key)
         if cached is not None:
             _DEVICE_LUT_CACHE.move_to_end(cache_key)
+            # keep cached LUT storage alive until kernels queued on this stream
+            # finish even if another worker evicts the entry from the shared LRU
+            cached.record_stream(consumer_stream)
             return cached
         pool = _DEVICE_LUT_MEM_POOLS.get(device_index)
         if pool is None:
             with torch.cuda.device(resolved_device):
                 pool = _DEVICE_LUT_MEM_POOLS[device_index] = torch.cuda.MemPool()
 
+    lut_host = (
+        lut if target_dtype == torch.float32 else lut.to(dtype=target_dtype)
+    ).contiguous()
     with (
         torch.inference_mode(False),
         torch.cuda.device(resolved_device),
         torch.cuda.use_mem_pool(pool, device=resolved_device),
     ):
-        device_lut = lut.to(device=resolved_device, dtype=target_dtype).contiguous()
+        device_lut = lut_host.to(device=resolved_device)
+    # wait for the 3 KiB upload on the creating stream before publishing into
+    # the shared LRU so a worker on another stream cannot read stale memory
+    consumer_stream.record_event().synchronize()
 
     with _DEVICE_LUT_CACHE_LOCK:
         existing = _DEVICE_LUT_CACHE.get(cache_key)
         if existing is not None:
             _DEVICE_LUT_CACHE.move_to_end(cache_key)
+            existing.record_stream(consumer_stream)
             return existing
         while len(_DEVICE_LUT_CACHE) >= _DEVICE_LUT_CACHE_MAX_SIZE:
             _DEVICE_LUT_CACHE.popitem(last=False)
         _DEVICE_LUT_CACHE[cache_key] = device_lut
+        device_lut.record_stream(consumer_stream)
     return device_lut
 
 

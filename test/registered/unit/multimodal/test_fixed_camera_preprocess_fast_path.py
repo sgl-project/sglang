@@ -6,6 +6,7 @@ import asyncio
 import io
 import unittest
 import warnings
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -279,6 +280,86 @@ class TestResolutionGeometryPlanCacheAndMropeCache(CustomTestCase):
             )
         self.assertEqual(len(cache), 4)
 
+    def test_device_lut_cache_records_consumer_stream_and_syncs_upload(self):
+        events: list[str] = []
+        recorded_streams: list[object] = []
+
+        class _FakeStream:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def record_event(self):
+                stream_name = self.name
+
+                class _FakeEvent:
+                    def synchronize(self) -> None:
+                        # publication must happen only after upload sync completes
+                        events.append(
+                            f"sync:{stream_name}:{len(exact_mod._DEVICE_LUT_CACHE)}"
+                        )
+
+                return _FakeEvent()
+
+        class _TrackedLut(torch.Tensor):
+            def record_stream(self, stream) -> None:
+                recorded_streams.append(stream)
+
+        stream_a, stream_b = _FakeStream("a"), _FakeStream("b")
+        active_stream = stream_a
+        cpu_lut = torch.linspace(-1.0, 1.0, 3 * 256, dtype=torch.float32).view(3, 256)
+        orig_to = torch.Tensor.to
+
+        def fake_to(tensor, *args, **kwargs):
+            if kwargs.get("device") == torch.device("cuda", 0):
+                events.append("upload")
+                return tensor.clone().as_subclass(_TrackedLut)
+            return orig_to(tensor, *args, **kwargs)
+
+        saved_cache = dict(exact_mod._DEVICE_LUT_CACHE)
+        saved_pools = dict(exact_mod._DEVICE_LUT_MEM_POOLS)
+        exact_mod._DEVICE_LUT_CACHE.clear()
+        exact_mod._DEVICE_LUT_MEM_POOLS[0] = object()
+        try:
+            with (
+                patch.object(
+                    exact_mod.torch.cuda,
+                    "current_stream",
+                    side_effect=lambda _dev: active_stream,
+                ),
+                patch.object(
+                    exact_mod.torch.cuda, "device", side_effect=lambda _d: nullcontext()
+                ),
+                patch.object(
+                    exact_mod.torch.cuda,
+                    "use_mem_pool",
+                    side_effect=lambda *_a, **_kw: nullcontext(),
+                ),
+                patch.object(torch.Tensor, "to", fake_to),
+            ):
+                lut_a = exact_mod._device_normalization_table(
+                    cpu_lut,
+                    lut_key=("stream-test",),
+                    device=torch.device("cuda", 0),
+                    output_dtype=torch.bfloat16,
+                )
+                active_stream = stream_b
+                lut_b = exact_mod._device_normalization_table(
+                    cpu_lut,
+                    lut_key=("stream-test",),
+                    device=torch.device("cuda", 0),
+                    output_dtype=torch.bfloat16,
+                )
+        finally:
+            exact_mod._DEVICE_LUT_CACHE.clear()
+            exact_mod._DEVICE_LUT_CACHE.update(saved_cache)
+            exact_mod._DEVICE_LUT_MEM_POOLS.clear()
+            exact_mod._DEVICE_LUT_MEM_POOLS.update(saved_pools)
+
+        self.assertIs(lut_a, lut_b)
+        self.assertEqual(lut_a.dtype, torch.bfloat16)
+        self.assertEqual(events, ["upload", "sync:a:0"])
+        self.assertEqual(recorded_streams, [stream_a, stream_b])
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestFixedCameraExactGpuParity(CustomTestCase):
@@ -369,6 +450,53 @@ class TestFixedCameraExactGpuParity(CustomTestCase):
         self.assertLessEqual(
             len(exact_mod._DEVICE_LUT_CACHE), exact_mod._DEVICE_LUT_CACHE_MAX_SIZE
         )
+
+        # cached CUDA LUT must record each consumer stream and stay bit-exact under
+        # cross-stream LRU eviction while a resize kernel is queued on another stream
+        s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+        recorded: list[tuple[int, int]] = []
+        orig_record_stream = torch.Tensor.record_stream
+
+        def tracking_record_stream(tensor, stream):
+            recorded.append((tensor.data_ptr(), int(stream.cuda_stream)))
+            return orig_record_stream(tensor, stream)
+
+        exact_mod._DEVICE_LUT_CACHE.clear()
+        batch = _real_pils(18)
+        ref_bf16 = ref_ip(batch, device="cpu", return_tensors="pt")["pixel_values"].to(
+            torch.bfloat16
+        )
+        with patch.object(torch.Tensor, "record_stream", tracking_record_stream):
+            with torch.cuda.stream(s1):
+                px1, _, _ = exact_ip.try_fast_preprocess_batch(
+                    batch, image_kwargs={}, device="cuda", output_dtype=torch.bfloat16
+                )
+            with torch.cuda.stream(s2):
+                px2, _, _ = exact_ip.try_fast_preprocess_batch(
+                    batch, image_kwargs={}, device="cuda", output_dtype=torch.bfloat16
+                )
+        lut_entry = next(iter(exact_mod._DEVICE_LUT_CACHE.values()))
+        lut_streams = [st for ptr, st in recorded if ptr == lut_entry.data_ptr()]
+        self.assertIn(int(s1.cuda_stream), lut_streams)
+        self.assertIn(int(s2.cuda_stream), lut_streams)
+        # evict the LUT from another stream while s1's kernel is in flight
+        with torch.cuda.stream(s1):
+            px3, _, _ = exact_ip.try_fast_preprocess_batch(
+                batch, image_kwargs={}, device="cuda", output_dtype=torch.bfloat16
+            )
+        with torch.cuda.stream(s2):
+            dummy_lut = torch.zeros((3, 256), dtype=torch.float32)
+            for i in range(exact_mod._DEVICE_LUT_CACHE_MAX_SIZE + 4):
+                exact_mod._device_normalization_table(
+                    dummy_lut,
+                    lut_key=("evict", i),
+                    device=torch.device("cuda", 0),
+                    output_dtype=torch.bfloat16,
+                )
+        s1.synchronize()
+        s2.synchronize()
+        for px in (px1, px2, px3):
+            self.assertTrue(torch.equal(px.cpu(), ref_bf16))
 
         # alternate both 8 MiB pinned staging slots + test oversized > 8 MiB fallback (2x 1080p)
         for step in range(4):
