@@ -423,14 +423,19 @@ def hoist_json_schema_defs(schema: Any) -> None:
 
 
 def _find_common_prefix(s1: str, s2: str) -> str:
-    prefix = ""
     min_length = min(len(s1), len(s2))
-    for i in range(0, min_length):
-        if s1[i] == s2[i]:
-            prefix += s1[i]
+    if s1[:min_length] == s2[:min_length]:
+        return s1[:min_length]
+    # Binary search for the first differing character, using C-level slice
+    # comparisons instead of O(n) character-by-character string concatenation.
+    lo, hi = 0, min_length
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if s1[:mid] == s2[:mid]:
+            lo = mid
         else:
-            break
-    return prefix
+            hi = mid - 1
+    return s1[:lo]
 
 
 def _partial_json_loads(input_str: str, flags: Allow) -> Tuple[Any, int]:
