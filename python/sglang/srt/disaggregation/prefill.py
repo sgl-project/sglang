@@ -1556,6 +1556,9 @@ class SchedulerDisaggregationPrefillMixin:
         )
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
+        poll_before_launch = (
+            self._supports_result_wait_polling() and get_parallel().attn_dp_size == 1
+        )
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False
@@ -1599,6 +1602,7 @@ class SchedulerDisaggregationPrefillMixin:
             ):
                 skip_batch_creation = False
 
+            pending = self.inflight_steps.oldest() if self.last_batch else None
             # Keep at most two batches in flight. On shutdown, launch nothing new
             # except the one selection whose MLP-sync gather carries this rank's
             # ShutdownReq to the other attention-DP ranks.
@@ -1628,8 +1632,21 @@ class SchedulerDisaggregationPrefillMixin:
                 # Skip batch creation next round to avoid repeated preparation failures.
                 skip_batch_creation = batch is None
 
-                # Launch the current batch
                 if batch:
+                    # A long forward can delay the preceding KV send by a full step.
+                    # Only retire complete batches that all ranks can process now.
+                    if (
+                        poll_before_launch
+                        and pending is not None
+                        and pending.batch.chunked_req is None
+                        and self.is_disagg_prefill_batch_result_ready(
+                            pending.result, batch_result_completion_status
+                        )
+                    ):
+                        self.inflight_steps.popleft()
+                        self.process_batch_result(pending.batch, pending.result)
+                        pending = None
+
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(batch)
                     _prefetch_last_send_indices(self, batch)
@@ -1643,7 +1660,7 @@ class SchedulerDisaggregationPrefillMixin:
                         self._apply_war_barrier()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
 
-            if self.last_batch:
+            if pending is not None:
                 # L3 I/O (fenced on forward_stream) also makes the wait poll, so
                 # prefetch completions and write acks land during the forward.
                 pump_hicache = (
@@ -1662,11 +1679,10 @@ class SchedulerDisaggregationPrefillMixin:
                         and self.disagg_prefill_transfer_queue
                     )
                 ):
-                    oldest_batch_result = self.inflight_steps.oldest().result
                     if (
                         not self.gracefully_exit
                         and not self.is_disagg_prefill_batch_result_ready(
-                            oldest_batch_result, batch_result_completion_status
+                            pending.result, batch_result_completion_status
                         )
                     ):
                         waiting_for_batch_result = True
@@ -1690,9 +1706,8 @@ class SchedulerDisaggregationPrefillMixin:
                                 skip_batch_creation = False
                         self._yield_gil_if_needed()
                         continue
-                # Process the oldest batch result.
-                oldest = self.inflight_steps.popleft()
-                self.process_batch_result(oldest.batch, oldest.result)
+                self.inflight_steps.popleft()
+                self.process_batch_result(pending.batch, pending.result)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
