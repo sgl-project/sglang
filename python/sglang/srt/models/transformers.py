@@ -73,7 +73,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
-from sglang.srt.utils import get_device
+from sglang.srt.utils import get_device, is_npu
 from sglang.srt.utils.custom_op import direct_register_custom_op
 
 
@@ -1492,7 +1492,7 @@ class MultiModalMixin:
         if not item.has_cuda_ipc_proxy():
             return False
         reconstructed_feature = isinstance(item.feature, CudaIpcTensorTransportProxy)
-        if target_device is not None and target_device.type == "cuda":
+        if target_device is not None and target_device.type in ("cuda", "npu"):
             device_index = (
                 target_device.index
                 if target_device.index is not None
@@ -1500,7 +1500,9 @@ class MultiModalMixin:
             )
         else:
             device_index = (
-                torch.cuda.current_device() if torch.cuda.is_available() else 0
+                torch.cuda.current_device()
+                if torch.cuda.is_available() or is_npu()
+                else 0
             )
         item.reconstruct(device_index)
         return reconstructed_feature
