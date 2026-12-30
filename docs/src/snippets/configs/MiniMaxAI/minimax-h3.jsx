@@ -827,7 +827,9 @@ return {
       let automaticAttention = "FlashAttention (auto)";
       if (["mi300x", "mi355x"].includes(s.hw)) {
         automaticAttention = "AITER (auto)";
-      } else if (topology.ring_degree === 1 && ["b200", "b300", "gb200", "gb300"].includes(s.hw)) {
+      } else if (topology.ring_degree === 1 && ["b200", "gb200"].includes(s.hw)) {
+        automaticAttention = "FlashInfer cute-dsl / cuDNN / FA (auto)";
+      } else if (topology.ring_degree === 1 && ["b300", "gb300"].includes(s.hw)) {
         automaticAttention = "Dynamic cuDNN / FA (auto)";
       } else if (topology.ring_degree === 1 && ["rtx5090", "rtx4090"].includes(s.hw)) {
         automaticAttention = "Torch SDPA (auto)";
