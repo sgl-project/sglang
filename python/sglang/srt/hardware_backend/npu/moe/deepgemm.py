@@ -7,6 +7,7 @@ Weight packing and tiled execution adapted from randgun/sglang's dsv41-perf-1202
 from __future__ import annotations
 
 from functools import partial
+from inspect import signature
 from typing import TYPE_CHECKING
 
 import torch
@@ -25,6 +26,21 @@ if TYPE_CHECKING:
 # DeepGEMM's low-latency path reserves 16 blocks of 256 routing slots
 # per source rank and expert (kNumFastSrcSlotsPerExpert).
 LOW_LATENCY_MAX_ROWS = 4096
+_COMBINE_MASK_BITS = 32
+
+
+def should_scale_in_topk(top_k: int) -> bool:
+    """Choose where to scale routed experts before the router is constructed."""
+    if not 1 <= top_k <= _COMBINE_MASK_BITS:
+        raise ValueError(
+            f"DeepGEMM requires routed Top-K in [1, {_COMBINE_MASK_BITS}], got {top_k}"
+        )
+
+    from deep_gemm.mega import inference
+
+    # Post-scaling needs one extra mask bit for the shared FFN.
+    params = signature(inference.fp8_fp4_mega_moe).parameters
+    return top_k == _COMBINE_MASK_BITS or "shared_routed_post_scale" not in params
 
 
 def _validate_runtime_config(
@@ -187,9 +203,8 @@ class DeepGemmMegaMoE:
             raise ValueError("DeepGEMM requires one or two replicated shared experts")
         # The shared FFN packs all shared experts into one wider projection.
         self.geometry["num_shared_experts"] = moe.n_shared_experts
-        # All layers and tiles reuse one workspace. Switching Combine modes
-        # can leave stale results in it. Hash routes may repeat an expert,
-        # so use general Combine throughout a model with hash layers.
+        # Hash routes may repeat an expert. Use general Combine for the whole
+        # model because switching modes on one workspace can expose stale rows.
         has_hash_layers = getattr(moe.config, "num_hash_layers", 0) > 0
         self.low_latency = (
             False if has_hash_layers or self.capacity > LOW_LATENCY_MAX_ROWS else None
@@ -204,7 +219,6 @@ class DeepGemmMegaMoE:
         self._shared_expert = moe.shared_experts
 
     def buffer_key(self, is_draft: bool):
-        # Changing Combine modes on the same allocation can expose stale results.
         return self.group, "deepgemm", is_draft, self.low_latency
 
     def route_slots(self, is_draft: bool, rows: int):
@@ -223,8 +237,10 @@ class DeepGemmMegaMoE:
             raise RuntimeError(
                 "Warm up DeepGEMM before graph capture to pack shared weights"
             )
-        if self._shared_expert is None or self.routed is None:
-            raise RuntimeError("DeepGEMM requires routed and shared expert weights")
+        if self.routed is None:
+            raise RuntimeError("DeepGEMM requires packed MXFP4 routed experts")
+        if self._shared_expert is None:
+            raise RuntimeError("DeepGEMM requires a replicated MXFP8 shared FFN")
         gate_up = self._shared_expert.gate_up_proj
         down = self._shared_expert.down_proj
         packed = self.ops.transform_weights_for_mega_moe(
