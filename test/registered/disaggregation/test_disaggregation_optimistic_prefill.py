@@ -237,6 +237,10 @@ class TestOptimisticPrefillFailure(
                 FORCE_RETRY_PROB
             ),
             envs.SGLANG_TEST_DISAGG_FAILURE_PROB.override(FORCE_RETRY_PROB),
+            # An injected failure can leave the peer waiting after the router
+            # returns 5xx. Let those requests time out before the 30s flush.
+            envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.override(10),
+            envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.override(10),
         ):
             cls.launch_all()
 
