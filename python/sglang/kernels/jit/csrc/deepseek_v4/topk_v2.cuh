@@ -327,6 +327,53 @@ SGL_DEVICE void ragged_window_topk(
   }
 }
 
+// Emit the selected row-local indices in ascending order without another launch.
+// A tile covers 32K indices regardless of the row length. No padding reaches this
+// path: short rows already write the identity followed by -1.
+SGL_DEVICE void
+write_ordered_indices(const int32_t* selected, int32_t* out, uint32_t topk, uint32_t seq_len, int32_t offset) {
+  static_assert(kBlockSize == 32 * 32);
+  constexpr uint32_t kTile = 32 * kBlockSize;
+  __shared__ uint32_t bitmap[kBlockSize];
+  __shared__ uint32_t counts[32];
+  const auto tx = threadIdx.x;
+  const auto lane = tx % 32;
+  const auto warp = tx / 32;
+  uint32_t written = 0;
+  for (uint32_t start = 0; start < seq_len; start += kTile) {
+    bitmap[tx] = 0;
+    __syncthreads();  // also publishes the selected indices
+    for_each_item(topk, [&](uint32_t i, uint32_t) {
+      const auto idx = static_cast<uint32_t>(selected[i]) - start;
+      if (idx < kTile && idx < seq_len - start) atomicOr(&bitmap[idx / 32], 1u << (idx % 32));
+    });
+    __syncthreads();
+
+    auto bits = bitmap[tx];
+    const uint32_t n = __popc(bits);
+    const auto prefix = device::warp::inclusive_sum<32>(n, lane);
+    if (lane == 31) counts[warp] = prefix;
+    __syncthreads();
+    const auto count = counts[lane];
+    const auto prior = device::warp::reduce_sum<32>(lane < warp ? count : 0u);
+    auto pos = written + prior + prefix - n;
+    while (bits != 0) {
+      out[pos++] = static_cast<int32_t>(start + 32 * tx + __ffs(bits) - 1) + offset;
+      bits &= bits - 1;
+    }
+    written += device::warp::reduce_sum<32>(count);
+    if (start + kTile >= seq_len) break;
+    __syncthreads();
+  }
+
+  // Invalid scores can leave duplicate or out-of-window fallback indices.
+  // Match the selector's requirement that all topk slots are safe to dereference.
+  if (written != topk) [[unlikely]] {
+    __syncthreads();
+    for_each_item(topk, [&](uint32_t i, uint32_t) { out[i] = static_cast<int32_t>(i) + offset; });
+  }
+}
+
 /**
  * \brief Ragged (prefill) top-k: select inside a per-row window, emit indices
  * rebased onto the flattened KV.
@@ -354,7 +401,7 @@ SGL_DEVICE void ragged_window_topk(
  *     reordering.
  * It must however land after the PDL wait, or the indexer overwrites it.
  */
-template <bool kPDL>
+template <bool kPDL, bool kOrdered>
 TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams params) {
   device::enable_smem_spilling();
   const auto bx = blockIdx.x;
@@ -375,7 +422,13 @@ TOPK_KERNEL void topk_ragged_kernel(const __grid_constant__ TopKRaggedParams par
 
   __shared__ RaggedSmem smem;
   const auto score = params.scores + bx * params.score_stride;
-  ragged_window_topk<kPDL>(score, row_start, seq_len, topk, out, offset, &smem);
+  if constexpr (kOrdered) {
+    __shared__ int32_t selected[kMaxTopK];
+    ragged_window_topk<kPDL>(score, row_start, seq_len, topk, selected, 0, &smem);
+    write_ordered_indices(selected, out, topk, seq_len, offset);
+  } else {
+    ragged_window_topk<kPDL>(score, row_start, seq_len, topk, out, offset, &smem);
+  }
   // PDL trigger secondary at the end the block typically has no use, so ignore it
 }
 
@@ -1719,7 +1772,8 @@ struct TopKKernel {
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
       const tvm::ffi::TensorView out_offsets,
-      const tvm::ffi::TensorView topk_indices) {
+      const tvm::ffi::TensorView topk_indices,
+      const bool order_if_deterministic) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto L = SymbolicSize{"max_seq_len"};
@@ -1767,9 +1821,13 @@ struct TopKKernel {
         .score_stride = S.unwrap(),
         .topk = topk,
     };
+    auto kernel = topk_ragged_kernel<kUsePDL, false>;
+#if SGL_TOPK_MODE == 2 && !defined(USE_ROCM)
+    if (order_if_deterministic) kernel = topk_ragged_kernel<kUsePDL, true>;
+#endif
     LaunchKernel(static_cast<uint32_t>(B.unwrap()), kBlockSize, device_.unwrap())
         .config({.use_pdl = kUsePDL})
-        .launch(topk_ragged_kernel<kUsePDL>, params);
+        .launch(kernel, params);
   }
 
   /**

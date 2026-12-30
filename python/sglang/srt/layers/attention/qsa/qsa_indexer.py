@@ -701,7 +701,9 @@ class QSAIndexer(MultiPlatformOp):
         )
         if use_topk_v2:
             # Decode rows start at zero, so compressed lengths double as row lengths.
-            block_indices = topk_unfused_v2(logits, compressed_lengths, self.block_topk)
+            block_indices = topk_unfused_v2(
+                logits, compressed_lengths, self.block_topk, order_if_deterministic=True
+            )
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(

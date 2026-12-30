@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -8,13 +9,16 @@ import torch
 from sglang.srt.batch_invariant_ops import (
     disable_batch_invariant_mode,
     enable_batch_invariant_mode,
+    is_batch_invariant_mode_enabled,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
 from sglang.srt.layers.attention.qsa.kernel import qsa_fast_topk
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_fwd_interface_triton,
 )
+from sglang.srt.utils import is_cuda
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="nightly", runner_config="1-gpu-large")
@@ -35,7 +39,12 @@ def batch_invariant_mode() -> Iterator[None]:
 def test_qsa_topk_ragged_ties_and_graph(topk: int) -> None:
     torch.manual_seed(42)
     lengths = [0, 1, 31, 511, 512, 513, 2047, 2048, 2049]
-    logits = torch.randint(0, 32, (len(lengths), 4096), device="cuda").float()
+    width = 4096
+    if not is_batch_invariant_mode_enabled():
+        # Cover a bitmap boundary and a partial third tile.
+        lengths.extend([32767, 32768, 32769, 65537])
+        width = 66048
+    logits = torch.randint(0, 32, (len(lengths), width), device="cuda").float()
     starts = torch.arange(len(lengths), dtype=torch.int32, device="cuda") * 37
     ends = starts + torch.tensor(lengths, dtype=torch.int32, device="cuda")
     expected = torch.full((len(lengths), topk), -1, dtype=torch.int32, device="cuda")
@@ -62,7 +71,7 @@ def test_qsa_decode_topk_repeatability(monkeypatch: pytest.MonkeyPatch) -> None:
     def mock_mqa_decode(
         *args: object, min_scored_len: int, rows_per_request: int, num_query_heads: int
     ) -> torch.Tensor:
-        assert min_scored_len == 0
+        assert min_scored_len == (0 if is_batch_invariant_mode_enabled() else 512)
         assert rows_per_request == 1
         return logits
 
@@ -83,6 +92,8 @@ def test_qsa_decode_topk_repeatability(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         for _ in range(4)
     ]
+    if not is_batch_invariant_mode_enabled():
+        assert torch.all(results[0][:, 1:] > results[0][:, :-1])
     for actual in results[1:]:
         torch.testing.assert_close(actual, results[0], rtol=0, atol=0)
 
@@ -111,5 +122,20 @@ def test_qsa_prefill_batch_invariance() -> None:
         torch.testing.assert_close(actual[:seq], reference, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA top-k v2")
+def test_qsa_v2_block_order() -> None:
+    # The JIT captures the mode at first use. Keep this run off the FlashInfer path.
+    with envs.SGLANG_TOPK_V2_MODE.override(2):
+        subprocess.run([sys.executable, __file__, "--topk-v2"], check=True)
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    if sys.argv[1:] == ["--topk-v2"]:
+        assert not is_batch_invariant_mode_enabled()
+        assert envs.SGLANG_TOPK_V2_MODE.get() == 2
+        for topk in (512, 2048):
+            test_qsa_topk_ragged_ties_and_graph(topk)
+        with pytest.MonkeyPatch.context() as patch:
+            test_qsa_decode_topk_repeatability(patch)
+    else:
+        sys.exit(pytest.main([__file__, "-v"]))
