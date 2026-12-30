@@ -1,10 +1,13 @@
 """In-tree aiter rows and DeepSeek-V4's aiter patches apply only while aiter lacks them."""
 
+import importlib
 import importlib.metadata
 import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -19,11 +22,11 @@ from sglang.srt.utils import aiter_tuned_tables as tables
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd")
-register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 try:
-    import aiter  # noqa: F401
+    import aiter.jit
     from aiter.jit.core import AITER_CONFIGS
 
     _HAS_AITER = True
@@ -194,37 +197,158 @@ class TestInTreeTables(CustomTestCase):
                         stats[tables.SUPERSEDED] + stats[tables.MISSING], 0, stats
                     )
 
-    def test_a_ck_row_needs_a_kernel_the_built_aiter_holds(self):
-        """An aiter built for a GPU holds only the CK kernels its own rows name there, and
-        a GEMM that names another one raises instead of running the default kernel."""
+    def _ck_module(self, folder, *kernels):
+        """A stand-in for aiter's built CK module: the loader only looks for the names."""
+        os.makedirs(folder, exist_ok=True)
+        module = tables.A8W8_BLOCKSCALE_BPRESHUFFLE.ck_module
+        path = os.path.join(folder, module + ".so")
+        with open(path, "wb") as f:
+            f.write(b"\x7fELF\0" + b"".join(k.encode() + b"\0" for k in kernels))
+        return path
+
+    def _kept_ck_rows(self, package, jit_dir, env=None, rebuild=0, arch_rebuild=False):
+        """M of the rows kept when aiter's jit package is the folder ``package`` and aiter
+        builds in ``jit_dir``. The module is found by Python's own import lookup."""
+        from aiter.jit import core
+
         table = tables.A8W8_BLOCKSCALE_BPRESHUFFLE
-        key = {"gfx": "gfx942", "cu_num": 304, "N": 3072, "K": 6144, "splitK": 0}
+        ck = {"N": 3072, "K": 6144, "libtype": "ck", "kernelId": 1, "splitK": 0}
+        gfx942 = {**ck, "gfx": "gfx942", "cu_num": 304}
         csvs = _write_rows(
             self.tmp,
             "rows.csv",
             [
-                {**key, "M": 1, "libtype": "ck", "kernelId": 1, "kernelName": "ck_v3"},
-                {**key, "M": 2, "libtype": "ck", "kernelId": 2, "kernelName": "ck_v"},
-                {**key, "M": 3, "libtype": "asm", "kernelId": 0, "kernelName": "asm"},
+                {**gfx942, "M": 1, "kernelName": "ck_v3"},
+                {**gfx942, "M": 2, "kernelName": "ck_v"},
+                {**ck, "gfx": "gfx950", "cu_num": 256, "M": 3, "kernelName": "ck_v"},
+                {**gfx942, "M": 4, "kernelName": "asm", "libtype": "asm"},
             ],
         )
-        module = os.path.join(self.tmp, table.ck_module + ".so")
+        env = {"GPU_ARCHS": "gfx942", "CU_NUM": "304", **(env or {})}
+        importlib.invalidate_caches()
         with (
-            mock.patch(
-                "sglang.srt.utils.aiter_tuned_tables._aiter_module_origin",
-                return_value=module,
-            ),
-            mock.patch(
-                "aiter.jit.utils.chip_info.get_gfx_runtime", return_value="gfx942"
-            ),
+            mock.patch.dict(os.environ, env),
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [*sys.path]),
+            mock.patch.object(aiter.jit, "__path__", [package]),
+            mock.patch.object(core, "get_user_jit_dir", return_value=jit_dir),
+            mock.patch.object(core, "AITER_REBUILD", rebuild),
+            mock.patch.object(core, "rebuilded_list", []),
+            mock.patch.object(core, "_needs_arch_rebuild", return_value=arch_rebuild),
         ):
-            # not built yet: aiter compiles the kernels these rows name
-            rows = tables.read_intree_rows(table, csvs)
-            self.assertEqual(rows["M"].tolist(), [1, 2, 3])
-            with open(module, "wb") as f:
-                f.write(b"\x7fELF\0ck_v3\0")
-            rows = tables.read_intree_rows(table, csvs)
-            self.assertEqual(rows["M"].tolist(), [1, 3])
+            sys.modules.pop(f"aiter.jit.{table.ck_module}", None)
+            sys.modules.pop(table.ck_module, None)
+            if "AITER_JIT_DIR" in env:
+                sys.path.insert(0, jit_dir)  # as aiter does at import
+            return tables.read_intree_rows(table, csvs)["M"].tolist()
+
+    def test_ck_rows_follow_the_module_aiter_imports(self):
+        """aiter raises on a CK kernel its module lacks. It imports by name, so the module can
+        be the packaged one while aiter builds in ~/.aiter/jit; a row of any GPU counts."""
+        package, cache = (os.path.join(self.tmp, d) for d in ("package", "cache"))
+        self._ck_module(package, "ck_v3")
+        os.makedirs(cache)
+        self.assertEqual(self._kept_ck_rows(package, cache), [1, 4])
+        # a rebuild lands in the cache, and aiter still imports the packaged module
+        self.assertEqual(self._kept_ck_rows(package, cache, rebuild=1), [1, 4])
+        self._ck_module(cache, "ck_v")
+        self.assertEqual(self._kept_ck_rows(package, cache), [1, 4])
+        env = {"AITER_JIT_DIR": cache}
+        self.assertEqual(self._kept_ck_rows(package, cache, env), [2, 3, 4])
+
+    def test_no_ck_row_passes_when_the_module_cannot_be_read(self):
+        """An unreadable module is not one that aiter will compile."""
+        open(self._ck_module(self.tmp), "wb").close()
+        self.assertEqual(self._kept_ck_rows(self.tmp, self.tmp), [4])
+
+    def test_ck_rows_of_a_module_aiter_will_build_match_its_targets(self):
+        """aiter compiles the kernels of the rows for GPU_ARCHS and CU_NUM, but looks a GEMM
+        up with its GPU's own compute units."""
+        old, empty = (os.path.join(self.tmp, d) for d in ("old", "empty"))
+        self._ck_module(old, "ck_v3")
+        os.makedirs(empty)
+        for kwargs in ({"rebuild": 1}, {"arch_rebuild": True}):
+            with self.subTest(**kwargs):
+                self.assertEqual(self._kept_ck_rows(old, old, **kwargs), [1, 2, 4])
+        for env, kept in (
+            ({}, [1, 2, 4]),
+            ({"CU_NUM": "80"}, [4]),
+            ({"GPU_ARCHS": "gfx950", "CU_NUM": "256"}, [3, 4]),
+        ):
+            with self.subTest(**env):
+                self.assertEqual(self._kept_ck_rows(empty, empty, env), kept)
+
+    def test_a_child_process_drops_the_rows_it_cannot_run(self):
+        """A child inherits the parent's table in AITER_CONFIG_*, which aiter also keeps as
+        its default file. It must not keep the parent's rows, nor lose another CSV's."""
+        table = tables.A8W8_BLOCKSCALE_BPRESHUFFLE
+        ck = {"gfx": "gfx942", "cu_num": 304, "N": 3072, "K": 6144, "splitK": 0}
+        ck |= {"libtype": "ck", "kernelId": 1, "us": 1.0, "tflops": 1.0, "bw": 1.0}
+        ck["errRatio"] = 0.0
+        rows = [
+            {**ck, "M": m, "kernelName": n} for m, n in ((77001, "a"), (77002, "b"))
+        ]
+        first = _write_rows(self.tmp, "first.csv", rows[:1])
+        second = _write_rows(self.tmp, "second.csv", rows[1:])
+        built, out = (os.path.join(self.tmp, d) for d in ("built", "out"))
+        self._ck_module(built, "a", "b")
+        with (
+            mock.patch.dict(sys.modules),
+            mock.patch.object(aiter.jit, "__path__", [built]),
+            mock.patch("aiter.jit.core.get_user_jit_dir", return_value=built),
+        ):
+            sys.modules.pop(f"aiter.jit.{table.ck_module}", None)
+            tables.install_intree_table(table, first, out)
+            _, inherited = tables.install_intree_table(table, second, out)
+        self.assertEqual(os.environ[table.env], inherited)
+        child = """
+import sys
+from unittest import mock
+import aiter.jit
+from aiter.jit.core import AITER_CONFIGS
+from aiter.ops import gemm_op_a8w8 as gemm
+from sglang.srt.utils import aiter_tuned_tables as tables
+built, csv, out = sys.argv[1:]
+table = tables.A8W8_BLOCKSCALE_BPRESHUFFLE
+with (
+    mock.patch.object(aiter.jit, "__path__", [built]),
+    mock.patch("aiter.jit.core.get_user_jit_dir", return_value=built),
+):
+    tables.install_intree_table(table, [csv], out)
+with (
+    mock.patch.object(gemm, "get_gfx", return_value="gfx942"),
+    mock.patch.object(gemm, "get_cu_num", return_value=304),
+    mock.patch.object(gemm, "get_padded_m", side_effect=lambda m, n, k, gl: m),
+):
+    path = getattr(AITER_CONFIGS, table.attr)
+    found = [gemm.get_CKGEMM_config(m, 3072, 6144, path) for m in (77001, 77002)]
+print("FOUND", [c and c["kernelName"] for c in found])
+"""
+        for held, found in ((("a",), ["a", None]), ((), [None, None])):
+            with self.subTest(held=held):
+                built = os.path.dirname(
+                    self._ck_module(os.path.join(self.tmp, "child"), *held)
+                )
+                run = subprocess.run(
+                    [sys.executable, "-c", child, built, second[0], out],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertIn(f"FOUND {found}", run.stdout, run.stderr[-2000:])
+
+    def test_a_users_table_is_left_alone(self):
+        table = tables.A8W8_BLOCKSCALE_BPRESHUFFLE
+        user = os.path.join(self.tmp, "mine.csv")
+        shutil.copy(getattr(AITER_CONFIGS, table.attr), user)
+        with (
+            mock.patch.dict(os.environ, {table.env: user}),
+            mock.patch.object(tables, "_report", None),
+            mock.patch.object(tables, "TABLES", (table,)),
+            mock.patch("sglang.srt.utils.aiter.use_aiter", return_value=True),
+        ):
+            report = tables.install_aiter_tuned_tables()
+            self.assertEqual(os.environ[table.env], user)
+        self.assertEqual(report, {table.name: f"user {table.env}"})
 
     def test_inkling2_small_prefill_sizes_have_exact_rows(self):
         """aiter pads an M with no row to a neighbouring M and runs that kernel, so each
