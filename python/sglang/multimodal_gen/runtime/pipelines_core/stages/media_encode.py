@@ -334,6 +334,10 @@ class MediaEncodeStreamSession:
 
     __call__ = push
 
+    def _is_aborted(self) -> bool:
+        with self._state_lock:
+            return self._aborted
+
     def _acquire_encoder(self, chunk: torch.Tensor) -> Any:
         """Return the active encoder, opening it lazily unless already aborted."""
         with self._state_lock:
@@ -376,9 +380,13 @@ class MediaEncodeStreamSession:
                             stream_device = chunk.device
                         consumer_stream.wait_event(ready_event)
                         chunk.record_stream(consumer_stream)
+                        if self._is_aborted():
+                            break
                         with torch.cuda.stream(consumer_stream):
                             encoder.write(chunk)
                 else:
+                    if self._is_aborted():
+                        break
                     encoder.write(chunk)
 
                 self._encoded_frames += int(chunk.shape[1])
@@ -392,8 +400,12 @@ class MediaEncodeStreamSession:
             if consumer_stream is not None and stream_device is not None:
                 with torch.cuda.device(stream_device):
                     consumer_stream.synchronize()
+            if self._is_aborted():
+                return
             encoder.close()
             if self._nvenc_started and self._audio is not None:
+                if self._is_aborted():
+                    return
                 _mux_audio_into_mp4(
                     save_file_path=self.save_file_path,
                     audio=self._audio,

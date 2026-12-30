@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any
 
@@ -200,7 +200,12 @@ class NvencVideoEncoder:
 
         self.save_file_path = save_file_path
         self.cache_hit = cache_hit
+        # Lock order: _session_lock -> _state_lock; never block while holding _state_lock.
+        self._state_lock = threading.Lock()
+        self._session_lock = threading.Lock()
         self._session = session
+        self._closing = False
+        self._aborted = False
         self._finished = False
         self._frame_index = 0
         self._first_packet_timestamp = None
@@ -233,18 +238,47 @@ class NvencVideoEncoder:
         )
         self._muxer.SetUniformPtsIncrement(timebase // fps)
         self._max_queued_frames = max_queued_frames
+        self._use_executor = max_queued_frames > 0
         self._pending = deque()
         self._queued_frames = 0
         self._executor = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="nvenc-video")
-            if max_queued_frames > 0
+            if self._use_executor
             else None
         )
 
+    def _ensure_open_locked(self, *, allow_closing: bool = False) -> None:
+        if self._aborted or self._finished or (not allow_closing and self._closing):
+            raise RuntimeError("NVENC video encoder is closed")
+
+    def _require_executor_locked(
+        self, *, allow_closing: bool = False
+    ) -> ThreadPoolExecutor:
+        self._ensure_open_locked(allow_closing=allow_closing)
+        executor = self._executor
+        if executor is None:
+            raise RuntimeError("NVENC video encoder is closed")
+        return executor
+
+    def _acquire_active_session(self) -> _NvencSession:
+        with self._state_lock:
+            self._ensure_open_locked(allow_closing=True)
+        session = self._session
+        if session is None or self._muxer is None:
+            raise RuntimeError("NVENC video encoder is closed")
+        return session
+
+    @staticmethod
+    def _await_future(future) -> None:
+        try:
+            future.result()
+        except CancelledError as exc:
+            raise RuntimeError("NVENC video encoder is closed") from exc
+
     def write(self, frames: torch.Tensor) -> None:
         """Submit [3, T, H, W] CUDA RGB frames, either uint8 or in [0, 1]."""
-        if self._finished:
-            raise RuntimeError("NVENC video encoder is closed")
+        with self._state_lock:
+            self._ensure_open_locked()
         if frames.dim() == 3:
             frames = frames.unsqueeze(1)
         if (
@@ -257,7 +291,7 @@ class NvencVideoEncoder:
                 f"expected [3, T, {self._height}, {self._width}] on "
                 f"{self._device}, got {tuple(frames.shape)} on {frames.device}"
             )
-        if self._executor is None:
+        if not self._use_executor:
             self._write_frames(frames)
             return
 
@@ -266,49 +300,63 @@ class NvencVideoEncoder:
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(self._device))
         count = int(frames.shape[1])
-        while self._pending and self._queued_frames + count > self._max_queued_frames:
-            future, completed_count = self._pending.popleft()
-            self._queued_frames -= completed_count
-            future.result()
-        self._pending.append(
-            (self._executor.submit(self._write_frames, frames, ready), count)
-        )
-        self._queued_frames += count
+        while True:
+            with self._state_lock:
+                executor = self._require_executor_locked()
+                if (
+                    not self._pending
+                    or self._queued_frames + count <= self._max_queued_frames
+                ):
+                    self._pending.append(
+                        (executor.submit(self._write_frames, frames, ready), count)
+                    )
+                    self._queued_frames += count
+                    return
+                future, completed_count = self._pending.popleft()
+                self._queued_frames -= completed_count
+            self._await_future(future)
 
     def _write_frames(
         self, frames: torch.Tensor, ready: torch.cuda.Event | None = None
     ) -> None:
-        session = self._session
-        stream = session.stream
-        if ready is None:
-            stream.wait_stream(torch.cuda.current_stream(self._device))
-        else:
-            stream.wait_event(ready)
-        frames.record_stream(stream)
-        frame_bytes = 3 * self._height * self._width * frames.element_size()
-        chunk_frames = max(1, min(4, (64 * 1024 * 1024) // frame_bytes))
-        with torch.cuda.device(self._device), torch.cuda.stream(stream):
-            for chunk in frames.split(chunk_frames, dim=1):
-                rgb = (
-                    chunk
-                    if chunk.dtype == torch.uint8
-                    else (chunk * 255).clamp_(0, 255).to(torch.uint8)
-                )
-                rgb = rgb.permute(1, 2, 3, 0)
-                rgba = torch.empty(
-                    (*rgb.shape[:-1], 4), dtype=torch.uint8, device=self._device
-                )
-                rgba[..., :3].copy_(rgb)
-                rgba[..., 3].fill_(255)
-                for frame in rgba:
-                    picture = session.nvc.NV_ENC_PIC_PARAMS()
-                    picture.inputTimeStamp = session.frame_count
-                    if self._frame_index == 0 and session.frame_count:
-                        picture.encodePicFlags = session.nvc.NV_ENC_PIC_FLAGS.FORCEIDR
-                    self._mux_packets(session.encoder.Encode(frame, picture))
-                    session.frame_count += 1
-                    self._frame_index += 1
-                rgba.record_stream(stream)
+        with self._session_lock:
+            session = self._acquire_active_session()
+            stream = session.stream
+            if ready is None:
+                stream.wait_stream(torch.cuda.current_stream(self._device))
+            else:
+                stream.wait_event(ready)
+            frames.record_stream(stream)
+            frame_bytes = 3 * self._height * self._width * frames.element_size()
+            chunk_frames = max(1, min(4, (64 * 1024 * 1024) // frame_bytes))
+            with torch.cuda.device(self._device), torch.cuda.stream(stream):
+                for chunk in frames.split(chunk_frames, dim=1):
+                    if self._aborted:
+                        raise RuntimeError("NVENC video encoder is closed")
+                    rgb = (
+                        chunk
+                        if chunk.dtype == torch.uint8
+                        else (chunk * 255).clamp_(0, 255).to(torch.uint8)
+                    )
+                    rgb = rgb.permute(1, 2, 3, 0)
+                    rgba = torch.empty(
+                        (*rgb.shape[:-1], 4), dtype=torch.uint8, device=self._device
+                    )
+                    rgba[..., :3].copy_(rgb)
+                    rgba[..., 3].fill_(255)
+                    rgba.record_stream(stream)
+                    for frame in rgba:
+                        if self._aborted:
+                            raise RuntimeError("NVENC video encoder is closed")
+                        picture = session.nvc.NV_ENC_PIC_PARAMS()
+                        picture.inputTimeStamp = session.frame_count
+                        if self._frame_index == 0 and session.frame_count:
+                            picture.encodePicFlags = (
+                                session.nvc.NV_ENC_PIC_FLAGS.FORCEIDR
+                            )
+                        self._mux_packets(session.encoder.Encode(frame, picture))
+                        session.frame_count += 1
+                        self._frame_index += 1
 
     def _mux_packets(self, packets) -> None:
         import av
@@ -324,52 +372,82 @@ class NvencVideoEncoder:
                 )
 
     def close(self) -> None:
-        if self._finished:
-            return
+        with self._state_lock:
+            if self._aborted:
+                raise RuntimeError("NVENC video encoder is closed")
+            if self._finished:
+                return
+            self._closing = True
         try:
-            if self._executor is None:
+            if not self._use_executor:
                 self._finish_encode()
             else:
-                while self._pending:
-                    future, count = self._pending.popleft()
-                    self._queued_frames -= count
-                    future.result()
-                self._executor.submit(self._finish_encode).result()
+                while True:
+                    with self._state_lock:
+                        executor = self._require_executor_locked(allow_closing=True)
+                        if not self._pending:
+                            finish_future = executor.submit(self._finish_encode)
+                            break
+                        future, count = self._pending.popleft()
+                        self._queued_frames -= count
+                    self._await_future(future)
+                self._await_future(finish_future)
         except BaseException:
             self.abort()
             raise
         finally:
-            if self._executor is not None:
-                self._executor.shutdown(wait=True, cancel_futures=True)
-                self._executor = None
+            with self._state_lock:
+                executor = self._executor
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+            with self._state_lock:
+                if self._executor is executor:
+                    self._executor = None
 
     def _finish_encode(self) -> None:
-        self._mux_packets(self._session.encoder.EndEncode())
-        self._muxer.Finalize()
-        self._session.stream.synchronize()
-        self._finished = True
-        self._muxer = None
-        session, self._session = self._session, None
-        _release_session(session)
+        with self._session_lock:
+            session = self._acquire_active_session()
+            self._mux_packets(session.encoder.EndEncode())
+            self._muxer.Finalize()
+            session.stream.synchronize()
+            with self._state_lock:
+                if self._aborted:
+                    raise RuntimeError("NVENC video encoder is closed")
+                self._finished = True
+            self._muxer = None
+            self._session = None
+            _release_session(session)
 
     def abort(self) -> None:
-        executor, self._executor = self._executor, None
+        with self._state_lock:
+            if self._finished:
+                return
+            self._aborted = True
+            executor = self._executor
+            pending = list(self._pending)
+            self._pending.clear()
+            self._queued_frames = 0
+        for future, _ in pending:
+            future.cancel()
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
-        self._pending.clear()
-        self._queued_frames = 0
-        if self._finished:
-            return
-        self._finished = True
-        # An interrupted encoding leaves unknown buffered frames; discard it.
-        self._muxer = None
-        session, self._session = self._session, None
-        if session is not None:
+        with self._session_lock:
+            with self._state_lock:
+                already_finished = self._finished
+                self._finished = True
+                if self._executor is executor:
+                    self._executor = None
+            if already_finished:
+                return
+            # An interrupted encoding leaves unknown buffered frames; discard it.
+            self._muxer = None
+            session, self._session = self._session, None
+            if session is not None:
+                try:
+                    session.stream.synchronize()
+                except Exception:
+                    pass
             try:
-                session.stream.synchronize()
-            except Exception:
+                os.unlink(self.save_file_path)
+            except FileNotFoundError:
                 pass
-        try:
-            os.unlink(self.save_file_path)
-        except FileNotFoundError:
-            pass
