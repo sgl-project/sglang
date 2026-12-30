@@ -94,28 +94,28 @@ def finalize_mega_gate_ids(
     valid: torch.Tensor | None,
     dispatch_info: "ExpertLocationDispatchInfo | None",
 ) -> torch.Tensor:
-    """Keep masked routes out of statistics while giving AscendOps legal IDs."""
-    # MegaGate already zeroed masked weights and wrote -1 for their IDs.
-    # Retain these IDs for the recorder when no expert remap is needed.
+    """Capture logical routes, record physical routes and pad only for dispatch."""
     ids = ids.to(torch.int32)
-    recorder_ids = ids
-    if valid is not None:
-        # Dispatch counts zero-weight routes. Spread padding across EP ranks
-        # using logical expert IDs before the placement map is applied.
-        topk = ids.shape[1]
-        start = moe.experts.dispatcher.padding_expert_start(
-            moe.gate.weight.shape[0], topk
-        )
-        padding = _dummy_ids(topk, ids.device, start)
-        ids = torch.where(valid[:, None], ids, padding)
     if not moe.is_hash:
         capture_routed_experts_if_allowed(moe.topk.topk_config, moe.layer_id, ids)
+
+    recorder_ids = ids
     if dispatch_info is not None:
+        # MegaGate marks padding with -1, which must not index the placement map.
+        if valid is not None:
+            ids = torch.where(valid[:, None], ids, 0)
         ids = topk_ids_logical_to_physical(ids, dispatch_info)
         recorder_ids = ids
         if valid is not None and _expert_recording_configured():
             recorder_ids = torch.where(valid[:, None], ids, -1)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+
+    # Dispatch counts zero-weight routes. Choose padding in physical space so
+    # expert rebalancing cannot move every rank's padding to the same peer.
+    if valid is not None:
+        topk = ids.shape[1]
+        start = moe.experts.dispatcher.padding_expert_start(topk)
+        ids = torch.where(valid[:, None], ids, _dummy_ids(topk, ids.device, start))
     return ids
 
 

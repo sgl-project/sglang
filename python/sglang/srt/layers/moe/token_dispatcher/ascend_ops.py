@@ -209,10 +209,10 @@ class AscendOpsDispatcher(BaseDispatcher):
                     "placement (per-rank fused shared slots included)"
                 )
 
-    def padding_expert_start(self, num_experts: int, topk: int) -> int:
+    def padding_expert_start(self, topk: int) -> int:
         # Leave room for distinct IDs even when the last shard is smaller than topk.
-        shard_start = self.ep_rank * num_experts // self.ep_size
-        return min(shard_start, num_experts - topk)
+        shard_start = self.ep_rank * self.num_experts // self.ep_size
+        return min(shard_start, self.num_experts - topk)
 
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -356,9 +356,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
                 valid_topk_ids=valid_topk_ids,
-                padding_expert_start=self.padding_expert_start(
-                    self.num_experts, topk_ids.shape[1]
-                ),
+                padding_expert_start=self.padding_expert_start(topk_ids.shape[1]),
                 ep_size=self.ep_size,
             ),
         )
