@@ -3084,7 +3084,15 @@ def block_quant_dequant(
     )
     x_scale_repeat = x_scale_repeat[..., :n, :k]
 
-    return (x_q_block.to(torch.float32) * x_scale_repeat).to(dtype)
+    if x_q_block.device.type == "npu" and x_q_block.dtype == torch.float8_e4m3fn:
+        from sglang.srt.hardware_backend.npu.quantization.arch22_block_fp8 import (
+            npu_fp8_e4m3_to_float32,
+        )
+
+        x_f32 = npu_fp8_e4m3_to_float32(x_q_block)
+    else:
+        x_f32 = x_q_block.to(torch.float32)
+    return (x_f32 * x_scale_repeat).to(dtype)
 
 
 def quantize_block_fp8_weight_to_mxfp4(

@@ -1528,6 +1528,13 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+    # Dequantize 2D 128x128 block-FP8 linear weights to BF16 at load time on
+    # Ascend A2/A3 (arch22), which lack native FP8 E4M3 Cube GEMMs.
+    SGLANG_NPU_BLOCK_FP8_DEQUANT_BF16 = EnvBool(True)
+    # Disable NPU fused split QK norm kernel (e.g. for gated MLA models).
+    SGLANG_DISABLE_NPU_FUSED_SPLIT_QK_NORM = EnvBool(False)
+    # Disable Triton FusedRMSNormGated on NPU and fall back to PyTorch FP32.
+    SGLANG_DISABLE_TRITON_NORM_GATE = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

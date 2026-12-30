@@ -89,11 +89,19 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
         if (
             moe_runner_config.gemm1_alpha is not None
             or moe_runner_config.gemm1_beta is not None
-            or moe_runner_config.gemm1_clamp_limit is not None
         ):
             raise NotImplementedError(
-                "Ascend block FP8 MoE does not support gemm1_alpha, "
-                "gemm1_beta or gemm1_clamp_limit; swiglu_limit is supported"
+                "Ascend block FP8 MoE does not support gemm1_alpha or gemm1_beta; "
+                "swiglu_limit and alpha-free gemm1_clamp_limit are supported"
+            )
+        if (
+            self.requant_block_fp8
+            and moe_runner_config.gemm1_clamp_limit is not None
+        ):
+            raise NotImplementedError(
+                "Ascend MXFP8-requantized block FP8 MoE does not support "
+                f"gemm1_clamp_limit (got {moe_runner_config.gemm1_clamp_limit}); "
+                "unset SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 to use native G-B"
             )
         if self.requant_block_fp8:
             w13_kernel = NPUMXFP8MoEMethod("w13")

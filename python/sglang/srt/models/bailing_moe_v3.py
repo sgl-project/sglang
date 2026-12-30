@@ -132,6 +132,7 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
+    is_npu,
     log_info_on_rank0,
 )
 
@@ -140,6 +141,7 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_fp8_fnuz = is_fp8_fnuz()
+_is_npu = is_npu()
 
 
 def _get_awq_dequantize():
@@ -160,7 +162,16 @@ def _get_awq_dequantize():
 
 
 def resolve_bailing_mla_rope(config: PretrainedConfig) -> tuple[float, Optional[dict]]:
-    rope_parameters = config.rope_parameters
+    rope_parameters = getattr(config, "rope_parameters", None)
+    if rope_parameters is None:
+        rope_theta = getattr(config, "rope_theta", 600000)
+        rope_scaling = getattr(config, "rope_scaling", None)
+        if rope_scaling is None:
+            return rope_theta, None
+        rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+        if rope_type == "default" and "mrope_section" not in rope_scaling:
+            return rope_theta, None
+        return rope_theta, rope_scaling
     rope_theta = rope_parameters.get("rope_theta", 600000)
     rope_type = rope_parameters.get("rope_type")
     # VL uses default RoPE with additional multimodal position parameters.
@@ -246,7 +257,8 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         self.output_gate_tp_rank = (
             get_parallel().attn_tp_rank if quantize_output_gate else 0
         )
-        # gated_attn now not support NPU
+        if _is_npu and envs.SGLANG_DISABLE_NPU_FUSED_SPLIT_QK_NORM.get():
+            self._disable_npu_fused_split_qk_norm = True
         if quantize_output_gate:
             # The 32-row FP8 MTP gate cannot be split across 128-row scale blocks.
             self.g_proj = ReplicatedLinear(
@@ -1711,7 +1723,7 @@ class BailingKDA(KimiDeltaAttention):
             kimi_linear_config,
             quant_config,
             prefix=prefix,
-            rms_norm_eps=1e-6,
+            rms_norm_eps=float(getattr(config, "rms_norm_eps", 1e-6)),
             no_kda_lora=config.no_kda_lora,
             safe_gate=config.kda_safe_gate,
             lower_bound=config.kda_lower_bound,
@@ -1740,8 +1752,8 @@ class BailingMoEAttention(nn.Module):
             self.head_dim,
             rotary_dim=self.rotary_dim,
             max_position=self.max_position_embeddings,
-            base=config.rope_parameters.get("rope_theta", 600000),
-            rope_scaling=config.rope_parameters,
+            base=resolve_bailing_mla_rope(config)[0],
+            rope_scaling=resolve_bailing_mla_rope(config)[1],
             dtype=torch.float32,
         )
         self.attn = RadixAttention(
@@ -2558,6 +2570,13 @@ class BailingMoeV3ForCausalLM(nn.Module):
                                 weight_block_size,
                                 torch.bfloat16,
                             )
+                    elif _is_npu:
+                        w = block_quant_dequant(
+                            weight,
+                            weight_scale,
+                            weight_block_size,
+                            torch.bfloat16,
+                        )
                     else:
                         w, scale = block_quant_to_tensor_quant(
                             weight, weight_scale, weight_block_size
@@ -2918,6 +2937,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
                     if fuse_qkv_a_proj and (
                         "q_a_proj" in name or "kv_a_proj_with_mqa" in name
                     ):
+                        if is_pp_missing_parameter(name, self):
+                            continue
                         cached_a_proj[name] = loaded_weight
                         q_a_proj_name = (
                             name
@@ -2955,6 +2976,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
                                 )
                             )
                             if param_name not in params_dict:
+                                cached_a_proj.pop(q_a_proj_name, None)
+                                cached_a_proj.pop(kv_a_proj_name, None)
                                 continue
                             param = params_dict[param_name]
                             weight_loader = getattr(
