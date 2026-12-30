@@ -77,6 +77,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
 from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -541,14 +542,16 @@ def route_mistral5(
     return weights * routed_scale, ids
 
 
-def _check_clamped_relu2_backend() -> None:
+def _check_clamped_relu2_backend(quant_config: Optional[QuantizationConfig]) -> None:
     backend = get_moe_runner_backend()
     if backend.is_flashinfer_cutedsl() or backend.is_triton():
         return
+    if isinstance(quant_config, Mistral5MxConfig) and quant_config.use_marlin():
+        return
     raise ValueError(
-        "Nemotron Shortcut experts use a soft-clamped squared ReLU; launch with "
-        "--moe-runner-backend flashinfer_cutedsl (triton for BF16 experts) "
-        "and --speculative-moe-runner-backend triton."
+        "Nemotron Shortcut experts use a soft-clamped squared ReLU. Set "
+        "--moe-runner-backend to flashinfer_cutedsl for quantized experts, triton for BF16 "
+        "or marlin for Mistral 5 MXFP4 experts on SM12x."
     )
 
 
@@ -575,7 +578,7 @@ class NemotronShortcutMoE(nn.Module):
         self.gate.e_score_correction_bias = nn.Parameter(
             torch.empty(config.n_routed_experts, dtype=torch.float32)
         )
-        _check_clamped_relu2_backend()
+        _check_clamped_relu2_backend(quant_config)
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
