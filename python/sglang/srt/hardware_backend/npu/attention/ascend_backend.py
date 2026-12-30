@@ -1072,7 +1072,7 @@ class AscendAttnBackend(AttentionBackend):
                 ):
                     seq_lens_max += self.speculative_step_id + 1
             if _use_prefill_page_table_gather(forward_batch.forward_mode):
-                # Gather page columns directly on the A5 prefill path.
+                # Gather page columns directly during NPU prefill.
                 page_tokens = self.req_to_token_pool.req_to_token[
                     :, : seq_lens_max : self.page_size
                 ]

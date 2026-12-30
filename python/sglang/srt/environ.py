@@ -1563,7 +1563,7 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
-    # Gather only page starts when building Ascend 950 prefill block tables.
+    # Gather only page starts when building NPU prefill block tables.
     SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER = EnvBool(False)
     # Use CANN FlashAttention with device-side sequence lengths for non-MLA GQA.
     # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
@@ -2412,7 +2412,7 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     SGLANG_NPU_ENGRAM_PREFILL_COLUMN_EXCHANGE = EnvBool(False)
     SGLANG_NPU_ENGRAM_DECODE_COLUMN_EXCHANGE = EnvBool(False)
-    # Opt in to the shared Triton Engram hash kernel on Ascend A5.
+    # Opt in to the shared Triton Engram hash kernel on NPU architecture 35.
     SGLANG_NPU_ENGRAM_HASH_TRITON = EnvBool(False)
     SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_ENCODE = EnvBool(False)
     SGLANG_NPU_ENGRAM_OFFLOAD_FUSED_DEQUANT = EnvBool(False)
@@ -2447,7 +2447,7 @@ class Envs:
     # of fp32 (the reference ranks bf16 scores); every consumer of those logits must take bf16.
     # Unset: bf16 on SM100 (with bf16 head weights), fp32 elsewhere.
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
-    # Experimental Ascend A5 prefill graph metadata fusion.
+    # Experimental NPU prefill graph metadata fusion.
     SGLANG_NPU_DSV41_FUSED_PREFILL_WINDOW = EnvBool(False)
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)

@@ -123,7 +123,7 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
 
 
 def _npu_triton_hash(t: torch.Tensor, ngram_size: int, num_heads: int) -> bool:
-    """Enable the shared hash kernel on A5 when explicitly requested."""
+    """Enable the shared hash kernel on NPU architecture 35 when requested."""
     if t.device.type != "npu" or not envs.SGLANG_NPU_ENGRAM_HASH_TRITON.get():
         return False
     # The launcher tiles N and H independently, even for equal (N - 1) * H.

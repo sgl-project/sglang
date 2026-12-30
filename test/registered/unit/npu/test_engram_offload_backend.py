@@ -136,7 +136,7 @@ class TestEngramColumnExchangeConfig(CustomTestCase):
 
 
 class TestEngramHashDispatch(CustomTestCase):
-    def test_hash_requires_supported_geometry_and_opt_in_on_a5(self):
+    def test_hash_requires_supported_geometry_and_opt_in_on_arch35(self):
         ids = SimpleNamespace(device=SimpleNamespace(type="npu"))
         flag = envs.SGLANG_NPU_ENGRAM_HASH_TRITON
         with patch.object(npu_utils, "is_npu_arch35", return_value=True):
@@ -155,9 +155,9 @@ class TestEngramHashDispatch(CustomTestCase):
         ):
             self.assertFalse(engram_mod._npu_triton_hash(ids, 4, 8))
 
-    def test_a5_decode_and_compact_verify_match_torch(self):
+    def test_arch35_decode_and_compact_verify_match_torch(self):
         if not npu_utils.is_npu_arch35():
-            self.skipTest("requires Ascend 950")
+            self.skipTest("requires NPU architecture 35")
         for n, heads in ((4, 8), (3, 12)):
             with self.subTest(n=n, heads=heads):
                 layout = EngramLayout.from_config(

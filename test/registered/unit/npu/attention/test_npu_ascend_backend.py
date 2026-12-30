@@ -800,7 +800,7 @@ class TestGenerateAlibiBias(CustomTestCase):
 
 
 class TestPrefillMetadata(CustomTestCase):
-    def test_page_table_gather_requires_opt_in_and_non_speculative_extend_on_a5(self):
+    def test_arch35_page_gather_requires_opt_in_and_non_speculative_extend(self):
         flag = envs.SGLANG_NPU_ENABLE_PREFILL_PAGE_TABLE_GATHER
         use_gather = ascend_backend._use_prefill_page_table_gather
         self.assertFalse(flag.default)
