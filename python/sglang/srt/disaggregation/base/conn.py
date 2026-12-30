@@ -11,6 +11,7 @@ import numpy.typing as npt
 from sglang.srt.server_args import ServerArgs
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.common.bootstrap import DecodeHandshake
     from sglang.srt.disaggregation.mode import DisaggregationMode
 
 
@@ -133,6 +134,8 @@ class KVArgs:
     draft_kv_ring_paged: bool = False
     # Per-rank KV heads of a paged draft KV ring; 0 without one.
     draft_kv_ring_head_num: int = 0
+    # Each local row holds all of the draft's KV heads.
+    draft_kv_ring_whole_heads: bool = False
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.
@@ -252,12 +255,30 @@ class BaseKVSender(ABC):
         """
         ...
 
-    def mark_prefill_complete(self) -> None:
-        """Publish retained final-prefill KV for an enabled allocation policy."""
+    def signal_decode_readiness(self) -> None:
+        """Signal decode to reserve destination KV for a deferred allocation policy."""
         raise NotImplementedError
+
+    def mark_prefill_complete(self) -> None:
+        """Compatibility alias for signal_decode_readiness."""
+        self.signal_decode_readiness()
+
+    def decode_handshake(self) -> Optional[DecodeHandshake]:
+        """Timing of decode's reservation handshake for this request, once its
+        destination indices arrived under a deferred allocation policy."""
+        return None
 
     def pop_decode_prefix_len(self) -> int:
         return 0
+
+    def set_speculative_zero_prefix(self, enabled: bool) -> None:
+        pass
+
+    def consume_dropped_for_decode_prefix(self) -> bool:
+        return False
+
+    def reset_for_resend(self) -> None:
+        pass
 
     def prefetch_send_indices(self, seq_len: int) -> None:
         """The scheduler is queuing the host copies of the indices this

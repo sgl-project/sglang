@@ -44,7 +44,7 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 )
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator  # noqa: E402
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams  # noqa: E402
-from sglang.srt.mem_cache.kv_cache_builder import KVCacheBuildResult  # noqa: E402
+from sglang.srt.mem_cache.tree_cache_builder import TreeCacheBuildResult  # noqa: E402
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool  # noqa: E402
 from sglang.srt.mem_cache.radix_cache import RadixCache  # noqa: E402
 from sglang.srt.mem_cache.registry import (  # noqa: E402
@@ -92,19 +92,21 @@ def _cpu_cache(model_config, cache_enabled, legacy_cache):
                 tp_group=None,
             )
         )
-    return KVCacheBuildResult(
-        is_hybrid_swa=False,
-        is_hybrid_ssm=False,
-        sliding_window_size=None,
-        full_tokens_per_layer=None,
-        swa_tokens_per_layer=None,
-        req_to_token_pool=rows,
+    return SimpleNamespace(
+        rows=rows,
+        allocator=allocator,
         sampling_params_pool=SamplingParamsPool(
             num_rows=8, vocab_size=32, device="cpu"
         ),
-        token_to_kv_pool_allocator=allocator,
-        disable_radix_cache=not cache_enabled,
-        tree_cache=tree,
+        tree=TreeCacheBuildResult(
+            is_hybrid_swa=False,
+            is_hybrid_ssm=False,
+            sliding_window_size=None,
+            full_tokens_per_layer=None,
+            swa_tokens_per_layer=None,
+            disable_radix_cache=not cache_enabled,
+            tree_cache=tree,
+        ),
     )
 
 
@@ -118,13 +120,20 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
         hf_eos_token_id={2},
         hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
         _resolved_model_arch="LlamaForCausalLM",
+        model_is_mrope=False,
     )
     cache = _cpu_cache(model, cache_enabled, legacy_cache)
 
     def init_worker(scheduler):
         scheduler.tp_worker = Mock()
         scheduler.tp_worker.model_runner.canary_manager = None
+        scheduler.tp_worker.model_runner.attn_backend = None
         scheduler.draft_worker = None
+        scheduler.spec_worker = None
+        # init_model_worker is stubbed, so the pools it would publish stay here.
+        scheduler.req_to_token_pool = cache.rows
+        scheduler.token_to_kv_pool_allocator = cache.allocator
+        scheduler.sampling_params_pool = cache.sampling_params_pool
         scheduler.dp_tp_cpu_group = None
         scheduler.pp_group = None
         scheduler.dp_tp_group = Mock(world_size=1, first_rank=0, is_first_rank=True)
@@ -132,13 +141,14 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
         scheduler.max_running_requests = 8
         scheduler.max_req_len = 32
         scheduler.max_req_input_len = 28
+        scheduler.num_reserved_tokens = 0
         scheduler.max_queued_requests = None
         scheduler.external_corpus_manager = None
         scheduler.beam_coordinator = Mock()
         scheduler.memory_saver_adapter = None
         scheduler.invariant_checker = Mock()
 
-    def init_ipc(scheduler, port_args):
+    def init_ipc(scheduler, port_args, output_sink=None):
         scheduler.ipc_channels = Mock()
         scheduler.ipc_channels.send_to_tokenizer.send_output = send_output
 
@@ -152,8 +162,8 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
             return_value=model,
         ),
         patch(
-            "sglang.srt.managers.scheduler.kv_cache_builder.build_kv_cache",
-            return_value=cache,
+            "sglang.srt.managers.scheduler.build_tree_cache",
+            return_value=cache.tree,
         ),
         patch.multiple(
             Scheduler,
@@ -453,7 +463,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         pressure = scheduler.token_to_kv_pool_allocator.alloc(24)
         self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
         with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
-            retracted, _, to_abort = retract_decode(
+            retracted, to_abort = retract_decode(
                 batch=batch, request_retirer=scheduler.request_retirer
             )
         for aborted in to_abort:
@@ -503,7 +513,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
 
         with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
-            retracted, _, to_abort = retract_decode(
+            retracted, to_abort = retract_decode(
                 batch=batch, request_retirer=scheduler.request_retirer
             )
         for aborted in to_abort:

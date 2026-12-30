@@ -1208,8 +1208,25 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
     def mbin(m):
         return round(m / mbin_w) * mbin_w
 
+    def m_weights(m):
+        """Each M probe's share of theta(m)."""
+        if not fit_slope:
+            return {mbin(m): 1.0}
+        low, high = mbins
+        share = (m - low) / (high - low)
+        return {low: 1.0 - share, high: share}
+
     bslist = sorted({c["bs"] for c in cells})
     mbins = sorted({mbin(c["M"]) for c in cells})
+    # One bin prices every verify budget the same. A bin per M has more unknowns
+    # than cells, since M differs in nearly every cell, so fit one slope instead.
+    # Batch sizes with a single M each cannot separate it from alpha.
+    fit_slope = len(mbins) == 1 and len({(c["bs"], c["M"]) for c in cells}) > len(
+        bslist
+    )
+    if fit_slope:
+        lengths = [c["M"] for c in cells]
+        mbins = [min(lengths), max(lengths)]
     bs_col = {b: i for i, b in enumerate(bslist[1:])}
     m_col = {m: i for i, m in enumerate(mbins[1:])}
     num_cols = 1 + len(bs_col) + len(m_col)
@@ -1220,8 +1237,9 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
         design[row, 0] = 1.0
         if c["bs"] in bs_col:
             design[row, 1 + bs_col[c["bs"]]] = 1.0
-        if mbin(c["M"]) in m_col:
-            design[row, 1 + len(bs_col) + m_col[mbin(c["M"])]] = 1.0
+        for m, weight in m_weights(c["M"]).items():
+            if m in m_col:
+                design[row, 1 + len(bs_col) + m_col[m]] = weight
 
     beta, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
     bias = float(beta[0])
@@ -1232,7 +1250,13 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
     for m in mbins[1:]:
         theta[m] = float(beta[1 + len(bs_col) + m_col[m]])
 
-    resid = [c["T"] - (bias + alpha[c["bs"]] + theta[mbin(c["M"])]) for c in cells]
+    resid = [
+        c["T"]
+        - bias
+        - alpha[c["bs"]]
+        - sum(theta[m] * weight for m, weight in m_weights(c["M"]).items())
+        for c in cells
+    ]
     rel = [abs(r) / c["T"] * 100 for r, c in zip(resid, cells)]
     rms = (sum(r * r for r in resid) / len(resid)) ** 0.5
     tbar = statistics.fmean(c["T"] for c in cells)

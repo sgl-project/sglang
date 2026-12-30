@@ -65,7 +65,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase, published_topology, run_in_child
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=94, suite="base-a-test-cpu")
@@ -207,13 +207,14 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
         self.kv_release_gate = None
+        self.mm_feature_receive_budget = None
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False
         self.enable_hicache_storage = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
-            move_bootstrapped=lambda dst: []
+            move_bootstrapped=lambda dst: [], readiness_pacer=None
         )
         self.ngram_embedding_manager = SimpleNamespace(
             prepare_for_forward=lambda batch, chunked_req: batch
@@ -240,6 +241,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.load_publisher = Mock(spec=["publish_load_stat"])
         self.load_inquirer = SimpleNamespace(get_loads=Mock())
         self.enable_fpm = False
+        self._record_gang_step = Mock()
         self._record_step_counters = Mock()
         self._maybe_clear_mm_inputs = Mock()
         self.maybe_send_health_check_signal = Mock()
@@ -952,11 +954,13 @@ class TestPrefillResultPolling(CustomTestCase):
                 scheduler.send_kv.assert_called_once_with(other.reqs[0])
 
     def _run_ranks(self, worker, world_size, *args):
-        context = multiprocessing.get_context("spawn")
+        context = multiprocessing.get_context("fork")
         with tempfile.TemporaryDirectory() as directory:
             rendezvous = str(Path(directory) / "rendezvous")
             processes = [
-                context.Process(target=worker, args=(rank, rendezvous, *args))
+                context.Process(
+                    target=run_in_child, args=(worker, rank, rendezvous, *args)
+                )
                 for rank in range(world_size)
             ]
             try:
@@ -988,6 +992,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.invariant_checker = Mock()
         self.forward_ct = 0
         self._sched_idled = False
+        self.gc_controller = None
         self.processed_tokens_counter = 0
         self.scripted_scheduler_hook = None
         self.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
@@ -1237,21 +1242,16 @@ class TestPPPrefillEarlySend(CustomTestCase):
         self.assertEqual(stage.sent, [])
         self.assertEqual(stage.disagg_prefill_early_sent_rids, set())
 
-        def manager(*peer_layers):
-            infos = {
-                f"s{i}": SimpleNamespace(is_dummy=False, mooncake_session_id=f"s{i}")
-                for i in range(len(peer_layers))
-            }
-            return SimpleNamespace(
-                is_mla_backend=False,
-                transfer_infos={7: infos},
-                decode_kv_args_table={
-                    f"s{i}": SimpleNamespace(
-                        dst_kv_layer_ids=layers, dst_kv_ptrs=[0] * 2 * len(layers)
-                    )
-                    for i, layers in enumerate(peer_layers)
-                },
-            )
+        def manager(*peer_layers, num_dst_ptrs=None):
+            infos = {}
+            for layers in peer_layers:
+                peer = Mock()
+                peer.layout.kv_layer_ids = layers
+                peer.keys.kv = [0] * (
+                    2 * len(layers) if num_dst_ptrs is None else num_dst_ptrs
+                )
+                infos[peer] = SimpleNamespace(is_dummy=False)
+            return SimpleNamespace(is_mla_backend=False, transfer_infos={7: infos})
 
         # Prefill PP4 over 8 layers: this is stage 0 (0, 1); the last stage has 6, 7.
         def pulls(*peer_layers, room=7):
@@ -1272,8 +1272,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         # so only a peer with exactly every layer's K and V pointers pulls the last
         # stage; any other count keeps the aux here (fails closed).
         def positional(num_dst_ptrs):
-            peer = manager([])
-            peer.decode_kv_args_table["s0"].dst_kv_ptrs = [0] * num_dst_ptrs
+            peer = manager([], num_dst_ptrs=num_dst_ptrs)
             return MooncakeKVManager.decode_pulls_last_pp_stage(peer, 7, range(6, 8))
 
         self.assertTrue(positional(2 * 8))
@@ -1409,26 +1408,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 batch = _launched([req], 1)
                 self.assertFalse(stage._pp_pd_early_send_eligible(batch, req))
 
-    def test_sender_leaves_the_aux_index_out_only_when_told(self):
-        for send_aux, aux_index in ((True, 9), (False, None)):
-            with self.subTest(send_aux=send_aux):
-                sender = object.__new__(CommonKVSender)
-                sender.conclude_state = None
-                sender.bootstrap_room = 7
-                sender.aux_index = 9
-                sender._transfer_start_time = None
-                sender._next_send_wait_event = None
-                sender.trace_ctx = Mock()
-                sender._record_transfer_indices = Mock()
-                sender._prepare_send_indices = Mock(
-                    return_value=([1], slice(0, 1), True, False)
-                )
-                sender.kv_mgr = Mock()
-                sender.kv_mgr.prepare_send_state_indices.side_effect = lambda s: s
-                CommonKVSender.send(sender, [1], send_aux=send_aux)
-                kwargs = sender.kv_mgr.add_transfer_request.call_args.kwargs
-                self.assertEqual(kwargs["aux_index"], aux_index)
-
 
 class TestIntermediateChunkSend(CustomTestCase):
     def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):
@@ -1525,6 +1504,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     first stage instead, with SGLANG_ENABLE_PP_PD_LOCAL_RESULT voted on."""
 
     chunked_req = Scheduler.chunked_req
+    active_worker = Scheduler.active_worker
     _apply_war_barrier = Scheduler._apply_war_barrier
 
     def __init__(
@@ -1563,10 +1543,12 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.schedule_stream = order.current_stream()
         self.forward_stream = self.forward_stream_ctx = order.Stream()
         self.copy_stream = self.copy_stream_ctx = order.Stream()
+        self._fwd_to_sched_event = order.Event()
         self._war_barrier_enabled = True
-        self.model_worker = SimpleNamespace(
+        self.tp_worker = SimpleNamespace(
             last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
         )
+        self.spec_worker = None
 
         self.req_to_token_pool = ReqToTokenPool(
             size=4, row_width=64, device="cpu", enable_memory_saver=False
@@ -1633,6 +1615,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             move_bootstrapped=lambda dst, polls=None: [],
             finalize_bootstrap=self.finalize_bootstrap,
             kv_manager=self.kv_manager,
+            readiness_pacer=None,
         )
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
@@ -1800,7 +1783,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             # forward's shared reads, ahead of its KV writes.
             read_done = self.device_module.Event()
             read_done.record()
-            self.model_worker.last_shared_read_runner.shared_read_done_event = read_done
+            self.tp_worker.last_shared_read_runner.shared_read_done_event = read_done
         self.forward_stream.after = self.forward_ct
         (req,) = batch.reqs
         row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
@@ -1959,25 +1942,7 @@ class TestPPResultSend(CustomTestCase):
         )
         return stage
 
-    def test_sends_follow_the_forwards_that_wrote_their_kv(self):
-        """From a loop three iterations deep up, the chunked request's first chunk
-        enters the tree before the other's result is processed, so that result's
-        checkpoint rebinds its row to slots that a forward launched after its own
-        writes."""
-        for (pp_size, depth), read_done_fastpath in itertools.product(
-            self.LOOPS, (True, False)
-        ):
-            with self.subTest(
-                pp_size=pp_size,
-                async_batch_depth=depth,
-                read_done_fastpath=read_done_fastpath,
-            ):
-                self._check_shared_prefix_sends(pp_size, depth, read_done_fastpath)
-
-    def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
-        """A parked request is sent when its bootstrap completes, at the start of
-        an iteration: after one that launched nothing, the WAR barrier has not
-        ordered the scheduler behind the newest forward."""
+    def _check_send_matrix(self, *, parked=None):
         for (pp_size, depth), read_done_fastpath in itertools.product(
             self.LOOPS, (True, False)
         ):
@@ -1987,8 +1952,21 @@ class TestPPResultSend(CustomTestCase):
                 read_done_fastpath=read_done_fastpath,
             ):
                 self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, parked="idle"
+                    pp_size, depth, read_done_fastpath, parked=parked
                 )
+
+    def test_sends_follow_the_forwards_that_wrote_their_kv(self):
+        """From a loop three iterations deep up, the chunked request's first chunk
+        enters the tree before the other's result is processed, so that result's
+        checkpoint rebinds its row to slots that a forward launched after its own
+        writes."""
+        self._check_send_matrix()
+
+    def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
+        """A parked request is sent when its bootstrap completes, at the start of
+        an iteration: after one that launched nothing, the WAR barrier has not
+        ordered the scheduler behind the newest forward."""
+        self._check_send_matrix(parked="idle")
 
     def test_parked_send_waits_for_no_forward_launched_after_its_result(self):
         """The result's checkpoint is the last to rebind a parked request's row,
@@ -2031,36 +2009,13 @@ class TestPPResultSend(CustomTestCase):
         """A write-through cache publishes a parked request only when its bootstrap
         completes. That checkpoint, not the result's, rebinds its row, and the
         slots may be of a chunk launched after the result was processed."""
-        for (pp_size, depth), read_done_fastpath in itertools.product(
-            self.LOOPS, (True, False)
-        ):
-            with self.subTest(
-                pp_size=pp_size,
-                async_batch_depth=depth,
-                read_done_fastpath=read_done_fastpath,
-            ):
-                self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, parked="write_through"
-                )
+        self._check_send_matrix(parked="write_through")
 
     def test_parked_send_follows_a_checkpoint_after_the_write_policy_changed(self):
         """A request parked behind a write-through cache is first published when its
         bootstrap completes, also if the cache is write-back by then. The send's
         event follows what that checkpoint did, not the write policy at the time."""
-        for (pp_size, depth), read_done_fastpath in itertools.product(
-            self.LOOPS, (True, False)
-        ):
-            with self.subTest(
-                pp_size=pp_size,
-                async_batch_depth=depth,
-                read_done_fastpath=read_done_fastpath,
-            ):
-                self._check_shared_prefix_sends(
-                    pp_size,
-                    depth,
-                    read_done_fastpath,
-                    parked="write_back_at_bootstrap",
-                )
+        self._check_send_matrix(parked="write_back_at_bootstrap")
 
     def test_local_result_sends_follow_the_forwards_that_wrote_their_kv(self):
         """A bootstrapped request's local result sends without aux, ordered after

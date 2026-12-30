@@ -50,7 +50,6 @@ from typing import (
 )
 
 import aiohttp
-import meteorjson
 import numpy as np
 import requests
 import setproctitle
@@ -74,10 +73,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import SkipValidation, ValidationError
+from pydantic import BaseModel, SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
-from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
+from sglang.srt.configs.model_config import (
+    JOINT_SCHEMA_HEAD_ARCHITECTURES,
+    load_joint_head_config,
+    load_pointer_head,
+)
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
@@ -242,6 +245,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
+    loads_json,
     model_json_response,
     orjson_response,
 )
@@ -509,6 +513,10 @@ async def lifespan(fast_api_app: FastAPI):
             # One client's close must not leave the other's socket open.
             if web_search_backend is not None:
                 await web_search_backend.close()
+        if get_spec().speculative_token_map_record:
+            await asyncio.to_thread(
+                _global_state.tokenizer_manager.finish_token_map_record
+            )
         if warmup_thread is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
@@ -517,15 +525,11 @@ async def lifespan(fast_api_app: FastAPI):
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
-    bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and on numbers past the float64 range: those now 400
-    instead of parsing. Integers past 64 bits decode as floats, not ints.
-    """
+    """Decode requests without rounding large JSON integers to floats."""
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = meteorjson.loads(await self.body())
+            self._json = loads_json(await self.body())
         return self._json
 
 
@@ -579,7 +583,9 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_platform,
     get_serving,
+    get_spec,
     publish,
 )
 
@@ -709,6 +715,21 @@ async def validation_exception_handler(request: Request, exc: HTTPException):
         code=exc.status_code,
     )
     return ORJSONResponse(content=error.model_dump(), status_code=exc.status_code)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Starlette's default 500, plus ``Connection: close``.
+
+    Starlette re-raises after sending this and uvicorn then closes the socket. A
+    pooling proxy that is not told can reuse it and fail another client's request.
+    """
+    return Response(
+        "Internal Server Error",
+        status_code=500,
+        media_type="text/plain",
+        headers={"Connection": "close"},
+    )
 
 
 # Custom exception handlers to change validation error status codes
@@ -884,16 +905,6 @@ async def health_generate(request: Request) -> Response:
     return Response(status_code=503)
 
 
-@app.get("/get_model_info")
-async def get_model_info():
-    """Get the model information (deprecated - use /model_info instead)."""
-    logger.warning(
-        "Endpoint '/get_model_info' is deprecated and will be removed in a future version. "
-        "Please use '/model_info' instead."
-    )
-    return await model_info()
-
-
 @app.get("/model_info")
 async def model_info():
     """Get the model information."""
@@ -921,19 +932,10 @@ async def model_info():
         **build_model_info_fields(
             _global_state.tokenizer_manager.model_config,
             _global_state.tokenizer_manager.server_args,
+            mm_processor=_global_state.tokenizer_manager.mm_processor,
         ),
     }
     return msgspec_to_builtins(result)
-
-
-@app.get("/get_server_info")
-async def get_server_info(request: Request):
-    """Get the server information (deprecated - use /server_info instead)."""
-    logger.warning(
-        "Endpoint '/get_server_info' is deprecated and will be removed in a future version. "
-        "Please use '/server_info' instead."
-    )
-    return await server_info(request)
 
 
 @app.get("/server_info")
@@ -1448,16 +1450,6 @@ async def send_weights_to_remote_instance(
         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
 
 
-@app.get("/get_remote_instance_transfer_engine_info")
-async def get_remote_instance_transfer_engine_info(rank: int = None):
-    """Get the server information (deprecated - use /remote_instance_transfer_engine_info instead)."""
-    logger.warning(
-        "Endpoint '/get_remote_instance_transfer_engine_info' is deprecated and will be removed in a future version. "
-        "Please use '/remote_instance_transfer_engine_info' instead."
-    )
-    return await remote_instance_transfer_engine_info(rank=rank)
-
-
 @app.get("/remote_instance_transfer_engine_info")
 async def remote_instance_transfer_engine_info(rank: int = None):
     if rank is None or rank < 0:
@@ -1826,7 +1818,7 @@ async def abort_request(
                 status_code = HTTPStatus.TOO_MANY_REQUESTS
             return ORJSONResponse(result, status_code=status_code)
         _global_state.tokenizer_manager.abort_request(
-            rid=obj.rid, abort_all=obj.abort_all
+            rid=obj.rid or "", abort_all=obj.abort_all
         )
         return Response(status_code=200)
     except CancellationReceiptCapacityError as e:
@@ -2534,7 +2526,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": loads_json(ret.body)})
     return ret
 
 
@@ -2644,7 +2636,11 @@ def _is_vlm_warmup_model(model_info: dict) -> bool:
         bool(model_info.get("has_image_understanding", False))
         and not get_disagg().language_only
         and not get_disagg().language_model_only
-        and not get_exec().features.enable_encoder_swa_bounded_replay
+        # Encoder SWA replay accepts image requests on CUDA only.
+        and (
+            not get_exec().features.enable_encoder_swa_bounded_replay
+            or get_platform().is_cuda
+        )
         and not is_mps()
     )
 
@@ -2787,7 +2783,8 @@ def _execute_server_warmup(server_args: ServerArgs):
     model = get_model()
     if not model_info["is_generation"] and (
         (
-            model_info.get("architectures") == ["Qwen3_5ForConditionalGeneration"]
+            len(model_info.get("architectures") or ()) == 1
+            and model_info["architectures"][0] in JOINT_SCHEMA_HEAD_ARCHITECTURES
             and load_joint_head_config(model.model_path, model.revision) is not None
         )
         or (
@@ -2896,6 +2893,8 @@ def _mark_server_up(server_args: ServerArgs):
     ):
         kill_process_tree(os.getpid())
         return
+    if get_spec().speculative_token_map_record:
+        _global_state.tokenizer_manager.start_token_map_record_dumps()
     _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
 

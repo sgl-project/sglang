@@ -547,6 +547,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
                 "weight_versions",
                 "prefill_weight_versions",
                 "from_non_owner",
+                "exact_match",
             ),
         )
 
@@ -975,7 +976,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         state = self._state()
         await self.tm._send_one_request(self._tokenized(state))
         generation = await self._next_request()
-        generation.unwrap_pickle_fields()
+        generation.decode_ipc_fields()
         scheduler.process_input_requests([generation])
         self.assertFalse(scheduler.waiting_queue)
 
