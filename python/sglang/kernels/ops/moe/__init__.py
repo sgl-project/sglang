@@ -44,6 +44,7 @@ del _op
 register_op(
     "moe.moe_align_block_size",
     KernelBackend.AOT,
+    frozenset({CapabilityRequirement.HIP, CapabilityRequirement.MUSA}),
     target="sgl_kernel:moe_align_block_size",
 )
 for _op in ("moe.moe_align_block_size", "moe.moe_align_single_cta"):
@@ -86,10 +87,16 @@ register_op(
     "moe.apply_gguf_moe_weights",
     KernelBackend.AOT,
     module="gguf_moe_weights_aot",
-    capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.MUSA}),
+    capabilities=frozenset({CapabilityRequirement.MUSA}),
 )
 register_op(
     "moe.compute_cutlass_w4a8_moe_input_scale",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="ep_moe_kernels",
+)
+register_op(
+    "moe.relu2_row_masked",
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
     module="ep_moe_kernels",
@@ -108,7 +115,24 @@ def moe_align_block_size(
     ignore_invalid_expert: bool = False,
 ) -> None:
     """Align and sort expert token ids into block-padded output buffers."""
-    kernel = get_kernel("moe.moe_align_block_size", KernelBackend.AOT)
+    from sglang.srt.platforms import current_platform
+
+    if current_platform.is_cuda():
+        from sglang.kernels.ops.moe.moe_align import moe_align_block_size as kernel
+
+        return kernel(
+            topk_ids.contiguous(),
+            num_experts,
+            block_size,
+            sorted_token_ids,
+            experts_ids,
+            num_tokens_post_pad,
+            cumsum_buffer,
+            pad_sorted_token_ids,
+            ignore_invalid_expert=ignore_invalid_expert,
+        )
+    from sgl_kernel import moe_align_block_size as kernel
+
     if ignore_invalid_expert:
         return kernel(
             topk_ids,
@@ -231,6 +255,15 @@ register_op(
     spec.CUDA_OR_HIP,
     module="dsv4",
 )
+# DeepSeek-V4 aiter MegaMoE router front on gfx950 (AMDGPU inline asm).
+for _fn in ("dsv4_mega_route_quant", "dsv4_mega_hash_route_quant"):
+    register_op(
+        f"moe.{_fn}",
+        KernelBackend.TRITON,
+        spec.HIP_ONLY,
+        module="rocm_dsv4_mega_route",
+    )
+del _fn
 
 # Muse Spark routing, built per layer: inventoried through its class methods.
 register_cuda_fused_op(
