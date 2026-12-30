@@ -221,13 +221,26 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
         self.assertEqual(step.rows.tolist(), [0, 2])
 
     def test_logit_bias_admission_copies_only_the_entries(self):
-        reqs = [_req(logit_bias={"1": 2, "31": -1}), _req(), _req(logit_bias={})]
-        store = LogitBiasStore(len(reqs), self.device)
+        reqs = [
+            _req(logit_bias={"1": 2}),
+            _req(),
+            _req(logit_bias={}),
+            _req(logit_bias={"31": -1}),
+        ]
+        extra = _req(logit_bias={"0": 3, "5": 4, "7": 5})
+        replacement = _req(logit_bias={str(i): 1.0 for i in range(6)})
+        store = LogitBiasStore(5, self.device)
         with _H2DCopies() as copies:
-            store.write([0, 1, 2], [r.logit_bias_entries for r in reqs])
+            store.write([4, 2, 3, 1], [r.logit_bias_entries for r in reqs])
+            # Three more entries force growth with live slots in reverse order.
+            moved = store.write([0], [extra.logit_bias_entries])
+            # Replacing the first run leaves a contiguous suffix to shift down.
+            shifted = store.write([4], [replacement.logit_bias_entries])
         torch.cuda.synchronize()
-        # The first write compacts the empty store: no live run to move.
-        self.assertEqual(copies.numels, [4])
+        self.assertEqual(copies.numels, [4, 6, 12])
+        self.assertEqual(moved.size, 0)
+        self.assertEqual(shifted.tolist(), [0, 1])
+        self.assertEqual(store.offsets_host[[1, 0, 4]].tolist(), [0, 1, 4])
 
     def test_logit_bias_step_copies_nothing(self):
         reqs = [_req(logit_bias={"1": 2, "31": -1}), _req(), _req(logit_bias={})]
