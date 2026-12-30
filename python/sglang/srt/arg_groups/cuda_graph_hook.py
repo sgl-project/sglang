@@ -540,6 +540,7 @@ def apply_mistral_large_4_gfx942_prefill_graph_default(server_args: Any):
     cfg = resolving_view(server_args)
     if (
         not get_platform().is_gfx942
+        or cfg.device not in (None, "cuda")
         or any(
             phase == Phase.PREFILL for phase, _ in server_args._cuda_graph_config_locked
         )
@@ -547,7 +548,7 @@ def apply_mistral_large_4_gfx942_prefill_graph_default(server_args: Any):
         or cfg.dp_size > 1
         or attn_dp_enabled_of(resolved_view(server_args))
         or cfg.enable_lora
-        or cfg.lora_paths
+        or (cfg.enable_lora is None and cfg.lora_paths)
         or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
     ):
         return

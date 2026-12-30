@@ -48,6 +48,7 @@ class TestMistralLarge4Gfx942PrefillGraphs(CustomTestCase):
             {"disable_cuda_graph_padding": True},
             {"tp_size": 4, "attn_dp_size": 4},
             {"enable_lora": True},
+            {"device": "cpu"},
             {"chunked_prefill_size": 2},
         ):
             with self.subTest(**flags):
