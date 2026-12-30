@@ -204,6 +204,13 @@ class PageInterleaveKVPoolMixin:
     pairs of one layer).
     """
 
+    def get_host_pool_wrapper(self, native_pool):
+        from sglang.srt.mem_cache.pool_host.page_interleave import (
+            PageInterleaveHostPool,
+        )
+
+        return PageInterleaveHostPool(native_pool, self.placement)
+
     # ---- init ---------------------------------------------------------------
 
     def _init_page_shard_state(

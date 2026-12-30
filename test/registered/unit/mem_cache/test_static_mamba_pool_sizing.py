@@ -98,7 +98,7 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         kda=False,
         dedup=False,
         runtime_ratio=None,
-        draft_ring=False,
+        draft_row_bytes=0,
         lossless=False,
         allocate_ssm=True,
         headroom=1.0,
@@ -108,9 +108,6 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         )
         from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc
         from sglang.srt.mem_cache.kv_cache_configurator import pool_sizing as pc
-        from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
-            SpecAuxHiddenStateConfig,
-        )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         hybrid = SimpleNamespace(
@@ -129,20 +126,6 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 dtype=SimpleNamespace(conv=torch.bfloat16, temporal=torch.bfloat16),
                 replayssm_ring_bytes_per_req=lambda *, record_len: replay_row_bytes,
             ),
-        )
-        draft = (
-            SimpleNamespace(
-                attention_arch=kcc.AttentionArch.MLA,
-                hf_config={
-                    "architectures": ["DFlashDraftModel"],
-                    "num_hidden_layers": 1,
-                    "dflash_config": {"attention_mode": "mla"},
-                    "layer_types": ["sliding_attention"],
-                    "sliding_window": 12,
-                },
-            )
-            if draft_ring
-            else None
         )
         # The override fixture declares fields before publication, like model
         # defaults. The topology fixture passes raw user arguments instead.
@@ -163,7 +146,6 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 page_size=page_size,
                 speculative_num_draft_tokens=4 if speculative else None,
                 speculative_eagle_topk=1,
-                speculative_dflash_draft_kv_ring=draft_ring,
                 disable_radix_cache=disable_radix,
                 enable_unified_memory=False,
                 disaggregation_mode=mode,
@@ -203,7 +185,9 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 ),
                 is_draft_worker=False,
                 post_capture_kv_active=post_capture,
-                spec_aux_config=SpecAuxHiddenStateConfig(draft_model_config=draft),
+                fixed_kv_overhead_bytes_fn=lambda rows: (
+                    reserved_kv_bytes + rows * draft_row_bytes
+                ),
                 allocate_intermediate_ssm=allocate_ssm,
                 is_hybrid_swa=False,
                 is_hybrid_swa_compress=False,
@@ -221,8 +205,6 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
 
             if runtime_ratio is not None:
                 get_context().override("runtime", mamba_full_memory_ratio=runtime_ratio)
-            if draft_ring:
-                configurator.dflash_draft_cell_size_per_token = 2
             with (
                 patch("sglang.srt.mem_cache.memory_pool._is_cpu", not dedup),
                 patch.object(kcc, "get_decode_ahead", return_value=decode_ahead),
@@ -264,11 +246,7 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 )
                 remaining_gib = configurator._handle_max_mamba_cache(
                     budget_bytes / (1 << 30),
-                    draft_bytes_for_requests=(
-                        configurator._draft_buffer_bytes
-                        if draft_ring
-                        else lambda _: reserved_kv_bytes
-                    ),
+                    draft_bytes_for_requests=configurator._draft_fixed_kv_overhead_bytes,
                 )
             remaining_bytes = int(remaining_gib * (1 << 30))
             return get_schedule().max_mamba_cache_size, remaining_bytes
@@ -281,11 +259,11 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         self.assertEqual(self._size(runtime_ratio=0.9), (60, 4000))
         self.assertEqual(self._size(runtime_ratio=0.25), (23, 6208))
 
-    def test_draft_ring_scales_with_fitted_requests(self):
-        # 25 rows of 17 tokens, a sink token, page rounding, and a padding
-        # page consume 432 tokens at two bytes each. A 49-row charge fits only 21.
+    def test_draft_overhead_scales_with_fitted_requests(self):
+        # 24 fitted requests plus the padding row cost 800 extra bytes.
+        # Charging all 49 rows or omitting padding changes the KV budget.
         self.assertEqual(
-            self._size(requested=48, draft_ring=True, budget_bytes=8480), (120, 544)
+            self._size(requested=48, draft_row_bytes=32, budget_bytes=8448), (120, 544)
         )
 
     def test_projection_headroom(self):
@@ -298,7 +276,7 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
 
     def test_concurrency_allocates_slots_and_preserves_kv(self):
         # 120 + 1 state slots, 24 + 1 verify rows of four snapshots, and
-        # a draft ring leave 68 KV tokens, including admission headroom.
+        # fixed draft overhead leave 68 KV tokens, including admission headroom.
         self.assertEqual(self._size(), (120, 544))
 
     def test_extra_kv_reservation_reduces_fitted_requests(self):

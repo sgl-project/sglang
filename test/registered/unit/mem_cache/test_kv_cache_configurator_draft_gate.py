@@ -78,8 +78,7 @@ register_cpu_ci(est_time=35, stage="weekly", runner_config="cpu")
 maybe_stub_sgl_kernel()
 
 from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-    MultiLayerEagleDraftWorker,
-    MultiLayerEagleWorkerV2,
+    compute_draft_window_reaches,
 )
 from sglang.test.tree_slots import tree_slots_of
 
@@ -118,12 +117,10 @@ def _multi_layer_worker(pools_and_windows, *, front):
         )
         for pool, window in pools_and_windows
     ]
-    draft = _bare(
-        MultiLayerEagleDraftWorker,
-        draft_runner_list=runners,
-        draft_extend_num_front_tokens=front,
+    return SimpleNamespace(
+        draft_model_runners=lambda: tuple(runners),
+        draft_window_reaches=compute_draft_window_reaches(runners, front),
     )
-    return _bare(MultiLayerEagleWorkerV2, _draft_worker=draft)
 
 
 def _swa_cache_params(*, sliding_window_size, draft_swa_window):
