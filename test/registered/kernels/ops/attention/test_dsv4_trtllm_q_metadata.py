@@ -44,6 +44,35 @@ def test_fp8_rope_output_padding_and_graph(rows, heads, position_dtype, eps):
         assert (storage[:, heads:].float() == 7).all()
 
 
+@pytest.mark.parametrize("eps", [None, 1e-6])
+def test_fp8_rope_output_special_values(eps):
+    # FP8 output must be the BF16 output cast to FP8, byte for byte, including
+    # saturation, subnormals and non-finite values.
+    torch.manual_seed(912)
+    q = torch.randn(300, 64, 512, device="cuda", dtype=torch.bfloat16) * 200
+    q[..., ::97] = 3e4  # beyond the e4m3 range
+    q[..., 5::89] = -3e4
+    q[..., 7::83] = 0.0
+    q[..., 11::79] = 1e-3  # e4m3 subnormals
+    q[..., 13::71] = 464.0  # rounds to the e4m3 maximum
+    q[0, 0, 3] = float("inf")
+    q[1, 1, 5] = float("-inf")
+    q[2, 2, 7] = float("nan")
+    q[3, 0, 500] = float("inf")  # RoPE part
+    q[4, 1, 501] = float("nan")
+    freqs = torch.polar(
+        torch.ones(8192, 32, device="cuda"), torch.randn(8192, 32, device="cuda")
+    )
+    positions = torch.randint(8192, (300,), device="cuda", dtype=torch.int64)
+    output = torch.empty(q.shape, device="cuda", dtype=torch.float8_e4m3fn)
+    expected = torch.empty_like(q)
+    fused_q_norm_rope(q, output, eps, freqs, positions)
+    fused_q_norm_rope(q, expected, eps, freqs, positions)
+    assert torch.equal(
+        output.view(torch.uint8), expected.to(output.dtype).view(torch.uint8)
+    )
+
+
 def test_fp8_rope_128_heads_int64_offsets():
     # Both Q and output cross 2**31 elements. Check the rows on either side
     # without allocating another full-sized reference tensor.

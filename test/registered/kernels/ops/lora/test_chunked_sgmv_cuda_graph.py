@@ -41,6 +41,14 @@ from sglang.srt.lora.utils import LoRABatchInfo, csgmv_segment_grid_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.chunked_sgmv import (
+    BS,
+    MAX_RANK,
+    NUM_LORAS,
+    make_batch_info,
+    set_mixed_segment_state,
+    set_segment_state,
+)
 
 register_cuda_ci(est_time=37, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
@@ -48,49 +56,6 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 ATOL = 1e-3
 RTOL = 1e-3
-BS = 8
-NUM_LORAS = 5
-MAX_RANK = 8
-
-
-def _make_batch_info():
-    return LoRABatchInfo(
-        use_cuda_graph=True,
-        bs=BS,
-        num_segments=None,
-        max_len=16,
-        seg_lens=None,
-        seg_indptr=torch.zeros(BS + 1, dtype=torch.int32, device="cuda"),
-        weight_indices=torch.zeros(BS, dtype=torch.int32, device="cuda"),
-        lora_ranks=torch.zeros(NUM_LORAS, dtype=torch.int32, device="cuda"),
-        scalings=torch.ones(NUM_LORAS, dtype=torch.float, device="cuda"),
-        permutation=torch.arange(BS, dtype=torch.int32, device="cuda"),
-    )
-
-
-def _set_segment_state(batch_info, *, active):
-    if active:
-        lora_ranks = [MAX_RANK] * NUM_LORAS
-        weight_indices = [1, 2, 3, 4]
-        seg_indptr = [0, 2, 4, 6, BS]
-    else:
-        lora_ranks = [0] * NUM_LORAS
-        weight_indices = [0]
-        seg_indptr = [0, BS]
-
-    num_segments = len(weight_indices)
-    batch_info.lora_ranks.copy_(
-        torch.tensor(lora_ranks, dtype=torch.int32, device="cuda")
-    )
-    batch_info.weight_indices.zero_()
-    batch_info.weight_indices[:num_segments].copy_(
-        torch.tensor(weight_indices, dtype=torch.int32, device="cuda")
-    )
-    batch_info.seg_indptr.fill_(seg_indptr[-1])
-    batch_info.seg_indptr[: num_segments + 1].copy_(
-        torch.tensor(seg_indptr, dtype=torch.int32, device="cuda")
-    )
-    batch_info.num_segments = num_segments
 
 
 def _capture(call):
@@ -111,23 +76,23 @@ def _capture(call):
 def test_shrink_replay_uses_all_current_segments():
     """A one-segment graph must match eager shrink after replaying four adapters."""
     _chunked_lora_shrink_kernel._clear_cache()
-    batch_info = _make_batch_info()
+    batch_info = make_batch_info()
     inputs = torch.randn(BS, 64, dtype=torch.float16, device="cuda")
     weights = torch.randn(NUM_LORAS, MAX_RANK, 64, dtype=torch.float16, device="cuda")
 
-    _set_segment_state(batch_info, active=True)
+    set_segment_state(batch_info, active=True)
     expected = chunked_sgmv_lora_shrink_forward(
         inputs, weights, batch_info, num_slices=1
     ).clone()
 
-    _set_segment_state(batch_info, active=False)
+    set_segment_state(batch_info, active=False)
     graph, captured_output = _capture(
         lambda: chunked_sgmv_lora_shrink_forward(
             inputs, weights, batch_info, num_slices=1
         )
     )
 
-    _set_segment_state(batch_info, active=True)
+    set_segment_state(batch_info, active=True)
     captured_output.zero_()
     graph.replay()
     torch.cuda.synchronize()
@@ -143,7 +108,7 @@ def test_shrink_replay_uses_all_current_segments():
 def test_expand_replay_uses_all_current_segments():
     """A one-segment graph must match eager expand after replaying four adapters."""
     _chunked_lora_expand_kernel._clear_cache()
-    batch_info = _make_batch_info()
+    batch_info = make_batch_info()
     output_dim = 32
     inputs = torch.randn(BS, MAX_RANK, dtype=torch.float16, device="cuda")
     weights = torch.randn(
@@ -153,7 +118,7 @@ def test_expand_replay_uses_all_current_segments():
     base_output = torch.randn(BS, output_dim, dtype=torch.float16, device="cuda")
     graph_base_output = base_output.clone()
 
-    _set_segment_state(batch_info, active=True)
+    set_segment_state(batch_info, active=True)
     expected = chunked_sgmv_lora_expand_forward(
         inputs,
         weights,
@@ -174,10 +139,10 @@ def test_expand_replay_uses_all_current_segments():
             base_output=graph_base_output,
         )
 
-    _set_segment_state(batch_info, active=False)
+    set_segment_state(batch_info, active=False)
     graph, captured_output = _capture(run_graph)
 
-    _set_segment_state(batch_info, active=True)
+    set_segment_state(batch_info, active=True)
     graph.replay()
     torch.cuda.synchronize()
 
@@ -194,7 +159,7 @@ def test_prepare_batch_neutralizes_static_tail_segments():
 
     with get_context().override_server_args(max_lora_chunk_size=16) as server_args:
         backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
@@ -242,7 +207,7 @@ def test_segment_grid_size_covers_replays_with_smaller_chunks():
 
     with get_context().override_server_args(max_lora_chunk_size=32) as server_args:
         backend = ChunkedSgmvLoRABackend(
-            max_loras_per_batch=NUM_LORAS,
+            max_device_loras=NUM_LORAS,
             device=torch.device("cuda"),
             server_args=server_args,
         )
@@ -273,7 +238,7 @@ def test_segment_grid_size_covers_replays_with_smaller_chunks():
 
 def test_absorbed_kv_b_replay_uses_all_current_segments():
     """A one-segment graph must match eager MLA Q/V updates for four adapters."""
-    batch_info = _make_batch_info()
+    batch_info = make_batch_info()
     num_heads = 2
     qk_nope_head_dim = 16
     v_head_dim = 16
@@ -317,7 +282,7 @@ def test_absorbed_kv_b_replay_uses_all_current_segments():
         )
         return q_output, v_output
 
-    _set_segment_state(batch_info, active=True)
+    set_segment_state(batch_info, active=True)
     expected_q, expected_v = run_kv_b(base_q.clone(), base_v.clone())
     expected_q = expected_q.clone()
     expected_v = expected_v.clone()
@@ -327,10 +292,10 @@ def test_absorbed_kv_b_replay_uses_all_current_segments():
         graph_base_v.copy_(base_v)
         return run_kv_b(graph_base_q, graph_base_v)
 
-    _set_segment_state(batch_info, active=False)
+    set_segment_state(batch_info, active=False)
     graph, (captured_q, captured_v) = _capture(run_graph)
 
-    _set_segment_state(batch_info, active=True)
+    set_segment_state(batch_info, active=True)
     graph.replay()
     torch.cuda.synchronize()
 
@@ -338,23 +303,11 @@ def test_absorbed_kv_b_replay_uses_all_current_segments():
     torch.testing.assert_close(captured_v, expected_v, rtol=RTOL, atol=ATOL)
 
 
-def _set_mixed_segment_state(batch_info, *, active):
-    _set_segment_state(batch_info, active=active)
-    if active:
-        batch_info.lora_ranks.copy_(
-            torch.tensor([0, 8, 16, 32, 0], dtype=torch.int32, device="cuda")
-        )
-    batch_info.permutation.copy_(
-        torch.tensor([0, 4, 1, 5, 2, 6, 3, 7], dtype=torch.int32, device="cuda")
-    )
-    batch_info.scalings.copy_(torch.tensor([1.0, -0.7, 1.0, 1.5, 0.3], device="cuda"))
-
-
 def test_split_k_compact_replay_uses_current_metadata():
     """Captured split-K and compact expand must follow inactive and active adapter updates."""
     torch.manual_seed(7)
-    batch_info = _make_batch_info()
-    _set_mixed_segment_state(batch_info, active=False)
+    batch_info = make_batch_info()
+    set_mixed_segment_state(batch_info, active=False)
     inputs = torch.randn(BS, 4096, device="cuda", dtype=torch.bfloat16)
     a = torch.randn(NUM_LORAS, 96, 4096, device="cuda", dtype=torch.bfloat16) / 64
     b = torch.randn(
@@ -381,7 +334,7 @@ def test_split_k_compact_replay_uses_current_metadata():
         graph, captured = _capture(run)
         assert launches.call_count == 4
         for active in (True, False, True):
-            _set_mixed_segment_state(batch_info, active=active)
+            set_mixed_segment_state(batch_info, active=active)
             expected = run()
             graph.replay()
             torch.cuda.synchronize()

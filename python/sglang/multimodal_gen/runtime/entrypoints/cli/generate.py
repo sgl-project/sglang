@@ -20,14 +20,14 @@ from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     add_resolved_pipeline_config_cli_args,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import GenerationResult
-from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     PerformanceLogger,
     RequestMetrics,
 )
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 

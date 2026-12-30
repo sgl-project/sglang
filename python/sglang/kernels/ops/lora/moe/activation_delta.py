@@ -21,14 +21,25 @@ from sglang.kernels.ops.lora.moe.quant_blockscaled import (
 
 
 @triton.jit
-def apply_activation(x, ACTIVATION_TYPE: tl.constexpr):
+def apply_activation(
+    gate, up, ACTIVATION_TYPE: tl.constexpr, SWIGLU_LIMIT: tl.constexpr
+):
+    # Clamp the combined base + LoRA projections before SiLU. Negative gates
+    # stay unbounded, whereas the linear up branch is clipped on both sides.
+    if SWIGLU_LIMIT is not None:
+        tl.static_assert(ACTIVATION_TYPE == "silu" and up is not None)
+        gate = tl.minimum(gate, SWIGLU_LIMIT)
+        up = tl.clamp(up, -SWIGLU_LIMIT, SWIGLU_LIMIT)
     if ACTIVATION_TYPE == "silu":
-        return x * tl.sigmoid(x)
+        act = gate * tl.sigmoid(gate)
     elif ACTIVATION_TYPE == "relu2":
-        value = tl.maximum(x, 0.0)
-        return value * value
+        value = tl.maximum(gate, 0.0)
+        act = value * value
     else:
         raise ValueError(f"unsupported activation {ACTIVATION_TYPE}")
+    if up is not None:
+        act = act * up
+    return act
 
 
 @triton.jit
@@ -74,6 +85,7 @@ def _act_delta_kernel(
     HAS_DELTA: tl.constexpr,
     NUM_SLICES: tl.constexpr,
     ACTIVATION_TYPE: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
     GATE_FIRST: tl.constexpr,
     INTERLEAVED: tl.constexpr,
     QUANT_GROUP: tl.constexpr,  # 0 disables the additional FP8 output.
@@ -116,7 +128,6 @@ def _act_delta_kernel(
             # The delta is always contiguous [gate | up].
             dg = tl.load(delta_row + offs, mask=mask & valid, other=0.0).to(tl.float32)
             g += dg
-        act = apply_activation(g, ACTIVATION_TYPE)
         if NUM_SLICES == 2:
             u = tl.load(gateup_row + up_offs, mask=mask & valid, other=0.0).to(
                 tl.float32
@@ -128,7 +139,9 @@ def _act_delta_kernel(
                     other=0.0,
                 ).to(tl.float32)
                 u += du
-            act = act * u
+        else:
+            u = None
+        act = apply_activation(g, u, ACTIVATION_TYPE, SWIGLU_LIMIT)
         act_bf16 = act.to(act_out_ptr.dtype.element_ty)
 
         tl.store(act_out_row + offs, act_bf16, mask=mask & valid)
@@ -254,6 +267,7 @@ def act_delta(
     gate_first: bool = True,
     interleaved: bool = False,
     activation: str = "silu",
+    swiglu_limit: float | None = None,
     act_quant: tuple[torch.Tensor, torch.Tensor, int] | BlockScaledRows | None = None,
 ) -> None:
     """Add LoRA deltas, apply activation, and optionally quantize the down input.
@@ -299,6 +313,7 @@ def act_delta(
         HAS_DELTA=gate_up_delta is not None,
         NUM_SLICES=num_slices,
         ACTIVATION_TYPE=activation,
+        SWIGLU_LIMIT=swiglu_limit,
         GATE_FIRST=gate_first,
         INTERLEAVED=interleaved,
         QUANT_GROUP=group,

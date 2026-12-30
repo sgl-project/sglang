@@ -15,6 +15,7 @@ from sglang.srt.parser.inkling_output import (
 )
 from sglang.srt.parser.inkling_renderer import (
     load_tml_renderers,
+    parse_inkling_tool_prefill,
     render_inkling_messages,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -107,6 +108,123 @@ _WEATHER_TOOL = {
     "type": "function",
     "function": {"name": "weather", "parameters": {"type": "object"}},
 }
+_PREFILL_PAYLOAD = '{"name":"weather","args":{"city":"'
+
+
+def test_rejected_tool_prefill_never_replays_prompt_as_content():
+    opening = "".join(_THINKING_CALL_OUTPUT[:7]) + _PREFILL_PAYLOAD
+    assert parse_inkling_tool_prefill(opening, {"unoffered"}, spec="inkling2") is None
+    mismatch = opening.replace('"weather"', '"other"')
+    assert parse_inkling_tool_prefill(mismatch, {"weather"}, spec="inkling2") is None
+    prefill = parse_inkling_tool_prefill(opening, {"weather"}, spec="inkling2")
+    for suffix in (None, '","bad":NaN}}', ""):
+        parser = InklingOutputParser(
+            separate_reasoning=True,
+            parse_tool_calls=True,
+            spec="inkling2",
+            tool_prefill=prefill,
+            stream_prefill=True,
+        )
+        started = parser.feed(_ids("Shanghai"))
+        if suffix is None:
+            final = parser.abort(_ids('"}}'))
+        else:
+            final = parser.finish(_ids(suffix, "<|end_message|>"))
+            assert final.content == "Shanghai" + suffix
+        assert parser.incomplete_tool_call_indices == {0}
+        items = started.merge(final).tool_calls
+        with pytest.raises(json.JSONDecodeError):
+            json.loads("".join(item.arguments for item in items))
+
+
+@pytest.mark.parametrize(
+    "mode,header,parallel", [("drop_name", "", False), ("independent", "bot", True)]
+)
+def test_tool_prefill_stop_boundary(serving_context, served, mode, header, parallel):
+    from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest, ToolChoice
+    from sglang.srt.runtime_context import get_context
+
+    with get_context().override_server_args(inkling2_tool_call_author_name_mode=mode):
+        adapter = _inkling2_serving(served)._encoding_adapter
+    opening = (
+        "<|message_model|>",
+        header,
+        "<|content_invoke_tool_json|>",
+        _PREFILL_PAYLOAD,
+    )
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "".join(opening), "name": "bot"},
+    ]
+    req = ChatCompletionRequest(
+        model="m",
+        messages=messages,
+        tools=[_WEATHER_TOOL],
+        stream=parallel,
+        parallel_tool_calls=parallel,
+        continue_final_message=True,
+    )
+
+    def encode():
+        return adapter.encode_messages(
+            messages=messages.copy(),
+            request=req,
+            tools=[tool.model_dump(exclude_none=True) for tool in req.tools],
+            thinking=False,
+            image_data=[],
+        )
+
+    ids = encode()
+    prefill = _ids(*opening)
+    assert ids[-len(prefill) :] == prefill
+    stops = [] if parallel else _ids("<|end_message|>")
+    assert req.stop_token_ids == (stops or None)
+    precomputed = req.model_copy(update={"input_ids": ids, "stop_token_ids": [7]})
+    for _ in range(2):
+        assert adapter.validate_request(precomputed) is None
+        assert precomputed.stop_token_ids == [7, *stops]
+
+    parser = adapter._new_output_parser(precomputed)
+    assert parser.num_consumed_tokens == 0
+    text = '海口 } "X"\\☺'
+    first = InklingOutputDelta()
+    for token in _ids(json.dumps(text, ensure_ascii=False)[1:-1].encode()):
+        first = first.merge(parser.feed([token]))
+    first = first.merge(parser.feed(_ids('"}}')))
+    if req.stream:
+        partial = "".join(item.arguments for item in first.tool_calls)
+        assert "海口" in partial
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(partial)
+    else:
+        assert not first.tool_calls
+    first = first.merge(parser.feed(_ids("<|end_message|>")))
+    assert not first.content and not first.reasoning
+    assert not parser.incomplete_tool_call_indices
+    calls = [adapter._tool_call(item, 0) for item in first.tool_calls]
+    assert [call.function.name for call in calls if call.id] == ["weather"]
+    assert {call.index for call in calls} == {0}
+    arguments = "".join(call.function.arguments for call in calls)
+    assert json.loads(arguments) == {"city": text}
+    if parallel:
+        parser.feed(_ids("<|message_model|>", header.encode()))
+        second = parser.finish(_ids(*_THINKING_CALL_OUTPUT[6:]))
+        assert not second.content
+        assert [(call.index, call.name) for call in second.tool_calls] == [
+            (1, "weather")
+        ]
+        assert json.loads(second.tool_calls[0].arguments) == {"city": "SF"}
+    else:
+        req.tools[0].function.strict = True
+        with pytest.raises(ValueError, match="Cannot continue"):
+            encode()
+        req.input_ids = ids
+        assert "Cannot continue" in (adapter.validate_request(req) or "")
+        req.stream = True
+        for choice in ("required", ToolChoice(function={"name": "weather"})):
+            req.tool_choice = choice
+            assert adapter.validate_request(req) is None
+            assert not adapter._new_output_parser(req).feed(_ids("Hello")).tool_calls
 
 
 def _message(kind, body, *, name=None, closed=True):
