@@ -1418,7 +1418,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         return npu_quant_ops.dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
 
     def process_weights_after_loading(
-        self, layer: torch.nn.Module, weight_prefix: str
+        self, layer: torch.nn.Module, weight_prefix: str, *, use_nz: bool = True
     ) -> None:
         self._validate_weight_prefix(layer, weight_prefix)
 
@@ -1446,7 +1446,8 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # llm/probe_mxfp8_moe_nz.py): +1.4% decode, +3.8% prefill against a 0.2-
         # 0.3% noise floor, bit-identical outputs. Set
         # SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT to fall back to plain ND.
-        weight = npu_format_cast(weight)
+        if use_nz:
+            weight = npu_format_cast(weight)
 
         # Both paths hand the grouped matmul weight [E, K, N] and scale
         # [E, K//64, N, 2] as strided transpose views — DO NOT call

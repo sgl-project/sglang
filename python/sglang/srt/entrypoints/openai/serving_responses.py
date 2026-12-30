@@ -1680,6 +1680,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             seg_fn = getattr(encoding_output, "parse_responses_segments", None)
             if not required_json and seg_fn is not None:
@@ -3289,6 +3290,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     self._tool_call_parsing_enabled(request, chat_tools)
                     and not required_json
                 ),
+                tools=chat_tools,
             )
             if encoding_output is not None
             else None

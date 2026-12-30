@@ -1,25 +1,37 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 import dataclasses
 import json
+import math
 import os
 import sys
 import tempfile
 import time
+import types
+import typing
+from collections.abc import Collection, Mapping, MutableSequence, Sequence
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Generator, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from pydantic import BaseModel
+from starlette.datastructures import FormData
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.lora import normalize_request_lora
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MediaFieldSpec,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     admit_media,
     admit_structured_media,
+    is_registered_upload_ref,
+    is_upload_uri,
+    map_structured_media,
 )
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     AsyncSchedulerClient,
@@ -34,7 +46,7 @@ from sglang.multimodal_gen.runtime.observability.logging import (
 )
 from sglang.multimodal_gen.runtime.observability.trace_wrapper import trace_req
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.common import parse_size
 from sglang.multimodal_gen.runtime.utils.image_io import (
     ensure_path_within_root,
@@ -289,6 +301,87 @@ def request_model_kwargs(
     return kwargs
 
 
+def _raise_if_unknown_fields(unknown: set[str], allowed: set[str]) -> None:
+    if "guardrails" in unknown and "use_guardrails" in allowed:
+        unknown.discard("guardrails")
+    if unknown:
+        names = ", ".join(sorted(unknown))
+        raise _bad_request(f"Unsupported request field(s): {names}")
+
+
+def _parse_strict_extra_container(
+    container_name: str, raw_value: Any
+) -> dict[str, Any]:
+    if isinstance(raw_value, str):
+        try:
+            parsed = json.loads(raw_value)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise _bad_request(f"{container_name} is not valid JSON") from exc
+    else:
+        parsed = raw_value
+    if not isinstance(parsed, dict):
+        raise _bad_request(f"{container_name} must be a JSON object")
+    return flatten_extra_params(dict(parsed))
+
+
+def reject_unknown_request_fields(
+    request: BaseModel,
+    *,
+    allowed_fields: Collection[str],
+) -> None:
+    """Reject undeclared top-level and extra-container request fields with HTTP 400."""
+    allowed = set(allowed_fields)
+    extra = dict(getattr(request, "model_extra", None) or {})
+    direct = flatten_extra_params(
+        {
+            key: value
+            for key, value in extra.items()
+            if key not in _REQUEST_EXTRA_CONTAINERS
+        }
+    )
+    unknown = {key for key in direct if key not in allowed}
+
+    for container_name in _REQUEST_EXTRA_CONTAINERS:
+        if container_name not in extra or extra[container_name] is None:
+            continue
+        nested = _parse_strict_extra_container(container_name, extra[container_name])
+        unknown.update(key for key in nested if key not in allowed)
+
+    _raise_if_unknown_fields(unknown, allowed)
+
+
+def reject_unknown_form_fields(
+    raw_form: Any,
+    *,
+    allowed_fields: Collection[str],
+    bracket_fields: Collection[str] = (),
+    extra_containers: Mapping[str, Any] | None = None,
+    allow_arbitrary_uploads: bool = False,
+) -> None:
+    """Reject undeclared multipart form fields and JSON extra keys with HTTP 400."""
+    allowed = set(allowed_fields)
+    bracket_allowed = set(bracket_fields)
+    supported_containers = set(extra_containers or ())
+    unknown: set[str] = set()
+
+    for key, value in raw_form.multi_items():
+        if allow_arbitrary_uploads and isinstance(value, StarletteUploadFile):
+            continue
+        if key in supported_containers or key in allowed:
+            continue
+        if key.endswith("[]") and key[:-2] in bracket_allowed:
+            continue
+        unknown.add(key)
+
+    for container_name, raw_value in (extra_containers or {}).items():
+        if not raw_value:
+            continue
+        nested = _parse_strict_extra_container(container_name, raw_value)
+        unknown.update(key for key in nested if key not in allowed)
+
+    _raise_if_unknown_fields(unknown, allowed)
+
+
 def parse_form_extra_value(value: Any) -> Any:
     """Decode a multipart form value as JSON, keeping text that is not JSON."""
     if not isinstance(value, str):
@@ -297,6 +390,141 @@ def parse_form_extra_value(value: Any) -> Any:
         return json.loads(value)
     except Exception:
         return value
+
+
+_SEQUENCE_ORIGINS = (list, tuple, Sequence, MutableSequence)
+
+
+def _unwrap_scalar_element_types(annotation: Any) -> set[type]:
+    origin = typing.get_origin(annotation)
+    if origin in (typing.Union, types.UnionType):
+        result: set[type] = set()
+        for arg in typing.get_args(annotation):
+            if arg is type(None):
+                continue
+            result.update(_unwrap_scalar_element_types(arg))
+        return result
+    if isinstance(annotation, type):
+        return {annotation}
+    if isinstance(origin, type):
+        return {origin}
+    return set()
+
+
+def _extract_sequence_element_types(annotation: Any) -> frozenset[type]:
+    origin = typing.get_origin(annotation)
+    if origin in (typing.Union, types.UnionType):
+        result: set[type] = set()
+        for arg in typing.get_args(annotation):
+            if arg is type(None):
+                continue
+            result.update(_extract_sequence_element_types(arg))
+        return frozenset(result)
+    if origin in _SEQUENCE_ORIGINS:
+        result = set()
+        for arg in typing.get_args(annotation):
+            if arg is Ellipsis:
+                continue
+            result.update(_unwrap_scalar_element_types(arg))
+        return frozenset(result)
+    return frozenset()
+
+
+@cache
+def _declared_sequence_element_types_by_field(
+    sampling_params_cls: type[SamplingParams],
+) -> dict[str, frozenset[type]]:
+    if not dataclasses.is_dataclass(sampling_params_cls):
+        return {}
+    try:
+        hints = typing.get_type_hints(sampling_params_cls)
+    except Exception:
+        hints = {
+            field.name: field.type for field in dataclasses.fields(sampling_params_cls)
+        }
+    return {
+        name: _extract_sequence_element_types(annotation)
+        for name, annotation in hints.items()
+    }
+
+
+def _declared_sequence_element_types(
+    sampling_params_cls: type[SamplingParams],
+    field_name: str,
+) -> frozenset[type]:
+    if not isinstance(sampling_params_cls, type):
+        return frozenset()
+    return _declared_sequence_element_types_by_field(sampling_params_cls).get(
+        field_name, frozenset()
+    )
+
+
+def _parse_typed_multipart_items(
+    field_name: str,
+    raw_values: list[Any],
+    *,
+    expected_label: str,
+    coerce: Any,
+) -> list[Any]:
+    parsed: list[Any] = []
+    for item in raw_values:
+        result = coerce(parse_form_extra_value(item))
+        if result is None:
+            raise _bad_request(
+                f"{field_name} elements must be {expected_label}, got {item!r}"
+            )
+        parsed.append(result)
+    return parsed
+
+
+def parse_multipart_list_values(
+    sampling_params_cls: type[SamplingParams],
+    field_name: str,
+    raw_values: list[Any],
+) -> list[Any]:
+    """Parse repeated ``name[]`` multipart values by declared element type.
+
+    String sequences keep raw form text untouched so prompts containing JSON
+    or digits are never decoded; numeric and structured sequences decode each
+    element and reject malformed entries with HTTP 400.
+    """
+    element_types = _declared_sequence_element_types(sampling_params_cls, field_name)
+    if not element_types or str in element_types:
+        return list(raw_values)
+    if element_types == {int}:
+        return _parse_typed_multipart_items(
+            field_name,
+            raw_values,
+            expected_label="integers",
+            coerce=lambda v: (
+                v if isinstance(v, int) and not isinstance(v, bool) else None
+            ),
+        )
+    if element_types <= {int, float}:
+        as_float = element_types == {float}
+        return _parse_typed_multipart_items(
+            field_name,
+            raw_values,
+            expected_label="finite numbers",
+            coerce=lambda v: (
+                (float(v) if as_float else v)
+                if isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                else None
+            ),
+        )
+    if element_types <= {dict, list}:
+        return [parse_form_extra_value(item) for item in raw_values]
+    return list(raw_values)
+
+
+def scalar_form_values(form: Any, field_name: str) -> list[Any]:
+    """Return non-file values for ``field_name`` from a multipart form or dict."""
+    raw_values = (
+        form.getlist(field_name) if isinstance(form, FormData) else [form[field_name]]
+    )
+    return [item for item in raw_values if not isinstance(item, StarletteUploadFile)]
 
 
 def form_model_kwargs(
@@ -308,10 +536,14 @@ def form_model_kwargs(
     declared constructor fields sent as form fields."""
     kwargs = {}
     for field_name in get_sampling_request_extra_fields(sampling_params_cls, api):
-        if field_name in form:
-            value = parse_form_extra_value(form[field_name])
-            if value is not None:
-                kwargs[field_name] = value
+        if field_name not in form:
+            continue
+        scalar_values = scalar_form_values(form, field_name)
+        if not scalar_values:
+            continue
+        value = parse_form_extra_value(scalar_values[-1])
+        if value is not None:
+            kwargs[field_name] = value
     return kwargs
 
 
@@ -478,55 +710,131 @@ _MEDIA_URL_FIELDS = (
     "reference_url",
     "control_path",
 )
+_TRANSPORT_MEDIA_FIELDS = (
+    "video_url",
+    "input_reference",
+    "reference_url",
+)
 
 
-def _validate_remote_media_value(field_name: str, value: str) -> None:
+_MAX_FILE_URI_LEN = 4096
+
+
+def _validate_remote_media_value(
+    field_name: str, value: str, *, structured: bool = False
+) -> None:
     """Reject a media field value that would make a loader fetch remotely.
 
     http(s) URLs must pass the shared media URL policy (public hosts only);
-    ``data:`` URLs are self-contained and allowed; local paths and base64
-    payloads have no scheme and are allowed. Any other scheme-like prefix
-    (``file:``, ``concat:``, ``ftp:``, ...) is rejected: loaders such as
-    PyAV/FFmpeg would interpret it as a fetch protocol. So is a value whose
-    text before the first ``/`` holds ``:`` other than a one-letter drive, and
-    one that starts with ``subfile,``: FFmpeg reads both
-    ``subfile,,start,0,end,9,,:http:h/x`` and ``subfile,//:http:h/x`` as
-    protocol strings with no URL scheme. No DNS lookup here (this runs on the
-    event loop); a hostname's addresses are checked when the loader connects.
+    ``data:`` URLs are self-contained and allowed; registered per-request
+    ``upload://`` references are allowed; local paths and base64 payloads have
+    no scheme and are allowed. Structured media fields additionally accept
+    inline/archive schemes and local ``file:`` URIs that ``RequestMedia.admit``
+    snapshots under the local-media policy. Any other scheme-like prefix
+    (``concat:``, ``ftp:``, direct ``file:``, ...) or FFmpeg ``subfile,``
+    protocol string is rejected. Inline schemes are matched on a bounded prefix
+    so multi-megabyte payloads never enter ``urllib.parse``'s LRU cache.
     """
-    head = value.split("/", 1)[0]
-    colon = head.find(":")
-    names_protocol = value.lower().startswith("subfile,") or (
-        colon >= 0 and not (colon == 1 and head[0].isalpha())
-    )
-    try:
-        scheme = urlparse(value).scheme.lower()
-        if scheme in ("http", "https"):
-            check_remote_media_url(value)
-        elif scheme != "data" and ("://" in value or names_protocol):
-            raise _bad_request(
-                f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
-            )
+    prefix_lower = value[:16].lower()
+    if prefix_lower.startswith("data:"):
         return
-    except ValueError:
-        pass
-    # Parser and policy diagnostics can include request data or operator configuration.
-    raise _bad_request(f"{field_name} points to a disallowed media URL")
+    if structured and prefix_lower.startswith(
+        ("base64:", "tar+offset:", "tar+b64header:")
+    ):
+        return
+    if structured and prefix_lower.startswith("file:"):
+        if len(value) > _MAX_FILE_URI_LEN:
+            raise _bad_request(f"{field_name} must be a local file URI")
+        uri = urlsplit(value)
+        if uri.netloc not in ("", "localhost") or not uri.path.startswith("/"):
+            raise _bad_request(f"{field_name} must be a local file URI")
+        return
+    if is_upload_uri(value):
+        if is_registered_upload_ref(value):
+            return
+        raise _bad_request(
+            f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
+        )
+    if prefix_lower.startswith(("http://", "https://")):
+        try:
+            check_remote_media_url(value)
+            return
+        except ValueError:
+            pass
+        # Parser and policy diagnostics can include request data or operator configuration.
+        raise _bad_request(f"{field_name} points to a disallowed media URL")
+
+    slash = value.find("/")
+    colon = value.find(":", 0, slash if slash >= 0 else len(value))
+    names_protocol = prefix_lower.startswith("subfile,") or (
+        colon >= 0 and not (colon == 1 and value[0].isalpha())
+    )
+    if names_protocol or "://" in value:
+        raise _bad_request(
+            f"{field_name} must be a local path, a base64 payload, or an http(s) media URL"
+        )
 
 
-def _validate_remote_media_paths(kwargs: dict[str, Any]) -> None:
+def _validate_direct_media_field(field_name: str, value: Any) -> None:
+    if value is None:
+        return
+    values = value if isinstance(value, (list, tuple)) else [value]
+    for item in values:
+        if isinstance(item, str) and item:
+            _validate_remote_media_value(field_name, item)
+
+
+def _validate_structured_media_value(
+    field_name: str, value: Any, media_keys: Collection[str]
+) -> None:
+    def _check(item: Any) -> Any:
+        if isinstance(item, str) and item:
+            _validate_remote_media_value(field_name, item, structured=True)
+        return item
+
+    map_structured_media(value, media_keys, _check)
+
+
+def _validate_remote_media_paths(
+    kwargs: dict[str, Any],
+    *,
+    media_fields: Mapping[str, MediaFieldSpec] | None = None,
+) -> None:
     """Fail fast (400) on remote media URLs the loaders must not fetch."""
-    for name in _MEDIA_URL_FIELDS:
+    fields: dict[str, MediaFieldSpec] = {
+        name: MediaFieldSpec() for name in _MEDIA_URL_FIELDS
+    }
+    if media_fields is not None:
+        fields.update(media_fields)
+    for name, spec in fields.items():
         value = kwargs.get(name)
         if value is None:
             continue
-        values = value if isinstance(value, (list, tuple)) else [value]
-        for item in values:
-            if isinstance(item, str) and item:
-                _validate_remote_media_value(name, item)
+        if spec.keys is None:
+            _validate_direct_media_field(name, value)
+        else:
+            _validate_structured_media_value(name, value, spec.keys)
 
 
-def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
+def _resolve_request_media_fields(
+    server_args: Any,
+    sampling_params_cls: type[SamplingParams] | None = None,
+) -> dict[str, MediaFieldSpec]:
+    if isinstance(sampling_params_cls, type) and issubclass(
+        sampling_params_cls, SamplingParams
+    ):
+        return sampling_params_cls.request_media_fields()
+    if isinstance(server_args, ServerArgs):
+        return resolve_sampling_params_cls(server_args).request_media_fields()
+    return SamplingParams.request_media_fields()
+
+
+def build_sampling_params(
+    request_id: str,
+    *,
+    sampling_params_cls: type[SamplingParams] | None = None,
+    **kwargs,
+) -> SamplingParams:
     """Build SamplingParams from request parameters.
 
     Handles size parsing, output_quality resolution, and None filtering before
@@ -550,36 +858,20 @@ def build_sampling_params(request_id: str, **kwargs) -> SamplingParams:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    media_fields = _resolve_request_media_fields(server_args, sampling_params_cls)
     _reject_remote_model_paths(kwargs)
     _validate_request_lora(kwargs.get("lora"), server_args)
-    _validate_remote_media_paths(kwargs)
-    for field in (
-        *_MEDIA_URL_FIELDS,
-        "audio_path",
-        "pose_video_path",
-        "reference_images",
-    ):
+    _validate_remote_media_paths(kwargs, media_fields=media_fields)
+    for field in _TRANSPORT_MEDIA_FIELDS:
         if field in kwargs:
             kwargs[field] = admit_media(kwargs[field])
-    conditions = kwargs.get("condition_inputs")
-    if isinstance(conditions, dict):
-        kwargs["condition_inputs"] = {
-            name: admit_media(value)
-            if name in ("camera_path", "intrinsics_path")
-            else value
-            for name, value in conditions.items()
-        }
-    for field, keys in (
-        ("reference_timeline", {"images"}),
-        ("conditions", {"uri"}),
-        (
-            "multiview",
-            {"vision", "control", "vision_path", "control_path", "condition_path"},
-        ),
-        ("lidar", {"control_path", "condition_path"}),
-    ):
-        if field in kwargs:
-            kwargs[field] = admit_structured_media(kwargs[field], keys)
+    for field, spec in media_fields.items():
+        if field not in kwargs:
+            continue
+        if spec.keys is None:
+            kwargs[field] = admit_media(kwargs[field])
+        else:
+            kwargs[field] = admit_structured_media(kwargs[field], spec.keys)
     _validate_diffusers_kwargs(kwargs)
     _validate_request_profiling(kwargs)
     has_explicit_compression = kwargs.get("output_compression") is not None
