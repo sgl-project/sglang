@@ -531,6 +531,12 @@ class ServerArgsAutoTuner:
             return
 
         layerwise_components = self._default_layerwise_components_for_unset_placement()
+        if not current_platform.is_cuda():
+            layerwise_components = [
+                component
+                for component in layerwise_components
+                if component == LAYERWISE_OFFLOAD_DIT_GROUP
+            ]
         if not layerwise_components:
             return
 
@@ -604,7 +610,7 @@ class ServerArgsAutoTuner:
         if (
             not self.could_override_server_args()
             or current_platform.is_cpu()
-            or not _supports_auto_layerwise_offload()
+            or not current_platform.is_cuda()
             or envs.SGLANG_CACHE_DIT_ENABLED
             or args.use_fsdp_inference
             or args.layerwise_offload_components is not None
