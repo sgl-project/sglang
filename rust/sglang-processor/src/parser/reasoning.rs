@@ -23,6 +23,7 @@ fn build_reasoning_parser(server_name: &str) -> ReasoningParserWrapper {
         "deepseek-r1" | "step3p5" => "deepseek_r1",
         "kimi_k2" => "kimi_k25",
         "gpt-oss" => "gpt_oss",
+        "minimax-append-think" => "minimax_append_think",
         "nemotron_3" => "nemotron3",
         "interns1" => "qwen3",
         // Python forces reasoning for these; R1 is the same `<think>` parser, forced.
@@ -168,6 +169,21 @@ mod tests {
         assert_eq!(
             (split.reasoning_text.as_str(), split.normal_text.as_str()),
             ("think", "ok")
+        );
+        let name = Some("minimax-append-think");
+        let options = ReasoningOptions::default();
+        assert_eq!(
+            split_reasoning(name, &options, "plan</think>ok", NO_IDS),
+            (String::new(), "<think>plan</think>ok".into())
+        );
+        let mut stream = ReasoningStreamSplitter::new(name, options);
+        assert_eq!(
+            stream.split("plan", NO_IDS),
+            (String::new(), "<think>plan".into())
+        );
+        assert_eq!(
+            stream.split("</think>ok", NO_IDS),
+            (String::new(), "</think>ok".into())
         );
         assert!(is_gemma4_reasoning_parser("gemma4"));
         assert!(is_gemma4_reasoning_parser("GEMMA4"));
