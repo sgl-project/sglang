@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import copy
-import functools
-import inspect
 import logging
 import math
 from contextlib import contextmanager
@@ -76,19 +74,6 @@ _use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
-
-
-@functools.cache
-def _accepts_none_draft_probs(fn: Any) -> bool:
-    if fn is None:
-        return False
-    try:
-        param = inspect.signature(fn).parameters.get("draft_probs")
-        return param is not None and param.default is None
-    except (TypeError, ValueError):
-        return False
-
-
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _COMPACT_VERIFY_SAMPLING_SET = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.is_set()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
@@ -1299,11 +1284,7 @@ def _tree_accept(
             draft_probs = (
                 verify_input.draft_probs
                 if use_rejection_sampling
-                else (
-                    None
-                    if (_is_cuda and _accepts_none_draft_probs(sampling_fn))
-                    else torch.zeros_like(target_probs)
-                )
+                else (None if _is_cuda else torch.zeros_like(target_probs))
             )
             # Defense-in-depth behind the spec_hook startup allowlist: validate
             # the actual kernel inputs before the Triton kernel.

@@ -174,6 +174,34 @@ class TestDSAMetadataReplay(CustomTestCase):
                 source.forward_metadata.kpool_write_plan,
             )
 
+    def test_chain_draft_steps_update_distinct_lengths_in_place(self):
+        from sglang.srt.layers.attention.dsa_backend import (
+            DeepseekSparseMultiStepBackend,
+        )
+
+        seq, req = inputs(*ROUNDS[0])
+        steps = [
+            make_backend(ForwardMode.DECODE, seq, req, draft_decode_len=i + 1)
+            for i in range(3)
+        ]
+        multi = SimpleNamespace(attn_backends=steps, speculative_num_steps=4)
+        step_ptrs = [addresses(s.forward_metadata) for s in steps]
+        for lengths, requests in ROUNDS:
+            seq.copy_(torch.tensor(lengths, device="cuda"))
+            req.copy_(torch.tensor(requests, device="cuda"))
+            fb = SimpleNamespace(
+                batch_size=BS, req_pool_indices=req, seq_lens=seq, seq_lens_cpu=None
+            )
+            DeepseekSparseMultiStepBackend._init_forward_metadata_replay(multi, fb)
+            for idx, (step, ptrs) in enumerate(zip(steps, step_ptrs)):
+                exp = torch.tensor(
+                    [l + idx + 1 for l in lengths], device="cuda", dtype=torch.int32
+                )
+                self.assertTrue(
+                    torch.equal(step.forward_metadata.cache_seqlens_int32, exp)
+                )
+                self.assertEqual(ptrs, addresses(step.forward_metadata))
+
 
 if __name__ == "__main__":
     unittest.main()

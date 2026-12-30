@@ -686,6 +686,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 (buffers.topk_p, spec_info.topk_p),
                 (buffers.topk_index, spec_info.topk_index),
                 (buffers.hidden_states, spec_info.hidden_states),
+                (buffers.dsa_seed_topk, getattr(spec_info, "dsa_topk_indices", None)),
             ):
                 if buf is None:
                     continue
@@ -698,8 +699,6 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     buffers.draft_probs[raw_bs:bs].zero_()
                 else:
                     buffers.draft_probs[:bs].zero_()
-            if buffers.dsa_seed_topk is not None:
-                buffers.dsa_seed_topk.zero_()
             buffers.req_pool_indices.zero_()
 
         num_tokens = bs * self.captured_req_width
@@ -771,11 +770,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         ):
             buffers.hidden_states[:raw_bs].copy_(forward_batch.spec_info.hidden_states)
         if buffers.dsa_seed_topk is not None:
-            seed = forward_batch.spec_info.dsa_topk_indices
-            if seed is not None:
-                buffers.dsa_seed_topk[:raw_bs].copy_(seed)
-            else:
+            seed = getattr(forward_batch.spec_info, "dsa_topk_indices", None)
+            if seed is None:
                 buffers.dsa_seed_topk[:raw_bs].zero_()
+            elif not _same_storage(seed, buffers.dsa_seed_topk):
+                buffers.dsa_seed_topk[:raw_bs].copy_(seed)
         # TODO(ch-wan): support num_token_non_padded
         if self.require_gathered_buffer:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)

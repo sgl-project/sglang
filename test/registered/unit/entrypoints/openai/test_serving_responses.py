@@ -1734,15 +1734,13 @@ def test_streaming_harmony_context_continues_after_tool_output():
 
 
 def test_empty_prompt_guard_rejects_empty_text_only_request():
-    from types import SimpleNamespace as NS
-
     from sglang.srt.managers.io_struct import GenerateReqInput
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.test.test_utils import published_topology
 
     class _TM(TokenizerManager):
         def __init__(self):
-            self.model_config = NS(
+            self.model_config = SimpleNamespace(
                 is_encoder_decoder=False, joint_head_config=None, pointer_head=None
             )
             self.is_single_token_read = self.validate_total_tokens = False
@@ -1759,9 +1757,10 @@ def test_empty_prompt_guard_rejects_empty_text_only_request():
             {"text": "", "need_wait_for_mm_inputs": True},
             {"text": "", "session_params": {"id": "s"}},
         ):
-            mm = "need_wait_for_mm_inputs" in kw
             vtm._validate_one_request(
-                GenerateReqInput(sampling_params={}, **kw), [], is_multimodal=mm
+                GenerateReqInput(sampling_params={}, **kw),
+                [],
+                is_multimodal="need_wait_for_mm_inputs" in kw,
             )
 
 

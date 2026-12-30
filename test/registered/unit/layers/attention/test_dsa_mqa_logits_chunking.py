@@ -1,7 +1,6 @@
 """Contract tests for the MQA-logits chunk budget shared by the DSA and DSV4
 indexers."""
 
-import contextlib
 import sys
 import types
 from types import SimpleNamespace as NS
@@ -12,9 +11,14 @@ import torch
 
 from sglang.srt.layers.attention import mqa_logits_utils
 from sglang.srt.layers.attention.dsa import dsa_indexer
-from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
-from sglang.srt.layers.attention.dsa_backend import _eager_max_seqlen_k
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+from sglang.srt.layers.attention.dsa_backend import (
+    DeepseekSparseAttnBackend,
+    DSAMetadata,
+    _build_paged_mqa_schedules_and_plans,
+    _eager_max_seqlen_k,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -143,55 +147,53 @@ def test_1m_aligned_chunking_int32_guard_and_capture_seqlen():
         assert _eager_max_seqlen_k(fb, 0, ctx, allow_device_sync=True) == ctx
 
 
-def test_fp4_indexer_alloc_ctx_and_cp_store_slice():
+def test_cp_store_score_and_chunked_paged_metadata_reuse():
     from sglang.srt.layers.cp import utils as cp_utils
 
-    ev, wr = [], []
-
-    @contextlib.contextmanager
-    def _ctx():
-        ev.append(1)
-        yield
-
-    dg = types.ModuleType("deep_gemm")
-    dg.fp8_fp4_mqa_logits = lambda *_, clean_logits: (
-        ev.append(clean_logits) or torch.ones(2, 4)
-    )
-    z = lambda *s: torch.zeros(*s, dtype=torch.uint8)
-    fp4 = NS(
-        softmax_scale=1.0,
-        _quantize_fp4=lambda _: (z(2, 6, 64), torch.zeros(2, 4, dtype=torch.int32)),
-        _pad_heads_for_deep_gemm=lambda q, w: (q, w, w.shape[1]),
-    )
-    with mock.patch.dict(sys.modules, {"deep_gemm": dg}):
-        q, kv, w, i = (
-            torch.zeros(2, 4, 128),
-            (z(4, 64), z(4, 4)),
-            torch.ones(2, 4),
-            torch.zeros(2, dtype=torch.int32),
-        )
-        out = Fp4Indexer._mqa_logits(fp4, q, kv, w, i, i + 4, alloc_ctx=_ctx())
-    assert ev == [1, False] and out.shape == (2, 4)
-
-    idx = NS(
-        _write_index_k_cache=lambda _f, _p, _l, k, _q, loc: wr.append(
-            (k.shape[0], loc.shape[0])
-        )
-    )
-    cp = NS(total_seq_lens=100)
+    wr = []
+    idx = NS(_write_index_k_cache=lambda _f, _p, _l, k, _q, loc: wr.append((k.shape[0], loc.shape[0])))  # fmt: skip
     fb = NS(
-        forward_mode=ForwardMode.EXTEND,
-        input_ids=torch.zeros(128),
-        out_cache_loc=torch.arange(128),
-        attn_cp_metadata=cp,
+        forward_mode=ForwardMode.EXTEND, input_ids=torch.zeros(128),
+        out_cache_loc=torch.arange(128), attn_cp_metadata=NS(total_seq_lens=100),
+    )  # fmt: skip
+    p1 = mock.patch.object(
+        cp_utils, "get_cp_strategy", lambda: NS(can_apply=lambda *_: True)
     )
-    st = lambda: NS(can_apply=lambda *_: True)
-    with (
-        mock.patch.object(cp_utils, "get_cp_strategy", st),
-        mock.patch.object(dsa_indexer, "get_token_to_kv_pool", lambda: NS()),
-    ):
+    p2 = mock.patch.object(dsa_indexer, "get_token_to_kv_pool", lambda: NS())
+    with p1, p2:
         Indexer._store_index_k_cache(idx, fb, 0, torch.zeros(128, 128))
     assert wr == [(100, 100)]
+    be = NS(
+        _uses_paged_mqa_indexer=True, _paged_mqa_logits_backend=NS(is_aiter=lambda: False),
+        physical_page_size=64, attn_dcp_size=1, _uses_flashinfer_paged_mqa_logits=lambda _m: False,
+        _build_topk_v2_plan=lambda l: torch.cat([l[:1] * 0 + l.numel(), l]),
+    )  # fmt: skip
+    seq, pt = (
+        torch.arange(1, 7, dtype=torch.int32),
+        torch.zeros(12, 2, dtype=torch.int32),
+    )
+    exp, ctx = seq.repeat_interleave(2), seq.unsqueeze(1).expand(-1, 2).contiguous()
+    m = "sglang.srt.layers.attention.dsa_backend."
+    m_sched = mock.patch(m + "resolve_paged_mqa_logits_metadata_fn", lambda: lambda c, _b, _s: c.sum(1, True))  # fmt: skip
+    m_bud = mock.patch(m + "mqa_logits_static_budget_bytes", lambda **_k: 1 << 30)
+    with mock.patch(m + "is_cuda", lambda: True), mock.patch(m + "resolve_num_sms", lambda: 4), m_sched, m_bud:  # fmt: skip
+        pl = _build_paged_mqa_schedules_and_plans(
+            be, ForwardMode.TARGET_VERIFY, TopkTransformMethod.PAGED, seq, exp,
+            [2] * 6, pt, ctx, build_schedule=True, in_graph=True,
+        )  # fmt: skip
+        assert (pl["paged_mqa_schedule_metadata"], pl["topk_v2_plan"], pl["paged_mqa_chunk_units"]) == (None, None, 4)  # fmt: skip
+        md = DSAMetadata(
+            64, seq, 1, 128, seq, seq, None, pt, exp, exp, exp, [2] * 6, exp + 10, **pl
+        )
+        bufs = (*md.paged_mqa_chunk_schedules, *md.topk_v2_chunk_plans)
+        ptrs = [t.data_ptr() for t in bufs]
+        DeepseekSparseAttnBackend._refresh_paged_mqa_schedule_metadata(be, md, ctx + 5)
+        DeepseekSparseAttnBackend._refresh_topk_v2_plan(be, md)
+        assert [t.data_ptr() for t in bufs] == ptrs
+        assert [p[1:].tolist() for p in md.topk_v2_chunk_plans] == [
+            (exp[:8] + 10).tolist(),
+            (exp[8:] + 10).tolist(),
+        ]
 
 
 if __name__ == "__main__":

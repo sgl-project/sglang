@@ -759,31 +759,6 @@ class _InlineThinkSplitter:
         return text, ""
 
 
-def _template_thinking_enabled(
-    request: ChatCompletionRequest, config: ReasoningToggleConfig
-) -> bool:
-    if config.special_case == "always":
-        return True
-
-    if config.special_case == "mistral":
-        return (
-            request.reasoning_effort is not None and request.reasoning_effort != "none"
-        )
-
-    if config.toggle_param is None or config.default_enabled is None:
-        return False
-
-    if config.default_enabled:
-        return (
-            not request.chat_template_kwargs
-            or request.chat_template_kwargs.get(config.toggle_param) is not False
-        )
-    return (
-        request.chat_template_kwargs is not None
-        and request.chat_template_kwargs.get(config.toggle_param) is True
-    )
-
-
 class OpenAIServingChat(OpenAIServingBase):
     """Handler for /v1/chat/completions requests"""
 
@@ -3456,16 +3431,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     if parser.uses_full_assistant_constraint():
                         config = self.template_manager.reasoning_config
                         if config is None:
-                            enable_thinking = (request.chat_template_kwargs or {}).get(
+                            en = (request.chat_template_kwargs or {}).get(
                                 "enable_thinking"
                             )
-                            constraint_thinking_mode = (
-                                True
-                                if enable_thinking is None
-                                else bool(enable_thinking)
-                            )
+                            constraint_thinking_mode = True if en is None else bool(en)
                         else:
-                            constraint_thinking_mode = _template_thinking_enabled(
+                            constraint_thinking_mode = self._template_thinking_enabled(
                                 request, config
                             )
                     else:
@@ -5680,7 +5651,33 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             return False
 
-        return _template_thinking_enabled(request, config)
+        return self._template_thinking_enabled(request, config)
+
+    @staticmethod
+    def _template_thinking_enabled(
+        request: ChatCompletionRequest, config: ReasoningToggleConfig
+    ) -> bool:
+        if config.special_case == "always":
+            return True
+
+        if config.special_case == "mistral":
+            return (
+                request.reasoning_effort is not None
+                and request.reasoning_effort != "none"
+            )
+
+        if config.toggle_param is None or config.default_enabled is None:
+            return False
+
+        if config.default_enabled:
+            return (
+                not request.chat_template_kwargs
+                or request.chat_template_kwargs.get(config.toggle_param) is not False
+            )
+        return (
+            request.chat_template_kwargs is not None
+            and request.chat_template_kwargs.get(config.toggle_param) is True
+        )
 
     def _continued_tool_call(self, request: ChatCompletionRequest) -> str:
         """Recover a native opening, not a quoted example or an earlier turn."""

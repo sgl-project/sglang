@@ -235,9 +235,7 @@ class MRotaryEmbedding(RotaryEmbedding):
         if positions.ndim == 2:
             assert self.mrope_section
             if self.mrope_interleaved_glm:
-                axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
-                cos = cos.gather(0, axes).squeeze(0)
-                sin = sin.gather(0, axes).squeeze(0)
+                cos, sin = self._gather_glm_axes(cos, sin, positions.shape[-1])
             elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)
@@ -289,16 +287,13 @@ class MRotaryEmbedding(RotaryEmbedding):
             return query, key
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
-    def _can_use_1d_triton(self, positions: torch.Tensor, num_tokens: int) -> bool:
+    def _can_use_3d_1d_triton(self) -> bool:
         return (
-            bool(self.mrope_section)
+            _is_cuda
             and len(self.mrope_section) == 3
             and self.rotary_dim == self.head_size
             and self.head_size > 0
             and (self.head_size & (self.head_size - 1)) == 0
-            and positions.ndim == 1
-            and positions.is_contiguous()
-            and positions.shape[0] == num_tokens
         )
 
     def forward_cuda(
@@ -316,8 +311,11 @@ class MRotaryEmbedding(RotaryEmbedding):
             return self.forward_triton(positions, query, key)
         if (
             (_is_hip or _is_cuda)
+            and self.mrope_section
             and fused_set_kv_buffer_arg is None
-            and self._can_use_1d_triton(positions, query.shape[0])
+            and positions.ndim == 1
+            and positions.is_contiguous()
+            and positions.shape[0] == query.shape[0]
             and query.ndim == key.ndim
             and key.shape[0] == query.shape[0]
             and query.stride(-1) == 1
@@ -325,7 +323,7 @@ class MRotaryEmbedding(RotaryEmbedding):
             and (
                 (query.ndim == 2 and query.is_contiguous() and key.is_contiguous())
                 or (
-                    _is_cuda
+                    self._can_use_3d_1d_triton()
                     and query.ndim == 3
                     and query.shape[-1] == self.head_size
                     and key.shape[-1] == self.head_size

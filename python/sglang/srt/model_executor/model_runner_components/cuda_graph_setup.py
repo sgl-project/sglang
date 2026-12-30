@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
@@ -735,7 +736,15 @@ def capture_prefill_graph(
         layer_model = layer_model.model
 
     if not hasattr(layer_model, "layers") and role == "draft":
-        layer_model = _single_decoder_layer_view(layer_model)
+        # lazy: eagle_draft_extend imports ModelRunner, which imports cuda_graph_setup
+        from sglang.srt.speculative.eagle_draft_extend import (
+            init_dsa_index_share_state,
+        )
+
+        if not init_dsa_index_share_state(
+            model_runner, topk=get_spec().speculative_eagle_topk or 0
+        ).seed_from_draft_extend:
+            layer_model = _single_decoder_layer_view(layer_model)
 
     if not hasattr(layer_model, "layers"):
         log_info_on_rank0(

@@ -220,9 +220,15 @@ class DSAMetadataManagementMixin:
         def _match(a, b) -> bool:
             return (a is None) == (b is None)
 
+        def _match_seq(a, b) -> bool:
+            return _match(a, b) and (a is None or len(a) == len(b))
+
         if not (
             _match(dst.paged_mqa_schedule_metadata, src.paged_mqa_schedule_metadata)
             and _match(dst.topk_v2_plan, src.topk_v2_plan)
+            and dst.paged_mqa_chunk_units == src.paged_mqa_chunk_units
+            and _match_seq(dst.paged_mqa_chunk_schedules, src.paged_mqa_chunk_schedules)
+            and _match_seq(dst.topk_v2_chunk_plans, src.topk_v2_chunk_plans)
             and _match(dst.pooled_cache_seqlens_int32, src.pooled_cache_seqlens_int32)
             and _match(dst.pooled_real_page_table, src.pooled_real_page_table)
             and _match(
@@ -281,8 +287,19 @@ class DSAMetadataManagementMixin:
                 metadata.paged_mqa_schedule_metadata.copy_(
                     src_metadata.paged_mqa_schedule_metadata
                 )
+            if metadata.paged_mqa_chunk_schedules is not None:
+                for dst_s, src_s in zip(
+                    metadata.paged_mqa_chunk_schedules,
+                    src_metadata.paged_mqa_chunk_schedules,
+                ):
+                    dst_s.copy_(src_s)
             if metadata.topk_v2_plan is not None:
                 metadata.topk_v2_plan.copy_(src_metadata.topk_v2_plan)
+            if metadata.topk_v2_chunk_plans is not None:
+                for dst_p, src_p in zip(
+                    metadata.topk_v2_chunk_plans, src_metadata.topk_v2_chunk_plans
+                ):
+                    dst_p.copy_(src_p)
             # Decode: the 2D ctx lens are a (bs, 1) view of this backend's own
             # cache_seqlens_int32 (just refreshed by the base copy above); keep
             # the exact refresh the recompute path performs -- it is a single

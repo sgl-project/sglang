@@ -673,10 +673,65 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
+    def build_input_ids(
+        self, prompt, img_grid_thw=None, video_grid_thw=None, audio_seq_lens=None
+    ):
+        ids, offsets, mods = super().build_input_ids(
+            prompt,
+            img_grid_thw=img_grid_thw,
+            video_grid_thw=video_grid_thw,
+            audio_seq_lens=audio_seq_lens,
+        )
+        if video_grid_thw is None or Modality.VIDEO not in mods:
+            return ids, offsets, mods
+        merge_area = getattr(self, "spatial_merge_size", 1) ** 2
+        tok = getattr(self, "_tokenizer", None)
+        v_ts = getattr(self, "_disagg_video_timestamps", None)
+        out_ids, out_off, out_mod = [], [], []
+        cur = vid_i = 0
+        for mod, (s, e) in zip(mods, offsets):
+            out_ids.extend(ids[cur:s])
+            if mod != Modality.VIDEO:
+                out_off.append((len(out_ids), len(out_ids) + e - s))
+                out_ids.extend(ids[s : e + 1])
+                out_mod.append(mod)
+            else:
+                g = torch.as_tensor(video_grid_thw[vid_i])
+                nf, fl = int(g[0].item()), int(g[1:].prod().item()) // merge_area
+                ts = (
+                    list(v_ts[vid_i])[:nf]
+                    if v_ts and vid_i < len(v_ts) and v_ts[vid_i] is not None
+                    else []
+                )
+                vid_i += 1
+                while len(ts) < nf:
+                    ts.append(ts[-1] if ts else 0)
+                for t in ts:
+                    out_ids.append(self.IM_START_TOKEN_ID)
+                    st = len(out_ids)
+                    out_ids.extend([self.IM_TOKEN_ID] * fl)
+                    out_off.append((st, len(out_ids) - 1))
+                    out_mod.append(Modality.VIDEO)
+                    out_ids.append(self.IM_END_TOKEN_ID)
+                    if tok is not None:
+                        out_ids.extend(
+                            tok.encode(str(int(t)), add_special_tokens=False)
+                        )
+            cur = e + 1
+        out_ids.extend(ids[cur:])
+        return out_ids, out_off, out_mod
+
     def get_mm_data(self, prompt, embeddings, **kwargs):
-        # An encoder-disaggregated request arrives as embeddings plus grids; the
-        # image tokens' T/H/W positions must be rebuilt here from those grids.
-        output = super().get_mm_data(prompt, embeddings, **kwargs)
+        self._disagg_video_timestamps = kwargs.get("video_timestamps")
+        try:
+            output = super().get_mm_data(prompt, embeddings, **kwargs)
+        finally:
+            self._disagg_video_timestamps = None
+        output = msgspec.structs.replace(
+            output, video_token_id=self.mm_tokens.video_token_id
+        )
+        if not _glm4v_uses_mrope(self.hf_config):
+            return output
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=torch.tensor(output.input_ids, dtype=torch.long).unsqueeze(0),
             hf_config=self.hf_config,

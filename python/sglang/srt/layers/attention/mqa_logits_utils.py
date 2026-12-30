@@ -8,8 +8,8 @@ helpers bound that matrix and slice it by query rows.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, nullcontext
-from typing import Callable, Dict, Optional, Tuple
+from contextlib import contextmanager
+from typing import Callable, Dict, Iterator, Optional, Tuple
 
 import torch
 
@@ -52,10 +52,8 @@ def mqa_logits_row_bytes(num_cols: int) -> int:
 
 
 def mqa_logits_max_rows_for_int32(num_cols: int) -> int:
-    aligned_cols = (
-        ceil_div(num_cols, MQA_LOGITS_ROW_ALIGN_ELEMS) * MQA_LOGITS_ROW_ALIGN_ELEMS
-    )
-    return max(1, MQA_LOGITS_MAX_INT32_ELEMS // max(aligned_cols, 1))
+    cols = ceil_div(num_cols, MQA_LOGITS_ROW_ALIGN_ELEMS) * MQA_LOGITS_ROW_ALIGN_ELEMS
+    return max(1, MQA_LOGITS_MAX_INT32_ELEMS // max(cols, 1))
 
 
 def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
@@ -131,38 +129,31 @@ def mqa_logits_paged_chunk_units(
     num_units: int,
     unit_rows: int,
     max_seq_len: int,
-    get_budget_bytes: Callable[[], int],
+    get_budget_bytes,
     rocm: bool,
-    max_units_per_call: Optional[int] = None,
+    max_units_per_call=None,
 ) -> Optional[int]:
     if num_units <= 0 or unit_rows <= 0 or max_seq_len <= 0:
         return None
-    num_rows = num_units * unit_rows
-    row_bytes = mqa_logits_row_bytes(max_seq_len)
-    max_units = num_units
-    max_rows_int32 = mqa_logits_max_rows_for_int32(max_seq_len)
-    if num_rows > max_rows_int32:
-        max_units = min(max_units, max(1, max_rows_int32 // unit_rows))
+    num_rows, row_bytes = num_units * unit_rows, mqa_logits_row_bytes(max_seq_len)
+    max_u, max_r = num_units, mqa_logits_max_rows_for_int32(max_seq_len)
+    if num_rows > max_r:
+        max_u = min(max_u, max(1, max_r // unit_rows))
     if max_units_per_call is not None and num_units > max_units_per_call:
-        max_units = min(max_units, max(1, max_units_per_call))
+        max_u = min(max_u, max(1, max_units_per_call))
     if mqa_logits_needs_budget_check(num_rows=num_rows, num_cols=max_seq_len):
-        budget_bytes = get_budget_bytes()
-        if rocm:
-            budget_bytes = min(budget_bytes, MQA_LOGITS_MAX_BYTES_ROCM)
-        if num_rows * row_bytes > budget_bytes:
-            max_rows_mem = max(1, budget_bytes // max(row_bytes, 1))
-            max_units = min(max_units, max(1, max_rows_mem // unit_rows))
-    return int(max_units) if max_units < num_units else None
+        b = get_budget_bytes()
+        b = min(b, MQA_LOGITS_MAX_BYTES_ROCM) if rocm else b
+        if num_rows * row_bytes > b:
+            max_u = min(max_u, max(1, max(1, b // max(row_bytes, 1)) // unit_rows))
+    return int(max_u) if max_u < num_units else None
 
 
 def mqa_logits_aligned_row_bytes(
     num_cols: int, *, elem_bytes: int = MQA_LOGITS_BYTES_PER_ELEM
 ) -> int:
-    stride_align = MQA_LOGITS_STRIDE_ALIGN_BYTES // elem_bytes
-    aligned_cols = (
-        ceil_div(num_cols + MQA_LOGITS_DEEPGEMM_BLOCK_KV, stride_align) * stride_align
-    )
-    return aligned_cols * elem_bytes
+    sa = MQA_LOGITS_STRIDE_ALIGN_BYTES // elem_bytes
+    return ceil_div(num_cols + MQA_LOGITS_DEEPGEMM_BLOCK_KV, sa) * sa * elem_bytes
 
 
 def mqa_logits_alloc_bytes(
@@ -172,8 +163,8 @@ def mqa_logits_alloc_bytes(
     elem_bytes: int = MQA_LOGITS_BYTES_PER_ELEM,
     block_q: int = 4,
 ) -> int:
-    aligned_rows = ceil_div(num_rows, block_q) * block_q
-    return aligned_rows * mqa_logits_aligned_row_bytes(num_cols, elem_bytes=elem_bytes)
+    rb = mqa_logits_aligned_row_bytes(num_cols, elem_bytes=elem_bytes)
+    return ceil_div(num_rows, block_q) * block_q * rb
 
 
 def mqa_logits_aligned_rows_per_chunk(
@@ -183,23 +174,20 @@ def mqa_logits_aligned_rows_per_chunk(
     budget_bytes: int,
     elem_bytes: int = MQA_LOGITS_BYTES_PER_ELEM,
     block_q: int = 4,
-    sm_count: Optional[int] = None,
+    sm_count=None,
 ) -> int:
-    row_bytes = mqa_logits_aligned_row_bytes(num_cols, elem_bytes=elem_bytes)
-    max_blocks = budget_bytes // max(row_bytes * block_q, 1)
-    if max_blocks >= 1:
-        max_rows = min(num_rows, int(max_blocks * block_q))
-        if sm_count is not None and sm_count > 0 and max_rows < num_rows:
-            wave_rows = sm_count * block_q
-            if max_rows >= wave_rows:
-                # Align chunks to whole SM waves so each DeepGEMM launch avoids partial-wave tails.
-                return (max_rows // wave_rows) * wave_rows
-        num_chunks = ceil_div(num_rows, max_rows)
-        balanced = ceil_div(ceil_div(num_rows, num_chunks), block_q) * block_q
-        return min(max_rows, balanced)
-    return 1
+    rb = mqa_logits_aligned_row_bytes(num_cols, elem_bytes=elem_bytes)
+    max_blocks = budget_bytes // max(rb * block_q, 1)
+    if max_blocks < 1:
+        return 1
+    max_rows = min(num_rows, int(max_blocks * block_q))
+    if sm_count and max_rows < num_rows and max_rows >= sm_count * block_q:
+        return (max_rows // (sm_count * block_q)) * (sm_count * block_q)
+    bal = ceil_div(ceil_div(num_rows, ceil_div(num_rows, max_rows)), block_q) * block_q
+    return min(max_rows, bal)
 
 
+@contextmanager
 def mqa_logits_scratch_pool_ctx(
     device_index: int,
     *,
@@ -207,40 +195,36 @@ def mqa_logits_scratch_pool_ctx(
     cap_bytes: int,
     is_capture_mode: bool = False,
     min_bytes: int = MQA_LOGITS_SCRATCH_MIN_BYTES,
-) -> AbstractContextManager:
-    if (
-        alloc_bytes <= 0
-        or cap_bytes <= 0
-        or is_capture_mode
-        or not torch.cuda.is_available()
-        or not hasattr(torch.cuda, "MemPool")
-        or not hasattr(torch.cuda, "use_mem_pool")
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return nullcontext()
-
-    effective_cap = min(cap_bytes, MQA_LOGITS_SCRATCH_MAX_BYTES)
-    if alloc_bytes > effective_cap:
-        return nullcontext()
-
+) -> Iterator[None]:
+    cap = min(cap_bytes, MQA_LOGITS_SCRATCH_MAX_BYTES)
+    ok = (
+        0 < alloc_bytes <= cap
+        and cap_bytes > 0
+        and not is_capture_mode
+        and torch.cuda.is_available()
+        and hasattr(torch.cuda, "MemPool")
+        and hasattr(torch.cuda, "use_mem_pool")
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if not ok:
+        yield
+        return
     entry = _MQA_LOGITS_SCRATCH_POOLS.get(device_index)
     if entry is None:
-        if alloc_bytes < min_bytes or effective_cap < min_bytes:
-            return nullcontext()
+        if min(alloc_bytes, cap) < min_bytes:
+            yield
+            return
         pool = torch.cuda.MemPool()
-        # Reserve one contiguous slab once so varying chunk shapes never trigger
-        # cudaFree/release_cached_blocks on the shared default allocator.
         with torch.cuda.use_mem_pool(pool):
             slab = torch.empty(
-                (effective_cap,),
-                dtype=torch.uint8,
-                device=torch.device("cuda", device_index),
+                (cap,), dtype=torch.uint8, device=torch.device("cuda", device_index)
             )
             del slab
-        _MQA_LOGITS_SCRATCH_POOLS[device_index] = (pool, effective_cap)
-        return torch.cuda.use_mem_pool(pool)
-
-    pool, pool_cap = entry
-    if alloc_bytes > pool_cap:
-        return nullcontext()
-    return torch.cuda.use_mem_pool(pool)
+        _MQA_LOGITS_SCRATCH_POOLS[device_index] = (pool, cap)
+    else:
+        pool, pool_cap = entry
+        if alloc_bytes > pool_cap:
+            yield
+            return
+    with torch.cuda.use_mem_pool(pool):
+        yield

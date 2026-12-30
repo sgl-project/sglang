@@ -108,29 +108,55 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
 
 
 def test_glm4v_disagg_and_split_items_rebuild_mrope():
-    p, vc = _processor(), SimpleNamespace(spatial_merge_size=2)
-    p.IM_START_TOKEN_ID, p.IM_END_TOKEN_ID = 97, 96
+    hf_p = _tiny_glm4v_hf_processor()
+    tok = hf_p.tokenizer
+    im, vd = hf_p.image_token_id, hf_p.video_token_id
+    ims, ime = tok.convert_tokens_to_ids(["<|begin_of_image|>", "<|end_of_image|>"])
+    vs, ve = hf_p.video_start_id, hf_p.video_end_id
+    p = _processor()
+    p._tokenizer, p.IM_TOKEN_ID, p.VIDEO_TOKEN_ID = tok, im, vd
+    p.IM_START_TOKEN_ID, p.IM_END_TOKEN_ID, p.VIDEO_START_TOKEN_ID, p.VIDEO_END_TOKEN_ID = ims, ime, vs, ve  # fmt: skip
+    p.mm_tokens = MultimodalSpecialTokens(image_token_id=im, video_token_id=im)
     p.hf_config = SimpleNamespace(
-        image_token_id=99,
-        video_start_token_id=101,
-        video_end_token_id=102,
-        rope_scaling={"mrope_section": [8, 12, 12]},
-        vision_config=vc,
+        image_token_id=im, video_token_id=vd, video_start_token_id=vs, video_end_token_id=ve,
+        rope_scaling={"mrope_section": [8, 12, 12]}, vision_config=SimpleNamespace(spatial_merge_size=2),
+    )  # fmt: skip
+    mm, raw_im, ig6 = (
+        {Modality.IMAGE: torch.zeros(6, 8)},
+        [2, ims, im, ime, 3],
+        torch.tensor([[1, 4, 6]]),
     )
-    mm = {Modality.IMAGE: torch.zeros(6, 8)}
-    out = p.get_mm_data([5, 97, 99, 96, 7], mm, img_grid_thw=torch.tensor([[1, 4, 6]]))
-    assert out.input_ids == [5, 97, *([99] * 6), 96, 7]
-    assert out.mrope_position_delta.item() == -3
-    ig = torch.tensor([[1, 4, 4]], dtype=torch.int32)
-    vg = torch.tensor([[2, 2, 4]], dtype=torch.int32)
-    ids = [5, 97, *([99] * 4), 96, 101, *(([6, 99, 99]) * 2), 102, 7]
+    out = p.get_mm_data(raw_im, mm, img_grid_thw=ig6)
+    assert (out.input_ids, out.mrope_position_delta.item()) == (
+        [2, ims, *([im] * 6), ime, 3],
+        -3,
+    )
+    txt = "describe <|begin_of_video|><|video|><|end_of_video|> the screen"
+    v_meta = [glm4v_module._glm_video_metadata(10, 2.0, 5.0, [0, 2, 4, 6])]
+    loc = hf_p(
+        text=[txt], videos=[[np.zeros((56, 56, 3), dtype=np.uint8)] * 4],
+        video_metadata=v_meta, do_sample_frames=False, return_tensors="pt",
+    )  # fmt: skip
+    l_pos, l_del = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
+        loc["input_ids"], p.hf_config, None, loc["video_grid_thw"], None
+    )
+    dis = p.get_validated_mm_data(
+        tok.encode(txt, add_special_tokens=False), {Modality.VIDEO: torch.zeros(8, 8)},
+        video_grid_thw=loc["video_grid_thw"], video_timestamps=[[0.0, 2.0]],
+    )  # fmt: skip
+    assert dis.input_ids == loc["input_ids"][0].tolist()
+    assert torch.equal(dis.mrope_positions, l_pos.squeeze(1)) and torch.equal(dis.mrope_position_delta, l_del)  # fmt: skip
+    p.hf_config.rope_scaling = None
+    assert p.get_mm_data(raw_im, mm, img_grid_thw=ig6).mrope_positions is None
+    p.hf_config.rope_scaling = {"mrope_section": [8, 12, 12]}
+    ig, vg = torch.tensor([[1, 4, 4]], dtype=torch.int32), torch.tensor([[2, 2, 4]], dtype=torch.int32)  # fmt: skip
+    ids = [2, ims, *([im] * 4), ime, vs, *(([3, im, im]) * 2), ve, 4]
     it = [
-        MultimodalDataItem(
-            modality=Modality.IMAGE, model_specific_data={"image_grid_thw": ig.tolist()}
-        ),
-        MultimodalDataItem(
-            modality=Modality.VIDEO, model_specific_data={"video_grid_thw": vg.numpy()}
-        ),
+        MultimodalDataItem(modality=m, model_specific_data={k: v})
+        for m, k, v in (
+            (Modality.IMAGE, "image_grid_thw", ig.tolist()),
+            (Modality.VIDEO, "video_grid_thw", vg.numpy()),
+        )  # fmt: skip
     ]
     exp, exp_d = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
         torch.tensor([ids]), p.hf_config, ig, vg, None

@@ -1,5 +1,4 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -10,7 +9,6 @@ from sglang.srt.layers.rotary_embedding.mrope import (
     apply_interleaved_rope,
 )
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import reset_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -125,27 +123,6 @@ class TestMRopeAxisMap(CustomTestCase):
         from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
         from sglang.srt.layers.rotary_embedding.mrope import is_mrope_rotary_emb
         from sglang.srt.models.hunyuan_v4_flash import _FlashMRotaryEmbedding
-
-        pr = torch.tensor([[0, 1, 1, 1, 2], [0, 7, 8, 9, 10], [0, 3, 4, 5, 6]])
-        mm = SimpleNamespace(
-            mrope_positions=pr, mrope_position_delta_repeated_cache=None
-        )
-        b = SimpleNamespace(
-            multimodal_inputs=[mm],
-            extend_lens=[4],
-            prefix_lens=[0],
-            dllm_config=None,
-            reqs=[SimpleNamespace(session=None, eviction_request=None)],
-        )
-        ebag = SimpleNamespace(deterministic=SimpleNamespace(rl_on_policy_target=None))
-        with patch(
-            "sglang.srt.model_executor.forward_batch_info.get_exec", lambda: ebag
-        ):
-            for sh in (0, 1):
-                got = ForwardBatch.extend_mrope_positions_cpu(
-                    b, torch.tensor([4]), token_shift=sh
-                )
-                self.assertTrue(torch.equal(got, pr[:, sh : sh + 4]))
 
         plain = RotaryEmbedding(64, 64, 64, 10000, True, torch.bfloat16)
         mrope = build_mrope([8, 12, 12], 64)

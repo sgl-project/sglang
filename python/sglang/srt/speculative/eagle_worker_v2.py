@@ -444,7 +444,10 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self.draft_runner is not None:
             with draft_scope(self.draft_parallel_layout, isolate_pp=True):
                 self.draft_runner.init_cuda_graphs(capture_decode_cuda_graph=False)
-                if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
+                if (
+                    check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+                    and not self.seed_dsa_topk_from_draft_extend
+                ):
                     self.draft_runner.init_prefill_cuda_graph(
                         force_for_draft_worker=True
                     )

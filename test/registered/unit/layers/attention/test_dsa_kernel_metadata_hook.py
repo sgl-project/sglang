@@ -74,11 +74,6 @@ class _Step:
         self.calls.append(("replay", bs, precomputed))
         self.forward_metadata = self.decode_cuda_graph_metadata[bs]
 
-    def _apply_cuda_graph_metadata(
-        self, bs, req_pool_indices, seq_lens, seq_lens_cpu, forward_mode, spec_info
-    ):
-        self.calls.append(("apply", bs, seq_lens_cpu))
-
     def set_dsa_prefill_impl(self, forward_batch):
         pass
 
@@ -133,12 +128,6 @@ def test_shared_step_metadata_needs_identical_steps(
     monkeypatch.setattr(_Step, "requires_eager_metadata", eager)
     backend = _multi_step_backend(monkeypatch)
     assert backend._shares_step_metadata is shares
-    if chain:
-        fb = SimpleNamespace(
-            batch_size=2, req_pool_indices="r", seq_lens="s", seq_lens_cpu="sc"
-        )
-        backend._init_forward_metadata_replay(fb)
-        assert [s.calls for s in backend.attn_backends] == [[("apply", 2, "sc")]] * 3
 
 
 if __name__ == "__main__":

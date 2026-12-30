@@ -76,6 +76,22 @@ def test_explicit_seq_positions_preserves_ragged_verify_layout():
         verify_lens=[3, 1],
     )
     assert torch.equal(mrope, torch.tensor([[6, 7, 8, 25]] * 3))
+    from sglang.srt.model_executor.forward_batch_info import draft_input_position_shift
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    try:
+        for algo, exp in (
+            (SpeculativeAlgorithm.EAGLE, 1),
+            (SpeculativeAlgorithm.FROZEN_KV_MTP, 0),
+            (SpeculativeAlgorithm.EAGLE3, 0),
+        ):
+            mr = types.SimpleNamespace(is_draft_worker=True, spec_algorithm=algo)
+            assert draft_input_position_shift(mr, ForwardMode.DECODE) == exp
+    finally:
+        reset_context()
 
 
 if __name__ == "__main__":

@@ -309,41 +309,24 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         nb = SimpleNamespace(decoder=SimpleNamespace(self_attn=object()))
         self.assertIs(_resolve_transformer_layer_model(SimpleNamespace(model=nb)), nb)
         with self.assertRaises(RuntimeError):
-            _resolve_transformer_layer_model(
-                SimpleNamespace(model=SimpleNamespace(decoder=object()))
-            )
+            _resolve_transformer_layer_model(SimpleNamespace(model=SimpleNamespace(decoder=object())))  # fmt: skip
         emb = torch.nn.Embedding.from_pretrained(
             torch.tensor([[10.0, 10.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
         )
         buf = torch.full((5, 2), 99.0)
         slot = SimpleNamespace(slice_for=lambda _b, n: buf[:n])
-        mr = SimpleNamespace(
-            is_draft_worker=True,
-            model=SimpleNamespace(get_input_embeddings=lambda: emb),
-        )
-        r = SimpleNamespace(
-            _input_embeds_arg_idx=3,
-            buffer_registry=SimpleNamespace(get_slot=lambda _: slot),
-            model_runner=mr,
-        )
+        mr = SimpleNamespace(is_draft_worker=True, model=SimpleNamespace(get_input_embeddings=lambda: emb))  # fmt: skip
+        r = SimpleNamespace(_input_embeds_arg_idx=3, buffer_registry=SimpleNamespace(get_slot=lambda _: slot), model_runner=mr)  # fmt: skip
         fill = PrefillCudaGraphRunner._fill_input_embeds_slot
         fill(r, (torch.tensor([2, -5, 10**12, 999, -999]),), {}, 5, 3)
-        torch.testing.assert_close(
-            buf, torch.tensor([[2.0] * 2, [10.0] * 2, [10.0] * 2, [0.0] * 2, [0.0] * 2])
-        )
+        torch.testing.assert_close(buf, torch.tensor([[2.0] * 2, [10.0] * 2, [10.0] * 2, [0.0] * 2, [0.0] * 2]))  # fmt: skip
         mm = torch.tensor([[5.0, 6.0], [7.0, 8.0], [0.0, 0.0]])
         fb = SimpleNamespace(
-            mm_input_embeds=mm,
-            forward_mode=ForwardMode.EXTEND,
-            contains_mm_inputs=lambda: True,
-            extend_start_loc=torch.tensor([0]),
-            extend_seq_lens=torch.tensor([3]),
-        )
+            mm_input_embeds=mm, forward_mode=ForwardMode.EXTEND, contains_mm_inputs=lambda: True,
+            extend_start_loc=torch.tensor([0]), extend_seq_lens=torch.tensor([3]),
+        )  # fmt: skip
         fill(r, (torch.tensor([10**12, 10**12 + 1, 2, 999, 999]),), {}, 5, 3, fb)
-        torch.testing.assert_close(
-            buf,
-            torch.tensor([[5.0, 6.0], [7.0, 8.0], [2.0, 2.0], [0.0, 0.0], [0.0, 0.0]]),
-        )
+        torch.testing.assert_close(buf, torch.tensor([[5.0, 6.0], [7.0, 8.0], [2.0, 2.0], [0.0] * 2, [0.0] * 2]))  # fmt: skip
 
     def test_cuda_graph_backend_precedence_and_warnings(self):
         import logging
@@ -359,41 +342,23 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             {"disable_decode_cuda_graph": True},
         )
         d1 = {**d0, "cuda_graph_backend_decode": B.FULL}
-        for fields, phase, exp, warn_s in (
+        cases = (
             (p0, "prefill", B.DISABLED, None),
-            (
-                {**p0, "cuda_graph_backend_prefill": B.BREAKABLE},
-                "prefill",
-                B.BREAKABLE,
-                "--cuda-graph-backend-prefill=breakable",
-            ),
-            (
-                {**d1, "cuda_graph_config": {"decode": {"backend": B.DISABLED}}},
-                "decode",
-                B.DISABLED,
-                None,
-            ),
-            (
-                {**d0, "cuda_graph_config": {"decode": {"backend": B.FULL}}},
-                "decode",
-                B.FULL,
-                "--cuda-graph-config decode.backend=full",
-            ),
-        ):
+            ({**p0, "cuda_graph_backend_prefill": B.BREAKABLE}, "prefill", B.BREAKABLE, "--cuda-graph-backend-prefill=breakable"),
+            ({**d1, "cuda_graph_config": {"decode": {"backend": B.DISABLED}}}, "decode", B.DISABLED, None),
+            ({**d0, "cuda_graph_config": {"decode": {"backend": B.FULL}}}, "decode", B.FULL, "--cuda-graph-config decode.backend=full"),
+        )  # fmt: skip
+        for fields, phase, exp, warn_s in cases:
             sa = ServerArgs(model_path="dummy")
             for k, v in fields.items():
                 msgspec.Struct.__setattr__(sa, k, v)
             if warn_s is None:
                 parse_cuda_graph_config(sa)
             else:
-                with self.assertLogs(
-                    "sglang.srt.arg_groups.cuda_graph_hook", level=logging.WARNING
-                ) as cm:
+                with self.assertLogs("sglang.srt.arg_groups.cuda_graph_hook", level=logging.WARNING) as cm:  # fmt: skip
                     parse_cuda_graph_config(sa)
                 self.assertTrue(any(warn_s in m for m in cm.output))
-            self.assertEqual(
-                getattr(resolution_result(sa, "cuda_graph_config"), phase).backend, exp
-            )
+            self.assertEqual(getattr(resolution_result(sa, "cuda_graph_config"), phase).backend, exp)  # fmt: skip
 
 
 if __name__ == "__main__":

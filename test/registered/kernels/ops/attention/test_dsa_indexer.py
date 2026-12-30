@@ -1431,6 +1431,7 @@ class TestDSAIndexer(CustomTestCase):
                 backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
                 backend.dsa_shards_index_k = False
                 backend.hisparse_coordinator = None
+                backend.topk = 0
                 backend.speculative_num_draft_tokens = 0
                 backend.use_fused_topk = True
                 backend.dsa_topk_backend = topk_backend

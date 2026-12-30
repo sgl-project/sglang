@@ -2768,12 +2768,13 @@ class PPProxyTensors:
 def draft_input_position_shift(
     model_runner: ModelRunner, forward_mode: ForwardMode
 ) -> int:
-    # Single-layer MTP draft row t holds token t+1 alongside target h_t; EAGLE3 and multi-layer EAGLE use unshifted tokens.
+    # Single-layer MTP draft row t holds token t+1 alongside target h_t; EAGLE3, frozen-KV MTP, and multi-layer EAGLE use unshifted tokens.
     return int(
         not forward_mode.is_idle()
         and model_runner.is_draft_worker
         and model_runner.spec_algorithm.is_eagle()
         and not model_runner.spec_algorithm.is_eagle3()
+        and not model_runner.spec_algorithm.is_frozen_kv_mtp()
         and not get_spec().enable_multi_layer_eagle
     )
 

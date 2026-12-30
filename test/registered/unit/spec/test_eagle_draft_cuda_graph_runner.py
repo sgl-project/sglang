@@ -432,6 +432,27 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
         self.assertEqual(runner.buffers.sampling_seeds[:2].tolist(), [7, 2**40 + 3])
 
+    def test_padded_replay_preserves_aliased_dsa_seed_topk(self):
+        backend = _RecordingDraftBackend()
+        runner = self._build_runner(backend)
+        seed_buf = torch.full((CAPTURE_BS, 2), 99, dtype=torch.int32)
+        runner.buffers.dsa_seed_topk = seed_buf
+        forward_batch = self._build_forward_batch([5, 6, 7], 18)
+
+        for base in (10, 40):
+            expected = torch.tensor(
+                [[base + 1, base + 2], [base + 3, base + 4], [base + 5, base + 6]],
+                dtype=torch.int32,
+            )
+            seed_buf[:3].copy_(expected)
+            forward_batch.spec_info.dsa_topk_indices = seed_buf[:3]
+            runner.execute(forward_batch)
+            self.assertIsNone(forward_batch.spec_info.dsa_topk_indices)
+            self.assertTrue(torch.equal(seed_buf[:3], expected))
+            self.assertTrue(
+                torch.equal(seed_buf[3:], torch.zeros((1, 2), dtype=torch.int32))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

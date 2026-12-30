@@ -457,8 +457,7 @@ class TestGlm47SchemaTypes(CustomTestCase):
                 "required": ["x"],
             },
         )
-        t2 = mk("noop", {"type": "object"})
-        parser = FunctionCallParser([t1, t2], "glm47")
+        parser = FunctionCallParser([t1, mk("noop", {"type": "object"})], "glm47")
         call = (
             "<tool_call>ping<arg_key>x</arg_key><arg_value>ok</arg_value></tool_call>"
         )
@@ -472,22 +471,27 @@ class TestGlm47SchemaTypes(CustomTestCase):
                 [accept(g, s) for s in ("P</think>" + call, "P</think>hi" + call, bad)],
                 [True, False, False],
             )
-        ga = Grammar.from_ebnf(parser.get_structure_constraint("auto", True, True)[1])
-        self.assertTrue(accept(ga, "P</think>hi" + call))
-        kw = dict(
-            functions=[t1.function],
-            special_tokens=GlmSpecialTokenConfig(),
-            required=True,
+        self.assertTrue(
+            accept(
+                Grammar.from_ebnf(
+                    parser.get_structure_constraint("auto", True, True)[1]
+                ),
+                "P</think>hi" + call,
+            )
         )
         ebnf = generate_glm_grammar(
             True,
+            functions=[t1.function],
+            special_tokens=GlmSpecialTokenConfig(),
+            required=True,
             chat_template_version="glm45",
             accommodate_chat_template=True,
             allow_multiple_assistant_turns=False,
-            **kw,
         )
-        g45 = Grammar.from_ebnf(ebnf)
-        c45 = "\n<tool_call>ping\n<arg_key>x</arg_key>\n<arg_value>ok</arg_value>\n</tool_call>"
+        g45, c45 = (
+            Grammar.from_ebnf(ebnf),
+            "\n<tool_call>ping\n<arg_key>x</arg_key>\n<arg_value>ok</arg_value>\n</tool_call>",
+        )
         self.assertEqual(
             [accept(g45, "\n<think>P</think>" + s) for s in (c45, "\nhi" + c45)],
             [True, False],

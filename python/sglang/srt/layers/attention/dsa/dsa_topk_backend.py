@@ -116,6 +116,7 @@ class DSATopKBackend(Enum):
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
         row_slice: Optional[slice] = None,
+        topk_v2_plan: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
             return self.topk_func(logits, lengths, topk, row_starts=row_starts)
@@ -155,10 +156,11 @@ class DSATopKBackend(Enum):
         # exactly this case (see dsa_drop_wide_page_table), so once the shape
         # matches we commit to v2 and never silently fall back to the legacy
         # page_size=1 path from here.
+        real_table = getattr(attn_metadata, "real_page_table", None)
         paged_real_table = (
-            attn_metadata.real_page_table[row_slice]
-            if row_slice is not None and attn_metadata.real_page_table is not None
-            else attn_metadata.real_page_table
+            real_table[row_slice]
+            if row_slice is not None and real_table is not None
+            else real_table
         )
         if (
             self.should_use_topk_v2()
@@ -171,7 +173,12 @@ class DSATopKBackend(Enum):
             and lengths.shape[0] == logits.shape[0] == paged_real_table.shape[0]
         ):
             return _topk_transform_v2_paged(
-                logits, lengths, topk, attn_metadata, row_slice=row_slice
+                logits,
+                lengths,
+                topk,
+                attn_metadata,
+                row_slice=row_slice,
+                topk_v2_plan=topk_v2_plan,
             )
 
         # Extend-shaped RAGGED top-k for the SGL backend routes to the same v2
@@ -421,6 +428,8 @@ def _topk_transform_v2_paged(
     topk: int,
     attn_metadata,
     row_slice: Optional[slice] = None,
+    *,
+    topk_v2_plan: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused top-k + page-table transform via the DeepSeek-V4 v2 JIT kernel.
 
@@ -452,10 +461,7 @@ def _topk_transform_v2_paged(
     padded rows to 0 (see ``fused_dsa_draft_extend_metadata`` /
     ``seqlens_expand_kernel``); 0 takes the trivial all-(-1) output path.
     """
-    from sglang.kernels.ops.attention.dsv4.topk import (
-        plan_topk_v2,
-        topk_transform_paged_v2,
-    )
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
 
     num_rows = logits.shape[0]
 
@@ -475,8 +481,12 @@ def _topk_transform_v2_paged(
 
     if row_slice is not None:
         page_table = attn_metadata.real_page_table[row_slice]
-        # Chunked paged top-k builds a per-chunk GPU plan (no host sync, graph-safe).
-        plan = plan_topk_v2(lengths)
+        if topk_v2_plan is None:
+            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
+            plan = plan_topk_v2(lengths)
+        else:
+            plan = topk_v2_plan
     else:
         page_table = attn_metadata.real_page_table
         # The plan is preprocessed once per forward (DSAMetadata.topk_v2_plan,
