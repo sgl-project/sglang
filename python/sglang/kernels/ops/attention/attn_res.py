@@ -53,6 +53,7 @@ def _jit_fused_tma_module(
             ("run", f"AttnResFusedTmaKernel<{args}>::run"),
             ("run_pull_rs", f"AttnResFusedTmaKernel<{args}>::run_pull_rs"),
             ("run_direct_ag", f"AttnResFusedTmaKernel<{args}>::run_direct_ag"),
+            ("run_pull_ar", f"AttnResFusedTmaKernel<{args}>::run_pull_ar"),
         ],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
     )
