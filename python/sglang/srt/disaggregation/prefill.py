@@ -1113,13 +1113,15 @@ class PrefillBootstrapQueue:
             op=dist.ReduceOp.MAX,
         )
         if self.pp_size > 1:
-            # Every stage first agreed within its TP/CP group; the existing PP
-            # poll path has already validated the request order/rooms.
-            timeout_flags = all_reduce_flags(
-                timeout_flags,
-                self.scheduler.pp_group.cpu_group,
-                op=dist.ReduceOp.MAX,
+            # Every stage first agreed within its TP/CP group. Merge timeout
+            # results by request id so PP stages do not depend on queue order.
+            timed_out_rids = {
+                req.rid for req, flag in zip(queue, timeout_flags) if flag
+            }
+            agreed_rids = set().union(
+                *self.scheduler.pp_group.all_gather_object(timed_out_rids)
             )
+            timeout_flags = [int(req.rid in agreed_rids) for req in queue]
 
         for i, (req, poll) in enumerate(zip(queue, polls)):
             if poll == KVPoll.Failed:
@@ -2174,12 +2176,14 @@ class SchedulerDisaggregationPrefillMixin:
             op=dist.ReduceOp.MAX,
         )
         if parallel.pp_size > 1:
-            # The PP poll above already agreed this list's request order.
-            timeout_flags = all_reduce_flags(
-                timeout_flags,
-                self.pp_group.cpu_group,
-                op=dist.ReduceOp.MAX,
-            )
+            # The PP poll above agreed the transfer polls; timeout results are
+            # merged by request id so a stage-local ordering difference cannot
+            # pair one request's timeout with another request.
+            timed_out_rids = {
+                req.rid for req, flag in zip(transfer_queue, timeout_flags) if flag
+            }
+            agreed_rids = set().union(*self.pp_group.all_gather_object(timed_out_rids))
+            timeout_flags = [int(req.rid in agreed_rids) for req in transfer_queue]
         for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
             if (
                 req.pending_bootstrap

@@ -1353,13 +1353,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             timeout_flags, self.gloo_group, op=dist.ReduceOp.MAX
         )
         if self.pp_size > 1:
-            # Sync this stage's TP group first; the PP consensus below uses the
-            # already-agreed request order from pp_good_rids / pp_bad_rids.
-            timeout_flags = all_reduce_flags(
-                timeout_flags,
-                self.scheduler.pp_group.cpu_group,
-                op=dist.ReduceOp.MAX,
+            # Sync this stage's TP group first; merge PP timeout results by rid
+            # so the decision does not depend on the local queue order.
+            timed_out_rids = {
+                decode_req.req.rid
+                for decode_req, flag in zip(queue, timeout_flags)
+                if flag
+            }
+            agreed_rids = set().union(
+                *self.scheduler.pp_group.all_gather_object(timed_out_rids)
             )
+            timeout_flags = [
+                int(decode_req.req.rid in agreed_rids) for decode_req in queue
+            ]
 
         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if poll is None:
