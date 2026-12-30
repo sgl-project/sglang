@@ -29,14 +29,16 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+def _use_visual_bias(forward_batch) -> bool:
+    return (
+        forward_batch is None
+        or forward_batch.forward_mode.is_extend_without_speculative()
+    )
+
+
 def visual_topk_kwargs(moe, input_ids, forward_batch):
-    if not moe.moe_a2a_backend.is_ascend_ops() or input_ids is None:
-        return {}
     bias = moe.gate.e_score_correction_bias_vl
-    if bias is None or (
-        forward_batch is not None
-        and not forward_batch.forward_mode.is_extend_without_speculative()
-    ):
+    if bias is None or input_ids is None or not _use_visual_bias(forward_batch):
         return {}
     return {"image_inputs": (input_ids, moe.config.image_token_id, bias)}
 
@@ -78,13 +80,11 @@ def fused_topk_npu(
         )
         image_mask = None
         if image_inputs is not None:
-            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-                get_visual_routing_mask,
-            )
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import get_image_mask
 
             input_ids, image_token_id, image_bias = image_inputs
-            image_mask = get_visual_routing_mask(
-                logits.shape[0], input_ids, image_token_id
+            image_mask = get_image_mask(
+                logits.shape[0], input_ids, image_token_id, skip_text_only=True
             )
         if image_mask is not None:
             # CANN accepts one bias vector per call, not one per token.
@@ -298,18 +298,18 @@ def finalize_mega_gate_ids(
     if not moe.is_hash:
         capture_routed_experts_if_allowed(moe.topk.topk_config, moe.layer_id, ids)
 
-    recorder_ids = ids
     if dispatch_info is not None:
         # MegaGate marks padding with -1, which must not index the placement map.
         if valid is not None:
             ids = torch.where(valid[:, None], ids, 0)
         ids = topk_ids_logical_to_physical(ids, dispatch_info)
-        recorder_ids = ids
-        if (
-            valid is not None
-            and get_exec().moe.expert_distribution_recorder_mode is not None
-        ):
-            recorder_ids = torch.where(valid[:, None], ids, -1)
+    recorder_ids = ids
+    if (
+        dispatch_info is not None
+        and valid is not None
+        and get_exec().moe.expert_distribution_recorder_mode is not None
+    ):
+        recorder_ids = torch.where(valid[:, None], ids, -1)
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
 
     # Dispatch counts zero-weight routes. Choose padding in physical space so
@@ -336,10 +336,7 @@ def try_mega_gate(
         return None
     if hidden_states.shape[0] > _MEGA_GATE_MAX_TOKENS:
         return None
-    if (
-        not moe.is_hash
-        and not forward_batch.forward_mode.is_extend_without_speculative()
-    ):
+    if not moe.is_hash and not _use_visual_bias(forward_batch):
         input_ids = None
     routing = mega_gate.run_mega_gate(moe, hidden_states, input_ids)
     if routing is None:

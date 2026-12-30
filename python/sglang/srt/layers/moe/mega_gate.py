@@ -34,6 +34,8 @@ class MegaGateRouting(NamedTuple):
 
 
 def mega_gate_supported(moe) -> bool:
+    if moe.config.model_type != "deepseek_v41":
+        return False
     if _is_npu:
         from sglang.srt.hardware_backend.npu.moe.topk import supports_mega_gate
 
@@ -42,8 +44,7 @@ def mega_gate_supported(moe) -> bool:
     elif _device_sm // 10 != 10:
         return False
     if (
-        moe.config.model_type != "deepseek_v41"
-        or moe.topk.enable_waterfill
+        moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
     ):

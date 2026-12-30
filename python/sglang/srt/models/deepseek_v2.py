@@ -1263,12 +1263,12 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
-        use_vision_topk = (
-            self.gate.e_score_correction_bias_vl is not None and not self.is_hash
-        )
-        if use_vision_topk and _is_hip:
-            use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
+            use_vision_topk = (
+                self.gate.e_score_correction_bias_vl is not None and not self.is_hash
+            )
+            if use_vision_topk and _is_hip:
+                use_vision_topk = _hip_moe.batch_has_images(forward_batch)
             if not skip_shared_experts and self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
                 if leave_output_sum:
@@ -1894,7 +1894,8 @@ class DeepseekV2MoE(nn.Module):
 
         if hidden_states.shape[0] > 0:
             topk_output = None
-            if _is_npu and self.moe_a2a_backend.is_ascend_ops():
+            use_ascend_ops = _is_npu and self.moe_a2a_backend.is_ascend_ops()
+            if use_ascend_ops:
                 topk_output = npu_topk.try_mega_gate(
                     self, hidden_states, input_ids_global, forward_batch
                 )
@@ -1922,7 +1923,7 @@ class DeepseekV2MoE(nn.Module):
         if topk_output is None:
             if self.is_hash:
                 topk_kwargs = {"input_ids": input_ids_global}
-            elif _is_npu:
+            elif use_ascend_ops:
                 topk_kwargs = npu_topk.visual_topk_kwargs(
                     self, input_ids_global, forward_batch
                 )

@@ -39,7 +39,7 @@ _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
 _STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple, torch.Tensor] = {}
+_MASK_CACHE: dict[tuple, Optional[torch.Tensor]] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
 _MASK_CACHE_CAPTURING = False
 
@@ -602,43 +602,35 @@ def _mask_cache_for_current_forward() -> Optional[dict]:
 
 
 def get_image_mask(
-    rows: int, input_ids: torch.Tensor, image_token_id: int
-) -> torch.Tensor:
+    rows: int,
+    input_ids: torch.Tensor,
+    image_token_id: int,
+    *,
+    skip_text_only: bool = False,
+) -> Optional[torch.Tensor]:
     cache = _mask_cache_for_current_forward()
-    key = ("image", rows, input_ids, image_token_id)
+    if skip_text_only:
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            is_in_prefill_graph_scope,
+        )
+
+        # Replay can change image positions. Only eager CANN may skip a gate.
+        skip_text_only = (
+            cache is not None
+            and not _MASK_CACHE_CAPTURING
+            and not torch.compiler.is_compiling()
+            and not is_in_prefill_graph_scope()
+        )
+    key = ("image", rows, input_ids, image_token_id, skip_text_only)
     if cache is not None and key in cache:
         return cache[key]
 
     mask = (input_ids[:rows] == image_token_id).contiguous()
+    if skip_text_only and not mask.any().item():
+        mask = None
     if cache is not None:
         cache[key] = mask
     return mask
-
-
-def get_visual_routing_mask(
-    rows: int, input_ids: torch.Tensor, image_token_id: int
-) -> Optional[torch.Tensor]:
-    from sglang.srt.model_executor.runner_utils.prefill_graph import (
-        is_in_prefill_graph_scope,
-    )
-
-    cache = _mask_cache_for_current_forward()
-    # Replay can change image positions. Only eager CANN routing may skip a gate.
-    if (
-        cache is None
-        or _MASK_CACHE_CAPTURING
-        or torch.compiler.is_compiling()
-        or is_in_prefill_graph_scope()
-    ):
-        return get_image_mask(rows, input_ids, image_token_id)
-
-    key = ("visual", rows, input_ids, image_token_id)
-    if key not in cache:
-        mask = input_ids[:rows] == image_token_id
-        # Cache an empty view for text-only batches to avoid syncing every layer.
-        cache[key] = mask if mask.any().item() else mask[:0]
-    mask = cache[key]
-    return mask if mask.numel() else None
 
 
 def mega_gate_row_masks(moe, rows, bound, image_input_ids):
