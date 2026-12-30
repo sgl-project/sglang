@@ -694,6 +694,50 @@ class TestGetTopkRaggedTpSplitGfx942(CustomTestCase):
         self.assertEqual(ran.all_gathers, [[TP * 43]] * TP)
 
 
+class TestFlydslPrefillLogitsGfx942(CustomTestCase):
+    def _scored_by(self, flydsl, chunked):
+        """The top-k of one extend, and how often each kernel scored."""
+        inputs, pool = _ragged_extend_inputs([(RAGGED_CACHED, RAGGED_NEW)])
+        kernels = {
+            name: mock.Mock(side_effect=_fake_fp8_mqa_logits)
+            for name in ("triton", "flydsl")
+        }
+        budget = 4 * inputs["forward_batch"].seq_lens_cpu.item() * 5  # 5 rows a call
+        with (
+            published_topology(),
+            forward_context(
+                ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
+            ),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ),
+            mock.patch.object(dsa_indexer, "is_cp_active", return_value=False),
+            mock.patch.object(
+                dsa_indexer, "mqa_logits_should_chunk", return_value=(chunked, budget)
+            ),
+            mock.patch.object(
+                dsa_indexer_hip,
+                "_prefill_mqa_logits_fn",
+                lambda: kernels["flydsl"],
+            ),
+        ):
+            indexer = _indexer(None)  # built before the platform is faked
+            with _gfx942_with_aiter(kernels["triton"]):
+                indexer.flydsl_prefill_logits = flydsl
+                topk = indexer._get_topk_ragged(**inputs)
+        return topk, kernels["triton"].call_count, kernels["flydsl"].call_count
+
+    def test_only_an_indexer_that_asks_for_it_scores_with_flydsl(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                want, triton, flydsl = self._scored_by(flydsl=False, chunked=chunked)
+                self.assertEqual((triton > 0, flydsl), (True, 0))
+                got, triton, flydsl = self._scored_by(flydsl=True, chunked=chunked)
+                self.assertEqual((triton, flydsl > 0), (0, True))
+                self.assertEqual(flydsl > 1, chunked)
+                self.assertTrue(torch.equal(got, want))
+
+
 # the real Indexer's rotary embedding takes get_rope_cpu here, which needs rope_scaling
 class _StubIndexer(torch.nn.Module):
     def __init__(self, **kwargs):

@@ -15,6 +15,7 @@ import sglang.srt.model_loader.weight_utils as weight_utils_mod
 import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
 import sglang.srt.models.dspark as dspark_mod
 import sglang.srt.models.dspark_mla as dspark_mla_mod
+import sglang.srt.models.mistral_large_4 as mistral_large_4_mod
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.utils import (
@@ -365,6 +366,48 @@ def _build_single_group_moe(arch_fields: dict):
     ):
         moe = DeepseekV2MoE(config=config, layer_id=0)
     return moe, experts_kwargs
+
+
+class _StubIndexer(nn.Module):
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+
+
+class TestMistralLarge4IndexerLogits(CustomTestCase):
+    def _flydsl_logits(self, gfx942):
+        config = SimpleNamespace(
+            architectures=["MistralLarge4ForCausalLM"],
+            num_hidden_layers=1,
+            rms_norm_eps=1e-6,
+            indexer_norm_eps=1e-6,
+            ssmax_scaling=False,
+            index_topk=8,
+            index_n_heads=4,
+            index_head_dim=128,
+        )
+        with (
+            published_topology(device="cpu"),
+            patch.object(mistral_large_4_mod, "use_aiter_gfx942", lambda: gfx942),
+            patch.object(deepseek_v2_mod, "dsa_indexer_cls", lambda: _StubIndexer),
+            patch.object(deepseek_v2_mod, "get_rope_wrapper", lambda *a, **k: None),
+            patch.object(MistralLarge4AttentionMLA, "_build_nope_projections"),
+        ):
+            attn = MistralLarge4AttentionMLA(
+                config=config,
+                hidden_size=8,
+                num_heads=8,
+                qk_nope_head_dim=4,
+                qk_rope_head_dim=4,
+                v_head_dim=8,
+                q_lora_rank=8,
+                kv_lora_rank=8,
+                layer_id=0,
+            )
+        return attn.indexer.flydsl_prefill_logits
+
+    def test_flydsl_prefill_logits_only_on_gfx942(self):
+        self.assertTrue(self._flydsl_logits(gfx942=True))
+        self.assertFalse(self._flydsl_logits(gfx942=False))
 
 
 class TestMistralLarge4MoEScoping(CustomTestCase):

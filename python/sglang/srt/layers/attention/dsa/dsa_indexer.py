@@ -558,6 +558,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
         self.tp_split_min_scores = 0
+        # gfx942 with aiter: score prefill rows with AITER's FlyDSL kernel, not Triton.
+        self.flydsl_prefill_logits = False
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -1784,6 +1786,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             clean_logits=False,
         )
 
+    def _hip_mqa_logits_fn(self):
+        """The prefill scoring kernel off gfx950: AITER's Triton one unless opted in."""
+        if self.flydsl_prefill_logits:
+            return dsa_indexer_hip._prefill_mqa_logits_fn()
+        from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
+
+        return fp8_mqa_logits
+
     def _mask_init_and_local_tokens(
         self,
         logits: torch.Tensor,
@@ -2540,14 +2550,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ks_cpu=ks_cpu,
                     )  # fmt: skip
                 elif _is_hip:
-                    from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
-
                     kv, scale = kv_fp8
                     # Match the CUDA deep_gemm path (clean_logits=False): the topk
                     # transform masks invalid positions via ks/ke/lengths, so the
                     # -inf pre-fill of the [tokens x seq_len_kv] logits buffer is
                     # redundant and grows quadratically with context length.
-                    logits = fp8_mqa_logits(
+                    logits = self._hip_mqa_logits_fn()(
                         q_fp8[:q_offset],
                         kv,
                         scale,
@@ -2663,11 +2671,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         ks_cpu=None if ks_cpu is None else ks_cpu[start:end],
                     )  # fmt: skip
                 elif _is_hip:
-                    from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
-
                     kv, scale = kv_fp8
                     # clean_logits=False: topk transform handles masking (see above)
-                    logits_chunk = fp8_mqa_logits(
+                    logits_chunk = self._hip_mqa_logits_fn()(
                         q_fp8[start:end],
                         kv,
                         scale,

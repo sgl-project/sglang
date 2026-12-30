@@ -39,6 +39,7 @@ from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.aiter import use_aiter_gfx942
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -133,6 +134,8 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
+            # above 1024 rows a call AITER's Triton kernel takes 5-10x as long
+            self.indexer.flydsl_prefill_logits = use_aiter_gfx942()
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
