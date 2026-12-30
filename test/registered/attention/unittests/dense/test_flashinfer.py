@@ -87,6 +87,7 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
 
     def test_forward_extend_uses_attn_output_inplace(self):
         fixture = self._flashinfer_fixture(is_dllm=False, decode_graphs=False)
+        self.addCleanup(fixture.runner._server_args_override.restore)
         backend = fixture.backend
         backend.use_paged = True
         batch = fixture.forward_batch
