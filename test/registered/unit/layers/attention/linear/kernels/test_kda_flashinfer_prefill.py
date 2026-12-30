@@ -7,8 +7,8 @@ the grouped recurrent kernel otherwise. The grouped kernel binds ``dt_bias``
 with a unit leading stride and reads the state pool as bf16.
 """
 
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
