@@ -79,6 +79,12 @@ del _mod, _fn
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.ring_merge", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op(
+    "attention.try_splitkv_extend",
+    KernelBackend.TRITON,
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    module="splitkv_extend",
+)
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",

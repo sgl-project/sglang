@@ -207,6 +207,8 @@ class TritonAttnBackend(AttentionBackend):
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
 
+    use_long_prefix_split: bool = False
+
     # Set for gfx950 draft workers by triton_draft_hip.init_draft_backend.
     draft_bf16_dot: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
@@ -412,6 +414,11 @@ class TritonAttnBackend(AttentionBackend):
         # BLOCK_M for Lean partial-result buffers; kept as an attribute so the
         # cuda-graph / eager buffer allocators (separate methods) can size them.
         self.lean_block_m = _LEAN_BLOCK_M
+        self.use_long_prefix_split = (
+            _is_cuda
+            and envs.SGLANG_ENABLE_TRITON_SPLITKV_EXTEND.get()
+            and torch.cuda.get_device_capability(self.device) >= (8, 0)
+        )
         self.static_kv_splits = envs.SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS.get()
         self.max_kv_splits = get_exec().kernel.triton_attention_num_kv_splits
         if self.use_mla and not _is_xpu:
@@ -2381,6 +2388,48 @@ class TritonAttnBackend(AttentionBackend):
             kv_indptr=kv_indptr,
             allow_identity_indices=self.dllm_attention is None,
         )
+        if (
+            self.use_long_prefix_split
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.extend_prefix_lens_cpu is not None
+            and len(forward_batch.extend_prefix_lens_cpu) == 1
+            and forward_batch.extend_prefix_lens_cpu[0] >= 4096
+            and 1 <= q.shape[0] <= 64
+            and extend_kv_indices is not None
+            and extend_kv_indices.numel() == forward_batch.extend_prefix_lens_cpu[0]
+            and self.forward_metadata.max_extend_len == q.shape[0]
+            and not extend_identity_kv_indices
+            and not return_lse
+            and self.dllm_attention is None
+            and self.forward_metadata.block_boundaries is None
+            and causal
+            and custom_mask is None
+            and score_mod is None
+            and aux_tensors is None
+            and sinks is None
+            and gate_sink is None
+            and not logits_soft_cap
+            and sliding_window_size < 0
+            and not (layer.xai_temperature_len and layer.xai_temperature_len > 0)
+            and k_descale == v_descale == 1.0
+            and layer.qk_head_dim == layer.v_head_dim == 128
+        ):
+            from sglang.kernels.ops.attention.splitkv_extend import try_splitkv_extend
+
+            if try_splitkv_extend(
+                q.view(-1, layer.tp_q_head_num, 128),
+                k,
+                v,
+                o.view(-1, layer.tp_q_head_num, 128),
+                k_buffer,
+                v_buffer,
+                self.forward_metadata.qo_indptr,
+                kv_indptr,
+                extend_kv_indices,
+                layer.scaling,
+            ):
+                return o
+
         self._forward_extend_kernel(
             layer,
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),

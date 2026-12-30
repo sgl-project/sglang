@@ -1724,6 +1724,7 @@ class Envs:
     # ===================================================================
     # Triton and Torch compilation
     # ===================================================================
+    SGLANG_ENABLE_TRITON_SPLITKV_EXTEND = EnvBool(False)
     SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS = EnvBool(False)
     SGLANG_USE_CUSTOM_TRITON_KERNEL_CACHE = EnvBool(False)
     # Persistent-grid size multiplier for the Lean decode kernel:
