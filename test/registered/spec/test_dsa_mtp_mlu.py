@@ -1,6 +1,8 @@
 """Exercise both DSA NextN architectures with small, local BF16 models."""
 
+import tempfile
 import unittest
+from functools import partial
 
 import sglang as sgl
 from sglang.test.ci.ci_register import register_mlu_ci
@@ -9,6 +11,31 @@ from sglang.test.mlu.graph_replay import assert_graph_replays, record_graph_repl
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=420, suite="extra-test-1-mlu")
+
+
+def _record_index_share(path, runner):
+    bs = runner.raw_bs
+    if bs != 3:
+        return
+    buffers = runner.buffers
+    first_slots = set()
+    mismatches = 0
+    for row, length, seed in zip(
+        buffers.req_pool_indices[:bs].tolist(),
+        buffers.seq_lens[:bs].tolist(),
+        buffers.dsa_seed_topk[:bs].tolist(),
+    ):
+        slots = runner.draft_attn_backend.req_to_token[row, :length].tolist()
+        first_slots.add(slots[0])
+        # Below index_topk the seed enumerates logical positions in order.
+        if length <= len(seed):
+            valid = seed[:length] == slots
+        else:
+            selected = set(seed)
+            valid = len(selected) == len(seed) and selected.issubset(slots)
+        mismatches += not valid
+    with open(path, "a") as log:
+        print(len(first_slots), mismatches, file=log)
 
 
 class TestMLUDSAMTP(CustomTestCase):
@@ -44,14 +71,22 @@ class TestMLUDSAMTP(CustomTestCase):
     def test_glm_52_mixed_sampling(self):
         prompts = [
             [(j + i * 17 + 5) % 128 for j in range(size)]
-            for i, size in enumerate((63, 65, 2051))
+            for i, size in enumerate((129, 131, 2051))
         ]
+        # Cold prefill allocates private pages before radix insertion shares them.
+        for prompt in prompts[1:]:
+            prompt[: len(prompts[0])] = prompts[0]
         with (
             dsa.engine_args(max_total_tokens=12288) as common,
-            record_graph_replays() as log,
+            tempfile.NamedTemporaryFile(mode="r") as seeds,
+            record_graph_replays(
+                on_decode=partial(_record_index_share, seeds.name)
+            ) as log,
             sgl.Engine(
                 **common,
                 **dsa.speculative_args(steps=5),
+                chunked_prefill_size=4096,
+                disable_overlap_schedule=False,
                 cuda_graph_bs_decode=[1, 2, 4],
             ) as engine,
         ):
@@ -59,7 +94,7 @@ class TestMLUDSAMTP(CustomTestCase):
             # requests finish at different times. Give each row distinct choices
             # so the near-uniform dummy logits cannot hide a row mix-up.
             lengths = (9, 17, 21)
-            for temps in ((0, 0.8, 0.6), (0.6, 0.8, 0)):
+            for turn, temps in enumerate(((0, 0.8, 0.6), (0.6, 0.8, 0))):
                 params = [
                     dict(
                         temperature=t,
@@ -80,6 +115,11 @@ class TestMLUDSAMTP(CustomTestCase):
                     allowed = {first, first + 1} if t else {first}
                     self.assertLessEqual(set(out["output_ids"]), allowed)
                 assert_graph_replays(self, log, decode=(3, 4))
+                pages, mismatches = zip(*(map(int, row.split()) for row in seeds))
+                if turn == 0:
+                    self.assertEqual(pages[0], len(prompts))
+                    self.assertEqual(pages[-1], 1)
+                self.assertFalse(any(mismatches), mismatches)
 
 
 if __name__ == "__main__":

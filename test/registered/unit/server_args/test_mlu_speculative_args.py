@@ -305,12 +305,17 @@ class TestMLUSpeculativeArgs(CustomTestCase):
         self.enterContext(_dense_draft())
         # page_size=1 bypasses the common check for paged tree drafting.
         tree = dict(page_size=1, speculative_eagle_topk=2)
+        sharded_map = dict(tp_size=2, speculative_token_map="map.pt")
+        attn_dp = dict(tp_size=2, attn_dp_size=2)
         for algorithm, path, backend, options, error in (
             ("STANDALONE", None, None, {}, "external"),
             ("EAGLE3", "unused", None, {}, "external"),
             ("EAGLE3", "external", "fa3", {}, "same attention backend"),
             ("NEXTN", None, "triton", {}, "same attention backend"),
             ("EAGLE3", "external", "triton", tree, "topk=1"),
+            ("NEXTN", None, None, sharded_map, "unsharded LM head"),
+            ("EAGLE", "external", None, sharded_map, "unsharded LM head"),
+            ("EAGLE", "external", None, attn_dp, "attention DP"),
         ):
             with self.subTest(algorithm=algorithm, path=path, backend=backend):
                 args = self._dsa_args(

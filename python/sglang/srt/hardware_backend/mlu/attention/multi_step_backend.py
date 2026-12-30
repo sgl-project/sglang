@@ -4,14 +4,18 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from sglang.kernels.ops.attention.topk_page_table_mlu import remap_dsa_seed_
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.hardware_backend.mlu.attention.metadata import (
     get_graph_page_table_builder,
 )
 from sglang.srt.layers.attention.attention_registry import create_mlu_backend
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.mlu.attention.metadata import ForwardMetadata
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.eagle_info import EagleDraftInput
@@ -46,6 +50,116 @@ class MLUMultiStepDraftBackend:
         if not self.attends_to_own_chain:
             # Each step writes its own slot but sees only the committed prefix.
             self.step_offsets.zero_()
+
+    def save_dsa_prefill_slots(self, batch: "ScheduleBatch") -> None:
+        """Remember one slot per unprotected full page until radix insertion."""
+        page_size = self.page_size
+        session = batch.tree_cache.session
+        offset = 0
+        for req, prefix, length in zip(
+            batch.reqs, batch.prefix_lens, batch.extend_lens
+        ):
+            begin = offset
+            offset += length
+            if req is batch.chunked_req or req.skip_radix_cache_insert:
+                continue
+            if session is not None and not session.checkpoints_into_tree(req):
+                continue
+            kv = req.kv
+            first = kv.cache_protected_len // page_size
+            end = (prefix + length) // page_size
+            if first >= end:
+                continue
+            if first < prefix // page_size:
+                # A bigram key can leave the previous chunk's last full page
+                # unpublished. It is absent from this chunk's out_cache_loc.
+                slots = self.page_starts[kv.req_pool_idx, first:end].clone()
+                start = None
+            else:
+                # The last slot of every completed page belongs to this extend.
+                start = begin + (first + 1) * page_size - prefix - 1
+                slots = batch.out_cache_loc
+            kv.row_rebound = None
+            kv.dsa_prefill_slots = (first, slots, start, end - first)
+
+    def remap_dsa_seed(self, reqs: list["Req"], seed: torch.Tensor) -> None:
+        """Refresh the IndexShare seed for all rebound requests in one batch."""
+        rows = []
+        snapshots = []
+        for i, req in enumerate(reqs):
+            kv = req.kv
+            # With overlap the first draft can precede the prefill checkpoint.
+            if kv.dsa_prefill_slots is None or kv.row_rebound is None:
+                continue
+            first_page, slots, start, count = kv.dsa_prefill_slots
+            kv.dsa_prefill_slots = None
+            if not kv.row_rebound:
+                continue
+            kv.row_rebound = False
+            rows.append((i, kv.req_pool_idx, first_page, start, count))
+            snapshots.append(slots)
+
+        if not rows:
+            return
+        # Prefill allocated the original slots on the scheduler stream.
+        stream = torch.mlu.current_stream()
+        page_size = self.page_size
+        source = snapshots[0]
+        if (
+            len(rows) > 1
+            and source.is_contiguous()
+            and all(s is source for s in snapshots)
+        ):
+            # The same prefill batch shares out_cache_loc. Read the strided
+            # snapshots directly instead of materializing one copy per request.
+            source.record_stream(stream)
+            stride = page_size
+        else:
+            # A draft batch may combine several prefills and bigram snapshots.
+            offset = 0
+            for j, (i, req, first, start, count) in enumerate(rows):
+                slots = snapshots[j]
+                slots.record_stream(stream)
+                if start is not None:
+                    slots = slots[start : start + count * page_size : page_size]
+                    snapshots[j] = slots
+                if len(rows) == 1:
+                    self._remap_dsa_seed_row(seed[i], req, first, slots)
+                    return
+                rows[j] = (i, req, first, offset, count)
+                offset += count
+            source = torch.cat(snapshots)
+            stride = 1
+
+        remap_dsa_seed_(
+            seed,
+            self.req_to_token,
+            source,
+            page_size,
+            rows=async_h2d(rows, dtype=torch.int32, device=seed.device),
+            old_stride=stride,
+        )
+
+    def _remap_dsa_seed_row(
+        self, row: torch.Tensor, req: int, first: int, slots: torch.Tensor
+    ) -> None:
+        """Use direct views for a single request, avoiding a metadata transfer."""
+        if slots.numel() <= 4096:
+            remap_dsa_seed_(
+                row.unsqueeze(0),
+                self.req_to_token[req, first * self.page_size :],
+                slots,
+                self.page_size,
+            )
+            return
+
+        # For very long prefixes binary search costs less than a full scan.
+        pages, order = (slots // self.page_size).sort()
+        old_page = row // self.page_size
+        idx = torch.searchsorted(pages, old_page).clamp_max_(pages.numel() - 1)
+        base = self.page_starts[req, first + order[idx]]
+        updated = base + row % self.page_size
+        row.copy_(torch.where(pages[idx] == old_page, updated, row))
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
         if forward_batch.forward_mode.is_idle():

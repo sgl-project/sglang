@@ -31,7 +31,11 @@ class TestMLUDSAExternalDraft(CustomTestCase):
                     envs.SGLANG_USE_HND_KVCACHE.override(backend != "triton"),
                     tempfile.TemporaryDirectory() as draft,
                 ):
-                    dsa.create_dense_draft_config(architecture).save_pretrained(draft)
+                    draft_config = dsa.create_dense_draft_config(architecture)
+                    if backend == "triton":
+                        draft_config.index_share_for_mtp_iteration = True
+                        draft_config.index_topk = config.index_topk
+                    draft_config.save_pretrained(draft)
                     spec = dsa.speculative_args(algorithm=algorithm, draft=draft)
                     spec["speculative_draft_attention_backend"] = backend
                     dsa.check_greedy_batch(

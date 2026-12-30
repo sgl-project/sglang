@@ -1,7 +1,7 @@
 """Record completed graph replays from the MLU scheduler in engine tests."""
 
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
 from typing import TextIO
@@ -9,7 +9,9 @@ from unittest import TestCase
 from unittest.mock import patch
 
 
-def _run_scheduler_with_replay_log(log_path, include_rank, *args, **kwargs):
+def _run_scheduler_with_replay_log(
+    log_path, include_rank, *args, on_decode=None, **kwargs
+):
     """Record completed MLU graph replays in the scheduler process."""
     import torch.distributed as dist
 
@@ -30,8 +32,10 @@ def _run_scheduler_with_replay_log(log_path, include_rank, *args, **kwargs):
             log.write(f"{rank}{mode} {size} {shape_key.size}\n")
 
     def record_full(backend, shape_key, forward_batch, **kwargs):
-        output = full_replay(backend, shape_key, forward_batch, **kwargs)
         runner = backend._cuda_graph_runner
+        if on_decode is not None and runner.capture_forward_mode.is_decode():
+            on_decode(runner)
+        output = full_replay(backend, shape_key, forward_batch, **kwargs)
         record(runner.capture_forward_mode.name, runner.raw_bs, shape_key)
         return output
 
@@ -52,7 +56,9 @@ def _run_scheduler_with_replay_log(log_path, include_rank, *args, **kwargs):
 
 
 @contextmanager
-def record_graph_replays(*, include_rank: bool = False) -> Iterator[TextIO]:
+def record_graph_replays(
+    *, include_rank: bool = False, on_decode: Callable[[object], None] | None = None
+) -> Iterator[TextIO]:
     from sglang.srt.entrypoints.engine import Engine
 
     with (
@@ -61,7 +67,12 @@ def record_graph_replays(*, include_rank: bool = False) -> Iterator[TextIO]:
             Engine,
             "run_scheduler_process_func",
             staticmethod(
-                partial(_run_scheduler_with_replay_log, replay_log.name, include_rank)
+                partial(
+                    _run_scheduler_with_replay_log,
+                    replay_log.name,
+                    include_rank,
+                    on_decode=on_decode,
+                )
             ),
         ),
     ):

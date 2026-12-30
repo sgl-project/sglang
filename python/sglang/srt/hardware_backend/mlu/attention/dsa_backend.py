@@ -570,23 +570,6 @@ class MLUDSABackend(MLUMLABackend):
                     self._build_dsa_paged_mqa_schedule_metadata(seq_lens[start:end])
                 )
 
-    def _forward_with_dp_padding(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor | None,
-        v: torch.Tensor | None,
-        layer: RadixAttention,
-        forward_batch: ForwardBatch,
-        num_tokens: int,
-        save_kv_cache: bool,
-        **kwargs,
-    ) -> torch.Tensor:
-        assert k is not None
-        # Trim queries and topk_indices together using the indexer's KV rows.
-        return self._forward_sparse(
-            q, k, v, layer, forward_batch, save_kv_cache, **kwargs
-        )
-
     def _forward_sparse(
         self,
         q: torch.Tensor,
@@ -619,13 +602,11 @@ class MLUDSABackend(MLUMLABackend):
             k = k[:active_token_count]
             topk_indices = topk_indices[:active_token_count]
         out_buffer = None
-        if is_prefill:
-            # Write directly into the active rows of the BCG output buffer.
-            attn_out = getattr(forward_batch, "_attn_output", None)
+        attn_out = getattr(forward_batch, "_attn_output", None)
+        if attn_out is not None:
             heads, head_dim = layer.tp_q_head_num, layer.v_head_dim
             if (
-                attn_out is not None
-                and attn_out.shape == (active_token_count, heads * head_dim)
+                attn_out.shape == (active_token_count, heads * head_dim)
                 and attn_out.dtype == q.dtype
                 and attn_out.is_contiguous()
             ):

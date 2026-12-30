@@ -10,6 +10,8 @@ import torch
 from sglang.srt.hardware_backend.mlu.attention.multi_step_backend import (
     MLUMultiStepDraftBackend,
 )
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.eagle_draft_extend import init_dsa_index_share_state
 from sglang.test.ci.ci_register import register_mlu_ci
@@ -71,6 +73,89 @@ class TestMLUDSASpeculation(CustomTestCase):
                         meta.block_tables.cpu(),
                         table.cpu()[[2, 1], : 63 + offset : 16] // 16,
                     )
+
+    def test_index_share_after_radix_insert(self):
+        enter_mlu_indexer_scope(self)
+        table = torch.arange(3 * 64, dtype=torch.int32, device="mlu").view(3, 64)
+        runner = create_mlu_dsa_runner(
+            req_to_token=table, page_size=16, is_draft_worker=True
+        )
+        backend = MLUMultiStepDraftBackend(runner, topk=1, speculative_num_steps=3)
+        # Row 2 extends two pages in reverse physical order. Row 0 completes
+        # a bigram key for a page written by the previous chunk.
+        table[2, 16:48] = table[2, 16:48].view(2, 16).flip(0).flatten()
+        # Different prefill batches can have reused the same old physical page.
+        table[0, 32:48] = table[2, 16:32]
+        reqs = [
+            NS(
+                kv=ReqKvInfo(req_pool_idx=i, cache_protected_len=protected),
+                skip_radix_cache_insert=False,
+            )
+            for i, protected in ((0, 32), (1, 16), (2, 16))
+        ]
+        batch = NS(
+            reqs=reqs,
+            tree_cache=NS(
+                session=NS(checkpoints_into_tree=lambda req: req is not reqs[1])
+            ),
+            prefix_lens=[48, 16, 16],
+            extend_lens=[1, 33, 33],
+            out_cache_loc=torch.cat(
+                (table[0, 48:49], table[1:, 16:49].flatten())
+            ).long(),
+            chunked_req=None,
+        )
+        backend.save_dsa_prefill_slots(batch)
+        self.assertIsNone(reqs[1].kv.dsa_prefill_slots)
+        positions = [5, 16, 31, 39, 48]
+        seed = torch.nn.functional.pad(table[:, positions], (0, 1), value=-1)
+        before = seed.clone()
+        # Overlap can run the first draft before the prefill checkpoint.
+        backend.remap_dsa_seed(reqs, seed)
+        torch.testing.assert_close(seed, before)
+        for req in (reqs[0], reqs[2]):
+            req.kv.record_insert(48, matched_len=48)
+        table[0, 32:48] = table[1, 32:48]
+        table[2, 16:48] = table[1, 16:48]
+        seed = seed.flip(0)
+        backend.remap_dsa_seed(reqs[::-1], seed)
+        expected = torch.nn.functional.pad(table[:, positions], (0, 1), value=-1)
+        torch.testing.assert_close(seed, expected.flip(0))
+
+    def test_index_share_shared_prefill(self):
+        """Remap one or both requests from the same strided prefill buffer."""
+        enter_mlu_indexer_scope(self)
+        table = torch.arange(96, dtype=torch.int32, device="mlu").view(2, 48)
+        runner = create_mlu_dsa_runner(
+            req_to_token=table, page_size=16, is_draft_worker=True
+        )
+        backend = MLUMultiStepDraftBackend(runner, topk=1, speculative_num_steps=3)
+        reqs = [
+            NS(kv=ReqKvInfo(req_pool_idx=i), skip_radix_cache_insert=False)
+            for i in range(2)
+        ]
+        old = table.clone()
+        # The first request spans widely separated physical pages.
+        old[0, 16:32] += 1 << 20
+        old[1, :32] += 128
+        batch = NS(
+            reqs=reqs,
+            tree_cache=NS(session=None),
+            prefix_lens=[0, 0],
+            extend_lens=[33, 33],
+            out_cache_loc=old[:, :33].flatten().long(),
+            chunked_req=None,
+        )
+        positions = [0, 15, 16, 31, 32]
+        for count in (1, 2):
+            backend.save_dsa_prefill_slots(batch)
+            for i, req in enumerate(reqs):
+                req.kv.record_insert(32, matched_len=32 if i < count else 0)
+            seed = old[:, positions]
+            expected = seed.clone()
+            expected[:count] = table[:count, positions]
+            backend.remap_dsa_seed(reqs, seed)
+            torch.testing.assert_close(seed, expected)
 
     def test_draft_indexer_across_page_boundary(self):
         """A 128K request row must not inflate eager logits or hide the next page."""
@@ -157,6 +242,7 @@ class TestMLUDSASpeculation(CustomTestCase):
         loc = batch.out_cache_loc
         guard = backend.req_to_token[0, 2].item()
         batch.out_cache_loc = torch.cat([loc, loc.new_tensor([guard])])
+        batch.positions = torch.arange(rows + 1, device=loc.device)
         batch._attn_output = None
         batch.mha_return_lse = False
         cache = pool.get_key_buffer(0)
@@ -170,7 +256,10 @@ class TestMLUDSASpeculation(CustomTestCase):
             self.assertEqual(loc_info.numel(), cache_k.shape[0])
             store(loc_info=loc_info, cache_k=cache_k, **kwargs)
 
-        with patch.object(pool, "set_kv_buffer", side_effect=checked_store):
+        with (
+            forward_context(ForwardContext(attn_backend=backend)),
+            patch.object(pool, "set_kv_buffer", side_effect=checked_store),
+        ):
             selected = run_indexer(case, chunked=chunked, padded=True)
             torch.testing.assert_close(
                 selected[:-1].cpu().sort(1).values, expected.sort(1).values
