@@ -199,14 +199,16 @@ class Engine:
             None,
         )
         self.left = []
-        s.draft_worker = NS(
+        s.spec_worker = NS(
             note_request_finished=lambda rid, natural_stop: self.left.append(
                 (rid, natural_stop)
             )
         )
         s.ipc_channels = NS(send_to_detokenizer=NS(socket=object()))
         s.disagg_decode_prealloc_queue = Prealloc()
-        s.disagg_decode_transfer_queue = NS(request_lists=lambda: {})
+        s.disagg_decode_transfer_queue = NS(
+            request_lists=lambda: {}, close=lambda: None
+        )
         s.request_retirer = release_only_retirer()
         self.released, release = [], s.request_retirer.release
 

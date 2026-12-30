@@ -990,8 +990,8 @@ def migrate_out(
         if relays is None:
             relays = scheduler._pd_migrate_relays = Relays(scheduler)
     keys = _keys() if relays is not None and moved else None
-    # The draft worker's per-request state ends with the request, as when one finishes without a natural stop.
-    request_left = getattr(scheduler.draft_worker, "note_request_finished", None)
+    # The speculative worker's per-request state ends with the request, as when one finishes without a natural stop.
+    request_left = getattr(scheduler.spec_worker, "note_request_finished", None)
     for req in moved:
         if request_left is not None:
             request_left(rid=req.rid, natural_stop=False)
