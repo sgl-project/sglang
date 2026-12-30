@@ -46,6 +46,7 @@ class Qwen3MoeForCausalLMMTP(Qwen3MoeForCausalLM):
     ) -> None:
         nn.Module.__init__(self)
         self._last_loaded_params: set[str] = set()
+        self._last_incomplete_params: set[str] = set()
         self.config = config
         config.num_hidden_layers = 1
         self.quant_config = quant_config
@@ -128,15 +129,21 @@ class Qwen3MoeForCausalLMMTP(Qwen3MoeForCausalLM):
 
     def begin_full_weight_load(self) -> None:
         self._last_loaded_params = set()
+        self._last_incomplete_params = set()
 
     def validate_loaded_weights(self) -> None:
-        validate_mtp_loaded_weights(self, self._last_loaded_params)
+        validate_mtp_loaded_weights(
+            self,
+            self._last_loaded_params,
+            incomplete_params=self._last_incomplete_params,
+        )
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ) -> set[str]:
         loaded_params = super().load_weights(weights, is_mtp=True)
-        self._last_loaded_params = loaded_params
+        self._last_loaded_params.update(loaded_params)
+        self._last_incomplete_params -= self._last_loaded_params
         return loaded_params
 
 

@@ -173,6 +173,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
     ) -> None:
         nn.Module.__init__(self)
         self._last_loaded_params: set[str] = set()
+        self._last_incomplete_params: set[str] = set()
         quant_config = self.own_quant_config(config, quant_config)
 
         self.is_mrope_enabled = self._is_mrope_enabled(config)
@@ -425,9 +426,14 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
     def begin_full_weight_load(self) -> None:
         self._last_loaded_params = set()
+        self._last_incomplete_params = set()
 
     def validate_loaded_weights(self) -> None:
-        validate_mtp_loaded_weights(self, self._last_loaded_params)
+        validate_mtp_loaded_weights(
+            self,
+            self._last_loaded_params,
+            incomplete_params=self._last_incomplete_params,
+        )
 
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
@@ -581,7 +587,15 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                     name_mapped = name.replace(weight_name, param_name)
 
                     # Fused experts: single checkpoint weight contains multiple experts
+                    # Fused experts: single checkpoint weight contains multiple experts
                     if is_fused_expert and num_experts is not None:
+                        if (
+                            name_mapped.endswith(ignore_suffixes)
+                            and name_mapped not in params_dict
+                        ):
+                            continue
+                        if name_mapped not in params_dict:
+                            break
                         if "experts.gate_up_proj" in name:
                             # gate_up_proj fused: split into w1 / w3
                             loaded_w1, loaded_w3 = loaded_weight.chunk(2, dim=-2)
@@ -597,6 +611,11 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                                 loaded_w3,
                                 "w3",
                             )
+                            parts[name_mapped, "experts.w13_"].update(
+                                (e, s)
+                                for e in range(loaded_weight.shape[0])
+                                for s in ("w1", "w3")
+                            )
                         else:
                             # down_proj fused: distribute entire weight
                             load_fused_expert_weights(
@@ -604,6 +623,9 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
+                            )
+                            parts[name_mapped, "experts.w2_"].update(
+                                (e, "w2") for e in range(loaded_weight.shape[0])
                             )
                     else:
                         # Non-fused expert, load by expert_id/shard
@@ -647,12 +669,15 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                             f"Parameter {name} not found in params_dict, skip loading"
                         )
 
-        loaded_params -= {
+        incomplete_params = {
             name
             for (name, param_name), got in parts.items()
             if len(got) < num_parts[param_name]
         }
-        self._last_loaded_params = loaded_params
+        loaded_params -= incomplete_params
+        self._last_incomplete_params.update(incomplete_params)
+        self._last_loaded_params.update(loaded_params)
+        self._last_incomplete_params -= self._last_loaded_params
         return loaded_params
 
 

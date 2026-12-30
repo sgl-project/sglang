@@ -1245,11 +1245,14 @@ class Qwen3MoeForCausalLM(nn.Module):
                     )
                 }
             )
-        loaded_params -= {
+        incomplete_params = {
             name
             for (name, param_name), got in parts.items()
             if len(got) < num_parts[param_name]
         }
+        if is_mtp:
+            self._last_incomplete_params.update(incomplete_params)
+        loaded_params -= incomplete_params
         return loaded_params
 
     @classmethod

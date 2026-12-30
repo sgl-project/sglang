@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from torch import nn
-
+from collections.abc import Set as AbstractSet
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import is_npu
 
@@ -35,10 +35,21 @@ _PRIMARY_MTP_WEIGHT_NAMES = frozenset(
 
 def validate_mtp_loaded_weights(
     model: nn.Module,
-    loaded_params: set[str],
+    loaded_params: AbstractSet[str],
     *,
+    incomplete_params: AbstractSet[str] = frozenset(),
     shared_prefixes: tuple[str, ...] = ("model.embed_tokens.", "lm_head."),
 ) -> None:
+    touched_mtp = {
+        name
+        for name in (loaded_params | incomplete_params)
+        if not name.startswith(shared_prefixes)
+    }
+    # Online reloads from target-only fine-tuned checkpoints touch no MTP params
+    # (at most shared embed_tokens/lm_head); preserve existing valid MTP weights.
+    if getattr(model, "_has_loaded_mtp_weights", False) and not touched_mtp:
+        return
+
     # Shared target weights and optional/online quantization scales are excluded.
     required = {
         name
@@ -48,6 +59,7 @@ def validate_mtp_loaded_weights(
     }
     missing = sorted(required - loaded_params)
     if missing:
+        model._has_loaded_mtp_weights = False
         preview = ", ".join(missing[:10])
         if len(missing) > 10:
             preview += f" (+{len(missing) - 10} more)"
@@ -56,6 +68,7 @@ def validate_mtp_loaded_weights(
             f"required MTP weights, including {preview}. "
             "Ensure the checkpoint includes mtp.* weights or disable MTP speculative decoding."
         )
+    model._has_loaded_mtp_weights = True
 
 
 def keeps_no_quant_config(hf_config, quant_config) -> None:
