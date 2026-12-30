@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import os
 import socket
 import weakref
 from collections.abc import Iterable
@@ -19,6 +20,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
+    DIRECT_IO_ALIGN,
+    open_for_read,
+    page_cache_is_hot,
+    round_up,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows,
@@ -537,28 +544,38 @@ _PREFETCH_CHUNK = 32 << 20
 def acquire_experts(experts):
     state = _prefetch_state.get()
     if state is None:
-        return None, None
-    pending, submit = state
-    job = pending.pop(experts, None)
-    if job is None:
-        return None, None
-    ready, packed = job.result()
+        return None, None, None
+    pending, submit, take_head = state
+    if (experts, 0) not in pending:
+        return None, None, None
+    if take_head is not None:
+        return None, None, functools.partial(take_head, experts)
+    ready, packed = pending.pop((experts, 0)).result()
     torch.cuda.current_stream().wait_event(ready)
-    return packed, submit
+    return packed, submit, None
 
 
 class ExpertPrefetch:
     """Overlap uploads of CPU-backed INT4 or NVFP4 experts with MoE compute."""
 
-    def __init__(self, experts, *, expert_files=None):
+    def __init__(self, experts, *, expert_files=None, heads=1):
         self.experts = experts
+        self.heads = heads
+        self._direct = set()
+        self._chunk = (8 << 20) if heads > 1 else _PREFETCH_CHUNK
         # The single upload worker can share a cursor per shard. Keep the same
         # file open across steps even if the checkpoint path is replaced.
         files = {}
         self._expert_files = {}
         for tensor, (path, offset) in (expert_files or {}).items():
             if path not in files:
-                files[path] = open(path, "rb")
+                if heads > 1:
+                    fd, direct = open_for_read(path, not page_cache_is_hot(path))
+                    files[path] = os.fdopen(fd, "rb", buffering=0)
+                    if direct:
+                        self._direct.add(files[path])
+                else:
+                    files[path] = open(path, "rb")
                 weakref.finalize(self, files[path].close)
             self._expert_files[tensor] = files[path], offset
         self._lock = Lock()
@@ -566,33 +583,53 @@ class ExpertPrefetch:
         self._inflight = [None, None]
         self._slot = 0
 
+    def _weights(self, expert):
+        if self.heads == 1:
+            return expert.host
+        # Keep NVFP4 global scales live for all heads in the SM120 wrapper.
+        return tuple(t for t in expert.host if t.ndim > 1)
+
     @torch.no_grad()
-    def _upload(self, stream, free, src, dst):
+    def _upload(self, stream, free, src, dst, head):
         with torch.cuda.device(stream.device), torch.cuda.stream(stream):
             stream.wait_event(free)
-            for cpu, gpu in zip(src.host, dst, strict=True):
-                source = self._expert_files.get(cpu)
-                if source is not None:
-                    file, start = source
+            for cpu, gpu in zip(self._weights(src), dst, strict=True):
+                file, start = self._expert_files.get(cpu, (None, 0))
+                start += head * gpu.nbytes
+                if file is not None and file not in self._direct:
                     file.seek(start)
-                buf = cpu.view(torch.uint8).view(-1).numpy()
                 target = gpu.view(torch.uint8).view(-1)
-                for offset in range(0, buf.size, _PREFETCH_CHUNK):
+                for offset in range(0, gpu.nbytes, self._chunk):
                     i = self._slot
                     self._slot ^= 1
                     if self._inflight[i] is not None:
                         self._inflight[i].synchronize()
                     else:
                         self._inflight[i] = torch.cuda.Event()
-                    part = buf[offset : offset + _PREFETCH_CHUNK]
-                    host = self._staging[i, : part.size]
-                    if source is None:
-                        np.copyto(host.numpy(), part, casting="no")
-                    elif file.readinto(host.numpy()) != part.size:
+                    size = min(self._chunk, gpu.nbytes - offset)
+                    buf = self._staging[i]
+                    host = buf[:size]
+                    if file is None:
+                        part = cpu.view(torch.uint8).view(-1)[
+                            start + offset : start + offset + size
+                        ]
+                        np.copyto(host.numpy(), part.numpy(), casting="no")
+                    elif file in self._direct:
+                        pos = start + offset
+                        pad = pos % DIRECT_IO_ALIGN
+                        shift = -buf.data_ptr() % DIRECT_IO_ALIGN
+                        aligned = buf[
+                            shift : shift + round_up(pad + size, DIRECT_IO_ALIGN)
+                        ]
+                        n = os.preadv(file.fileno(), [aligned.numpy()], pos - pad)
+                        if n < pad + size:
+                            raise OSError(f"Short direct read at byte {pos}")
+                        host = aligned[pad : pad + size]
+                    elif file.readinto(host.numpy()) != size:
                         raise OSError(
                             f"Short read in {file.name} at byte {start + offset}"
                         )
-                    target[offset : offset + part.size].copy_(host, non_blocking=True)
+                    target[offset : offset + size].copy_(host, non_blocking=True)
                     self._inflight[i].record(stream)
             return stream.record_event(), dst
 
@@ -606,14 +643,16 @@ class ExpertPrefetch:
                 _prefetch_state.reset(token)
             return
         try:
-            template = self.experts[0].host
+            template = self._weights(self.experts[0])
+            if self.heads > 1:
+                template = tuple(t[: len(t) // self.heads] for t in template)
             stream = torch.cuda.Stream(device=device)
             compute = torch.cuda.current_stream(device)
             slots = []
             try:
                 if self._staging is None:
                     self._staging = torch.empty(
-                        (2, _PREFETCH_CHUNK),
+                        (2, self._chunk + (2 * DIRECT_IO_ALIGN if self._direct else 0)),
                         dtype=torch.uint8,
                         device="cpu",
                         pin_memory=True,
@@ -633,16 +672,30 @@ class ExpertPrefetch:
                 return
 
             pending = {}
-            queue = iter(self.experts)
+            queue = ((src, h) for src in self.experts for h in range(self.heads))
 
             def submit(slot):
-                src = next(queue, None)
-                if src is not None:
-                    pending[src] = worker.submit(
-                        self._upload, stream, compute.record_event(), src, slot
+                key = next(queue, None)
+                if key is not None:
+                    src, head = key
+                    pending[key] = worker.submit(
+                        self._upload, stream, compute.record_event(), src, slot, head
                     )
 
-            token = _prefetch_state.set((pending, submit))
+            previous = None
+
+            def take_head(src, head):
+                nonlocal previous
+                # The previous head's kernels have now been enqueued on compute.
+                if previous is not None:
+                    submit(previous)
+                ready, previous = pending.pop((src, head)).result()
+                compute.wait_event(ready)
+                return previous
+
+            token = _prefetch_state.set(
+                (pending, submit, take_head if self.heads > 1 else None)
+            )
             try:
                 with ThreadPoolExecutor(max_workers=1) as worker:
                     # The upload futures own the slots until their last MoE use.
@@ -1161,11 +1214,13 @@ class Magi2MultiHeadExperts(nn.Module):
         host_counts = (
             counts.tolist() if is_sm10 and head_major and exact_small else None
         )
-        packed = release = None
+        packed = release = take_head = None
         if self._gptq_int4 is not None:
-            packed, release = acquire_experts(self._gptq_int4)
+            packed, release, take_head = acquire_experts(self._gptq_int4)
         for head in range(heads):
             first = head * experts
+            if take_head is not None:
+                packed = take_head(head)
             out_head = out[head::heads]
             head_out = magi2_moe_bf16_ranked(
                 tokens[head::heads],
@@ -1182,7 +1237,11 @@ class Magi2MultiHeadExperts(nn.Module):
                 counts[head] if head_major else None,
                 topk_weights[head] if head_major else topk_weights[head::heads],
                 *(
-                    self._gptq_int4(head, tokens.device, packed=packed)
+                    self._gptq_int4(
+                        0 if take_head is not None else head,
+                        tokens.device,
+                        packed=packed,
+                    )
                     if self._gptq_int4 is not None
                     else self.head_weights(head, workspace=workspace)
                 ),
@@ -2434,10 +2493,15 @@ class Magi2MultiHeadMoE(nn.Module):
         if fp4 is not None:
             if not request_allows("high"):
                 raise ValueError("NVFP4 experts require quality='high'")
-            packed = release = None
+            prefetch_args = {}
+            release = None
             if self.ep_size in (1, 2):
                 # SM120 consumes head-local IDs directly from the Base router.
-                packed, release = acquire_experts(fp4)
+                packed, release, take_head = acquire_experts(fp4)
+                if packed is not None:
+                    prefetch_args["packed"] = packed
+                if take_head is not None:
+                    prefetch_args["take_head"] = take_head
                 ids, weights, _, _ = self.router.route_base_ranked(owned)
                 tokens = owned
             else:
@@ -2460,7 +2524,7 @@ class Magi2MultiHeadMoE(nn.Module):
                 if mixed
                 else 0,
                 nonvideo_tail_ranges=_resolved_tail_ranges if mixed else None,
-                **({"packed": packed} if packed is not None else {}),
+                **prefetch_args,
             )
             if release is not None:
                 release(packed)

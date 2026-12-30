@@ -135,6 +135,7 @@ class Magi2Sm120Experts(torch.nn.Module):
         nonvideo_tail_start,
         nonvideo_tail_ranges,
         packed=None,
+        take_head=None,
     ):
         from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
 
@@ -178,14 +179,18 @@ class Magi2Sm120Experts(torch.nn.Module):
         out = torch.empty_like(x)
         for h in range(heads):
             rows = slice(h * 256, (h + 1) * 256)
-            bank = (
-                q1_host[rows].to(x.device, non_blocking=True),
-                s1_host[rows].to(x.device, non_blocking=True),
-                alpha1[rows],
-                q2_host[rows].to(x.device, non_blocking=True),
-                s2_host[rows].to(x.device, non_blocking=True),
-                alpha2[rows],
-            )
+            if take_head is not None:
+                q1, s1, q2, s2 = take_head(h)
+                bank = (q1, s1, alpha1[rows], q2, s2, alpha2[rows])
+            else:
+                bank = (
+                    q1_host[rows].to(x.device, non_blocking=True),
+                    s1_host[rows].to(x.device, non_blocking=True),
+                    alpha1[rows],
+                    q2_host[rows].to(x.device, non_blocking=True),
+                    s2_host[rows].to(x.device, non_blocking=True),
+                    alpha2[rows],
+                )
             a4 = a16 = None
             for sl, bf16 in spans:
                 tokens = x[sl, h].contiguous()

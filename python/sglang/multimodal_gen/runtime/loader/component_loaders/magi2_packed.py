@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from contextlib import ExitStack
 
 import torch
@@ -57,6 +59,17 @@ def _decode_dense(
         sf = _untile(scales[sl], k).view(torch.float8_e4m3fn).float()
         values = lut[codes.long()] * (sf.reshape(-1, 1) * alpha)
         dest[sl].copy_(values.reshape(-1, k))
+
+
+def _map_dense_projection(dest: torch.Tensor) -> None:
+    # Decoded projections have no BF16 span in an NVFP4 checkpoint. Reserve
+    # disk space before mapping so a full scratch volume cannot SIGBUS a worker.
+    with tempfile.NamedTemporaryFile() as f:
+        os.posix_fallocate(f.fileno(), 0, dest.nbytes)
+        storage = torch.from_file(
+            f.name, shared=True, size=dest.numel(), dtype=dest.dtype, device="cpu"
+        )
+        dest.set_(storage.view(dest.shape))
 
 
 class Magi2PackedCheckpoint:
@@ -222,8 +235,11 @@ class Magi2PackedCheckpoint:
         # Keep zero-length parameters for the same released-weight contract as BF16 loading.
         for idx in model.config.moe_layers:
             model.blocks[idx].mlp.moe_mlp.experts._maybe_release_bf16_weights(True)
-        mapped_gptq = tier.expert_fmt == "gptq_int4" and self.device.type == "cpu"
-        if mapped_gptq:
+        mapped = self.device.type == "cpu" and (
+            tier.expert_fmt == "gptq_int4"
+            or (self.shard.ep_size == 1 and self.expert_files is not None)
+        )
+        if mapped:
             model.layerwise_prefer_mapped = True
         model.to_empty(device=self.device)
         model.post_load_weights()
@@ -231,7 +247,7 @@ class Magi2PackedCheckpoint:
             self._gptq_experts if tier.expert_fmt == "gptq_int4" else self._experts
         )
         with self.stack:
-            for target, dest in model.state_dict(keep_vars=mapped_gptq).items():
+            for target, dest in model.state_dict(keep_vars=mapped).items():
                 if ".moe_mlp.experts." in target:
                     continue
                 key = checkpoint_key(target)
@@ -239,6 +255,8 @@ class Magi2PackedCheckpoint:
                 if key.endswith(".weight") and prefix + ".comfy_quant" in self.files:
                     if dest.ndim != 2 or dest.dtype != torch.bfloat16:
                         raise ValueError(f"Unsupported packed MAGI-2 projection {key}")
+                    if mapped:
+                        _map_dense_projection(dest)
                     _decode_dense(
                         dest, *self._projection(prefix, *dest.shape, expert=False)
                     )
@@ -252,7 +270,7 @@ class Magi2PackedCheckpoint:
                         dtype=dtype,
                         rows=self.rows if router else None,
                     )
-                    if mapped_gptq:
+                    if mapped:
                         if source.shape != dest.shape or source.dtype != dest.dtype:
                             raise ValueError(f"Mapped weight mismatch for {key}")
                         dest.set_(source)

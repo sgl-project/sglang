@@ -2451,11 +2451,16 @@ def load_magi2_base_dit(
             prefetch = (
                 expert_prefetch
                 and reader.stream_heads
-                and shard.ep_size in (2, 4)
+                and shard.ep_size in (1, 2, 4)
                 and is_cuda_cap(12, 0, reader.compute)
             )
             if prefetch and not pin_cpu_memory:
                 reader.expert_files = {}
+            headwise = (
+                shard.ep_size == 1
+                and device.type == "cpu"
+                and reader.expert_files is not None
+            )
             reader.load(model, resolved_tier, _base_checkpoint_key)
             if prefetch:
                 experts = [
@@ -2465,11 +2470,13 @@ def load_magi2_base_dit(
                 model._expert_prefetch = ExpertPrefetch(
                     [e._gptq_int4 if gptq else e._blackwell_fp4 for e in experts],
                     expert_files=reader.expert_files,
+                    heads=shard.num_heads if headwise else 1,
                 )
                 logger.info(
-                    "[magi2] enabled expert prefetch (tier=%s, EP=%d)",
+                    "[magi2] enabled expert prefetch (tier=%s, EP=%d, granularity=%s)",
                     resolved_tier.name,
                     shard.ep_size,
+                    "head" if headwise else "layer",
                 )
         except BaseException as exc:
             error = exc
