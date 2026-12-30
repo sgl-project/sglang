@@ -7,7 +7,9 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.kv_capability import (
     DSA_KV_QUANT_BLOCK_SIZE,
+    DSA_MXFP4_BLOCK_SIZE,
     PackedQuantKvCapability,
+    mxfp4_dsa_row_bytes,
     resolve_npu_kv_capability,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -57,21 +59,49 @@ else:
 
 
 def pack_dsa_quant_kv_cache(
-    cache_k, cache_v, *, kv_lora_rank, qk_rope_head_dim, quant_block_size, dtype
+    cache_k,
+    cache_v,
+    *,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    quant_block_size,
+    dtype,
+    is_mxfp4=False,
 ):
     latent = cache_k.reshape(-1, kv_lora_rank)
+    rows = latent.shape[0]
+    rope = (
+        cache_v.to(torch.bfloat16)
+        .reshape(rows, qk_rope_head_dim)
+        .contiguous()
+        .view(torch.uint8)
+    )
+    if is_mxfp4:
+        # C4: packed E2M1 latent | E8M0 scales | BF16 RoPE.
+        data, scales = torch_npu.npu_dynamic_mx_quant(
+            latent.contiguous(),
+            dst_type=torch_npu.float4_e2m1fn_x2,
+            block_size=quant_block_size,
+        )
+        return torch.cat(
+            (
+                data.view(torch.uint8),
+                scales.view(torch.uint8).reshape(
+                    rows, kv_lora_rank // quant_block_size
+                ),
+                rope,
+            ),
+            dim=-1,
+        )
+
     quantized, scale = dynamic_quant(
         latent.reshape(-1, quant_block_size), dst_type=dtype
     )
-    rows = latent.shape[0]
     # Opaque record: quantized latent | rope BF16 bytes | per-tile FP32 scales.
     packed = torch.cat(
         (
             quantized.reshape(rows, kv_lora_rank).view(torch.uint8),
-            cache_v.to(torch.bfloat16)
-            .reshape(rows, qk_rope_head_dim)
-            .contiguous()
-            .view(torch.uint8),
+            rope,
             scale.to(torch.float32)
             .reshape(rows, kv_lora_rank // quant_block_size)
             .contiguous()
@@ -986,12 +1016,19 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 raise ValueError(kv_capability.unsupported_reason)
             assert kv_capability.kv_cache_dtype == dtype
         self.kv_capability = kv_capability
-        # C8 (8-bit cache): the DSA main KV is the packed one-byte quantized
-        # record (latent | bf16 rope | scales), FP8 on arch35 and INT8 on A2.
+        # C4 and C8 share the paged, single-buffer storage and scatter path.
         self.dsa_kv_cache_store_c8 = (
             kv_capability is not None and kv_capability.main_kv_packed
         )
-        if self.dsa_kv_cache_store_c8:
+        if self.dsa_kv_cache_store_c8 and kv_capability.is_mxfp4:
+            expected = mxfp4_dsa_row_bytes(kv_lora_rank, qk_rope_head_dim)
+            if kv_cache_dim != expected:
+                raise ValueError(
+                    f"MXFP4 KV requires kv_cache_dim={expected}, got {kv_cache_dim}"
+                )
+            self.quant_block_size = DSA_MXFP4_BLOCK_SIZE
+            self.store_dtype = dtype
+        elif self.dsa_kv_cache_store_c8:
             assert dtype.itemsize == 1
             assert index_head_dim == 128
             assert kv_lora_rank % self.quant_block_size == 0
@@ -1752,6 +1789,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             qk_rope_head_dim=self.qk_rope_head_dim,
             quant_block_size=self.quant_block_size,
             dtype=self.dtype,
+            is_mxfp4=self.kv_capability.is_mxfp4,
         )
 
     def set_kv_buffer(
