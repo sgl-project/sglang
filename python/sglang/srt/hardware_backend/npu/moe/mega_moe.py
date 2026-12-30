@@ -638,7 +638,7 @@ def get_image_mask(
     return cache[key]
 
 
-def mega_gate_row_masks(moe, rows, bound, image_input_ids):
+def mega_gate_row_masks(moe, rows, bound, image_input_ids, device, forward_batch):
     valid = image = None
     if bound is not None:
         valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)

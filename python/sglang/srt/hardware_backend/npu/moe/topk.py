@@ -9,7 +9,6 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
-from sglang.srt.layers.moe import mega_gate
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -287,12 +286,9 @@ def supports_mega_gate() -> bool:
     return callable(bf16_mega_gate)
 
 
-def finalize_mega_gate_ids(
-    moe,
-    ids: torch.Tensor,
-    valid: torch.Tensor | None,
-    dispatch_info: "ExpertLocationDispatchInfo | None",
-) -> torch.Tensor:
+def finalize_mega_gate_routes(
+    moe, hidden_states, ids, weights, bound, valid, dispatch_info
+):
     """Capture logical routes, record physical routes and pad only for dispatch."""
     ids = ids.to(torch.int32)
     if not moe.is_hash:
@@ -325,13 +321,15 @@ def finalize_mega_gate_ids(
             num_experts=dispatcher.num_experts,
         )
         ids = torch.where(valid[:, None], ids, padding_ids)
-    return ids
+    return ids, weights
 
 
 def try_mega_gate(
     moe, hidden_states, input_ids, forward_batch
 ) -> StandardTopKOutput | None:
     """Fuse the gate projection and routing for AscendOps, or use the regular router."""
+    from sglang.srt.layers.moe import mega_gate
+
     if not mega_gate.should_use_mega_gate(moe, hidden_states, forward_batch):
         return None
     if hidden_states.shape[0] > _MEGA_GATE_MAX_TOKENS:
