@@ -81,9 +81,9 @@ all seven MLA layers stream.
   resident therefore costs more HBM than keeping all 20 resident.
 - **MLA:** Each resident layer keeps its token pages in a dedicated HBM
   buffer without a host copy. Only streamed layers share the remaining
-  buffers. `SGLANG_SCALA_MLA_ARENA_COUNT` defaults to 2. Set it to 1 if
-  only one MLA layer streams. To keep every MLA layer resident, list its
-  IDs instead of increasing the buffer count.
+  buffers. SCALA defaults to two streaming buffers, or one when a single
+  MLA layer streams. Use `SGLANG_SCALA_MLA_ARENA_COUNT` to tune this
+  count. To keep every MLA layer resident, list all MLA layer IDs.
 
 For Kimi K3, `--scala-resident-layers 3 11 19 27 35 43 51 59 67 75 83 91`
 keeps half the MLA layers resident and streams all KDA layers.

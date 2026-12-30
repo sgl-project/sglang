@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Kimi-Linear-48B-A3B: two state families with independent arena pairs.
+"""Kimi-Linear-48B-A3B: two state families with independent arenas.
 
 - ``kda`` (20 layers): recurrent per-request state (conv windows + temporal
   state) owned by native Mamba request slots, written back whole.
@@ -41,15 +41,11 @@ KIMI_ARENA_COUNT = 2
 
 
 def mla_arena_count(streamed_layer_count: int, *, layer_count: int) -> int:
-    """``SGLANG_SCALA_MLA_ARENA_COUNT``: arenas the streamed MLA layers alternate over.
-
-    2 is the default.  ``streamed_layer_count`` is the model's MLA layer count
-    (``layer_count``: 7 for Kimi Linear 48B-A3B, 24 for Kimi K3) minus the MLA
-    layers listed in ``--scala-resident-layers``, which own one arena each and
-    are not streamed.  One arena per layer for the whole model is residency,
-    not streaming, so that spelling is rejected in favour of the layer list.
-    """
-    count = envs.SGLANG_SCALA_MLA_ARENA_COUNT.get()
+    """Only the default shrinks to fit the MLA layers left after residency."""
+    setting = envs.SGLANG_SCALA_MLA_ARENA_COUNT
+    count = setting.get()
+    if not setting.is_set():
+        count = min(count, streamed_layer_count)
     if layer_count > 1 and count == layer_count:
         raise ValueError(
             f"SGLANG_SCALA_MLA_ARENA_COUNT={count} is one arena per MLA layer; keep "

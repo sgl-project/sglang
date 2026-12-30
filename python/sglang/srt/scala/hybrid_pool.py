@@ -3,7 +3,7 @@
 
 """Hybrid linear-attention pools: native kernels bound to bounded arenas.
 
-MLA exposes its logical layers over two address-stable streamed arenas plus one
+MLA exposes its logical layers over address-stable streamed arenas plus one
 native arena per explicitly resident MLA layer. Streamed KDA layers share two
 more arenas; selected KDA layers keep their full native HBM pool, including
 cached/ping-pong checkpoint slots. Only streamed state has a canonical host

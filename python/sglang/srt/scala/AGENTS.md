@@ -75,11 +75,11 @@ Independent streams still share physical copy engines and link bandwidth.
 | --- | --- |
 | Dense Qwen3 | 2 GQA by default (`SGLANG_SCALA_ARENA_COUNT` must divide the layer count) |
 | Qwen3.8-27B | 2 GQA + 6 GDN, fixed by the adapter |
-| Kimi Linear 48B-A3B / K3 | 2 KDA + 2 MLA by default; `SGLANG_SCALA_MLA_ARENA_COUNT` changes only streamed MLA |
+| Kimi Linear 48B-A3B / K3 | 2 KDA + up to 2 MLA by default. `SGLANG_SCALA_MLA_ARENA_COUNT` changes only streamed MLA |
 
-A fully resident family needs no streaming buffers. With only one streamed
-MLA layer left, set its count to 1 explicitly. When changing counts, keep
-pool sizing, layer bindings, stream indices and graph capture consistent.
+A fully resident family needs no streaming buffers. A single streamed MLA
+layer defaults to one buffer. When changing counts, keep pool sizing, layer
+bindings, stream indices and graph capture consistent.
 
 ## CPU mirror and page lifetime
 

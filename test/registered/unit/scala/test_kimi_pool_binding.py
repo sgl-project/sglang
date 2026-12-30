@@ -343,6 +343,17 @@ class TestKimiPoolBinding(unittest.TestCase):
         ):
             self._k3_mla_pool()
         with get_context().override_server_args(
+            scala_resident_layers=list(KIMI_K3_MLA_LAYER_IDS[:-1])
+        ):
+            mla_pool = self._k3_mla_pool()
+            self.assertEqual(mla_pool.streamed_arena_count, 1)
+            self.assertEqual(mla_pool.canonical_host.buffer.shape[0], 1)
+            with (
+                envs.SGLANG_SCALA_MLA_ARENA_COUNT.override(2),
+                self.assertRaisesRegex(ValueError, "1..1"),
+            ):
+                self._k3_mla_pool()
+        with get_context().override_server_args(
             scala_resident_layers=list(KIMI_K3_MLA_LAYER_IDS)
         ):
             mla_pool = self._k3_mla_pool()
