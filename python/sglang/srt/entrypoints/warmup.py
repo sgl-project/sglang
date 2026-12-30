@@ -11,7 +11,8 @@ from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.warmups.unlimited_ocr_v2 import unlimited_ocr_v2_warmup
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_parallel, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -58,6 +59,13 @@ async def speculative_sampling(
         raise ValueError(
             "speculative_sampling warmup requires colocated prefill and decode"
         )
+    # A greedy fallback also increments spec_verify_ct. Only probe verifiers
+    # that honor this non-greedy request.
+    if not current_platform.is_cuda() or get_spec().speculative_algorithm not in (
+        "EAGLE",
+        "EAGLE3",
+    ):
+        raise ValueError("speculative_sampling warmup requires EAGLE or EAGLE3 on CUDA")
 
     # Each Rust listener warms its own rank. In Python, route explicitly so
     # the load balancer cannot send multiple probes to the same worker.
