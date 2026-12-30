@@ -1153,6 +1153,14 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_mlu()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+
+        self._combine_includes_shared = False
+        if _is_npu and self.moe_a2a_backend.is_ascend_ops():
+            provider = self.experts.dispatcher.fused_experts
+            if provider is not None:
+                provider.configure_layer(self)
+                self._combine_includes_shared = True
+
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -1876,6 +1884,27 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
         return final_hidden_states
 
+    def _launch_deepep_shared_experts(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.cuda.Event]]:
+        if self._combine_includes_shared:
+            return None, None
+        if self.alt_stream is None:
+            return self._forward_shared_experts(hidden_states), None
+
+        current = torch.cuda.current_stream()
+        self.alt_stream.wait_stream(current)
+        with torch.cuda.stream(self.alt_stream):
+            output = self._forward_shared_experts(hidden_states)
+            # Keep the allocation alive across the eager MoE graph break.
+            output.record_stream(self.alt_stream)
+            event = self.alt_stream.record_event()
+        if is_in_breakable_cuda_graph():
+            # Both sides of the event must be captured before the graph break.
+            current.wait_event(event)
+            return output, None
+        return output, event
+
     def forward_deepep(
         self,
         hidden_states: torch.Tensor,
@@ -1883,6 +1912,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
+        shared_event = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1895,21 +1925,9 @@ class DeepseekV2MoE(nn.Module):
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
             if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
-                if self.alt_stream is not None:
-                    self.alt_stream.wait_stream(torch.cuda.current_stream())
-                    with torch.cuda.stream(self.alt_stream):
-                        shared_output = self._forward_shared_experts(hidden_states)
-                        shared_output.record_stream(self.alt_stream)
-                        shared_event = self.alt_stream.record_event()
-                    if is_in_breakable_cuda_graph():
-                        # The MoE call below is an eager break, so record
-                        # and wait must share one capture; joining here means
-                        # the shared experts overlap nothing. The alt stream
-                        # is kept for record_stream: without that marking the
-                        # allocator recycles shared_output across the break.
-                        torch.cuda.current_stream().wait_event(shared_event)
-                else:
-                    shared_output = self._forward_shared_experts(hidden_states)
+                shared_output, shared_event = self._launch_deepep_shared_experts(
+                    hidden_states
+                )
             topk_kwargs = (
                 {"input_ids": input_ids_global}
                 if getattr(self, "is_hash", False)
@@ -2081,13 +2099,11 @@ class DeepseekV2MoE(nn.Module):
             topk_output=topk_output,
         )
 
-        if (
-            hidden_states.shape[0] > 0
-            and not sbo_enabled_flag
-            and self.num_fused_shared_experts == 0
-            and self.alt_stream is not None
-            and not is_in_breakable_cuda_graph()
-        ):
+        if hidden_states.shape[0] > 0 and self._combine_includes_shared:
+            # Combine already scaled the routed sum and added the shared FFN.
+            return final_hidden_states
+
+        if shared_event is not None:
             torch.cuda.current_stream().wait_event(shared_event)
 
         return _scale_routed_and_add_shared(
