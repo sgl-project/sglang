@@ -2298,14 +2298,19 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         def run_once():
             live = getattr(self, "_debug_replay_batch", None)
             if live is not None:
+                live_kwargs = _build_layer_model_forward_kwargs(
+                    self.layer_model, live, None
+                )
+                if self.buffer_registry.has_slot("input_deepstack_embeds"):
+                    live_kwargs["input_deepstack_embeds"] = self.buffer_registry.get_slot(
+                        "input_deepstack_embeds"
+                    ).slice_for(1, num_tokens)
                 return self._pack_qwen_bcg_hc_output(
                     self.layer_model.forward(
                         live.input_ids,
                         self._get_layer_model_positions(live),
                         live,
-                        **_build_layer_model_forward_kwargs(
-                            self.layer_model, live, None
-                        ),
+                        **live_kwargs,
                     )
                 )
             if forward_batch.lora_ids is not None:

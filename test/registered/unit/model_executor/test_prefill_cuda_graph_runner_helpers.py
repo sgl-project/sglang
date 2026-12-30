@@ -322,19 +322,21 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
         runner.is_dsv41_model = False
         runner._use_draft_input_embeds = False
         runner._attention_breaks = []
+        runner.layer_model = SimpleNamespace(forward=orig_forward)
         runner.model_runner = SimpleNamespace(
-            pp_group=SimpleNamespace(is_first_rank=False)
+            pp_group=SimpleNamespace(is_first_rank=False),
+            model=SimpleNamespace(
+                forward=lambda input_ids, positions, forward_batch, **kw: (
+                    runner.layer_model.forward(
+                        input_ids, positions, forward_batch, **kw
+                    )
+                )
+            ),
         )
         runner.buffer_registry = MagicMock()
         runner.buffer_registry.has_slot.return_value = False
         runner._restore_qwen_bcg_hc_output = lambda hs: hs
         runner._prefill_forward_context = lambda *args, **kwargs: nullcontext()
-        runner.layer_model = SimpleNamespace(forward=orig_forward)
-        runner.model = SimpleNamespace(
-            forward=lambda input_ids, positions, forward_batch, **kw: (
-                runner.layer_model.forward(input_ids, positions, forward_batch, **kw)
-            )
-        )
 
         def fake_replay(shape_key, static_batch, **kw):
             # Simulate --debug-cuda-graph break re-entering layer_model.forward.
