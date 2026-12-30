@@ -171,7 +171,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         super().__init__()
         self.moe_ascend_ops_config = moe_ascend_ops_config or AscendOpsConfig()
         parallel = get_parallel()
-        self.tp_group = parallel.tp_group.device_group
+        self.tp_coordinator = parallel.tp_group
+        self.tp_group = self.tp_coordinator.device_group
         self.ep_coordinator = parallel.moe_ep_group
         self.ep_group = self.ep_coordinator.device_group
         self.ep_size = self.ep_coordinator.world_size
@@ -196,6 +197,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
         if self.moe_ascend_ops_config.uses_fused_op:
             self._init_fused_op(moe_runner_config)
+        self.allgather_microbatch_supported = False
         if self.moe_ascend_ops_config.prefill == "allgather":
             if not (
                 parallel.tp_size == parallel.moe_ep_size
@@ -205,6 +207,10 @@ class AscendOpsDispatcher(BaseDispatcher):
                     "NPU AllGather requires TP=EP and contiguous expert "
                     "placement (per-rank fused shared slots included)"
                 )
+            if self.ep_size >= 2:
+                from sglang.srt.hardware_backend.npu.utils import is_npu_a2
+
+                self.allgather_microbatch_supported = is_npu_a2()
 
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -566,17 +572,13 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     # Prefill: AllGather
 
-    @staticmethod
-    def _allgather_row_sizes(local_rows: int, group, device) -> list[int]:
-        """Exchange the actual token rows contributed by every TP rank."""
+    def resolve_allgather_quant_mode(self) -> int:
+        return self._quant_mode("routing", "low_latency")
 
-        world_size = dist.get_world_size(group)
-        local_rows_tensor = torch.tensor([local_rows], dtype=torch.int64, device=device)
-        gathered_rows = [torch.empty_like(local_rows_tensor) for _ in range(world_size)]
-        dist.all_gather(gathered_rows, local_rows_tensor, group=group)
-        return [int(rows.item()) for rows in gathered_rows]
-
-    def _resolve_allgather_row_sizes(self, local_rows: int, group, device) -> list[int]:
+    def peek_allgather_row_sizes(
+        self, local_rows: int, group: Any
+    ) -> Optional[list[int]]:
+        """Return batch-derived TP row counts without issuing a collective, or None."""
         forward = get_forward()
         row_sizes = forward.ascend_allgather_row_sizes
         if row_sizes is None:
@@ -592,9 +594,54 @@ class AscendOpsDispatcher(BaseDispatcher):
             # device. Capture gives every rank the same per-rank row count, so
             # the local count stands for the whole group.
             row_sizes = [local_rows] * dist.get_world_size(group)
+        if row_sizes is None or len(row_sizes) != dist.get_world_size(group):
+            return None
+        return row_sizes
+
+    def make_allgather_dispatch_output(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        hidden_states_scale: Optional[torch.Tensor],
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        row_sizes: list[int],
+        input_dtype: torch.dtype,
+        quant_mode: int,
+        group: Any = None,
+    ) -> AscendOpsDispatchOutput:
+        state = _AllGatherState(
+            group=self.tp_group if group is None else group,
+            row_sizes=row_sizes,
+            input_dtype=input_dtype,
+        )
+        return AscendOpsDispatchOutput(
+            hidden_states=hidden_states,
+            hidden_states_scale=hidden_states_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_tokens=None,
+            group_list_type=1,
+            exec_mode="allgather",
+            quant_mode=quant_mode,
+            forward_state=state,
+        )
+
+    @staticmethod
+    def _allgather_row_sizes(local_rows: int, group, device) -> list[int]:
+        """Exchange the actual token rows contributed by every TP rank."""
+
+        world_size = dist.get_world_size(group)
+        local_rows_tensor = torch.tensor([local_rows], dtype=torch.int64, device=device)
+        gathered_rows = [torch.empty_like(local_rows_tensor) for _ in range(world_size)]
+        dist.all_gather(gathered_rows, local_rows_tensor, group=group)
+        return [int(rows.item()) for rows in gathered_rows]
+
+    def _resolve_allgather_row_sizes(self, local_rows: int, group, device) -> list[int]:
         # Use the same branch on every rank. A local mismatch is an invariant
         # violation, so it cannot switch this rank to a different collective.
-        if row_sizes is None or len(row_sizes) != dist.get_world_size(group):
+        row_sizes = self.peek_allgather_row_sizes(local_rows, group)
+        if row_sizes is None:
             return self._allgather_row_sizes(local_rows, group, device)
         rank = dist.get_rank(group)
         if row_sizes[rank] != local_rows:
@@ -655,21 +702,15 @@ class AscendOpsDispatcher(BaseDispatcher):
                     (0, (self.hidden_size + 63) // 64, 2), dtype=torch.uint8
                 )
 
-        state = _AllGatherState(
-            group=group,
-            row_sizes=row_sizes,
-            input_dtype=input_dtype,
-        )
-        return AscendOpsDispatchOutput(
+        return self.make_allgather_dispatch_output(
             hidden_states=gather_rows(hidden_states),
             hidden_states_scale=gather_rows(scales) if scales is not None else None,
             topk_weights=gather_rows(topk_weights.float()),
             topk_ids=gather_rows(topk_ids.to(torch.int32)),
-            expert_tokens=None,
-            group_list_type=1,
-            exec_mode="allgather",
+            row_sizes=row_sizes,
+            input_dtype=input_dtype,
             quant_mode=quant_mode,
-            forward_state=state,
+            group=group,
         )
 
     def _combine_allgather(
