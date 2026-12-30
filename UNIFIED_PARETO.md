@@ -133,7 +133,7 @@ Queried from IBPL (`s_ibpl_job_id = a1a0e2a7-da7c-4460-9dd2-b597dcdf9f7b`, `s_st
 Clone the branch and build with `docker/Dockerfile.cu134`:
 
 ```bash
-git clone -b glm53-fp8kv-rubin https://gitlab-master.nvidia.com/dl/sglang/sglang.git
+git clone -b nvidia/glm53-fp8kv-rubin https://github.com/sgl-project/sglang.git
 cd sglang
 
 # SGL_NVIDIA_MEGA_REPO defaults to the public GitHub fork (no GitLab PAT required inside Docker).
