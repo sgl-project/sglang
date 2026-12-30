@@ -125,6 +125,11 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.weight_updater = SimpleNamespace(
+            take_held_control_requests=lambda received: received,
+            defer_control_request=lambda req: False,
+            _pending_session_control=None,
+        )
         scheduler.pause_state = PauseState()
         scheduler.kv_release_gate = None
         scheduler.mm_feature_receive_budget = None

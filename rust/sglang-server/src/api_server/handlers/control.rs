@@ -1757,6 +1757,7 @@ mod tests {
         let harness = Harness::unbounded(8);
         let header = ControlRequest::EndWeightUpdateReqInput(EndWeightUpdateReqInput::new(
             "peer-rid".into(),
+            "execute".into(),
         ))
         .encode()
         .unwrap();

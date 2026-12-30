@@ -180,6 +180,28 @@ impl CoreHandle {
                 "missing field `model_path`".into(),
             ));
         }
+        // These transports dispatch directly to the schedulers; unlike the
+        // Python frontend they do not have a global version-commit phase.
+        // Reject before taking admission, aborting work, or sending any load.
+        if update.weight_version.is_some() && self.inner.metadata.deployment_info.pp_size > 1 {
+            return Err(CoreError::InvalidArgument(
+                "Versioned weight updates are not supported with pipeline parallelism.".into(),
+            ));
+        }
+        if update.weight_version.is_some() && self.inner.metadata.deployment_info.dp_size > 1 {
+            return Err(CoreError::InvalidArgument(
+                "Versioned multi-shard disk updates require frontend version coordination; use an unversioned disk update or the Python frontend.".into(),
+            ));
+        }
+        if update.recapture_cuda_graph
+            && self.inner.metadata.deployment_info.dp_size > 1
+            && self.inner.metadata.deployment_info.control_broadcast_local
+        {
+            return Err(CoreError::InvalidArgument(
+                "Graph recapture requires global control broadcast across attention-DP shards."
+                    .into(),
+            ));
+        }
         if update.load_format.is_none() {
             update.load_format = self.inner.metadata.load_format.clone();
         }
@@ -286,29 +308,92 @@ impl CoreHandle {
     pub(crate) async fn begin_weight_update(
         &self,
         selector: String,
+        weight_version: Option<String>,
     ) -> Result<WeightUpdateOutcome, CoreError> {
         check_selector(&selector)?;
-        let outcomes: Vec<WeightUpdateOutcome> = self
-            .weight_update("begin-weight-update", false, &|| {
-                ControlRequest::BeginWeightUpdateReqInput(BeginWeightUpdateReqInput::new(
-                    Rid::new().to_string(),
-                    selector.clone(),
-                ))
-            })
-            .await?;
-        Ok(merge_update(&outcomes))
+        if weight_version.is_some() && self.inner.metadata.deployment_info.pp_size > 1 {
+            return Err(CoreError::InvalidArgument(
+                "Versioned weight updates are not supported with pipeline parallelism.".into(),
+            ));
+        }
+        if weight_version.is_some() && self.inner.metadata.deployment_info.dp_size > 1 {
+            return Err(CoreError::InvalidArgument(
+                "Versioned multi-shard updates require frontend version coordination.".into(),
+            ));
+        }
+        self.weight_session_control(Some(selector), weight_version)
+            .await
     }
 
-    /// Close the session opened by [`CoreHandle::begin_weight_update`].
+    /// Close only after every participating shard/stage passed preparation.
     pub(crate) async fn end_weight_update(&self) -> Result<WeightUpdateOutcome, CoreError> {
-        let outcomes: Vec<WeightUpdateOutcome> = self
-            .weight_update("end-weight-update", false, &|| {
-                ControlRequest::EndWeightUpdateReqInput(EndWeightUpdateReqInput::new(
-                    Rid::new().to_string(),
-                ))
-            })
-            .await?;
-        Ok(merge_update(&outcomes))
+        self.weight_session_control(None, None).await
+    }
+
+    async fn weight_session_control(
+        &self,
+        selector: Option<String>,
+        weight_version: Option<String>,
+    ) -> Result<WeightUpdateOutcome, CoreError> {
+        let handle = self.clone();
+        // A disconnected client must not drop the admission hold while another
+        // shard is prepared. The spawned operation owns the complete decision.
+        tokio::spawn(async move {
+            let _hold = handle.inner.frontend.hold_for_update().await;
+            let rid = Rid::new().to_string();
+            let what = if selector.is_some() {
+                "begin-weight-update"
+            } else {
+                "end-weight-update"
+            };
+            let build = |phase: &str| match &selector {
+                Some(selector) => {
+                    ControlRequest::BeginWeightUpdateReqInput(BeginWeightUpdateReqInput::new(
+                        rid.clone(),
+                        selector.clone(),
+                        weight_version.clone(),
+                        phase.into(),
+                    ))
+                }
+                None => ControlRequest::EndWeightUpdateReqInput(EndWeightUpdateReqInput::new(
+                    rid.clone(),
+                    phase.into(),
+                )),
+            };
+            let info = &handle.inner.metadata.deployment_info;
+            if info.dp_size <= 1 || (info.enable_dp_attention && !info.control_broadcast_local) {
+                return handle
+                    .control(&|| build("execute"))
+                    .await
+                    .decode::<WeightUpdateOutcome>(what)
+                    .map(|outcomes| merge_update(&outcomes));
+            }
+            let mut prepared = match handle
+                .control(&|| build("prepare"))
+                .await
+                .decode::<WeightUpdateOutcome>(what)
+            {
+                Ok(outcomes) => outcomes,
+                Err(error) => {
+                    let _ = handle.control(&|| build("cancel")).await;
+                    return Err(error);
+                }
+            };
+            let ready = prepared.iter().all(|outcome| outcome.success);
+            let decision = if ready { "commit" } else { "cancel" };
+            let completed = handle
+                .control(&|| build(decision))
+                .await
+                .decode::<WeightUpdateOutcome>(what)?;
+            if ready {
+                Ok(merge_update(&completed))
+            } else {
+                prepared.extend(completed.into_iter().filter(|outcome| !outcome.success));
+                Ok(merge_update(&prepared))
+            }
+        })
+        .await
+        .map_err(|error| CoreError::Internal(format!("weight session operation failed: {error}")))?
     }
 
     /// Run the platform's named weight-update handler; merged as Python's
@@ -781,92 +866,312 @@ mod tests {
     #[tokio::test]
     async fn update_weights_from_disk_fills_the_launch_load_format_and_merges_ranks() {
         use crate::api_server::core::fanout::testing::DummyTarget;
-        let (intake_tx, intake_rx) = flume::unbounded();
-        let (abort_tx, _abort_rx) = flume::unbounded();
-        let peer_reply = |success: bool| {
-            Bytes::from(
-                rmp_serde::to_vec_named(&serde_json::json!({
-                    "success": success, "message": "peer", "num_paused_requests": 2
-                }))
-                .unwrap(),
-            )
-        };
-        let handle = CoreHandle::new(
-            intake_tx,
-            abort_tx,
-            CoreConfig {
-                response_capacity: 8,
-                response_activity: Default::default(),
-                thread_panics: Default::default(),
-                startup_ready: true,
-                is_disaggregation: false,
-                multimodal: false,
-                metrics: None,
-                request_log: None,
-                generate_validator: None,
-                abort_hook: None,
-                mm_limits: Vec::new(),
-                metadata: CoreMetadata {
-                    load_format: Some("safetensors".into()),
-                    deployment_info: DeploymentInfo {
-                        dp_size: 2,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                peer_endpoints: vec![DummyTarget::replying(&[1], move |_| Ok(peer_reply(true)))],
-            },
-        );
-        let update = DiskWeightUpdate {
-            model_path: "/models/new".into(),
-            weight_version: Some("v2".into()),
-            flush_cache: true,
-            ..Default::default()
-        };
-        let (outcome, items) = tokio::join!(handle.update_weights_from_disk(update), async {
-            let request = accept_intake(intake_rx.recv_async().await.unwrap());
-            let items = wire_items(&request);
-            request
-                .sink
-                .try_send(ResponseItem::Control(Bytes::from(
+        for local in [false, true] {
+            let (intake_tx, intake_rx) = flume::unbounded();
+            let (abort_tx, abort_rx) = flume::unbounded();
+            let peer_reply = |success: bool| {
+                Bytes::from(
                     rmp_serde::to_vec_named(&serde_json::json!({
-                        "success": true, "message": "Succeeded to update model weights.",
-                        "num_paused_requests": 0
+                        "success": success, "message": "peer", "num_paused_requests": 2
                     }))
                     .unwrap(),
-                )))
-                .unwrap();
-            items
-        });
-        // [tag, rid, ipc, model_path, load_format, abort_all, weight_version,
-        //  is_async, torch_empty_cache, keep_pause, recapture, token_step,
-        //  flush_cache, manifest]
-        assert_eq!(items[0].as_str(), Some("UpdateWeightFromDiskReqInput"));
-        assert_eq!(items[3].as_str(), Some("/models/new"));
-        assert_eq!(items[4].as_str(), Some("safetensors"), "launch load_format");
-        assert_eq!(items[6].as_str(), Some("v2"));
-        assert_eq!(items[12].as_bool(), Some(true));
-        assert!(items[13].is_nil());
-        assert_eq!(
-            outcome.unwrap(),
-            DiskUpdateOutcome {
-                success: true,
-                message: "Succeeded to update model weights. | peer Weight version updated to v2."
-                    .into(),
-                num_paused_requests: vec![0, 2],
+                )
+            };
+            let handle = CoreHandle::new(
+                intake_tx,
+                abort_tx,
+                CoreConfig {
+                    response_capacity: 8,
+                    response_activity: Default::default(),
+                    thread_panics: Default::default(),
+                    startup_ready: true,
+                    is_disaggregation: false,
+                    multimodal: false,
+                    metrics: None,
+                    request_log: None,
+                    generate_validator: None,
+                    abort_hook: None,
+                    mm_limits: Vec::new(),
+                    metadata: CoreMetadata {
+                        load_format: Some("safetensors".into()),
+                        deployment_info: DeploymentInfo {
+                            dp_size: 2,
+                            control_broadcast_local: local,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    peer_endpoints: vec![DummyTarget::replying(&[1], move |_| {
+                        Ok(peer_reply(true))
+                    })],
+                },
+            );
+            let rejected = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                handle.update_weights_from_disk(DiskWeightUpdate {
+                    model_path: "/models/new".into(),
+                    weight_version: Some("v2".into()),
+                    abort_all_requests: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("a versioned multi-rank update must reject before scheduler dispatch")
+            .unwrap_err();
+            assert_eq!(rejected.kind(), CoreErrorKind::InvalidArgument);
+            assert!(intake_rx.try_recv().is_err(), "no scheduler load was sent");
+            assert!(
+                abort_rx.try_recv().is_err(),
+                "no active request was aborted"
+            );
+            assert!(!handle.inner.frontend.is_paused());
+            assert!(!handle.inner.frontend.is_stale());
+            if local {
+                let rejected = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    handle.update_weights_from_disk(DiskWeightUpdate {
+                        model_path: "/models/new".into(),
+                        recapture_cuda_graph: true,
+                        abort_all_requests: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .expect("local-DP recapture must reject before dispatch")
+                .unwrap_err();
+                assert_eq!(rejected.kind(), CoreErrorKind::InvalidArgument);
+                assert!(intake_rx.try_recv().is_err(), "no scheduler load was sent");
+                assert!(
+                    abort_rx.try_recv().is_err(),
+                    "no active request was aborted"
+                );
+                assert!(!handle.inner.frontend.is_paused());
+                assert!(!handle.inner.frontend.is_stale());
+            }
+            let update = DiskWeightUpdate {
+                model_path: "/models/new".into(),
+                flush_cache: true,
+                recapture_cuda_graph: !local,
+                ..Default::default()
+            };
+            let (outcome, items) = tokio::join!(handle.update_weights_from_disk(update), async {
+                let request = accept_intake(intake_rx.recv_async().await.unwrap());
+                let items = wire_items(&request);
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(Bytes::from(
+                        rmp_serde::to_vec_named(&serde_json::json!({
+                            "success": true, "message": "Succeeded to update model weights.",
+                            "num_paused_requests": 0
+                        }))
+                        .unwrap(),
+                    )))
+                    .unwrap();
+                items
+            });
+            // [tag, rid, ipc, model_path, load_format, abort_all, weight_version,
+            //  is_async, torch_empty_cache, keep_pause, recapture, token_step,
+            //  flush_cache, manifest]
+            assert_eq!(items[0].as_str(), Some("UpdateWeightFromDiskReqInput"));
+            assert_eq!(items[3].as_str(), Some("/models/new"));
+            assert_eq!(items[4].as_str(), Some("safetensors"), "launch load_format");
+            assert!(items[6].is_nil());
+            assert_eq!(items[12].as_bool(), Some(true));
+            assert_eq!(items[10].as_bool(), Some(!local));
+            assert!(items[13].is_nil());
+            assert_eq!(
+                outcome.unwrap(),
+                DiskUpdateOutcome {
+                    success: true,
+                    message: "Succeeded to update model weights. | peer".into(),
+                    num_paused_requests: vec![0, 2],
+                }
+            );
+            assert!(
+                !handle.inner.frontend.is_paused(),
+                "released after the update"
+            );
+            assert!(handle.inner.frontend.is_stale(), "the facts changed");
+
+            let error = handle
+                .update_weights_from_disk(DiskWeightUpdate::default())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
+        }
+    }
+
+    #[tokio::test]
+    async fn single_rank_disk_update_keeps_its_explicit_version() {
+        let harness = Harness::unbounded(8);
+        let (outcome, items) = tokio::join!(
+            harness.handle.update_weights_from_disk(DiskWeightUpdate {
+                model_path: "/models/new".into(),
+                weight_version: Some("v2".into()),
+                ..Default::default()
+            }),
+            async {
+                let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                let items = wire_items(&request);
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(status_reply(true, "ok")))
+                    .unwrap();
+                items
             }
         );
-        assert!(
-            !handle.inner.frontend.is_paused(),
-            "released after the update"
-        );
-        assert!(handle.inner.frontend.is_stale(), "the facts changed");
+        assert_eq!(items[6].as_str(), Some("v2"));
+        let outcome = outcome.unwrap();
+        assert!(outcome.success);
+        assert!(outcome.message.ends_with("Weight version updated to v2."));
+    }
 
-        let error = handle
-            .update_weights_from_disk(DiskWeightUpdate::default())
+    #[tokio::test]
+    async fn versioned_pipeline_calls_reject_before_abort_or_admission() {
+        for (pp_size, dp_size) in [(2, 1), (1, 2)] {
+            let mut harness = Harness::unbounded(8);
+            let metadata = &mut std::sync::Arc::get_mut(&mut harness.handle.inner)
+                .unwrap()
+                .metadata;
+            metadata.deployment_info.pp_size = pp_size;
+            metadata.deployment_info.dp_size = dp_size;
+            let disk = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                harness.handle.update_weights_from_disk(DiskWeightUpdate {
+                    model_path: "/new".into(),
+                    weight_version: Some("v2".into()),
+                    abort_all_requests: true,
+                    ..Default::default()
+                }),
+            )
             .await
+            .expect("capability rejection must precede scheduler dispatch")
             .unwrap_err();
-        assert_eq!(error.kind(), CoreErrorKind::InvalidArgument);
+            assert_eq!(disk.kind(), CoreErrorKind::InvalidArgument);
+            let begin = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                harness
+                    .handle
+                    .begin_weight_update("all".into(), Some("v2".into())),
+            )
+            .await
+            .expect("begin preflight must precede unpacking")
+            .unwrap_err();
+            assert_eq!(begin.kind(), CoreErrorKind::InvalidArgument);
+            assert!(harness.intake_rx.try_recv().is_err());
+            assert!(harness.abort_rx.try_recv().is_err());
+            assert!(!harness.handle.inner.frontend.is_paused());
+            assert!(!harness.handle.inner.frontend.is_stale());
+        }
+    }
+
+    #[tokio::test]
+    async fn shard_session_prepares_all_ranks_before_commit_or_cancel() {
+        use crate::api_server::core::fanout::{ControlTarget, RankId, RankReply};
+        use futures::future::BoxFuture;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::sync::Semaphore;
+
+        struct SessionPeer {
+            ready: bool,
+            calls: Arc<AtomicUsize>,
+            entered: Arc<Semaphore>,
+            release: Arc<Semaphore>,
+        }
+        impl ControlTarget for SessionPeer {
+            fn ranks(&self) -> &[RankId] {
+                &[1]
+            }
+            fn control<'a>(
+                &'a self,
+                build: &'a RequestBuilder<'a>,
+            ) -> BoxFuture<'a, Vec<RankReply>> {
+                Box::pin(async move {
+                    let _request = build();
+                    let phase = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if phase == 0 {
+                        self.entered.add_permits(1);
+                        self.release.acquire().await.unwrap().forget();
+                    }
+                    vec![RankReply {
+                        rank: 1,
+                        outcome: Ok(status_reply(
+                            phase != 0 || self.ready,
+                            if phase == 0 && !self.ready {
+                                "peer busy"
+                            } else {
+                                "Success"
+                            },
+                        )),
+                    }]
+                })
+            }
+        }
+
+        for attention_dp in [false, true] {
+            for begin in [false, true] {
+                for ready in [false, true] {
+                    let mut harness = Harness::unbounded(8);
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let entered = Arc::new(Semaphore::new(0));
+                    let release = Arc::new(Semaphore::new(0));
+                    let inner = Arc::get_mut(&mut harness.handle.inner).unwrap();
+                    inner.metadata.deployment_info.dp_size = 2;
+                    inner.metadata.deployment_info.control_broadcast_local = attention_dp;
+                    inner.metadata.deployment_info.enable_dp_attention = attention_dp;
+                    inner.peer_endpoints = vec![Arc::new(SessionPeer {
+                        ready,
+                        calls: calls.clone(),
+                        entered: entered.clone(),
+                        release: release.clone(),
+                    })];
+                    let handle = harness.handle.clone();
+                    let update = tokio::spawn(async move {
+                        if begin {
+                            handle.begin_weight_update("all".into(), None).await
+                        } else {
+                            handle.end_weight_update().await
+                        }
+                    });
+                    let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                    let items = wire_items(&request);
+                    let phase_index = if begin { 5 } else { 3 };
+                    assert_eq!(items[phase_index].as_str(), Some("prepare"));
+                    let rid = items[1].clone();
+                    request
+                        .sink
+                        .try_send(ResponseItem::Control(status_reply(true, "Success")))
+                        .unwrap();
+                    entered.acquire().await.unwrap().forget();
+                    assert!(
+                        harness.intake_rx.try_recv().is_err(),
+                        "no decision before the late shard's reply"
+                    );
+                    assert!(harness.handle.inner.frontend.is_paused());
+                    release.add_permits(1);
+                    let decision = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                    let items = wire_items(&decision);
+                    assert_eq!(
+                        items[phase_index].as_str(),
+                        Some(if ready { "commit" } else { "cancel" })
+                    );
+                    assert_eq!(items[1], rid, "decision identifies its preparation");
+                    assert!(harness.handle.inner.frontend.is_paused());
+                    decision
+                        .sink
+                        .try_send(ResponseItem::Control(status_reply(true, "Success")))
+                        .unwrap();
+                    let result = update.await.unwrap().unwrap();
+                    assert_eq!(result.success, ready);
+                    assert_eq!(calls.load(Ordering::SeqCst), 2);
+                    assert!(!harness.handle.inner.frontend.is_paused());
+                    assert!(harness.abort_rx.try_recv().is_err());
+                }
+            }
+        }
     }
 
     /// While an update runs, generates wait at admission and resume once
@@ -876,8 +1181,12 @@ mod tests {
         use crate::message::request::GenerateRequest;
         let harness = Harness::unbounded(8);
         let handle = harness.handle.clone();
-        let update =
-            tokio::spawn(async move { handle.begin_weight_update("all".into()).await.unwrap() });
+        let update = tokio::spawn(async move {
+            handle
+                .begin_weight_update("all".into(), None)
+                .await
+                .unwrap()
+        });
         let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
         assert_eq!(wire_items(&request)[3].as_str(), Some("all"));
         assert!(harness.handle.inner.frontend.is_paused());
@@ -1006,7 +1315,7 @@ mod tests {
         assert_eq!(
             harness
                 .handle
-                .begin_weight_update("sideways".into())
+                .begin_weight_update("sideways".into(), None)
                 .await
                 .unwrap_err()
                 .kind(),

@@ -110,6 +110,9 @@ class TestDPBalanceStats(CustomTestCase):
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
+        weight_receive=None,
+        peer_has_weight_receive=False,
+        peer_active=True,
         runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
     ):
@@ -137,6 +140,7 @@ class TestDPBalanceStats(CustomTestCase):
             peer[0] = peer[1] = peer_tokens  # num_tokens, num_tokens_for_logprob
             peer[9] = int(peer_health_check)
             peer[16] = peer_extension_word
+            peer[17] = int(peer_has_weight_receive)
             # attention_pairs; one-token rows unless the test says otherwise.
             peer[10] = (
                 peer_tokens if peer_attention_pairs is None else peer_attention_pairs
@@ -171,7 +175,9 @@ class TestDPBalanceStats(CustomTestCase):
                         device_group=_DEVICE_GROUP,
                         device="cpu",
                         cpu_group=_CPU_GROUP,
-                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                        active_ranks_cpu=torch.tensor(
+                            [1, int(peer_active)], dtype=torch.int64
+                        ),
                     ),
                 ),
             ),
@@ -203,6 +209,7 @@ class TestDPBalanceStats(CustomTestCase):
                 offload_tags=set(),
                 sync_wait_carry=sync_wait_carry,
                 extension_word=extension_word,
+                weight_receive=weight_receive,
             )
 
     def test_extension_word_carries_every_rank_word(self):
@@ -238,6 +245,30 @@ class TestDPBalanceStats(CustomTestCase):
         )
         self.assertEqual(info._get_local_tensor(device="cpu")[16].item(), 0)
         self.assertEqual(info._get_fallback_tensor(device="cpu")[16].item(), 0)
+
+    def test_rejected_broadcast_waits_for_every_shards_receive(self):
+        """An early receiver must not block the batch sync that its late peer
+        needs to finish before it can dequeue the trainer's round."""
+        for local, peer in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(local=local, peer=peer):
+                pending = dp_attn.DPWeightReceive(local)
+                self._prepare_dp2_batch(
+                    ForwardMode.DECODE,
+                    local_tokens=1,
+                    peer_tokens=1,
+                    weight_receive=pending,
+                    peer_has_weight_receive=peer,
+                )
+                self.assertEqual(pending.all_ready, local and peer)
+        pending = dp_attn.DPWeightReceive(True)
+        self._prepare_dp2_batch(
+            ForwardMode.DECODE,
+            local_tokens=1,
+            peer_tokens=0,
+            weight_receive=pending,
+            peer_active=False,
+        )
+        self.assertTrue(pending.all_ready, "inactive DP slots cannot receive or vote")
 
     def test_attached_to_batch_after_dp_gather(self):
         result = self._prepare_dp2_batch(
@@ -537,7 +568,13 @@ class TestDPStepCounter(CustomTestCase):
     on every rank, from that step's MLP-sync gather."""
 
     @staticmethod
-    def _adapter(last_step_id: int = 0, **callbacks):
+    def _adapter(
+        last_step_id: int = 0,
+        *,
+        pending_weight_receive=False,
+        on_weight_receive_ready=None,
+        **callbacks,
+    ):
         adapter = dp_attn.SchedulerDPAttnAdapter(
             model_runner=SimpleNamespace(
                 live_scale=None,
@@ -552,6 +589,8 @@ class TestDPStepCounter(CustomTestCase):
             model_config=None,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
+            get_pending_weight_receive=lambda: pending_weight_receive,
+            on_weight_receive_ready=on_weight_receive_ready,
             **callbacks,
         )
         adapter.step_counter.last = last_step_id
@@ -585,6 +624,8 @@ class TestDPStepCounter(CustomTestCase):
         world_gather: bool = False,
         peer_mode: ForwardMode = ForwardMode.DECODE,
         slot: int = 0,
+        peer_pending_weight_receive=False,
+        active=None,
     ):
         """One rank's gather against a peer row built from its own row."""
         tbo_preparer = Mock()
@@ -596,6 +637,7 @@ class TestDPStepCounter(CustomTestCase):
             peer[0] = peer[1] = peer_tokens
             peer[5] = peer_mode.value
             peer[13] = peer_last_step_id
+            peer[17] = int(peer_pending_weight_receive)
             return peer
 
         def fake_exchange(output, local, group, **_):
@@ -609,7 +651,9 @@ class TestDPStepCounter(CustomTestCase):
             device_group=object(),
             device="cpu",
             cpu_group=object(),
-            active_ranks_cpu=torch.tensor([1, int(peer_active)]),
+            active_ranks_cpu=torch.tensor(
+                [1, int(peer_active)] if active is None else active, dtype=torch.int64
+            ),
         )
         with (
             envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
@@ -653,6 +697,30 @@ class TestDPStepCounter(CustomTestCase):
             patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
         ):
             return adapter.prepare_mlp_sync_batch(batch)
+
+    def test_only_a_pending_active_receiver_consumes_the_global_ready_vote(self):
+        """Inactive slots vote ready but do not own a receive to drain."""
+        for pending, active, expected in (
+            ((False, True), (0, 1), []),
+            ((True, False), (1, 0), ["received"]),
+            ((True, False), (1, 1), []),
+            ((True, True), (1, 1), ["received"]),
+        ):
+            with self.subTest(pending=pending, active=active):
+                received = []
+                adapter = self._adapter(
+                    pending_weight_receive=pending[0],
+                    on_weight_receive_ready=lambda: received.append("received"),
+                )
+                self._gather(
+                    adapter,
+                    self._batch(ForwardMode.DECODE),
+                    peer_tokens=1,
+                    peer_last_step_id=0,
+                    peer_pending_weight_receive=pending[1],
+                    active=active,
+                )
+                self.assertEqual(received, expected)
 
     def test_ranks_whose_counts_differ_number_the_step_alike(self):
         # One rank is behind (a replacement process that rejoined its slot);
