@@ -2751,7 +2751,7 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.swa_interior_resume_points = Counter(
             name="sglang:swa_interior_resume_points_total",
             documentation="Interior SWA resume points published inside a "
-            "checkpointed span (SGLANG_SWA_RESUME_POINT_INTERVAL). Every TP "
+            "checkpointed span (SGLANG_SWA_L1_CHECKPOINT_INTERVAL). Every TP "
             "rank reports the same logical count; read one rank.",
             labelnames=labels.keys(),
         )
