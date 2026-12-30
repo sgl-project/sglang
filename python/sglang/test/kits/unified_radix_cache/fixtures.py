@@ -121,6 +121,7 @@ def build_fixture(
     ] = None,
     tree_core_backend: Optional[str] = None,
     kv_event_lora_names: Optional[KvEventLoraNames] = None,
+    enable_media_prefix: bool = False,
 ):
     """Create (tree, allocator, req_to_token_pool) from a CacheConfig.
 
@@ -133,6 +134,7 @@ def build_fixture(
         page_size=cfg.page_size,
         enable_int8_mamba_checkpoint=cfg.enable_int8_mamba_checkpoint,
         hybrid_cache_checkpoints_level=cfg.hybrid_cache_checkpoints_level,
+        hybrid_cache_checkpoint_policy=cfg.hybrid_cache_checkpoint_policy,
     )
     # The dummy HF config cannot supply mamba_cache_chunk_size, so preset
     # FLA_CHUNK_SIZE.
@@ -273,6 +275,7 @@ def build_fixture(
         dynamo_kv_event_format=dynamo_kv_event_format,
         kv_event_lora_names=kv_event_lora_names or KvEventLoraNames(),
         enable_session_radix_cache=enable_session_radix_cache,
+        enable_media_prefix=enable_media_prefix,
         eviction_policy=cfg.eviction_policy,
         is_eagle=cfg.is_eagle,
         component_registry_override=component_registry_override,
