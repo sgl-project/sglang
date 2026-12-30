@@ -3091,6 +3091,7 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 @pytest.mark.parametrize("mode", ["fused", "strided", "fp32", "mismatch"])
 def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
     """Preserve GQA and batch-specific tables, including the native fallback."""
+    from sglang.kernels.ops import diffusion
     from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
         HiDreamO1ImageArchConfig,
     )
@@ -3129,10 +3130,10 @@ def test_hidream_rope_dispatch_and_fallback(monkeypatch, mode):
         side_effect=(
             (lambda x, cos, sin: torch.zeros_like(x))
             if mode == "mismatch"
-            else hidream.fused_rope_rotate_half_bitexact
+            else diffusion.fused_rope_rotate_half_bitexact
         )
     )
-    monkeypatch.setattr(hidream, "fused_rope_rotate_half_bitexact", fused)
+    monkeypatch.setattr(diffusion, "fused_rope_rotate_half_bitexact", fused)
     mask = torch.zeros(1, 1, 17, 17, device="cuda", dtype=dtype)
     for x in (qkv, qkv * 2):
         original = x.clone()
