@@ -281,7 +281,6 @@ class PrefillAdder:
         self.log_host_hit_tokens = 0
         self.log_storage_hit_tokens = 0
         self.log_input_tokens = 0
-        self.log_state_miss_tokens = 0
         self.log_replay_tokens = 0
         self.reprocessed_log_input_tokens = 0
 
@@ -386,15 +385,23 @@ class PrefillAdder:
             <= self.remaining_mm_patches
         )
 
-    def _admit(self, req: Req) -> None:
-        # Count only the admitted chunk. Later chunks can be cancelled.
-        if req.full_kv_hit_length > req.prefix_len and not req.retracted_stain:
-            self.log_state_miss_tokens += _state_miss_tokens(
+    @property
+    def log_state_miss_tokens(self) -> int:
+        # A continuation can be resized without going through _admit. Take the
+        # overlap once per final runnable chunk when PrefillStats snapshots it.
+        total = 0
+        for req in self.can_run_list:
+            if req.full_kv_hit_length <= req.prefix_len or req.retracted_stain:
+                continue
+            total += _state_miss_tokens(
                 full_kv_hit_length=req.full_kv_hit_length,
                 matched_prefix_len=req.num_matched_prefix_tokens,
                 start=req.prefix_len,
                 end=req.extend_end,
             )
+        return total
+
+    def _admit(self, req: Req) -> None:
         if self.remaining_mm_patches is not None and req.multimodal_inputs is not None:
             self.remaining_mm_patches -= req.multimodal_inputs.vit_patch_tokens(
                 req.prefix_len, req.extend_end
