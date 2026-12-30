@@ -58,11 +58,19 @@ register_cpu_ci(est_time=5, suite="extra-test-cpu-intel")
 
 
 class _DummyTokenizer:
+    unk_token_id = 0
+
     def __init__(self, token_map):
         self._token_map = token_map
 
     def encode(self, text, add_special_tokens=False):
         return list(self._token_map.get(text, []))
+
+    def convert_tokens_to_ids(self, token):
+        ids = self._token_map.get(token)
+        if not ids or len(ids) != 1:
+            return self.unk_token_id
+        return ids[0]
 
 
 class _DummyGrammarBackend(BaseGrammarBackend):

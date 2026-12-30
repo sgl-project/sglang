@@ -139,6 +139,10 @@ class BaseReasoningFormatDetector:
         return self._in_reasoning
 
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
+        # Prefer a single native vocabulary id; encode() splits special tokens.
+        native_id = tokenizer.convert_tokens_to_ids(self.think_end_token)
+        if native_id is not None and native_id != tokenizer.unk_token_id:
+            return [native_id]
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
 
     def get_think_end_lookahead_id(
