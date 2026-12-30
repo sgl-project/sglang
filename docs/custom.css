@@ -8443,11 +8443,6 @@ details.accordion[open] > summary:focus-visible {
   color: var(--sg-muted);
 }
 
-.sgd-quality-scope-badge--exact {
-  background: var(--sg-ok-bg);
-  color: var(--sg-ok-ink);
-}
-
 .sgd-quality-sample-metrics {
   font-size: var(--sg-text-sm);
   font-weight: 500;
