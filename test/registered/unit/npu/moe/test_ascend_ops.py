@@ -1046,7 +1046,7 @@ class TestMegaMoEShared(CustomTestCase):
                 get_forward().scoped(
                     npu_mega_moe_shared_args={"shared_l1_weights": [3.0]}
                 ),
-                patch.object(mega, "_resolve_num_token_non_padded", return_value=count),
+                patch.object(mega, "get_num_token_non_padded", return_value=count),
                 patch.object(mega, "_mega_moe_ops", return_value=(provider, None)),
                 patch.object(mega, "_get_symm_buffer", return_value=object()),
                 patch(
