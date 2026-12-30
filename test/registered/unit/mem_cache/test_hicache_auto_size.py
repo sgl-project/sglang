@@ -1,4 +1,5 @@
 import unittest
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -377,17 +378,71 @@ class TestHiCacheAutoSize(CustomTestCase):
             kv_bytes + mamba_bytes,
         )
 
-    def _make_decode_tp_worker(self):
-        pool = MHATokenToKVPool(
-            size=128,
-            page_size=2,
+    @staticmethod
+    def _mha_pool(size=128, page_size=2, head_num=2, head_dim=4, layer_num=2, **kwargs):
+        return MHATokenToKVPool(
+            size=size,
+            page_size=page_size,
             dtype=torch.float16,
-            head_num=2,
-            head_dim=4,
-            layer_num=2,
+            head_num=head_num,
+            head_dim=head_dim,
+            layer_num=layer_num,
             device="cpu",
             enable_memory_saver=False,
+            **kwargs,
         )
+
+    @staticmethod
+    @contextmanager
+    def _decode_env(
+        host_bytes=None,
+        *,
+        host_error=None,
+        is_ssm=False,
+        all_reduce=None,
+        per_token_scales=None,
+        **server_overrides,
+    ):
+        overrides = {"disaggregation_mode": "decode", **server_overrides}
+        with ExitStack() as stack:
+            stack.enter_context(get_context().override_server_args(**overrides))
+            stack.enter_context(
+                patch.object(tree_cache_builder, "is_hip", return_value=False)
+            )
+            stack.enter_context(
+                patch.object(tree_cache_builder, "uses_ssm_state", return_value=is_ssm)
+            )
+            if per_token_scales is not None:
+                stack.enter_context(
+                    patch.object(
+                        tree_cache_builder,
+                        "has_per_token_kv_scales",
+                        return_value=per_token_scales,
+                    )
+                )
+            stack.enter_context(patch.object(base, "ranks_per_host", return_value=1))
+            if host_error is not None:
+                stack.enter_context(
+                    patch.object(
+                        base, "available_host_memory_bytes", side_effect=host_error
+                    )
+                )
+            elif host_bytes is not None:
+                stack.enter_context(
+                    patch.object(
+                        base, "available_host_memory_bytes", return_value=host_bytes
+                    )
+                )
+            if all_reduce is not None:
+                stack.enter_context(
+                    patch.object(
+                        sizing, "all_reduce_launch_ranks", side_effect=all_reduce
+                    )
+                )
+            yield
+
+    def _make_decode_tp_worker(self, pool=None):
+        pool = pool if pool is not None else self._mha_pool()
         req_pool = SimpleNamespace(
             max_context_len=64, row_width=65, holds_state_slots=False
         )
@@ -408,70 +463,50 @@ class TestHiCacheAutoSize(CustomTestCase):
         )
 
     def test_decode_retraction_auto_host_pool_falls_back_when_host_budget_empty(self):
-        """Auto-selected decode host_pool falls back to ``none`` (abort on
-        retraction) when host memory headroom is empty, below a single page, or
-        unreadable, while explicit host_pool / HiCache / explicit sizing keep
-        their requested config."""
+        """Auto-selected decode host_pool falls back to ``none`` when host
+        headroom is empty, sub-page, or unreadable; explicit configs keep theirs."""
         tp_worker = self._make_decode_tp_worker()
         small_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES - 1024
         tiny_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 16
         enough_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 1024**3
 
-        # 1. Empty or sub-page host budget -> falls back to ``none`` with warning.
         for host_bytes in (small_host, tiny_host):
             with (
                 self.subTest(host_bytes=host_bytes),
-                get_context().override_server_args(disaggregation_mode="decode"),
-                patch.object(tree_cache_builder, "is_hip", return_value=False),
-                patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-                patch.object(base, "ranks_per_host", return_value=1),
-                patch.object(
-                    base, "available_host_memory_bytes", return_value=host_bytes
-                ),
+                self._decode_env(host_bytes),
                 self.assertLogs(tree_cache_builder.logger, level="WARNING") as logs,
             ):
-                backend = tree_cache_builder.resolve_decode_retraction_backend(
-                    tp_worker=tp_worker
+                self.assertEqual(
+                    tree_cache_builder.resolve_decode_retraction_backend(
+                        tp_worker=tp_worker
+                    ),
+                    "none",
                 )
-                self.assertEqual(backend, "none")
                 self.assertEqual(
                     get_disagg().disaggregation_decode_retraction_backup, "none"
                 )
             self.assertTrue(any("none" in m and "reserve" in m for m in logs.output))
 
-        # 2. Sufficient host budget -> stays host_pool.
-        with (
-            get_context().override_server_args(disaggregation_mode="decode"),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(base, "available_host_memory_bytes", return_value=enough_host),
-        ):
-            backend = tree_cache_builder.resolve_decode_retraction_backend(
-                tp_worker=tp_worker
+        with self._decode_env(enough_host):
+            self.assertEqual(
+                tree_cache_builder.resolve_decode_retraction_backend(
+                    tp_worker=tp_worker
+                ),
+                "host_pool",
             )
-            self.assertEqual(backend, "host_pool")
 
-        # 3. Unreadable cgroup (RuntimeError) -> falls back to ``none`` with cgroup warning.
         with (
-            get_context().override_server_args(disaggregation_mode="decode"),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(
-                base,
-                "available_host_memory_bytes",
-                side_effect=RuntimeError("cgroup unreadable"),
-            ),
+            self._decode_env(host_error=RuntimeError("cgroup unreadable")),
             self.assertLogs(tree_cache_builder.logger, level="WARNING") as logs,
         ):
-            backend = tree_cache_builder.resolve_decode_retraction_backend(
-                tp_worker=tp_worker
+            self.assertEqual(
+                tree_cache_builder.resolve_decode_retraction_backend(
+                    tp_worker=tp_worker
+                ),
+                "none",
             )
-            self.assertEqual(backend, "none")
         self.assertTrue(any("cgroup" in m and "none" in m for m in logs.output))
 
-        # 4. Explicit host_pool, explicit HiCache, or explicit hicache sizing do not fall back.
         explicit_size = ServerArgs(
             model_path="dummy", disaggregation_mode="decode", hicache_size=1
         )
@@ -480,133 +515,74 @@ class TestHiCacheAutoSize(CustomTestCase):
             resolution_result(explicit_size, "hicache_host_memory_fraction", 0.8)
         )
         for overrides in (
-            dict(
-                disaggregation_mode="decode",
-                disaggregation_decode_retraction_backup="host_pool",
-            ),
-            dict(
-                disaggregation_mode="decode",
-                enable_hierarchical_cache=True,
-            ),
-            dict(
-                disaggregation_mode="decode",
-                hicache_size=1,
-                hicache_host_memory_fraction=None,
-            ),
+            dict(disaggregation_decode_retraction_backup="host_pool"),
+            dict(enable_hierarchical_cache=True),
+            dict(hicache_size=1, hicache_host_memory_fraction=None),
         ):
             with (
                 self.subTest(overrides=overrides),
-                get_context().override_server_args(**overrides),
-                patch.object(tree_cache_builder, "is_hip", return_value=False),
-                patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-                patch.object(base, "ranks_per_host", return_value=1),
-                patch.object(
-                    base, "available_host_memory_bytes", return_value=small_host
-                ),
+                self._decode_env(small_host, **overrides),
             ):
-                backend = tree_cache_builder.resolve_decode_retraction_backend(
-                    tp_worker=tp_worker
+                self.assertEqual(
+                    tree_cache_builder.resolve_decode_retraction_backend(
+                        tp_worker=tp_worker
+                    ),
+                    "host_pool",
                 )
-                self.assertEqual(backend, "host_pool")
 
     def test_decode_retraction_mixed_pp_stages_enter_collective_together(self):
-        """A stage whose local pool does not support host_pool must still enter
-        the launch-rank collective so mixed PP stages cannot deadlock or diverge."""
-        full_worker = self._make_decode_tp_worker()
-        ssm_worker = self._make_decode_tp_worker()
+        """An unsupported PP stage must still enter the launch-rank collective."""
         enough_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 1024**3
-
         calls = []
 
         def fake_all_reduce(values, *, op):
             calls.append(list(values))
-            # Simulate MIN across a stage with supports_host_pool=False and one with True.
             return [0, values[1], values[2]]
 
-        for is_ssm, worker in ((True, ssm_worker), (False, full_worker)):
-            with (
-                get_context().override_server_args(disaggregation_mode="decode"),
-                patch.object(tree_cache_builder, "is_hip", return_value=False),
-                patch.object(tree_cache_builder, "uses_ssm_state", return_value=is_ssm),
-                patch.object(base, "ranks_per_host", return_value=1),
-                patch.object(
-                    base, "available_host_memory_bytes", return_value=enough_host
-                ),
-                patch.object(
-                    sizing, "all_reduce_launch_ranks", side_effect=fake_all_reduce
-                ),
+        for is_ssm in (True, False):
+            with self._decode_env(
+                enough_host, is_ssm=is_ssm, all_reduce=fake_all_reduce
             ):
-                backend = tree_cache_builder.resolve_decode_retraction_backend(
-                    tp_worker=worker
+                self.assertEqual(
+                    tree_cache_builder.resolve_decode_retraction_backend(
+                        tp_worker=self._make_decode_tp_worker()
+                    ),
+                    "cpu_tensor",
                 )
-                self.assertEqual(backend, "cpu_tensor")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][0], 0)
-        self.assertEqual(calls[1][0], 1)
+        self.assertEqual([c[0] for c in calls], [0, 1])
 
     def test_decode_retraction_mixed_pp_low_budget_prefers_none_over_cpu_tensor(self):
-        """When any launch rank lacks host budget (or cannot read cgroup),
-        mixed PP stages must all choose ``none`` rather than unbounded
-        ``cpu_tensor``."""
-        full_worker = self._make_decode_tp_worker()
-        ssm_worker = self._make_decode_tp_worker()
+        """Low-budget mixed PP stages all choose ``none``, not unbounded ``cpu_tensor``."""
         small_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES - 1024
 
         def fake_all_reduce(values, *, op):
-            # Both mixed support (0) and insufficient cpu budget (0).
             return [0, 0, values[2]]
 
-        for is_ssm, worker in ((True, ssm_worker), (False, full_worker)):
+        for is_ssm in (True, False):
             with (
                 self.subTest(is_ssm=is_ssm),
-                get_context().override_server_args(disaggregation_mode="decode"),
-                patch.object(tree_cache_builder, "is_hip", return_value=False),
-                patch.object(tree_cache_builder, "uses_ssm_state", return_value=is_ssm),
-                patch.object(base, "ranks_per_host", return_value=1),
-                patch.object(
-                    base, "available_host_memory_bytes", return_value=small_host
-                ),
-                patch.object(
-                    sizing, "all_reduce_launch_ranks", side_effect=fake_all_reduce
-                ),
+                self._decode_env(small_host, is_ssm=is_ssm, all_reduce=fake_all_reduce),
                 self.assertLogs(tree_cache_builder.logger, level="WARNING"),
             ):
-                backend = tree_cache_builder.resolve_decode_retraction_backend(
-                    tp_worker=worker
+                self.assertEqual(
+                    tree_cache_builder.resolve_decode_retraction_backend(
+                        tp_worker=self._make_decode_tp_worker()
+                    ),
+                    "none",
                 )
-                self.assertEqual(backend, "none")
 
     def test_decode_retraction_projected_page_padding_matches_real_host_pool_build(
         self,
     ):
-        """Projected sizing accounts for each host pool's page alignment and
-        +1 padding page, rejecting budgets that would fail ``MHATokenToKVPoolHost``
-        construction and succeeding once the projected check passes."""
-        # 1. Plain MHA: size=128, page_size=2, 64 B/tok (128 B/page).
-        # raw_budget=350 -> 0.8 fraction = 280 B -> ratio gives 4 tokens ->
-        # (4 // 2 + 1) * 2 = 6 tokens = 384 B > 280 B -> must fall back to none.
+        """Projected sizing accounts for page alignment and +1 padding page."""
         mha_worker = self._make_decode_tp_worker()
         mha_pool = mha_worker.get_memory_pool()[1].get_kvcache()
-        tight_mha_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 350
-        passing_mha_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 500
+        reserve = base.HICACHE_HOST_MEMORY_RESERVE_BYTES
 
-        # raw_budget=480 -> 0.8 fraction = 384 B (exact 3-page MHA allocation);
-        # raw_budget=478 -> 0.8 fraction = 382 B (< 384 B -> must fall back).
-        exact_mha_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 480
-        one_short_mha_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 478
-
-        for host_bytes in (tight_mha_host, one_short_mha_host):
+        for raw in (350, 478):
             with (
-                self.subTest(host_bytes=host_bytes),
-                get_context().override_server_args(
-                    disaggregation_mode="decode", page_size=2
-                ),
-                patch.object(tree_cache_builder, "is_hip", return_value=False),
-                patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-                patch.object(base, "ranks_per_host", return_value=1),
-                patch.object(
-                    base, "available_host_memory_bytes", return_value=host_bytes
-                ),
+                self.subTest(raw=raw),
+                self._decode_env(reserve + raw, page_size=2),
                 self.assertLogs(tree_cache_builder.logger, level="WARNING"),
             ):
                 self.assertEqual(
@@ -624,18 +600,10 @@ class TestHiCacheAutoSize(CustomTestCase):
             ),
             page_size=2,
         )
-        for host_bytes in (exact_mha_host, passing_mha_host):
+        for raw in (480, 500):
             with (
-                self.subTest(passing_host_bytes=host_bytes),
-                get_context().override_server_args(
-                    disaggregation_mode="decode", page_size=2
-                ),
-                patch.object(tree_cache_builder, "is_hip", return_value=False),
-                patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-                patch.object(base, "ranks_per_host", return_value=1),
-                patch.object(
-                    base, "available_host_memory_bytes", return_value=host_bytes
-                ),
+                self.subTest(passing_raw=raw),
+                self._decode_env(reserve + raw, page_size=2),
             ):
                 self.assertEqual(
                     tree_cache_builder.resolve_decode_retraction_backend(
@@ -671,28 +639,8 @@ class TestHiCacheAutoSize(CustomTestCase):
                     )
                     self.assertGreaterEqual(host.page_num, 2)
 
-        # 2. Hybrid SWA: separate FULL and SWA sub-pools each allocate a +1
-        # padding page against their own capacity.
-        full_pool = MHATokenToKVPool(
-            size=64,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=2,
-            head_dim=4,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        swa_pool = MHATokenToKVPool(
-            size=32,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=2,
-            head_dim=4,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
+        full_pool = self._mha_pool(size=64, layer_num=1)
+        swa_pool = self._mha_pool(size=32, layer_num=1)
         hybrid_pool = _windowed(
             SimpleNamespace(
                 size=64,
@@ -726,23 +674,8 @@ class TestHiCacheAutoSize(CustomTestCase):
                 model_config=SimpleNamespace(hf_config=SimpleNamespace())
             ),
         )
-        # raw_budget=230 -> 0.8 fraction = 184 B -> FULL alone needs 192 B.
-        tight_swa_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 230
-        passing_swa_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 1000
-
         with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=2
-            ),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-            patch.object(
-                tree_cache_builder, "has_per_token_kv_scales", return_value=False
-            ),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(
-                base, "available_host_memory_bytes", return_value=tight_swa_host
-            ),
+            self._decode_env(reserve + 230, page_size=2, per_token_scales=False),
             self.assertLogs(tree_cache_builder.logger, level="WARNING"),
         ):
             self.assertEqual(
@@ -760,20 +693,7 @@ class TestHiCacheAutoSize(CustomTestCase):
             ),
             page_size=2,
         )
-        with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=2
-            ),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-            patch.object(
-                tree_cache_builder, "has_per_token_kv_scales", return_value=False
-            ),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(
-                base, "available_host_memory_bytes", return_value=passing_swa_host
-            ),
-        ):
+        with self._decode_env(reserve + 1000, page_size=2, per_token_scales=False):
             self.assertEqual(
                 tree_cache_builder.resolve_decode_retraction_backend(
                     tp_worker=hybrid_worker
@@ -810,12 +730,9 @@ class TestHiCacheAutoSize(CustomTestCase):
                     self.assertGreaterEqual(host.page_num, 2)
 
     def test_auto_size_hicache_second_sample_drop_or_error_degrades_to_none(self):
-        """If host memory drops or cgroup becomes unreadable between initial
-        backend resolution and pool build, ``auto_size_hicache`` degrades
-        auto-selected decode retraction to ``none`` instead of failing startup,
-        while explicit HiCache still raises."""
-        tp_worker = self._make_decode_tp_worker()
-        pool = tp_worker.get_memory_pool()[1].get_kvcache()
+        """Second-sample budget drop or cgroup error degrades auto-selected
+        decode retraction to ``none`` while explicit HiCache still raises."""
+        pool = self._make_decode_tp_worker().get_memory_pool()[1].get_kvcache()
         params = CacheInitParams(
             disable=False,
             req_to_token_pool=SimpleNamespace(holds_state_slots=False),
@@ -827,17 +744,14 @@ class TestHiCacheAutoSize(CustomTestCase):
         small_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES - 1024
         tight_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 350
 
-        # 1. Exhausted or tight second sample degrades to none when fallback allowed.
-        for host_bytes in (small_host, tight_host):
+        for host_bytes, err, needle in (
+            (small_host, None, "none"),
+            (tight_host, None, "none"),
+            (None, RuntimeError("cgroup disappeared"), "cgroup"),
+        ):
             with (
-                self.subTest(host_bytes=host_bytes),
-                get_context().override_server_args(
-                    disaggregation_mode="decode", page_size=2
-                ),
-                patch.object(base, "ranks_per_host", return_value=1),
-                patch.object(
-                    base, "available_host_memory_bytes", return_value=host_bytes
-                ),
+                self.subTest(host_bytes=host_bytes, err=err),
+                self._decode_env(host_bytes, host_error=err, page_size=2),
                 self.assertLogs(sizing.logger, level="WARNING") as logs,
             ):
                 get_context().override(
@@ -851,67 +765,30 @@ class TestHiCacheAutoSize(CustomTestCase):
                     self.assertEqual(
                         get_disagg().disaggregation_decode_retraction_backup, "none"
                     )
-            self.assertTrue(any("none" in m for m in logs.output))
+            self.assertTrue(any(needle in m and "none" in m for m in logs.output))
 
-        # 2. Unreadable cgroup on second sample degrades to none when fallback allowed.
-        with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=2
+        for host_bytes, err, exc_cls, pat in (
+            (small_host, None, ValueError, "No host memory is left"),
+            (
+                None,
+                RuntimeError("cgroup disappeared"),
+                RuntimeError,
+                "cgroup disappeared",
             ),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(
-                base,
-                "available_host_memory_bytes",
-                side_effect=RuntimeError("cgroup disappeared"),
-            ),
-            self.assertLogs(sizing.logger, level="WARNING") as logs,
         ):
-            get_context().override(
-                "tree_cache_builder.decode_retraction",
-                disaggregation_decode_retraction_backup="host_pool",
-                hicache_ratio=0.5,
-            )
-            with sizing.auto_size_hicache(
-                params, None, enabled=True, allow_retraction_fallback=True
+            with (
+                self._decode_env(
+                    host_bytes, host_error=err, enable_hierarchical_cache=True
+                ),
+                self.assertRaisesRegex(exc_cls, pat),
             ):
-                self.assertEqual(
-                    get_disagg().disaggregation_decode_retraction_backup, "none"
-                )
-        self.assertTrue(any("cgroup" in m and "none" in m for m in logs.output))
-
-        # 3. Without allow_retraction_fallback (explicit HiCache), errors still raise.
-        with (
-            get_context().override_server_args(enable_hierarchical_cache=True),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(base, "available_host_memory_bytes", return_value=small_host),
-            self.assertRaisesRegex(ValueError, "No host memory is left"),
-        ):
-            with sizing.auto_size_hicache(
-                params, None, enabled=True, allow_retraction_fallback=False
-            ):
-                pass
-
-        with (
-            get_context().override_server_args(enable_hierarchical_cache=True),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(
-                base,
-                "available_host_memory_bytes",
-                side_effect=RuntimeError("cgroup disappeared"),
-            ),
-            self.assertRaisesRegex(RuntimeError, "cgroup disappeared"),
-        ):
-            with sizing.auto_size_hicache(
-                params, None, enabled=True, allow_retraction_fallback=False
-            ):
-                pass
+                with sizing.auto_size_hicache(
+                    params, None, enabled=True, allow_retraction_fallback=False
+                ):
+                    pass
 
     def test_decode_retraction_unsupported_stage_tiny_positive_budget_picks_none(self):
-        """An unsupported mixed-PP stage with only a few positive bytes left
-        (too small for even one retracted request in cpu_tensor) must vote
-        has_budget=0 so all ranks degrade to ``none`` instead of ``cpu_tensor``."""
-        ssm_worker = self._make_decode_tp_worker()
-        tiny_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 16
+        """An unsupported stage with tiny positive budget votes cpu_fit=0."""
         observed_votes = []
 
         def record_all_reduce(values, *, op):
@@ -919,53 +796,26 @@ class TestHiCacheAutoSize(CustomTestCase):
             return list(values)
 
         with (
-            get_context().override_server_args(disaggregation_mode="decode"),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=True),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(base, "available_host_memory_bytes", return_value=tiny_host),
-            patch.object(
-                sizing, "all_reduce_launch_ranks", side_effect=record_all_reduce
+            self._decode_env(
+                base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 16,
+                is_ssm=True,
+                all_reduce=record_all_reduce,
             ),
             self.assertLogs(tree_cache_builder.logger, level="WARNING"),
         ):
-            backend = tree_cache_builder.resolve_decode_retraction_backend(
-                tp_worker=ssm_worker
+            self.assertEqual(
+                tree_cache_builder.resolve_decode_retraction_backend(
+                    tp_worker=self._make_decode_tp_worker()
+                ),
+                "none",
             )
-            self.assertEqual(backend, "none")
         self.assertEqual(observed_votes, [[0, 0, 1]])
 
     def test_asymmetric_mha_required_hugepages_checks_both_kv_mappings(self):
-        """Asymmetric MHA maps K and V separately; under 2 MiB required
-        hugepages with 4 MiB raw hugetlb (0.8 fraction -> 2 MiB bookable),
-        preflight must reject the 4 MiB two-mapping requirement and degrade
-        cleanly to ``none``."""
-        asym_pool = MHATokenToKVPool(
-            size=128,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=2,
-            head_dim=4,
-            v_head_dim=8,
-            layer_num=2,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        req_pool = SimpleNamespace(
-            max_context_len=64, row_width=65, holds_state_slots=False
-        )
-        allocator = Mock(
-            get_kvcache=Mock(return_value=asym_pool),
-            cpu_retraction_draft_pools=(),
-            cpu_retraction_draft_owns_state=(),
-        )
-        worker = SimpleNamespace(
-            is_hybrid_swa=False,
-            get_memory_pool=lambda: (req_pool, allocator, None),
-            model_runner=SimpleNamespace(
-                model_config=SimpleNamespace(hf_config=SimpleNamespace())
-            ),
-        )
+        """Asymmetric MHA maps K and V separately under required hugepages."""
+        asym_pool = self._mha_pool(v_head_dim=8)
+        worker = self._make_decode_tp_worker(asym_pool)
+        req_pool, allocator, _ = worker.get_memory_pool()
         params = CacheInitParams(
             disable=False,
             req_to_token_pool=req_pool,
@@ -976,87 +826,54 @@ class TestHiCacheAutoSize(CustomTestCase):
         page_mode = (huge_2m, base.HUGEPAGE_MODE_REQUIRED)
 
         with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=2
-            ),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
+            self._decode_env(page_size=2),
             patch.object(base, "_hugetlb_page_size_and_mode", return_value=page_mode),
             patch.object(
                 sizing,
                 "host_memory_budget_plain_hugetlb",
                 return_value=(0, 2 * huge_2m),
             ),
-            self.assertLogs(tree_cache_builder.logger, level="WARNING"),
         ):
-            self.assertEqual(
-                tree_cache_builder.resolve_decode_retraction_backend(tp_worker=worker),
-                "none",
-            )
-
-        with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=2
-            ),
-            patch.object(base, "_hugetlb_page_size_and_mode", return_value=page_mode),
-            patch.object(
-                sizing,
-                "host_memory_budget_plain_hugetlb",
-                return_value=(0, 2 * huge_2m),
-            ),
-            self.assertLogs(sizing.logger, level="WARNING"),
-        ):
+            with self.assertLogs(tree_cache_builder.logger, level="WARNING"):
+                self.assertEqual(
+                    tree_cache_builder.resolve_decode_retraction_backend(
+                        tp_worker=worker
+                    ),
+                    "none",
+                )
             get_context().override(
                 "tree_cache_builder.decode_retraction",
                 disaggregation_decode_retraction_backup="host_pool",
                 hicache_ratio=0.5,
             )
-            with sizing.auto_size_hicache(
-                params, None, enabled=True, allow_retraction_fallback=True
+            with (
+                self.assertLogs(sizing.logger, level="WARNING"),
+                sizing.auto_size_hicache(
+                    params, None, enabled=True, allow_retraction_fallback=True
+                ),
             ):
                 self.assertEqual(
                     get_disagg().disaggregation_decode_retraction_backup, "none"
                 )
 
     def test_rebootstrap_pool_skips_cpu_snapshot_sizing_without_get_kv_size_bytes(self):
-        """Pools whose retraction path uses rebootstrap (e.g. DeepSeek-V4) do
-        not copy KV to cpu_tensor and may not implement get_kv_size_bytes()."""
+        """Rebootstrap-only pools (e.g. DeepSeek-V4) return 0 without get_kv_size_bytes()."""
 
         class _RebootstrapOnlyPool:
             device = torch.device("cpu")
             layer_router = SimpleNamespace(sub_pool=lambda kind: None)
 
         pool = _RebootstrapOnlyPool()
-        req_pool = SimpleNamespace(
-            max_context_len=64, row_width=65, holds_state_slots=False
-        )
-        allocator = Mock(
-            get_kvcache=Mock(return_value=pool),
-            state=None,
-            cpu_retraction_draft_pools=(),
-            cpu_retraction_draft_owns_state=(),
-        )
-        worker = SimpleNamespace(
-            is_hybrid_swa=False,
-            get_memory_pool=lambda: (req_pool, allocator, None),
-            model_runner=SimpleNamespace(
-                model_config=SimpleNamespace(hf_config=SimpleNamespace())
-            ),
-        )
+        worker = self._make_decode_tp_worker(pool)
+        req_pool, allocator, _ = worker.get_memory_pool()
+        allocator.state = None
         small_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES - 1024
         with (
-            get_context().override_server_args(disaggregation_mode="decode"),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-            patch.object(
-                tree_cache_builder, "has_per_token_kv_scales", return_value=False
-            ),
+            self._decode_env(small_host, per_token_scales=False),
             patch(
                 "sglang.srt.mem_cache.common.retraction_needs_rebootstrap",
                 return_value=True,
             ),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(base, "available_host_memory_bytes", return_value=small_host),
         ):
             self.assertEqual(
                 sizing.min_cpu_retraction_bytes(req_pool, allocator, pool), 0
@@ -1067,69 +884,38 @@ class TestHiCacheAutoSize(CustomTestCase):
             )
 
     def test_decode_retraction_mixed_pp_reverse_low_budget_picks_none(self):
-        """When a host_pool-capable stage fits a small host_pool (384 B) but
-        lacks plain RAM for a full cpu_tensor snapshot (4160 B), mixed PP with
-        an unsupported stage must degrade to ``none`` instead of ``cpu_tensor``."""
-        full_worker = self._make_decode_tp_worker()
-        # raw_budget=480 -> 0.8 fraction = 384 B: fits 3-page host_pool, < 4160 B cpu_tensor.
-        host_384 = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 480
+        """Supported stage fitting host_pool but not cpu_tensor degrades mixed PP to ``none``."""
         observed_votes = []
 
         def fake_all_reduce(values, *, op):
             observed_votes.append(list(values))
-            # Peer stage: unsupported (0), cpu_tensor ok (1), readable (1).
-            peer = [0, 1, 1]
-            return [min(a, b) for a, b in zip(values, peer, strict=True)]
+            return [min(a, b) for a, b in zip(values, [0, 1, 1], strict=True)]
 
         with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=2
-            ),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(base, "available_host_memory_bytes", return_value=host_384),
-            patch.object(
-                sizing, "all_reduce_launch_ranks", side_effect=fake_all_reduce
+            self._decode_env(
+                base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 480,
+                page_size=2,
+                all_reduce=fake_all_reduce,
             ),
             self.assertLogs(tree_cache_builder.logger, level="WARNING"),
         ):
-            backend = tree_cache_builder.resolve_decode_retraction_backend(
-                tp_worker=full_worker
+            self.assertEqual(
+                tree_cache_builder.resolve_decode_retraction_backend(
+                    tp_worker=self._make_decode_tp_worker()
+                ),
+                "none",
             )
-            self.assertEqual(backend, "none")
-        # Full stage voted supports=1, cpu_fit=0, readable=1.
         self.assertEqual(observed_votes, [[1, 0, 1]])
 
     def test_recheck_auto_cpu_retraction_budget_includes_registered_draft_pools(self):
-        """When separate draft KV pools registered after initial resolution push
-        cpu_tensor snapshot requirements past plain-RAM headroom, rechecking
-        degrades uniformly to ``none``."""
+        """Draft KV pools registered after resolution push cpu_tensor past headroom -> ``none``."""
         worker = self._make_decode_tp_worker()
         req_pool, allocator, _ = worker.get_memory_pool()
         target_pool = allocator.get_kvcache()
-        draft_pool = MHATokenToKVPool(
-            size=128,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=2,
-            head_dim=4,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
-        # Target alone needs 4160 B; budget=4400 B (raw=5500 B) fits target only,
-        # while target + draft needs 6240 B > 4400 B.
-        host_4400 = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 5500
+        draft_pool = self._mha_pool(layer_num=1)
 
-        with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=2
-            ),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=True),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(base, "available_host_memory_bytes", return_value=host_4400),
+        with self._decode_env(
+            base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 5500, is_ssm=True, page_size=2
         ):
             self.assertEqual(
                 tree_cache_builder.resolve_decode_retraction_backend(tp_worker=worker),
@@ -1138,10 +924,12 @@ class TestHiCacheAutoSize(CustomTestCase):
             allocator.cpu_retraction_draft_pools = (draft_pool,)
             allocator.cpu_retraction_draft_owns_state = (False,)
             with self.assertLogs(sizing.logger, level="WARNING"):
-                backend = sizing.recheck_auto_cpu_retraction_budget(
-                    req_pool, allocator, target_pool
+                self.assertEqual(
+                    sizing.recheck_auto_cpu_retraction_budget(
+                        req_pool, allocator, target_pool
+                    ),
+                    "none",
                 )
-            self.assertEqual(backend, "none")
             self.assertEqual(
                 get_disagg().disaggregation_decode_retraction_backup, "none"
             )
@@ -1362,18 +1150,10 @@ class TestHiCacheAutoSize(CustomTestCase):
             ),
         )
         zero_headroom = base.HICACHE_HOST_MEMORY_RESERVE_BYTES
-        with (
-            get_context().override_server_args(
-                disaggregation_mode="decode",
-                disaggregation_decode_enable_radix_cache=True,
-                page_size=1,
-            ),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=False),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(
-                base, "available_host_memory_bytes", return_value=zero_headroom
-            ),
+        with self._decode_env(
+            zero_headroom,
+            disaggregation_decode_enable_radix_cache=True,
+            page_size=1,
         ):
             min_bytes = sizing.min_cpu_retraction_bytes(
                 req_pool, allocator, swa_pool, sliding_window_size=8
@@ -1418,25 +1198,11 @@ class TestHiCacheAutoSize(CustomTestCase):
             mha_host_mapping_lengths(empty_mxfp8, page_num=2, page_size=128), []
         )
 
-        target = MHATokenToKVPool(
-            size=64,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=1,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
+        target = self._mha_pool(
+            size=64, page_size=2, head_num=1, head_dim=8, layer_num=1
         )
-        inner_draft = MHATokenToKVPool(
-            size=64,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=1,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
+        inner_draft = self._mha_pool(
+            size=64, page_size=2, head_num=1, head_dim=8, layer_num=1
         )
         hybrid_draft = SimpleNamespace(
             size=64,
@@ -1460,15 +1226,8 @@ class TestHiCacheAutoSize(CustomTestCase):
         from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 
-        pool = MHATokenToKVPool(
-            size=128,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=2,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
+        pool = self._mha_pool(
+            size=128, page_size=2, head_num=2, head_dim=8, layer_num=1
         )
         # Simulate post-capture shrink: buffers still have 129 rows, size shrunk to 64.
         pool.size = 64
@@ -1580,15 +1339,8 @@ class TestHiCacheAutoSize(CustomTestCase):
             self.assertAlmostEqual(static_est, post_est, delta=256)
 
         # 2. MXFP8 excludes dq_k_buffer / dq_v_buffer in both static and post-capture paths.
-        mha_with_dq = MHATokenToKVPool(
-            size=64,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=1,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
+        mha_with_dq = self._mha_pool(
+            size=64, page_size=2, head_num=1, head_dim=8, layer_num=1
         )
         base_est = sizing._view_cpu_retraction_bytes(mha_with_dq, 64)
         mha_with_dq.dq_k_buffer = [torch.zeros(65, 1, 8, dtype=torch.bfloat16)]
@@ -1613,15 +1365,8 @@ class TestHiCacheAutoSize(CustomTestCase):
                 device="cpu",
                 enable_memory_saver=False,
             )
-            draft_mha = MHATokenToKVPool(
-                size=1024,
-                page_size=1,
-                dtype=torch.float16,
-                head_num=1,
-                head_dim=16,
-                layer_num=1,
-                device="cpu",
-                enable_memory_saver=False,
+            draft_mha = self._mha_pool(
+                size=1024, page_size=1, head_num=1, head_dim=16, layer_num=1
             )
             req_pool = SimpleNamespace(
                 max_context_len=1024, row_width=1025, holds_state_slots=False
@@ -1641,15 +1386,8 @@ class TestHiCacheAutoSize(CustomTestCase):
             self.assertLess(est, 32768 * 2 + 65536 + 2048)
 
         # 4. HybridLinear sidecar indexer emits per-layer mappings under layer_first.
-        target_mha = MHATokenToKVPool(
-            size=512,
-            page_size=64,
-            dtype=torch.float16,
-            head_num=1,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
+        target_mha = self._mha_pool(
+            size=512, page_size=64, head_num=1, head_dim=8, layer_num=1
         )
         idx_bufs = (
             torch.zeros(512, 8, dtype=torch.uint8),
@@ -1786,18 +1524,8 @@ class TestHiCacheAutoSize(CustomTestCase):
                 model_config=SimpleNamespace(hf_config=SimpleNamespace())
             ),
         )
-        with (
-            get_context().override_server_args(
-                disaggregation_mode="decode", page_size=4
-            ),
-            patch.object(tree_cache_builder, "is_hip", return_value=False),
-            patch.object(tree_cache_builder, "uses_ssm_state", return_value=True),
-            patch.object(base, "ranks_per_host", return_value=1),
-            patch.object(
-                base,
-                "available_host_memory_bytes",
-                return_value=base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 1024**3,
-            ),
+        with self._decode_env(
+            base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 1024**3, is_ssm=True, page_size=4
         ):
             backend = tree_cache_builder.resolve_decode_retraction_backend(
                 tp_worker=worker
@@ -1815,15 +1543,8 @@ class TestHiCacheAutoSize(CustomTestCase):
                 dcp_enabled=False, attn_dcp_size=1, attn_dcp_rank=0
             ),
         ):
-            target_mha = MHATokenToKVPool(
-                size=512,
-                page_size=64,
-                dtype=torch.float16,
-                head_num=1,
-                head_dim=8,
-                layer_num=1,
-                device="cpu",
-                enable_memory_saver=False,
+            target_mha = self._mha_pool(
+                size=512, page_size=64, head_num=1, head_dim=8, layer_num=1
             )
             dsa_draft = DSATokenToKVPool(
                 size=512,
@@ -1910,15 +1631,8 @@ class TestHiCacheAutoSize(CustomTestCase):
                 return_value=4096,
             ),
         ):
-            target_mha = MHATokenToKVPool(
-                size=512,
-                page_size=64,
-                dtype=torch.float16,
-                head_num=1,
-                head_dim=8,
-                layer_num=1,
-                device="cpu",
-                enable_memory_saver=False,
+            target_mha = self._mha_pool(
+                size=512, page_size=64, head_num=1, head_dim=8, layer_num=1
             )
             # Unaligned MLA page_bytes = 64 * 24 * 2 = 3072 B -> rounds up to 4096 B.
             dsa_draft = DSATokenToKVPool(
@@ -1969,16 +1683,7 @@ class TestHiCacheAutoSize(CustomTestCase):
         locally, but when a peer has 256 B budget the agreed MIN ratio allocates
         256 B on both ranks and must keep host_pool enabled."""
         # 1 layer * 2 (K+V) * 2 heads * 8 dim * 2 B = 64 B/token -> 128 B per 2-token page.
-        pool = MHATokenToKVPool(
-            size=64,
-            page_size=2,
-            dtype=torch.float16,
-            head_num=2,
-            head_dim=8,
-            layer_num=1,
-            device="cpu",
-            enable_memory_saver=False,
-        )
+        pool = self._mha_pool(size=64, page_size=2, head_num=2, head_dim=8, layer_num=1)
         device_bytes = sizing._pool_bytes(pool)
         # Peer rank has 256 B effective budget (raw 320 B * 0.8); local rank has 320 B (raw 400 B * 0.8).
         peer_ratio = 256 * (1 - sizing._ALLOCATION_SLACK_FRACTION) / device_bytes
