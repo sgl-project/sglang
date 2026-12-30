@@ -769,6 +769,7 @@ class DsparkStepObservers:
             )
         self._sts_collect_path = envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
         self._sts_recorder: Optional[StsDataRecorder] = None
+        self._sts_compact_warned = False
 
     # --- step lifecycle -------------------------------------------------
 
@@ -935,6 +936,15 @@ class DsparkStepObservers:
         bs: int,
     ) -> None:
         if not self._sts_collect_path:
+            return
+        if self._planner.is_compact_mode:
+            if not self._sts_compact_warned:
+                logger.warning(
+                    "SGLANG_DSPARK_STS_COLLECT_PATH is ignored under "
+                    "SGLANG_RAGGED_VERIFY_MODE=compact (padded verify rows corrupt the "
+                    "per-position prefix label); run cap-accept or static to collect."
+                )
+                self._sts_compact_warned = True
             return
         if confidence_raw is None:
             return
