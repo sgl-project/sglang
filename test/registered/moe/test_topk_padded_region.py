@@ -10,7 +10,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import sglang.kernels.ops.moe.fill_padded_rows as fill_mod
 import sglang.kernels.ops.moe.moe_fused_gate as gate_mod
-import sglang.kernels.ops.moe.moe_fused_gate as moe_fused_gate_mod
 import sglang.srt.layers.moe.topk as topk_mod
 from sglang.kernels.ops.moe.fill_padded_rows import (
     _can_fuse_padded_region,
@@ -529,14 +528,10 @@ class TestEpRemapFusionRuntime(CustomTestCase):
             patch.object(ep_remap_mod, "is_dp_max_padding", return_value=False)
         )
         self.enterContext(
-            patch.object(
-                topk_mod, "is_expert_remapping_enabled", return_value=False
-            )
+            patch.object(topk_mod, "is_expert_remapping_enabled", return_value=False)
         )
         self.enterContext(
-            patch.object(
-                ep_remap_mod, "get_global_experts_capturer", return_value=None
-            )
+            patch.object(ep_remap_mod, "get_global_experts_capturer", return_value=None)
         )
         self.enterContext(
             patch.object(
@@ -576,9 +571,7 @@ class TestEpRemapFusionRuntime(CustomTestCase):
         )
 
     def test_select_experts_ep_remap_equivalence(self):
-        with patch.object(
-            moe_fused_gate_mod.moe_route_warp, "covered", return_value=False
-        ):
+        with patch.object(gate_mod.moe_route_warp, "covered", return_value=False):
             for scoring, shared in (
                 ("softmax", 0),
                 ("softmax", 1),
@@ -653,7 +646,9 @@ class TestEpRemapFusionRuntime(CustomTestCase):
                         atol=1e-6,
                         rtol=1e-5,
                     )
-                    self.assertTrue(torch.all(treat_disp.topk_output.topk_ids[5:] == -1))
+                    self.assertTrue(
+                        torch.all(treat_disp.topk_output.topk_ids[5:] == -1)
+                    )
                     self.assertTrue(
                         torch.all(treat_disp.topk_output.topk_weights[5:] == 0.0)
                     )
@@ -729,8 +724,12 @@ class TestEpRemapFusionRuntime(CustomTestCase):
         logits[2:, 64 : 64 + topk] = 10.0
 
         # Global-indexed custom map: [0..63] -> [63..0], [64..127] -> -1.
-        custom_map = torch.full((num_experts,), -1, dtype=torch.int32, device=self.DEVICE)
-        custom_map[:64] = torch.arange(63, -1, -1, dtype=torch.int32, device=self.DEVICE)
+        custom_map = torch.full(
+            (num_experts,), -1, dtype=torch.int32, device=self.DEVICE
+        )
+        custom_map[:64] = torch.arange(
+            63, -1, -1, dtype=torch.int32, device=self.DEVICE
+        )
 
         runner_cfg = MoeRunnerConfig(
             num_experts=num_experts,
@@ -771,7 +770,9 @@ class TestEpRemapFusionRuntime(CustomTestCase):
             rtol=1e-5,
         )
         # Global [0..7] -> custom_map[0..7] == [63..56]; global [64..71] -> -1 (dropped).
-        expected_live = torch.arange(63, 63 - topk, -1, dtype=torch.int32, device=self.DEVICE)
+        expected_live = torch.arange(
+            63, 63 - topk, -1, dtype=torch.int32, device=self.DEVICE
+        )
         for row in (0, 1):
             self.assertEqual(
                 set(treat_disp.topk_output.topk_ids[row].tolist()),

@@ -515,10 +515,13 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
                         routing_overridden=False,
                     )
                 )
-            with patch.object(topk_module, "_is_cuda", True), patch.object(
-                topk_module, "_use_aiter", False
-            ), patch.object(topk_module, "_is_xpu", False), patch.object(
-                topk_module, "is_expert_remapping_enabled", return_value=False
+            with (
+                patch.object(topk_module, "_is_cuda", True),
+                patch.object(topk_module, "_use_aiter", False),
+                patch.object(topk_module, "_is_xpu", False),
+                patch.object(
+                    topk_module, "is_expert_remapping_enabled", return_value=False
+                ),
             ):
                 topk = TopK(top_k=8, layer_id=0, allow_routed_experts_capture=False)
                 topk.bind_runner_backend(MoeRunnerBackend.TRITON)
@@ -782,9 +785,7 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
             [[0, 1, 63, 64, 65, 127, -1, 2], [64, 0, -1, 127, 63, 1, 10, -1]],
             dtype=torch.int32,
         )
-        expected = torch.where(
-            global_ids < 0, -1, custom_map[global_ids.clamp_min(0)]
-        )
+        expected = torch.where(global_ids < 0, -1, custom_map[global_ids.clamp_min(0)])
         self.assertEqual(int(expected[0, 0].item()), 63)
         self.assertEqual(int(expected[0, 3].item()), -1)
 
@@ -881,8 +882,9 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
             {"init_expert_location": "custom_placement.json"},
             {"ep_num_redundant_experts": 2},
         ):
-            with self.subTest(**override_kwargs), get_exec().moe.override(
-                **override_kwargs
+            with (
+                self.subTest(**override_kwargs),
+                get_exec().moe.override(**override_kwargs),
             ):
                 self.assertTrue(topk_module.is_expert_remapping_enabled())
                 policy = resolve_ep_remap_policy(
@@ -919,14 +921,18 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
             0: ([0, 1, -1, -1], torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32)),
             1: ([-1, -1, 0, 1], torch.tensor([[-1, -1], [0, 1]], dtype=torch.int32)),
         }
-        with get_exec().moe.override(enable_eplb=True), patch.object(
-            method, "create_weights"
+        with (
+            get_exec().moe.override(enable_eplb=True),
+            patch.object(method, "create_weights"),
         ):
             for ep_rank, (expected_map, expected_local) in expected_by_rank.items():
-                with self.subTest(ep_rank=ep_rank), get_parallel().override(
-                    tp_rank=ep_rank,
-                    attn_tp_rank=ep_rank,
-                    moe_ep_rank=ep_rank,
+                with (
+                    self.subTest(ep_rank=ep_rank),
+                    get_parallel().override(
+                        tp_rank=ep_rank,
+                        attn_tp_rank=ep_rank,
+                        moe_ep_rank=ep_rank,
+                    ),
                 ):
                     layer = FusedMoE(
                         num_experts=4,

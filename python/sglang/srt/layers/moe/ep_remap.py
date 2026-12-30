@@ -266,8 +266,6 @@ def prepare_softmax_topk_kwargs(
     )
     if ep_local_remapped:
         kwargs.update(
-            build_ep_remap_kwargs(
-                policy=policy, num_routed_experts=num_routed_experts
-            )
+            build_ep_remap_kwargs(policy=policy, num_routed_experts=num_routed_experts)
         )
     return kwargs, padded_rows_masked, ep_local_remapped
