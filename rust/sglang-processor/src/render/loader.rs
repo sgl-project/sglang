@@ -16,8 +16,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, JinjaTemplate, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
-    is_step3p5, preserve_messages, takes_content_parts,
+    ChatFormatter, GLM53_IMAGE_TOKEN, JinjaTemplate, TemplateError, is_beam, is_glm53,
+    is_minimax_m3, is_qwen38, is_step3p5, preserve_messages, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -470,7 +470,8 @@ impl ChatFormatter {
             None
         };
         let qwen38_content_parts = qwen38 && chat_template.is_some_and(takes_content_parts);
-        let thinking = ThinkingTemplates::from_config(&config);
+        let minimax_m31 = minimax_m3 && chat_template.is_some_and(|t| !t.contains("thinking_mode"));
+        let (thinking, template_effort) = ThinkingTemplates::from_config_with_effort(&config);
         let unported_jinja =
             chat_template.is_some_and(super::thinking::needs_unported_jinja_normalizer);
         let message_context = if !preserve_model_context || force_compat {
@@ -504,8 +505,11 @@ impl ChatFormatter {
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
         let make_hf = |mode: super::HuggingFaceMode| {
             let developer_errors = DeveloperErrors::probe(&config, &formatter);
-            let hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
             let is_compat = !matches!(mode, super::HuggingFaceMode::Strict(_));
+            let mut hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
+            if !is_compat {
+                hooks = hooks.with_template_effort(template_effort);
+            }
             Self::HuggingFace {
                 formatter: formatter.clone(),
                 thinking,
@@ -525,6 +529,9 @@ impl ChatFormatter {
             Self::Glm53 {
                 formatter,
                 message_context,
+                has_image_placeholder: config["chat_template"]
+                    .as_str()
+                    .is_some_and(|template| template.contains(GLM53_IMAGE_TOKEN)),
                 response_template_parser: false,
                 content_parts,
             }
@@ -533,6 +540,7 @@ impl ChatFormatter {
                 formatter,
                 message_context,
                 content_parts,
+                minimax_m31,
                 response_template_parser: false,
             }
         } else if qwen38 {
