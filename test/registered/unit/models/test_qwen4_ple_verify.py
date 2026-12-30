@@ -301,7 +301,7 @@ class TestQwen4OnePassVerifyConvGate(CustomTestCase):
                 mode=ForwardMode.TARGET_VERIFY,
                 tokens_per_seq=width,
                 processed_tokens=width,
-                physical_tokens=width,
+                physical_tokens=width + 1,
                 state_indices=None,
                 valid_tokens=None,
                 intermediate_state_indices=None,
@@ -326,10 +326,11 @@ class TestQwen4OnePassVerifyConvGate(CustomTestCase):
                 ) as conv,
             ):
                 output = qwen4_exp.Qwen4ExpPLELayer.forward(
-                    layer, torch.zeros(width, channels), None, batch
+                    layer, torch.zeros(batch.physical_tokens, channels), None, batch
                 )
-                # With a zero query, the sigmoid gate halves the unit values.
-                torch.testing.assert_close(output, torch.full((width, channels), 0.5))
+                expected_rows = torch.full((batch.physical_tokens, channels), 0.5)
+                expected_rows[width:] = 0
+                torch.testing.assert_close(output, expected_rows)
                 self.assertIs(conv.call_args.kwargs["one_pass"], expected)
 
 
