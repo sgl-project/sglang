@@ -36,7 +36,7 @@ from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, acquire_rows
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     UpdatePendingBackupOnNodeSplit,
@@ -2691,7 +2691,8 @@ class TestMambaReplaySSMFinishedCheckpoint(CustomTestCase):
                         origin_input_ids=array("q", tokens[:4]),
                         sampling_params=SamplingParams(max_new_tokens=committed - 3),
                     )
-                    pool.alloc([req])
+                    acquire_rows(pool, pool.state, [req])
+                    req.last_node = cache.root_node_handle()
                     slot = int(req.kv.mamba_pool_idx)
                     req.output_ids = array("q", tokens[4:])
                     req.kv.kv_committed_len = committed
