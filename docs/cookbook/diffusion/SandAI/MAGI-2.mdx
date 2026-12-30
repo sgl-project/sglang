@@ -315,13 +315,15 @@ dense backend. Add these options to the BF16 recipe.
 
 ```bash
 --attention-backend fa \
---attention-backend-config '{"ssa2":true,"sparsity":0.75,"dense_steps":2}'
+--attention-backend-config '{"ssa2":true}'
 ```
 
 [SSA2](https://github.com/sgl-project/sglang/pull/61263) extends
 [Subblock Sparse Attention](https://github.com/sgl-project/sglang/pull/34148).
-The first two steps stay dense by default. Later steps select video blocks
-for each query head and estimate the contribution of omitted blocks.
+By default, SSA2 keeps the first two steps dense and targets 80% sparsity
+on later steps. Set `dense_steps` and `sparsity` in `--attention-backend-config`
+to override these defaults. Each query head selects video blocks and
+estimates the contribution of omitted blocks.
 All frames participate. Only the incomplete final block of video tokens
 stays dense alongside audio and text. For the default 10-second clip, this
 leaves 48 video tokens in the dense suffix. Each learned sink contributes

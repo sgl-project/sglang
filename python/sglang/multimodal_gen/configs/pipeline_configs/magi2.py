@@ -340,7 +340,7 @@ class Magi2BasePipelineConfig(PipelineConfig):
                 not in (None, "fa")
             ):
                 raise ValueError("MAGI-2 SSA2 requires CUDA FlashAttention")
-            sparsity = cfg.get("sparsity", 0.75)
+            sparsity = cfg.get("sparsity", 0.8)
             dense_steps = cfg.get("dense_steps", 2)
             if type(sparsity) not in (float, int) or not 0 < sparsity < 1:
                 raise ValueError("SSA2 sparsity must be in (0, 1)")
