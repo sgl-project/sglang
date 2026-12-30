@@ -1920,11 +1920,14 @@ class DeepseekV2MoE(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
 
         if topk_output is None:
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
+            if self.is_hash:
+                topk_kwargs = {"input_ids": input_ids_global}
+            elif _is_npu:
+                topk_kwargs = npu_topk.visual_topk_kwargs(
+                    self, input_ids_global, forward_batch
+                )
+            else:
+                topk_kwargs = {}
             topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
 
         if sbo_overlap_dispatch_flag:

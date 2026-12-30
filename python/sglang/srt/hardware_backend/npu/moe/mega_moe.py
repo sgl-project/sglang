@@ -601,6 +601,46 @@ def _mask_cache_for_current_forward() -> Optional[dict]:
     return _MASK_CACHE
 
 
+def get_image_mask(
+    rows: int, input_ids: torch.Tensor, image_token_id: int
+) -> torch.Tensor:
+    cache = _mask_cache_for_current_forward()
+    key = ("image", rows, input_ids, image_token_id)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    mask = (input_ids[:rows] == image_token_id).contiguous()
+    if cache is not None:
+        cache[key] = mask
+    return mask
+
+
+def get_visual_routing_mask(
+    rows: int, input_ids: torch.Tensor, image_token_id: int
+) -> Optional[torch.Tensor]:
+    from sglang.srt.model_executor.runner_utils.prefill_graph import (
+        is_in_prefill_graph_scope,
+    )
+
+    cache = _mask_cache_for_current_forward()
+    # Replay can change image positions. Only eager CANN routing may skip a gate.
+    if (
+        cache is None
+        or _MASK_CACHE_CAPTURING
+        or torch.compiler.is_compiling()
+        or is_in_prefill_graph_scope()
+    ):
+        return get_image_mask(rows, input_ids, image_token_id)
+
+    key = ("visual", rows, input_ids, image_token_id)
+    if key not in cache:
+        mask = input_ids[:rows] == image_token_id
+        # Cache an empty view for text-only batches to avoid syncing every layer.
+        cache[key] = mask if mask.any().item() else mask[:0]
+    mask = cache[key]
+    return mask if mask.numel() else None
+
+
 def mega_gate_row_masks(moe, rows, bound, image_input_ids):
     valid = image = None
     if bound is not None:
@@ -646,20 +686,6 @@ def get_padding_expert_ids(
     if expert_start + topk > num_experts:
         ids.remainder_(num_experts)
     return ids
-
-
-def get_image_mask(
-    rows: int, input_ids: torch.Tensor, image_token_id: int
-) -> torch.Tensor:
-    cache = _mask_cache_for_current_forward()
-    key = ("image", rows, input_ids, image_token_id)
-    if cache is not None and key in cache:
-        return cache[key]
-
-    mask = (input_ids[:rows] == image_token_id).contiguous()
-    if cache is not None:
-        cache[key] = mask
-    return mask
 
 
 def _is_npu_stream_capturing(device: torch.device) -> bool:

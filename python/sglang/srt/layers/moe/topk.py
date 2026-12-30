@@ -1055,6 +1055,7 @@ class TopK(BaseFusedOp):
         num_token_non_padded: Optional[torch.Tensor] = None,
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
         dynamic_expert_bias: Optional[torch.Tensor] = None,
+        image_inputs: Optional[tuple[torch.Tensor, int, torch.Tensor]] = None,
     ) -> TopKOutput:
         # Built-in NPU gates and select_experts keep valid, distinct expert ids on
         # every row (padded rows only get zero weights); custom routers may not.
@@ -1088,6 +1089,7 @@ class TopK(BaseFusedOp):
             num_token_non_padded=num_token_non_padded,
             expert_location_dispatch_info=expert_location_dispatch_info,
             layer_id=self.layer_id,
+            image_inputs=image_inputs,
         )
 
     def empty_topk_output(
