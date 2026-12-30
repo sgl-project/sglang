@@ -117,6 +117,10 @@ class LiveUpdateReqInput(msgspec.Struct, kw_only=True, forbid_unknown_fields=Tru
     config: dict[str, Any] | None = None
 
 
+def parse_live_update_http_json(raw_body: bytes) -> LiveUpdateReqInput:
+    return msgspec.json.decode(raw_body, type=LiveUpdateReqInput)
+
+
 class LiveUpdateReqOutput(msgspec.Struct, kw_only=True):
     success: bool = False
     message: str = ""
