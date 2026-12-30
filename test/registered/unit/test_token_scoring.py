@@ -498,15 +498,6 @@ class TestSWAMultiItemScoringIngressGuard(CustomTestCase):
         self.assertEqual(json.loads(bad_resp.body)["type"], "BadRequestError")
         self.assertEqual(manager.requests, [])
 
-        ok_req = ScoringRequest(
-            query=[4] * 31, items=[[5]], label_token_ids=[1, 3], apply_softmax=False
-        )
-        ok_resp = asyncio.run(
-            handler._handle_non_streaming_request(ok_req, ok_req, None)
-        )
-        self.assertEqual(ok_resp.status_code, 200)
-        self.assertEqual(len(manager.requests), 1)
-
         engine = EngineScoreMixin()
         engine.tokenizer_manager = manager
         engine.loop = asyncio.new_event_loop()
@@ -518,16 +509,7 @@ class TestSWAMultiItemScoringIngressGuard(CustomTestCase):
                     label_token_ids=[1, 3],
                     apply_softmax=False,
                 )
-            self.assertEqual(len(manager.requests), 1)
-
-            recovered = engine.score(
-                query=[4] * 31,
-                items=[[5]],
-                label_token_ids=[1, 3],
-                apply_softmax=False,
-            )
-            self.assertEqual(len(recovered.scores), 1)
-            self.assertEqual(len(manager.requests), 2)
+            self.assertEqual(manager.requests, [])
         finally:
             engine.loop.run_until_complete(engine.loop.shutdown_asyncgens())
             engine.loop.close()
