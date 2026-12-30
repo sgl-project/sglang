@@ -3,7 +3,7 @@ from __future__ import annotations
 import fnmatch
 import re
 import time
-from typing import Callable, TypeVar
+from typing import Callable, Literal, TypeVar
 
 _RecordT = TypeVar("_RecordT")
 
@@ -28,8 +28,26 @@ def find_violation_in_log(
     return False
 
 
+def token_counts_by_runner(
+    log_text: str,
+    *,
+    counter: Literal[
+        "protected_tokens", "verify_tokens", "write_tokens"
+    ] = "protected_tokens",
+    tp_rank: int | None = None,
+) -> dict[str, list[int]]:
+    """Cumulative counts per runner, optionally restricted to one TP rank."""
+    prefix = rf"\bTP{tp_rank}\b.*?" if tp_rank is not None else ""
+    counts: dict[str, list[int]] = {}
+    for runner, count in re.findall(
+        prefix + rf"\[canary\] runner=(\S+) step=\d+ .*?\b{counter}=(\d+)", log_text
+    ):
+        counts.setdefault(runner, []).append(int(count))
+    return counts
+
+
 def assert_no_violation_in_log(log_text: str) -> None:
-    if "kv_canary violation:" in log_text:
+    if "kv_canary violation:" in log_text or "kv-canary: prefix error" in log_text:
         raise AssertionError(
             f"Unexpected canary violation found. Log tail:\n{log_text[-2000:]}"
         )

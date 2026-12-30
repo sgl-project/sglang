@@ -124,7 +124,7 @@ def test_verify_byte_equal_across_repeated_launches_10x() -> None:
             real_kv_sources_cuda=(),
             real_kv_sources_ref=(),
             real_kv_hash_mode=consts.RealKvHashMode.NONE,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
         )
 
         assert_canary_buf_equal(buf_a=cuda_buf, buf_b=ref_buf)
@@ -179,7 +179,7 @@ def test_write_byte_equal_across_repeated_launches_10x() -> None:
             real_kv_sources_cuda=(),
             real_kv_sources_ref=(),
             real_kv_hash_mode=consts.RealKvHashMode.NONE,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
         )
 
         assert_canary_buf_equal(buf_a=cuda_buf, buf_b=ref_buf)
@@ -286,7 +286,7 @@ def test_verify_multi_launch_100x_counter_linear() -> None:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=cuda_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=cuda_log.ring,
                 violation_write_index=cuda_log.write_index,
                 slot_run_counter=cuda_log.slot_run_counter,
@@ -352,7 +352,7 @@ def test_verify_check_disabled_byte_equal() -> None:
         real_kv_sources_cuda=(),
         real_kv_sources_ref=(),
         real_kv_hash_mode=consts.RealKvHashMode.NONE,
-        kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
         check_verify_expected_token=True,
     )
     _run_both_verify(
@@ -365,7 +365,7 @@ def test_verify_check_disabled_byte_equal() -> None:
         real_kv_sources_cuda=(),
         real_kv_sources_ref=(),
         real_kv_hash_mode=consts.RealKvHashMode.NONE,
-        kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
         check_verify_expected_token=False,
     )
 

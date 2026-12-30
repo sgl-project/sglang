@@ -31,6 +31,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -288,6 +289,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _ring_page_cols: Optional[torch.Tensor] = None
     _encoder_only_reads_swa: bool = False
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        if sub_pool == IdSpaceKind.SLIDING_WINDOW:
+            return PhysicalRows.table(
+                meta.swa_page_table, self.page_size, meta.swa_out_cache_loc
+            )
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        return PhysicalRows.table(meta.page_table, self.page_size)
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.

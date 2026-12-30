@@ -723,8 +723,24 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """Rows reserved for the largest shared logits output."""
         return max_num_tokens
 
+    def _prepare_capture_forward(
+        self, attn_backend, forward_batch, *, capture_hooks=()
+    ) -> None:
+        """Save inputs before hooks or metadata builders can change them.
+
+        Metadata prep resolves the final rows before recording the read marker.
+        The outermost model.forward then runs HEAD and TAIL on those rows.
+        """
+        if (canary := self.model_runner.canary_manager) is not None:
+            canary.snapshot(forward_batch)
+        for hook in capture_hooks:
+            hook(self, forward_batch)
+        self._run_in_graph_metadata_prep(attn_backend, forward_batch)
+
     def _run_in_graph_metadata_prep(self, attn_backend, forward_batch) -> None:
         attn_backend.init_forward_metadata_in_graph(forward_batch)
+        if (canary := self.model_runner.canary_manager) is not None:
+            canary.resolve(forward_batch, attn_backend)
         self._record_in_graph_metadata_prep_done()
 
     def _record_in_graph_metadata_prep_done(self):
@@ -747,7 +763,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             event.record()
 
     def _resolve_shared_read_ends(self, attn_backend, forward_mode) -> SharedReadEnds:
+        canary = self.model_runner.canary_manager
+        if canary is not None and canary.reads_shared_tables_after_forward:
+            # A canary read follows the replay outside the graph: publish no
+            # event, so the scheduler waits for the whole forward.
+            return SharedReadEnds.UNKNOWN
         declared = attn_backend.shared_read_ends(forward_mode)
+        if declared is SharedReadEnds.PRE_REPLAY and canary is not None:
+            # The KV canary resolves inside the graph, ahead of its marker.
+            declared = SharedReadEnds.IN_REPLAY
         if (
             declared is SharedReadEnds.IN_REPLAY
             and self.in_graph_metadata_prep_done is None
@@ -1511,11 +1535,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 ):
                     if forward_batch.lora_ids is not None:
                         self.model_runner.lora_manager.reset_routing_cache()
-                    for capture_hook in self.model_runner.capture_head_hooks:
-                        capture_hook(self, forward_batch)
-                    # Backends may gather live pool mappings into their static
-                    # metadata here; these nodes run before any model KV reads.
-                    self._run_in_graph_metadata_prep(attn_backend, forward_batch)
+                    self._prepare_capture_forward(
+                        attn_backend,
+                        forward_batch,
+                        capture_hooks=self.model_runner.capture_head_hooks,
+                    )
 
                     forward_batch.dp_local_start_pos = (
                         forward_batch.dp_local_num_tokens
