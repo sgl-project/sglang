@@ -1109,6 +1109,10 @@ class TokenizerControlMixin:
                 new_role=obj.new_role,
                 safe_to_restore=True,
             )
+        # Capture the startup baseline before fanning out so an in-process worker
+        # flip cannot overwrite it before we record the post-flip state below.
+        if not hasattr(self, "_configured_disable_radix_cache"):
+            self._configured_disable_radix_cache = get_memory().disable_radix_cache
         # The caller must drain ingress and serialize role-switch requests.
         # Check every DP worker before allowing any of them to tear down.
         if get_parallel().num_dp_ranks > 1:
@@ -1124,19 +1128,18 @@ class TokenizerControlMixin:
         if all_success and not obj.prepare_only:
             # Keep the tokenizer-manager's view of the role and prefix-cache mode
             # in sync so future control ops and bootstrap routing stay consistent.
-            if not hasattr(self, "_configured_disable_radix_cache"):
-                self._configured_disable_radix_cache = get_memory().disable_radix_cache
+            target_role = (results[0].new_role or obj.new_role or "").lower()
             effective_disable = effective_disable_radix_cache(
                 base_disable=self._configured_disable_radix_cache,
-                new_role=obj.new_role,
+                new_role=target_role,
                 decode_enable_radix_cache=get_disagg().disaggregation_decode_enable_radix_cache,
             )
             self.record_config_updates(
                 "tokenizer.pd_role_switch",
-                disaggregation_mode=obj.new_role,
+                disaggregation_mode=target_role,
                 disable_radix_cache=effective_disable,
             )
-            self.disaggregation_mode = DisaggregationMode(obj.new_role)
+            self.disaggregation_mode = DisaggregationMode(target_role)
             msg = "ok"
         elif all_success:
             msg = "ready"

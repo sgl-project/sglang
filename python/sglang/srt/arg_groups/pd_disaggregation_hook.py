@@ -127,7 +127,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     _validate_decode_admission_cap(server_args)
 
     if cfg.disaggregation_decode_enable_radix_cache and (
-        cfg.disaggregation_mode == "decode" or cfg.enable_pd_role_switch
+        cfg.disaggregation_mode == "decode"
+        or (cfg.disaggregation_mode == "prefill" and cfg.enable_pd_role_switch)
     ):
         if cfg.enable_hisparse:
             raise ValueError(

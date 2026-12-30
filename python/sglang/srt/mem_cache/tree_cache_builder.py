@@ -523,7 +523,10 @@ def build_tree_cache(
 
     if get_disagg().disaggregation_decode_enable_radix_cache and (
         get_disagg().disaggregation_mode == "decode"
-        or get_disagg().enable_pd_role_switch
+        or (
+            get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().enable_pd_role_switch
+        )
     ):
         validate_decode_radix_cache(
             model_config=model_config,

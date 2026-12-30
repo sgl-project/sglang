@@ -655,6 +655,9 @@ class _RoleSwitchTarget:
         )
         self.disable_radix_cache = disable_radix_cache
         self._configured_disable_radix_cache = disable_radix_cache
+        self.disagg_prefill_bootstrap_queue = None
+        self.disagg_decode_prealloc_queue = None
+        self.disagg_decode_transfer_queue = None
         self._pd_role_switch_unhealthy = False
         self._pd_role_switch_in_progress = False
         self._event_loop_should_restart = False
@@ -681,8 +684,8 @@ class _RoleSwitchTarget:
         pass
 
 
-def _run_decode_request_to_finish(target: _RoleSwitchTarget, rid: str, prompt_ids):
-    """Run one decode request through prealloc -> init_next_round_input -> release."""
+def _run_request_to_finish(target: _RoleSwitchTarget, rid: str, prompt_ids):
+    """Run one request through prealloc -> init_next_round_input -> release."""
     from array import array
 
     from sglang.srt.disaggregation.decode import _bind_root_prefix
@@ -711,7 +714,7 @@ def _run_decode_request_to_finish(target: _RoleSwitchTarget, rid: str, prompt_id
     req.kv.allocate_prealloc(fill_len + 1)
     req.kv.commit_prealloc(fill_len)
 
-    # Mirror Scheduler.get_next_batch_to_run in decode mode (decode.py).
+    # Mirror Scheduler._get_new_prebuilt_batch in decode mode (decode.py).
     if rc.get_disagg().disaggregation_decode_enable_radix_cache:
         if req.last_node is None:
             _bind_root_prefix(req, cache)
@@ -770,8 +773,8 @@ class TestPdRoleSwitchPrefixCacheSync(unittest.IsolatedAsyncioTestCase):
         # Two decode requests sharing a 6-token prefix must release all slots
         # without leaving evictable entries or leaking the shared prefix.
         shared_prefix = [10, 11, 12, 13, 14, 15]
-        _run_decode_request_to_finish(target, "r1", shared_prefix + [20, 21, 22, 23])
-        _run_decode_request_to_finish(target, "r2", shared_prefix + [30, 31, 32, 33])
+        _run_request_to_finish(target, "r1", shared_prefix + [20, 21, 22, 23])
+        _run_request_to_finish(target, "r2", shared_prefix + [30, 31, 32, 33])
 
         self.assertEqual(target.tree_cache.evictable_size(), 0)
         self.assertEqual(
@@ -804,7 +807,7 @@ class TestPdRoleSwitchPrefixCacheSync(unittest.IsolatedAsyncioTestCase):
 
         # Prefill prefix caching works again after returning from decode.
         prompt = [100, 101, 102, 103, 104, 105]
-        _run_decode_request_to_finish(target, "p1", prompt)
+        _run_request_to_finish(target, "p1", prompt)
         matched = target.tree_cache.match_prefix(
             MatchPrefixParams(key=RadixKey(array("q", prompt)))
         )
@@ -852,21 +855,36 @@ class TestPdRoleSwitchPrefixCacheSync(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "enable-hisparse"):
             handle_pd_disaggregation(bad_sa)
 
+        # Aggregated (null) mode does not run PD role switching, so the decode
+        # radix cache guard must not reject it.
+        null_sa = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="null",
+            enable_pd_role_switch=True,
+            moe_a2a_backend="none",
+            disaggregation_decode_enable_radix_cache=True,
+            enable_hisparse=True,
+        )
+        handle_pd_disaggregation(null_sa)
+
     async def test_tokenizer_manager_role_switch_syncs_disable_radix_cache(self):
         from sglang.srt.managers import tokenizer_control_mixin as control
         from sglang.srt.managers.io_struct import PdRoleSwitchReqOutput
 
         target = self._make_target("prefill")
 
-        # Return a worker result without mutating this process's runtime_context,
-        # mirroring the separate-process boundary between Scheduler and TokenizerManager.
+        # Mutate the shared runtime_context inside fanout (mirroring in-process
+        # execution) and return a normalized lowercase role to verify both
+        # baseline latching before fanout and case-insensitive role handling.
         async def fanout(req):
+            normalized = (req.new_role or "").lower()
+            role_switch.sync_prefix_cache_for_role(target, normalized)
             return [
                 PdRoleSwitchReqOutput(
                     success=True,
                     message="ok",
                     old_role=rc.get_disagg().disaggregation_mode,
-                    new_role=req.new_role,
+                    new_role=normalized,
                 )
             ]
 
@@ -882,15 +900,17 @@ class TestPdRoleSwitchPrefixCacheSync(unittest.IsolatedAsyncioTestCase):
         )
 
         out_d = await control.TokenizerControlMixin.pd_role_switch(
-            manager, PdRoleSwitchReqInput(new_role="decode")
+            manager, PdRoleSwitchReqInput(new_role="DECODE")
         )
         self.assertTrue(out_d.success)
+        self.assertEqual(manager.disaggregation_mode, DisaggregationMode.DECODE)
         self.assertTrue(rc.get_memory().disable_radix_cache)
 
         out_p = await control.TokenizerControlMixin.pd_role_switch(
-            manager, PdRoleSwitchReqInput(new_role="prefill")
+            manager, PdRoleSwitchReqInput(new_role="PREFILL")
         )
         self.assertTrue(out_p.success)
+        self.assertEqual(manager.disaggregation_mode, DisaggregationMode.PREFILL)
         self.assertFalse(rc.get_memory().disable_radix_cache)
 
 

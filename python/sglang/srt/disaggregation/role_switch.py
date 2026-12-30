@@ -43,7 +43,9 @@ def effective_disable_radix_cache(
     worker launched in ``decode`` mode never activates an unconfigured tree on a
     flip to ``prefill``.
     """
-    return base_disable or (new_role == "decode" and not decode_enable_radix_cache)
+    return base_disable or (
+        new_role.lower() == "decode" and not decode_enable_radix_cache
+    )
 
 
 def sync_prefix_cache_for_role(scheduler: Scheduler, new_role: str) -> bool:
@@ -53,6 +55,7 @@ def sync_prefix_cache_for_role(scheduler: Scheduler, new_role: str) -> bool:
         base_disable = getattr(
             scheduler, "disable_radix_cache", get_memory().disable_radix_cache
         )
+        scheduler._configured_disable_radix_cache = base_disable
     effective_disable = effective_disable_radix_cache(
         base_disable=base_disable,
         new_role=new_role,
