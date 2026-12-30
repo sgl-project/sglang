@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, List, Optional, Tuple
 import numpy as np
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
 )
@@ -523,11 +524,28 @@ def compute_spec_logprobs(
     if top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums):
         # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
-        # instead of once per row.
-        (
-            logits_output.next_token_top_logprobs_val,
-            logits_output.next_token_top_logprobs_idx,
-        ) = gathered_logprobs.topk(top_k, dim=-1)
+        # instead of once per row. Scoped to top_k == 5 (the hardware-validated
+        # greedy speculative serving path) and skipped under logit-editing or
+        # batch-invariant mode (where prefill/decode tie order must stay on torch.topk).
+        facts = batch.sampling_info.facts
+        if (
+            gathered_logprobs.device.type == "npu"
+            and facts.all_greedy
+            and not facts.edits_logits
+            and not is_batch_invariant_mode_enabled()
+            and top_k == 5
+        ):
+            from sglang.kernels.ops.sampling.topk import radix_topk
+
+            (
+                logits_output.next_token_top_logprobs_val,
+                logits_output.next_token_top_logprobs_idx,
+            ) = radix_topk(gathered_logprobs, top_k, use_npu_deep_select=True)
+        else:
+            (
+                logits_output.next_token_top_logprobs_val,
+                logits_output.next_token_top_logprobs_idx,
+            ) = gathered_logprobs.topk(top_k, dim=-1)
     elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
         top_logprobs_nums_expanded = [
             num for num in batch.top_logprobs_nums for _ in range(width)
