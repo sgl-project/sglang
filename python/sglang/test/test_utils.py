@@ -5,14 +5,17 @@ import asyncio
 import contextlib
 import copy
 import doctest
+import errno
 import importlib.util
 import inspect
+import io
 import json
 import logging
 import os
 import random
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import threading
@@ -642,10 +645,147 @@ def _create_clean_subprocess_env(env: dict) -> dict:
     return child_env
 
 
+_OUTPUT_DRAIN_JOIN_TIMEOUT_S = 5.0
+
+
+class _OutputCaptureAttempt:
+    def __init__(self, sink_locks: dict[int, threading.Lock]) -> None:
+        self.sink_locks = sink_locks
+        self.capture_enabled = True
+        self.threads: list[threading.Thread] = []
+
+    def join_threads(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        for thread in self.threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+
+
+def _is_console_sink(sink: Any) -> bool:
+    return any(
+        console is not None and sink is console
+        for console in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
+    )
+
+
+def _is_append_stream(sink: Any) -> bool:
+    mode = getattr(sink, "mode", None)
+    if isinstance(mode, str) and "a" in mode:
+        return True
+    if not hasattr(os, "O_APPEND"):
+        return False
+    try:
+        import fcntl
+
+        return bool(fcntl.fcntl(sink.fileno(), fcntl.F_GETFL) & os.O_APPEND)
+    except (AttributeError, ImportError, OSError, ValueError):
+        return False
+
+
+def _snapshot_rewind_offset(sink: Any) -> Optional[int]:
+    if _is_console_sink(sink):
+        return None
+    try:
+        fd = sink.fileno()
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        fd = None
+    if fd is not None:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+        except OSError:
+            return None
+    try:
+        if not sink.seekable():
+            return None
+        if _is_append_stream(sink):
+            return sink.seek(0, io.SEEK_END)
+        cur_pos = sink.tell()
+        end_pos = sink.seek(0, io.SEEK_END)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        return None
+    if cur_pos != end_pos:
+        sink.seek(cur_pos)
+        return None
+    return cur_pos
+
+
+class _OutputCaptureSession:
+    def __init__(self, return_stdout_stderr: tuple) -> None:
+        self.sink_locks: dict[int, threading.Lock] = {}
+        self.unique_sinks: list[tuple[int, Any, Optional[int]]] = []
+        self.disabled_sink_ids: set[int] = set()
+        seen_ids: set[int] = set()
+        for sink in return_stdout_stderr:
+            if sink is None:
+                continue
+            sink_id = id(sink)
+            if sink_id in seen_ids:
+                continue
+            seen_ids.add(sink_id)
+            self.sink_locks[sink_id] = threading.Lock()
+            self.unique_sinks.append((sink_id, sink, _snapshot_rewind_offset(sink)))
+
+    def new_attempt(self) -> _OutputCaptureAttempt:
+        active_locks = {
+            sink_id: lock
+            for sink_id, lock in self.sink_locks.items()
+            if sink_id not in self.disabled_sink_ids
+        }
+        return _OutputCaptureAttempt(active_locks)
+
+    def disable_and_rewind(self, attempt: _OutputCaptureAttempt) -> None:
+        attempt.join_threads(_OUTPUT_DRAIN_JOIN_TIMEOUT_S)
+        attempt.capture_enabled = False
+        all_targets = sorted(self.unique_sinks, key=lambda item: item[0])
+        if not all_targets:
+            return
+
+        lock_deadline = time.monotonic() + _OUTPUT_DRAIN_JOIN_TIMEOUT_S
+        acquired_locks: list[threading.Lock] = []
+        ready_targets: list[tuple[Any, int]] = []
+        try:
+            for sink_id, sink, start_pos in all_targets:
+                lock = self.sink_locks[sink_id]
+                remaining = max(0.0, lock_deadline - time.monotonic())
+                if not lock.acquire(timeout=remaining):
+                    self.disabled_sink_ids.add(sink_id)
+                    print(
+                        "CI_OFFLINE: Timed out waiting for capture sink lock; "
+                        "disabling capture for blocked stream"
+                    )
+                    continue
+                if start_pos is None:
+                    lock.release()
+                    continue
+                acquired_locks.append(lock)
+                ready_targets.append((sink, start_pos))
+
+            for sink, start_pos in ready_targets:
+                end_pos = sink.tell()
+                try:
+                    sink.seek(start_pos)
+                    sink.truncate()
+                except (AttributeError, io.UnsupportedOperation):
+                    sink.seek(end_pos)
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.ESPIPE):
+                        raise
+                    sink.seek(end_pos)
+                else:
+                    sink.flush()
+        finally:
+            for lock in reversed(acquired_locks):
+                lock.release()
+
+
 def _subprocess_popen_with_outputs(
     command: list,
     env: Optional[dict],
     return_stdout_stderr: Optional[tuple],
+    _capture_attempt: Optional[_OutputCaptureAttempt] = None,
 ) -> subprocess.Popen:
     # Release allocator-cached GPU memory to the driver before spawning a
     # server: cached blocks stay cudaMalloc'd and shrink the child's memory.
@@ -654,6 +794,9 @@ def _subprocess_popen_with_outputs(
 
     if not return_stdout_stderr:
         return subprocess.Popen(command, stdout=None, stderr=None, env=env)
+
+    if _capture_attempt is None:
+        _capture_attempt = _OutputCaptureSession(return_stdout_stderr).new_attempt()
 
     process = subprocess.Popen(
         command,
@@ -664,23 +807,48 @@ def _subprocess_popen_with_outputs(
         bufsize=1,
     )
 
-    def _dump(src, sinks):
-        for line in iter(src.readline, ""):
-            for sink in sinks:
-                sink.write(line)
-                sink.flush()
-        src.close()
+    def _dump(src, capture_sink, sink_lock, console_sink):
+        try:
+            for line in iter(src.readline, ""):
+                if capture_sink is not None and sink_lock is not None:
+                    with sink_lock:
+                        if _capture_attempt.capture_enabled:
+                            capture_sink.write(line)
+                            capture_sink.flush()
+                console_sink.write(line)
+                console_sink.flush()
+        finally:
+            src.close()
 
-    threading.Thread(
+    stdout_sink = return_stdout_stderr[0]
+    stderr_sink = return_stdout_stderr[1]
+    stdout_thread = threading.Thread(
         target=_dump,
-        args=(process.stdout, [return_stdout_stderr[0], sys.stdout]),
+        args=(
+            process.stdout,
+            stdout_sink,
+            _capture_attempt.sink_locks.get(id(stdout_sink))
+            if stdout_sink is not None
+            else None,
+            sys.stdout,
+        ),
         daemon=True,
-    ).start()
-    threading.Thread(
+    )
+    stderr_thread = threading.Thread(
         target=_dump,
-        args=(process.stderr, [return_stdout_stderr[1], sys.stderr]),
+        args=(
+            process.stderr,
+            stderr_sink,
+            _capture_attempt.sink_locks.get(id(stderr_sink))
+            if stderr_sink is not None
+            else None,
+            sys.stderr,
+        ),
         daemon=True,
-    ).start()
+    )
+    _capture_attempt.threads.extend([stdout_thread, stderr_thread])
+    stdout_thread.start()
+    stderr_thread.start()
     return process
 
 
@@ -689,6 +857,7 @@ def _launch_server_process(
     env: dict,
     return_stdout_stderr: Optional[tuple],
     model: str,
+    _capture_attempt: Optional[_OutputCaptureAttempt] = None,
 ) -> subprocess.Popen:
     """Launch server subprocess with clean environment.
 
@@ -703,6 +872,7 @@ def _launch_server_process(
         command=command,
         env=child_env,
         return_stdout_stderr=return_stdout_stderr,
+        _capture_attempt=_capture_attempt,
     )
 
 
@@ -771,6 +941,12 @@ def popen_launch_server(
 
     `device` is one of "auto", "cuda", "rocm", "cpu";
     `num_replicas` applies to mixed PD mode.
+    Seekable, truncatable `return_stdout_stderr` sinks (excluding console
+    streams) are rewound to their pre-launch write offset before an
+    offline-to-online retry; blocked sinks that time out during rollback stop
+    capturing on retry while `sys.stdout`/`sys.stderr` continue draining all
+    output, and non-truncatable capture sinks retain output drained before the
+    retry.
     """
     other_args = other_args or []
 
@@ -843,9 +1019,21 @@ def popen_launch_server(
 
     # Track if offline mode was enabled for potential retry
     offline_enabled = env.get("HF_HUB_OFFLINE") == "1"
+    capture_session = (
+        _OutputCaptureSession(return_stdout_stderr) if return_stdout_stderr else None
+    )
+    capture_attempt = (
+        capture_session.new_attempt() if capture_session is not None else None
+    )
 
     # First launch attempt
-    process = _launch_server_process(command, env, return_stdout_stderr, model)
+    process = _launch_server_process(
+        command,
+        env,
+        return_stdout_stderr,
+        model,
+        _capture_attempt=capture_attempt,
+    )
     success, error_msg = _wait_for_server_health(process, base_url, api_key, timeout)
 
     # If offline launch failed and offline was enabled, retry with online mode
@@ -871,9 +1059,21 @@ def popen_launch_server(
             except Exception as e:
                 print(f"CI_OFFLINE: Failed to remove per-run marker: {e}")
 
+        if capture_session is not None and capture_attempt is not None:
+            capture_session.disable_and_rewind(capture_attempt)
+
         # Retry with online mode
         env["HF_HUB_OFFLINE"] = "0"
-        process = _launch_server_process(command, env, return_stdout_stderr, model)
+        retry_capture_attempt = (
+            capture_session.new_attempt() if capture_session is not None else None
+        )
+        process = _launch_server_process(
+            command,
+            env,
+            return_stdout_stderr,
+            model,
+            _capture_attempt=retry_capture_attempt,
+        )
         success, error_msg = _wait_for_server_health(
             process, base_url, api_key, timeout
         )
