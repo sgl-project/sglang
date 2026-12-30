@@ -33,7 +33,7 @@ from sglang.test.mooncake_utils import (
     mooncake_peer,
     peer_layout,
 )
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 FOREGROUND = TransferIntent.FOREGROUND
 
@@ -455,6 +455,34 @@ class TestMiniMaxStateTransfer(CustomTestCase):
                     expected[j][[0, 3]] = 10 * (i + 1)
                 for got, want in zip(dst_layers, expected):
                     np.testing.assert_array_equal(got, want)
+
+    def test_index_dtype_mismatch_rejects_the_peer(self):
+        """SGLANG_OPT_MINIMAX_M3_FP8_INDEX_CACHE on one peer only halves its index-K
+        pages; the sender's stride would put every page past 0 in the wrong place."""
+        src = [np.zeros(4, dtype=np.int32)]
+        for dst_dtype, rejected in ((np.int32, False), (np.int64, True)):
+            with self.subTest(dst=dst_dtype):
+                dst = [np.zeros(4, dtype=dst_dtype)]
+                manager = self._pp_stage_manager(
+                    StateType.MINIMAX_INDEX_K,
+                    src,
+                    [2],
+                    dst,
+                    peer_layout(
+                        state_item_lens=[[dst[0].itemsize]],
+                        state_dim_per_tensor=[[]],
+                        state_layer_ids=[[2]],
+                    ),
+                )
+                manager.kv_shard_state_peer_only = False
+                with published_topology():
+                    checked, reason = manager._validate_peer_state_layout(
+                        manager._peers["cpu"]
+                    )
+                self.assertEqual(checked, not rejected)
+                self.assertEqual(
+                    "item length mismatch" in (reason or ""), rejected, reason
+                )
 
     def test_pp_stage_rejects_decode_peer_without_layer_ids(self):
         src_layers = [np.zeros(2, dtype=np.int32) for _ in range(2)]

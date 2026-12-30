@@ -11,12 +11,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sglang.srt.disaggregation.ascend.conn import AscendKVManager
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.negotiation import negotiate_versions
+from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -41,8 +45,8 @@ def layout(algorithm, *, num_draft_entries=6, num_draft_tokens=5, block_size_fla
         return get_spec_kv_layout(kv_args)
 
 
-def decode_manager(spec_kv_layout):
-    manager = CommonKVManager.__new__(CommonKVManager)
+def decode_manager(spec_kv_layout, cls=CommonKVManager):
+    manager = cls.__new__(cls)
     manager.prefill_info_table = {}
     manager.kv_args = SimpleNamespace(
         page_size=PAGE, engine_rank=0, watermark_policy=None
@@ -170,6 +174,41 @@ class TestSpecKVLayout(CustomTestCase):
         ):
             self.assertTrue(manager.try_ensure_parallel_info("prefill:8998"))
         self.assertEqual(len(manager.prefill_info_table), 1)
+
+
+class TestMiniMaxAttentionTpMismatch(CustomTestCase):
+    """A TP4 decode took no FP8-KV MiniMax prefill of another attention TP size, so a
+    PP4 x TP1 prefill could not feed it. Only a sender that slices the token-major KV
+    by heads may be admitted, and only for the components it can slice."""
+
+    def _admits(self, cls, *, dense=False, page_row=False, hisparse=False):
+        manager = decode_manager({}, cls)
+        manager.attn_tp_size = 4
+        manager.kv_args.main_kv_page_row = page_row
+        manager.kv_args.state_types = [StateType.MINIMAX_INDEX_K] + (
+            [StateType.MINIMAX_DENSE_KV] if dense else []
+        )
+        with (
+            published_topology(enable_hisparse=hisparse),
+            patch(
+                "sglang.srt.disaggregation.common.conn.requests.get",
+                return_value=prefill_info(None, pp_size=4),
+            ),
+        ):
+            try:
+                return manager.try_ensure_parallel_info("prefill:8998")
+            except RuntimeError as e:
+                self.assertIn("different attention TP sizes", str(e))
+                return False
+
+    def test_only_a_head_slicing_sender_is_admitted(self):
+        self.assertTrue(self._admits(MooncakeKVManager))
+        self.assertTrue(self._admits(MooncakeKVManager, page_row=True))
+        for cls in (AscendKVManager, NixlKVManager):
+            with self.subTest(cls=cls.__name__):
+                self.assertFalse(self._admits(cls))
+        self.assertFalse(self._admits(MooncakeKVManager, dense=True))
+        self.assertFalse(self._admits(MooncakeKVManager, hisparse=True))
 
 
 class TestSpecKVLayoutBootstrap(CustomTestCase):

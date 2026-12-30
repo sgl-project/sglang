@@ -31,6 +31,9 @@ _DSV4_KVCACHE_STATE_TYPES = (StateType.DSV4_C128,)
 class AscendKVManager(MooncakeKVManager):
     # Reuses Mooncake's messages but has no export codec of its own yet.
     supported_versions = LEGACY_VERSIONS
+    # NPU pools are paged: a buffer's first dimension is a page, not the token that
+    # send_kvcache_slice strides by.
+    slices_minimax_token_major_kv = False
 
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
         return (
