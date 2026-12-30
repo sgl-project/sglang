@@ -579,9 +579,14 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
     # ------------------------------------------------------------------
     def _index_pages(self) -> int:
         buf = self.kv_pool.get_index_k_buffer(0)
-        # Page-major [pages, page_size, ...] here, so dim 0 is a page count;
-        # flatten first, then divide, exactly as index_kv_view reshapes.
-        return buf.numel() // (self.block_size * self.idx_head_dim)
+        # NPU paged pools expose [pages, block, head, dim], while token-major
+        # pools (GPU [slots, 1, dim], NPU FIA [slots, 1, 1, dim], and test
+        # doubles [slots, 1]) count slots on dim 0.  Branch on the layout
+        # instead of an instance attribute so metadata-only callers that skip
+        # __init__ still work.
+        if buf.dim() == 4 and buf.shape[1] == self.block_size:
+            return buf.shape[0]
+        return buf.shape[0] // self.block_size
 
     def index_kv_view(self, layer_id: int) -> torch.Tensor:
         """Index side cache as ``[num_pages, block_size, idx_head_dim]``."""
