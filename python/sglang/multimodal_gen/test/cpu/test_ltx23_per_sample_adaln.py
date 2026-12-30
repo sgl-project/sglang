@@ -7,20 +7,26 @@ import torch
 
 import sglang.multimodal_gen.runtime.models.dits.ltx_2 as ltx_2
 from sglang.multimodal_gen.configs.models.dits.ltx_2 import LTX2ArchConfig, LTX2Config
-from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-    maybe_init_distributed_environment_and_model_parallel,
-    model_parallel_is_initialized,
-)
 from sglang.multimodal_gen.runtime.layers.attention import layer
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPABackend
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising import (
     LTX2DenoisingStage,
 )
-from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
-    ensure_distributed_env_defaults,
+from sglang.multimodal_gen.test.unit.conftest import (
+    single_process_model_parallel_context,
 )
 from sglang.test.test_utils import CustomTestCase
+
+_MODULE_STACK = ExitStack()
+
+
+def setUpModule():
+    _MODULE_STACK.enter_context(single_process_model_parallel_context())
+
+
+def tearDownModule():
+    _MODULE_STACK.close()
 
 
 class TestLTX23PerSampleAdaLN(CustomTestCase):
@@ -38,9 +44,6 @@ class TestLTX23PerSampleAdaLN(CustomTestCase):
 
     @torch.no_grad()
     def test_one_row_per_sample_matches_per_token_rows(self):
-        if not model_parallel_is_initialized():
-            ensure_distributed_env_defaults()
-            maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
         with ExitStack() as stack:
             for name, value in (
                 ("get_attn_backend", SDPABackend),
