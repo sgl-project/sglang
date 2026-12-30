@@ -103,7 +103,10 @@ def _apply_image_processor_backend(
         return processor
 
     image_processor = processor.image_processor
-    if getattr(image_processor, "backend", None) == backend:
+    if getattr(image_processor, "backend", None) == backend or (
+        image_processor is not None
+        and type(image_processor).__module__.startswith("sglang.")
+    ):
         return processor
 
     image_processor_kwargs = dict(kwargs)

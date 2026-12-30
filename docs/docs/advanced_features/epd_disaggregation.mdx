@@ -136,27 +136,24 @@ At a high level, the encoder checks whether the image embedding already exists i
 
 To enable it:
 
-- install and configure Mooncake in the same way as other SGLang Mooncake integrations,
+- start a Mooncake master service and pass `--mm-global-cache-mooncake-master` together with `--mm-global-cache-dram-size` (plus optional `--mm-global-cache-backend-extra-config`),
 - add `--enable-mm-global-cache` on the encoder server.
 
-`--enable-mm-global-cache` controls **whether multimodal embeddings are looked up and stored in the global Mooncake cache**. It is separate from `--encoder-transfer-backend`, which only controls encoder output transport.
+`--enable-mm-global-cache` controls **whether multimodal embeddings are looked up and stored in the global Mooncake cache** and uses dedicated `--mm-global-cache-*` flags (`SGLANG_MM_GLOBAL_CACHE_*` env vars) isolated from KV HiCache `MOONCAKE_*` settings. It is separate from `--encoder-transfer-backend`, which controls encoder output transport.
 
-For Mooncake deployment and configuration details, see [HiCache best practices](./hicache_best_practices#deployment-with-mooncake) and the [Mooncake backend README](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/mooncake_store/README.md).
+Note: Legacy `MOONCAKE_MASTER` / `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` fallback for `--enable-mm-global-cache` is deprecated; configure `--mm-global-cache-mooncake-master` (or `SGLANG_MM_GLOBAL_CACHE_MOONCAKE_MASTER`), `--mm-global-cache-dram-size` (`SGLANG_MM_GLOBAL_CACHE_DRAM_SIZE`), and `--mm-global-cache-backend-extra-config` (`SGLANG_MM_GLOBAL_CACHE_BACKEND_EXTRA_CONFIG`) explicitly so multimodal embedding storage stays isolated from KV HiCache.
 
 Example:
 
 ```bash Command
-# Shared Mooncake configuration
-export MOONCAKE_TE_META_DATA_SERVER="http://127.0.0.1:8080/metadata"
-export MOONCAKE_MASTER="127.0.0.1:50051"
-export MOONCAKE_PROTOCOL="rdma"
-export MOONCAKE_GLOBAL_SEGMENT_SIZE="4gb"
-
-# encoder with global multimodal cache enabled
+# encoder with global multimodal cache and 0-GPU Host DRAM donor enabled
 sglang serve \
   --model-path Qwen/Qwen3-VL-8B-Instruct \
   --encoder-only \
   --enable-mm-global-cache \
+  --mm-global-cache-mooncake-master 127.0.0.1:50051 \
+  --mm-global-cache-dram-size 4gb \
+  --mm-global-cache-backend-extra-config '{"protocol":"rdma","metadata_server":"http://127.0.0.1:8080/metadata"}' \
   --port 30000
 
 # language-only server
@@ -170,6 +167,8 @@ sglang serve \
 Notes:
 
 - This cache is for **multimodal encoder embeddings**, not the language model KV cache.
+- `--mm-global-cache-dram-size` specifies per-local-GPU Host DRAM donated by a managed 0-GPU node donor subprocess (`per_gpu_size × local_gpus`), and is required whenever GPU HBM segment mounting is disabled or unavailable (e.g. `protocol="tcp"`, `MOONCAKE_GPU_SEGMENT_SIZE=0`, or legacy push / ZMQ transfer backends with explicit `--mm-global-cache-mooncake-master`). Under RDMA with `SGLANG_EPD_PULL_CACHE=1`, the HTTP Mooncake pull-cache encoder (`--tp-size 1`, image modality) mounts 85% of free GPU HBM by default (tunable via `MOONCAKE_GPU_SEGMENT_SIZE`; minimum 16 GiB headroom tunable via `MOONCAKE_GPU_MIN_HEADROOM_GB`).
+- When opting into stateless Mooncake pull-cache (`SGLANG_EPD_PULL_CACHE=1` with `--encoder-transfer-backend mooncake`), prefill / non-decode `--language-only` servers receive Mooncake store connection metadata from encoder tickets, require `dp_attention` disabled (`--dp-size 1` / `--attn-dp-size 1`), and can optionally pass `--mm-global-cache-backend-extra-config` to pin reader `ib_device`.
 - The feature currently uses Mooncake as the shared backing store.
 - It works on NVIDIA CUDA and Ascend NPU. The host staging path resolves the device module (`torch.cuda` or `torch.npu`) for its copy streams and events, so no CUDA-specific setup is required on Ascend.
 - It can be enabled regardless of which `--encoder-transfer-backend` you use.

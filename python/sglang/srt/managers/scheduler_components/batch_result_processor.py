@@ -1898,8 +1898,15 @@ class SchedulerBatchResultProcessor:
     ) -> None:
         """Release a request whose step committed no output."""
         release_held_video_tail(req.rid)
-        if req.multimodal_inputs is not None and req.session is None:
-            req.multimodal_inputs.release_features()
+        if req.multimodal_inputs is not None:
+            if req.session is None:
+                req.multimodal_inputs.release_features()
+            else:
+                from sglang.srt.disaggregation.encoder.receiver import (
+                    release_epd_slots,
+                )
+
+                release_epd_slots(req.multimodal_inputs)
         release = partial(
             self._release_finished_req, req, checkpoint=False, committed=False
         )
@@ -1952,8 +1959,21 @@ class SchedulerBatchResultProcessor:
 
             # delete feature to save memory
             release_held_video_tail(req.rid)
-            if req.multimodal_inputs is not None and req.session is None:
-                req.multimodal_inputs.release_features()
+            if req.multimodal_inputs is not None:
+                if req.session is None:
+                    req.multimodal_inputs.release_features()
+                elif isinstance(req.finished_reason, FINISH_ABORT):
+                    from sglang.srt.disaggregation.encoder.receiver import (
+                        release_epd_slots,
+                    )
+
+                    release_epd_slots(req.multimodal_inputs)
+                else:
+                    from sglang.srt.disaggregation.encoder.receiver import (
+                        release_session_epd_mm,
+                    )
+
+                    release_session_epd_mm(req)
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 

@@ -161,6 +161,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
             )
         scheduler = SimpleNamespace(
             mm_receiver=receiver,
+            _abort_prefetched_requests=lambda _req: None,
             request_lists=lambda: {},
             collect_inflight_reqs=lambda: [],
         )

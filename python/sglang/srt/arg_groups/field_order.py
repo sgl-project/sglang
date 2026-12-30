@@ -647,5 +647,9 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_mamba_dtype",
     "elastic_ep_live_scale",
     "model_forward_backend",
+    "decode_mm_metadata_only",
+    "mm_global_cache_mooncake_master",
+    "mm_global_cache_dram_size",
+    "mm_global_cache_backend_extra_config",
 )
 # fmt: on

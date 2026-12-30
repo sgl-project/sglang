@@ -70,9 +70,11 @@ from sglang.srt.multimodal.transport.feature_transport import (
 )
 from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_mm,
     get_serving,
+    is_pure_pd_decode,
 )
 from sglang.srt.utils import envs, is_cuda_alike, logger
 from sglang.srt.utils.device import get_device_sm, is_cuda
@@ -277,6 +279,8 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # process shares its GPU with the scheduler); the other outcome is a 500.
     retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
+    epd_prefer_tokenized_input = False
+    decode_mm_metadata_by_default = False
     generates_input_ids_from_raw_prompt = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
@@ -765,6 +769,33 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             video_token_id=getattr(self, "VIDEO_TOKEN_ID", None),
         )
 
+    def epd_image_identity(self, source, content_hash=None):
+        """EPD encoder capability: identify one image from its header, before
+        any pixel decoding.
+
+        Returns (snapshot, config, grid_thw, item_hash), where grid_thw is the
+        patch grid full preprocessing will produce and equal item_hash values
+        imply identical preprocessed pixels; or None when only full
+        preprocessing can tell.
+        """
+        return None
+
+    def epd_preprocess_image(self, snapshot, config):
+        """Full preprocessing of one image identified by epd_image_identity:
+        returns (pixel_values, grid_thw)."""
+        raise NotImplementedError
+
+    async def process_mm_metadata_async(
+        self,
+        image_data: Optional[list],
+        audio_data: Optional[list],
+        input_text: str | list[int],
+        request_obj,
+        **kwargs,
+    ) -> Optional[MultimodalProcessorOutput]:
+        """Build header-only multimodal metadata on PD decode workers when supported."""
+        return None
+
     def get_validated_mm_data(
         self,
         prompt,
@@ -882,6 +913,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         videos=None,
         audios=None,
         processor=None,
+        processor_image_config: Optional[Dict[str, Any]] = None,
         processor_video_config: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> dict:
@@ -892,8 +924,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         if images:
             kwargs["images"] = images
-            if self.image_config:
-                kwargs.setdefault("images_kwargs", {}).update(self.image_config)
+            image_config = (
+                self.image_config
+                if processor_image_config is None
+                else processor_image_config
+            )
+            if image_config:
+                kwargs.setdefault("images_kwargs", {}).update(image_config)
         if videos:
             kwargs["videos"] = videos
             video_config = (
@@ -1746,12 +1783,102 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
         return all_collected_items, input_ids, ret
 
+    # Audited processors whose models consume scheduler ``precomputed_embeddings``
+    # (2D [num_tokens, expected_dim]) opt in to normalize PRECOMPUTED_EMBEDDING
+    # items before transport/identity finalization; other processors (e.g. Gemma 3,
+    # InternVL, Cosmos3, MiniCPMV) preserve their existing tensor layouts.
+    normalize_precomputed_embeddings: bool = False
+
+    def _expected_precomputed_embedding_dim(
+        self, modality: Optional[Modality] = None
+    ) -> Optional[int]:
+        hf_config = self.__dict__.get("hf_config")
+        if hf_config is None:
+            return None
+        thinker_cfg = getattr(hf_config, "thinker_config", None)
+        text_cfg = getattr(thinker_cfg, "text_config", None) or getattr(
+            hf_config, "text_config", None
+        )
+        default_dim = None
+        for cfg in (text_cfg, thinker_cfg, hf_config):
+            if cfg is None:
+                continue
+            hidden = getattr(cfg, "hidden_size", None)
+            if isinstance(hidden, int) and not isinstance(hidden, bool) and hidden > 0:
+                default_dim = hidden
+                break
+
+        if modality in (Modality.IMAGE, Modality.VIDEO):
+            vision_cfg = getattr(thinker_cfg, "vision_config", None) or getattr(
+                hf_config, "vision_config", None
+            )
+            if vision_cfg is not None:
+                out_hs = getattr(vision_cfg, "out_hidden_size", None)
+                base_vis = (
+                    out_hs
+                    if isinstance(out_hs, int)
+                    and not isinstance(out_hs, bool)
+                    and out_hs > 0
+                    else default_dim
+                )
+                if base_vis is not None:
+                    ds = getattr(vision_cfg, "deepstack_visual_indexes", None)
+                    if isinstance(ds, (list, tuple)) and ds:
+                        return base_vis * (1 + len(ds))
+                    return base_vis
+        elif modality == Modality.AUDIO:
+            audio_cfg = getattr(thinker_cfg, "audio_config", None) or getattr(
+                hf_config, "audio_config", None
+            )
+            if audio_cfg is not None:
+                for attr in ("output_dim", "d_model"):
+                    val = getattr(audio_cfg, attr, None)
+                    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                        return val
+        return default_dim
+
+    def _normalize_precomputed_embedding_items(
+        self, mm_items: List[MultimodalDataItem]
+    ) -> None:
+        if vars(type(self)).get("normalize_precomputed_embeddings") is not True:
+            return
+        for item in mm_items:
+            if getattr(item, "format", None) != MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
+                continue
+            emb = (
+                item.precomputed_embeddings
+                if item.precomputed_embeddings is not None
+                else item.feature
+            )
+            if not isinstance(emb, torch.Tensor):
+                raise ValueError("Precomputed embedding input requires a Tensor")
+            if emb.ndim != 2:
+                raise ValueError(
+                    f"Precomputed embedding must be 2D, got shape {tuple(emb.shape)}"
+                )
+            if item.offsets is not None:
+                expected_rows = sum(end - start + 1 for start, end in item.offsets)
+                if emb.shape[0] != expected_rows:
+                    raise ValueError(
+                        f"Precomputed embedding has {emb.shape[0]} rows, "
+                        f"expected {expected_rows}"
+                    )
+            expected_dim = self._expected_precomputed_embedding_dim(item.modality)
+            if expected_dim is not None and emb.shape[-1] != expected_dim:
+                raise ValueError(
+                    f"Precomputed embedding has hidden size {emb.shape[-1]}, "
+                    f"expected {expected_dim}"
+                )
+            item.precomputed_embeddings = emb
+            item.feature = None
+
     def _finalize_mm_items(
         self,
         mm_items: List[MultimodalDataItem],
         *,
         images: Optional[List[Any]],
     ) -> List[MultimodalDataItem]:
+        self._normalize_precomputed_embedding_items(mm_items)
         mm_items = self._postprocess_mm_items_before_transport(
             mm_items,
             images=images,
@@ -1906,3 +2033,42 @@ class AudioTranscriptionMixin:
             add_generation_prompt=True,
             tokenize=False,
         )
+
+
+def processor_supports_decode_mm_metadata(processor_or_cls: Any) -> bool:
+    """Whether ``processor_or_cls`` implements header-only PD decode metadata."""
+    if processor_or_cls is None:
+        return False
+    if isinstance(processor_or_cls, type):
+        method = getattr(processor_or_cls, "process_mm_metadata_async", None)
+        return (
+            callable(method)
+            and method is not BaseMultimodalProcessor.process_mm_metadata_async
+        )
+    if isinstance(processor_or_cls, BaseMultimodalProcessor):
+        return (
+            type(processor_or_cls).process_mm_metadata_async
+            is not BaseMultimodalProcessor.process_mm_metadata_async
+            or "process_mm_metadata_async" in processor_or_cls.__dict__
+        )
+    return callable(getattr(processor_or_cls, "process_mm_metadata_async", None))
+
+
+def is_decode_mm_metadata_enabled(processor_or_cls: Any) -> bool:
+    """Whether static pure-PD decode header-only metadata mode is enabled."""
+    if not is_pure_pd_decode() or not processor_supports_decode_mm_metadata(
+        processor_or_cls
+    ):
+        return False
+    disagg = get_disagg()
+    return bool(
+        getattr(disagg, "decode_mm_metadata_only", False)
+        or getattr(processor_or_cls, "decode_mm_metadata_by_default", False)
+    )
+
+
+def should_skip_decode_mm_receiver(processor_or_cls: Any) -> bool:
+    """Whether a ``--language-only`` worker should skip EPD bootstrap and receiver."""
+    if not is_decode_mm_metadata_enabled(processor_or_cls):
+        return False
+    return not bool(getattr(get_disagg(), "enable_adaptive_dispatch_to_encoder", False))

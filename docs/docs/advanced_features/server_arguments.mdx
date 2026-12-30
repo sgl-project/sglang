@@ -3674,6 +3674,12 @@ This option does not disable required attention or MoE collectives, including ex
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--decode-mm-metadata-only`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On static pure-PD decode workers (`--disaggregation-mode decode` without `--enable-pd-role-switch`), build image prompts from image headers and content digests without pixel preprocessing or an encoder embedding receiver when supported by the multimodal processor. MiniMax-M3 image-only requests enable this automatically on static pure-PD decode even when this flag is omitted; unsupported processors and non-image requests fall back when available or fail cleanly on `--language-only` workers without an encoder receiver. This flag only skips decode-side multimodal pixel/embedding traffic for token-ID construction; prompt KV cache transfer from prefill to decode still flows over `--disaggregation-transfer-backend`. Ignored on other roles.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--optimistic-prefill-attempts`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of optimistic prefill forward passes that skip the bootstrap wait.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
@@ -3719,7 +3725,7 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--encoder-transfer-backend`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The backend for encoder disaggregation transfer. `auto` selects a model- and TP-aware backend.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The backend for encoder disaggregation transfer (`auto` selects a model- and TP-aware backend). With `mooncake`, legacy HTTP Mooncake push remains the default (`SGLANG_EPD_PULL_CACHE=0`, supporting `TP >= 1` encoders). Opting in with `SGLANG_EPD_PULL_CACHE=1` enables stateless Mooncake EPD pull-cache on pull-capable image processors: `--encoder-only` servers run with `TP=1` (`DP >= 1`) and require explicit `--enable-mm-global-cache` plus explicit `--mm-global-cache-mooncake-master` (or `SGLANG_MM_GLOBAL_CACHE_MOONCAKE_MASTER`), never falling back to legacy `MOONCAKE_MASTER` even without a DRAM donor, and require `--mm-global-cache-dram-size` whenever GPU HBM segment mounting is disabled or unavailable (e.g. `protocol="tcp"` or `MOONCAKE_GPU_SEGMENT_SIZE=0`); `--language-only` prefill/non-decode workers require `dp_attention` disabled (`--dp-size 1` / `--attn-dp-size 1`) and shard/pull embeddings on PP stage 0 across `TP` (and `CP` with `dp_size=1`, including `PP > 1`) into a registered CPU pool (`SGLANG_EPD_CPU_CACHE_POOL_SIZE_GB`), resolving optional reader `ib_device` via `--mm-global-cache-backend-extra-config` or `--disaggregation-ib-device`. Unsupported non-image modalities (video/audio) are rejected with HTTP 400 in pull-cache mode (use `SGLANG_EPD_PULL_CACHE=0` legacy push/ZMQ for those modalities). Tickets validate `protocol_version`, `weight_version`, `cache_namespace`, `embedding_dim`, `embedding_dtype`, and Mooncake store identity across mixed-version or rolling weight-update deployments; encoder admission saturation, ViT forward stalls, Mooncake L2 misses/timeouts, and stale or mixed `weight_version` tickets return retryable pre-stream HTTP 503 responses (configure routers to retry pre-stream 503s without tripping circuit breakers). In multi-turn sessions, historical pull-cache embeddings are released after turn completion; if KV eviction, `/flush_cache`, or memory release drops cached KV below the released media boundary, continuation turns return HTTP 503 so clients can replay the full media and conversation history in a new request or session rather than retrying the stale session ID.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code>, <code>zmq_to_scheduler</code>, <code>zmq_to_tokenizer</code>, <code>mooncake</code></td>
     </tr>
@@ -3978,9 +3984,27 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-mm-global-cache`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable Mooncake-backed global multimodal embedding cache on encoder servers so repeated images can reuse cached ViT embeddings instead of recomputing them.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable Mooncake-backed global multimodal embedding cache on encoder servers so repeated images can reuse cached ViT embeddings instead of recomputing them. Required (together with explicit `--mm-global-cache-mooncake-master` or `SGLANG_MM_GLOBAL_CACHE_MOONCAKE_MASTER`) on active stateless pull-cache `--encoder-only` servers (`SGLANG_EPD_PULL_CACHE=1` with `--encoder-transfer-backend mooncake`); optional on legacy Mooncake push encoders (including `TP > 1`, where rank 0 accesses the global cache and broadcasts the cache-hit mask across TP ranks).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-global-cache-mooncake-master`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Mooncake master address (<code>host:port</code>) for the multimodal global embedding cache and node-level 0-GPU Host DRAM segment donor.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-global-cache-dram-size`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Host DRAM quota per local GPU contributed by this SGLang node process to the multimodal Mooncake global cache (explicit byte size, e.g. <code>25gb</code> on an 8-GPU node mounts 200 GiB total, or <code>192gb</code> on a 1-GPU `--encoder-only` node; <code>0</code> or unset disables; percentages are rejected).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-global-cache-backend-extra-config`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Extra backend config (inline JSON or <code>@file</code>) for the multimodal global embedding cache and DRAM donor. Allowed keys: <code>protocol</code>, <code>metadata_server</code>, <code>ib_device</code> (or <code>device_name</code>), <code>tenant_id</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
 </tbody>
 </table>

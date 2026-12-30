@@ -264,6 +264,38 @@ def supports_pd_decode_metadata_only_mm_inputs(model_config: ModelConfig) -> boo
     return vars(model_cls).get("supports_pd_decode_metadata_only_mm_inputs") is True
 
 
+# EPD-allowed architectures that omit their local encoder(s) under
+# config.language_only without declaring vision_weight_prefixes.
+_LANGUAGE_ONLY_OMITTED_ENCODER_ARCHS = frozenset(
+    {
+        "Dots3NoteForCausalLM",
+        "KimiVLForConditionalGeneration",
+    }
+)
+
+
+def model_skips_vision_tower_in_language_only(model_config: ModelConfig) -> bool:
+    """Whether this architecture omits its local encoder in non-adaptive --language-only mode."""
+    from sglang.srt.models.registry import ModelRegistry
+
+    hf_config = getattr(model_config, "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or []
+    if any(arch in _LANGUAGE_ONLY_OMITTED_ENCODER_ARCHS for arch in architectures):
+        return True
+    if getattr(model_config, "model_impl", None) is not None:
+        try:
+            model_cls, _ = get_model_architecture(model_config)
+        except Exception:
+            model_cls = None
+        if model_cls is not None:
+            return bool(getattr(model_cls, "vision_weight_prefixes", ()))
+    for arch in architectures:
+        model_cls = ModelRegistry.models.get(arch)
+        if model_cls is not None:
+            return bool(getattr(model_cls, "vision_weight_prefixes", ()))
+    return False
+
+
 def get_resolved_model_impl(model_config: ModelConfig) -> ModelImpl:
     resolved_model_impl = getattr(model_config, "_resolved_model_impl", None)
     if resolved_model_impl is not None:

@@ -376,11 +376,81 @@ def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:
         )
 
 
+def _can_encoder_mount_mm_gpu_hbm(
+    cfg: Any, *, allow_auto_backend: bool = False
+) -> bool:
+    from sglang.srt.disaggregation.encoder.effective_mode import (
+        is_encoder_pull_cache_enabled,
+        is_epd_pull_cache_opt_in,
+    )
+    from sglang.srt.mem_cache.storage.mooncake_store.mm_cache_config import (
+        is_zero_segment_spec,
+        parse_mm_global_cache_extra_config,
+    )
+
+    if not bool(cfg.encoder_only):
+        return False
+    if allow_auto_backend and cfg.encoder_transfer_backend == "auto":
+        pull_possible = (
+            int(cfg.tp_size or 1) == 1
+            and envs.SGLANG_ENCODER_MM_RECEIVER_MODE.get() == "http"
+            and is_epd_pull_cache_opt_in()
+        )
+    else:
+        pull_possible = is_encoder_pull_cache_enabled(
+            encoder_only=True,
+            encoder_transfer_backend=cfg.encoder_transfer_backend,
+        )
+    if not pull_possible:
+        return False
+    raw_extra = cfg.mm_global_cache_backend_extra_config
+    if raw_extra is None or not str(raw_extra).strip():
+        raw_extra = envs.SGLANG_MM_GLOBAL_CACHE_BACKEND_EXTRA_CONFIG.get()
+    extra = parse_mm_global_cache_extra_config(raw_extra)
+    if (extra.get("protocol") or "rdma").lower() != "rdma":
+        return False
+    return not is_zero_segment_spec(envs.MOONCAKE_GPU_SEGMENT_SIZE.get())
+
+
+def handle_mm_global_cache(server_args: Any) -> None:
+    from sglang.srt.disaggregation.encoder.effective_mode import (
+        is_encoder_pull_cache_enabled,
+        validate_active_pull_cache_encoder_mm_store,
+    )
+    from sglang.srt.mem_cache.storage.mooncake_store.mm_cache_config import (
+        validate_mm_global_cache_args,
+    )
+
+    cfg = resolving_view(server_args)
+    if is_encoder_pull_cache_enabled(
+        encoder_only=bool(cfg.encoder_only),
+        encoder_transfer_backend=cfg.encoder_transfer_backend,
+    ):
+        validate_active_pull_cache_encoder_mm_store(cfg)
+    validate_mm_global_cache_args(
+        server_args,
+        can_mount_gpu_hbm=_can_encoder_mount_mm_gpu_hbm(cfg, allow_auto_backend=True),
+    )
+
+
 def handle_encoder_disaggregation(server_args: Any):
     from sglang.srt.arg_groups.model_hook import handle_language_model_only
     from sglang.srt.arg_groups.validation_hook import validate_ib_devices
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
     from sglang.srt.configs.model_config import is_encoderless_language_only_model
+    from sglang.srt.disaggregation.encoder.effective_mode import (
+        EPD_MODE_MOONCAKE_PULL,
+        is_encoder_pull_cache_enabled,
+        resolve_consumer_epd_effective_mode,
+        validate_active_pull_cache_encoder_mm_store,
+    )
+    from sglang.srt.managers.multimodal_processor import (
+        PROCESSOR_MAPPING,
+        import_processors,
+    )
+    from sglang.srt.mem_cache.storage.mooncake_store.mm_cache_config import (
+        validate_mm_global_cache_args,
+    )
     from sglang.srt.server_args import resolve_encoder_transfer_backend
 
     cfg = resolving_view(server_args)
@@ -408,18 +478,8 @@ def handle_encoder_disaggregation(server_args: Any):
             "EncoderBootstrapServer."
         )
 
-    # Validate IB devices when mooncake backend is used
-    if (
-        cfg.disaggregation_transfer_backend == "mooncake"
-        and cfg.disaggregation_mode in ("prefill", "decode")
-    ) or cfg.encoder_transfer_backend == "mooncake":
-        declare_resolution(
-            server_args,
-            "_handle_encoder_disaggregation",
-            disaggregation_ib_device=validate_ib_devices(cfg.disaggregation_ib_device),
-        )
-
-    # Validate model type for encoder disaggregation
+    # Resolve model architecture and effective encoder_transfer_backend BEFORE
+    # validating IB devices, active pull-cache MM store, and TP restrictions.
     hf_config = model_config_of(server_args).hf_config
     model_arch = hf_config.architectures[0]
     if cfg.encoder_transfer_backend == "auto":
@@ -437,6 +497,70 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+
+    # Validate IB devices when mooncake backend is used
+    if (
+        cfg.disaggregation_transfer_backend == "mooncake"
+        and cfg.disaggregation_mode in ("prefill", "decode")
+    ) or cfg.encoder_transfer_backend == "mooncake":
+        declare_resolution(
+            server_args,
+            "_handle_encoder_disaggregation",
+            disaggregation_ib_device=validate_ib_devices(cfg.disaggregation_ib_device),
+        )
+
+    if is_encoder_pull_cache_enabled(
+        encoder_only=bool(cfg.encoder_only),
+        encoder_transfer_backend=cfg.encoder_transfer_backend,
+    ):
+        validate_active_pull_cache_encoder_mm_store(cfg)
+        if cfg.tp_size != 1:
+            raise ValueError(
+                "Active Mooncake pull-cache encoder (--encoder-only with "
+                "effective --encoder-transfer-backend mooncake and "
+                "SGLANG_EPD_PULL_CACHE=1) only supports --tp-size 1; "
+                f"got --tp-size {cfg.tp_size}. Use --dp-size > 1 for multi-GPU "
+                "pull-cache encoders, or set SGLANG_EPD_PULL_CACHE=0 for TP>1 "
+                "legacy push."
+            )
+    if bool(cfg.encoder_only):
+        validate_mm_global_cache_args(
+            server_args,
+            can_mount_gpu_hbm=_can_encoder_mount_mm_gpu_hbm(
+                cfg, allow_auto_backend=False
+            ),
+        )
+    if bool(cfg.language_only) and cfg.encoder_transfer_backend == "mooncake":
+        view = resolved_view(server_args)
+        dp_attn_width = max(int(view.attn_dp_size or 1), 1)
+        legacy_dp_attn = bool(getattr(cfg, "enable_dp_attention", False)) and (
+            int(cfg.dp_size or 1) > 1
+        )
+        if attn_dp_enabled_of(view) or legacy_dp_attn:
+            import_processors("sglang.srt.multimodal.processors")
+            proc_cls = next(
+                (
+                    cls
+                    for arch_cls, cls in PROCESSOR_MAPPING.items()
+                    if arch_cls.__name__ in hf_config.architectures
+                ),
+                None,
+            )
+            eff_mode = resolve_consumer_epd_effective_mode(
+                language_only=True,
+                encoder_transfer_backend=cfg.encoder_transfer_backend,
+                disaggregation_mode=cfg.disaggregation_mode,
+                enable_pd_role_switch=bool(cfg.enable_pd_role_switch),
+                processor_or_cls=proc_cls,
+                hf_config_present=(proc_cls is not None),
+            )
+            if eff_mode == EPD_MODE_MOONCAKE_PULL:
+                eff_dp = max(dp_attn_width, int(cfg.dp_size or 1))
+                raise ValueError(
+                    "Mooncake EPD pull-cache is not supported with "
+                    f"enable_dp_attention (dp_size={eff_dp} > 1) on "
+                    "prefill/non-decode servers."
+                )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",

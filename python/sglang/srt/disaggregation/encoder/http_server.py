@@ -79,7 +79,10 @@ dp_dispatcher: Optional["DPDispatcher"] = None
 async def _lifespan(app: FastAPI):
     if dp_dispatcher is not None:
         dp_dispatcher.start()
-        yield
+        try:
+            yield
+        finally:
+            await dp_dispatcher.stop()
         return
     if local_runtime is not None:
         local_runtime.start()
@@ -199,32 +202,48 @@ def _unregister_encoder_url_from_bootstrap():
 def launch_server(server_args: ServerArgs):
     global dp_dispatcher, encoder, encoder_scheduler, local_runtime, send_sockets
 
+    from sglang.srt.mem_cache.storage.mooncake_store.segment_donor import (
+        maybe_launch_mm_dram_donor,
+    )
+
     configure_logger(server_args, prefix=" encode_server")
     publish(server_args, role="encoder")
-    if get_parallel().num_dp_ranks > 1:
-        dp_dispatcher = launch_dp_runtime(server_args)
-        # runtime initializes multiprocess metrics before spawning;
-        # HTTP only exposes their endpoint.
-        if get_observability().enable_metrics:
-            add_prometheus_middleware(app)
-    else:
-        local_runtime = launch_local_runtime(server_args)
-        # Compatibility aliases for the existing HTTP request path. Runtime is
-        # now the sole constructor and lifecycle owner of these objects.
-        encoder = local_runtime.encoder
-        encoder_scheduler = local_runtime.scheduler
-        send_sockets = local_runtime.send_sockets
-        if get_observability().enable_metrics:
-            add_prometheus_middleware(app)
+    with maybe_launch_mm_dram_donor(server_args):
+        try:
+            if get_parallel().num_dp_ranks > 1:
+                dp_dispatcher = launch_dp_runtime(server_args)
+                # runtime initializes multiprocess metrics before spawning;
+                # HTTP only exposes their endpoint.
+                if get_observability().enable_metrics:
+                    add_prometheus_middleware(app)
+            else:
+                local_runtime = launch_local_runtime(server_args)
+                # Compatibility aliases for the existing HTTP request path. Runtime is
+                # now the sole constructor and lifecycle owner of these objects.
+                encoder = local_runtime.encoder
+                encoder_scheduler = local_runtime.scheduler
+                send_sockets = local_runtime.send_sockets
+                if get_observability().enable_metrics:
+                    add_prometheus_middleware(app)
 
-    # Register this encoder's URL with prefill server(s) if configured.
-    if get_disagg().encoder_register_urls:
-        import atexit
+            # Register this encoder's URL with prefill server(s) if configured.
+            if get_disagg().encoder_register_urls:
+                import atexit
 
-        _register_encoder_url_with_bootstrap()
-        atexit.register(_unregister_encoder_url_from_bootstrap)
+                _register_encoder_url_with_bootstrap()
+                atexit.register(_unregister_encoder_url_from_bootstrap)
 
-    uvicorn.run(app, host=get_serving().host, port=get_serving().port)
+            uvicorn.run(app, host=get_serving().host, port=get_serving().port)
+        finally:
+            if dp_dispatcher is not None:
+                asyncio.run(dp_dispatcher.stop())
+                dp_dispatcher = None
+            if local_runtime is not None:
+                asyncio.run(local_runtime.stop())
+                local_runtime = None
+                encoder = None
+                encoder_scheduler = None
+                send_sockets = []
 
 
 def _summarise_dp_broadcast(results: List[dict]) -> Response:
@@ -331,6 +350,19 @@ async def handle_encode_request(request: dict):
     try:
         if time_stats_json:
             request["time_stats_json"] = time_stats_json
+        # Bounded in-flight requests: a slot is held until the result is
+        # released, so prefill back-pressure queues here instead of piling
+        # staged embeddings onto the encoder GPU. Stateless cache_only
+        # requests stage no per-request tensors and self-throttle inside
+        # encode_cache_only_request.
+        if (
+            not request.get("cache_only")
+            and encoder is not None
+            and hasattr(encoder, "admit_request")
+        ):
+            await encoder.admit_request(
+                req_id, timeout=server_module.ENCODER_REQ_TIMEOUT
+            )
         content = await execute_encode_pipeline(
             encoder,
             encoder_scheduler,
@@ -532,6 +564,46 @@ async def handle_scheduler_receive_url_request(request: dict):
     return ORJSONResponse(content=None)
 
 
+@app.post("/update_weight_version")
+async def handle_update_weight_version(request: dict):
+    """Switch the embedding-cache namespace after a vision weight update,
+    draining in-flight requests so no embedding computed with old weights is
+    stored or returned under the new namespace."""
+    if "weight_version" not in request:
+        return ORJSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST,
+            content={"error": "missing weight_version"},
+        )
+    weight_version = request["weight_version"]
+    if dp_dispatcher is not None:
+        try:
+            results = await dp_dispatcher.broadcast(
+                {
+                    "_dp_type": "update_weight_version",
+                    "weight_version": weight_version,
+                }
+            )
+        except MMError as e:
+            return ORJSONResponse(
+                status_code=int(e.code),
+                content={"error": str(e)},
+            )
+        errors = [r.get("_error") for r in results if r.get("_error")]
+        if errors:
+            return ORJSONResponse(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                content={"error": "; ".join(errors)},
+            )
+        return {"weight_version": str(weight_version)}
+    if encoder is None:
+        return ORJSONResponse(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            content={"error": "encoder not ready"},
+        )
+    await encoder.update_weight_version_async(weight_version)
+    return {"weight_version": encoder.weight_version}
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate():
@@ -588,9 +660,16 @@ async def health_generate():
         # request. Serialize its broadcast and rank-0 forward with every other
         # collective dispatch, then recheck whether traffic made the probe
         # unnecessary while it waited for the lock.
+        if encoder.pull_pipeline is not None and encoder.pull_pipeline.is_vit_stalled(
+            HEALTH_CHECK_TIMEOUT
+        ):
+            logger.error(
+                f"Encoder health check failed: ViT forward stalled past {HEALTH_CHECK_TIMEOUT}s"
+            )
+            return Response(status_code=503)
         await encoder.encode_dispatch_lock.acquire()
         owns_dispatch_lock = True
-        if encoder.has_pending_embeddings():
+        if encoder.has_pending_embeddings(max_vit_stall_s=HEALTH_CHECK_TIMEOUT):
             return Response(status_code=200)
         for socket in send_sockets:
             sock_send(socket, dummy_request)
@@ -654,7 +733,7 @@ async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = Non
     req.req_type = ProfileReqType.START_PROFILE
     for socket in send_sockets:
         sock_send(socket, req)
-    ok, msg = encoder.profiler.start(req)
+    ok, msg = await encoder.start_profiler_async(req)
     if ok:
         detail = (
             f"Start profiling. output_dir={encoder.profiler.output_dir} "
@@ -676,10 +755,14 @@ async def stop_profile_async():
         return _summarise_dp_broadcast(results)
     if encoder is None:
         return Response(content="encoder not ready\n", status_code=503)
+    if encoder.profiler is None:
+        return Response(
+            content="profiling not initialized\n", status_code=HTTPStatus.BAD_REQUEST
+        )
     req = ProfileReq(req_type=ProfileReqType.STOP_PROFILE)
     for socket in send_sockets:
         sock_send(socket, req)
-    ok, msg = encoder.profiler.stop()
+    ok, msg = await encoder.stop_profiler_async()
     if ok:
         return Response(content="Stop profiling.\n", status_code=200)
     return Response(

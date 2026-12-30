@@ -50,6 +50,7 @@ from sglang.srt.multimodal.processors.glm4v import (
 from sglang.srt.multimodal.processors.qwen_vl import preprocess_video
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_mm,
     get_model,
     get_parallel,
@@ -157,11 +158,43 @@ class EncoderPreprocessor:
         self.model_audio_sr = self._resolve_audio_sr()
         logger.info(f"Resolved model audio sample rate: {self.model_audio_sr} Hz")
 
+        from sglang.srt.disaggregation.encoder.effective_mode import (
+            is_encoder_pull_cache_enabled,
+        )
+
+        try:
+            transfer_backend = get_disagg().encoder_transfer_backend
+        except ValueError:
+            transfer_backend = (
+                server_args.encoder_transfer_backend
+                if server_args is not None
+                and hasattr(server_args, "encoder_transfer_backend")
+                else None
+            )
+        encoder_only = (
+            bool(server_args.encoder_only)
+            if server_args is not None and hasattr(server_args, "encoder_only")
+            else True
+        )
+        pull_cache_active = is_encoder_pull_cache_enabled(
+            encoder_only=encoder_only,
+            encoder_transfer_backend=transfer_backend,
+        )
+        preproc_workers = (
+            envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+            if envs.SGLANG_ENCODER_PREPROC_WORKERS.is_set() or not pull_cache_active
+            else 12
+        )
+        mm_load_workers = (
+            envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+            if envs.SGLANG_ENCODER_MM_LOAD_WORKERS.is_set() or not pull_cache_active
+            else 16
+        )
         self.preproc_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_PREPROC_WORKERS.get()
+            max_workers=preproc_workers
         )
         self.io_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=envs.SGLANG_ENCODER_MM_LOAD_WORKERS.get()
+            max_workers=mm_load_workers
         )
 
     # ------------------------------------------------------------------

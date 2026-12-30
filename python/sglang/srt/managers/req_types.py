@@ -108,6 +108,17 @@ def _compute_pad_values(identity: bytes) -> Tuple[int, ...]:
 # back unchanged (tuples, dataclasses, transport proxies); see map_object_fields.
 MultimodalDataValue: TypeAlias = object
 
+_EPD_TRANSIENT_METADATA_KEYS = frozenset(
+    {
+        "epd_seg_owner",
+        "epd_seg_cache_ref",
+        "epd_mc_cfg",
+        "epd_weight_version",
+        "_epd_seg_released",
+        "_epd_slot_holder",
+    }
+)
+
 
 class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=True):
     """
@@ -251,13 +262,21 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             resolve_multimodal_item_identity,
         )
 
+        metadata = self.model_specific_data
+        if metadata and any(k in _EPD_TRANSIENT_METADATA_KEYS for k in metadata):
+            metadata = {
+                k: v
+                for k, v in metadata.items()
+                if k not in _EPD_TRANSIENT_METADATA_KEYS
+            }
+
         return resolve_multimodal_item_identity(
             existing_hash=hash_hint,
             feature=self.feature,
             precomputed_embeddings=self.precomputed_embeddings,
             modality=self.modality.name,
             input_format=self.format.name,
-            metadata=self.model_specific_data,
+            metadata=metadata,
             namespace=self.processor_fingerprint,
         )
 
@@ -862,6 +881,9 @@ class MultimodalInputs:
 
     def release_features(self):
         """Release feature tensors to free GPU memory."""
+        from sglang.srt.disaggregation.encoder.receiver import release_epd_slots
+
+        release_epd_slots(self)
         for item in self.mm_items:
             try:
                 # Release both deferred features that were never used and

@@ -22,6 +22,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     CheckpointReqInput,
+    EPDPullStatusReq,
     FlushCacheReqInput,
     PreparedRequestBatchWire,
     RequestBatchWire,
@@ -143,6 +144,27 @@ class SchedulerRequestReceiver:
             self.mm_request_processor.prepare_features(recv_reqs)
 
         return recv_reqs
+
+    def recv_request_frame(
+        self,
+        local_reqs: Optional[List[AbortReq]] = None,
+        *,
+        preserve_last_header: bool = False,
+    ) -> tuple[
+        List[Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput, Any]],
+        Optional[RequestHeader],
+    ]:
+        """Receive one ``(reqs, header)`` frame, optionally preserving ``last_header``."""
+        prior_header = self.last_header
+        if preserve_last_header:
+            self.last_header = None
+        try:
+            reqs = self.recv_requests(local_reqs=local_reqs)
+            polled_header = self.last_header
+        finally:
+            if preserve_last_header:
+                self.last_header = prior_header
+        return reqs, polled_header
 
     def send_pp_reqs(self, reqs: List) -> List[P2PWork]:
         """Relay a stage's requests and frame header to the next PP stage."""
@@ -280,6 +302,7 @@ def _split_work_and_control_reqs(recv_reqs: List) -> tuple[List, List]:
                 BatchTokenizedGenerateReqInput,
                 BatchTokenizedEmbeddingReqInput,
                 AbortReq,
+                EPDPullStatusReq,
             ),
         ) or (
             isinstance(req, (FlushCacheReqInput, CheckpointReqInput)) and req.pp_probe

@@ -80,7 +80,15 @@ from sglang.srt.configs.nemotron_decision import (
     validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+from sglang.srt.disaggregation.encoder.effective_mode import (
+    EPD_MODE_DECODE_MM_METADATA,
+    is_epd_segmented_item,
+    resolve_consumer_epd_effective_mode,
+)
+from sglang.srt.disaggregation.encoder.receiver import (
+    MMReceiverBase,
+    create_mm_receiver,
+)
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
@@ -193,8 +201,14 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.modality import MultimodalInputFormat
 from sglang.srt.multimodal.multimodal_processor_mixin import gpu_mm_request_slot
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultimodalProcessor,
+    is_decode_mm_metadata_enabled,
+    processor_supports_decode_mm_metadata,
+    should_skip_decode_mm_receiver,
+)
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -258,6 +272,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
     get_spec,
+    is_pure_pd_decode,
 )
 from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
@@ -331,11 +346,14 @@ def _validate_watermark_request(sampling_params: SamplingParams) -> None:
 def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
     """Do not silently turn a failed EPD request into local vision work."""
     disagg = get_disagg()
+    waiting_for_encoder = isinstance(request_obj, GenerateReqInput) and bool(
+        request_obj.need_wait_for_mm_inputs
+    )
     if (
         mm_inputs is None
         and disagg.language_only
         and disagg.encoder_transfer_backend == "zmq_to_tokenizer"
-        and request_obj.need_wait_for_mm_inputs
+        and waiting_for_encoder
     ):
         raise fastapi.HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
@@ -352,10 +370,163 @@ def _reject_local_mm_without_encoder(*, mm_needs_remote_encoder: bool):
         raise fastapi.HTTPException(
             status_code=HTTPStatus.SERVICE_UNAVAILABLE,
             detail=(
-                "No encoder is registered with this language-only server, "
-                "which does not load the encoder locally."
+                "This request requires a remote encoder, but no encoder dispatch "
+                "was available. Local multimodal processing is disabled in "
+                "language-only mode."
             ),
         )
+
+
+def _iter_request_media_subrequests(obj):
+    """Yield per-subrequest lists of non-None media items for single or batched requests."""
+    if obj is None:
+        return
+    if (
+        isinstance(obj, GenerateReqInput)
+        and getattr(obj, "is_single", True) is False
+        and isinstance(obj.rid, list)
+    ):
+        num_subreqs = len(obj.rid)
+        for i in range(num_subreqs):
+            sub_items = []
+            for field in ("image_data", "video_data", "audio_data"):
+                field_val = getattr(obj, field, None)
+                if not isinstance(field_val, list) or i >= len(field_val):
+                    continue
+                entry = field_val[i]
+                if entry is None:
+                    continue
+                entries = entry if isinstance(entry, list) else [entry]
+                sub_items.extend(item for item in entries if item is not None)
+            yield sub_items
+        return
+
+    sub_items = []
+    for field in ("image_data", "video_data", "audio_data"):
+        field_val = getattr(obj, field, None)
+        if field_val is None:
+            continue
+        entries = field_val if isinstance(field_val, list) else [field_val]
+        for entry in entries:
+            if entry is None:
+                continue
+            if isinstance(entry, list):
+                sub_items.extend(item for item in entry if item is not None)
+            else:
+                sub_items.append(entry)
+    yield sub_items
+
+
+def _request_has_only_precomputed_embeddings(obj) -> bool:
+    has_any = False
+    for sub_items in _iter_request_media_subrequests(obj):
+        for item in sub_items:
+            has_any = True
+            if (
+                BaseMultimodalProcessor._get_preprocessed_input_format(item)
+                != MultimodalInputFormat.PRECOMPUTED_EMBEDDING
+            ):
+                return False
+    return has_any
+
+
+def _reject_mixed_precomputed_and_raw_epd_media(obj) -> None:
+    for sub_items in _iter_request_media_subrequests(obj):
+        has_precomputed = False
+        has_non_precomputed = False
+        for item in sub_items:
+            if (
+                BaseMultimodalProcessor._get_preprocessed_input_format(item)
+                == MultimodalInputFormat.PRECOMPUTED_EMBEDDING
+            ):
+                has_precomputed = True
+            else:
+                has_non_precomputed = True
+        if has_precomputed and has_non_precomputed:
+            raise ValueError(
+                "Cannot mix precomputed embeddings with raw multimodal inputs in "
+                "--language-only EPD mode."
+            )
+
+
+def _tm_use_decode_mm_metadata(tm, obj=None) -> bool:
+    if not is_decode_mm_metadata_enabled(tm.mm_processor):
+        return False
+    if obj is not None:
+        if has_valid_data(getattr(obj, "video_data", None)) or has_valid_data(
+            getattr(obj, "audio_data", None)
+        ):
+            return False
+        if not has_valid_data(getattr(obj, "image_data", None)):
+            return False
+        if _request_has_only_precomputed_embeddings(obj):
+            return False
+    return True
+
+
+def _tm_epd_dispatch_enabled(tm, obj=None) -> bool:
+    disagg = get_disagg()
+    if not getattr(disagg, "language_only", False):
+        return False
+    if getattr(tm, "_skip_decode_mm_receiver", False) or tm.mm_receiver is None:
+        return False
+    if obj is not None and _request_has_only_precomputed_embeddings(obj):
+        return False
+    return not _tm_use_decode_mm_metadata(tm, obj)
+
+
+def _tm_use_epd_pull_cache(tm) -> bool:
+    recv = getattr(tm, "mm_receiver", None)
+    return recv is not None and (
+        (isinstance(recv, MMReceiverBase) and recv.use_pull_cache)
+        or getattr(recv, "use_pull_cache", None) is True
+    )
+
+
+async def _tm_process_mm_data(tm, obj, mm_processor_input):
+    kwargs = dict(
+        image_data=obj.image_data,
+        audio_data=obj.audio_data,
+        input_text=mm_processor_input,
+        request_obj=obj,
+    )
+    fallback_cache: dict = {}
+    try:
+        if _tm_use_decode_mm_metadata(tm, obj):
+            output = await tm.mm_processor.process_mm_metadata_async(
+                **kwargs,
+                max_req_input_len=getattr(tm, "max_req_input_len", None),
+                _fallback_cache=fallback_cache,
+            )
+            if output is not None:
+                return output
+
+        disagg = get_disagg()
+        if (
+            getattr(disagg, "language_only", False)
+            and not _request_has_only_precomputed_embeddings(obj)
+            and not getattr(disagg, "enable_adaptive_dispatch_to_encoder", False)
+        ):
+            has_missing_receiver = (
+                "mm_receiver" in getattr(tm, "__dict__", {}) and tm.mm_receiver is None
+            )
+            if getattr(tm, "_skip_decode_mm_receiver", False) or has_missing_receiver:
+                if is_pure_pd_decode():
+                    raise ValueError(
+                        "Cannot process multimodal input on this --language-only PD decode "
+                        "worker: header-only decode metadata could not handle the media "
+                        "and no encoder receiver or local vision tower is available."
+                    )
+                _reject_local_mm_without_encoder(
+                    mm_needs_remote_encoder=getattr(tm, "mm_needs_remote_encoder", True)
+                )
+
+        async with gpu_mm_request_slot(tm.mm_processor):
+            if fallback_cache:
+                kwargs["_fallback_cache"] = fallback_cache
+            return await tm.mm_processor.process_mm_data_async(**kwargs)
+    finally:
+        fallback_cache.clear()
 
 
 _INCREMENTAL_STREAMING_META_INFO_KEYS = (
@@ -806,6 +977,8 @@ _DUMP_WRITER = concurrent.futures.ThreadPoolExecutor(
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     """TokenizerManager is a process that tokenizes the text."""
 
+    mm_receiver = None
+    _skip_decode_mm_receiver = False
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
     canary_info_hook: Optional[CanaryInfoTokenizerManagerHook] = None
@@ -1015,6 +1188,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if isinstance(self.mm_processor, BaseMultimodalProcessor):
                 self._mm_shm_sender_cache = create_mm_shm_sender_cache(
                     preprocess_cache=self.mm_processor.mm_preprocess_cache
+                )
+            if (
+                get_disagg().decode_mm_metadata_only
+                and get_disagg().disaggregation_mode == "decode"
+                and not processor_supports_decode_mm_metadata(self.mm_processor)
+            ):
+                logger.warning(
+                    "%s does not support --decode-mm-metadata-only; "
+                    "keeping full multimodal preprocessing on decode.",
+                    type(self.mm_processor).__name__,
                 )
 
             if get_serving().skip_tokenizer_init:
@@ -1317,33 +1500,78 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Encoder Disaggregation
         self.encoder_bootstrap_server = None
-        self.mm_needs_remote_encoder = (
-            get_disagg().language_only
-            and is_encoderless_language_only_model(
+        self.mm_receiver = None
+        from sglang.srt.model_loader.utils import (
+            model_skips_vision_tower_in_language_only,
+        )
+
+        disagg = get_disagg()
+        self.mm_needs_remote_encoder = disagg.language_only and (
+            is_encoderless_language_only_model(
                 self.model_config.hf_config.architectures
             )
+            or (
+                not disagg.enable_adaptive_dispatch_to_encoder
+                and not is_pure_pd_decode()
+                and model_skips_vision_tower_in_language_only(self.model_config)
+            )
         )
+        eff_epd_mode = resolve_consumer_epd_effective_mode(
+            language_only=bool(get_disagg().language_only),
+            encoder_transfer_backend=get_disagg().encoder_transfer_backend,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            enable_pd_role_switch=bool(get_disagg().enable_pd_role_switch),
+            processor_or_cls=self.mm_processor,
+            skip_decode_mm_receiver=should_skip_decode_mm_receiver(self.mm_processor),
+        )
+        self._skip_decode_mm_receiver = eff_epd_mode == EPD_MODE_DECODE_MM_METADATA
         if get_disagg().language_only:
-            from sglang.srt.disaggregation.encoder.receiver import (
-                EncoderBootstrapServer,
-            )
+            if self._skip_decode_mm_receiver:
+                self.encoder_urls: List[str] = []
+            else:
+                from sglang.srt.disaggregation.encoder.receiver import (
+                    EncoderBootstrapServer,
+                )
 
-            # Shared mutable URL list: the bootstrap server appends / removes
-            # entries as encoders register, the receiver reads from the same
-            # list.  Pre-populated with static --encoder-urls so the legacy
-            # CLI flag still works (alongside dynamic registrations).
-            self.encoder_urls: List[str] = list(get_disagg().encoder_urls)
-            self.encoder_bootstrap_server = EncoderBootstrapServer(
-                host=get_serving().host,
-                port=get_disagg().encoder_bootstrap_port,
-                urls=self.encoder_urls,
-            )
-            self.mm_receiver = create_mm_receiver(
-                self.server_args,
-                dtype=self.model_config.dtype,
-                hf_config=self.model_config.hf_config,
-                encode_urls=self.encoder_urls,
-            )
+                # Shared mutable URL list: the bootstrap server appends / removes
+                # entries as encoders register, the receiver reads from the same
+                # list.  Pre-populated with static --encoder-urls so the legacy
+                # CLI flag still works (alongside dynamic registrations).
+                self.encoder_urls = list(get_disagg().encoder_urls)
+                self.encoder_bootstrap_server = (
+                    EncoderBootstrapServer(
+                        host=get_serving().host,
+                        port=get_disagg().encoder_bootstrap_port,
+                        urls=self.encoder_urls,
+                    )
+                    if start_pd_bootstrap_service
+                    else None
+                )
+                self.mm_receiver = create_mm_receiver(
+                    self.server_args,
+                    dtype=self.model_config.dtype,
+                    hf_config=self.model_config.hf_config,
+                    encode_urls=self.encoder_urls,
+                )
+
+    def _use_decode_mm_metadata(self, obj=None) -> bool:
+        return _tm_use_decode_mm_metadata(self, obj)
+
+    def _use_epd_pull_cache(self) -> bool:
+        return _tm_use_epd_pull_cache(self)
+
+    def _epd_dispatch_enabled(self, obj=None) -> bool:
+        return _tm_epd_dispatch_enabled(self, obj)
+
+    async def _process_mm_data(self, obj, mm_processor_input):
+        return await _tm_process_mm_data(self, obj, mm_processor_input)
+
+    def _release_epd_pull_raw_media(self, rid: str) -> None:
+        if not _tm_use_epd_pull_cache(self):
+            return
+        req_st = self.rid_to_state.get(rid)
+        if isinstance(req_st, ReqState) and isinstance(req_st.obj, GenerateReqInput):
+            req_st.obj.image_data = None
 
     def init_metric_collector_watchdog(self):
         # Metrics
@@ -1485,8 +1713,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # sent, so /v1/loads shows the requests still being tokenized or
             # preprocessed.
             self._count_unsent(request_states.values())
-            if get_disagg().language_only:
-                self._handle_epd_disaggregation_encode_request(obj)
+            self._handle_epd_disaggregation_encode_request(obj)
 
             # Log the request
             self.request_logger.log_received_request(obj, self.tokenizer, request)
@@ -1911,53 +2138,76 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         else (input_text or input_ids)
                     )
 
+                    epd_dispatch = _tm_epd_dispatch_enabled(self, obj)
+                    waiting_for_encoder = (
+                        epd_dispatch
+                        and isinstance(obj, GenerateReqInput)
+                        and bool(obj.need_wait_for_mm_inputs)
+                    )
+                    if epd_dispatch:
+                        _reject_mixed_precomputed_and_raw_epd_media(obj)
                     if (
                         not get_disagg().language_only
                         or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
                     ):
-                        if get_disagg().language_only:
+                        if epd_dispatch and waiting_for_encoder:
                             mm_inputs = await self.mm_receiver.recv_mm_data(
                                 request_obj=obj,
                                 mm_processor=self.mm_processor,
                                 prompt=mm_processor_input,
-                                need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
+                                need_wait_for_mm_inputs=waiting_for_encoder,
                             )
                             published_mm_inputs = mm_inputs
                             _reject_missing_dispatched_encoder_embedding(obj, mm_inputs)
                         if mm_inputs is None:
-                            if get_disagg().language_only:
+                            if epd_dispatch:
+                                _reject_local_mm_without_encoder(
+                                    mm_needs_remote_encoder=self.mm_needs_remote_encoder
+                                )
                                 logger.warning(
                                     "Encoder embedding not available, "
                                     "falling back to local mm processing"
                                 )
-                            async with gpu_mm_request_slot(self.mm_processor):
-                                mm_inputs = (
-                                    await self.mm_processor.process_mm_data_async(
-                                        image_data=obj.image_data,
-                                        audio_data=obj.audio_data,
-                                        input_text=mm_processor_input,
-                                        request_obj=obj,
-                                    )
-                                )
+                            mm_inputs = await _tm_process_mm_data(
+                                self, obj, mm_processor_input
+                            )
                             published_mm_inputs = mm_inputs
+                    elif (
+                        get_disagg().language_only
+                        and _tm_use_epd_pull_cache(self)
+                        and waiting_for_encoder
+                    ):
+                        expected_wv = (
+                            self.config_value("weight_version")
+                            if callable(getattr(self, "config_value", None))
+                            else None
+                        )
+                        mm_inputs = (
+                            await self.mm_receiver.preencode_pull_cache_mooncake(
+                                obj,
+                                self.mm_processor,
+                                mm_processor_input,
+                                expected_weight_version=expected_wv,
+                                max_req_input_len=self.max_req_input_len,
+                            )
+                        )
+                        published_mm_inputs = mm_inputs
                     elif (
                         get_disagg().language_only
                         and get_disagg().encoder_transfer_backend
                         in ["zmq_to_scheduler", "mooncake"]
-                        and not obj.need_wait_for_mm_inputs
+                        and not waiting_for_encoder
                     ):
                         # In language_only mode with zmq_to_scheduler/mooncake, if we didn't dispatch
-                        # to encoder (e.g., only one image), process locally like non-language_only mode
-                        _reject_local_mm_without_encoder(
-                            mm_needs_remote_encoder=self.mm_needs_remote_encoder
-                        )
-                        async with gpu_mm_request_slot(self.mm_processor):
-                            mm_inputs = await self.mm_processor.process_mm_data_async(
-                                image_data=obj.image_data,
-                                audio_data=obj.audio_data,
-                                input_text=mm_processor_input,
-                                request_obj=obj,
+                        # to encoder (e.g., decode metadata-only or single-item adaptive fallback),
+                        # process locally like non-language_only mode.
+                        if epd_dispatch:
+                            _reject_local_mm_without_encoder(
+                                mm_needs_remote_encoder=self.mm_needs_remote_encoder
                             )
+                        mm_inputs = await _tm_process_mm_data(
+                            self, obj, mm_processor_input
+                        )
                         published_mm_inputs = mm_inputs
 
                     if mm_inputs and mm_inputs.input_ids is not None:
@@ -1974,7 +2224,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             "the server hashes actual encoder inputs."
                         )
                     if mm_inputs and mm_inputs.mm_items:
+                        if self.mm_needs_remote_encoder and any(
+                            item.format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING
+                            and item.precomputed_embeddings is None
+                            for item in mm_inputs.mm_items
+                        ):
+                            raise ValueError(
+                                "Precomputed embedding input was not normalized into "
+                                "precomputed_embeddings for this --language-only server "
+                                "without a local vision tower."
+                            )
                         self.mm_processor.finalize_cache_identities(mm_inputs)
+                        if any(
+                            is_epd_segmented_item(it)
+                            for it in mm_inputs.mm_items
+                            if it is not None
+                        ):
+                            mm_inputs.input_ids = None
                     if mm_inputs and isinstance(obj, GenerateReqInput):
                         attach_mm_routing_labels(
                             mm_inputs.mm_items, obj.mm_routing_labels_by_modality()
@@ -2771,7 +3037,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
         input_ids_arr: Optional[array[int]] = (
-            array("q", input_ids) if input_ids is not None else None
+            input_ids
+            if isinstance(input_ids, array) and input_ids.typecode == "q"
+            else (array("q", input_ids) if input_ids is not None else None)
         )
         # Parse sampling parameters
         # Note: if there are preferred sampling params, we use them if they are not
@@ -3458,6 +3726,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
                     ),
                 )
+            self._release_epd_pull_raw_media(tokenized_obj.rid)
         finally:
             if dispatch_span_started and not dispatch_span_finished:
                 tokenized_obj.time_stats = time_stats
@@ -3763,6 +4032,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         getattr(self, "send_to_scheduler", None), zmq.asyncio.Socket
                     ),
                 )
+            for tokenized_obj in tokenized_objs:
+                self._release_epd_pull_raw_media(tokenized_obj.rid)
         finally:
             if not dispatched:
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
@@ -4336,6 +4607,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if self.rid_to_state.get(initial_rid) is initial_state:
                     del self.rid_to_state[initial_rid]
                 initial_state.lora_released = True
+            obj.rid = [
+                tmp_obj.rid for samples in sample_requests for tmp_obj, _, _ in samples
+            ]
             for samples in sample_requests:
                 for _, _, state in samples:
                     state.lora_released = False
@@ -6559,35 +6833,48 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ):
         """Handle EPD-disaggregation mode encoding request."""
-        if isinstance(obj, GenerateReqInput) and obj.contains_mm_input():
-            # dispatch to encoder by default
-            should_dispatch = True
-            if get_disagg().enable_adaptive_dispatch_to_encoder:
-                should_dispatch = self._should_dispatch_to_encoder(obj)
+        if not isinstance(obj, GenerateReqInput):
+            return
+        if not obj.contains_mm_input() or not _tm_epd_dispatch_enabled(self, obj):
+            obj.need_wait_for_mm_inputs = False
+            return
+        _reject_mixed_precomputed_and_raw_epd_media(obj)
+        batch_size = getattr(obj, "batch_size", 1)
+        if getattr(obj, "is_single", True) is False or batch_size > 1:
+            logger.warning(
+                "Batch request (batch_size=%d) is not supported in EPD disaggregation mode; skipping encoder dispatch.",
+                batch_size,
+            )
+            obj.need_wait_for_mm_inputs = False
+            return
+        # dispatch to encoder by default
+        should_dispatch = True
+        if get_disagg().enable_adaptive_dispatch_to_encoder:
+            should_dispatch = self._should_dispatch_to_encoder(obj)
 
-            # Set need_wait_for_mm_inputs flag based on whether we dispatch to encoder
-            # This flag will be used in _tokenize_one_request to determine processing path
-            if should_dispatch:
-                obj.need_wait_for_mm_inputs = True
-                if get_disagg().encoder_transfer_backend in [
-                    "zmq_to_scheduler",
-                    "mooncake",
-                ]:
-                    time_stats_json = None
-                    if self.enable_trace:
-                        state = self.rid_to_state.get(obj.rid)
-                        if state is not None:
-                            time_stats_json = state.time_stats.encode_json()
+        # Set need_wait_for_mm_inputs flag based on whether we dispatch to encoder
+        # This flag will be used in _tokenize_one_request to determine processing path
+        if should_dispatch:
+            obj.need_wait_for_mm_inputs = True
+            if get_disagg().encoder_transfer_backend in [
+                "zmq_to_scheduler",
+                "mooncake",
+            ]:
+                time_stats_json = None
+                if self.enable_trace:
+                    state = self.rid_to_state.get(obj.rid)
+                    if state is not None:
+                        time_stats_json = state.time_stats.encode_json()
 
-                    dispatch_ready = self.mm_receiver.send_encode_request(
-                        obj,
-                        time_stats_json=time_stats_json,
-                        on_dispatch_error=self._schedule_encoder_dispatch_error,
-                    )
-                    if dispatch_ready is not None:
-                        self.encoder_dispatch_ready[obj.rid] = dispatch_ready
-            else:
-                obj.need_wait_for_mm_inputs = False
+                dispatch_ready = self.mm_receiver.send_encode_request(
+                    obj,
+                    time_stats_json=time_stats_json,
+                    on_dispatch_error=self._schedule_encoder_dispatch_error,
+                )
+                if dispatch_ready is not None:
+                    self.encoder_dispatch_ready[obj.rid] = dispatch_ready
+        else:
+            obj.need_wait_for_mm_inputs = False
 
     def convert_to_span_attrs(
         self,

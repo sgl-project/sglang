@@ -3,6 +3,7 @@ import ctypes
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -478,6 +479,9 @@ class MooncakeBaseStore:
         self.store = None
         self.config = None
         self.hbm_segment = None
+        self._reg_lock = threading.RLock()
+        self._registered_buffer_ptrs: set[int] = set()
+        self._buffer_sizes: dict[int, int] = {}
 
     def _import_mooncake_store(self):
         try:
@@ -522,19 +526,80 @@ class MooncakeBaseStore:
         )
 
     def register_buffer(self, tensor: torch.Tensor):
-        if self.store is None:
-            raise RuntimeError("Mooncake store is not initialized.")
-        ptr = tensor.data_ptr()
         size = tensor.numel() * tensor.element_size()
         if size == 0:
             # conv-only models have a 0-element ssm state; nothing to register
             return
-        ret_code = self.store.register_buffer(ptr, size)
-        if ret_code != 0:
-            logger.error(f"Failed to register buffer, error code: {ret_code}")
-            raise RuntimeError(
-                f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
-            )
+        self.register_memory(tensor.data_ptr(), size)
+
+    def unregister_buffer(self, tensor: torch.Tensor) -> bool:
+        size = tensor.numel() * tensor.element_size()
+        if size == 0:
+            return True
+        return self.unregister_memory(tensor.data_ptr())
+
+    def register_memory(self, ptr: int, size: int) -> None:
+        with self._reg_lock:
+            if self.store is None:
+                raise RuntimeError("Mooncake store is not initialized.")
+            if ptr in self._buffer_sizes and self._buffer_sizes[ptr] != size:
+                raise ValueError(
+                    f"Mooncake buffer {ptr:#x} is already tracked with a different size"
+                )
+            if ptr in self._registered_buffer_ptrs:
+                return
+            ret_code = self.store.register_buffer(ptr, size)
+            if ret_code != 0:
+                logger.error(f"Failed to register buffer, error code: {ret_code}")
+                raise RuntimeError(
+                    f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
+                )
+            self._buffer_sizes[ptr] = size
+            self._registered_buffer_ptrs.add(ptr)
+
+    def unregister_memory(self, ptr: int) -> bool:
+        with self._reg_lock:
+            if ptr not in self._registered_buffer_ptrs:
+                self._buffer_sizes.pop(ptr, None)
+                return True
+            if self.store is None or not hasattr(self.store, "unregister_buffer"):
+                logger.error(
+                    "Cannot unregister Mooncake buffer %#x: store unregister_buffer "
+                    "is unavailable; retaining registration tracking to prevent UAF.",
+                    ptr,
+                )
+                return False
+            try:
+                ret_code = self.store.unregister_buffer(ptr)
+            except Exception:
+                logger.error(
+                    "Mooncake unregister_buffer(%#x) raised an exception; retaining "
+                    "registration tracking to prevent UAF.",
+                    ptr,
+                    exc_info=True,
+                )
+                return False
+            if ret_code != 0:
+                logger.error(
+                    "Mooncake unregister_buffer(%#x) failed with ret=%r; retaining "
+                    "registration tracking to prevent UAF.",
+                    ptr,
+                    ret_code,
+                )
+                return False
+            self._registered_buffer_ptrs.remove(ptr)
+            self._buffer_sizes.pop(ptr, None)
+            return True
+
+    def _unregister_buffers(self, keep_ptrs: Optional[set[int]] = None) -> bool:
+        all_ok = True
+        with self._reg_lock:
+            for ptr in tuple(self._registered_buffer_ptrs):
+                if keep_ptrs is not None and ptr in keep_ptrs:
+                    continue
+                if not self.unregister_memory(ptr):
+                    all_ok = False
+        return all_ok
 
     @cached_property
     def _has_request_context_support(self) -> bool:
