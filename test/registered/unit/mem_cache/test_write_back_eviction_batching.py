@@ -265,7 +265,6 @@ class _WriteBackBatchingSuite:
         )
         scheduler._pp_microbatches_drained = lambda: True
         scheduler.pause_state = SimpleNamespace(paused=False)
-        scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)
         scheduler.uocr_runtime = None
         scheduler.decode_offload_manager = None
         scheduler.enable_hierarchical_cache = True
