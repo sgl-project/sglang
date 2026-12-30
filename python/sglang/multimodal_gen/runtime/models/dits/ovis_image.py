@@ -42,6 +42,11 @@ from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
 )
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPAImpl
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ipc_input_a2a_qkv,
+    _usp_input_all_to_all_qkv,
+    _usp_output_all_to_all,
+)
 from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -51,11 +56,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import FluxPosEmbed
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import (
     _apply_rotary_emb_complex,
-)
-from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
-    _ipc_input_a2a_qkv,
-    _usp_input_all_to_all_qkv,
-    _usp_output_all_to_all,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
