@@ -126,11 +126,14 @@ class TestLocalityPacking(CustomTestCase):
         )
         self.assertEqual(layout.tolist(), [[0, 2, 1, 0]])
 
-    def test_two_node_exchanges_use_available_headroom(self):
-        # Equal totals (8 + 1 vs 5 + 4) fit at the peak. The second case
-        # needs both single and paired swaps with unequal totals.
-        for weights in ([5, 4, 8, 1], [8, 10, 21, 19, 29, 13, 7, 1]):
-            with self.subTest(weights=weights):
+    def test_node_exchanges_use_available_headroom(self):
+        """Allow reciprocal pairs to return home even when a single swap would overload a rank."""
+        for nodes, weights in (
+            (2, [5, 4, 8, 1]),
+            (2, [8, 10, 21, 19, 29, 13, 7, 1]),
+            (4, [4, 10, 11, 5, 17, 2, 6, 7]),
+        ):
+            with self.subTest(nodes=nodes, weights=weights):
                 n = len(weights)
                 previous = torch.arange(n).view(1, n)
                 layout, _, _ = rebalance_experts(
@@ -138,11 +141,12 @@ class TestLocalityPacking(CustomTestCase):
                     num_physical_experts=n,
                     num_local_physical_experts=2,
                     num_groups=None,
-                    num_nodes=2,
+                    num_nodes=nodes,
                     algorithm=EplbAlgorithm.deepseek_locality,
                     previous_layout=previous,
                 )
-                self.assertTrue(torch.equal(layout // (n // 2), previous // (n // 2)))
+                per_node = n // nodes
+                self.assertTrue(torch.equal(layout // per_node, previous // per_node))
 
     def test_node_exchanges_respect_flat_peak(self):
         gen = torch.Generator().manual_seed(42)
@@ -160,20 +164,22 @@ class TestLocalityPacking(CustomTestCase):
                 previous_layout=previous_layout,
             )
             loads = (counts[0].double() / copies).gather(1, layout)
-            old = previous.view(8, 2, 36)
-            cross = (layout.view(8, 2, 36, 1) != old.unsqueeze(-2)).all(-1)
-            return loads.view(8, 8, 9).sort(-1).values, cross.sum(-1).sum(-1)
+            return layout, loads.view(8, 8, 9).sum(-1)
 
-        before, flat_cross = plan(1)
-        after, node_cross = plan(2)
-        flat, _ = plan(2, previous_layout=None)
-        peak = flat.sum(-1).amax(-1)
-        self.assertTrue(torch.all(after.sum(-1) <= peak[:, None] + 1e-10))
-        # The multi-node pass trades only identical loads, not pairs.
-        four_nodes, _ = plan(4)
-        self.assertTrue(torch.equal(four_nodes, before))
-        self.assertTrue(torch.all(node_cross <= flat_cross))
-        self.assertLess(node_cross.sum(), flat_cross.sum())
+        def imports(layout, nodes):
+            old = previous.view(8, nodes, -1).unsqueeze(-2)
+            return (layout.view(8, nodes, -1, 1) != old).all(-1).sum(-1)
+
+        before, _ = plan(1)
+        _, flat = plan(2, previous_layout=None)
+        peak = flat.amax(-1)
+        for nodes in (2, 4):
+            with self.subTest(nodes=nodes):
+                after, loads = plan(nodes)
+                self.assertTrue(torch.all(loads <= peak[:, None] + 1e-10))
+                old_cross, new_cross = imports(before, nodes), imports(after, nodes)
+                self.assertTrue(torch.all(new_cross <= old_cross))
+                self.assertLess(new_cross.sum(), old_cross.sum())
 
     def test_node_moves_reach_the_per_load_lower_bound(self):
         """Each node needs to import only the deficit at each load for singletons."""
