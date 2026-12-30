@@ -71,6 +71,7 @@ __all__ = [
     "is_sm121",
     "is_amx_tile_supported",
     "cpu_has_amx_support",
+    "cpu_has_amx_fp16_support",
     "use_intel_amx_backend",
     "xpu_has_xmx_support",
     "is_flashinfer_available",
@@ -405,6 +406,10 @@ except:
 
 def cpu_has_amx_support():
     return is_amx_tile_supported and _is_intel_amx_backend_available()
+
+
+def cpu_has_amx_fp16_support():
+    return cpu_has_amx_support() and torch.cpu._is_amx_fp16_supported()
 
 
 def use_intel_amx_backend(layer):

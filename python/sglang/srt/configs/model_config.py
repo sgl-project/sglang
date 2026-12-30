@@ -57,7 +57,15 @@ from sglang.srt.hf_transformers import (
 from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_context, get_model, get_platform
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, retry
+from sglang.srt.utils import (
+    cpu_has_amx_fp16_support,
+    cpu_has_amx_support,
+    is_cpu,
+    is_gfx95_supported,
+    is_hip,
+    is_npu,
+    retry,
+)
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -2689,6 +2697,14 @@ def _get_and_verify_dtype(
                     torch_dtype = torch.float16
             else:
                 torch_dtype = config_dtype
+            if (
+                torch_dtype == torch.float16
+                and is_cpu()
+                and cpu_has_amx_support()
+                and not cpu_has_amx_fp16_support()
+            ):
+                logger.info("Using bfloat16: float16 needs a CPU with AMX-FP16.")
+                torch_dtype = torch.bfloat16
         else:
             if dtype not in _STR_DTYPE_TO_TORCH_DTYPE:
                 raise ValueError(f"Unknown dtype: {dtype}")

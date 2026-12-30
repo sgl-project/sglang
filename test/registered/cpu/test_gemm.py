@@ -75,6 +75,19 @@ class TestGemm(CustomTestCase):
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
         torch.testing.assert_close(ref, out2, atol=atol, rtol=rtol)
 
+    def test_fp16_gemm_is_right_or_refused(self):
+        """Without AMX-FP16 the packed layout is not supported and must raise."""
+        mat1 = torch.randn(101, 512, dtype=torch.float16)
+        mat2 = torch.randn(64, 512, dtype=torch.float16)
+        if not torch.cpu._is_amx_fp16_supported():
+            with self.assertRaisesRegex(RuntimeError, "AMX-FP16"):
+                torch.ops.sgl_kernel.weight_packed_linear(mat1, mat2, None, False)
+            return
+        out = torch.ops.sgl_kernel.weight_packed_linear(mat1, mat2, None, False)
+        ref = torch.matmul(mat1.float(), mat2.float().t()).to(torch.float16)
+        atol = rtol = precision[ref.dtype]
+        torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
+
     @parametrize(
         M=[1, 8, 32, 1024],
         N=[12, 1],

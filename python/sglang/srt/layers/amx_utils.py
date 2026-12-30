@@ -3,7 +3,7 @@ import logging
 import torch
 import transformers
 
-from sglang.srt.utils import cpu_has_amx_support
+from sglang.srt.utils.device import cpu_has_amx_fp16_support, cpu_has_amx_support
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +99,9 @@ def dim_is_supported(weight):
 
 
 def dtype_is_supported(weight):
+    if weight.dtype == torch.float16:
+        return cpu_has_amx_fp16_support()
     return weight.dtype in [
-        torch.float16,
         torch.bfloat16,
         torch.uint8,
         torch.int8,
