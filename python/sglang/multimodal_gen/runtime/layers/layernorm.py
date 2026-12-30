@@ -892,14 +892,17 @@ class _ScaleResidualNormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        weight = getattr(self.norm, "weight", None)
-        bias = getattr(self.norm, "bias", None)
         from sglang.kernels.ops.diffusion import (
             can_use_norm_scale_shift_npu,
             fused_scale_residual_norm_scale_shift_npu,
         )
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            request_allows_lossless,
+        )
 
-        if can_use_norm_scale_shift_npu(
+        weight = self.norm.weight
+        bias = self.norm.bias if isinstance(self.norm, FP32LayerNorm) else None
+        if request_allows_lossless() and can_use_norm_scale_shift_npu(
             x,
             shift,
             scale,
@@ -1126,14 +1129,17 @@ class _NormScaleShift(CustomOp):
     def forward_npu(
         self, x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor
     ) -> torch.Tensor:
-        weight = getattr(self.norm, "weight", None)
-        bias = getattr(self.norm, "bias", None)
         from sglang.kernels.ops.diffusion import (
             can_use_norm_scale_shift_npu,
             fused_norm_scale_shift_npu,
         )
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            request_allows_lossless,
+        )
 
-        if can_use_norm_scale_shift_npu(
+        weight = self.norm.weight
+        bias = self.norm.bias if isinstance(self.norm, FP32LayerNorm) else None
+        if request_allows_lossless() and can_use_norm_scale_shift_npu(
             x,
             shift,
             scale,

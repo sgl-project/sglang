@@ -64,8 +64,6 @@ def _classify_param_mode(
     if param.dim() == 2:
         if param.shape == (1, hidden):
             return _MODE_BCAST_1, seq_len
-        if param.shape == (b, hidden):
-            return _MODE_PER_BATCH, seq_len
         return None
     if param.dim() == 3:
         if param.shape == (1, 1, hidden):

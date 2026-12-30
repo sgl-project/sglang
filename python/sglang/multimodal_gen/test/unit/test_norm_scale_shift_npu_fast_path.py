@@ -345,3 +345,27 @@ def test_guards_and_error_handling(monkeypatch):
             norm_type="rms",
             eps=1e-6,
         )
+
+    # 2D [L, D] parameters broadcast over the batch axis in PyTorch, not per-batch,
+    # so rank-2 tensors with shape[0] > 1 must fall back instead of mis-indexing.
+    x_2b = torch.randn(2, 2, 256, device=dev, dtype=torch.bfloat16)
+    s_2d = torch.randn(2, 256, device=dev, dtype=torch.bfloat16)
+    with torch.no_grad():
+        assert not can_use_norm_scale_shift_npu(
+            x_2b, s_2d, s_2d, None, None, norm_type="layer", residual=x_2b, gate=1
+        )
+        assert not can_use_norm_scale_shift_npu(
+            x_2b, s, s, None, None, norm_type="layer", residual=x_2b, gate=s_2d
+        )
+    with pytest.raises(ValueError, match="Unsupported scale shape"):
+        fused_scale_residual_norm_scale_shift_npu(
+            residual=x_2b,
+            x=x_2b,
+            gate=1,
+            shift=s,
+            scale=s_2d,
+            weight=None,
+            bias=None,
+            norm_type="layer",
+            eps=1e-6,
+        )
