@@ -1,5 +1,6 @@
 """CPU checks of the megakernel install, dispatch and capture check."""
 
+import functools
 import re
 import sys
 import unittest
@@ -18,6 +19,10 @@ from sglang.srt.kernel_plugins.nvidia import (
     kimi_k31_dflash_binding,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
+from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
+from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+    capture_prefill_graph,
+)
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -579,7 +584,9 @@ class _DSparkWorker:
 class TestModelForwardInstall(CustomTestCase):
     """--model-forward-backend must not leave part of the model on SGLang's forward."""
 
-    def _install(self, *, prefill_backend=None, gathered=lambda x: [x], **spec):
+    def _install(
+        self, *, prefill_backend=None, gathered=lambda x: [x], hooks=None, **spec
+    ):
         graphs = _fakes.default_cuda_graph_config()
         if prefill_backend is not None:
             graphs.prefill.backend = prefill_backend
@@ -606,7 +613,7 @@ class TestModelForwardInstall(CustomTestCase):
             binding.install_megakernel(
                 model=model,
                 hf_config=SimpleNamespace(architectures=[ARCH]),
-                capture_tail_hooks=[],
+                capture_tail_hooks=[] if hooks is None else hooks,
                 is_draft=False,
                 server_args=args,
             )
@@ -631,7 +638,10 @@ class TestModelForwardInstall(CustomTestCase):
         def no_sampler_on_rank_1(value):
             return [value, ()] if value == ("draft_sampler",) else [value]
 
-        with self.assertRaisesRegex(RuntimeError, "entries fake offers differ"):
+        # the message names the flag the user passed, not --enable-megakernel
+        with self.assertRaisesRegex(
+            RuntimeError, "--model-forward-backend: the ranks' entries fake offers"
+        ):
             self._install(build=build, gathered=no_sampler_on_rank_1)
 
     def test_a_prepare_hook_is_refused(self):
@@ -641,6 +651,40 @@ class TestModelForwardInstall(CustomTestCase):
     def test_prefill_graphs_cannot_capture_sglangs_layers(self):
         with self.assertRaisesRegex(ValueError, "require a prefill body"):
             self._install(prefill_backend="breakable")
+
+    def test_a_draft_prefill_graph_is_refused(self):
+        self._install()
+        draft = SimpleNamespace(is_draft_worker=True, device="cuda")
+        capture = functools.partial(
+            capture_prefill_graph, model_runner=draft, eager_runner=None
+        )
+        with patch.object(
+            cuda_graph_setup, "check_cuda_graph_backend", return_value=False
+        ):
+            self.assertIsNone(capture())  # DSpark: its worker never forces one
+            with self.assertRaisesRegex(ValueError, "draft prefill graph"):
+                capture(force_for_draft_worker=True)
+
+    def test_captured_decode_graphs_must_run_the_provider(self):
+        def capture(rows):
+            hooks = []
+            model, step = self._install(hooks=hooks), batch(rows)
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=True
+            ):
+                model.forward(step.input_ids, None, step)
+            hooks[0](SimpleNamespace(capture_bs=[rows]), None, step, rows)
+
+        with self.assertLogs(binding.logger, "INFO") as logs:
+            capture(4)
+        self.assertIn(
+            "--model-forward-backend: fake runs the decode graphs of batch sizes [4]",
+            "".join(logs.output),
+        )
+        with self.assertRaisesRegex(
+            ValueError, "--model-forward-backend: none of the 1 captured decode graphs"
+        ):
+            capture(5)
 
     def test_a_failure_on_one_rank_refuses_every_rank(self):
         with self.assertRaisesRegex(ValueError, "rank 1"):

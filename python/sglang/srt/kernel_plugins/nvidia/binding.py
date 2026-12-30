@@ -1469,6 +1469,7 @@ def install_megakernel(
         install_model_forward(
             model=model,
             hf_config=hf_config,
+            capture_tail_hooks=capture_tail_hooks,
             is_draft=is_draft,
             server_args=server_args,
         )
@@ -1705,7 +1706,7 @@ def megakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
     values = _gather_tp(value, group=group)
     if any(v != value for v in values):
         raise RuntimeError(
-            f"{FLAG}: the ranks' {what} differ: "
+            f"{active_flag()}: the ranks' {what} differ: "
             + "; ".join(f"rank {rank}: {v}" for rank, v in enumerate(values))
         )
 
@@ -2083,12 +2084,13 @@ class _CaptureCheck:
         routed = sorted(bs for bs, step in captured.items() if step is not None)
         if not routed:
             raise ValueError(
-                f"{FLAG}: none of the {len(captured)} captured decode graphs "
+                f"{active_flag()}: none of the {len(captured)} captured decode graphs "
                 f"(batch sizes {sorted(captured)}) runs {self.spec.name}"
             )
         logger.info(
-            "NVIDIA megakernel: %s runs the decode graphs of batch sizes %s (%d of "
-            "%d); every other step runs the standard forward",
+            "%s: %s runs the decode graphs of batch sizes %s (%d of %d); steps it does "
+            "not cover run the standard forward",
+            active_flag(),
             self.spec.name,
             routed,
             len(routed),
@@ -2127,10 +2129,15 @@ def _gather_reasons(reasons: list[str]) -> list[str]:
     ]
 
 
+def active_flag() -> str:
+    """The flag this server selected its provider with, for messages."""
+    return "--model-forward-backend" if model_forward_enabled() else FLAG
+
+
 def _refuse(reasons: list[str]) -> None:
     if reasons:
         raise ValueError(
-            f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
+            f"{active_flag()} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
 
 

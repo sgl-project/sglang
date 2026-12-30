@@ -67,8 +67,12 @@ speculative verify modes.
 off. Omitting the backend keeps the built-in forward. The flag is experimental:
 it may be replaced by `--enable-megakernel` once ROCm can bind a provider there.
 
-The plugin registers a `MegakernelSpec` for each model architecture with
+The plugin registers a `MegakernelSpec` for each target architecture with
 `target="rocm"`. The launcher and workers must resolve the same registration.
+That spec also builds the draft: one registered for the draft's own architecture
+is never loaded. `requires` and `model_disable_reasons` are checked against the
+target only, so `build` must validate the draft model itself.
+
 SGLang runs the spec's `register_hooks` before loading weights, then installs the
 target and the draft through the same path. If any tensor-parallel rank fails to
 load or build the provider, or the ranks build different widths or entries,
@@ -78,7 +82,11 @@ startup fails on all of them. A spec with a `prepare` hook is refused, and so is
 For breakable prefill graphs, a target sets `prefill_graph=True`, implements
 `SupportsPrefillBody` and calls its transformer module from the outer forward.
 A provider that needs a different KV pool or attention backend changes SGLang's
-choice from `register_hooks`.
+choice from `register_hooks`. A draft that captures a prefill graph, as EAGLE and
+DMTP drafts do, is refused.
+
+After the decode graphs are captured, the log lists the batch sizes that run the
+provider. Startup fails if none do.
 
 A target can name a DSpark runtime to supply its own graph runners, and a draft
 can supply `draft_sampler`. SGLang verifies and commits the drafts as long as the

@@ -11,6 +11,8 @@ import torch
 from sglang.kernels.plugin_kernels.megakernel.spec import BuildContext
 from sglang.srt.kernel_plugins.megakernel import load_selected_oot_megakernel
 from sglang.srt.kernel_plugins.nvidia.binding import (
+    _CaptureCheck,
+    _decode_graphs_enabled,
     _Dispatch,
     _gather_tp,
     _install_prefill_body,
@@ -39,11 +41,15 @@ class _ModelForwardBinding:
     def forward_view(self, forward_batch: Any) -> Any:
         return forward_batch
 
+    def assert_live(self) -> None:
+        """It holds no buffers that could change after a graph captured them."""
+
 
 def install_model_forward(
     *,
     model: torch.nn.Module,
     hf_config: PretrainedConfig,
+    capture_tail_hooks: list[Callable[..., None]],
     is_draft: bool,
     server_args: Any,
 ) -> None:
@@ -86,6 +92,8 @@ def install_model_forward(
     if spec.prefill_graph and not is_draft:
         _install_prefill_body(model, spec=spec, dispatch=dispatch)
     model.forward = dispatch.wrapped()
+    if _decode_graphs_enabled():
+        capture_tail_hooks.append(_CaptureCheck(spec=spec, dispatch=dispatch))
     model.__dict__["_megakernel"] = _InstalledMegakernel(
         built=built, binding=binding, prepare=spec.prepare
     )
