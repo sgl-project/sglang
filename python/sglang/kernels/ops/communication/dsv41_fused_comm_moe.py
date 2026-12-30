@@ -13,8 +13,8 @@ Per call (all 4 ranks call with the same global row counts):
   experts  the GEMMs; the down epilogue writes each (row, k) result (bf16) straight into the OWNER rank's symmetric staging slot over
            NVLink, in 128-byte lines, by the kernel's helper warps.
   combine  the owner tells every rank it is done, waits for all 4 and sums the valid k of each row in fixed k order in fp32.
-The routing (global top-6 ids and weights of ALL rows) must be known on every rank before the call. Flags hold a device-side call
-counter compared as a wrapping difference, so CUDA graph replays and interleaved layers on the one workspace need no host state.
+The routing (global top-6 ids and weights of ALL rows) must be known on every rank before the call. Flags hold a device-side 64-bit
+call counter, so CUDA graph replays and interleaved layers on the one workspace need no host state.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ MAXM = 2048  # rows per call (sum over the ranks)
 XA_OFF = MAXM * H  # gathered E4M3 rows, then fp32 amax per row
 XG_BYTES = XA_OFF + MAXM * 4
 STG_ELEMS = MAXM * TOPK * H  # bf16 staging[local row][k]
-# int32 flags: row flags, done flags, epochs (local only).
+# int64 flags: row flags, done flags, call counters (local only).
 F_DONE, F_EP, F_INTS = MAXM, MAXM + 8, MAXM + 64
 
 
@@ -75,20 +75,11 @@ def build() -> None:
 
 # --------------------------------------------------------------------------- weights
 
-_FP4 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-
-
-def _decode_rewrite_lut(device) -> torch.Tensor:
-    """[12 + delta range, 8] magnitude codes of FP4 value * 2^-delta, nearest, ties away from zero."""
-    v = torch.tensor(_FP4, dtype=torch.float64)
-    mid = (v[1:] + v[:-1]) / 2
-    t = v[None] * torch.exp2(-torch.arange(256, dtype=torch.float64))[:, None]
-    return torch.bucketize(t, mid, right=True).to(torch.uint8).to(device)
-
 
 def _decode_relayout(w: torch.Tensor, s: torch.Tensor, rows: torch.Tensor):
     """w [n, R, K/2] MXFP4 (low nibble first), s [n, R, K/32] ue8m0, rows [tiles, 2, 4, 8, 2] = checkpoint row of tile t,
-    warpgroup, warp, row pair, member (MMA rows r, r + 8) -> blocks [n, tiles, K/128, 8448] u8, residual factor [n]."""
+    warpgroup, warp, row pair, member (MMA rows r, r + 8) -> blocks [n, tiles, K/128, 8448] u8, residual factor [n]. The matrices
+    have no ``exponent_window_misses``."""
     n, K, T = w.shape[0], w.shape[2] * 2, rows.shape[0]
     KB = K // 128
     si = s.int()
@@ -97,21 +88,14 @@ def _decode_relayout(w: torch.Tensor, s: torch.Tensor, rows: torch.Tensor):
     nz = (w & 0x77).view(n, w.shape[1], K // 32, 16).amax(-1) > 0
     smax = torch.where(nz, si, -1).flatten(1).amax(1)
     smax = torch.where(smax < 0, si.flatten(1).amax(1), smax)
-    lo = torch.maximum(
-        si.flatten(1).amin(1), smax - 11
-    )  # 12 exponent levels fit E4M3; lower blocks are re-rounded
-    c = torch.maximum(si, lo[:, None, None])
-    delta, off = (
-        (c - si),
-        (c - lo[:, None, None] + 1).clamp(max=12),
-    )  # off in 1..12 (only zero blocks clamp); FP4 x 2^(off - 6)
+    lo = torch.maximum(si.flatten(1).amin(1), smax - 11)  # 12 exponent levels fit E4M3
+    off = (si - lo[:, None, None] + 1).clamp(
+        1, 12
+    )  # only zero blocks clamp; FP4 x 2^(off - 6)
     resid = torch.exp2((lo - 1 - 127 + 6).float())
     flat = rows.flatten()
     codes = torch.stack((w & 15, w >> 4), -1).flatten(-2)[:, flat]  # [n, R, K]
-    mag, sign = (codes & 7).long(), (codes >> 3).int()
-    mag = _decode_rewrite_lut(w.device)[
-        delta[:, flat].repeat_interleave(32, -1).long(), mag
-    ].int()
+    mag, sign = (codes & 7).int(), (codes >> 3).int()
     sh_m = (
         (torch.arange(2)[:, None] * 16 + torch.arange(4) * 4).int().to(w.device)
     )  # [half, e]
@@ -181,51 +165,7 @@ def prepare_decode_weights(w13, w13_scale, w2, w2_scale) -> dict:
 
 def _common_ptrs(ws):
     xg, fl = ws.xg, ws.fl
-    return (xg, [p + XA_OFF for p in xg], fl, ws.stg, [p + 4 * F_DONE for p in fl])
-
-
-def _run_decode(ws, st, x, ids, tw, sizes, out):
-    mod, r = _decode_module(), ws.rank
-    M = sum(sizes)
-    xg, xa, rf, stg, dn = _common_ptrs(ws)
-    fl = ws.fl[r]
-    ptrs = (
-        xg
-        + xa
-        + rf
-        + stg
-        + dn
-        + [fl + 4 * F_EP, fl + 4 * F_DONE, x.data_ptr(), out.data_ptr()]
-    )
-    if M not in ws.work_d:
-        empty = torch.empty((0,), dtype=torch.uint8, device=x.device)
-        ws.work_d[M] = mod.run(
-            st["w13"],
-            st["w2"],
-            st["r13"],
-            st["r2"],
-            ids,
-            tw,
-            empty,
-            ptrs,
-            sizes,
-            r,
-            ws.sms,
-        )
-    work = torch.empty((ws.work_d[M],), dtype=torch.uint8, device=x.device)
-    mod.run(
-        st["w13"],
-        st["w2"],
-        st["r13"],
-        st["r2"],
-        ids,
-        tw,
-        work,
-        ptrs,
-        sizes,
-        r,
-        ws.sms,
-    )
+    return (xg, [p + XA_OFF for p in xg], fl, ws.stg, [p + 8 * F_DONE for p in fl])
 
 
 def run(
@@ -239,25 +179,19 @@ def run(
     """One fused call. ``ws``: the srt workspace (rank, sms, symmetric addresses xg / stg / fl, work_d); ``st``: the layer's
     weights in the kernels' layout; x: this rank's ``sizes[rank]`` rows (bf16); ids / tw: the routing of all ``sum(sizes)`` rows, rank 0's
     rows first (int32 global expert ids, fp32 weights). Returns this rank's rows of the routed sum over all ranks."""
-    sizes = [int(v) for v in sizes]
-    r = ws.rank
-    if (
-        not fits(sizes)
-        or x.shape != (sizes[r], H)
-        or ids.shape != (sum(sizes), TOPK)
-        or tw.shape != ids.shape
-        or (x.dtype, ids.dtype, tw.dtype)
-        != (torch.bfloat16, torch.int32, torch.float32)
-        or not (x.is_contiguous() and ids.is_contiguous() and tw.is_contiguous())
-    ):
-        raise ValueError(
-            f"fused-comm MoE call does not fit: sizes {sizes}, x {tuple(x.shape)} {x.dtype}, ids {tuple(ids.shape)} "
-            f"{ids.dtype}, weights {tuple(tw.shape)} {tw.dtype} (bf16 x, int32 ids, fp32 weights, contiguous)"
-        )
+    mod, r, M = _decode_module(), ws.rank, sum(sizes)
     out = torch.empty((sizes[r], H), dtype=torch.bfloat16, device=x.device)
-    if sum(sizes) == 0:
+    if M == 0:
         return out
-    _run_decode(ws, st, x, ids, tw, sizes, out)
+    xg, xa, rf, stg, dn = _common_ptrs(ws)
+    ptrs = xg + xa + rf + stg + dn + [ws.fl[r] + 8 * F_EP, ws.fl[r] + 8 * F_DONE]
+    call = lambda work: mod.run(
+        st["w13"], st["w2"], st["r13"], st["r2"], x, ids, tw, out, work, ptrs, sizes, r, ws.sms
+    )  # fmt: skip
+    empty = lambda n: torch.empty((n,), dtype=torch.uint8, device=x.device)
+    if M not in ws.work_d:
+        ws.work_d[M] = call(empty(0))
+    call(empty(ws.work_d[M]))
     return out
 
 
@@ -282,19 +216,15 @@ def run_split(
 ) -> torch.Tensor:
     """``run`` on calls of at most ``rows`` rows per rank (default ``split_rows``; rank q's rows j*rows.. of each part, in order). Every
     rank splits the same way from the global sizes. A call that fits runs as one call."""
-    sizes = [int(v) for v in sizes]
     if fits(sizes) and (rows == 0 or max(sizes, default=0) <= rows):
         return run(ws, st, x, ids, tw, sizes)
-    rows = rows or split_rows(sizes)
-    if not 0 < rows <= split_rows(sizes):
+    most = split_rows(sizes)
+    rows = rows or most
+    if not 0 < rows <= most:
         raise ValueError(
             f"fused-comm MoE: no split of {rows} rows per rank (sizes {sizes})"
         )
     r = ws.rank
-    if x.shape != (sizes[r], H) or ids.shape != (sum(sizes), TOPK):
-        raise ValueError(
-            f"fused-comm MoE call does not fit: sizes {sizes}, x {tuple(x.shape)}, ids {tuple(ids.shape)}"
-        )
     starts = [sum(sizes[:q]) for q in range(W)]
     outs = []
     for j in range(0, max(sizes), rows):

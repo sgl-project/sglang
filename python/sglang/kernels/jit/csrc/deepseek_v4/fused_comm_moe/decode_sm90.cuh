@@ -8,7 +8,7 @@
  * 5-20 %), so the communication lives in the small kernels around it and in the act warps.
  * Five kernels, PDL-chained:
  *   route_kernel    1 CTA, first: the slot and tile tables from bitmaps, + per slot the address of its down row in
- *                   the owner's staging; epoch ep[1] = ep[0] + 1; then the flag ep[2] = epoch, for scatter.
+ *                   the owner's staging; then the flag ep[1] = ep[0] + 1, for the kernels that read the tables.
  *   push_kernel     m_r CTAs, next to route: own row -> E4M3 (448 / amax, satfinite RN), in the K-permuted 16-byte
  *                   chunk order, + fp32 amax, into the symmetric gathered buffer of every rank hosting one of the
  *                   row's experts, then one system fence and the row's flag (= call epoch) on all ranks.
@@ -20,9 +20,8 @@
  *   sum_kernel      m_r CTAs: loads what other ranks have already completed while it waits for the moe grid; then
  *                   CTA 0 tells the peers that this rank's partials are complete, each CTA loads the rest, and sums
  *                   the slots of its row in fixed k order, fp32 -> bf16. CTA 0 ends the epoch.
- * Epochs: flags hold the call number; ep[0] = last finished call (sum), ep[1] = this call, ep[2] = routed call
- * (route). A flag counts from its call to 1023 calls past it (a wrapping difference), so the call counter may
- * wrap. No atomics on data.
+ * Epochs: flags hold the 64-bit call number, 0 = never set; ep[0] = last finished call (sum), ep[1] = last routed
+ * call (route). A flag passes from its call on. No atomics on data.
  * Waits: route waits for nothing and is resident before push can launch; push is resident before scatter can
  * launch. Every other flag is set by another rank's progress. Each grid ends after the one before it
  * (griddepcontrol.wait), so the end of sum covers all five.
@@ -35,6 +34,7 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -96,15 +96,15 @@ struct Params {
   int M, id0;
   const uint8_t* xg8;
   const float* xam;
-  const int* rflag;
-  int* ep;
+  const int64_t* rflag;
+  int64_t* ep;
   __nv_bfloat16* stg0;
   __nv_bfloat16* stg1;
   __nv_bfloat16* stg2;
   __nv_bfloat16* stg3;
   uint8_t* xg[4];
   float* xa[4];
-  int* rf[4];
+  int64_t* rf[4];
   int mr, a0, a1, a2, a3, me;
   __nv_bfloat16* dnf;
 };
@@ -168,12 +168,6 @@ __device__ __forceinline__ void wg_commit() {
 template <int N>
 __device__ __forceinline__ void wg_wait() {
   asm volatile("wgmma.wait_group.sync.aligned %0;" ::"n"(N) : "memory");
-}
-__device__ __forceinline__ void gdc_wait() {
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-}
-__device__ __forceinline__ void gdc_launch() {
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 __device__ __forceinline__ int ld_acquire(const int* p) {
   int v;
@@ -280,7 +274,7 @@ __global__ void __launch_bounds__(1024, 1) route_kernel(const Params p) {
   __shared__ int cnt[NE], base[NE], t0[NE], ts[NE];
   __shared__ float inv[NE];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, numel = p.M * TOPK, nwd = (p.M + 31) >> 5;
-  gdc_launch();  // push reads x and ids, both older than this grid
+  device::PDLTriggerSecondary<true>();  // push reads x and ids, both older than this grid
   int ev[MAXG];
   float tv[MAXG];
 #pragma unroll
@@ -297,7 +291,6 @@ __global__ void __launch_bounds__(1024, 1) route_kernel(const Params p) {
     p.ready[tid] = 0;
   }
   if (tid == 0) p.misc[1] = 0;
-  if (tid == 1) p.ep[1] = (int)((unsigned)__ldcg(p.ep) + 1u);
   for (int i = tid; i < numel + 4 * NE; i += NT)
     p.amax[i] = 0.f;
   __syncthreads();
@@ -312,15 +305,9 @@ __global__ void __launch_bounds__(1024, 1) route_kernel(const Params p) {
     int run = 0;
 #pragma unroll 1
     for (int h = 0; h < nwd; h += 32) {
-      const int c = __popc(bm[e][h + lane]);
-      int s = c;
-#pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        const int v = __shfl_up_sync(0xffffffffu, s, o);
-        if (lane >= o) s += v;
-      }
+      const int c = __popc(bm[e][h + lane]), s = device::warp::inclusive_sum(c, lane);
       pre[e][h + lane] = (uint16_t)(run + s - c);
-      run += __shfl_sync(0xffffffffu, s, 31);
+      run += device::warp::broadcast(s, 31);
     }
     if (lane == 0) cnt[e] = run;
   }
@@ -389,31 +376,40 @@ __global__ void __launch_bounds__(1024, 1) route_kernel(const Params p) {
   }
   __syncthreads();
   if (tid == 0) {  // everything this grid wrote is visible before the flag
-    const int e = (int)((unsigned)__ldcg(p.ep) + 1u);
+    const int64_t e = __ldcg(p.ep) + 1;
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
-    asm volatile("st.relaxed.gpu.global.b32 [%0], %1;" ::"l"(p.ep + 2), "r"(e) : "memory");
+    asm volatile("st.relaxed.gpu.global.b64 [%0], %1;" ::"l"(p.ep + 1), "l"(e) : "memory");
   }
 }
 
 // ------------------------------------------------------------------------------------------------ gather (push +
 // scatter)
-__device__ __forceinline__ int ld_acquire_sys(const int* p) {
-  int v;
-  asm volatile("ld.acquire.sys.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+__device__ __forceinline__ int64_t ld_acquire_sys(const int64_t* p) {
+  int64_t v;
+  asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
   return v;
 }
-__device__ __forceinline__ void st_flag_sys(int* p, int v) {
-  asm volatile("st.relaxed.sys.global.b32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+__device__ __forceinline__ void st_flag_sys(int64_t* p, int64_t v) {
+  asm volatile("st.relaxed.sys.global.b64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
-// A flag passes at e and up to 1023 calls past it (a peer runs at most one call ahead: each call ends on every
-// rank's done flag). An older flag waits (one never set counts as call 0); a wrong pass needs a flag 2^32 minus
-// fewer than 1024 calls old.
-__device__ __forceinline__ void wait_flag(const int* f, int e) {
+// Flags of calls before e wait.
+__device__ __forceinline__ void wait_flag(const int64_t* f, int64_t e) {
   long long c = 0;
-  while ((unsigned)ld_acquire_sys(f) - (unsigned)e >= 1024u) {
+  while (ld_acquire_sys(f) < e) {
     if (++c > (1LL << 31)) asm volatile("trap;");
     if (c > 64) __nanosleep(64);
   }
+}
+// One thread, before its CTA reads the tables of route_kernel (resident since before its dependents). Returns the call.
+__device__ __forceinline__ int64_t wait_route(const int64_t* ep) {
+  const int64_t e = __ldcg(ep) + 1;
+  int64_t v;
+  long long c = 0;
+  do {
+    asm volatile("ld.acquire.gpu.global.b64 %0, [%1];" : "=l"(v) : "l"(ep + 1) : "memory");
+    if (++c > (1LL << 31)) asm volatile("trap;");
+  } while (v != e);
+  return e;
 }
 
 // push: own row i (global row a0 + i) -> E4M3 (448 / amax, satfinite RN). Gathered row layout: 16-byte chunk c of K
@@ -421,10 +417,10 @@ __device__ __forceinline__ void wait_flag(const int* f, int e) {
 // before the per-slot swizzle).
 __global__ void __launch_bounds__(160) push_kernel(const Params p) {
   __shared__ float wm[5];
-  gdc_launch();  // scatter's CTAs may come up
+  device::PDLTriggerSecondary<true>();  // scatter's CTAs may come up
   const int i = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   if (i >= p.mr) {
-    gdc_wait();
+    device::PDLWaitPrimary<true>();
     return;
   }
   const size_t g = (size_t)(p.a0 + i);
@@ -479,28 +475,22 @@ __global__ void __launch_bounds__(160) push_kernel(const Params p) {
   }
   __syncthreads();
   if (tid == 0) {
-    const int e = (int)((unsigned)__ldcg(p.ep) + 1u);
+    const int64_t e = __ldcg(p.ep) + 1;
     __threadfence_system();  // cumulative: the CTA's row stores (ordered by the barrier) before the flags
 #pragma unroll
     for (int j = 1; j <= 4; ++j)
       st_flag_sys(p.rf[(p.me + j) & 3] + g, e);  // every rank (ids may disagree on garbage inputs)
   }
-  gdc_wait();  // route: this grid's completion then covers it
+  device::PDLWaitPrimary<true>();  // route: this grid's completion then covers it
 }
 
 // scatter: gathered row m, after its flag, -> each of its local slots (K-major, 128-byte swizzle) + the slot's scale
 // factor.
 __global__ void __launch_bounds__(160) scatter_kernel(const Params p) {
   const int m = blockIdx.x, tid = threadIdx.x;
-  if (tid == 0) {  // slot table: route is resident since before push and this grid
-    const int e = (int)((unsigned)__ldcg(p.ep) + 1u);
-    long long c = 0;
-    while (ld_acquire(p.ep + 2) != e)
-      if (++c > (1LL << 31)) asm volatile("trap;");
-    asm volatile("fence.acq_rel.gpu;" ::: "memory");
-  }
+  const int64_t e = tid == 0 ? wait_route(p.ep) : 0;
   __syncthreads();
-  gdc_launch();  // the moe kernel may read the tile table from here on
+  device::PDLTriggerSecondary<true>();  // the moe kernel may start
   uint32_t v[TOPK];
   bool any = false;
 #pragma unroll
@@ -509,10 +499,10 @@ __global__ void __launch_bounds__(160) scatter_kernel(const Params p) {
     any |= v[k] != 0xffffffffu;
   }
   if (!any) {
-    gdc_wait();
+    device::PDLWaitPrimary<true>();
     return;
   }  // rows without a local expert are not sent here
-  if (tid == 0) wait_flag(p.rflag + m, __ldcg(p.ep + 1));
+  if (tid == 0) wait_flag(p.rflag + m, e);
   __syncthreads();
   const uint8_t* s = p.xg8 + (size_t)m * H + (size_t)(tid >> 3) * 128 + (tid & 7) * 16;
   const uint4 o0 = __ldcg(reinterpret_cast<const uint4*>(s)), o1 = __ldcg(reinterpret_cast<const uint4*>(s + 20 * 128));
@@ -527,7 +517,7 @@ __global__ void __launch_bounds__(160) scatter_kernel(const Params p) {
     *reinterpret_cast<uint4*>(dst + (size_t)kb * n * 128 + c * 16) = o0;
     *reinterpret_cast<uint4*>(dst + (size_t)(kb + 20) * n * 128 + c * 16) = o1;
   }
-  gdc_wait();  // push (and through it route): moe's wait then covers them
+  device::PDLWaitPrimary<true>();  // push (and through it route): moe's wait then covers them
 }
 
 // ------------------------------------------------------------------------------------------------ the GEMMs
@@ -784,7 +774,7 @@ __device__ __forceinline__ void producer(const Params& p, uint32_t sb, uint8_t* 
     const uint32_t hb = (tl.n * 4 + 15) & ~15, xb = tl.n * 128;
     int kb0 = 0;
     if (!waited) {
-      gdc_wait();
+      device::PDLWaitPrimary<true>();
       waited = true;
     }
     if (down) {
@@ -818,7 +808,7 @@ __device__ __forceinline__ void producer(const Params& p, uint32_t sb, uint8_t* 
   mbar_wait(empty_bar(rg.s), rg.ph ^ 1);
   reinterpret_cast<int4*>(smem + SM_DESC + rg.s * 16)->x = -1;
   mbar_arrive(full_bar(rg.s));
-  if (!waited) gdc_wait();
+  if (!waited) device::PDLWaitPrimary<true>();
 }
 
 __device__ __forceinline__ void act_warps(const Params& p, uint32_t sb, uint8_t* smem, int at) {
@@ -926,8 +916,10 @@ __global__ void __launch_bounds__(NTHREADS, 1) moe_kernel(const Params p) {
       mbar_init(epi_empty(s), 1);
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-    gdc_launch();
+    device::PDLTriggerSecondary<true>();
   }
+  if (tid == 0) wait_route(p.ep);
+  __syncthreads();
   const int nt = __ldcg(p.misc);
   if (tid < nt) {
     const int4 t = __ldcg(reinterpret_cast<const int4*>(p.tiles) + tid);
@@ -951,14 +943,13 @@ struct SumP {
   const __nv_bfloat16* stg;
   const int* ids;
   __nv_bfloat16* out;
-  int* ep;
-  const int* done;
-  int* dn[4];
+  int64_t* ep;
+  const int64_t* done;
+  int64_t* dn[4];
   int mr, a0, me;
 };
 __global__ void __launch_bounds__(160) sum_kernel(const SumP p) {
-  const int i = blockIdx.x, tid = threadIdx.x, lane = tid & 31,
-            e = __ldcg(p.ep + 1);  // route is long complete (scatter waited for it)
+  const int i = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
   int own[TOPK];
 #pragma unroll
   for (int k = 0; k < TOPK; ++k) {
@@ -982,11 +973,13 @@ __global__ void __launch_bounds__(160) sum_kernel(const SumP p) {
     }
   };
   // peers whose partials are complete already (never waits: this rank has not signalled yet)
-  const uint32_t early = __ballot_sync(
-      0xffffffffu, lane < 4 && lane != p.me && (unsigned)ld_acquire_sys(p.done + (lane & 3)) - (unsigned)e < 1024u);
+  const int64_t e0 = __ldcg(p.ep + 1);  // nothing orders it after route's store before the wait below: checked there
+  uint32_t early = __ballot_sync(0xffffffffu, lane < 4 && lane != p.me && ld_acquire_sys(p.done + (lane & 3)) >= e0);
   __syncwarp();  // the vote orders no memory: the lanes' reads must follow lanes 0-3's acquires
   load(early);
-  gdc_wait();  // the moe grid is complete: its NVLink stores into the owners' staging are performed
+  device::PDLWaitPrimary<true>();  // the moe grid is complete: its NVLink stores into the owners' staging are performed
+  const int64_t e = __ldcg(p.ep + 1);
+  if (!__all_sync(0xffffffffu, e0 == e)) early = 0;
   if (i == 0 && tid == 0) {
     __threadfence_system();
 #pragma unroll
@@ -1049,15 +1042,18 @@ static void launch(F* f, int ctas, int threads, int smem, bool pdl, cudaStream_t
 }  // namespace dsv41_fused_comm_moe_decode
 
 /// \brief One routed-expert layer call on this rank; returns the bytes `work` needs when `work` is empty.
-/// \param ptrs xg[4], xa[4], rf[4], stg[4], dn[4], ep, done (this rank's), x, out (device addresses).
+/// \param x, out this rank's rows. \param ids, tw the routing of all rows.
+/// \param ptrs xg[4], xa[4], rf[4], stg[4], dn[4], ep, done (this rank's): device addresses in the symmetric buffers.
 /// \param sizes rows per rank; \param me this rank; \param sms SMs of the device.
 inline int64_t dsv41_fused_comm_moe_decode_sm90(
     tvm::ffi::TensorView w13,
     tvm::ffi::TensorView w2,
     tvm::ffi::TensorView r13,
     tvm::ffi::TensorView r2,
+    tvm::ffi::TensorView x,
     tvm::ffi::TensorView ids,
     tvm::ffi::TensorView tw,
+    tvm::ffi::TensorView out,
     tvm::ffi::TensorView work,
     tvm::ffi::Array<int64_t> ptrs,
     tvm::ffi::Array<int64_t> sizes,
@@ -1094,8 +1090,10 @@ inline int64_t dsv41_fused_comm_moe_decode_sm90(
   p.sptr = (unsigned long long*)take(slots * 8);
   p.dnf = (__nv_bfloat16*)take(sms * NEPI * TMAX * 256 * SUB);
   if (base == nullptr) return off;
-  CHECK_HOST(work.numel() >= off && M >= 1 && M <= MAXM && ptrs.size() == 24)
+  CHECK_HOST(work.numel() >= off && M >= 1 && M <= MAXM && ptrs.size() == 22)
       << M << " rows, " << ptrs.size() << " pointers";
+  TensorMatcher({sizes[me], H}).with_dtype<__nv_bfloat16>().with_device<kDLCUDA>().verify(x);
+  TensorMatcher({sizes[me], H}).with_dtype<__nv_bfloat16>().with_device<kDLCUDA>().verify(out);
   TensorMatcher({M, TOPK}).with_dtype<int32_t>().with_device<kDLCUDA>().verify(ids);
   TensorMatcher({M, TOPK}).with_dtype<float>().with_device<kDLCUDA>().verify(tw);
   const auto stream = LaunchKernel::resolve_device(ids.device());
@@ -1111,7 +1109,7 @@ inline int64_t dsv41_fused_comm_moe_decode_sm90(
   p.w2 = static_cast<const uint8_t*>(w2.data_ptr());
   p.r13 = static_cast<const float*>(r13.data_ptr());
   p.r2 = static_cast<const float*>(r2.data_ptr());
-  p.x = reinterpret_cast<const __nv_bfloat16*>(ptrs[22]);
+  p.x = static_cast<const __nv_bfloat16*>(x.data_ptr());
   p.ids = static_cast<const int*>(ids.data_ptr());
   p.tw = static_cast<const float*>(tw.data_ptr());
   p.out = nullptr;
@@ -1119,8 +1117,8 @@ inline int64_t dsv41_fused_comm_moe_decode_sm90(
   p.id0 = r * NE;
   p.xg8 = P8(r);
   p.xam = (const float*)ptrs[4 + r];
-  p.rflag = (const int*)ptrs[8 + r];
-  p.ep = reinterpret_cast<int*>(ptrs[20]);
+  p.rflag = (const int64_t*)ptrs[8 + r];
+  p.ep = reinterpret_cast<int64_t*>(ptrs[20]);
   p.stg0 = (__nv_bfloat16*)ptrs[12];
   p.stg1 = (__nv_bfloat16*)ptrs[13];
   p.stg2 = (__nv_bfloat16*)ptrs[14];
@@ -1128,7 +1126,7 @@ inline int64_t dsv41_fused_comm_moe_decode_sm90(
   for (int d = 0; d < 4; ++d) {
     p.xg[d] = P8(d);
     p.xa[d] = (float*)ptrs[4 + d];
-    p.rf[d] = (int*)ptrs[8 + d];
+    p.rf[d] = (int64_t*)ptrs[8 + d];
   }
   p.mr = mr;
   p.a0 = a[r];
@@ -1139,11 +1137,11 @@ inline int64_t dsv41_fused_comm_moe_decode_sm90(
   SumP sp;
   sp.stg = (const __nv_bfloat16*)ptrs[12 + r];
   sp.ids = p.ids;
-  sp.out = reinterpret_cast<__nv_bfloat16*>(ptrs[23]);
+  sp.out = static_cast<__nv_bfloat16*>(out.data_ptr());
   sp.ep = p.ep;
-  sp.done = reinterpret_cast<const int*>(ptrs[21]);
+  sp.done = reinterpret_cast<const int64_t*>(ptrs[21]);
   for (int d = 0; d < 4; ++d)
-    sp.dn[d] = reinterpret_cast<int*>(ptrs[16 + d]);
+    sp.dn[d] = reinterpret_cast<int64_t*>(ptrs[16 + d]);
   sp.mr = mr;
   sp.a0 = a[r];
   sp.me = r;

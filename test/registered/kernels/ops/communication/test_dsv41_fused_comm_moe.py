@@ -1,8 +1,7 @@
 """DeepSeek-V4.1-Flash fused-communication routed experts (EP4 x SM90) against a float reference, on 4 GPUs.
 
 Covers idle and uneven ranks, the largest single call (2048 rows, one rank holding almost all), calls split over several kernel
-calls, CUDA graph replay, the wrap of the device call counter (at 2^31
-and 2^32) and row flags from long ago. An exception on one rank, or a test past 240 s, prints every rank's done and epoch flags
+calls, CUDA graph replay, call numbers past 32 bits and row flags that were never set. An exception on one rank, or a test past 240 s, prints every rank's done and epoch flags
 (the rank out of step shows there), and an exception ends every rank's run at once instead of leaving the others in a call.
 
 Usage::
@@ -31,7 +30,6 @@ register_cuda_ci(est_time=300, stage="extra-b", runner_config="4-gpu-h100")
 
 E, H, I, TOPK, W = 96, 5120, 2304, 6, 4
 _FP4 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-INT_MAX, INT_MIN = 2**31 - 1, -(2**31)
 
 
 @cache_once
@@ -259,50 +257,39 @@ def _set_counter(ws, last: int, rows: int | None = None):
     dist.barrier()
 
 
-def _int32(v: int) -> int:
-    return (v + 2**31) % 2**32 - 2**31
-
-
-@pytest.mark.parametrize("last", [INT_MAX - 2, -3], ids=["2^31", "2^32"])
-def test_call_counter_wraps(last):
-    """Calls across a wrap of the 32-bit call counter wait for their rows and peers like any other call."""
+def test_call_counter_passes_32_bits():
+    """Calls across 2^32 wait for their rows and peers like any other call."""
     env = _env()
     ws = env.ws
     sizes = [64, 64, 64, 64]
     data = [_inputs(sizes, salt) for salt in range(4)]
     want = [_run(sizes, *d) for d in data]
-    # The next calls are last + 1, last + 2, ...: from INT_MAX to INT_MIN, or from -1 to 0.
+    last = 2**32 - 3
     _set_counter(ws, last)
     got = [_run(sizes, *d) for d in data]
     torch.cuda.synchronize()
+    _assert_all(int(ws.flags[env.kernels.F_EP]) == last + 4, "calls were not counted")
     _assert_all(
-        int(ws.flags[env.kernels.F_EP]) == _int32(last + 4),
-        "the call counter did not wrap",
-    )
-    _assert_all(
-        all(torch.equal(g, w) for g, w in zip(got, want)),
-        "a call across the wrap differs",
+        all(torch.equal(g, w) for g, w in zip(got, want)), "a call past 2^32 differs"
     )
 
 
-def test_row_flags_from_long_ago_wait_for_the_push():
-    """A row flag 2^31 or more calls old is not this call's: here the counter is past 2^31 and no row flag was ever set.
-    Rank 1 starts late, so its peers reach its rows before it pushes them; they must wait, not read the rows of the call
-    before."""
+@pytest.mark.parametrize("last", [2**31 + 16, 2**32 - 3], ids=["2^31", "2^32"])
+def test_unset_row_flags_wait_for_the_push(last):
+    """However many calls have run, a row flag that was never set is not this call's. Rank 1 starts late, so its peers reach
+    its rows before it pushes them; they must wait, not read the rows of the call before."""
     env = _env()
     ws = env.ws
     sizes = [64, 64, 64, 64]
     data = _inputs(sizes, 8)
     want = _run(sizes, *data)
     _run(sizes, *_inputs(sizes, 9))  # the gathered rows are now another call's
-    _set_counter(ws, INT_MIN + 16, rows=0)
+    _set_counter(ws, last, rows=0)
     if env.rank == 1:
         torch.cuda._sleep(200_000_000)  # ~0.1 s
     got = _run(sizes, *data)
     torch.cuda.synchronize()
-    _assert_all(
-        torch.equal(got, want), "a call took a row flag from long ago for its own"
-    )
+    _assert_all(torch.equal(got, want), "a call took an unset row flag for its own")
 
 
 if __name__ == "__main__":

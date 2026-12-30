@@ -23,7 +23,6 @@ from __future__ import annotations
 import importlib.util
 import logging
 import time
-import weakref
 from contextlib import nullcontext
 from typing import List, Optional
 
@@ -40,10 +39,6 @@ _SWIGLU_LIMIT = 10.0
 _ws: Optional[Workspace] = (
     None  # the one workspace of this process (EP group = TP group)
 )
-_candidates = weakref.WeakSet()  # experts modules of the target model's routed layers
-_states = (
-    weakref.WeakKeyDictionary()
-)  # experts module -> its weights in the kernels' layout
 # Load formats that run process_weights_after_loading before the weights are in (sharded_state, presharded) or that move the model's
 # state_dict (remote, remote_instance, ipc_cache): the kernels' layout lives outside it, so these keep MegaMoE (as dense DWDP refuses
 # them, arg_groups/parallel_hook.py).
@@ -78,7 +73,7 @@ class Workspace:
             stg = symm_mem.empty(
                 (kernels.STG_ELEMS,), dtype=torch.bfloat16, device=device
             )
-            flags = symm_mem.empty((kernels.F_INTS,), dtype=torch.int32, device=device)
+            flags = symm_mem.empty((kernels.F_INTS,), dtype=torch.int64, device=device)
             error = None
         except Exception as e:  # reported on every rank below
             error = e
@@ -107,7 +102,7 @@ class Workspace:
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.xg = ptr(handles[0], torch.uint8)
         self.stg = ptr(handles[1], torch.bfloat16)
-        self.fl = ptr(handles[2], torch.int32)
+        self.fl = ptr(handles[2], torch.int64)
         self.flags = flags
         self.work_d = {}  # scratch bytes per row count
         self._keep = (xg, stg, handles)
@@ -189,14 +184,14 @@ def mark_candidate(
         and config.hidden_size == kernels.H
         and config.moe_intermediate_size == kernels.I
     ):
-        _candidates.add(experts)
+        experts._fused_comm_moe_candidate = True
 
 
 def _layer_supported(experts) -> bool:
     cfg = experts.moe_runner_config
     shape = (*experts.w13_weight.shape, *experts.w2_weight.shape)
     return (
-        experts in _candidates
+        getattr(experts, "_fused_comm_moe_candidate", False)
         and shape
         == (
             kernels.E,
@@ -304,14 +299,14 @@ def take_layer(experts) -> bool:
             ),
         )
     torch.cuda.empty_cache()
-    _states[experts] = st
+    experts._fused_comm_moe_state = st
     experts._weight_export_error = _EXPORT_ERROR
     return True
 
 
 def layer_state(experts) -> Optional[dict]:
     """The layer's weights in the kernels' layout, or None for a layer on MegaMoE's path."""
-    return _states.get(experts)
+    return getattr(experts, "_fused_comm_moe_state", None)
 
 
 def _exchange_routing(group, ids: torch.Tensor, tw: torch.Tensor, sizes: List[int]):
@@ -430,7 +425,7 @@ def forward(
         scale = routed_scaling_factor_of(moe)
         if scale != 1.0:
             topk_weights = topk_weights * scale
-        y = run(_states[moe.experts], sizes, x, topk_ids, topk_weights)
+        y = run(layer_state(moe.experts), sizes, x, topk_ids, topk_weights)
     if stream is not None:
         current.wait_stream(stream)
     if shared is not None:
