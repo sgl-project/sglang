@@ -386,6 +386,79 @@ class TestMiniMaxM3VLLanguageModelOnlyConstruction(CustomTestCase):
         self.assertIsInstance(model.vision_tower, MiniMaxVLVisionModel)
         self.assertTrue(model.is_mrope_enabled)
 
+    def test_full_export_loads_in_non_adaptive_language_only_mode(self):
+        """Sharded and remote loaders skip omitted vision weights on a real
+        MiniMaxM3SparseForConditionalGeneration constructed under non-adaptive --language-only."""
+        checkpoint = self._build(language_model_only=False)
+        checkpoint.model = nn.Module()
+        checkpoint.model.embed_tokens = nn.Module()
+        checkpoint.model.embed_tokens.weight = nn.Parameter(
+            torch.full((2, 2), 5.0), requires_grad=False
+        )
+        checkpoint.lm_head = nn.Identity()
+
+        for load_format in ("sharded_state", "remote"):
+            with self.subTest(load_format=load_format):
+                reset_context()
+                publish_runtime(
+                    ServerArgs(
+                        model_path="dummy",
+                        device="cpu",
+                        tp_size=1,
+                        mm_attention_backend="sdpa",
+                        language_only=True,
+                        enable_adaptive_dispatch_to_encoder=False,
+                    ),
+                    role="test",
+                )
+                get_parallel().override_permanently(
+                    pp_group=SimpleNamespace(
+                        is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1
+                    )
+                )
+                model = self._build(language_model_only=False)
+                self.assertIsNone(model.vision_tower)
+                model.model = nn.Module()
+                model.model.embed_tokens = nn.Module()
+                model.model.embed_tokens.weight = nn.Parameter(
+                    torch.zeros(2, 2), requires_grad=False
+                )
+                model.lm_head = nn.Identity()
+                config = SimpleNamespace(
+                    is_lm_only=False,
+                    dtype=torch.float32,
+                    revision=None,
+                    hf_config=model.config,
+                )
+                load_config = LoadConfig(load_format=load_format)
+                if load_format == "remote":
+                    loader = loader_mod.RemoteModelLoader(load_config)
+                    with patch.object(
+                        loader,
+                        "_get_weights_iterator_kv",
+                        return_value=iter(checkpoint.state_dict().items()),
+                    ):
+                        loader._load_model_from_remote_kv(model, config, None)
+                    loaded = model
+                else:
+                    with (
+                        tempfile.TemporaryDirectory() as directory,
+                        patch.object(loader_mod, "_checkpoint_shard_rank", return_value=0),
+                        patch.object(loader_mod, "_initialize_model", return_value=model),
+                        patch.object(loader_mod, "_get_quantization_config", return_value=None),
+                    ):
+                        loader_mod.ShardedStateLoader.save_model(checkpoint, directory)
+                        config.model_path = directory
+                        loaded = loader_mod.ShardedStateLoader(load_config).load_model(
+                            model_config=config, device_config=DeviceConfig("cpu")
+                        )
+                self.assertTrue(
+                    torch.equal(
+                        loaded.model.embed_tokens.weight,
+                        checkpoint.model.embed_tokens.weight,
+                    )
+                )
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestMiniMaxM3VLLanguageModelOnlyParameters(CustomTestCase):

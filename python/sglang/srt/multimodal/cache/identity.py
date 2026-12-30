@@ -37,6 +37,9 @@ _SHA256_HEX_LENGTH = 64
 _MEDIA_ENVELOPE_FIELDS = frozenset(
     {"type", "format", "url", "image", "video", "audio", "content_hash"}
 )
+_EXECUTION_ROLE_HF_CONFIG_KEYS = frozenset(
+    {"encoder_only", "language_only", "language_model_only"}
+)
 # per-process random nonce plus monotonic counter for unique 256-bit uncached ids
 _UNCACHED_IDENTITY_PID = os.getpid()
 _UNCACHED_IDENTITY_NONCE = os.urandom(16)
@@ -179,6 +182,20 @@ def _snapshot_pil(
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    exif = getattr(image, "_exif", None)
+    if exif is not None:
+        # Cached Pillow Exif is authoritative once accessed; prevent stale
+        # copied XMP/EXIF bytes from resurrecting cleared or edited orientation.
+        snapshot.info.pop("xmp", None)
+        snapshot.info.pop("XML:com.adobe.xmp", None)
+        snapshot.info.pop("Raw profile type exif", None)
+        if exif:
+            try:
+                snapshot.info["exif"] = exif.tobytes()
+            except Exception:
+                snapshot.info.pop("exif", None)
+        else:
+            snapshot.info.pop("exif", None)
     orientation = _pil_exif_orientation(image) if apply_exif_orientation else 1
     # keep snapshot's live getexif() and serialized info["exif"] aligned with
     # in-memory orientation edits (including resets back to 1)
@@ -527,6 +544,23 @@ def build_artifact_key(
     return _digest_bytes(_canonical_json(payload))
 
 
+def metadata_item_hash(artifact_key: str) -> int:
+    """Derive a ``MultimodalDataItem.hash`` from an artifact identity.
+
+    Shared by full preprocessing, EPD encoders, and metadata-only PD decode
+    workers for processors with deterministic artifact keys. Equal artifact
+    keys imply equal preprocessed features, so radix prefixes keyed by this
+    hash are shared across roles only by identically preprocessed media.
+    """
+    artifact_key = parse_content_hash(artifact_key)
+    assert artifact_key is not None
+    return int.from_bytes(
+        bytes.fromhex(artifact_key[len(CONTENT_HASH_PREFIX) :])[:8],
+        byteorder="big",
+        signed=False,
+    )
+
+
 def derive_artifact_feature_identity(
     artifact_key: str,
     *,
@@ -694,6 +728,7 @@ def build_processor_fingerprint(
     hf_config: Any,
     *,
     extra: Optional[Mapping[str, Any]] = None,
+    include_server_mm_config: bool = True,
 ) -> str:
     """Fingerprint preprocessing choices that can change processor output.
 
@@ -708,17 +743,33 @@ def build_processor_fingerprint(
         if isinstance(processor, PreprocessFingerprintProvider)
         else {}
     )
-    hf_payload = hf_config.to_dict()
+    hf_payload = (
+        {
+            key: value
+            for key, value in hf_config.to_dict().items()
+            if key not in _EXECUTION_ROLE_HF_CONFIG_KEYS
+        }
+        if hf_config is not None
+        else {}
+    )
+    try:
+        model_rev = get_model().revision
+    except ValueError:
+        model_rev = None
     payload = {
         "transformers": transformers.__version__,
         "processor_class": f"{type(processor).__module__}.{type(processor).__qualname__}",
         "model_type": hf_payload.get("model_type"),
         "architectures": hf_payload.get("architectures"),
         "model_config": hf_payload,
-        "model_revision": get_model().revision,
-        "processor_revision": get_model().revision,
-        "mm_process_config": get_mm().mm_process_config or {},
+        "model_revision": model_rev,
+        "processor_revision": model_rev,
         "processor": processor_payload,
         "extra": extra or {},
     }
+    if include_server_mm_config:
+        try:
+            payload["mm_process_config"] = get_mm().mm_process_config or {}
+        except ValueError:
+            payload["mm_process_config"] = {}
     return _digest_bytes(_canonical_json(payload))

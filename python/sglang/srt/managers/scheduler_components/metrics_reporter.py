@@ -801,6 +801,7 @@ class SchedulerMetricsReporter:
         if (
             get_disagg().language_only
             and get_disagg().encoder_transfer_backend == "zmq_to_scheduler"
+            and self.scheduler.mm_receiver is not None
         ):
             msg += (
                 f"waiting-image-req: {len(self.scheduler.mm_receiver.waiting_list)}, "
@@ -1055,6 +1056,7 @@ class SchedulerMetricsReporter:
         if (
             get_disagg().language_only
             and get_disagg().encoder_transfer_backend == "zmq_to_scheduler"
+            and self.scheduler.mm_receiver is not None
         ):
             msg += (
                 f"waiting-image-req: {len(self.scheduler.mm_receiver.waiting_list)}, "

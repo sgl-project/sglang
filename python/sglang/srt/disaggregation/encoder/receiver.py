@@ -811,7 +811,10 @@ def _select_mm_processor_prompt(recv_req, mm_processor):
     # The scheduler holds input_ids as array("q"); processors accept str or
     # list[int], not array.
     input_ids = None if recv_req.input_ids is None else list(recv_req.input_ids)
-    if mm_processor.prefer_tokenized_input and input_ids is not None:
+    if (
+        mm_processor.prefer_tokenized_input
+        or getattr(mm_processor, "epd_prefer_tokenized_input", False)
+    ) and input_ids is not None:
         return input_ids
     return recv_req.input_text or input_ids
 

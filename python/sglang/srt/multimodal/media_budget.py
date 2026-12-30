@@ -56,14 +56,36 @@ def charge_media_bytes(size: int):
         budget.charge(size)
 
 
-# A snapshot has already paid for this exact immutable buffer. Other sources
+# A snapshot has already paid for these exact immutable buffers. Other sources
 # decoded by the same worker still consume the active request's allowance.
-_admitted = ContextVar("admitted_media_buffer", default=None)
+_admitted: ContextVar[tuple[bytes, ...]] = ContextVar(
+    "admitted_media_buffers", default=()
+)
 
 
 @contextmanager
 def decoding_admitted_media(data):
-    token = _admitted.set(data)
+    """Admit a single decoded media payload (no-op for non-bytes such as PIL images)."""
+    if isinstance(data, bytes):
+        prev = _admitted.get()
+        token = _admitted.set(prev + (data,))
+        try:
+            yield
+        finally:
+            _admitted.reset(token)
+    else:
+        yield
+
+
+@contextmanager
+def decoding_admitted_media_buffers(buffers):
+    """Admit multiple already-charged byte buffers for the active decode scope."""
+    items = tuple(item for item in buffers if isinstance(item, bytes))
+    if not items:
+        yield
+        return
+    prev = _admitted.get()
+    token = _admitted.set(prev + items)
     try:
         yield
     finally:
@@ -71,7 +93,7 @@ def decoding_admitted_media(data):
 
 
 def charge_media_buffer(data: bytes):
-    if data is not _admitted.get():
+    if not any(data is item for item in _admitted.get()):
         charge_media_bytes(len(data))
 
 
@@ -212,7 +234,7 @@ async def worker_result(future: Future, group: Sequence[Future] = ()) -> Any:
 
 def clear_inherited_media_budget():
     _active.set(None)
-    _admitted.set(None)
+    _admitted.set(())
 
 
 @contextmanager
