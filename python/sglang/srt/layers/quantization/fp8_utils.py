@@ -20,6 +20,11 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
     w8a8_block_fp8_matmul_deepgemm,
     w8a8_block_fp8_matmul_triton,
 )
+from sglang.kernels.ops.gemm.hopper_fp8_block32_gemv import (
+    hopper_fp8_block32_gemv_bf16,
+    hopper_fp8_block32_gemv_fp8,
+    use_hopper_fp8_block32_gemv,
+)
 from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
     hopper_fp8_block_gemv,
     use_hopper_fp8_block_gemv,
@@ -2063,6 +2068,30 @@ def _use_fp8_block_gemv(
     )
 
 
+def _use_fp8_block32_gemv(
+    input_2d: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+) -> bool:
+    return (
+        _fp8_block_gemv_enabled()
+        and input_2d.is_cuda
+        and input_2d.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        and weight.dtype == torch.float8_e4m3fn
+        and weight_scale.dtype == torch.float32
+        and weight.device == input_2d.device == weight_scale.device
+        and weight.is_contiguous()
+        and weight_scale.is_contiguous()
+        and input_2d.is_contiguous()
+        and input_2d.shape[1] == weight.shape[1]
+        and weight_scale.shape == ((weight.shape[0] + 31) // 32, weight.shape[1] // 32)
+        and use_hopper_fp8_block32_gemv(
+            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
+        )
+    )
+
+
 def can_use_fused_kda_output_quant(
     linear: LinearBase,
     m: int,
@@ -2219,6 +2248,46 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         result = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
         if bias is not None:
             result += bias
+        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+    if (
+        input_scale is not None
+        and input_scale.dtype == torch.float32
+        and input_scale.device == input.device
+        and input_scale.shape == (input_2d.shape[0], input_2d.shape[1] // block_size[1])
+        and input_scale.is_contiguous()
+        and _use_fp8_block32_gemv(input_2d, weight, weight_scale, block_size)
+    ):
+        result = hopper_fp8_block32_gemv_fp8(
+            input_2d, input_scale, weight, weight_scale, out=gemm_out
+        )
+        if bias is not None:
+            result += bias
+        if direct:
+            return output
+        return _finish(result.view(*input.shape[:-1], weight.shape[0]))
+    if (
+        input_scale is None
+        and act_scale_ue8m0
+        and input_2d.dtype == torch.bfloat16
+        and _use_fp8_block32_gemv(input_2d, weight, weight_scale, block_size)
+    ):
+        if (input_2d.shape[0] <= 8 and input_2d.shape[1] <= 1280) or input_2d.shape[
+            1
+        ] <= 576:
+            result = hopper_fp8_block32_gemv_bf16(
+                input_2d, weight, weight_scale, out=gemm_out
+            )
+        else:
+            q_input, x_scale = sglang_per_token_group_quant_fp8(
+                input_2d, block_size[1], scale_ue8m0=True
+            )
+            result = hopper_fp8_block32_gemv_fp8(
+                q_input, x_scale, weight, weight_scale, out=gemm_out
+            )
+        if bias is not None:
+            result += bias
+        if direct:
+            return output
         return _finish(result.view(*input.shape[:-1], weight.shape[0]))
 
     # DeepGEMM accepts a partial final K block when both operands carry ceil(K / 128)
