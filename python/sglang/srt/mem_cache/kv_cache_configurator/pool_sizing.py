@@ -21,6 +21,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
@@ -47,6 +48,7 @@ from sglang.srt.configs.step5 import (
     step5_verify_tokens,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.ling.csa_pending import ling_csa_pending_bytes
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache import deepseek_v4_memory_pool
 from sglang.srt.mem_cache.allocation_sizing import (
@@ -408,6 +410,17 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         target_cell_size=target_cell_size,
                         dcp_size=dcp_size,
                     )
+
+        if num_layers and (sparse := ling_sparse_config_of(kvc.model_config)):
+            index_bytes = (sparse.index_head_dim + 4) * num_layers
+            self._cell_size += ceil_div(index_bytes, sparse.compress_ratio)
+            limit = get_schedule().max_running_requests
+            reqs = 4096 if limit is None else max(1, limit // kvc.attn_dp_size)
+            slots = kvc._req_pool_rows(reqs) + kvc._req_pool_pre_alloc_size() + 1
+            tokens = get_spec().speculative_num_draft_tokens or 0
+            win = tokens if kvc.spec_algorithm.is_dspark() else 0
+            pending = ling_csa_pending_bytes(sparse, slots, num_layers, win)
+            self._fixed_overhead_bytes += pending
 
     def _draft_runner_cell_size(
         self,
