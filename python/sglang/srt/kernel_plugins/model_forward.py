@@ -69,20 +69,21 @@ def install_model_forward(
             reasons += _model_disable_reasons(
                 spec=spec, model=model, hf_config=hf_config
             )
+            graph = get_exec().graph.cuda_graph_config
+            if (
+                not spec.prefill_graph
+                and graph is not None
+                and graph.prefill.backend in (Backend.BREAKABLE, Backend.FULL)
+            ):
+                # these capture the layer module, which runs SGLang's layers
+                reasons.append(
+                    f"prefill graphs require a prefill body from {spec.name}"
+                )
             if reasons:
                 raise ValueError("; ".join(reasons))
         return spec
 
     def build():
-        graph = get_exec().graph.cuda_graph_config
-        if (
-            not is_draft
-            and not spec.prefill_graph
-            and graph is not None
-            and graph.prefill.backend in (Backend.BREAKABLE, Backend.FULL)
-        ):
-            # these capture the layer module, which runs SGLang's layers
-            raise ValueError(f"prefill graphs require a prefill body from {spec.name}")
         deadline = deadline_s(get_device().watchdog_timeout)
         return spec.build(model, hf_config, BuildContext(widths, tokens, deadline))
 
@@ -110,7 +111,7 @@ def install_model_forward(
             _CaptureCheck(spec=spec, dispatch=dispatch, entries_only=entries_only)
         )
     model.__dict__["_megakernel"] = _InstalledMegakernel(
-        built=built, binding=binding, prepare=spec.prepare
+        built=built, binding=binding, prepare=None
     )
     model._derived_weight_cache_error = (
         f"Online weight updates are unsupported by {spec.name}"

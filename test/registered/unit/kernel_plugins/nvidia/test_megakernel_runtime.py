@@ -20,9 +20,6 @@ from sglang.srt.kernel_plugins.nvidia import (
 )
 from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
-from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-    capture_prefill_graph,
-)
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -687,7 +684,9 @@ class TestModelForwardInstall(CustomTestCase):
         self._install()
         draft = SimpleNamespace(is_draft_worker=True, device="cuda")
         capture = functools.partial(
-            capture_prefill_graph, model_runner=draft, eager_runner=None
+            cuda_graph_setup.capture_prefill_graph,
+            model_runner=draft,
+            eager_runner=None,
         )
         with patch.object(
             cuda_graph_setup, "check_cuda_graph_backend", return_value=False
