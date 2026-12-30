@@ -41,6 +41,7 @@ from sglang.srt.function_call.mistral_detector import MistralDetector
 from sglang.srt.function_call.parser_names import TOOL_CALL_PARSER_NAMES
 from sglang.srt.function_call.pythonic_detector import PythonicDetector
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+from sglang.srt.function_call.step3_detector import Step3Detector
 from sglang.srt.function_call.utils import get_schema_properties
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -4542,6 +4543,21 @@ class TestLfm2Detector(unittest.TestCase):
         self.assertEqual(info.begin, "<|tool_call_start|>[get_weather(")
         self.assertEqual(info.end, ")]<|tool_call_end|>")
         self.assertEqual(info.trigger, "<|tool_call_start|>")
+
+
+class TestStep3Detector(unittest.TestCase):
+    def test_stream_end_preserves_plain_text_with_partial_opener(self):
+        """A possible tool opener remains plain text if the stream ends first."""
+        tools = [function_tool(name="search")]
+        detector = Step3Detector()
+        text = "x <"
+        segments = detector.parse_streaming_segments(text, tools)
+        segments.extend(detector.finish_streaming_segments(tools))
+        self.assertEqual("".join(segment.normal_text for segment in segments), text)
+        self.assertEqual(detector.finish(tools).normal_text, "")
+
+        detector.parse_streaming_segments(detector.bot_token + "unfinished", tools)
+        self.assertEqual(detector.finish(tools).normal_text, "")
 
 
 class TestCohereCommand4Detector(unittest.TestCase):
