@@ -227,6 +227,41 @@ class TestNamespaces(FastFileTestBase):
         }
         self.assertEqual(len(namespaces), 3)
 
+    def test_existing_pages_keep_their_filename_and_accounting(self):
+        for layout in ("page_first", "layer_first", "page_head"):
+            with self.subTest(layout=layout):
+                pool = _FakePageFirstPool()
+                pool.layout = layout
+                cfg = _make_config(
+                    extra_config={
+                        "max_size": "32",
+                        "evict_high_watermark": 1.0,
+                        "extra_backend_tag": "v2",
+                    }
+                )
+                cfg.is_page_first_layout = layout == "page_first"
+                cfg.storage_page_layout = layout
+                namespace = os.path.join(
+                    self.tmpdir, HiCacheFastFile._namespace_name(cfg, pool)
+                )
+                os.makedirs(namespace)
+                # Seed the pre-upgrade filename, independent of current key derivation.
+                filename = "page_testmodel_0_1.bin"
+                with open(os.path.join(namespace, filename), "wb") as f:
+                    f.write(bytes(range(32)))
+
+                backend = HiCacheFastFile(cfg, pool, file_path=self.tmpdir)
+                self.make_backend.backends.append(backend)
+                self.assertEqual(backend._evictor.snapshot()["total_bytes"], 32)
+                page = torch.arange(32, dtype=torch.uint8)
+                self.assertTrue(torch.equal(backend.get("page", _t(32)), page))
+                self.assertTrue(backend.set("page", page))
+                self.assertEqual(os.listdir(namespace), [filename])
+                self.assertEqual(backend._evictor.snapshot()["total_bytes"], 32)
+                self.assertTrue(backend.clear())
+                self.assertFalse(os.path.exists(os.path.join(namespace, filename)))
+                self.assertEqual(backend._evictor.snapshot()["total_bytes"], 0)
+
     def test_mla_ranks_share_a_namespace_and_other_ranks_do_not(self):
         owner = self.make_backend(is_mla=True, tp_rank=0, tp_size=2, subdir="mla")
         peer = self.make_backend(is_mla=True, tp_rank=1, tp_size=2, subdir="mla")
@@ -320,17 +355,20 @@ class TestNamespaces(FastFileTestBase):
 
 
 class TestFormatCompatibility(FastFileTestBase):
-    def test_pages_are_interchangeable_with_the_reference_backend(self):
+    def test_raw_pages_are_compatible_but_filenames_are_backend_specific(self):
         fast = self.make_backend()
         reference = HiCacheFile(_make_config(), file_path=fast.file_path)
-        self.assertEqual(fast.config_suffix, reference.config_suffix)
-
-        first = _t(128, fill=3)
-        second = _t(128, fill=7)
-        self.assertTrue(reference.set("from-reference", first))
-        self.assertTrue(torch.equal(fast.get("from-reference", _t(128)), first))
-        self.assertTrue(fast.set("from-fast", second))
-        self.assertTrue(torch.equal(reference.get("from-fast", _t(128)), second))
+        page = torch.arange(128, dtype=torch.uint8)
+        for writer, reader in ((fast, reference), (reference, fast)):
+            key = type(writer).__name__
+            self.assertTrue(writer.set(key, page))
+            self.assertIsNone(reader.get(key, _t(128)))
+            # Only the filename differs; no conversion of the page is needed.
+            os.rename(
+                os.path.join(fast.file_path, f"{key}{writer.config_suffix}.bin"),
+                os.path.join(fast.file_path, f"{key}{reader.config_suffix}.bin"),
+            )
+            self.assertTrue(torch.equal(reader.get(key, _t(128)), page))
 
     def test_direct_read_accepts_pages_written_by_the_staged_path(self):
         """The iovec order of a direct transfer must equal the flat page order,
