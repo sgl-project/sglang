@@ -463,8 +463,12 @@ def _split_eligible(
     if sampling_info.facts.need_top_k or not sampling_info.facts.need_top_p:
         return False
     # Mixed watermark batches need the original row indices to bypass a second
-    # top-p filter. _RequestSlice does not carry that batch-level mapping.
-    if sampling_info.request_filtered_rows is not None:
+    # top-p filter, and a captured batch keeps the tail of its top_p=1 rows.
+    # _RequestSlice carries neither batch-level fact.
+    if (
+        sampling_info.request_filtered_rows is not None
+        or sampling_info.sampling_mask_batch_indices is not None
+    ):
         return False
     # The split costs a near-fixed time whatever the group size, while the unsplit
     # accept scales with bs * verify tokens * vocab; that product decides.
