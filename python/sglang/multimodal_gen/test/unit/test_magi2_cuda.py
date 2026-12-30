@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
 import unittest
+from unittest import mock
 
 import torch
 
@@ -9,6 +11,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     Magi2BlockGridAttention,
     cached_block_mask,
 )
+from sglang.test.test_utils import CustomTestCase
 
 _HEADS = 4
 _HEAD_DIM = 64
@@ -228,6 +231,60 @@ class TestMhcMixOutputKernel(unittest.TestCase):
         )
         self.assertEqual(got.shape, streams.shape)
         torch.testing.assert_close(got.cpu().float(), cpu.float(), rtol=0, atol=0.07)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() in ((9, 0), (10, 0), (10, 3), (12, 0)),
+    "Requires an SSA2 kernel",
+)
+class TestPreviewSSA2(CustomTestCase):
+    def test_three_partitions_count_the_sink_once(self):
+        """With constant video K/V, the omitted-block approximation is exact."""
+        from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
+            video_attention,
+        )
+
+        video, context, pad = 4096, 128, 4
+        valid = video + context
+        x = torch.full(
+            (valid + pad, 3, 3, 128), 0.25, dtype=torch.bfloat16, device="cuda"
+        )
+        q, k, v = x.unbind(2)
+        v[:video].fill_(1.0)
+        v[video:valid].fill_(2.0)
+        v[valid:].fill_(64.0)
+        sinks = torch.tensor([6.0, 8.0, 10.0], device="cuda", dtype=q.dtype)
+        dense = flash_attn.FlashAttentionImpl(
+            num_heads=3,
+            num_kv_heads=3,
+            head_size=128,
+            causal=False,
+            softmax_scale=128**-0.5,
+            sinks=sinks,
+            window_size=(-1, -1),
+        )
+        version = 3 if torch.cuda.get_device_capability() == (9, 0) else 4
+        with mock.patch.object(flash_attn, "fa_ver", version):
+            actual = video_attention(
+                q,
+                k,
+                v,
+                grid=(8, 16, 32),
+                valid_tokens=valid,
+                sparsity=0.75,
+                dense=dense,
+            )
+        self.assertIsNotNone(actual)
+        logit = math.sqrt(128) * 0.25**2
+        expected = (video + 2 * context) / (valid + torch.exp(sinks.float() - logit))
+        torch.testing.assert_close(
+            actual[:valid].float(),
+            expected[None, :, None].expand_as(actual[:valid]),
+            atol=0.012,
+            rtol=0.01,
+        )
 
 
 if __name__ == "__main__":

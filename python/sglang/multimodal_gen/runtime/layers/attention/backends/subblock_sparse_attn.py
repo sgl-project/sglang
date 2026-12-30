@@ -173,7 +173,9 @@ def _sm90_sparse_attention(
     topk: int,
     softmax_scale: float,
     block_counts: torch.Tensor | None = None,
-) -> torch.Tensor:
+    *,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run a SubBlock routing plan through the existing SM90 CuTe kernel."""
     BlockSparseTensorsTorch, flash_attn_func = _load_sm90_block_sparse_attention()
 
@@ -198,7 +200,7 @@ def _sm90_sparse_attention(
         full_block_idx=None,
         block_size=(SUBBLOCK_SPARSE_BLOCK_SIZE, SUBBLOCK_SPARSE_BLOCK_SIZE),
     )
-    out, _ = flash_attn_func(
+    out, lse = flash_attn_func(
         q,
         k,
         v,
@@ -206,8 +208,9 @@ def _sm90_sparse_attention(
         causal=False,
         num_splits=1,
         block_sparse_tensors=sparse_tensors,
+        return_lse=return_lse,
     )
-    return out
+    return (out, lse) if return_lse else out
 
 
 def _sm90_sage_fp8_sparse_attention(
