@@ -512,10 +512,11 @@ void weight_packed_linear_kernel_impl(
 
   const bool use_brgemm = can_use_brgemm<scalar_t>(M);
   const bool has_unaligned_tail = use_brgemm && (N % TILE_N != 0);
-  // BF16 uses masked tinygemm for small/medium M (avoids tail B padding copy) and pads for AMX brgemm at M >= 256.
-  const bool pad_tail_for_brgemm = has_unaligned_tail && (!std::is_same_v<scalar_t, at::BFloat16> || M >= 256);
   const int64_t tail_nb_start = (NB - 1) * BLOCK_N;
   const int64_t tail_n = N - tail_nb_start;
+  // BF16 uses masked tinygemm for small/medium M and N==1 dot-product; pads for AMX brgemm at M >= 256 when tail_n > 1.
+  const bool pad_tail_for_brgemm =
+      has_unaligned_tail && (!std::is_same_v<scalar_t, at::BFloat16> || (M >= 256 && tail_n > 1));
   const int64_t tail_pad_n = div_up(tail_n, int64_t(TILE_N)) * TILE_N;
 
   cpu::Workspace ws;
@@ -601,9 +602,9 @@ void weight_packed_linear_splitk_kernel_impl(
 
   const bool use_brgemm = can_use_brgemm<scalar_t>(M);
   const bool has_unaligned_tail = use_brgemm && (N % TILE_N != 0);
-  const bool pad_tail_for_brgemm = has_unaligned_tail && M >= 256;
   const int64_t tail_nb_start = (NB - 1) * BLOCK_N;
   const int64_t tail_n = N - tail_nb_start;
+  const bool pad_tail_for_brgemm = has_unaligned_tail && M >= 256 && tail_n > 1;
   const int64_t tail_pad_n = div_up(tail_n, int64_t(TILE_N)) * TILE_N;
 
   cpu::Workspace ws;
