@@ -1874,6 +1874,35 @@ class _Attention(nn.Module):
                 return sol_out
 
         self._ensure_impl(q.dtype, q.size(2), k.size(2))
+        if (
+            q.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            fc = get_forward_context_or_none()
+            batch = fc.forward_batch if fc is not None else None
+            partition = batch.extra.get("_magi2_ssa2") if batch is not None else None
+            if (
+                partition is not None
+                and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            ):
+                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2_gqa import (
+                    gqa_video_attention,
+                )
+
+                sparse = gqa_video_attention(
+                    q_valid[0],
+                    k_valid[0],
+                    v_valid[0],
+                    partition=partition,
+                    dense=self.impl,
+                    sinks=sink,
+                )
+                out = sparse.unsqueeze(0)
+                if valid != q.size(1):
+                    out = F.pad(out, (0, 0, 0, 0, 0, q.size(1) - valid))
+                return out
+
         # Exclude the entire padded tail. FA and AITer fixed-length LSE is [1, H, S].
         out, lse = self.impl.forward(q_valid, k_valid, v_valid, return_softmax_lse=True)
         if (

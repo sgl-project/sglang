@@ -27,21 +27,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-def preview_ssa2_sparsity(config) -> float | None:
-    """Resolve the opt-in video partition without changing the dense backend."""
-    if not config:
-        return None
-    enabled = config.get("ssa2", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("MAGI-2 ssa2 must be a boolean")
-    if not enabled:
-        return None
-    value = config.get("sparsity", 0.75)
-    if type(value) not in (float, int) or not 0 < value < 1:
-        raise ValueError("MAGI-2 SSA2 sparsity must be in (0, 1)")
-    return float(value)
-
-
 @dataclass
 class Magi2PipelineConfig(PipelineConfig):
     """MAGI-2-preview: joint audio-video generation from one MoE checkpoint.
@@ -208,7 +193,6 @@ class Magi2PipelineConfig(PipelineConfig):
                 "--enable-cfg-parallel would double-apply the guidance"
             )
 
-        preview_ssa2_sparsity(getattr(server_args, "attention_backend_config", None))
         if server_args.attention_backend not in (None, "fa"):
             raise ValueError(
                 "MAGI-2's preview DiT needs FlashAttention for its per-head sink "
@@ -301,6 +285,7 @@ class Magi2BasePipelineConfig(PipelineConfig):
     flow_shift: float = 7.0
     audio_shift: float = 3.0
     ep_size: int | None = None
+    ssa2_config: tuple[float, int] | None = field(default=None, init=False)
 
     @staticmethod
     def add_pipeline_cli_args(parser):
@@ -343,6 +328,26 @@ class Magi2BasePipelineConfig(PipelineConfig):
                     }
         else:
             Magi2PipelineConfig._stream_text_encoder_by_default(server_args)
+        cfg = server_args.attention_backend_config or {}
+        self.ssa2_config = None
+        if not isinstance(cfg.get("ssa2", False), bool):
+            raise ValueError("MAGI-2 ssa2 must be a boolean")
+        if cfg.get("ssa2"):
+            if (
+                not current_platform.is_cuda()
+                or server_args.attention_backend not in (None, "fa")
+                or (server_args.component_attention_backends or {}).get("transformer")
+                not in (None, "fa")
+            ):
+                raise ValueError("MAGI-2 SSA2 requires CUDA FlashAttention")
+            sparsity = cfg.get("sparsity", 0.8)
+            dense_steps = cfg.get("dense_steps", 2)
+            if type(sparsity) not in (float, int) or not 0 < sparsity < 1:
+                raise ValueError("SSA2 sparsity must be in (0, 1)")
+            if type(dense_steps) is not int or dense_steps < 0:
+                raise ValueError("SSA2 dense_steps must be a non-negative integer")
+            self.ssa2_config = (float(sparsity), dense_steps)
+
         allowed_backends = (
             (None, "fa", "ascend_sparse_attn")
             if current_platform.is_npu()
