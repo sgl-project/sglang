@@ -245,6 +245,7 @@ class DeepseekV4ModelNextN(nn.Module):
 
 
 class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
+    supports_pd_decode_metadata_only_mm_inputs = True
     vision_weight_prefixes = ()
 
     @classmethod
@@ -276,6 +277,8 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
         self.num_fused_shared_experts = get_num_fused_shared_experts()
+        self.encoder_only = False
+        self.language_only = False
         self.vision = None
 
         self.model = DeepseekV4ModelNextN(

@@ -139,6 +139,8 @@ class DeepSeekV4Config(PretrainedConfig):
     vision_min_pixels: int = 295936
     vision_max_wh_ratio: Optional[int] = None
     image_token_id: int = 129264
+    encoder_only: bool = False
+    language_only: bool = False
 
     n_hash_layers: int = 3
     hc_mult: int = 4

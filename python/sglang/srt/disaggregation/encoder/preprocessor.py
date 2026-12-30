@@ -950,6 +950,14 @@ class EncoderPreprocessor:
         ):
             # One Inkling2 image token per 40-pixel cell of the (1, rows, cols) grid.
             return int(grid[0] * grid[1] * grid[2])
+        if self.model_type == "deepseek_v41" and modality == Modality.IMAGE:
+            from sglang.srt.multimodal.deepseek_v41_image_processing import (
+                num_image_tokens,
+            )
+
+            r = self.model_config.hf_config.vision_downsample_ratio
+            n_vit_h, n_vit_w = int(grid[-2]), int(grid[-1])
+            return num_image_tokens((n_vit_h + r - 1) // r, (n_vit_w + r - 1) // r)
         if self.model_type == "muse_spark":
             # Muse's hook returns output grids, after spatial/temporal merging.
             return (
