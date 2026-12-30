@@ -274,7 +274,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.server_traffic \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -1474,7 +1474,6 @@ export const config = {
         "DEEP_NORMAL_MODE_USE_INT8_QUANT=1",
         "DEEPEP_HCCL_BUFFSIZE=1800",
         "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1",
-        "SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE=1",
         "SGLANG_RAGGED_VERIFY_MODE=static",
         "SGLANG_DSPARK_FOLDED_PROPOSAL=0",
         "SGLANG_DSPARK_STACKED_CTX_KV=0",
