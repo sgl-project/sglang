@@ -305,6 +305,10 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
+    # `has_video_understanding` on /model_info. None derives the answer in
+    # `supports_video_input`; a processor that reads or rejects video its own
+    # way, invisibly to that derivation, declares the answer here.
+    video_input_support: Optional[bool] = None
     # Video decode device for the loaders; None keeps the class's video placement.
     _video_decode_device: Optional[str] = None
     # Image decode mode for the loaders; None keeps the class's decode mode.
@@ -577,6 +581,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             takes_video
             and self.gpu_video_decode
             and self.video_preprocessing_device != "cpu"
+        )
+
+    def supports_video_input(self) -> bool:
+        if self.video_input_support is not None:
+            return self.video_input_support
+        # On the generic `load_mm_data` path, no declared video token means
+        # video items are never collected, so `mm_tokens` is the capability.
+        tokens = self.mm_tokens
+        if tokens is not None and (
+            tokens.video_token is not None
+            or tokens.video_token_id is not None
+            or tokens.video_token_regex is not None
+        ):
+            return True
+        # A checkpoint without video can carry `video_processor` as None.
+        processor = self._processor
+        return (
+            hasattr(processor, "video_processor")
+            and processor.video_processor is not None
         )
 
     def _on_base_gpu(self):
