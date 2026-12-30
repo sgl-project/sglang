@@ -932,24 +932,22 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
             # Decided before the per-rank prefetch fallback below: the cooperative
-            # loader is collective, so the whole TP group must take it together.
-            # Only evaluate on compatible safetensors multithreaded paths.
+            # loader is collective, so the whole TP group must agree on
+            # eligibility together before taking this branch.
             cooperative_eligible = (
-                allow_cooperative
-                and use_multithread
+                use_multithread
                 and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
                 and row_fp8_precision not in ("fp8", "nvfp4")
-            )
-            cooperative_mode = (
-                get_model().weight_loader_cooperative if cooperative_eligible else "off"
             )
             cooperative_group = (
                 _cooperative_load_group(
                     source=source,
                     hf_weights_files=hf_weights_files,
-                    mode=cooperative_mode,
+                    mode=getattr(get_model(), "weight_loader_cooperative", "auto"),
+                    local_eligible=cooperative_eligible,
+                    extra_config=extra_config,
                 )
-                if cooperative_eligible and cooperative_mode != "off"
+                if allow_cooperative
                 else None
             )
 
@@ -1995,22 +1993,33 @@ def _local_cooperative_vram_headroom(hf_weights_files: List[str]) -> int:
     return free_vram - needed
 
 
+def _is_elastic_ep_joiner() -> bool:
+    """True when this worker is an elastic-EP recover/scale joiner whose
+    surviving TP peers are already serving and will not enter startup load
+    collectives."""
+    moe = getattr(get_exec(), "moe", None)
+    return getattr(moe, "ep_join_mode", None) in ("recover", "scale")
+
+
 def _cooperative_load_group(
     *,
     source: DefaultModelLoader.Source,
     hf_weights_files: List[str],
     mode: str = "on",
+    local_eligible: bool = True,
+    extra_config: Optional[dict] = None,
 ):
     """The TP group that splits shard reads under --weight-loader-cooperative, or
-    None when disabled, not matched in ``auto`` mode, the model does not stream
-    its weights, ranks disagree on the shard manifest, VRAM is insufficient, or
-    the shards cannot be parsed."""
+    None when disabled, not matched in ``auto`` mode, an elastic-EP joiner,
+    ineligible on any rank, the model does not stream its weights, ranks
+    disagree on the shard manifest, VRAM is insufficient, or the shards cannot
+    be parsed."""
     if mode not in ("auto", "on", "off"):
         raise ValueError(
             f"Invalid --weight-loader-cooperative mode {mode!r}; "
             "expected 'auto', 'on', or 'off'."
         )
-    if mode == "off":
+    if _is_elastic_ep_joiner():
         return None
     target = _cooperative_load_target()
     if target is None or not model_parallel_is_initialized():
@@ -2021,21 +2030,24 @@ def _cooperative_load_group(
     # without a collective broadcast.
     if group.world_size <= 1:
         return None
-    # Fast-reject non-matching models in auto mode before reading headers or
-    # entering any collective. Node-span is checked below once hostnames are
-    # gathered across the TP group.
-    if mode == "auto" and not any(
+
+    local_reason: Optional[str] = None
+    manifest_digest: Optional[str] = None
+    vram_headroom: Optional[int] = None
+    inflight_exc: Optional[RuntimeError] = None
+
+    if mode == "off":
+        local_reason = "disabled by --weight-loader-cooperative=off"
+    elif not local_eligible:
+        local_reason = "incompatible loader configuration on this rank"
+    elif mode == "auto" and not any(
         source.model_class_name in rule.model_classes
         and target in rule.targets
         and group.world_size >= rule.min_tp_size
         for rule in _COOPERATIVE_LOAD_AUTO_RULES
     ):
-        return None
-
-    local_reason: Optional[str]
-    manifest_digest: Optional[str] = None
-    vram_headroom: Optional[int] = None
-    if not (
+        local_reason = "model/layout not in cooperative auto rules"
+    elif not (
         source.streams_checkpoint_weights is not None
         and source.streams_checkpoint_weights()
     ):
@@ -2049,28 +2061,44 @@ def _cooperative_load_group(
         except (OSError, ValueError) as exc:
             local_reason = f"failed to inspect checkpoint shards ({exc})"
 
-    local_info = (local_reason, manifest_digest, vram_headroom, socket.gethostname())
-    cpu_group = getattr(group, "cpu_group", None)
-    if cpu_group is not None:
-        gathered: List[Any] = [None] * group.world_size
-        torch.distributed.all_gather_object(gathered, local_info, group=cpu_group)
-        tp_nnodes = len({hostname for _, _, _, hostname in gathered})
-    else:
-        gathered = [local_info]
-        tp_nnodes = get_parallel().nnodes
+    if local_reason is None and extra_config is not None:
+        try:
+            _cooperative_inflight_bytes(extra_config)
+        except RuntimeError as exc:
+            if mode == "auto":
+                local_reason = "cannot determine host memory limit for read-ahead"
+            else:
+                inflight_exc = exc
+                local_reason = str(exc)
 
-    if mode == "auto" and not _matches_cooperative_auto_rules(
-        model_class_name=source.model_class_name,
-        tp_size=group.world_size,
-        nnodes=tp_nnodes,
-        target=target,
-    ):
+    local_info = (
+        mode,
+        local_reason,
+        manifest_digest,
+        vram_headroom,
+        socket.gethostname(),
+    )
+    gathered = group.all_gather_object(local_info)
+    tp_nnodes = len({hostname for _, _, _, _, hostname in gathered})
+
+    if inflight_exc is not None:
+        raise inflight_exc
+
+    if any(m == "off" for m, _, _, _, _ in gathered):
         return None
 
-    reason = next((r for r, _, _, _ in gathered if r is not None), None)
-    if reason is None and len({d for _, d, _, _ in gathered}) != 1:
+    reason = next((r for _, r, _, _, _ in gathered if r is not None), None)
+    if reason is None and any(m == "auto" for m, _, _, _, _ in gathered):
+        if not _matches_cooperative_auto_rules(
+            model_class_name=source.model_class_name,
+            tp_size=group.world_size,
+            nnodes=tp_nnodes,
+            target=target,
+        ):
+            return None
+    if reason is None and len({d for _, _, d, _, _ in gathered}) != 1:
         reason = "TP ranks disagree on checkpoint shard files or safetensors headers"
-    if reason is None and min(h for _, _, h, _ in gathered) < 0:
+    if reason is None and min(h for _, _, _, h, _ in gathered) < 0:
         reason = "insufficient free GPU memory for full-shard cooperative buffers"
     if reason is not None:
         if mode == "on":

@@ -6057,6 +6057,10 @@ class DeepseekV4ForCausalLM(
                                     kv = loaded_weight if is_kv else cached_weight
                                     wgate = loaded_weight if is_wgate else cached_weight
                                     fused_weight = torch.cat([kv, wgate], dim=0)
+                                    # Release shard-backed view references so the
+                                    # previous shard can be freed before the next
+                                    # compressor pair arrives.
+                                    del kv, wgate, cached_weight
                                     param_name = key + ".wkv_gate.weight"
                                     param = params_dict[param_name]
                                     weight_loader = auto_weight_loader(param)

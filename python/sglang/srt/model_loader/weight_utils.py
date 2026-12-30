@@ -2166,6 +2166,8 @@ def cooperative_safetensors_weights_iterator(
     ahead, and no more than ``max_inflight_bytes`` of host read-ahead unless a
     single shard is larger.
     """
+    if not hf_weights_files:
+        return
     is_cuda = device.type == "cuda"
     # Owners go by position, so every rank needs the same order;
     # SGLANG_SORT_WEIGHT_FILES staggers the file list per rank.
@@ -2174,17 +2176,25 @@ def cooperative_safetensors_weights_iterator(
     own_files = collections.deque(
         path for path, owner in zip(hf_weights_files, owners) if owner == rank
     )
-    max_shard_bytes = max((os.path.getsize(p) for p in hf_weights_files), default=0)
+    max_shard_bytes = 0
     # A private pool keeps other tensors out of the shard copies' segments; one that
     # landed there would keep a whole freed segment from going back to the KV pool.
-    shard_pool = torch.cuda.MemPool() if is_cuda else None
-    bounce_slots = min(max(1, max_workers), _COOPERATIVE_MAX_BOUNCE_SLOTS)
-    bounce_pool = (
-        _PinnedBouncePool(device, bounce_slots, _COOPERATIVE_BOUNCE_BYTES)
-        if is_cuda and own_files
-        else None
-    )
+    shard_pool = None
+    bounce_pool = None
+    pending_exc: Optional[BaseException] = None
     try:
+        try:
+            max_shard_bytes = max(os.path.getsize(p) for p in hf_weights_files)
+            shard_pool = torch.cuda.MemPool() if is_cuda else None
+            bounce_slots = min(max(1, max_workers), _COOPERATIVE_MAX_BOUNCE_SLOTS)
+            bounce_pool = (
+                _PinnedBouncePool(device, bounce_slots, _COOPERATIVE_BOUNCE_BYTES)
+                if is_cuda and own_files
+                else None
+            )
+        except Exception as exc:
+            pending_exc = exc
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             reads: collections.deque = collections.deque()
             inflight_bytes = 0
@@ -2225,11 +2235,11 @@ def cooperative_safetensors_weights_iterator(
                     reads.append((size, read, False))
                     inflight_bytes += size
 
-            pending_exc: Optional[BaseException] = None
-            try:
-                read_ahead()
-            except Exception as exc:
-                pending_exc = exc
+            if pending_exc is None:
+                try:
+                    read_ahead()
+                except Exception as exc:
+                    pending_exc = exc
 
             for path, owner in zip(hf_weights_files, owners):
                 header = None

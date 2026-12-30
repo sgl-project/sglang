@@ -390,7 +390,11 @@ class TestCooperativeAutoSelection(CustomTestCase):
         )
 
     def test_group_selection_respects_mode_and_vram_guard(self):
-        group = SimpleNamespace(world_size=8, device_group=None, cpu_group=None)
+        group = SimpleNamespace(
+            world_size=8,
+            device_group=None,
+            all_gather_object=lambda obj: [obj] * 8,
+        )
         source = loader_mod.DefaultModelLoader.Source(
             model_or_path="/tmp/fake",
             revision=None,
@@ -398,14 +402,12 @@ class TestCooperativeAutoSelection(CustomTestCase):
             model_class_name="NemotronHForCausalLM",
         )
         with (
+            patch.object(loader_mod, "_is_elastic_ep_joiner", return_value=False),
             patch.object(loader_mod, "_cooperative_load_target", return_value="cuda"),
             patch.object(
                 loader_mod, "model_parallel_is_initialized", return_value=True
             ),
             patch.object(loader_mod, "get_tp_group", return_value=group),
-            patch.object(
-                loader_mod, "get_parallel", return_value=SimpleNamespace(nnodes=1)
-            ),
             patch.object(
                 loader_mod,
                 "cooperative_inspect_shards",
@@ -436,6 +438,27 @@ class TestCooperativeAutoSelection(CustomTestCase):
                     ),
                     group,
                 )
+                # Auto mode falls back cleanly if host memory headroom is unreadable.
+                with patch.object(
+                    loader_mod,
+                    "_cooperative_inflight_bytes",
+                    side_effect=RuntimeError("no cgroup"),
+                ):
+                    self.assertIsNone(
+                        loader_mod._cooperative_load_group(
+                            source=source,
+                            hf_weights_files=[],
+                            mode="auto",
+                            extra_config={},
+                        )
+                    )
+                    with self.assertRaises(RuntimeError):
+                        loader_mod._cooperative_load_group(
+                            source=source,
+                            hf_weights_files=[],
+                            mode="on",
+                            extra_config={},
+                        )
             with patch.object(
                 loader_mod, "_local_cooperative_vram_headroom", return_value=-1
             ):
@@ -449,9 +472,15 @@ class TestCooperativeAutoSelection(CustomTestCase):
                         source=source, hf_weights_files=[], mode="on"
                     )
                 )
+        # Elastic-EP recovery joiners must skip cooperative loading before any collective.
+        with patch.object(loader_mod, "_is_elastic_ep_joiner", return_value=True):
+            self.assertIsNone(
+                loader_mod._cooperative_load_group(
+                    source=source, hf_weights_files=[], mode="auto"
+                )
+            )
 
     def test_group_selection_rejects_divergent_ranks_and_single_node_tp_in_pp(self):
-        group = SimpleNamespace(world_size=2, device_group=None, cpu_group="fake_cpu")
         source = loader_mod.DefaultModelLoader.Source(
             model_or_path="/tmp/fake",
             revision=None,
@@ -459,19 +488,12 @@ class TestCooperativeAutoSelection(CustomTestCase):
             model_class_name="DeepseekV4ForCausalLM",
         )
 
-        def fake_all_gather(responses):
-            def _gather(out, _local, group=None):
-                for i, val in enumerate(responses):
-                    out[i] = val
-
-            return _gather
-
         with (
+            patch.object(loader_mod, "_is_elastic_ep_joiner", return_value=False),
             patch.object(loader_mod, "_cooperative_load_target", return_value="cuda"),
             patch.object(
                 loader_mod, "model_parallel_is_initialized", return_value=True
             ),
-            patch.object(loader_mod, "get_tp_group", return_value=group),
             patch.object(
                 loader_mod,
                 "cooperative_inspect_shards",
@@ -482,48 +504,63 @@ class TestCooperativeAutoSelection(CustomTestCase):
             ),
         ):
             # 2-node PP where this TP group sits on 1 node -> auto must reject.
-            with patch.object(
-                torch.distributed,
-                "all_gather_object",
-                side_effect=fake_all_gather(
-                    [
-                        (None, "digest-a", 1 << 30, "node-0"),
-                        (None, "digest-a", 1 << 30, "node-0"),
-                    ]
-                ),
-            ):
+            group = SimpleNamespace(
+                world_size=2,
+                device_group=None,
+                all_gather_object=lambda _obj: [
+                    ("auto", None, "digest-a", 1 << 30, "node-0"),
+                    ("auto", None, "digest-a", 1 << 30, "node-0"),
+                ],
+            )
+            with patch.object(loader_mod, "get_tp_group", return_value=group):
                 self.assertIsNone(
                     loader_mod._cooperative_load_group(
                         source=source, hf_weights_files=[], mode="auto"
                     )
                 )
             # Divergent manifest digest across TP ranks -> must reject even in "on".
-            with patch.object(
-                torch.distributed,
-                "all_gather_object",
-                side_effect=fake_all_gather(
-                    [
-                        (None, "digest-a", 1 << 30, "node-0"),
-                        (None, "digest-b", 1 << 30, "node-1"),
-                    ]
-                ),
-            ):
+            group = SimpleNamespace(
+                world_size=2,
+                device_group=None,
+                all_gather_object=lambda _obj: [
+                    ("on", None, "digest-a", 1 << 30, "node-0"),
+                    ("on", None, "digest-b", 1 << 30, "node-1"),
+                ],
+            )
+            with patch.object(loader_mod, "get_tp_group", return_value=group):
                 self.assertIsNone(
                     loader_mod._cooperative_load_group(
                         source=source, hf_weights_files=[], mode="on"
                     )
                 )
+            # One rank ineligible (e.g. enable_multithread_load=false) -> collective fallback.
+            group = SimpleNamespace(
+                world_size=2,
+                device_group=None,
+                all_gather_object=lambda obj: [
+                    obj,
+                    ("auto", None, "digest-a", 1 << 30, "node-1"),
+                ],
+            )
+            with patch.object(loader_mod, "get_tp_group", return_value=group):
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source,
+                        hf_weights_files=[],
+                        mode="auto",
+                        local_eligible=False,
+                    )
+                )
             # Matching 2-node TP group -> auto enables.
-            with patch.object(
-                torch.distributed,
-                "all_gather_object",
-                side_effect=fake_all_gather(
-                    [
-                        (None, "digest-a", 1 << 30, "node-0"),
-                        (None, "digest-a", 1 << 30, "node-1"),
-                    ]
-                ),
-            ):
+            group = SimpleNamespace(
+                world_size=2,
+                device_group=None,
+                all_gather_object=lambda _obj: [
+                    ("auto", None, "digest-a", 1 << 30, "node-0"),
+                    ("auto", None, "digest-a", 1 << 30, "node-1"),
+                ],
+            )
+            with patch.object(loader_mod, "get_tp_group", return_value=group):
                 self.assertIs(
                     loader_mod._cooperative_load_group(
                         source=source, hf_weights_files=[], mode="auto"
