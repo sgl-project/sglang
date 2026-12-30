@@ -352,11 +352,13 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self._rng = torch.Generator(device=self.device)
         self._rng.manual_seed(target_worker.random_seed)
         self._exact_sampler = ExactSampler()
-        self._draft_weight_update_error = (
+        self.draft_weight_update_error = (
             "DSPINE2 packs target embeddings and output weights into its draft; "
             "online weight updates require restarting the worker."
         )
-        self.model_runner.model._derived_weight_cache_error = self._draft_weight_update_error
+        self.model_runner.model._derived_weight_cache_error = (
+            self.draft_weight_update_error
+        )
 
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
