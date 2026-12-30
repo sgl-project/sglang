@@ -26,6 +26,7 @@ from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -147,6 +148,17 @@ class BaseTpWorker(ABC):
     def preloaded_weights_bytes(self) -> int:
         runners = self.model_runner_list or [self.model_runner]
         return sum(runner.preloaded_weights_bytes for runner in runners)
+
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            graph_runner
+            for runner in self.model_runner_list or [self.model_runner]
+            for graph_runner in (
+                runner.prefill_cuda_graph_runner,
+                runner.decode_cuda_graph_runner,
+            )
+        ]
 
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
@@ -660,6 +672,11 @@ class TpModelWorker(BaseTpWorker):
         forward_batch: ForwardBatch,
         batch: Optional[ScheduleBatch] = None,
     ) -> GenerationBatchResult:
+        if batch is not None and get_schedule().launches_before_result:
+            return run_dllm_overlap(
+                self.dllm_algorithm, self.model_runner, forward_batch, batch
+            )
+
         algo_states = None
         if self.dllm_algorithm.fdfo and batch is not None:
             algo_states = [req.dllm_algo_state for req in batch.reqs]

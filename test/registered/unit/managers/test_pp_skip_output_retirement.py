@@ -757,7 +757,7 @@ class _BroadcastGroup:
 class TestLocalResultBootstrap(CustomTestCase):
     def test_admission_uses_consensus_for_local_result_or_parked_requests(self):
         for enabled in (False, True):
-            for policy in ("immediate", "prefill_complete"):
+            for policy in ("early", "prefill_complete", "prefill_start"):
                 with self.subTest(enabled=enabled, policy=policy):
                     stage = _Stage()
                     stage._pp_pd_local_result_on = enabled
@@ -772,7 +772,7 @@ class TestLocalResultBootstrap(CustomTestCase):
                         ),
                     ):
                         stage.process_bootstrapped_queue()
-                    consensus = enabled or policy == "prefill_complete"
+                    consensus = enabled or policy != "early"
                     self.assertEqual(
                         stage.move_bootstrapped_and_resolve_parked_pp.called, consensus
                     )
@@ -911,10 +911,12 @@ class TestLocalResultBootstrap(CustomTestCase):
                     return 0
 
                 with mock.patch.object(
-                    CommonKVManager, "_on_transfer_info_ready", side_effect=ready
+                    CommonKVManager,
+                    "_on_transfer_info_ready_locked",
+                    side_effect=ready,
                 ):
                     self.assertEqual(
-                        MooncakeKVManager._on_transfer_info_ready(manager, 7), 0
+                        MooncakeKVManager._on_transfer_info_ready_locked(manager, 7), 0
                     )
                 self.assertEqual(manager.decode_pulls_last_pp_stage.called, rank == 0)
 
@@ -926,9 +928,9 @@ class TestLocalResultBootstrap(CustomTestCase):
         )
         manager.request_status = {}
         with mock.patch.object(
-            CommonKVManager, "_on_transfer_info_ready", return_value=0
+            CommonKVManager, "_on_transfer_info_ready_locked", return_value=0
         ):
-            MooncakeKVManager._on_transfer_info_ready(manager, 7)
+            MooncakeKVManager._on_transfer_info_ready_locked(manager, 7)
         self.assertEqual(manager.request_status, {})
 
 

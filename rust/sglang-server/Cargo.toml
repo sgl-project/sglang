@@ -65,7 +65,7 @@ numpy = "0.29.0"
 # Pinned EXACTLY: this crate's accepted grammar defines the
 # "anything Rust admits, Python can compile" invariant in `message::sampling`.
 # A minor bump can widen it and silently reopen a scheduler-killing hole.
-regex-syntax = "=0.8.11"
+regex-syntax = "=0.8.12"
 # Plain HTTP only: the client that relays control requests to the other DP
 # ranks' listeners (`api_server::core::peer`). Already in the tree via dynamo.
 reqwest = { version = "0.12", default-features = false }

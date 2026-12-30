@@ -52,10 +52,19 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         enter_scope(self, published_topology())
         tree_cache = SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         )
         processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            model_config=SimpleNamespace(think_end_ids=None),
+            model_config=SimpleNamespace(
+                think_end_ids=None,
+                think_end_lookahead_id=None,
+                self_opened_think_start_ids=None,
+                think_start_ids=None,
+                think_implicit_end_ids=None,
+                request_selectable_think_end_id_sequences=None,
+            ),
             token_to_kv_pool_allocator=MagicMock(),
             tree_cache=tree_cache,
             hisparse_coordinator=None,

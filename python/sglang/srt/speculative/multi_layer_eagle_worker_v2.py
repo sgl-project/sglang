@@ -275,6 +275,16 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         ):
             super().init_cuda_graphs()
 
+    def cuda_graph_runners(self) -> list:
+        # The draft-extend runner is a composite: its per-step runners hold the
+        # graphs (the single-graph variant captures into the first of them).
+        extend = self.cuda_graph_runner_for_draft_extend
+        return [
+            *self.draft_worker.cuda_graph_runners(),
+            self.cuda_graph_runner,
+            *(extend.runners if extend is not None else ()),
+        ]
+
     def mtp_model_runner(self, step: int):
         return self.draft_runner_list[step]
 

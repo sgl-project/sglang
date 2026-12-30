@@ -38,12 +38,14 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     request_field_value,
     request_model_kwargs,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     RequestMetrics,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.srt.utils.json_response import orjson_response
 
 

@@ -983,7 +983,7 @@ class NEOChatModel(PreTrainedModel):
 
             use_cfg = needs_cfg and cfg_window[step_i]
             paired = None
-            if use_cfg and cfg_graph is not None and batch_size == 1:
+            if use_cfg and cfg_graph is not None:
                 runner, warmup = cfg_graph
                 paired = runner.predict_cfg(
                     image_embeds,

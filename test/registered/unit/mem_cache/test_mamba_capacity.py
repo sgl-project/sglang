@@ -15,6 +15,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.allocation import alloc_req_slots, ensure_mamba_capacity
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -75,6 +76,17 @@ def make_cache(pool, held, release):
 
 
 class TestMambaCapacity(unittest.TestCase):
+    def test_lazy_tracking_requires_two_logical_positions(self):
+        strategy = StateSlotStrategy(extra_buffer=True, overlap=False, lazy=True)
+        with self.assertRaisesRegex(ValueError, "extra_buffer_lazy requires overlap"):
+            strategy.slots_per_request()
+        with self.assertRaisesRegex(ValueError, "extra_buffer_lazy requires overlap"):
+            get_mamba_tracking_slots(extra_buffer=True, overlap=False, lazy=True)
+
+        strategy = StateSlotStrategy(extra_buffer=True, overlap=True, lazy=True)
+        self.assertEqual(strategy.tracking_slots, 2)
+        self.assertEqual(strategy.initial_tracking_slots, 1)
+
     def test_admission_matches_tracking_allocation(self):
         for extra_buffer, overlap, lazy, expected in [
             (False, False, False, 0),

@@ -67,6 +67,7 @@ class TokenSpaceSGLangProcessor:
 
     prefer_tokenized_input = True
     generates_input_ids_from_raw_prompt = False
+    string_content_media_placeholders: Optional[dict[str, str]] = None
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 

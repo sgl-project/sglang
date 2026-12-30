@@ -988,6 +988,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.invariant_checker = Mock()
         self.forward_ct = 0
         self._sched_idled = False
+        self.gc_controller = None
         self.processed_tokens_counter = 0
         self.scripted_scheduler_hook = None
         self.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
@@ -1563,6 +1564,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.schedule_stream = order.current_stream()
         self.forward_stream = self.forward_stream_ctx = order.Stream()
         self.copy_stream = self.copy_stream_ctx = order.Stream()
+        self._fwd_to_sched_event = order.Event()
         self._war_barrier_enabled = True
         self.model_worker = SimpleNamespace(
             last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
@@ -1959,25 +1961,7 @@ class TestPPResultSend(CustomTestCase):
         )
         return stage
 
-    def test_sends_follow_the_forwards_that_wrote_their_kv(self):
-        """From a loop three iterations deep up, the chunked request's first chunk
-        enters the tree before the other's result is processed, so that result's
-        checkpoint rebinds its row to slots that a forward launched after its own
-        writes."""
-        for (pp_size, depth), read_done_fastpath in itertools.product(
-            self.LOOPS, (True, False)
-        ):
-            with self.subTest(
-                pp_size=pp_size,
-                async_batch_depth=depth,
-                read_done_fastpath=read_done_fastpath,
-            ):
-                self._check_shared_prefix_sends(pp_size, depth, read_done_fastpath)
-
-    def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
-        """A parked request is sent when its bootstrap completes, at the start of
-        an iteration: after one that launched nothing, the WAR barrier has not
-        ordered the scheduler behind the newest forward."""
+    def _check_send_matrix(self, *, parked=None):
         for (pp_size, depth), read_done_fastpath in itertools.product(
             self.LOOPS, (True, False)
         ):
@@ -1987,8 +1971,21 @@ class TestPPResultSend(CustomTestCase):
                 read_done_fastpath=read_done_fastpath,
             ):
                 self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, parked="idle"
+                    pp_size, depth, read_done_fastpath, parked=parked
                 )
+
+    def test_sends_follow_the_forwards_that_wrote_their_kv(self):
+        """From a loop three iterations deep up, the chunked request's first chunk
+        enters the tree before the other's result is processed, so that result's
+        checkpoint rebinds its row to slots that a forward launched after its own
+        writes."""
+        self._check_send_matrix()
+
+    def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
+        """A parked request is sent when its bootstrap completes, at the start of
+        an iteration: after one that launched nothing, the WAR barrier has not
+        ordered the scheduler behind the newest forward."""
+        self._check_send_matrix(parked="idle")
 
     def test_parked_send_waits_for_no_forward_launched_after_its_result(self):
         """The result's checkpoint is the last to rebind a parked request's row,
@@ -2031,36 +2028,13 @@ class TestPPResultSend(CustomTestCase):
         """A write-through cache publishes a parked request only when its bootstrap
         completes. That checkpoint, not the result's, rebinds its row, and the
         slots may be of a chunk launched after the result was processed."""
-        for (pp_size, depth), read_done_fastpath in itertools.product(
-            self.LOOPS, (True, False)
-        ):
-            with self.subTest(
-                pp_size=pp_size,
-                async_batch_depth=depth,
-                read_done_fastpath=read_done_fastpath,
-            ):
-                self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, parked="write_through"
-                )
+        self._check_send_matrix(parked="write_through")
 
     def test_parked_send_follows_a_checkpoint_after_the_write_policy_changed(self):
         """A request parked behind a write-through cache is first published when its
         bootstrap completes, also if the cache is write-back by then. The send's
         event follows what that checkpoint did, not the write policy at the time."""
-        for (pp_size, depth), read_done_fastpath in itertools.product(
-            self.LOOPS, (True, False)
-        ):
-            with self.subTest(
-                pp_size=pp_size,
-                async_batch_depth=depth,
-                read_done_fastpath=read_done_fastpath,
-            ):
-                self._check_shared_prefix_sends(
-                    pp_size,
-                    depth,
-                    read_done_fastpath,
-                    parked="write_back_at_bootstrap",
-                )
+        self._check_send_matrix(parked="write_back_at_bootstrap")
 
     def test_local_result_sends_follow_the_forwards_that_wrote_their_kv(self):
         """A bootstrapped request's local result sends without aux, ordered after

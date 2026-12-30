@@ -21,7 +21,6 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
 
@@ -49,6 +48,7 @@ from sglang.srt.managers.io_struct import (
     ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
+    WorkerPortHandshake,
     sock_recv,
     sock_send,
     unwrap_from_pickle,
@@ -96,13 +96,6 @@ from sglang.srt.utils.watchdog import Watchdog
 logger = logging.getLogger(__name__)
 
 SCHEDULER_PIDS_ARG = "scheduler_pids"
-
-
-@dataclass(frozen=True)
-class WorkerPortHandshake:
-    worker_ports: list[int]
-    attn_tp_size: int
-    attn_cp_size: int
 
 
 class DPRoutingUnavailable(RuntimeError):

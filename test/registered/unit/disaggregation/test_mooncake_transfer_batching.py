@@ -703,7 +703,7 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 side_effect=lambda **kwargs: pack(**{"pack_offset_bytes": 0, **kwargs}),
             ),
             concurrent.futures.ThreadPoolExecutor() as executor,
@@ -916,7 +916,7 @@ class TestDcpPackLifetime(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 return_value=([1000, 2000], np.array([0], dtype=np.int64)),
             ),
             concurrent.futures.ThreadPoolExecutor(max_workers=2) as transfers,

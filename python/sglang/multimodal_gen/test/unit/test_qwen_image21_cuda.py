@@ -54,6 +54,7 @@ from sglang.multimodal_gen.runtime.server_args import (
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
     ensure_distributed_env_defaults,
 )
+from sglang.srt.model_executor.prefill_only import prefill_only
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform.is_cuda()),
@@ -727,6 +728,7 @@ def test_packed_qkv_weights_share_storage_and_survive_in_place_updates(
     assert torch.equal(packed[2 * rows :], attn.to_v.weight)
 
 
+@pytest.mark.usefixtures("srt_runtime")
 @torch.no_grad()
 def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     # A toy text-only forward: the second request of a length captures, later ones
@@ -737,7 +739,12 @@ def test_text_encoder_graphs_replay_bit_exact_and_follow_weights():
     ).cuda()
 
     def run(inputs):
-        return encoder(inputs["input_ids"]) * inputs["attention_mask"][..., None]
+        ids = inputs["input_ids"]
+        positions = torch.arange(ids.shape[1], device=ids.device)
+        with prefill_only([ids.shape[1]], positions) as batch:
+            assert batch.seq_lens_cpu.device.type == "cpu"
+            assert batch.seq_lens.device == batch.extend_seq_lens.device == ids.device
+            return encoder(ids) * inputs["attention_mask"][..., None]
 
     def request(length, seed):
         generator = torch.Generator(device="cuda").manual_seed(seed)

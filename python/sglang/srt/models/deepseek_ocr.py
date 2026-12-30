@@ -1433,6 +1433,30 @@ def build_qwen2_decoder_as_encoder(
     return decoder_as_encoder
 
 
+def _process_ocr_amx_weights(entry) -> None:
+    from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
+
+    layer_ids = int(entry.config.num_hidden_layers)
+    first_k_dense_replace_id = (
+        entry.config.first_k_dense_replace
+        if hasattr(entry.config, "first_k_dense_replace")
+        else -1
+    )
+    moe_layer_freq_id = (
+        entry.config.moe_layer_freq if hasattr(entry.config, "moe_layer_freq") else 1
+    )
+    for layer_id in range(0, layer_ids):
+        if layer_id >= first_k_dense_replace_id and layer_id % moe_layer_freq_id == 0:
+            if (
+                hasattr(entry.model, "model")
+                and hasattr(entry.model.model, "layers")
+                and hasattr(entry.model.model.layers[layer_id], "mlp")
+            ):
+                self_moe = entry.model.model.layers[layer_id].mlp
+                if hasattr(self_moe, "w1") and hasattr(self_moe, "w2"):
+                    _amx_process_weight_after_loading(self_moe, ["w1", "w2"])
+
+
 def _fused_moe_text_config(hf_config):
     """Return the nested fusable MoE config, or None for other branches."""
     text_config = hf_config.text_config
@@ -1860,32 +1884,7 @@ class DeepseekOCRForCausalLM(nn.Module):
 
     def post_load_weights(self):
         if _is_cpu and _is_cpu_amx_available:
-            from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
-
-            layer_ids = int(self.config.num_hidden_layers)
-            first_k_dense_replace_id = (
-                self.config.first_k_dense_replace
-                if hasattr(self.config, "first_k_dense_replace")
-                else -1
-            )
-            moe_layer_freq_id = (
-                self.config.moe_layer_freq
-                if hasattr(self.config, "moe_layer_freq")
-                else 1
-            )
-            for layer_id in range(0, layer_ids):
-                if (
-                    layer_id >= first_k_dense_replace_id
-                    and layer_id % moe_layer_freq_id == 0
-                ):
-                    if (
-                        hasattr(self.model, "model")
-                        and hasattr(self.model.model, "layers")
-                        and hasattr(self.model.model.layers[layer_id], "mlp")
-                    ):
-                        self_moe = self.model.model.layers[layer_id].mlp
-                        if hasattr(self_moe, "w1") and hasattr(self_moe, "w2"):
-                            _amx_process_weight_after_loading(self_moe, ["w1", "w2"])
+            _process_ocr_amx_weights(self)
 
 
 EntryClass = [DeepseekOCRForCausalLM]

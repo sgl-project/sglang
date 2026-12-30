@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
+    _validate_gdn_linear_attn_backends,
 )
 from sglang.srt.layers.attention.linear.kernels import gdn_flashinfer
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
@@ -541,6 +542,102 @@ class TestLosslessVerifyDefault(CustomTestCase):
                 self.assertFalse(enabled)
                 if substituted is not None:
                     self.assertIs(actual_substituted, substituted)
+
+
+class TestCuteDSLDeterministicTrackingGuard(CustomTestCase):
+    def test_rejects_resolved_sm100_cutedsl_prefill_with_deterministic_fp32_tracking(
+        self,
+    ):
+        from sglang.srt import runtime_context as rc
+
+        # worker-side validation checks the worker's actual resolved GPU
+        # capability (e.g. --base-gpu-id 1 on SM100 when GPU 0 is SM90)
+        backends = select_linear_attn_backends(
+            launch=launch(prefill_backend="cutedsl", deterministic_inference=True),
+            model=GDN,
+            platform=SM100,
+        )
+        self.assertEqual(backends.prefill, B.CUTEDSL)
+        with (
+            rc.get_context().override_server_args(
+                enable_deterministic_inference=True,
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_radix_cache=False,
+            ),
+            self.assertRaisesRegex(
+                ValueError, "enable-deterministic-inference.*float32"
+            ),
+        ):
+            _validate_gdn_linear_attn_backends(backends, ssm_state_dtype=torch.float32)
+
+    def test_allows_sm90_fallback_bf16_state_no_buffer_and_non_deterministic(self):
+        from sglang.srt import runtime_context as rc
+
+        # on SM90, select_linear_attn_backends substitutes Triton prefill
+        sm90_backends = select_linear_attn_backends(
+            launch=launch(prefill_backend="cutedsl", deterministic_inference=True),
+            model=GDN,
+            platform=SM90,
+        )
+        self.assertEqual(sm90_backends.prefill, B.TRITON)
+        with rc.get_context().override_server_args(
+            enable_deterministic_inference=True,
+            mamba_radix_cache_strategy="extra_buffer",
+            disable_radix_cache=False,
+        ):
+            _validate_gdn_linear_attn_backends(
+                sm90_backends, ssm_state_dtype=torch.float32
+            )
+
+        sm100_backends = select_linear_attn_backends(
+            launch=launch(prefill_backend="cutedsl", deterministic_inference=True),
+            model=GDN,
+            platform=SM100,
+        )
+        cases = (
+            (
+                "bf16 state",
+                dict(
+                    enable_deterministic_inference=True,
+                    mamba_radix_cache_strategy="extra_buffer",
+                    disable_radix_cache=False,
+                ),
+                torch.bfloat16,
+            ),
+            (
+                "no_buffer strategy",
+                dict(
+                    enable_deterministic_inference=True,
+                    mamba_radix_cache_strategy="no_buffer",
+                    disable_radix_cache=False,
+                ),
+                torch.float32,
+            ),
+            (
+                "radix cache disabled",
+                dict(
+                    enable_deterministic_inference=True,
+                    mamba_radix_cache_strategy="extra_buffer",
+                    disable_radix_cache=True,
+                ),
+                torch.float32,
+            ),
+            (
+                "non-deterministic",
+                dict(
+                    enable_deterministic_inference=False,
+                    mamba_radix_cache_strategy="extra_buffer",
+                    disable_radix_cache=False,
+                ),
+                torch.float32,
+            ),
+        )
+        for name, server_overrides, state_dtype in cases:
+            with self.subTest(name=name):
+                with rc.get_context().override_server_args(**server_overrides):
+                    _validate_gdn_linear_attn_backends(
+                        sm100_backends, ssm_state_dtype=state_dtype
+                    )
 
 
 if __name__ == "__main__":

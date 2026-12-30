@@ -113,7 +113,7 @@ class TestDcpRelayout(CustomTestCase):
                 return_value=SimpleNamespace(device="npu"),
             ),
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.init_dcp_pack_buffers",
+                "sglang.srt.disaggregation.common.dcp.pack.init_dcp_pack_buffers",
                 return_value=buffers,
             ) as init,
         ):

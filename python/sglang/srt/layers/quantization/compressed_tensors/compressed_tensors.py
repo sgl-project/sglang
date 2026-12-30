@@ -9,6 +9,7 @@ from contextlib import suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     List,
     Literal,
@@ -38,6 +39,7 @@ from sglang.srt.layers.quantization.base_config import (
     LinearMethodBase,
     QuantizationConfig,
     QuantizeMethodBase,
+    SchemeLinearMethodMixin,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     WNA16_SUPPORTED_BITS,
@@ -56,6 +58,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW8A8Int8,
     CompressedTensorsW8A8MXFp8,
     CompressedTensorsW8A16Fp8,
+    CompressedTensorsW8A16Fp8MoE,
     CompressedTensorsWNA16,
     CompressedTensorsWNA16DeepGemmMoE,
     CompressedTensorsWNA16MoE,
@@ -145,6 +148,12 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.config = config
         self.packed_modules_mapping = packed_modules_mapping or {}
         self.linear_fp8_config = linear_fp8_config
+        # Model adapters set these when their checkpoints name only quantized
+        # modules in `targets`, when layer prefixes differ from those names, or
+        # when every routed expert of a fused bank must resolve one scheme.
+        self.ignore_unmatched_layers = False
+        self.checkpoint_layer_name: Optional[Callable[[str], str]] = None
+        self.check_all_experts = False
 
     @property
     def kv_cache_quant_algo(self) -> Optional[str]:
@@ -231,6 +240,9 @@ class CompressedTensorsConfig(QuantizationConfig):
         prefix: str,
     ) -> Optional[QuantizeMethodBase]:
         from sglang.srt.layers.linear import LinearBase
+
+        if self.checkpoint_layer_name is not None:
+            prefix = self.checkpoint_layer_name(prefix)
 
         if isinstance(layer, LinearBase):
             # If linear_fp8_config is set, use FP8 for linear layers
@@ -348,6 +360,16 @@ class CompressedTensorsConfig(QuantizationConfig):
             weights_config = self.target_scheme_map["Linear"].get("weights")
             if weights_config and hasattr(weights_config, "block_structure"):
                 return weights_config.block_structure
+            return None
+        # Name-targeted configs publish a block size only when every weighted
+        # group shares it; a non-block group must not inherit another's blocks.
+        block_structures = {
+            tuple(weights.block_structure) if weights.block_structure else None
+            for scheme in self.target_scheme_map.values()
+            if (weights := scheme.get("weights")) is not None
+        }
+        if len(block_structures) == 1 and (block := block_structures.pop()):
+            return list(block)
         return None
 
     @classmethod
@@ -1037,9 +1059,17 @@ class CompressedTensorsConfig(QuantizationConfig):
         # FusedMoE was made by combining multiple Linears so need to
         # make sure quantization config for Linear can target it
         self._add_fused_moe_to_target_scheme_map()
+        # One scheme serves the whole bank: under unmatched-layer fallback, or
+        # when a model opts in, every routed expert must resolve to it.
+        expert_ids = (
+            range(layer.num_global_routed_experts)
+            if self.ignore_unmatched_layers or self.check_all_experts
+            else (0,)
+        )
         unfused_names = [
-            (layer_name or "") + proj_name
-            for proj_name in [".0.gate_proj", ".0.up_proj", ".0.down_proj"]
+            f"{layer_name or ''}.{expert_id}.{proj_name}"
+            for expert_id in expert_ids
+            for proj_name in ("gate_proj", "up_proj", "down_proj")
         ]
         # TODO: refactor this to use expert_mapping and check all layer numbers
         all_scheme_dicts = [self.get_scheme_dict(layer, name) for name in unfused_names]
@@ -1049,7 +1079,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         if not all(d == scheme_dict for d in all_scheme_dicts):
             raise ValueError(
                 "All MoE projections need to have same "
-                "quantization scheme but found multiple"
+                f"quantization scheme but found multiple in {layer_name}"
             )
 
         return scheme_dict
@@ -1192,6 +1222,9 @@ class CompressedTensorsConfig(QuantizationConfig):
             )
             return CompressedTensorsW4A16Nvfp4MoE(has_input_global_scale=True)
         elif self._is_fp8_w8a8(weight_quant, input_quant):
+            if _is_cpu:
+                logger.info_once("Using CompressedTensorsW8A16Fp8MoE (CPU fallback)")
+                return CompressedTensorsW8A16Fp8MoE(weight_quant, input_quant)
             logger.info_once("Using CompressedTensorsW8A8Fp8MoE")
             return CompressedTensorsW8A8Fp8MoE(weight_quant, input_quant)
         elif self._is_dynamic_token_w8a8(weight_quant, input_quant):
@@ -1419,13 +1452,21 @@ class CompressedTensorsConfig(QuantizationConfig):
         # Will be empty for models with only sparsity
         if self.target_scheme_map:
             if matched_target is None:
-                matched_target = find_matched_target(
-                    layer_name=layer_name,
-                    module=layer,
-                    targets=self.target_scheme_map.keys(),
-                    fused_mapping=self.packed_modules_mapping,
-                    scheme_key=self._loaded_scheme_key,
-                )
+                try:
+                    matched_target = find_matched_target(
+                        layer_name=layer_name,
+                        module=layer,
+                        targets=self.target_scheme_map.keys(),
+                        fused_mapping=self.packed_modules_mapping,
+                        scheme_key=self._loaded_scheme_key,
+                    )
+                except ValueError as err:
+                    if (
+                        self.ignore_unmatched_layers
+                        and "Unable to find matching target" in str(err)
+                    ):
+                        return None
+                    raise
 
             return self.target_scheme_map[matched_target]
 
@@ -1535,57 +1576,10 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
         )
 
 
-class CompressedTensorsLinearMethod(LinearMethodBase):
+class CompressedTensorsLinearMethod(SchemeLinearMethodMixin, LinearMethodBase):
     def __init__(self, quantization_config: CompressedTensorsConfig):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.scheme.process_weights_after_loading(layer)
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: List[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        """
-        Use the CompressedTensorsScheme associated with each layer to create
-        the necessary parameters for the layer. See LinearMethodBase for param
-        details
-        """
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.scheme.create_weights(
-            layer=layer,
-            input_size=input_size,
-            input_size_per_partition=input_size_per_partition,
-            output_partition_sizes=output_partition_sizes,
-            output_size=output_size,
-            params_dtype=params_dtype,
-            weight_loader=weight_loader,
-        )
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ):
-        """
-        Use the output of create_weights and the CompressedTensorsScheme
-        associated with the layer to apply the forward pass with the
-        layer input.  See LinearMethodBase for param details
-
-        """
-
-        scheme = layer.scheme
-        if scheme is None:
-            raise ValueError("A scheme must be defined for each layer")
-        return scheme.apply_weights(layer, x, bias=bias)
 
     def apply_into(
         self,

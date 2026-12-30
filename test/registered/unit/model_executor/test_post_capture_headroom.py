@@ -37,6 +37,8 @@ class TestPostCaptureHeadroom(CustomTestCase):
         mamba=False,
         prefill_backend=Backend.BREAKABLE,
         eager_gap=False,
+        running_requests=None,
+        captured_decode_max_bs=None,
         unreplayable=(),
         disaggregation_mode="null",
         indexer_logits_gb=0,
@@ -51,7 +53,8 @@ class TestPostCaptureHeadroom(CustomTestCase):
             mem_fraction_static=0.99,
             post_capture_transient_bytes=int(transient_gb * _GIB),
             post_capture_unreplayable_shapes=list(unreplayable),
-            max_running_requests=16 if eager_gap else None,
+            post_capture_decode_max_bs=captured_decode_max_bs,
+            max_running_requests=16 if eager_gap else running_requests,
             model_config=SimpleNamespace(is_multimodal=False),
             sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
             canary_manager=None,
@@ -163,6 +166,18 @@ class TestPostCaptureHeadroom(CustomTestCase):
             self._expected(_ACTIVATION_RESERVE_GB),
         )
 
+    def test_eager_decode_gap_reads_the_captured_max_bs(self):
+        # Configured max_bs 8 covers 8 running requests, but capture kept only
+        # batch sizes up to 4 (attention alignment), so 5..8 run eagerly.
+        self.assertEqual(
+            self._budget(running_requests=8, captured_decode_max_bs=4, transient_gb=1),
+            self._expected(_ACTIVATION_RESERVE_GB),
+        )
+        self.assertEqual(
+            self._budget(running_requests=8, captured_decode_max_bs=8, transient_gb=1),
+            self._expected(1 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
+        )
+
 
 class TestExpandableSegmentsHint(CustomTestCase):
     def test_detects_expandable_segments_in_either_variable(self):
@@ -227,18 +242,53 @@ class TestPostCaptureTransient(CustomTestCase):
     """The transient is the largest growth of the prefill replay and of the decode
     replay, or of one speculative step when there is a draft."""
 
-    def _measure(self, *, draft, disaggregation_mode="null"):
+    def _measure(
+        self,
+        *,
+        draft,
+        disaggregation_mode="null",
+        attn_dp_size=1,
+        has_prefill_graph=False,
+        all_ranks_max=None,
+    ):
         replays = []
+
+        def _replay(phase, *, replay_graph=True):
+            replays.append((phase, replay_graph))
+
+        prefill_runner = (
+            Mock(spec=post_capture_transient.PrefillCudaGraphRunner)
+            if has_prefill_graph
+            else None
+        )
         runner = SimpleNamespace(
-            replay_post_capture_shape=replays.append, post_capture_transient_bytes=0
+            replay_post_capture_shape=_replay,
+            prefill_cuda_graph_runner=prefill_runner,
+            decode_cuda_graph_runner=None,
+            post_capture_transient_bytes=0,
+            post_capture_decode_max_bs=None,
         )
         scheduler = SimpleNamespace(
             tp_worker=SimpleNamespace(model_runner=runner),
             draft_worker=object() if draft else None,
         )
-        growth = {"prefill": 3 * _GIB, "decode": 1 * _GIB}
+        growth = {
+            ("prefill", True): 3 * _GIB,
+            ("prefill", False): 4 * _GIB,
+            ("decode", True): 1 * _GIB,
+        }
+        all_ranks_fn = (
+            (lambda values, *, op: [all_ranks_max])
+            if all_ranks_max is not None
+            else (lambda values, *, op: list(values))
+        )
         with (
             get_context().override_server_args(disaggregation_mode=disaggregation_mode),
+            get_parallel().override(
+                tp_size=attn_dp_size,
+                attn_dp_size=attn_dp_size,
+                moe_tp_size=attn_dp_size,
+            ),
             patch.object(
                 post_capture_transient,
                 "_peak_growth",
@@ -247,20 +297,39 @@ class TestPostCaptureTransient(CustomTestCase):
             patch.object(
                 post_capture_transient, "_speculative_step", return_value=5 * _GIB
             ),
+            patch.object(post_capture_transient, "_all_ranks", all_ranks_fn),
         ):
             post_capture_transient.measure_post_capture_transient(scheduler)
         return replays, runner.post_capture_transient_bytes
 
     def test_decode_replay_without_a_draft(self):
-        self.assertEqual(self._measure(draft=False), (["prefill", "decode"], 3 * _GIB))
+        self.assertEqual(
+            self._measure(draft=False),
+            ([("prefill", True), ("decode", True)], 3 * _GIB),
+        )
 
     def test_speculative_step_replaces_the_decode_replay(self):
-        self.assertEqual(self._measure(draft=True), (["prefill"], 5 * _GIB))
+        self.assertEqual(self._measure(draft=True), ([("prefill", True)], 5 * _GIB))
 
     def test_pd_prefill_worker_runs_no_speculative_step(self):
         self.assertEqual(
             self._measure(draft=True, disaggregation_mode="prefill"),
-            (["prefill", "decode"], 3 * _GIB),
+            ([("prefill", True), ("decode", True)], 3 * _GIB),
+        )
+
+    def test_dp_attention_also_measures_eager_prefill_and_reduces_max(self):
+        self.assertEqual(
+            self._measure(draft=False, attn_dp_size=2, has_prefill_graph=True),
+            ([("prefill", True), ("prefill", False), ("decode", True)], 4 * _GIB),
+        )
+        self.assertEqual(
+            self._measure(
+                draft=False,
+                attn_dp_size=2,
+                has_prefill_graph=True,
+                all_ranks_max=6 * _GIB,
+            ),
+            ([("prefill", True), ("prefill", False), ("decode", True)], 6 * _GIB),
         )
 
 

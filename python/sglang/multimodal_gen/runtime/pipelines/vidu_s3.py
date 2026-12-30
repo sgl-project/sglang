@@ -18,7 +18,7 @@ from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
     ViduS3Checkpoint,
     download_vidu_s3_snapshot,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (

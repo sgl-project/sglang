@@ -27,7 +27,10 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend  # noqa:
 from sglang.srt.layers.quantization.mxfp8_cutedsl_moe import (  # noqa: E402
     Mxfp8CuteDslMoEMethod,
 )
-from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
+from sglang.srt.mem_cache.sdsa_kv_pool import (  # noqa: E402
+    SdsaTokenToKVPool,
+    index_key_pool_info,
+)
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
     route_logit_space,
@@ -145,7 +148,7 @@ def _runner(*, kv_dtype=torch.bfloat16, num_kv_heads=1):
     )
 
 
-def _create(*, disagg="null", hicache=False, full_backend=None, index_head_dim=128):
+def _create(*, disagg="null", full_backend=None, index_head_dim=128):
     full_backend = full_backend or TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     with (
         patch(
@@ -155,10 +158,6 @@ def _create(*, disagg="null", hicache=False, full_backend=None, index_head_dim=1
         patch(
             f"{_MODULE}.get_disagg",
             return_value=SimpleNamespace(disaggregation_mode=disagg),
-        ),
-        patch(
-            f"{_MODULE}.get_memory",
-            return_value=SimpleNamespace(enable_hierarchical_cache=hicache),
         ),
         patch(f"{_MODULE}.SdsaAttnBackend", return_value="sdsa"),
     ):
@@ -176,11 +175,34 @@ class TestCreateSdsaBackend(CustomTestCase):
     def test_unsupported_setups_are_rejected(self):
         with self.assertRaises(ValueError):
             _create(full_backend=object())
-        # The index-key cache is not part of PD transfer or HiCache offload.
+        # The index-key cache is not part of PD transfer.
         with self.assertRaises(NotImplementedError):
             _create(disagg="decode")
-        with self.assertRaises(NotImplementedError):
-            _create(hicache=True)
+
+
+class TestSdsaIndexKeySidecar(CustomTestCase):
+    def test_index_keys_are_an_indexer_sidecar_of_the_kv_pool(self):
+        from sglang.srt.mem_cache.device_pool_info import (
+            IndexKeyBufferInfo,
+            IndexKeyLayout,
+        )
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        index_k_buffer_pool = list(torch.zeros(3, 128, 16).unbind(0))
+        info = index_key_pool_info(64, (0, 3, 7), index_k_buffer_pool)
+        self.assertIs(info.pool_name, PoolName.INDEXER)
+        self.assertIs(info.indices_from_pool, PoolName.KV)
+        self.assertEqual(info.layer_ids, (0, 3, 7))
+        # A dense MTP draft has no index keys of its own.
+        self.assertTrue(info.draft_may_omit)
+        buffer_info = info.buffer_info
+        self.assertIsInstance(buffer_info, IndexKeyBufferInfo)
+        self.assertIs(buffer_info.key_layout, IndexKeyLayout.KEY_ROWS)
+        self.assertEqual(buffer_info.compress_ratio, 1)
+        # One key per KV slot, viewed as [slots, 1, dim] rows without a copy.
+        for buffer, source in zip(buffer_info.buffers, index_k_buffer_pool):
+            self.assertEqual(tuple(buffer.shape), (128, 1, 16))
+            self.assertEqual(buffer.data_ptr(), source.data_ptr())
 
 
 class TestSdsaAttnBackendInit(CustomTestCase):

@@ -1168,6 +1168,7 @@ def test_pipeline_auto_uses_supported_encoder_offload(
         "is_cuda": True,
         "get_device_total_memory": 80 * 1024**3,
         "get_available_gpu_memory": available_gib,
+        "get_available_gpu_memory_without_context": available_gib,
         "enable_dit_layerwise_offload_by_default": True,
     }.items():
         monkeypatch.setattr(
@@ -1261,11 +1262,11 @@ def test_http_size_aligns_to_the_patch_grid(fields, expected):
 def test_warmup_resolution_aligns_to_the_patch_grid():
     from unittest.mock import patch
 
-    from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+    from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
     server_args = _size_server_args(MOSSImagePipelineConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=MOSSImageSamplingParams(),
     ):
         reqs = build_warmup_reqs(

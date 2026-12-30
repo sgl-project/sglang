@@ -15,23 +15,25 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime import (
     ipc_array,
 )
-from sglang.multimodal_gen.runtime import scheduler_client as scheduler_client_module
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.entrypoints import (
+    scheduler_client as scheduler_client_module,
+)
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
     ShutdownReq,
 )
-from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
-from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
-from sglang.multimodal_gen.runtime.scheduler_client import (
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     AsyncSchedulerClient,
     SchedulerClient,
     async_scheduler_client,
     run_zeromq_broker,
 )
+from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
 from sglang.multimodal_gen.runtime.server_args import MAX_SCHEDULER_RPC_TIMEOUT_S
-from sglang.multimodal_gen.runtime.server_warmup import (
+from sglang.multimodal_gen.runtime.warmup.server import (
     run_async_client_warmup,
     run_sync_client_warmup,
 )
@@ -197,15 +199,15 @@ def test_server_warmup_reaches_every_replica_without_skewing_round_robin(
     endpoints = ["tcp://replica-0", "tcp://replica-1"]
     warmup_reqs = [Req(prompt=f"warmup-{i}", is_warmup=True) for i in range(2)]
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.build_warmup_reqs",
+        "sglang.multimodal_gen.runtime.warmup.server.build_warmup_reqs",
         lambda *args, **kwargs: warmup_reqs,
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_image",
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_image",
         lambda *args, **kwargs: False,
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.server_warmup.should_include_warmup_audio",
+        "sglang.multimodal_gen.runtime.warmup.server.should_include_warmup_audio",
         lambda *args, **kwargs: False,
     )
     server_args = SimpleNamespace(

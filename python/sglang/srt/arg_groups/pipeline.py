@@ -297,6 +297,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_deterministic_inference, server_args)
     run_hook(handle_nvfp4_prefill_kv_dequant_dtype, server_args)
     run_hook(handle_attention_backend_compatibility, server_args)
+    # Platform fallbacks must settle before Mamba chooses its cache strategy.
+    from sglang.srt.arg_groups.model_hook import handle_mamba_radix_cache
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.arg_groups.overrides import _sparse_head_overlap_disable
+
+    handle_mamba_radix_cache(server_args, model_config_of(server_args).hf_config)
+    run_post_process_pass(server_args, _sparse_head_overlap_disable)
     # Must run after the attention backend is resolved so the trtllm_mla
     # default (auto-selected for DeepseekV3ForCausalLM on sm100) is visible.
     run_hook(disable_prefill_cuda_graph_for_deepseek_trtllm_mla, server_args)

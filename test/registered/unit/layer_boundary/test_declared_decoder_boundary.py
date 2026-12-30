@@ -38,6 +38,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
     NORM_READOUT,
     REPLACE_AT_EXIT,
 )
+from sglang.srt.layers.layer_boundary.residual.ihc import IHCState
 from sglang.srt.layers.layer_boundary.residual.stream import OwedOutput, ResidualStream
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -1096,6 +1097,25 @@ class TestTheFfnInputReduction(CustomTestCase):
                         update=update,
                     )
                 self.assertEqual(calls, [reduction])
+
+
+class TestIHCGates(CustomTestCase):
+    def test_each_stage_consumes_its_own_post_gate(self):
+        def update(output, streams, gate):
+            return streams + gate * output
+
+        state = IHCState(
+            expand=torch.clone,
+            attn_pre=lambda x, norm: (x, 2, x),
+            ffn_pre=lambda x, norm: (x, 3, x),
+            attn_post=update,
+            ffn_post=update,
+        )
+        x = torch.ones(2, 4)
+        _, residual = state.read_attn_input(x)
+        hidden, residual = state.update_and_read_ffn_input(x, residual)
+        torch.testing.assert_close(hidden, 3 * x)
+        torch.testing.assert_close(state.apply_ffn_post(x, residual), 6 * x)
 
 
 if __name__ == "__main__":

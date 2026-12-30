@@ -126,13 +126,18 @@ class GroupedGemmaRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if _is_npu:
-            from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
-
-            return grouped_gemma_rmsnorm(
-                x, self.weight, self.group_size, self.variance_epsilon
+            from sgl_kernel_npu.operators.norm import (
+                can_use_grouped_gemma_rmsnorm,
+                grouped_gemma_rmsnorm,
             )
+
+            if can_use_grouped_gemma_rmsnorm(x, self.weight, self.group_size):
+                return grouped_gemma_rmsnorm(
+                    x, self.weight, self.group_size, self.variance_epsilon
+                )
         if (
             self._jit_group_size is not None
+            and not _is_npu
             and x.is_cuda
             and x.dtype in (torch.bfloat16, torch.float16)
         ):

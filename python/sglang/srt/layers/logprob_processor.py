@@ -107,9 +107,11 @@ def get_top_logprobs_raw(
     stage: LogprobStage,
     extend_logprob_pruned_lens_cpu: Optional[List[int]] = None,
     no_copy_to_cpu: bool = False,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
-    max_k = max(top_logprobs_nums)
-    values, indices = logprobs.topk(max_k, dim=-1)
+    values, indices = _top_logprobs(
+        logprobs, max(top_logprobs_nums), log_normalizer, None
+    )
     if not no_copy_to_cpu:
         values = values.tolist()
         indices = indices.tolist()
@@ -149,6 +151,22 @@ def get_top_logprobs(
     )
 
 
+def gather_token_id_logprobs(
+    logprobs: torch.Tensor,
+    token_ids: List[int],
+    start: int,
+    end: int,
+    log_normalizer: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> torch.Tensor:
+    """Gather one request's columns, normalizing only those if given raw logits."""
+    index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
+    rows = logprobs[start:end, index]
+    if log_normalizer is not None:
+        row_max, row_log_sum = log_normalizer
+        rows = (rows.float() - row_max[start:end, None]) - row_log_sum[start:end, None]
+    return rows
+
+
 def get_token_ids_logprobs_raw(
     logprobs: torch.Tensor,
     token_ids_logprobs_list: List[Optional[List[int]]],
@@ -157,7 +175,6 @@ def get_token_ids_logprobs_raw(
     no_copy_to_cpu: bool = False,
 ):
     vals, idxs = [], []
-    pin_memory = is_pin_memory_available(logprobs.device)
     if stage == LogprobStage.DECODE:
         for i, token_ids in enumerate(token_ids_logprobs_list):
             if token_ids is None:
@@ -166,9 +183,9 @@ def get_token_ids_logprobs_raw(
                 row = logprobs.new_empty((0,))
                 token_ids = []
             else:
-                token_ids_tensor = torch.tensor(
-                    token_ids, dtype=torch.long, pin_memory=pin_memory
-                ).to(logprobs.device, non_blocking=True)
+                token_ids_tensor = async_h2d(
+                    token_ids, dtype=torch.long, device=logprobs.device
+                )
                 row = logprobs[i, token_ids_tensor]
             vals.append(row if no_copy_to_cpu else row.tolist())
             idxs.append(token_ids)
@@ -187,10 +204,9 @@ def get_token_ids_logprobs_raw(
                 idxs.append([])
                 pt += pruned_len
                 continue
-            token_ids_tensor = torch.tensor(
-                token_ids, dtype=torch.long, pin_memory=pin_memory
-            ).to(logprobs.device, non_blocking=True)
-            pos_logprobs = logprobs[pt : pt + pruned_len, token_ids_tensor]
+            pos_logprobs = gather_token_id_logprobs(
+                logprobs, token_ids, pt, pt + pruned_len
+            )
             vals.append(pos_logprobs if no_copy_to_cpu else pos_logprobs.tolist())
             idxs.append([token_ids for _ in range(pruned_len)])
             pt += pruned_len
@@ -405,8 +421,6 @@ def get_token_ids_logprobs_chunk(
         int: Number of remaining tokens to process in next chunk
     """
     # Empty chunks still walk the slice to emit placeholder entries.
-    if log_normalizer is not None:
-        row_max, row_log_sum = log_normalizer
     pt = 0
     next_split_pruned_len = 0
     for n, (token_ids, pruned_len) in enumerate(
@@ -448,12 +462,9 @@ def get_token_ids_logprobs_chunk(
                     val.extend(span.tolist())
                 idx.extend(wanted)
         elif token_ids is not None and available_len > 0:
-            index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
-            rows = logprobs[pt : pt + available_len, index]
-            if log_normalizer is not None:
-                rows = (
-                    rows.float() - row_max[pt : pt + available_len, None]
-                ) - row_log_sum[pt : pt + available_len, None]
+            rows = gather_token_id_logprobs(
+                logprobs, token_ids, pt, pt + available_len, log_normalizer
+            )
             if copy_to_pinned_cpu:
                 val.append(async_d2h(rows))
             else:

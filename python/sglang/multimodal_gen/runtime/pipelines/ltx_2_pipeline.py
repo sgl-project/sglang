@@ -22,7 +22,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
     ResidencyState,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
@@ -520,13 +520,14 @@ class LTX2TwoStageResidencyStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if not preferred:
             self.finish_use(module, use, state)
-            return
+            return False
         phase = self._phase(use)
         if phase != self.manager._active_phase:
             self.enter_phase(phase)
+        return phase == self.manager._active_phase
 
     def enter_phase(self, phase: str) -> bool:
         return False

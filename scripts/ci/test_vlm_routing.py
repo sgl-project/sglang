@@ -1,7 +1,9 @@
 """The vlm lanes run the vlm group's files of their suites, and every place that
 passes the vlm change flag through, or copies the vlm route, stays in step."""
 
+import ast
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -98,7 +100,7 @@ class TestVlmLane(unittest.TestCase):
         ]
         self.assertEqual(
             sorted(lane["name"] for lane in lanes),
-            ["vlm-test-1-gpu-large", "vlm-test-1-gpu-small"],
+            ["vlm-test-1-gpu-large", "vlm-test-1-gpu-small", "vlm-test-cpu"],
         )
         for main_package in (False, True):
             partitions = compute_partitions.compute_lane_partitions(
@@ -110,9 +112,88 @@ class TestVlmLane(unittest.TestCase):
                     for s in lane["suites"]
                     if not (main_package and s.startswith("base-"))
                 ]
-                self.assertEqual(
-                    partitions[lane["name"]]["suites"].split(","), expected
-                )
+                if not expected:
+                    self.assertNotIn(lane["name"], partitions)
+                else:
+                    self.assertEqual(
+                        partitions[lane["name"]]["suites"].split(","), expected
+                    )
+                    if lane["name"] == "vlm-test-cpu":
+                        self.assertEqual(partitions[lane["name"]]["size"], 1)
+
+    def test_vlm_cpu_lane_covers_every_cpu_test_importing_vlm_only_modules(self):
+        filters = path_routing.load_filters()
+        is_text_path = path_routing.matcher(filters["text_path_multimodal"])
+        modules = path_routing.module_paths()
+        vlm_only = {
+            module
+            for module, path in modules.items()
+            if path.startswith("python/sglang/srt/multimodal/")
+            and not is_text_path(path)
+        }
+
+        def resolve_module(name):
+            parts = name.split(".")
+            while parts:
+                candidate = ".".join(parts)
+                if candidate in modules:
+                    return candidate
+                parts.pop()
+            return ""
+
+        def vlm_only_deps(filepath):
+            tree = ast.parse(
+                Path(filepath).read_text(encoding="utf-8"), filename=filepath
+            )
+            names = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names.append(node.module)
+                    names.extend(f"{node.module}.{alias.name}" for alias in node.names)
+                elif (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value.startswith("sglang.")
+                ):
+                    names.append(node.value)
+            return sorted({resolve_module(n) for n in names} & vlm_only)
+
+        tests = compute_partitions.collect_tests(
+            compute_partitions.discover_files(str(ROOT)), sanity_check=False
+        )
+        vlm_group = set(rerun_groups.resolve_group("vlm"))
+        selected_cpu = set()
+        missing = []
+        for test in tests:
+            if (
+                test.backend != compute_partitions.HWBackend.CPU
+                or test.nightly
+                or test.disabled is not None
+                or test.effective_suite != "base-a-test-cpu"
+            ):
+                continue
+            rel = os.path.relpath(test.filename, ROOT)
+            if rel in vlm_group:
+                selected_cpu.add(rel)
+                continue
+            deps = vlm_only_deps(test.filename)
+            if deps:
+                missing.append(f"{rel} -> {deps}")
+
+        self.assertEqual(
+            missing,
+            [],
+            "base-a-test-cpu tests importing VLM-only modules must belong to the "
+            "vlm rerun group so vlm-test-cpu runs them on VLM-only PRs.",
+        )
+        for required in (
+            "test/registered/unit/models/test_moss_vl_processor.py",
+            "test/registered/unit/models/test_llava.py",
+            "test/registered/unit/models/test_llava_processor_pool.py",
+        ):
+            self.assertIn(required, selected_cpu)
 
 
 class TestVlmFlagPlumbing(unittest.TestCase):
@@ -127,11 +208,98 @@ class TestVlmFlagPlumbing(unittest.TestCase):
         self.assertIn("outputs.vlm == 'true'", pr_test["call-gate"]["if"])
         self.assertIn("outputs.vlm == 'true'", pr_test["rust-ext-build"]["if"])
         self.assertIn("vlm-test", pr_test["pr-test-finish"]["needs"])
+        self.assertIn("vlm-test-cpu", pr_test["pr-test-finish"]["needs"])
+        vlm_cpu = pr_test["vlm-test-cpu"]
+        self.assertEqual(vlm_cpu["with"]["gate"], "vlm")
+        self.assertEqual(vlm_cpu["with"]["suites"], "base-a-test-cpu")
+        self.assertEqual(vlm_cpu["with"]["test_group"], "vlm")
+        self.assertNotIn("outputs.vlm != 'true'", pr_test["diffusion-test-cpu"]["if"])
         cpu = _workflow("_pr-test-stage-cpu.yml")["jobs"]["run"]
-        self.assertIn(".vlm == 'true'", cpu["if"])
+        self.assertIn("fromJson(inputs.partitions)['vlm-test-cpu'] == null", cpu["if"])
         amd = _workflow("pr-test-amd.yml")["jobs"]
         self.assertIn("vlm", amd["check-changes"]["outputs"])
         self.assertIn("vlm-test-1-gpu-small-amd", amd["pr-test-amd-finish"]["needs"])
+
+    def test_base_cpu_falls_back_when_vlm_lane_partition_is_missing(self):
+        expr = _workflow("_pr-test-stage-cpu.yml")["jobs"]["run"]["if"]
+
+        class _AttrDict(dict):
+            def __getattr__(self, key):
+                return self.get(key)
+
+            def __getitem__(self, key):
+                return self.get(key)
+
+        def eval_cpu_if(gate, self_name, check_changes, partitions):
+            py_expr = (
+                expr.replace("&&", " and ")
+                .replace("||", " or ")
+                .replace("null", "None")
+            )
+            inputs = _AttrDict(
+                gate=gate,
+                self_name=self_name,
+                check_changes=json.dumps(check_changes),
+                partitions=json.dumps(partitions),
+            )
+            return bool(
+                eval(
+                    " ".join(py_expr.split()),
+                    {"__builtins__": {}},
+                    {
+                        "inputs": inputs,
+                        "fromJson": lambda s: _AttrDict(json.loads(s)),
+                    },
+                )
+            )
+
+        vlm_only_flags = {
+            "main_package": "false",
+            "processor": "false",
+            "server_args_docs": "false",
+            "vlm": "true",
+        }
+        with_lane = {
+            "base-a-test-cpu": {"size": 12},
+            "vlm-test-cpu": {"size": 1},
+        }
+        pre_lane = {"base-a-test-cpu": {"size": 12}}
+
+        # Post-lane VLM-only PR: vlm-test-cpu runs, base-a-test-cpu skips.
+        self.assertFalse(eval_cpu_if("", "base-a-test-cpu", vlm_only_flags, with_lane))
+        self.assertTrue(eval_cpu_if("vlm", "vlm-test-cpu", vlm_only_flags, with_lane))
+
+        # Pre-lane VLM-only PR branch (no vlm-test-cpu partition): base-a-test-cpu falls back.
+        self.assertTrue(eval_cpu_if("", "base-a-test-cpu", vlm_only_flags, pre_lane))
+        self.assertFalse(eval_cpu_if("vlm", "vlm-test-cpu", vlm_only_flags, pre_lane))
+
+        # main_package PR: base-a-test-cpu runs, vlm-test-cpu has no partition and skips.
+        main_flags = {**vlm_only_flags, "main_package": "true"}
+        self.assertTrue(eval_cpu_if("", "base-a-test-cpu", main_flags, pre_lane))
+        self.assertFalse(eval_cpu_if("vlm", "vlm-test-cpu", main_flags, pre_lane))
+
+        # Non-VLM, non-main PR: neither runs.
+        diffusion_flags = {**vlm_only_flags, "vlm": "false", "multimodal_gen": "true"}
+        self.assertFalse(eval_cpu_if("", "base-a-test-cpu", diffusion_flags, with_lane))
+        self.assertFalse(eval_cpu_if("vlm", "vlm-test-cpu", diffusion_flags, with_lane))
+
+    def test_non_vlm_ci_and_rust_server_files_do_not_trigger_vlm(self):
+        nvidia_vlm = path_routing.matcher(path_routing.load_filters()["vlm"])
+        amd_vlm = path_routing.matcher(
+            path_routing.load_filters(".github/workflows/pr-test-amd.yml")["vlm"]
+        )
+        for path in (
+            ".github/workflows/pr-test.yml",
+            ".github/workflows/_pr-test-stage.yml",
+            ".github/workflows/pr-test-amd.yml",
+            "scripts/ci/rerun_test_groups.json",
+            "test/registered/unit/entrypoints/test_rust_server_extension.py",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(nvidia_vlm(path))
+                self.assertFalse(amd_vlm(path))
+        self.assertTrue(nvidia_vlm("scripts/ci/rerun_groups.py"))
+        self.assertTrue(amd_vlm("scripts/ci/rerun_groups.py"))
 
     def test_amd_copies_the_nvidia_route(self):
         nvidia = path_routing.load_filters()

@@ -146,6 +146,19 @@ def _decode_batch(storage, cache, req):
     )
 
 
+def _build_cpu_storage(plan, sized, *, end_layer, max_num_reqs, **options):
+    ctx = UnifiedBuildContext(
+        device="cpu",
+        start_layer=0,
+        end_layer=end_layer,
+        enable_memory_saver=False,
+        need_sort=False,
+        max_num_reqs=max_num_reqs,
+        **options,
+    )
+    return build_kv_storage(plan, sized, ctx)
+
+
 def _build(
     *,
     extra=(),
@@ -215,19 +228,17 @@ def _build(
         alignment=1,
     )
     sized = size_plan(plan, inputs)
-    ctx = UnifiedBuildContext(
-        device="cpu",
-        start_layer=0,
+    storage = _build_cpu_storage(
+        plan,
+        sized,
         end_layer=(4 if window_with_state else 3) if state else 2,
-        enable_memory_saver=False,
-        need_sort=False,
         max_num_reqs=3,
         lazy_compaction=lazy_compaction,
         enable_mamba_extra_buffer=enable_mamba_extra_buffer,
         state_cache_params=SimpleNamespace(layers=(1, 2)),
         speculative_num_draft_tokens=gamma,
     )
-    return build_kv_storage(plan, sized, ctx), plan, sized
+    return storage, plan, sized
 
 
 class TestDeclaredParts(CustomTestCase):
@@ -276,18 +287,12 @@ class TestDeclaredParts(CustomTestCase):
         records = []
         with tempfile.TemporaryDirectory() as directory:
             for rank in (0, 1):
-                storage = build_kv_storage(
+                storage = _build_cpu_storage(
                     plan,
                     sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=2,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=1,
-                        state_cache_params=SimpleNamespace(layers=(1,)),
-                    ),
+                    end_layer=2,
+                    max_num_reqs=1,
+                    state_cache_params=SimpleNamespace(layers=(1,)),
                 )
                 view = storage.view("full")
                 controller = HiCacheController.__new__(HiCacheController)
@@ -628,18 +633,7 @@ class TestDeclaredParts(CustomTestCase):
                         alignment=1,
                     ),
                 )
-                storage = build_kv_storage(
-                    plan,
-                    sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=2,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=1,
-                    ),
-                )
+                storage = _build_cpu_storage(plan, sized, end_layer=2, max_num_reqs=1)
                 a = storage.allocator
                 self.assertIsNone(a.full_attn_allocator.max_live_tokens)
                 self.assertGreaterEqual(a.size_full, 1500)
@@ -1299,8 +1293,17 @@ class TestDeclaredParts(CustomTestCase):
                     state_ids.ids(track),
                     runner.runner_ids.request_ids().ids(batch.req_pool_indices),
                 )
+                from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+                    GDNReplaySSMDispatcher,
+                )
+                from sglang.srt.layers.attention.linear.kda_backend import (
+                    KDAAttnBackend,
+                )
+
                 runner.attn_backend = SimpleNamespace(
-                    forward_state_slots=lambda n, track_ids: forward_slots
+                    forward_state_slots=lambda n, track_ids: forward_slots,
+                    replayssm_dispatcher=GDNReplaySSMDispatcher,
+                    commit_replayssm_after_verify=KDAAttnBackend.commit_replayssm_after_verify,
                 )
                 # The row's ring unit is neither its row nor its state slot; after
                 # the forward resolved it, the row is rebound to another unit,
@@ -1456,18 +1459,7 @@ class TestDeclaredParts(CustomTestCase):
                 alignment=1,
             ),
         )
-        storage = build_kv_storage(
-            plan,
-            sized,
-            UnifiedBuildContext(
-                device="cpu",
-                start_layer=0,
-                end_layer=2,
-                enable_memory_saver=False,
-                need_sort=False,
-                max_num_reqs=2,
-            ),
-        )
+        storage = _build_cpu_storage(plan, sized, end_layer=2, max_num_reqs=2)
         allocator = storage.allocator
         available = largest_take(allocator)
         ids = allocator.alloc(available)
@@ -1509,18 +1501,12 @@ class TestDeclaredParts(CustomTestCase):
         )
         for dcp in (2, 4):
             with self.subTest(dcp=dcp), get_parallel().override(attn_dcp_size=dcp):
-                storage = build_kv_storage(
+                storage = _build_cpu_storage(
                     plan,
                     sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=3,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=3,
-                        state_cache_params=SimpleNamespace(layers=(1, 2)),
-                    ),
+                    end_layer=3,
+                    max_num_reqs=3,
+                    state_cache_params=SimpleNamespace(layers=(1, 2)),
                 )
                 alloc = storage.allocator
                 self.assertEqual(alloc.available_size(), 32 * dcp)
@@ -1723,18 +1709,8 @@ class TestDeclaredParts(CustomTestCase):
                 alignment=1,
             ),
         )
-        storage = build_kv_storage(
-            plan,
-            sized,
-            UnifiedBuildContext(
-                device="cpu",
-                start_layer=0,
-                end_layer=2,
-                enable_memory_saver=False,
-                need_sort=False,
-                max_num_reqs=3,
-                lazy_compaction=True,
-            ),
+        storage = _build_cpu_storage(
+            plan, sized, end_layer=2, max_num_reqs=3, lazy_compaction=True
         )
         a = storage.allocator
         cache = _radix_cache(storage)
@@ -2784,17 +2760,8 @@ class TestDeclaredParts(CustomTestCase):
                             alignment=1,
                         ),
                     )
-                    storage = build_kv_storage(
-                        plan,
-                        sized,
-                        UnifiedBuildContext(
-                            device="cpu",
-                            start_layer=0,
-                            end_layer=4,
-                            enable_memory_saver=False,
-                            need_sort=False,
-                            max_num_reqs=2,
-                        ),
+                    storage = _build_cpu_storage(
+                        plan, sized, end_layer=4, max_num_reqs=2
                     )
                     alloc = storage.allocator
                     virtual = alloc.alloc(8 * factor)
@@ -3113,18 +3080,12 @@ class TestDeclaredParts(CustomTestCase):
                     dict(sized.bs1_floor_terms)["mamba_bs1_state_slots"],
                     slots * plan.sub_pool("mamba").spec.entry_bytes(),
                 )
-                storage = build_kv_storage(
+                storage = _build_cpu_storage(
                     plan,
                     sized,
-                    UnifiedBuildContext(
-                        device="cpu",
-                        start_layer=0,
-                        end_layer=3,
-                        enable_memory_saver=False,
-                        need_sort=False,
-                        max_num_reqs=8,
-                        state_cache_params=SimpleNamespace(layers=(1, 2)),
-                    ),
+                    end_layer=3,
+                    max_num_reqs=8,
+                    state_cache_params=SimpleNamespace(layers=(1, 2)),
                 )
                 self.assertEqual(storage.requests.mamba_initial_tracking_slots, initial)
                 self.assertEqual(

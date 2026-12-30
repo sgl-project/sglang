@@ -33,7 +33,7 @@ const DEFAULT_KV_INDEXER_QUERY_MAX_INFLIGHT: usize = sgl_kv_indexer::DEFAULT_QUE
     name = "sgl-router",
     version,
     about = "Slim KV-aware OpenAI-compatible router for SGLang workers",
-    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nChoose exactly one discovery backend. Policy-specific options name their required policy in the descriptions."
+    after_help = "Examples:\n  sgl-router --model-id Qwen/Qwen3-0.6B --worker-urls http://localhost:30001\n  sgl-router --model-id Qwen/Qwen3-0.6B --service-discovery --selector app=sglang\n\nWorker URLs are optional; omit discovery options to manage workers through the Worker API. Policy-specific options name their required policy in the descriptions."
 )]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Model, tokenizer and sampling")]
@@ -198,7 +198,7 @@ pub struct ServerArgs {
     /// PD: at most N requests per prefill DP rank go to decode before their
     /// first token; the rest wait and get their decode DP rank when sent.
     /// Needs prefill engines with --optimistic-prefill-attempts above 0 or
-    /// --disaggregation-decode-allocation-policy prefill_complete; others are refused.
+    /// --disaggregation-decode-allocation-policy set to prefill_complete or prefill_start.
     #[arg(long)]
     pub decode_dispatch_limit: Option<NonZeroU32>,
 
@@ -842,13 +842,7 @@ impl DiscoveryArgs {
                     "--worker-urls and --service-discovery are mutually exclusive; pass exactly one"
                 ));
             }
-            (false, false) => {
-                return Err(anyhow!(
-                    "no discovery backend selected; pass --worker-urls <URL...> (static) \
-                     or --service-discovery (kubernetes)"
-                ));
-            }
-            (true, false) => {
+            (_, false) => {
                 ensure!(
                     self.service_discovery_namespace.is_none()
                         && self.selector.is_empty()
@@ -1609,7 +1603,7 @@ mod tests {
                 }
             }
             assert!(help.contains("Examples:"));
-            assert!(help.contains("Choose exactly one discovery backend"));
+            assert!(help.contains("Worker URLs are optional"));
         }
     }
 
@@ -1794,9 +1788,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_no_discovery_backend() {
-        let err = into_config_owned(with_model(&[])).unwrap_err().to_string();
-        assert!(err.contains("no discovery backend"), "got: {err}");
+    fn defaults_to_empty_static_discovery() {
+        let config = into_config_owned(with_model(&[])).unwrap();
+        let DiscoveryBackend::StaticUrls(static_urls) = config.discovery else {
+            panic!("expected static discovery");
+        };
+        assert!(static_urls.urls.is_empty());
     }
 
     #[test]
@@ -1813,15 +1810,20 @@ mod tests {
 
     #[test]
     fn rejects_k8s_flags_without_service_discovery() {
-        let err = into_config_owned(with_model(&[
-            "--worker-urls",
-            "http://x:30000",
-            "--selector",
-            "app=sglang",
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("require --service-discovery"), "got: {err}");
+        for args in [
+            vec![
+                "--worker-urls",
+                "http://x:30000",
+                "--selector",
+                "app=sglang",
+            ],
+            vec!["--selector", "app=sglang"],
+        ] {
+            let err = into_config_owned(with_model(&args))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("require --service-discovery"), "got: {err}");
+        }
     }
 
     // ---- peer bootstrap ----

@@ -9,13 +9,14 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
     SANA_VIDEO_COMPACT_PROMPT_LENGTH,
     SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
+    select_sana_video_prompt_window,
 )
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.sana_video import (
     pad_sana_video_prompt_to_default_width,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.models.dits.sana_video import (
@@ -55,20 +56,6 @@ SANA_VIDEO_COMPLEX_HUMAN_INSTRUCTION = (
     "including any additional commentary or evaluations:\n"
     "User Prompt: "
 )
-
-
-def select_sana_video_prompt_window(
-    tensor: torch.Tensor, max_sequence_length: int
-) -> torch.Tensor:
-    """Keep the BOS token and the final prompt window, matching Diffusers."""
-    if tensor.shape[1] < max_sequence_length:
-        raise ValueError(
-            f"Encoded prompt has {tensor.shape[1]} tokens, expected at least "
-            f"{max_sequence_length}"
-        )
-    if max_sequence_length == 1:
-        return tensor[:, :1]
-    return torch.cat([tensor[:, :1], tensor[:, -(max_sequence_length - 1) :]], dim=1)
 
 
 def _compact_sana_video_text_outputs(outputs, max_sequence_length: int):

@@ -3,7 +3,12 @@ import triton  # type: ignore
 import triton.language as tl  # type: ignore
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
-from sglang.kernels.ops.diffusion.common.platform import lazy_fallback, select_impl
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.kernels.ops.diffusion.common.platform import (
+    is_cuda,
+    lazy_fallback,
+    select_impl,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -71,8 +76,7 @@ def _fake_one_pass(x, w, eps=1e-6):
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
-@register_custom_op(op_name="triton_one_pass_rms_norm_cuda", fake_impl=_fake_one_pass)
-def _triton_one_pass_rms_norm_cuda(
+def _launch_one_pass(
     x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6
 ) -> torch.Tensor:
     shape = x.shape
@@ -102,6 +106,28 @@ def _triton_one_pass_rms_norm_cuda(
             TOKEN_STRIDE=token_stride,
         )
     return y
+
+
+_launch_one_pass_replayed = replay_launches(_launch_one_pass)
+
+
+def _launch_one_pass_cuda(
+    x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
+    # Materialize non-contiguous views that the packed-head kernel does not accept
+    # (e.g. packed FP16 Q/K or padded batches) outside the replay boundary so the
+    # copy is not rejected by the recorder on every call.
+    if not x.is_contiguous() and not _is_packed_head_view(x):
+        x = x.contiguous()
+    return _launch_one_pass_replayed(x, w, eps)
+
+
+# Only NVIDIA uses launch replay. Other Triton platforms keep their normal runner.
+_triton_one_pass_rms_norm_cuda = register_custom_op(
+    _launch_one_pass_cuda if is_cuda() else _launch_one_pass,
+    op_name="triton_one_pass_rms_norm_cuda",
+    fake_impl=_fake_one_pass,
+)
 
 
 def triton_one_pass_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6):

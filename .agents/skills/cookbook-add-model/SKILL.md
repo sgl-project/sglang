@@ -237,7 +237,7 @@ hints + `--nnodes N`; cURL resolves the model name; the NEW badge shows on the n
 and is gone from same-vendor siblings; the homepage card points to the new model.
 
 **Day-0:** if the model PR is not on `main` yet, add the model to `BRANCH_ONLY_CLI_MODES` in
-`test/registered/unit/cli/test_serve_backends.py`; the model PR removes it.
+`test/registered/unit/cli/test_guide.py`; the model PR removes it.
 
 ## Phase 4 — Interactive testing
 

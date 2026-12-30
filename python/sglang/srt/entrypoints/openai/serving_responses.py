@@ -21,7 +21,6 @@ from typing import (
 )
 
 import jinja2
-import meteorjson
 import msgspec
 import openai.types.responses as openai_responses_types
 from fastapi import Request
@@ -127,6 +126,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     WebToolConfig,
     append_web_tool_turn,
     build_builtin_chat_tools,
+    check_external_web_access,
     execute_web_tool_calls,
     extract_responses_web_tool_config,
     parse_tool_arguments,
@@ -146,7 +146,7 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
-from sglang.srt.utils.json_response import ORJSONResponse
+from sglang.srt.utils.json_response import ORJSONResponse, dumps_json, loads_json
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
@@ -199,8 +199,8 @@ def _complete_function_arguments(raw: Any) -> bool:
     if not raw.strip():
         return True
     try:
-        return isinstance(meteorjson.loads(raw), dict)
-    except meteorjson.JSONDecodeError:
+        return isinstance(loads_json(raw), dict)
+    except json.JSONDecodeError:
         return False
 
 
@@ -361,7 +361,7 @@ class _WebToolState(msgspec.Struct):
     reasoning_tokens: int = 0
     finish_reason: Any = None
     sampling_params: dict[str, Any] = {}
-    # Whether a built-in call the model asked for was reported but never run.
+    # A terminal refusal or a call beyond the request's total budget.
     refused_call: bool = False
     # This request's claim on its response id; None leaves that id's stored
     # response to whoever does own it.
@@ -628,14 +628,6 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _has_response_tool(request: ResponsesRequest, *tool_types: str) -> bool:
         return any(tool.type in tool_types for tool in (request.tools or []))
 
-    @staticmethod
-    def _has_web_search_filters(request: ResponsesRequest) -> bool:
-        return any(
-            tool.type in ("web_search", "web_search_preview")
-            and (tool.model_extra or {}).get("filters")
-            for tool in (request.tools or [])
-        )
-
     # error helpers dedicated for v1/responses
     def create_error_response(
         self,
@@ -838,30 +830,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "structured output (text.format) is not supported with gpt-oss models",
                 param="text",
             )
-        if self.use_harmony and self._has_response_tool(
-            request, "web_search", "web_search_preview"
-        ):
-            if not self.supports_browsing:
-                return self.create_error_response(
-                    "web_search requires a browser backend. Configure a native "
-                    "provider on the SGLang server with "
-                    "SGLANG_WEB_SEARCH_PROVIDER=epochal (optional EPOCHAL_API_KEY) "
-                    "or EXA_API_KEY, or configure a browser MCP tool server.",
-                    param="tools",
-                )
-            if self._has_web_search_filters(request):
-                # Dropping the allowlist would search domains the client ruled out.
-                return self.create_error_response(
-                    "web_search filters are not supported by the built-in browser tool",
-                    param="tools",
-                )
-
-        if self.use_harmony and self._has_response_tool(request, "web_fetch"):
-            return self.create_error_response(
-                "web_fetch tool type is not supported with gpt-oss Harmony models; "
-                "use web_search instead.",
-                param="tools",
-            )
 
         if web_tool_config is not None:
             rejection = self._reject_web_tool_request(request, native=native)
@@ -972,18 +940,17 @@ class OpenAIServingResponses(OpenAIServingChat):
 
                     context: ConversationContext
                     if self.use_harmony:
-                        if request.stream:
-                            context = StreamingHarmonyContext(
-                                messages,
-                                tool_sessions,
-                                max_tool_calls=request.max_tool_calls,
-                            )
-                        else:
-                            context = HarmonyContext(
-                                messages,
-                                tool_sessions,
-                                max_tool_calls=request.max_tool_calls,
-                            )
+                        context_cls = (
+                            StreamingHarmonyContext
+                            if request.stream
+                            else HarmonyContext
+                        )
+                        context = context_cls(
+                            messages,
+                            tool_sessions,
+                            max_tool_calls=request.max_tool_calls,
+                            max_output_tokens=request.max_output_tokens,
+                        )
                     else:
                         context = SimpleContext()
 
@@ -1006,7 +973,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         sampling_params,
                         context,
                         raw_request=raw_request,
-                        priority=request.priority,
                     )
                     generators.append(generator)
             except ValueError as e:
@@ -1133,6 +1099,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_call_constraint=(
                 processed_messages.tool_call_constraint if processed_messages else None
             ),
+            tool_call_constraint_covers_answer=(
+                processed_messages is not None
+                and processed_messages.tool_call_constraint_covers_answer
+            ),
+        )
+        sampling_params = self._resolve_speculative_sampling_defaults(
+            request, sampling_params
         )
         if processed_messages is not None:
             set_request_reasoning_end_token_ids(
@@ -1317,7 +1290,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             chat_request,
             is_multimodal,
             output_constrained=request.has_json_schema_constraint(),
+            answer_json_schema=request._json_schema_from_text_format(request.text),
         )
+        request._answer_or_tools_constrained = chat_request._answer_or_tools_constrained
         # ``_process_messages`` merges server defaults into the temporary Chat
         # request before rendering. Response parsing happens later from the
         # original request, so carry over the exact template kwargs that selected
@@ -1426,7 +1401,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             status = self._status_from_finish_reason(finish_reason)
             if status == "completed" and context.ends_with_unexecuted_tool_call():
                 status = "incomplete"
-                refused_tool_call = True
+                refused_tool_call = context.remaining_output_tokens != 0
         else:
             assert isinstance(context, SimpleContext)
             final_res = context.last_output
@@ -1809,6 +1784,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                answer_or_tools=request._answer_or_tools_constrained,
+                strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
             detector_owns_format = self._tool_parser_owns_format(parser)
             should_try_native = not is_required or detector_owns_format
@@ -1824,6 +1801,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     raise
                 except Exception as e:
                     logger.error("Tool call parsing error: %s", e)
+            elif request._answer_or_tools_constrained and should_try_native:
+                content = parser.strip_answer_outer_markers(content)
 
         if (
             content
@@ -1905,7 +1884,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _parse_required_tool_json(content: str) -> tuple[str, list[ToolCallItem]]:
         calls = []
         try:
-            tool_call_data = meteorjson.loads(content)
+            tool_call_data = loads_json(content)
             if isinstance(tool_call_data, dict):
                 tool_call_data = [tool_call_data]
             if isinstance(tool_call_data, list):
@@ -2526,18 +2505,18 @@ class OpenAIServingResponses(OpenAIServingChat):
         msg_type = message.get("type")
         if msg_type == "function_call":
             # Coerce ``arguments`` to a valid JSON-object string so the chat
-            # template's unconditional ``meteorjson.loads`` survives truncated or
+            # template's unconditional ``loads_json`` survives truncated or
             # dict-shaped echoes.
             raw = message.get("arguments")
             if isinstance(raw, str):
                 try:
-                    parsed = meteorjson.loads(raw) if raw else None
-                except meteorjson.JSONDecodeError:
+                    parsed = loads_json(raw) if raw else None
+                except json.JSONDecodeError:
                     parsed = None
                 if not isinstance(parsed, dict):
                     raw = "{}"
             elif isinstance(raw, dict):
-                raw = meteorjson.dumps(raw).decode("utf-8")
+                raw = dumps_json(raw).decode("utf-8")
             else:
                 raw = "{}"
             name = message.get("name")
@@ -2853,8 +2832,8 @@ class OpenAIServingResponses(OpenAIServingChat):
     @staticmethod
     def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
         try:
-            payload = meteorjson.loads(response.body)
-        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+            payload = loads_json(response.body)
+        except (TypeError, ValueError):
             return {"code": "server_error", "message": ""}
         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
             payload = payload["error"]
@@ -2957,9 +2936,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             nonlocal sequence_number
             payload = {"type": event_type, "sequence_number": sequence_number, **fields}
             sequence_number += 1
-            return (
-                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
-            )
+            return f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         def _update_item(item, *, done=False, status="completed"):
             nonlocal active_item, active_model
@@ -3214,7 +3191,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if not can_call_tools:
                     yield event
                     continue
-                payload = meteorjson.loads(event.split("data: ", 1)[1])
+                payload = loads_json(event.split("data: ", 1)[1])
                 event_type = payload["type"]
                 item_type = payload.get("item", {}).get("type")
                 opens_item = event_type == "response.output_item.added"
@@ -3231,7 +3208,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         for buffered in pending:
                             if buffered.get("item", {}).get("type") == "message":
                                 buffered["item"]["phase"] = phase
-                            yield f"event: {buffered['type']}\ndata: {meteorjson.dumps(buffered).decode()}\n\n"
+                            yield f"event: {buffered['type']}\ndata: {dumps_json(buffered).decode()}\n\n"
                         pending.clear()
                 else:
                     yield event
@@ -3280,9 +3257,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     return ""
                 event_type = payload["type"]
             sequence_number += 1
-            return (
-                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
-            )
+            return f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         initial_response = ResponsesResponse.from_request(
             request,
@@ -3340,6 +3315,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                answer_or_tools=request._answer_or_tools_constrained,
+                strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
         reasoning_parser_obj: Optional[ReasoningParser] = None
         if token_stream is None and self.reasoning_parser:
@@ -4140,15 +4117,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         request_id: str,
         request_prompt: Any,
         adapted_request: GenerateReqInput,
-        sampling_params: Any,
+        sampling_params: dict[str, Any],
         context: ConversationContext,
         raw_request: Optional[Request] = None,
-        priority: Optional[int] = None,
-        **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
-        orig_priority = priority or 0
-
         while True:
             # Generate using SGLang's tokenizer manager
             generator = self.tokenizer_manager.generate_request(
@@ -4174,14 +4147,31 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_output = await context.call_tool()
             context.append_output(tool_output)
 
-            # Prepare for the next generation turn
-            # Render the updated conversation for the next completion
+            assert isinstance(context, HarmonyContext)
             prompt_token_ids = context.render_for_completion()
-
-            # Update the adapted request with new prompt
+            room = max(
+                self.tokenizer_manager.max_req_len
+                - len(prompt_token_ids)
+                - self.tokenizer_manager.num_reserved_tokens,
+                1,
+            )
+            remaining = context.remaining_output_tokens
+            if remaining is not None:
+                room = min(room, remaining)
+            # Override even a spent floor, or the tokenizer manager reapplies it.
+            preferred = self.tokenizer_manager.preferred_sampling_params or {}
+            minimum = (
+                sampling_params.get("min_new_tokens", preferred.get("min_new_tokens"))
+                or 0
+            )
+            remaining_min = max(0, minimum - context.num_output_tokens)
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
-                sampling_params=sampling_params,
+                sampling_params={
+                    **sampling_params,
+                    "max_new_tokens": room,
+                    "min_new_tokens": min(room, remaining_min),
+                },
                 stream=adapted_request.stream,
                 rid=request_id,
                 session_id=adapted_request.session_id,
@@ -4196,27 +4186,32 @@ class OpenAIServingResponses(OpenAIServingChat):
                 require_reasoning=adapted_request.require_reasoning,
             )
 
-            # Update sampling params with reduced max_tokens
-            if hasattr(sampling_params, "max_new_tokens") or isinstance(
-                sampling_params, dict
-            ):
-                context_max_new_tokens = (
-                    self.tokenizer_manager.max_req_len
-                    - len(prompt_token_ids)
-                    - self.tokenizer_manager.num_reserved_tokens
-                )
-
-                if isinstance(sampling_params, dict):
-                    sampling_params["max_new_tokens"] = max(context_max_new_tokens, 1)
-                else:
-                    sampling_params.max_new_tokens = max(context_max_new_tokens, 1)
-
-            # Slightly reduce priority for subsequent tool calls
-            priority = orig_priority - 1
-
     def _web_tool_config(self, request: ResponsesRequest) -> Optional[WebToolConfig]:
-        """The built-in web tools a non-Harmony request asks for, else None."""
-        if self.use_harmony or request.tool_choice == "none":
+        """Validate Harmony browser options or configure the native web tool loop."""
+        if self.use_harmony:
+            for tool in request.tools:
+                if tool.type == "web_fetch":
+                    raise ValueError(
+                        "web_fetch tool type is not supported with gpt-oss Harmony models; "
+                        "use web_search instead."
+                    )
+                if tool.type not in ("web_search", "web_search_preview"):
+                    continue
+                if not self.supports_browsing:
+                    raise ValueError(
+                        "web_search requires a browser backend. Configure a native "
+                        "provider on the SGLang server with "
+                        "SGLANG_WEB_SEARCH_PROVIDER=epochal (optional EPOCHAL_API_KEY) "
+                        "or EXA_API_KEY, or configure a browser MCP tool server."
+                    )
+                extra = tool.model_extra or {}
+                check_external_web_access(extra.get("external_web_access"))
+                if extra.get("filters"):
+                    raise ValueError(
+                        "web_search filters are not supported by the built-in browser tool"
+                    )
+            return None
+        if request.tool_choice == "none":
             return None
         # A forced client tool is the only call the turn can make.
         if isinstance(request.effective_tool_choice(), dict):
@@ -4425,7 +4420,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         first turn keeps the request its prompt was prepared from: rendering
         resolves template state onto it.
         """
-        budget = WebToolBudget()
+        budget = WebToolBudget(parallel_tool_calls=request.parallel_tool_calls)
         max_turns = config.max_calls
         builtin_names = _builtin_tool_names(config)
         remaining_tokens = request.max_output_tokens
@@ -4485,9 +4480,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             pending = [
                 _web_search_item(config, call, "in_progress") for call in web_calls
             ]
-            # execute_web_tool_calls refuses the rest, so they are never announced.
+            # The per-turn cap limits announcements. A later turn can retry.
             headroom = config.max_calls - budget.total_used
-            for item in pending[:headroom]:
+            for item in pending[: budget.turn_limit(headroom)]:
                 yield item
             executions = await execute_web_tool_calls(
                 self.web_search_backend, call_specs, config, budget=budget
@@ -4495,7 +4490,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             for item, execution in zip(pending, executions):
                 status = "failed" if execution.error else "completed"
                 yield item.model_copy(update={"status": status})
-            state.refused_call = state.refused_call or len(web_calls) > headroom
+            if len(web_calls) > headroom and budget.exhausted(config):
+                state.refused_call = True
             content, reasoning = _replayed_turn_text(visible)
             append_web_tool_turn(
                 messages,
@@ -4656,7 +4652,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     return
                 event_type = payload["type"]
             sequence_number += 1
-            yield f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            yield f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         def lifecycle_response(status: str, output: list) -> ResponsesResponse:
             return ResponsesResponse.from_request(

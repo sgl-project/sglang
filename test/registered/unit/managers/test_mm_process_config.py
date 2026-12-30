@@ -38,6 +38,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         mm_processor_worker_num=0,
         mm_io_worker_num=0,
         image_processor=None,
+        mm_decode_slots=0,
+        mm_feature_transport="cpu",
         mm_preprocessing_device="auto",
     ):
         """Create a BaseMultimodalProcessor via the real __init__ with mocked deps."""
@@ -50,6 +52,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             allowed_media_domains=[],
             mm_processor_worker_num=mm_processor_worker_num,
             mm_io_worker_num=mm_io_worker_num,
+            mm_decode_slots=mm_decode_slots,
+            mm_feature_transport=mm_feature_transport,
             mm_preprocess_cache_size_mb=None,
             tokenizer_worker_num=1,
             trust_mm_content_hashes=False,
@@ -69,6 +73,8 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             allowed_media_domains=[],
             mm_processor_worker_num=mm_processor_worker_num,
             mm_io_worker_num=mm_io_worker_num,
+            mm_decode_slots=mm_decode_slots,
+            mm_feature_transport=mm_feature_transport,
             mm_preprocess_cache_size_mb=None,
             tokenizer_worker_num=1,
             trust_mm_content_hashes=False,
@@ -128,6 +134,82 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
+
+    def _decode_slots(self, **kwargs):
+        from transformers import BaseImageProcessor
+
+        with (
+            self._patch_platform(cuda_alike=True, device_type="cuda"),
+            patch(
+                "sglang.srt.multimodal.transport.feature_transport._create_cuda_context"
+            ),
+        ):
+            proc = self._make_processor(
+                {}, image_processor=MagicMock(spec=BaseImageProcessor), **kwargs
+            )
+            proc._init_media_decode_slots()
+        return proc.media_decode_slots._value
+
+    def test_auto_decode_slots_follow_the_feature_transport(self):
+        """A GPU processor call whose temporaries are freed between calls leaves
+        room for one more decoded request; one kept for a GPU transport does not."""
+        for transport, slots in (("cpu", 2), ("cuda_ipc", 1), ("cuda_vmm", 1)):
+            with self.subTest(transport=transport):
+                self.assertEqual(
+                    self._decode_slots(mm_feature_transport=transport), slots
+                )
+
+    def test_auto_decode_slots_with_video_preprocessed_on_the_cpu(self):
+        """MiniMax-M3 preprocesses video on the CPU: no GPU temporaries are freed
+        between calls, so no feature transport adds a slot."""
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+        from sglang.srt.multimodal.processors.minimax_m3_vl import (
+            MiniMaxM3VLProcessor,
+        )
+
+        with patch.object(
+            BaseMultimodalProcessor,
+            "video_preprocessing_device",
+            MiniMaxM3VLProcessor.video_preprocessing_device,
+        ):
+            for transport in ("cpu", "cuda_ipc"):
+                with self.subTest(transport=transport):
+                    self.assertEqual(
+                        self._decode_slots(mm_feature_transport=transport), 1
+                    )
+
+    def test_auto_decode_slots_add_one_to_explicit_processor_workers(self):
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+
+        with patch.object(
+            BaseMultimodalProcessor, "supports_mm_processor_concurrency", True
+        ):
+            self.assertEqual(self._decode_slots(mm_processor_worker_num=3), 4)
+
+    def test_explicit_decode_slots_win(self):
+        for transport in ("cpu", "cuda_ipc"):
+            with self.subTest(transport=transport):
+                self.assertEqual(
+                    self._decode_slots(
+                        mm_decode_slots=5, mm_feature_transport=transport
+                    ),
+                    5,
+                )
+
+    def test_negative_decode_slots_are_rejected(self):
+        from sglang.srt.server_args import ServerArgs
+
+        with self.assertRaisesRegex(AssertionError, "decode slots"):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                mm_decode_slots=-1,
+                chunked_prefill_size=-1,
+            ).check_server_args()
 
     def test_cpu_preprocessing_decodes_on_cpu_and_keeps_two_workers(self):
         """nvJPEG and torchcodec would allocate on the GPU that CPU

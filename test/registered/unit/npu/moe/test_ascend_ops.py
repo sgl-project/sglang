@@ -6,7 +6,10 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
+from torch.overrides import TorchFunctionMode
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import ascend_allgather_row_sizes_for_batch
 from sglang.srt.layers.moe.token_dispatcher import ascend_ops as disp
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     AscendOpsDispatcher,
@@ -16,6 +19,8 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _MC2State,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -25,20 +30,26 @@ register_npu_ci(est_time=10, suite="extra-a-test-npu")
 _HIDDEN = 8
 
 
-def _dispatcher(**attrs):
-    dispatcher = object.__new__(AscendOpsDispatcher)
-    dispatcher.moe_ascend_ops_config = AscendOpsConfig()
-    dispatcher.tp_group = "tp-group"
-    dispatcher.ep_group = "ep-group"
-    dispatcher.ep_size = 1
-    dispatcher.ep_rank = 0
-    dispatcher.num_experts = 2
-    dispatcher.num_local_experts = 2
-    dispatcher.top_k = 1
-    dispatcher.hidden_size = _HIDDEN
-    dispatcher.quant_config = None
+class _NpuAllocationsOnCpu(TorchFunctionMode):
+    """Let the dispatcher build its own MC2 mask on a CPU-only runner."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = dict(kwargs or {})
+        if kwargs.get("device") == "npu":
+            kwargs["device"] = "cpu"
+        return func(*args, **kwargs)
+
+
+def _dispatcher(*, capacity=0, **attrs):
+    with (
+        patch.object(
+            disp, "get_parallel", return_value=_parallel(tp_size=1, ep_size=1)
+        ),
+        envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(capacity),
+        _NpuAllocationsOnCpu(),
+    ):
+        dispatcher = AscendOpsDispatcher(_runner_config(num_experts=2, top_k=1))
     dispatcher._ep_comm_name = "hccl-comm"
-    dispatcher._pad_buffers = {}
     for key, value in attrs.items():
         setattr(dispatcher, key, value)
     return dispatcher
@@ -125,7 +136,7 @@ class TestDispatchMc2(CustomTestCase):
         self.assertNotIn("y_dtype", call.kwargs)
 
     def test_padding_marks_active_rows(self):
-        dispatcher = _dispatcher()
+        dispatcher = _dispatcher(capacity=4)
         hidden, topk_ids, topk_weights = _topk(2)
         output = self._dispatch_output(num_tokens=4)
 
@@ -226,6 +237,49 @@ class TestCombineMc2(CustomTestCase):
         self.assertEqual(call.args[5], "hccl-comm")
         self.assertEqual(call.kwargs["global_bs"], 0)
         self.assertEqual(call.kwargs["comm_quant_mode"], 0)
+
+
+class TestNpuAllGatherRowSizes(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            get_parallel().override(
+                tp_size=8, attn_tp_size=8, attn_dp_size=1, attn_cp_size=1
+            )
+        )
+
+    def test_prefill_matches_the_padded_tp_split(self):
+        for rows in (8192, 11, 3):
+            with self.subTest(rows=rows):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    global_num_tokens_cpu=[rows - 1],
+                    global_num_tokens_padded_cpu=[rows],
+                )
+                sizes = ascend_allgather_row_sizes_for_batch(
+                    batch, use_cp=False, use_tp_attn_a2a_scatter=True
+                )
+                self.assertEqual(
+                    sizes, [len(t) for t in torch.empty(rows).tensor_split(8)]
+                )
+
+    def test_exchange_counts_when_the_split_is_unknown(self):
+        for mode, split, rows in (
+            (ForwardMode.EXTEND, False, [8]),
+            (ForwardMode.EXTEND, None, [8]),
+            (ForwardMode.EXTEND, True, None),
+            (ForwardMode.EXTEND, True, [4, 4]),
+            (ForwardMode.TARGET_VERIFY, True, [8]),
+        ):
+            with self.subTest(mode=mode, split=split, rows=rows):
+                batch = SimpleNamespace(
+                    forward_mode=mode, global_num_tokens_padded_cpu=rows
+                )
+                self.assertIsNone(
+                    ascend_allgather_row_sizes_for_batch(
+                        batch, use_cp=False, use_tp_attn_a2a_scatter=split
+                    )
+                )
 
 
 class TestCombineAllGather(CustomTestCase):
@@ -354,6 +408,10 @@ class TestDispatchOutputFormat(CustomTestCase):
 
 
 class TestDispatcherInit(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(_NpuAllocationsOnCpu())
+
     def test_default_prefill(self):
         with patch(
             "sglang.srt.layers.moe.token_dispatcher.ascend_ops.get_parallel",
@@ -391,13 +449,8 @@ class TestDispatcherInit(CustomTestCase):
 
 
 class TestPadBatch(CustomTestCase):
-    def _dispatcher(self):
-        d = object.__new__(AscendOpsDispatcher)
-        d._pad_buffers = {}
-        return d
-
     def test_pads_and_masks(self):
-        d = self._dispatcher()
+        d = _dispatcher(capacity=4)
         hs = torch.ones(2, 4)
         ids = torch.zeros(2, 2, dtype=torch.int64)
         w = torch.ones(2, 2)
@@ -407,64 +460,42 @@ class TestPadBatch(CustomTestCase):
         self.assertFalse(mask[2:].any())
         self.assertTrue(torch.equal(px[:2], hs))
 
-    def test_reuse_clears_tail(self):
-        d = self._dispatcher()
-        hs = torch.ones(4, 4)
-        ids = torch.zeros(4, 2, dtype=torch.int64)
-        w = torch.ones(4, 2)
-        d._pad_batch(hs, ids, w, num_tokens=4, padded_bs=4)
-        # next step with fewer live rows clears the stale tail
-        px, pids, pw, mask = d._pad_batch(
-            torch.ones(2, 4), ids[:2], w[:2], num_tokens=2, padded_bs=4
+    def test_reuse_preserves_each_batch_mask(self):
+        d = _dispatcher(capacity=4)
+        hs, ids, w = _topk(3)
+        *_, first_mask = d._pad_batch(hs, ids, w, num_tokens=3, padded_bs=4)
+        *_, second_mask = d._pad_batch(
+            hs[:2], ids[:2], w[:2], num_tokens=2, padded_bs=4
         )
-        self.assertEqual(px[2:].abs().sum().item(), 0)
-        self.assertFalse(mask[2:].any())
+        # The shorter batch must not change the mask held by the first graph.
+        self.assertEqual(first_mask.tolist(), [True, True, True, False])
+        self.assertEqual(second_mask.tolist(), [True, True, False, False])
 
 
 class TestDispatchLowLatency(CustomTestCase):
-    def _dispatcher(self):
-        d = object.__new__(AscendOpsDispatcher)
-        return d
-
     def test_over_pad_limit_raises(self):
-        d = self._dispatcher()
+        d = _dispatcher(capacity=4)
         hs = torch.zeros(8, 4)
-        with patch(
-            "sglang.srt.environ.envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get",
-            return_value=4,
-        ):
-            with self.assertRaises(ValueError):
-                d._dispatch_low_latency(hs, torch.zeros(8, 2), torch.zeros(8, 2))
+        with self.assertRaises(ValueError):
+            d._dispatch_low_latency(hs, torch.zeros(8, 2), torch.zeros(8, 2))
 
     def test_delegates_to_mc2(self):
-        d = self._dispatcher()
+        d = _dispatcher(capacity=8)
         hs = torch.zeros(4, 4)
-        with (
-            patch(
-                "sglang.srt.environ.envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get",
-                return_value=8,
-            ),
-            patch.object(
-                AscendOpsDispatcher, "_dispatch_mc2", return_value="out"
-            ) as mc2,
-        ):
+        with patch.object(
+            AscendOpsDispatcher, "_dispatch_mc2", return_value="out"
+        ) as mc2:
             out = d._dispatch_low_latency(hs, torch.zeros(4, 2), torch.zeros(4, 2))
         self.assertEqual(out, "out")
         mc2.assert_called_once()
         self.assertEqual(mc2.call_args.kwargs["padded_bs"], 8)
 
     def test_no_pad_uses_num_tokens(self):
-        d = self._dispatcher()
+        d = _dispatcher(capacity=0)
         hs = torch.zeros(3, 4)
-        with (
-            patch(
-                "sglang.srt.environ.envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get",
-                return_value=0,
-            ),
-            patch.object(
-                AscendOpsDispatcher, "_dispatch_mc2", return_value="out"
-            ) as mc2,
-        ):
+        with patch.object(
+            AscendOpsDispatcher, "_dispatch_mc2", return_value="out"
+        ) as mc2:
             d._dispatch_low_latency(hs, torch.zeros(3, 2), torch.zeros(3, 2))
         self.assertEqual(mc2.call_args.kwargs["padded_bs"], 3)
 

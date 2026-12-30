@@ -134,6 +134,34 @@ def _extend_yarn_cache(
     return torch.cat((cache, rows.to(cache.dtype)), dim=0), rows
 
 
+def _yarn_inv_freq(embedding, scaling_factor: float) -> torch.Tensor:
+    pos_freqs = embedding.base ** (
+        torch.arange(0, embedding.rotary_dim, 2, dtype=torch.float)
+        / embedding.rotary_dim
+    )
+    inv_freq_extrapolation = 1.0 / pos_freqs
+    inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
+
+    low, high = yarn_find_correction_range(
+        embedding.beta_fast,
+        embedding.beta_slow,
+        embedding.rotary_dim,
+        embedding.base,
+        embedding.max_position_embeddings,
+        embedding.truncate,
+    )
+    # Get n-d rotational scaling corrected for extrapolation
+    inv_freq_mask = (
+        1
+        - yarn_linear_ramp_mask(low, high, embedding.rotary_dim // 2, dtype=torch.float)
+    ) * embedding.extrapolation_factor
+    inv_freq = (
+        inv_freq_interpolation * (1 - inv_freq_mask)
+        + inv_freq_extrapolation * inv_freq_mask
+    )
+    return inv_freq
+
+
 class YaRNScalingRotaryEmbedding(RotaryEmbedding):
     """RotaryEmbedding extended with YaRN method.
 
@@ -181,30 +209,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         )
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
-        )
-        inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
-
-        low, high = yarn_find_correction_range(
-            self.beta_fast,
-            self.beta_slow,
-            self.rotary_dim,
-            self.base,
-            self.max_position_embeddings,
-            self.truncate,
-        )
-        # Get n-d rotational scaling corrected for extrapolation
-        inv_freq_mask = (
-            1
-            - yarn_linear_ramp_mask(low, high, self.rotary_dim // 2, dtype=torch.float)
-        ) * self.extrapolation_factor
-        inv_freq = (
-            inv_freq_interpolation * (1 - inv_freq_mask)
-            + inv_freq_extrapolation * inv_freq_mask
-        )
-        return inv_freq
+        return _yarn_inv_freq(self, scaling_factor)
 
     def _ensure_cos_sin_cache_length(self, needed_max_pos: int):
         self.cos_sin_cache, _ = _extend_yarn_cache(

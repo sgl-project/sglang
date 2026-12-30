@@ -70,6 +70,8 @@ The examples use `latest`. To use another image, replace the tag in the pull and
 - Runtime: A smaller image of the same stable release, with inference dependencies and fewer development utilities. Use `lmsysorg/sglang-runtime:latest`.
 - AWS EFA: The CUDA 13 images above include the AWS EFA userspace for EFA-enabled EC2 instances. See [AWS EFA](/docs/advanced_features/pd_disaggregation#aws-efa) for the settings that enable it.
 
+If your rolling tag has a CUDA suffix, switch to `lmsysorg/sglang-nightly:dev` for nightly builds or `latest` in the stable or runtime repository to keep receiving updates.
+
 For reproducible deployments, use a specific release or dated nightly tag from [Docker Hub](https://hub.docker.com/r/lmsysorg/sglang/tags).
 
 <a id="docker-image-repositories"></a>

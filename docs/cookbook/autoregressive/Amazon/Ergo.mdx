@@ -1,7 +1,6 @@
 ---
 title: Amazon Ergo
 description: "Deploy Amazon Ergo (1.1T / 55B active MoE, 1M context) with SGLang on NVIDIA GB300, Vera Rubin, B300, GB200, B200, and 2× DGX Station using MXFP4, MXFP8, BF16, and DSpark speculative decoding, and on AWS Trainium3 (trn3.48xlarge) with MXFP4 and prefill/decode disaggregation over EFA."
-tag: NEW
 modalities: [text]
 capabilities: [moe, reasoning, tool-calling]
 ---
@@ -67,6 +66,26 @@ import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/amazon/ergo.jsx";
 
 <Deployment config={config} agenticLink="agentic-long-context-deployment" />
+
+### NVIDIA ModelOpt NVFP4 checkpoint
+
+Serve [`nvidia/Amazon-FMR-Ergo-NVFP4`](https://huggingface.co/nvidia/Amazon-FMR-Ergo-NVFP4) on one node with four NVIDIA B300 GPUs. The routed experts use the FlashInfer TRT-LLM MoE backend with all-reduce expert parallelism.
+
+This short-request example uses the same 4,096-token context and concurrency of four as the model card's vLLM example. The context includes the prompt, reasoning, and answer. Use a larger context for long reasoning requests.
+
+```bash
+sglang serve \
+  --model-path nvidia/Amazon-FMR-Ergo-NVFP4 \
+  --tp-size 4 --ep-size 4 \
+  --moe-runner-backend flashinfer_trtllm \
+  --moe-a2a-backend none \
+  --dtype bfloat16 \
+  --context-length 4096 \
+  --max-running-requests 4 \
+  --mem-fraction-static 0.84 \
+  --disable-prefill-cuda-graph \
+  --host 127.0.0.1 --port 30000
+```
 
 ## Playground
 

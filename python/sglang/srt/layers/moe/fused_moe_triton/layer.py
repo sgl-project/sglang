@@ -126,6 +126,7 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
                 # when a quantization wrapper delegates to a layer-owned scheme.
                 runner_backend.is_flashinfer_trtllm()
                 or runner_backend.is_flashinfer_trtllm_routed()
+                or runner_backend.is_flashinfer_batch_invariant()
                 or isinstance(quant_method, Fp8MoEMethod)
                 and runner_backend.is_cutlass()
             )
@@ -509,6 +510,7 @@ class FusedMoE(torch.nn.Module):
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
+        self._mega_moe_sm90_mxfp4 = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
         # Read at construction: the model's MoE choices carry the draft's own value.
@@ -1500,6 +1502,10 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
+            )
         elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -1841,6 +1847,10 @@ class FusedMoE(torch.nn.Module):
                 layer=self,
                 param=param,
                 weight_name=weight_name,
+            )
+            method.maybe_restore_flashinfer_bi_w13_for_load(
+                layer=self,
+                param=param,
             )
 
         if (

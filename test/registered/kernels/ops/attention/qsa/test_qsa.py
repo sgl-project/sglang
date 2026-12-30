@@ -1818,6 +1818,17 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
         assert metadata.row_req_pool_indices.tolist() == exp_reqs, (mode, "req rows")
 
         r2t = backend.req_to_token.cpu()
+        if mode == 1:
+            # Grouped scoring reads the page table and the longest context from
+            # the last row of each group. This must also hold for the dummy tail.
+            pages = indexer.graph_compressed_page_table.reshape(
+                -1, extend_len, max_pages
+            )
+            lengths = indexer.graph_compressed_lengths.reshape(-1, extend_len)
+            assert torch.equal(pages, pages[:, -1:].expand_as(pages))
+            assert torch.all(lengths[:, :-1] <= lengths[:, 1:])
+            assert torch.count_nonzero(lengths[bs - num_padding :]) == 0
+
         for row, (length, req) in enumerate(zip(exp_lens, exp_reqs)):
             assert int(indexer.graph_compressed_lengths[row]) == length // ratio
             if length > 0 and length % ratio == 0:
