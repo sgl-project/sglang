@@ -4,7 +4,6 @@ use std::{path::Path, sync::Arc};
 
 use dynamo_tokenizers::traits::Tokenizer as _;
 use dynamo_tokenizers::{HuggingFaceTokenizer, Tokenizer, TokenizerOptions};
-use tokenizers::PostProcessor as _;
 
 use crate::ProcessorError as Error;
 use crate::model_files::resolve_tokenizer_file;
@@ -26,18 +25,24 @@ pub trait TextTokenizer: Send + Sync {
         prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
         continuation: &str,
     ) -> Result<Vec<i32>, Error> {
-        let mut ids = self.encode_segments(prompt, false)?;
-        if !continuation.is_empty() {
-            let suffix = self.encode(continuation, true)?;
-            let bos = self.bos_token_id();
-            ids.extend_from_slice(
-                bos.and_then(|bos| suffix.strip_prefix(&[bos]))
-                    .unwrap_or(&suffix),
-            );
-        }
+        self.encode_chat_with_special_tokens(prompt, continuation, false)
+    }
+
+    /// Like [`Self::encode_chat`], selecting whether the main prompt encodes with
+    /// tokenizer special tokens (`true` for legacy conversation templates).
+    fn encode_chat_with_special_tokens(
+        &self,
+        prompt: &[dynamo_tokenizers::EncodeSegment<'_>],
+        continuation: &str,
+        add_special_tokens: bool,
+    ) -> Result<Vec<i32>, Error> {
+        let mut ids = self.encode_segments(prompt, add_special_tokens)?;
+        append_continuation(self, &mut ids, continuation)?;
         Ok(ids)
     }
 
+    /// Encode pre-split segments into one token sequence; when `add_special_tokens`
+    /// is true, special tokens apply once to the whole sequence, not per segment.
     fn encode_segments(
         &self,
         segments: &[dynamo_tokenizers::EncodeSegment<'_>],
@@ -48,6 +53,64 @@ pub trait TextTokenizer: Send + Sync {
             .map(|segment| segment.text)
             .collect::<String>();
         self.encode(&text, add_special_tokens)
+    }
+}
+
+fn append_without_leading_bos(
+    tokenizer: &(impl TextTokenizer + ?Sized),
+    ids: &mut Vec<i32>,
+    suffix: &[i32],
+) {
+    ids.extend_from_slice(
+        tokenizer
+            .bos_token_id()
+            .and_then(|bos| suffix.strip_prefix(&[bos]))
+            .unwrap_or(suffix),
+    );
+}
+
+fn append_continuation(
+    tokenizer: &(impl TextTokenizer + ?Sized),
+    ids: &mut Vec<i32>,
+    continuation: &str,
+) -> Result<(), Error> {
+    if !continuation.is_empty() {
+        let suffix = tokenizer.encode(continuation, true)?;
+        append_without_leading_bos(tokenizer, ids, &suffix);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "render")]
+impl crate::PreparedChat {
+    pub fn encode(&self, tokenizer: &dyn TextTokenizer) -> Result<Vec<i32>, Error> {
+        if let Some(ids) = &self.ids {
+            return Ok(ids.iter().map(|&id| id as i32).collect());
+        }
+        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
+            vec![dynamo_tokenizers::EncodeSegment::new(
+                self.prompt.as_str(),
+                true,
+            )]
+        });
+        if self.chunking == crate::render::PromptChunking::KimiK3 {
+            let mut ids =
+                tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&segments), false)?;
+            if !self.continuation.is_empty() {
+                let prefix = [dynamo_tokenizers::EncodeSegment::control(
+                    &self.continuation,
+                )];
+                let suffix =
+                    tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&prefix), true)?;
+                append_without_leading_bos(tokenizer, &mut ids, &suffix);
+            }
+            return Ok(ids);
+        }
+        tokenizer.encode_chat_with_special_tokens(
+            &segments,
+            &self.continuation,
+            self.add_special_tokens,
+        )
     }
 }
 
@@ -111,9 +174,18 @@ fn load_resolved_tokenizer(file: &str, add_special_tokens: bool) -> Result<Token
     Ok(tokenizer)
 }
 
+/// GPT-2 / Hugging Face `ByteLevel::alphabet()` (256 Unicode scalar values).
+fn byte_level_alphabet() -> impl Iterator<Item = char> {
+    (b'!'..=b'~')
+        .chain(0xA1..=0xAC)
+        .chain(0xAE..=0xFF)
+        .map(char::from)
+        .chain((256u32..324).filter_map(char::from_u32))
+}
+
 /// Without an UNK id or complete byte coverage, fastokens can return
 /// different merges around characters the BPE vocabulary does not cover.
-fn bpe_covers_input(spec: &serde_json::Value) -> bool {
+pub(crate) fn bpe_covers_input(spec: &serde_json::Value) -> bool {
     let model = &spec["model"];
     if model["type"] != "BPE" || model["unk_token"].is_string() {
         return true;
@@ -139,9 +211,7 @@ fn bpe_covers_input(spec: &serde_json::Value) -> bool {
         // Qwen2.5/Qwen3 and MiniMax checkpoints spell "no affix" as "".
         && model["continuing_subword_prefix"].as_str().is_none_or(str::is_empty)
         && model["end_of_word_suffix"].as_str().is_none_or(str::is_empty)
-        && tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
-            .into_iter()
-            .all(|ch| vocab.get(ch.to_string()).is_some())
+        && byte_level_alphabet().all(|ch| vocab.get(ch.to_string()).is_some())
 }
 
 impl DynamoTokenizer {
@@ -197,36 +267,53 @@ impl DynamoTokenizer {
 
     fn load_fastokens(file: &Path) -> Result<Self, String> {
         let data = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-        let mut hf = tokenizers::Tokenizer::from_bytes(&data)
-            .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?;
-        if let Some(model_dir) = file.parent() {
-            dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut hf, model_dir);
-        }
-
-        // Use the same added tokens (including IDs and matching flags) as the
-        // HF decoder and fallback. Fastokens' file loader merges config entries
-        // using different rules, so construct it from the effective vocabulary.
         let mut spec: serde_json::Value =
             serde_json::from_slice(&data).map_err(|e| format!("parse {}: {e}", file.display()))?;
-        let mut added_tokens: Vec<_> = hf.get_added_tokens_decoder().into_iter().collect();
-        added_tokens.sort_unstable_by_key(|(id, _)| *id);
-        spec["added_tokens"] = added_tokens
-            .into_iter()
-            .map(|(id, token)| {
-                serde_json::json!({
-                    "id": id, "content": token.content, "special": token.special,
-                    "normalized": token.normalized, "single_word": token.single_word,
-                    "lstrip": token.lstrip, "rstrip": token.rstrip,
-                })
-            })
-            .collect::<Vec<_>>()
-            .into();
+        if let Some(model_dir) = file.parent() {
+            dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut spec, model_dir);
+        }
+
+        // Build the HF decoder/fallback and fastokens encoder from the same merged
+        // JSON spec so both backends share the exact added tokens and matching flags.
+        let plain_hf = HuggingFaceTokenizer::from_json(spec.clone())
+            .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?;
+        let adds_specials = plain_hf.num_special_tokens_added().unwrap_or(0) != 0;
+        let (without_specials, with_specials) = if adds_specials {
+            let special_hf = HuggingFaceTokenizer::from_json(spec.clone())
+                .map_err(|e| format!("tokenizer load failed ({}): {e}", file.display()))?
+                .with_options(TokenizerOptions {
+                    add_special_tokens: true,
+                });
+            (Arc::new(plain_hf).into(), Arc::new(special_hf).into())
+        } else {
+            let plain: Tokenizer = Arc::new(plain_hf).into();
+            (plain.clone(), plain)
+        };
+
+        // Sync each added token's ID with the effective ID assigned by HF 1.x
+        // (HF ignores declared IDs for out-of-vocab added tokens and assigns
+        // sequential IDs in order, whereas fastokens uses the JSON "id" field).
+        if let Some(added) = spec
+            .get_mut("added_tokens")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for entry in added.iter_mut() {
+                if let Some(content) = entry.get("content").and_then(serde_json::Value::as_str)
+                    && let Ok(Some(id)) = without_specials.token_to_id(content)
+                {
+                    entry["id"] = serde_json::Value::from(id);
+                }
+            }
+        }
+
         let fast = if !bpe_covers_input(&spec) {
             tracing::warn!(path = %file.display(), "fastokens needs an UNK token or full byte coverage for BPE; using Hugging Face");
             None
         } else {
             match fastokens::Tokenizer::from_json(spec) {
-                Ok(fast) => {
+                Ok(mut fast) => {
+                    fast.set_truncation(None);
+                    fast.set_padding(None);
                     tracing::info!(path = %file.display(), "loaded fastokens encoder");
                     Some(Box::new(fast))
                 }
@@ -235,23 +322,6 @@ impl DynamoTokenizer {
                     None
                 }
             }
-        };
-
-        let adds_specials = hf
-            .get_post_processor()
-            .is_some_and(|processor| processor.added_tokens(false) != 0);
-        let (without_specials, with_specials) = if adds_specials {
-            let plain = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf.clone())).into();
-            let special = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf).with_options(
-                TokenizerOptions {
-                    add_special_tokens: true,
-                },
-            ))
-            .into();
-            (plain, special)
-        } else {
-            let plain: Tokenizer = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf)).into();
-            (plain.clone(), plain)
         };
         Ok(Self {
             without_specials,
@@ -396,7 +466,8 @@ mod tests {
             "added_tokens": [{"id": 0, "content": "<s>", "single_word": false, "lstrip": false,
                 "rstrip": false, "normalized": false, "special": true}],
             "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": {"type": "TemplateProcessing", "single": single, "pair": [sequence],
+            "post_processor": {"type": "TemplateProcessing", "single": single,
+                "pair": [sequence, {"Sequence": {"id": "B", "type_id": 1}}],
                 "special_tokens": {"<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]}}},
             "model": {"type": "WordLevel", "unk_token": "[UNK]",
                 "vocab": {"<s>": 0, "[UNK]": 1, "Hi": 2, "It": 3}},
@@ -439,7 +510,8 @@ mod tests {
             serde_json::json!({"type": "TemplateProcessing",
                 "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}},
                     {"Sequence": {"id": "A", "type_id": 0}}],
-                "pair": [{"Sequence": {"id": "A", "type_id": 0}}],
+                "pair": [{"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}}],
                 "special_tokens": {"<s>": {"id": "<s>", "ids": [7], "tokens": ["<s>"]}}})
         } else {
             serde_json::Value::Null
@@ -580,9 +652,7 @@ mod tests {
         let file = dir.join("tokenizer.json");
         let mut spec: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
-            .into_iter()
-            .collect();
+        let mut alphabet: Vec<char> = byte_level_alphabet().collect();
         alphabet.sort_unstable();
         let vocab: serde_json::Map<String, serde_json::Value> = alphabet
             .iter()
@@ -769,5 +839,60 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Legacy chat encoding (`add_special_tokens = true`) through
+    /// `encode_chat_with_special_tokens` prepends `restored_bos` exactly once on
+    /// the prompt and still strips the leading BOS from any continuation suffix.
+    #[test]
+    fn encode_chat_with_special_tokens_prepends_restored_bos() {
+        let gemma = r#"{"bos_token": "<s>", "tokenizer_class": "GemmaTokenizer"}"#;
+        let prompt = [EncodeSegment::new("Hi", true)];
+        let segments = [
+            EncodeSegment::new("Hi", true),
+            EncodeSegment::new("It", true),
+        ];
+
+        for (name, adds_bos) in [("gemma-chat-no-pp", false), ("gemma-chat-with-pp", true)] {
+            let tokenizer = load_fixture(name, adds_bos, gemma);
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&prompt, "", true)
+                    .unwrap(),
+                vec![0, 2],
+                "{name} prompt with specials"
+            );
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&prompt, "", false)
+                    .unwrap(),
+                vec![2],
+                "{name} prompt without specials"
+            );
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&prompt, "It", true)
+                    .unwrap(),
+                vec![0, 2, 3],
+                "{name} prompt + continuation with specials"
+            );
+            assert_eq!(
+                tokenizer
+                    .encode_chat_with_special_tokens(&segments, "", true)
+                    .unwrap(),
+                vec![0, 2, 3],
+                "{name} multi-segment prompt gets one BOS"
+            );
+        }
+
+        let no_bos =
+            r#"{"bos_token": "<s>", "tokenizer_class": "GemmaTokenizer", "add_bos_token": false}"#;
+        let tokenizer = load_fixture("gemma-chat-explicit-false", false, no_bos);
+        assert_eq!(
+            tokenizer
+                .encode_chat_with_special_tokens(&prompt, "", true)
+                .unwrap(),
+            vec![2]
+        );
     }
 }

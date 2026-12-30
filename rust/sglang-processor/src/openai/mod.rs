@@ -8,16 +8,17 @@
 
 mod chat;
 mod completions;
-mod kimi_k3_tag;
 mod pieces;
 mod request;
+mod tag;
 mod wire;
 
 use serde::Deserialize;
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 
 pub use chat::{
-    ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias, lower_chat,
+    ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias,
+    lower_chat, lower_chat_value,
 };
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
@@ -94,6 +95,12 @@ impl Responder {
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
     pub completion_template: Option<String>,
+    /// Worker-side chat template override, when reported by `/server_info`.
+    pub chat_template: Option<String>,
+    /// Named checkpoint template selected by the worker.
+    pub hf_chat_template_name: Option<String>,
+    /// HTTP frontend as advertised by `/server_info` (`python` or `rust`).
+    pub frontend: Option<String>,
     /// `--context-length`; the model's own when unset.
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,

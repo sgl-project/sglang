@@ -50,6 +50,8 @@ def gdn_replayssm_exact_fold_kernel(
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
     HAS_TRACK: tl.constexpr,
+    decode_write_pos=None,
+    stride_write_pos: tl.constexpr = 0,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -62,7 +64,8 @@ def gdn_replayssm_exact_fold_kernel(
     rawv_cache = rawv_cache + i_layer * stride_rawv_layer
     rawk_cache = rawk_cache + i_layer * stride_rawk_layer
     g_cache = g_cache + i_layer * stride_g_layer
-    beta_cache = beta_cache + i_layer * stride_beta_layer
+    if beta_cache is not None:
+        beta_cache = beta_cache + i_layer * stride_beta_layer
 
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
     if state_idx <= NULL_BLOCK_ID:
@@ -96,7 +99,7 @@ def gdn_replayssm_exact_fold_kernel(
     b_h = tl.load(p_h0, mask=mask_h, other=0.0).to(tl.float32)
 
     for t in range(0, n_commit):
-        phys = t.to(tl.int64)
+        phys = tl.cast(t, tl.int64)
         b_k = tl.load(
             rawk_cache
             + state_idx * stride_rawk_slot
@@ -116,15 +119,17 @@ def gdn_replayssm_exact_fold_kernel(
         b_g = tl.load(
             g_cache + state_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys
         ).to(tl.float32)
-        b_beta = tl.load(
-            beta_cache + state_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN + phys
-        ).to(tl.float32)
-
-        if USE_QK_L2NORM_IN_KERNEL:
-            b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
+        # Decode already stored the normalized key and corrected delta.
+        if beta_cache is not None:
+            b_beta = tl.load(
+                beta_cache + state_idx * stride_beta_slot + i_hv * MAX_CACHE_LEN + phys
+            ).to(tl.float32)
+            if USE_QK_L2NORM_IN_KERNEL:
+                b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
         b_h *= tl.exp(b_g)
-        b_v -= tl.sum(b_h * b_k[:, None], 0)
-        b_v *= b_beta
+        if beta_cache is not None:
+            b_v -= tl.sum(b_h * b_k[:, None], 0)
+            b_v *= b_beta
         b_h += b_k[:, None] * b_v[None, :]
 
         if HAS_TRACK:
@@ -140,6 +145,10 @@ def gdn_replayssm_exact_fold_kernel(
                 )
 
     tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+    if decode_write_pos is not None:
+        # Every tile reads the immutable per-row snapshot in accept_lens.
+        if (i_hvl == 0) & (i_v == 0):
+            tl.store(decode_write_pos + state_idx * stride_write_pos, 0)
 
 
 def commit_gdn_replayssm_fold_all_layers(
@@ -147,7 +156,7 @@ def commit_gdn_replayssm_fold_all_layers(
     rawv_cache: torch.Tensor,  # [num_layers, num_slots, HV, RL, V]
     rawk_cache: torch.Tensor,  # [num_layers, num_slots, H,  RL, K]
     g_cache: torch.Tensor,  # [num_layers, num_slots, HV, RL] fp32
-    beta_cache: torch.Tensor,  # [num_layers, num_slots, HV, RL] fp32
+    beta_cache: torch.Tensor | None,  # None for precomputed decode deltas
     ssm_state_indices: torch.Tensor,  # [B] int   (shared across layers)
     accept_lens: torch.Tensor,  # [B] int, incl. the bonus token
     max_cache_len: int,
@@ -156,9 +165,11 @@ def commit_gdn_replayssm_fold_all_layers(
     mamba_steps_to_track: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = True,
     null_block_id: int = -1,
+    decode_write_pos: torch.Tensor | None = None,
 ) -> None:
     """Fold every layer's accepted window in one launch (layer packed into
-    grid axis 2); bit-identical to a per-layer loop."""
+    grid axis 2); bit-identical to a per-layer loop. With no beta cache,
+    rawv_cache and rawk_cache hold decode deltas and normalized keys."""
     num_layers, num_slots, HV = checkpoint_state.shape[:3]
     K = rawk_cache.shape[-1]
     V = rawv_cache.shape[-1]
@@ -192,12 +203,12 @@ def commit_gdn_replayssm_fold_all_layers(
         rawv_cache.stride(1),
         rawk_cache.stride(1),
         g_cache.stride(1),
-        beta_cache.stride(1),
+        beta_cache.stride(1) if beta_cache is not None else 0,
         checkpoint_state.stride(0),
         rawv_cache.stride(0),
         rawk_cache.stride(0),
         g_cache.stride(0),
-        beta_cache.stride(0),
+        beta_cache.stride(0) if beta_cache is not None else 0,
         ssm_state_indices.stride(0),
         accept_lens.stride(0),
         stride_track,
@@ -212,6 +223,10 @@ def commit_gdn_replayssm_fold_all_layers(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
+        decode_write_pos=decode_write_pos,
+        stride_write_pos=decode_write_pos.stride(0)
+        if decode_write_pos is not None
+        else 0,
         num_warps=1,
         num_stages=3,
     )

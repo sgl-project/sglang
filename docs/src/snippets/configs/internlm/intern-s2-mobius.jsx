@@ -41,7 +41,7 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
 `python3 -m sglang.benchmark.server_traffic \\
@@ -88,8 +88,8 @@ sgl-eval run gpqa \\
   ],
 
   dockerImages: {
-    h200: "lmsysorg/sglang:dev",
-    b200: "lmsysorg/sglang:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {

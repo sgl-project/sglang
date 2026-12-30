@@ -8,11 +8,8 @@ import torch
 
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components import request_receiver
-from sglang.srt.managers.scheduler_components.pp_chunk_budget import (
-    PPChunkBudget,
-    PPChunkRelay,
-)
+from sglang.srt.managers.scheduler_components import request_frame, request_receiver
+from sglang.srt.managers.scheduler_components.pp_chunk_budget import PPChunkBudget
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -105,6 +102,8 @@ class TestPPChunkBudget(CustomTestCase):
         stage = SchedulerPPMixin()
         stage.pp_group = SimpleNamespace(is_first_rank=True, cpu_group=None)
         stage._pp_pd_early_send_enabled = lambda: True
+        stage._pp_pd_local_result_enabled = lambda: True
+        stage.request_receiver = SimpleNamespace(pp_adaptive_chunking=False)
         stage.device_module = torch.cuda
         stage.page_size, stage.truncation_align_size = 128, 256
         stage.chunked_prefill_size = stage.max_prefill_tokens = 8192
@@ -115,33 +114,47 @@ class TestPPChunkBudget(CustomTestCase):
         flag = scheduler_pp_mixin.envs.SGLANG_ENABLE_PP_ADAPTIVE_CHUNKING
 
         def gather(votes, vote, group):
-            votes[:] = [vote, False]
+            votes[:] = [vote, (False, True, vote[2] if agree else None)]
 
         with (
             patch.object(scheduler_pp_mixin, "get_parallel", return_value=parallel),
             patch.object(torch.distributed, "all_gather_object", side_effect=gather),
         ):
+            agree = False
             with flag.override(False):
-                self.assertFalse(stage._pp_init_prefill_options())
+                self.assertEqual(stage._pp_init_prefill_options(), (False, True))
                 self.assertIsNone(stage._pp_chunk_limit)
+                self.assertFalse(stage.request_receiver.pp_adaptive_chunking)
             with flag.override(True), self.assertRaisesRegex(ValueError, "agree"):
                 stage._pp_init_prefill_options()
+            agree = True
+            with flag.override(True):
+                self.assertEqual(stage._pp_init_prefill_options(), (False, True))
+                self.assertEqual(stage._pp_chunk_limit, 8192)
+                self.assertTrue(stage.request_receiver.pp_adaptive_chunking)
+                self.assertIsInstance(stage._pp_chunk_model, PPChunkBudget)
+            with flag.override(False):
+                stage._pp_init_prefill_options()
+                self.assertFalse(stage.request_receiver.pp_adaptive_chunking)
+                self.assertIsNone(stage._pp_chunk_model)
 
     def test_relay_with_no_new_requests_expires_after_one_pass(self):
+        """A full-budget frame replaces a reduced budget even with no payload."""
         receiver = request_receiver.SchedulerRequestReceiver(
             recv_from_tokenizer=None,
             recv_skipper=None,
             input_blocker=None,
-            mm_receiver=None,
-            model_config=None,
             max_recv_per_poll=-1,
-            request_retirer=None,
             get_last_batch=lambda: None,
             rust_server_mode=False,
+            use_multimodal_ipc=False,
         )
         parallel = SimpleNamespace(
-            pp_rank=1,
+            pp_rank=0,
+            pp_size=2,
             tp_size=1,
+            num_dp_ranks=1,
+            attn_dp_enabled=False,
             attn_tp_rank=0,
             attn_cp_rank=0,
             attn_dp_rank=0,
@@ -150,58 +163,60 @@ class TestPPChunkBudget(CustomTestCase):
             world_group=Mock(),
         )
         stage = SchedulerPPMixin()
+        stage.request_receiver = receiver
         stage._pp_verdict_send_work = []
-        stage._pp_send_pyobj_to_next_stage = Mock(return_value=[])
-        stage.chunked_prefill_size = 8192
+
+        def receive(tensor, src, group):
+            tensor.copy_(sent.pop(0).payload)
+            return Mock()
+
         with (
             patch.object(request_receiver, "get_parallel", return_value=parallel),
-            patch.object(request_receiver, "point_to_point_pyobj") as recv,
+            patch.object(request_frame, "isend_outside_profiler"),
+            patch.object(torch.distributed, "irecv", side_effect=receive),
         ):
-            for limit in (2048, 8192, None):
+            for limit, reqs in ((2048, []), (8192, []), (4096, ["req"]), (None, [])):
+                parallel.pp_rank = 0
+                receiver.last_header = request_frame.RequestHeader(clock_ns=123456)
                 stage._pp_chunk_limit = limit
-                stage._pp_send_reqs_to_next_stage([])
-                data = stage._pp_send_pyobj_to_next_stage.call_args.args[0]
-                self.assertEqual(data, PPChunkRelay([], 2048) if limit == 2048 else [])
-                recv.return_value = data
-                self.assertEqual(receiver._pull_raw_reqs(), [])
-                self.assertEqual(
-                    receiver.pp_chunk_inbox.take(), 2048 if limit == 2048 else None
-                )
+                stage._pp_chunk_model = self.model if limit is not None else None
+                sent = stage._pp_send_reqs_to_next_stage(reqs)
+                parallel.pp_rank = 1
+                receiver.pp_adaptive_chunking = limit is not None
+                self.assertEqual(receiver.recv_requests(), reqs)
+                self.assertEqual(receiver.last_header.clock_ns, 123456)
+                self.assertEqual(receiver.last_header.pp_chunk_limit, limit)
+                self.assertFalse(sent)
 
-    def _scheduler(self):
+    def test_first_chunk_and_continuation_share_the_pp_budget(self):
+        """Only a continuation outside adaptive PP uses the local predictor."""
         scheduler = MagicMock(
             chunked_prefill_size=8192,
-            _pp_chunk_limit=2048,
+            max_prefill_tokens=16384,
             max_prefill_bs=1,
+            page_size=256,
+            is_mixed_chunk=False,
         )
-        scheduler.chunked_req.pp_linker_verdict_pending = False
-        scheduler.grammar_manager.has_waiting_grammars.return_value = False
-        scheduler.get_num_allocatable_reqs.return_value = 1
-        return scheduler
-
-    def test_first_chunk_limit_is_opt_in(self):
-        scheduler = self._scheduler()
-        scheduler.chunked_req = None
-        scheduler.waiting_queue.__len__.return_value = 1
-        scheduler.min_free_slots_delayer = None
-        adder = scheduler.get_prefill_adder_class.return_value
-        adder.side_effect = StopIteration
+        scheduler.token_to_kv_pool_allocator.pools_share_memory = False
+        scheduler.tree_cache.window_sub_pools.return_value = ()
+        scheduler.tree_cache.supports_mamba.return_value = False
+        scheduler.dynamic_chunk_sizer.predict.return_value = 6400
         with get_context().override_server_args():
-            for limit, expected in ((2048, 2048), (None, 8192)):
+            for owner, limit, expected in (
+                (None, 2048, 2048),
+                (_owner(1024), 2048, 2048),
+                (None, None, 8192),
+                (_owner(1024), None, 6400),
+            ):
+                scheduler.chunked_req = owner
                 scheduler._pp_chunk_limit = limit
-                with self.assertRaises(StopIteration):
-                    Scheduler._get_new_batch_prefill_raw(scheduler, None, MagicMock())
-                self.assertEqual(adder.call_args.args[6], expected)
-
-    def test_continuation_uses_same_budget_before_planning(self):
-        scheduler = self._scheduler()
-        adder = scheduler.get_prefill_adder_class.return_value
-        adder.side_effect = StopIteration
-        with get_context().override_server_args():
-            with self.assertRaises(StopIteration):
-                Scheduler._get_new_batch_prefill_raw(scheduler, None, MagicMock())
-        self.assertEqual(adder.call_args.args[6], 2048)
-        scheduler.dynamic_chunk_sizer.predict.assert_not_called()
+                adder = Scheduler._create_prefill_adder(
+                    scheduler,
+                    running_batch=SimpleNamespace(reqs=[]),
+                    prefill_delayer_single_pass=None,
+                )
+                self.assertEqual(adder.rem_chunk_tokens, expected)
+        scheduler.dynamic_chunk_sizer.predict.assert_called_once_with(1024)
 
 
 if __name__ == "__main__":

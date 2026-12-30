@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict, deque
-from dataclasses import dataclass
 from statistics import median
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -14,24 +13,6 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
         DynamicChunkSizer,
     )
-
-
-class PPChunkRelay(NamedTuple):
-    """One scheduling pass, including passes with no new requests."""
-
-    requests: list
-    limit: int
-
-
-@dataclass
-class PPChunkInbox:
-    """Mutable per-receiver state. A plain request list means full budget."""
-
-    limit: int | None = None
-
-    def take(self) -> int | None:
-        limit, self.limit = self.limit, None
-        return limit
 
 
 class PPChunkBudget:

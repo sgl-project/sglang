@@ -561,7 +561,7 @@ def fuse_scale_shift_kernel(
             return out
         return fuse_scale_shift_kernel_native(
             x, scale, shift, scale_constant, block_l, block_c
-        )
+        ).to(x.dtype)
 
     B, L, C = x.shape
     output = torch.empty_like(x)

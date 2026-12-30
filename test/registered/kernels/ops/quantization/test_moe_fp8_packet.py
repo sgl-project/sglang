@@ -8,7 +8,7 @@ from sglang.kernels.ops.quantization.moe_fp8_packet import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.moe_fp8_packet import pack_reference, row_bytes
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def _inputs(rows, hidden, topk, column_major):
