@@ -66,7 +66,7 @@ This section provides a progressive guide from quick deployment to performance t
 ## 4. Model Invocation
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 \
   --host 0.0.0.0 \
   --port 5000 \
@@ -407,7 +407,7 @@ Lightning paints the void.
 - Model Deployment Command:
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 \
   --trust-remote-code \
   --tp 4 \
@@ -485,7 +485,7 @@ Max ITL (ms):                            7181.72
 
 **Launch Model**
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 \
   --trust-remote-code \
   --tp 4 \

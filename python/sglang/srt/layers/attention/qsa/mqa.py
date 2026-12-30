@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.jit.utils import parallel_compile
 from sglang.srt.utils.device import (
     is_cuda,
     is_gfx95_supported,
@@ -614,6 +615,7 @@ def tilelang_qsa_mqa_prefill(
 # Key-split levels for the relative prefill kernel; few levels bound the
 # TileLang specializations.
 _PREFILL_KEY_SPLIT_LEVELS = (1, 2, 4, 8, 16, 32, 64)
+_PREFILL_BLOCK_N = 64
 
 
 def _prefill_key_splits(row_blocks: int, width: int, block_n: int, device) -> int:
@@ -624,6 +626,40 @@ def _prefill_key_splits(row_blocks: int, width: int, block_n: int, device) -> in
         if level >= wanted or level >= max_useful:
             return level
     return _PREFILL_KEY_SPLIT_LEVELS[-1]
+
+
+def _prefill_relative_kernel(
+    heads: int, head_dim: int, key_splits: int, scoring_dtype: torch.dtype
+):
+    return _tilelang_qsa_mqa_prefill_relative_kernel(
+        heads=heads,
+        head_dim=head_dim,
+        block_n=_PREFILL_BLOCK_N,
+        block_q=max(1, 128 // heads),
+        key_splits=key_splits,
+        num_stages=_PREFILL_NUM_STAGES,
+        dtype=_TILELANG_DTYPES[scoring_dtype],
+    )
+
+
+def precompile_qsa_mqa_prefill_relative(
+    heads: int, head_dim: int, scoring_dtype: torch.dtype, device: torch.device
+) -> None:
+    """Build every key-split level, since a batch picks one by its rows and prefix.
+    TileLang links a kernel at its first launch, so launch each on empty windows."""
+    if not HAS_TILELANG:
+        return
+    rows = max(1, 128 // heads)
+    keys = torch.zeros((rows * heads, head_dim), dtype=scoring_dtype, device=device)
+    logits = torch.empty((rows, 1), dtype=torch.float32, device=device)
+    bounds = torch.zeros(rows, dtype=torch.int32, device=device)
+
+    def build(key_splits: int) -> None:
+        kernel = _prefill_relative_kernel(heads, head_dim, key_splits, scoring_dtype)
+        with torch.cuda.device(keys.device):
+            kernel(keys, keys, logits, bounds, bounds)
+
+    parallel_compile(functools.partial(build, k) for k in _PREFILL_KEY_SPLIT_LEVELS)
 
 
 def torch_qsa_mqa_prefill_relative(
@@ -676,7 +712,6 @@ def tilelang_qsa_mqa_prefill_relative(
         )[:, :width]
     heads, head_dim = q.shape[1:]
     block_q = max(1, 128 // heads)
-    block_n = 64
     padding = (-rows) % block_q
     padded_rows = rows + padding
     logits = torch.empty(
@@ -691,16 +726,11 @@ def tilelang_qsa_mqa_prefill_relative(
         starts = torch.cat([starts, starts[-1:].expand(padding)])
         ends = torch.cat([ends, ends[-1:].expand(padding)])
 
-    _tilelang_qsa_mqa_prefill_relative_kernel(
-        heads=heads,
-        head_dim=head_dim,
-        block_n=block_n,
-        block_q=block_q,
-        key_splits=_prefill_key_splits(
-            padded_rows // block_q, width, block_n, q.device
-        ),
-        num_stages=_PREFILL_NUM_STAGES,
-        dtype=_TILELANG_DTYPES[scoring_dtype],
+    _prefill_relative_kernel(
+        heads,
+        head_dim,
+        _prefill_key_splits(padded_rows // block_q, width, _PREFILL_BLOCK_N, q.device),
+        scoring_dtype,
     )(
         q_padded.reshape(-1, head_dim),
         k[:, 0].to(scoring_dtype).contiguous(),
@@ -925,6 +955,7 @@ def qsa_mqa_decode(
 
 __all__ = [
     "HAS_TILELANG",
+    "precompile_qsa_mqa_prefill_relative",
     "qsa_mqa_decode",
     "qsa_mqa_prefill",
     "qsa_mqa_prefill_relative",
