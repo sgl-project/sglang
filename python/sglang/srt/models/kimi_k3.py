@@ -135,6 +135,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
     sharded_weight_loader,
+    streams_checkpoint_weights,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
     AttnForwardMethod,
@@ -4228,6 +4229,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             create_chunked_prefix_cache_kv_indices_fn=create_chunked_prefix_cache_kv_indices_fn,
         )
 
+    @streams_checkpoint_weights()
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -5130,6 +5132,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         )
         return hidden_states
 
+    @streams_checkpoint_weights()
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         mapper = getattr(self, "hf_to_sglang_mapper", None)
         if mapper is not None:

@@ -1938,6 +1938,8 @@ _COOPERATIVE_LOAD_AUTO_RULES: Tuple[_CooperativeLoadAutoRule, ...] = (
                 "DeepseekV4ForCausalLMNextN",
                 "GlmMoeDsaForCausalLM",
                 "GlmMoeDsaForCausalLMNextN",
+                "KimiK3ForConditionalGeneration",
+                "KimiK31ForConditionalGeneration",
             }
         ),
         targets=frozenset({"cuda"}),
