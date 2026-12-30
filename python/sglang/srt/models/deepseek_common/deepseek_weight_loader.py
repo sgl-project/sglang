@@ -83,6 +83,12 @@ from sglang.srt.utils.aiter import use_aiter_gfx95
 
 _use_aiter_gfx95 = use_aiter_gfx95()
 _is_gfx942_supported = is_gfx942_supported()
+if _is_hip:
+    from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
+        QuarkW4A4MXFP4,
+        _dequant_linear_to_bf16,
+        _dequant_mxfp4_to_bf16,
+    )
 if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 
@@ -845,6 +851,20 @@ class DeepseekV2WeightLoaderMixin:
                     "tensors WNA16 MLA checkpoints: the absorbed w_kc/w_vc "
                     "weights are built from kv_b_proj before its kernel repack "
                     "and cannot be rebuilt afterwards."
+                )
+            elif (
+                _is_hip
+                and _dequant_linear_to_bf16
+                and isinstance(
+                    getattr(self_attn.kv_b_proj, "scheme", None), QuarkW4A4MXFP4
+                )
+                and self_attn.kv_b_proj.weight.dtype == torch.uint8
+            ):
+                # Without FP4 kernels the absorbed w_kc/w_vc run as BF16. This is
+                # called before process_weights_after_loading, so the weight is
+                # still packed, two values per byte: unpack it before the split.
+                w = _dequant_mxfp4_to_bf16(
+                    self_attn.kv_b_proj.weight, self_attn.kv_b_proj.weight_scale
                 )
             else:
                 w = self_attn.kv_b_proj.weight

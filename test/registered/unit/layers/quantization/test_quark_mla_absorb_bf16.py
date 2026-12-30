@@ -18,6 +18,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.quark import utils as quark_utils
+from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4
 from sglang.srt.models.deepseek_common import deepseek_weight_loader as loader
 from sglang.test.test_utils import CustomTestCase
 
@@ -163,6 +164,54 @@ class TestQuarkMlaAbsorbBf16Flag(CustomTestCase):
         self.assertEqual(bf16_attn.w_scale, 1.0)
         self.assertEqual(mxfp4_attn.w_kc.dtype, torch.uint8)
         self.assertIsNotNone(mxfp4_attn.w_scale_k)
+
+
+class TestPackedKvBProjWithoutFp4Hardware(CustomTestCase):
+    def test_packed_kv_b_proj_is_unpacked_before_the_split(self):
+        """GPUs without FP4 kernels absorb in BF16, from a still packed kv_b_proj.
+
+        post_load_weights runs before the linear is dequantized. Splitting the
+        packed bytes gave w_kc and w_vc half the KV rank.
+        """
+        codes = torch.randint(0, 16, (_ROWS, _RANK))
+        scales = torch.randint(120, 130, (_ROWS, _RANK // 32), dtype=torch.uint8)
+        attn = _attn((codes[:, 0::2] | codes[:, 1::2] << 4).to(torch.uint8))
+        attn.kv_b_proj.weight_scale = scales
+        attn.kv_b_proj.scheme = quark_w4a4_mxfp4.QuarkW4A4MXFP4(
+            weight_quant_spec={"qscheme": "per_group"},
+            input_quant_spec={"qscheme": "per_group", "is_dynamic": True},
+        )
+        model = SimpleNamespace(
+            config=SimpleNamespace(
+                architectures=["DeepseekV3ForCausalLM"], num_hidden_layers=1
+            ),
+            model=SimpleNamespace(
+                start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
+            ),
+            quant_config=SimpleNamespace(get_name=lambda: "quark"),
+        )
+        with (
+            patch.object(loader, "_is_hip", True),
+            patch.object(loader, "_use_aiter_gfx95", False),
+            patch.object(loader, "_dequant_linear_to_bf16", True, create=True),
+            patch.object(
+                loader,
+                "_dequant_mxfp4_to_bf16",
+                quark_w4a4_mxfp4._dequant_mxfp4_to_bf16,
+                create=True,
+            ),
+            patch.object(
+                loader, "QuarkW4A4MXFP4", quark_w4a4_mxfp4.QuarkW4A4MXFP4, create=True
+            ),
+        ):
+            loader.DeepseekV2WeightLoaderMixin.post_load_weights(model)
+
+        values = torch.tensor(quark_w4a4_mxfp4._MXFP4_VALUES)[codes]
+        values *= torch.exp2(scales.float() - 127).repeat_interleave(32, dim=1)
+        ref_kc, ref_vc = _split(values.to(torch.bfloat16))
+        self.assertTrue(torch.equal(attn.w_kc, ref_kc))
+        self.assertTrue(torch.equal(attn.w_vc, ref_vc.transpose(1, 2)))
+        self.assertEqual(attn.w_scale, 1.0)
 
 
 if __name__ == "__main__":
