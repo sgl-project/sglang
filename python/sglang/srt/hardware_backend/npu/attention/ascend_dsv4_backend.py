@@ -4061,7 +4061,7 @@ class DeepseekV4AscendAttnBackend(
             )
 
     def glue_draft_metadata(self) -> str:
-        """Accept draft metadata glue-graph capture for A5 V4.1 static DSpark."""
+        """Accept draft metadata glue-graph capture for arch35 V4.1 static DSpark."""
         for bad, why in (
             (not envs.SGLANG_NPU_DSV41_DRAFT_META_GLUE.get(), "disabled by env"),
             (not is_npu_arch35(), "not arch35"),
@@ -4360,7 +4360,7 @@ class DeepseekV4AscendAttnBackend(
             sparse_indices=metadata.ori_sparse_indices,
             sparse_lengths=metadata.ori_topk_length,
             swa_loc=metadata.swa_loc,
-            page_table=self.graph_metadata["swa_page_table"],
+            page_table=metadata.swa_page_table,
             window=int(self._dsv4_sliding_window_size),
             draft_width=int(draft_width),
             ring=int(self._draft_swa_ring_size),

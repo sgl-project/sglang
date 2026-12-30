@@ -1567,15 +1567,15 @@ class Envs:
     # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
     # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
     SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
-    # DeepSeek-V4.1 DSpark draft metadata glue graph on Ascend A5: capture
+    # DeepSeek-V4.1 DSpark draft metadata glue graph on NPU arch35: capture
     # SWA-ring draft metadata prep into a per-bucket NPUGraph (set to 0 to opt
     # out without disabling the main decode graph).
     SGLANG_NPU_DSV41_DRAFT_META_GLUE = EnvBool(True)
     # DeepSeek-V4.1 DSpark draft metadata glue: build SWA-ring replay metadata
     # in one graph-capturable Triton launch instead of the PyTorch op chain.
-    # Requires bounded SWA ring mode (--enable-encoder-swa-bounded-replay; not
-    # supported on PD decode workers). When unset or skipped, the draft
-    # metadata glue graph still captures the unfused PyTorch op chain.
+    # Requires SGLANG_NPU_DSV41_DRAFT_META_GLUE=1 and bounded SWA ring mode
+    # (--enable-encoder-swa-bounded-replay; not supported on PD decode workers).
+    # When unset or skipped, the glue graph captures the unfused PyTorch chain.
     SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED = EnvBool(False)
 
     # ===================================================================
