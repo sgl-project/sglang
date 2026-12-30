@@ -291,11 +291,8 @@ impl UnifiedLRUList {
         node_ids
     }
 
-    // ==== Test-only conveniences ====
-
     /// The members, MRU to LRU.
-    #[cfg(test)]
-    pub fn iter(&self) -> impl Iterator<Item = NodeIdx_> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = NodeIdx_> + '_ {
         let mut cell = self.cell_(HEAD).next;
         std::iter::from_fn(move || {
             if cell == TAIL {
@@ -306,6 +303,8 @@ impl UnifiedLRUList {
             Some(node)
         })
     }
+
+    // ==== Test-only conveniences ====
 
     /// Panics if the links, membership flags, or member counter are inconsistent.
     /// Reads cells raw: it inspects possibly-inconsistent state that the gated
@@ -407,6 +406,24 @@ impl UnifiedLRUList {
 /// Eviction-priority key, ordered lexicographically; lower evicts first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct PriorityKey(pub i64, pub i64);
+
+/// A state_cost priority; `total_cmp` gives it the total order a heap needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostPriority(pub f64);
+
+impl Eq for CostPriority {}
+
+impl PartialOrd for CostPriority {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CostPriority {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
 
 /// Ranks nodes for eviction; lower priority evicts first.
 pub trait EvictionStrategy<K: ChildKeyType> {
@@ -557,9 +574,11 @@ pub fn get_eviction_strategy<K: ChildKeyType>(
             tail_budget: tlru_tail_budget,
             float_config: tlru_float_config,
         }),
+        // state_cost ranks Mamba states in the component; Full KV stays in recency order.
+        "state_cost" => Box::new(LruStrategy),
         other => panic!(
             "Unknown eviction policy: {other}. Supported policies: \
-             'lru', 'lfu', 'fifo', 'mru', 'filo', 'priority', 'slru', 'tlru', 'joint_lru'."
+             'lru', 'lfu', 'fifo', 'mru', 'filo', 'priority', 'slru', 'tlru', 'joint_lru', 'state_cost'."
         ),
     }
 }

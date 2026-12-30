@@ -32,12 +32,18 @@
 
 #include <sgl_kernel/distributed/communicator.cuh>
 
+#ifdef USE_ROCM
+#include "push_inbox.cuh"
+#include "two_shot_push_unrolled.cuh"
+#endif
+
 #include <tvm/ffi/extra/stl.h>
 #include <tvm/ffi/object.h>
 
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 
 // Kept out of sgl_kernel/utils.cuh: every JIT build's cache key covers that
 // header's contents, so an edit there rebuilds every CUDA kernel.
@@ -443,7 +449,12 @@ struct AllReduceKernel {
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
+    // 2shot_push over gfx1250 partition pairs; the caller checked that ranks 2g, 2g + 1 share an accelerator
+    const auto pairs = algo == "2shot_push_pairs";
+    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push" || pairs)
+        << algo;
+    CHECK_HOST(!pairs || kWorldSize == 4 || kWorldSize == 6 || kWorldSize == 8 || kWorldSize == 12 || kWorldSize == 16)
+        << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
     const auto num_elems_int64 = in.numel();
@@ -455,10 +466,10 @@ struct AllReduceKernel {
     const auto stream = LaunchKernel::resolve_device(in.device());
     const auto use_graph = graph_params_opt.has_value();
 
-    if (algo == "1shot_push" || algo == "2shot_push") {
+    if (algo == "1shot_push" || algo == "2shot_push" || pairs) {
       CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
-      const auto two_shot = algo == "2shot_push";
+      const auto two_shot = algo == "2shot_push" || pairs;
       const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       Tensor out = ffi::empty_like(in);
       const auto params = PushParams{
@@ -475,10 +486,26 @@ struct AllReduceKernel {
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
       // 1shot_push (TP4/6 -4..-8%, TP8 up to -22%); 2shot_push does not gain
       if (!two_shot && num_vecs >= 8192) block_size = 1024u;
-      // MI450 (TP8, 64-block grid): from 512 KB the rule picks 512-1024 threads for
-      // 2shot_push; with ranks arriving skewed 256 is up to 40% faster up to 4 MB.
-      // Larger sizes keep the rule.
-      if (two_shot && is_gfx1250() && nbytes <= int64_t{4} << 20) block_size = 256u;
+      if (pairs) block_size = kWorldSize <= 8 ? 256u : 512u;
+      if constexpr (kWorldSize <= 16) {
+        // the unrolled kernel gives every peer a warp; smaller grids take the per-vector kernel
+        const bool enough_warps = push.default_blocks * (kTwoShotPushThreads / device::kWarpThreads) >= kWorldSize - 1;
+        const auto unrolled_min =
+            pairs ? kTwoShotPushPairsUnrolledMinBytes<kWorldSize> : kTwoShotPushUnrolledMinBytes<kWorldSize>;
+        if (two_shot && is_gfx1250() && enough_warps && nbytes >= unrolled_min) {
+          // single node: one block per CU for the large two-shot push: fewer blocks leave a late rank exposed, and
+          // more than one co-resident block per CU is not guaranteed (the Lamport polls would hang)
+          const auto num_blocks = kWorldSize <= 8
+                                      ? std::max(push.default_blocks, runtime::get_sm_count(in.device().device_id))
+                                      : push.default_blocks;
+          const auto unrolled = pairs && nbytes >= kTwoShotPushPairsGatherMinBytes<kWorldSize>
+                                    ? all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams, true>
+                                    : all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams, false>;
+          LaunchKernel(num_blocks, kTwoShotPushThreads, stream)  //
+              .enable_pdl(kUsePDL)(unrolled, params);
+          return out;
+        }
+      }
 #endif
       if (two_shot) {
         // at least `kWorldSize - 1` warps in all, 1 for each peer
@@ -564,6 +591,141 @@ struct AllReduceKernel {
     }
     return out;
   }
+
+#ifdef USE_ROCM
+  /// All-gather along dim 0 into `out` over the gather inbox (push_inbox.cuh):
+  /// `inbox` holds every rank's gather inbox, `slot` the packs of a slot.
+  static void run_all_gather_inbox(
+      const Tensor in,
+      const Tensor out,
+      const Tensor rounds,
+      const tvm::ffi::Array<int64_t> inbox,
+      int64_t slot,
+      int64_t rank) {
+    using namespace host;
+    if constexpr (kWorldSize > 8) {
+      CHECK_HOST(false) << "the gather inbox takes at most 8 ranks, got " << kWorldSize;
+    } else {
+      CHECK_HOST(in.IsContiguous() && out.IsContiguous() && in.device().device_type == kDLGPU);
+      CHECK_HOST(static_cast<int64_t>(inbox.size()) == kWorldSize) << inbox.size();
+      const auto nbytes = in.numel() * static_cast<int64_t>(sizeof(T));
+      CHECK_HOST(out.numel() * static_cast<int64_t>(sizeof(T)) == nbytes * kWorldSize);
+      CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
+      CHECK_HOST(reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
+      const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
+      CHECK_HOST(num_vecs <= slot && slot % kInboxWave == 0) << num_vecs << " packs exceed a gather slot of " << slot;
+      CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
+      if (num_vecs == 0) return;
+      uint8_t* w[kInboxPtrs<kWorldSize>] = {};
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
+      }
+      const auto stream = LaunchKernel::resolve_device(in.device());
+      const uint32_t threads = gather_block_size(num_vecs);
+      const uint32_t blocks = div_ceil(num_vecs, threads);
+      const auto r = static_cast<uint32_t>(rank);
+      const auto s = static_cast<uint32_t>(slot);
+      const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
+      const auto launch = [&]<uint32_t kBlock, std::size_t... I>(std::index_sequence<I...>) {
+        const auto kernel = num_vecs <= kGatherBatchMaskPacks
+                                ? all_gather_inbox_kernel<kWorldSize, kBlock, true, inbox_ptr_t<I>...>
+                                : all_gather_inbox_kernel<kWorldSize, kBlock, false, inbox_ptr_t<I>...>;
+        LaunchKernel(blocks, kBlock, stream)(
+            kernel, in.data_ptr(), out.data_ptr(), num_vecs, rounds_ptr, s, r, w[I]...);
+      };
+      constexpr auto ptrs = std::make_index_sequence<kInboxPtrs<kWorldSize>>{};
+      switch (threads) {
+        case 64:
+          launch.template operator()<64>(ptrs);
+          break;
+        case 256:
+          launch.template operator()<256>(ptrs);
+          break;
+        case 512:
+          launch.template operator()<512>(ptrs);
+          break;
+        default:
+          CHECK_HOST(false) << "no gather kernel for " << threads << " threads";
+      }
+    }
+  }
+
+  /// gfx1250 one-shot / two-shot over the inbox (push_inbox.cuh). `inbox` holds
+  /// every rank's inbox address, `slot` the packs a sender's slot holds.
+  static Tensor run_inbox(
+      const Tensor in,
+      const Tensor rounds,
+      const tvm::ffi::Array<int64_t> inbox,
+      int64_t slot,
+      int64_t rank,
+      bool two_shot) {
+    using namespace host;
+    if constexpr (kWorldSize > 16) {
+      CHECK_HOST(false) << "the inbox all-reduce takes at most 16 ranks, got " << kWorldSize;
+      return in;
+    } else {
+      CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
+      CHECK_HOST(static_cast<int64_t>(inbox.size()) == kWorldSize) << inbox.size();
+      const auto nbytes = in.numel() * static_cast<int64_t>(sizeof(T));
+      CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
+      const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
+      const uint32_t part = two_shot ? div_ceil(num_vecs, kWorldSize) : num_vecs;
+      CHECK_HOST(part <= slot && slot % kInboxWave == 0) << part << " packs exceed an inbox slot of " << slot;
+      CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
+      Tensor out = ffi::empty_like(in);
+      if (num_vecs == 0) return out;
+      uint8_t* w[kInboxPtrs<kWorldSize>] = {};
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
+      }
+      const auto stream = LaunchKernel::resolve_device(in.device());
+      const uint32_t threads = inbox_block_size(part);
+      const uint32_t blocks = div_ceil(part, threads);
+      const auto r = static_cast<uint32_t>(rank);
+      const auto s = static_cast<uint32_t>(slot);
+      const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
+      const auto launch = [&]<uint32_t kBlock, std::size_t... I>(std::index_sequence<I...>) {
+        if (two_shot) {
+          LaunchKernel(blocks, kBlock, stream)(
+              all_reduce_2shot_inbox_kernel<T, kWorldSize, kBlock, inbox_ptr_t<I>...>,
+              in.data_ptr(),
+              out.data_ptr(),
+              num_vecs,
+              part,
+              rounds_ptr,
+              s,
+              r,
+              w[I]...);
+        } else {
+          LaunchKernel(blocks, kBlock, stream)(
+              all_reduce_1shot_inbox_kernel<T, kWorldSize, kBlock, inbox_ptr_t<I>...>,
+              in.data_ptr(),
+              out.data_ptr(),
+              num_vecs,
+              rounds_ptr,
+              s,
+              r,
+              w[I]...);
+        }
+      };
+      constexpr auto ptrs = std::make_index_sequence<kInboxPtrs<kWorldSize>>{};
+      switch (threads) {
+        case 64:
+          launch.template operator()<64>(ptrs);
+          break;
+        case 256:
+          launch.template operator()<256>(ptrs);
+          break;
+        case 512:
+          launch.template operator()<512>(ptrs);
+          break;
+        default:
+          CHECK_HOST(false) << "no inbox kernel for " << threads << " threads";
+      }
+      return out;
+    }
+  }
+#endif
 };
 
 }  // namespace sglang

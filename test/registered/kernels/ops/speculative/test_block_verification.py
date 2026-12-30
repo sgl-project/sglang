@@ -8,14 +8,17 @@ import torch
 
 from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
+    speculative_sampling_classic_kernel,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     accept_draft_tokens,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=65, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
 
@@ -137,6 +140,91 @@ def test_matches_reference(steps, vocab, block):
     assert (upper > lower).all()
     assert (final_coins >= lower - 1e-6).all()
     assert (final_coins <= upper + 1e-6).all()
+
+
+def _classic_block_verify(*args, target, draft):
+    """The single-program kernel, launched with the launcher's block-verification
+    configuration."""
+    candidates, indices, coins = args[3:6]
+    batch, slots, vocab = target.shape
+    block_reduce = min(1 << (vocab - 1).bit_length(), 32768)
+    speculative_sampling_classic_kernel[(batch,)](
+        *args,
+        target,
+        draft,
+        *candidates.stride(),
+        *indices.stride(),
+        *coins.stride(),
+        *target.stride(),
+        *draft.stride(),
+        NUM_SLOTS=slots,
+        VOCAB_SIZE=vocab,
+        BLOCK_V=4096,
+        BLOCK_VERIFICATION=True,
+        BLOCK_REDUCE=block_reduce,
+        num_warps=8 if block_reduce > 4096 else 4,
+    )
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="needs CUDA")
+@pytest.mark.parametrize("batch", [1, 4, 8, 32, 64])
+@pytest.mark.parametrize("vocab", [163840, 152064, 128256, 32000, 50257])
+@pytest.mark.parametrize("slots", [2, 3, 5, 8, 9])
+def test_vocab_split_matches_classic_bitwise(slots, vocab, batch):
+    """The vocabulary-tiled block accept must reproduce the single-program kernel bit
+    for bit on the same draws: it adds the same tiles in the same order."""
+    g = torch.Generator(device=DEVICE).manual_seed(slots * 1_000_003 + vocab + batch)
+    target = torch.rand((batch, slots, vocab), device=DEVICE, generator=g)
+    target /= target.sum(-1, keepdim=True)
+    draft = torch.rand((batch, slots - 1, vocab), device=DEVICE, generator=g)
+    draft /= draft.sum(-1, keepdim=True)
+    candidates = torch.randint(0, vocab, (batch, slots), device=DEVICE, generator=g)
+    coins = torch.rand((batch, slots), device=DEVICE, generator=g)
+    final_coins = torch.rand((batch,), device=DEVICE, generator=g)
+    # Rows cycle through random draws, q = 0 at the last draft, p = q, p = q with a
+    # rejected first draft (zero residual), all-accept coins and none-accept coins.
+    kind = torch.arange(batch, device=DEVICE) % 6
+    rows = torch.nonzero(kind == 1).squeeze(1)
+    draft[rows, -1, candidates[rows, -1]] = 0.0
+    draft[(kind == 2) | (kind == 3)] = target[(kind == 2) | (kind == 3), :-1]
+    coins[(kind == 3) | (kind == 5)] = 1.0
+    coins[kind == 4] = 0.0
+    indices = torch.arange(batch * slots, device=DEVICE).flip(0).view(batch, slots)
+
+    def run(split):
+        outputs = (
+            torch.full((batch * slots,), -1, dtype=torch.int32, device=DEVICE),
+            torch.full((batch, slots), -1, dtype=torch.int32, device=DEVICE),
+            torch.full((batch,), -1, dtype=torch.int32, device=DEVICE),
+        )
+        args = (*outputs, candidates, indices)
+        if split:
+            chain_speculative_sampling_triton(
+                *args,
+                None,
+                None,
+                coins,
+                final_coins,
+                target,
+                draft,
+                1.0,
+                1.0,
+                True,
+                block_verification=True,
+            )
+        else:
+            _classic_block_verify(*args, coins, final_coins, target=target, draft=draft)
+        return outputs
+
+    classic, split = run(split=False), run(split=True)
+    for name, a, b in zip(
+        ("predicts", "accept_index", "accept_token_num"), classic, split
+    ):
+        assert torch.equal(a, b), f"{name} differs between the classic and split paths"
+    predicts, _, lengths = split
+    assert (lengths[kind == 4] == slots - 1).all()
+    assert (lengths[(kind == 3) | (kind == 5)] == 0).all()
+    assert (predicts[indices[kind == 3, 0]] == vocab - 1).all()
 
 
 def test_accepts_longer_prefix_after_rejection():
@@ -363,10 +451,7 @@ def test_dflash_family_accept_uses_block_verification(any_greedy):
                 greedy_draft=False,
             ),
             sampling_info=SimpleNamespace(
-                is_all_greedy=False,
-                is_any_greedy=any_greedy,
-                need_top_k_sampling=False,
-                need_top_p_sampling=False,
+                facts=SamplingFacts(any_greedy=any_greedy),
                 temperatures=torch.ones(batch, 1, device=DEVICE),
             ),
             draft_input=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
@@ -419,10 +504,7 @@ def test_ragged_cutoff_preserves_distribution(block):
             greedy_draft=False,
         ),
         sampling_info=SimpleNamespace(
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
+            facts=SamplingFacts(),
             temperatures=torch.ones(batch, 1, device=DEVICE),
         ),
         draft_input=SimpleNamespace(max_top_k=1, uniform_top_k_value=None),
@@ -451,6 +533,99 @@ def test_ragged_cutoff_preserves_distribution(block):
             expected *= target_transition[before, token].item()
             before = token
         assert abs(observed.item() - expected) < 0.004, (sequence, observed, expected)
+
+
+@pytest.mark.skipif(
+    DEVICE != "cuda" or torch.version.hip is not None, reason="CUDA only"
+)
+@pytest.mark.parametrize("filtered,max_top_k", [(False, None), (True, None), (True, 4)])
+@pytest.mark.parametrize("greedy_draft", [False, True])
+def test_dspark_seeded_verification(filtered, max_top_k, greedy_draft, monkeypatch):
+    """Preserve seeded target draws without priming a tiny shared reduction."""
+    from sglang.srt.layers import sampler
+
+    multinomial_with_seed = sampler.multinomial_with_seed
+    batch, width, vocab = 8, 4, 8192 if max_top_k is not None else 128
+    rows = torch.arange(batch, device=DEVICE)
+    seeds = rows + 731
+    prefix = (rows * 17 + 3).int()
+    temperatures = torch.ones(batch, 1, device=DEVICE)
+    weights = torch.zeros(batch, vocab, device=DEVICE)
+    weights[:, :4] = torch.tensor([8, 5, 2, 1], device=DEVICE)
+    logits = weights.log().repeat_interleave(width, dim=0)
+
+    # Token IDs are already sorted by descending probability. The nucleus
+    # keeps the first three tokens, whose joint mass is 15/16.
+    probs = weights / 16
+    if filtered:
+        probs[:, 3] = 0
+    draws = torch.cat(
+        [multinomial_with_seed(probs.log(), seeds, prefix + i) for i in range(width)],
+        dim=1,
+    )
+    # One row in the truncated batch is greedy. The other rows must
+    # retain their own seeded draws even next to that row.
+    greedy_mask = rows == (3 if filtered else -1)
+    draws[greedy_mask] = 0
+    matched = rows % width
+    candidates = torch.full((batch, width), 77, device=DEVICE)
+    match = torch.arange(width - 1, device=DEVICE) < matched[:, None]
+    candidates[:, 1:] = torch.where(match, draws[:, :-1], 77)
+    draft = candidates[:, 1:].contiguous()
+    scores = None
+    if not greedy_draft:
+        scores = torch.full((batch, width - 1, vocab), -torch.inf, device=DEVICE)
+        scores.scatter_(-1, draft.unsqueeze(-1), 0.0)
+    block = DraftBlockResult(
+        draft_tokens=draft,
+        corrected_logits=scores,
+        greedy_mask=greedy_mask,
+        temperatures=temperatures.view(-1),
+        greedy_draft=greedy_draft,
+    )
+    info = SimpleNamespace(
+        facts=SamplingFacts(
+            seeded=True,
+            any_greedy=filtered,
+            need_top_k=filtered,
+            need_top_p=filtered,
+            max_top_k=max_top_k,
+        ),
+        sampling_seeds=seeds,
+        temperatures=temperatures,
+        top_ks=torch.full_like(rows, 4 if filtered else vocab, dtype=torch.int32),
+        top_ps=torch.full((batch,), 0.9 if filtered else 1.0, device=DEVICE),
+        min_ps=torch.zeros(batch, device=DEVICE),
+    )
+    info.top_ks[greedy_mask] = 1
+    cap = torch.where(rows < width, width, 2).int()
+    expected = torch.minimum(matched, cap - 1)
+    draw_widths = set()
+
+    def record_draw(logprobs, seed, positions):
+        draw_widths.add(logprobs.shape[-1])
+        return multinomial_with_seed(logprobs, seed, positions)
+
+    monkeypatch.setattr(sampler, "multinomial_with_seed", record_draw)
+    for _ in range(2):
+        torch.rand(batch * width, device=DEVICE)
+        lengths, bonus_tokens, trim = accept_draft_tokens(
+            candidates=candidates,
+            target_logits=logits,
+            draft_block=block,
+            sampling_info=info,
+            draft_input=SimpleNamespace(
+                max_top_k=4 if filtered else None, uniform_top_k_value=None
+            ),
+            gamma=width - 1,
+            verify_num_draft_tokens=width,
+            cutoff_layout=SimpleNamespace(verify_lens=cap),
+            prefix_lens=prefix,
+        )
+        assert torch.equal(lengths, expected)
+        assert torch.equal(bonus_tokens, draws[rows, expected])
+        assert torch.equal(trim, matched - expected)
+    assert draw_widths == {4096 if max_top_k is not None else vocab}
 
 
 if __name__ == "__main__":

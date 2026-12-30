@@ -364,14 +364,23 @@ class PageUsage:
 
     # -- recording --
 
-    def record_forward(self, event, ids, *, writes_unknown: bool) -> None:
+    def record_forward(
+        self, event, ids, *, writes_unknown: bool, copy: bool = True
+    ) -> None:
+        """Without ``copy`` the caller hands over its own copy of ``ids``."""
         self.register_forward(event)
         self.prune()
         if writes_unknown:
             self.uses.append(PageUse(FORWARD, event, writes=True))
         elif ids is not None and ids.numel() > 0:
             self.uses.append(
-                PageUse(FORWARD, event, writes=True, ids=_owned(ids), widened=True)
+                PageUse(
+                    FORWARD,
+                    event,
+                    writes=True,
+                    ids=_owned(ids) if copy else ids,
+                    widened=True,
+                )
             )
 
     def record_transfer(
@@ -645,11 +654,6 @@ class PageUsage:
             for consumer in consumers:
                 out.add(CLEARANCE[consumer][Hazard.FIXED], None)
         return out
-
-    def take_fences_meeting(self, lo: int, hi: int) -> List:
-        """The signals a copy into bytes ``[lo, hi)`` waits (`take_clearance`
-        for a schedule-stream copy)."""
-        return list(self.take_clearance(lo, hi, (Consumer.SCHEDULE_COPY,)).waits())
 
     def _orders(self, use: PageUse, consumers: Sequence[Consumer]) -> bool:
         """Whether fence ``use`` holds an unretired forward or an unreleased

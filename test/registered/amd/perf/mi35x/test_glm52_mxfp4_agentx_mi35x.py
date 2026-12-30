@@ -12,7 +12,7 @@ like-for-like comparison.
 amd/GLM-5.2-MXFP4 (~190 GB) must already be in the node's HF cache: a cold
 download through hf_xet does not finish within the server start timeout.
 
-Registry: nightly-perf-8-gpu-mi35x-glm52-mxfp4-agentx suite
+Registry: nightly-perf-test-8-gpu-amd-mi35x-glm52-mxfp4-agentx suite
 """
 
 import unittest
@@ -20,10 +20,18 @@ import unittest
 from sglang.test.agentx_common import POINT, run_point
 from sglang.test.ci.ci_register import register_amd_ci
 
+# The DRAM KV-offload pool of the TP4 HiCache points. Since InferenceX #5435 (in
+# the harness's pin) the AgentX client refuses a dram point that does not declare
+# it, and this row's recipe declares it only from InferenceX #5128 on, as 766GB for
+# the same server args. Drop it once the curve's InferenceX commit is past #5128.
+KV_OFFLOAD_DRAM_SIZE = "766GB"
+
 # Register for AMD CI - one AgentX point: model load, then InferenceX's one-hour
 # measurement window (this row has no warmup grace).
 register_amd_ci(
-    est_time=9000, suite="nightly-perf-8-gpu-mi35x-glm52-mxfp4-agentx", nightly=True
+    est_time=9000,
+    suite="nightly-perf-test-8-gpu-amd-mi35x-glm52-mxfp4-agentx",
+    nightly=True,
 )
 
 
@@ -36,6 +44,7 @@ class TestGLM52MXFP4AgentXMI35x(unittest.TestCase):
             self,
             config_key="glm5.2-fp4-mi355x-sglang-agentic-mtp",
             title="GLM-5.2 MXFP4 MTP",
+            kv_offload_dram_size=KV_OFFLOAD_DRAM_SIZE,
         )
 
 

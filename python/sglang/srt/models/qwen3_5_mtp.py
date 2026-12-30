@@ -23,15 +23,19 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -39,16 +43,14 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER, Qwen3_5ForCausalLM
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
-    get_model,
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import get_bool_env_var, is_hip, is_npu
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
-_is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_is_npu = is_npu()
 
 
 def _mtp_quant_config(quant_config):
@@ -92,10 +94,40 @@ def _mtp_quant_config(quant_config):
         ]
         if mtp_excludes and any("mlp.experts" in layer for layer in mtp_excludes):
             return None
+    # ModelSlim (NPU) ships the MTP module of an otherwise-quantized checkpoint
+    # in bf16: every `mtp.*` entry in quant_model_description.json is "FLOAT".
+    # Drop the quant config so the whole draft model -- not just the layers that
+    # individually fall back -- takes the unquantized path, including the bf16
+    # MoE dispatch overrides in Qwen3_5ForCausalLMMTP.forward().
+    if quant_config and quant_config.get_name() == "modelslim":
+        quant_description = getattr(quant_config, "quant_description", {})
+        mtp_schemes = [
+            value
+            for key, value in quant_description.items()
+            if isinstance(key, str) and key.startswith("mtp.")
+        ]
+        if mtp_schemes and all(scheme == "FLOAT" for scheme in mtp_schemes):
+            logger.info_once(
+                "ModelSlim checkpoint stores the MTP module unquantized; "
+                "loading the draft model in bf16."
+            )
+            return None
     return quant_config
 
 
+_EMBEDDING_WEIGHT_NAMES = (
+    "model.embed_tokens.weight",
+    "model.language_model.embed_tokens.weight",
+)
+
+
 class Qwen3_5ForCausalLMMTP(nn.Module):
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        if name in _EMBEDDING_WEIGHT_NAMES:
+            return False
+        return "rotary_emb.inv_freq" in name or "mtp" not in name
+
     # The loader reads this off the model class and hands it to the quant
     # config, which needs it to expand fused module names (qkv_proj ->
     # q/k/v_proj) before matching them against an exclude list. Without it an
@@ -106,12 +138,30 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
     def own_quant_config(hf_config, quant_config):
         return _mtp_quant_config(quant_config)
 
+    shared_experts_appended_by_layer = True
+
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return Qwen3_5ForCausalLM.shared_experts_fusion_disable_reason(
             getattr(hf_config, "text_config", hf_config),
             _mtp_quant_config(quant_config),
         )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return Qwen3_5ForCausalLM.num_fusable_shared_experts(
+            getattr(hf_config, "text_config", hf_config)
+        )
+
+    @staticmethod
+    def _is_mrope_enabled(hf_config) -> bool:
+        if getattr(hf_config, "language_model_only", False):
+            return False
+        text_cfg = getattr(hf_config, "text_config", hf_config)
+        rope_cfg = getattr(text_cfg, "rope_parameters", None) or getattr(
+            text_cfg, "rope_scaling", None
+        )
+        return "mrope_section" in (rope_cfg or {})
 
     def __init__(
         self,
@@ -122,6 +172,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         nn.Module.__init__(self)
         quant_config = self.own_quant_config(config, quant_config)
 
+        self.is_mrope_enabled = self._is_mrope_enabled(config)
         self.is_multimodal = hasattr(config, "text_config")
         if self.is_multimodal:
             config = config.text_config
@@ -132,8 +183,9 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
+        # A fused shared expert is loaded into routed slot `num_experts`.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
 
-        self.fc = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
         RMSNorm_cls = GemmaRMSNorm
         self.pre_fc_norm_embedding = RMSNorm_cls(
             config.hidden_size, config.rms_norm_eps
@@ -147,6 +199,13 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             quant_config,
             prefix=add_prefix("mtp", prefix),
             is_nextn=True,
+        )
+        self.fc = ReplicatedLinear(
+            2 * config.hidden_size,
+            config.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("mtp.fc", prefix),
         )
 
         if get_parallel().pp_group.is_last_rank:
@@ -192,6 +251,90 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
         self.lm_head = target_lm_head
 
+    def supports_npu_last_token_prefill(self, *, kv_cache_dtype: torch.dtype) -> bool:
+        from sglang.srt.runtime_context import get_memory
+
+        return (
+            _is_npu
+            and self.quant_config is None
+            and self.config.model_type == "qwen3_5_text"
+            and len(self.model.layers) == 1
+            and kv_cache_dtype in (torch.float16, torch.bfloat16)
+            and not get_memory().enable_unified_memory
+            and get_parallel().tp_size == 1
+            and get_parallel().pp_size == 1
+            and not get_parallel().attn_dp_enabled
+            and not get_parallel().enable_prefill_cp
+            and not get_parallel().dcp_enabled
+        )
+
+    def _npu_last_token_prefill(
+        self, input_ids, positions, forward_batch, hidden_states
+    ):
+        from sglang.srt.model_executor.forward_context import (
+            forward_context,
+            get_attn_backend,
+            get_forward_context,
+            get_token_to_kv_pool,
+        )
+        from sglang.srt.runtime_context import get_forward
+
+        layer = self.model.layers[0]
+        normalized = layer.input_layernorm(hidden_states)
+        qkv = layer._prepare_qkv_gate(positions, normalized, forward_batch)
+        _, k, v, _ = qkv
+        pool = get_token_to_kv_pool()
+        pool.set_kv_buffer(
+            layer.attn,
+            forward_batch.out_cache_loc,
+            k.reshape(-1, layer.num_kv_heads, layer.head_dim),
+            v.reshape(-1, layer.num_kv_heads, layer.head_dim),
+            layer.attn.k_scale,
+            layer.attn.v_scale,
+        )
+
+        # Projection shapes stay identical to the full prefill. In particular,
+        # do not change BF16 FC/QKV GEMMs from L rows to L-1 plus one row.
+        last = (
+            forward_batch.extend_start_loc + forward_batch.extend_seq_lens - 1
+        ).long()
+        fb = copy.copy(forward_batch)
+        bs = forward_batch.batch_size
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        # KV already includes the last position: no speculative draft offset.
+        fb.forward_mode = ForwardMode.DECODE
+        fb.spec_info = None
+        fb.input_ids = input_ids[last]
+        fb.positions = positions.index_select(-1, last)
+        fb.out_cache_loc = forward_batch.out_cache_loc[last]
+        # RoPE is already applied. Decode uses the original KV lengths and
+        # only needs the CPU query lengths for Ascend's FIA metadata.
+        fb.mrope_positions = None
+        fb.extend_num_tokens = bs
+        fb.extend_seq_lens = None
+        fb.extend_seq_lens_cpu = [1] * bs
+        fb.extend_prefix_lens = None
+        fb.extend_prefix_lens_cpu = None
+        fb.extend_start_loc = None
+        fb.global_num_token_non_padded_cpu = bs
+        if fb.global_num_token_non_padded is not None:
+            fb.global_num_token_non_padded = torch.full_like(
+                fb.global_num_token_non_padded, bs
+            )
+        if fb.num_token_non_padded is not None:
+            fb.num_token_non_padded = torch.full_like(fb.num_token_non_padded, bs)
+        fb._qwen_mtp_qkv = tuple(
+            value[last] if value is not None else None for value in qkv
+        )
+        get_attn_backend().init_forward_metadata(fb)
+        with (
+            get_forward().scoped(forward_batch=fb),
+            forward_context(get_forward_context(), forward_batch=fb),
+        ):
+            result = self.model(fb.input_ids, fb.positions, fb, hidden_states[last])
+            return self.logits_processor(fb.input_ids, result, self.lm_head, fb)
+
     @torch.no_grad()
     def forward(
         self,
@@ -205,7 +348,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         if (
             is_npu()
             and self.quant_config is None
-            and get_model().quantization is not None
+            and target_model_quantization() is not None
         ):
             # ascend mtp unquant
             exit_stack.enter_context(envs.SGLANG_DEEPEP_BF16_DISPATCH.override(True))
@@ -249,7 +392,19 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
 
             hidden_states = torch.cat([input_embeds, hidden_states], dim=-1)
 
-            hidden_states = self.fc(hidden_states)
+            if forward_batch.forward_mode.is_idle():
+                hidden_states = hidden_states.new_zeros(
+                    (hidden_states.shape[0], self.config.hidden_size)
+                )
+            else:
+                hidden_states, _ = self.fc(hidden_states)
+
+            if self.is_mrope_enabled and forward_batch.mrope_positions is not None:
+                positions = forward_batch.mrope_positions
+            if forward_batch._qwen_mtp_last_token_only:
+                return self._npu_last_token_prefill(
+                    input_ids, positions, forward_batch, hidden_states
+                )
 
             with get_global_expert_distribution_recorder().disable_this_region():
                 hidden_states = self.model(
@@ -269,25 +424,12 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
 
         # Params for MoE experts (non-fused/fused)
         num_experts = getattr(self.config, "num_experts", None)
         # A fused shared expert lives in routed slot `num_experts`.
-        num_fused_shared_experts = 0
-        if _use_aiter:
-            for module in self.modules():
-                fused = getattr(module, "num_fused_shared_experts", 0)
-                if fused:
-                    num_fused_shared_experts = fused
-                    break
+        num_fused_shared_experts = self.num_fused_shared_experts
         if num_experts is not None:
             expert_params_mapping = FusedMoE.make_expert_params_mapping(
                 ckpt_gate_proj_name="gate_proj",
@@ -325,20 +467,13 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # Let EP MoE layer handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         params_dict = dict(self.named_parameters())
@@ -348,10 +483,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             # The last-stage MTP draft cannot share the target embedding on PP0.
             # Load the checkpoint embedding into its retained local copy instead
             # of leaving the torch.empty() allocation uninitialized.
-            if name in (
-                "model.embed_tokens.weight",
-                "model.language_model.embed_tokens.weight",
-            ):
+            if name in _EMBEDDING_WEIGHT_NAMES:
                 param_name = "model.embed_tokens.weight"
                 if param_name in params_dict:
                     param = params_dict[param_name]
@@ -362,11 +494,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                     loaded_params.add(param_name)
                 continue
 
-            if "rotary_emb.inv_freq" in name:
-                continue
-
-            # Only process MTP branch weights
-            if "mtp" not in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
 
             if name.startswith("mtp."):
@@ -383,11 +511,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                 if name is None:
                     continue
 
-            if (
-                _use_aiter
-                and num_fused_shared_experts > 0
-                and "mlp.shared_expert." in name
-            ):
+            if num_fused_shared_experts > 0 and "mlp.shared_expert." in name:
                 # Map mlp.shared_expert.xx_proj to mlp.experts.{num_experts}.xx_proj
                 name = name.replace(
                     "mlp.shared_expert.",
@@ -452,14 +576,12 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                                 params_dict,
                                 loaded_w1,
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_w3,
                                 "w3",
-                                num_experts,
                             )
                         else:
                             # down_proj fused: distribute entire weight
@@ -468,7 +590,6 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                     else:
                         # Non-fused expert, load by expert_id/shard

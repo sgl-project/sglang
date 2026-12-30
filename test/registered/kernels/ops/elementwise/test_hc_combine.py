@@ -3,9 +3,10 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.hc_combine import hc_combine
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 HC_COUNT = 4
 HIDDEN_SIZE = 2560
@@ -136,23 +137,24 @@ def test_hc_combine_3d_input():
     torch.testing.assert_close(out, expected, **_TOLERANCES[dtype])
 
 
-def test_hc_combine_bad_hidden_size():
-    dtype = torch.bfloat16
-    block_output, residual, normed_residual, inject_weight = _make_inputs(
-        4,
-        dtype,
-        hc=4,
-        hs=1000,  # 4 * 1000 = 4000, not a multiple of 2048
-    )
-    with pytest.raises(RuntimeError, match="2048"):
-        hc_combine(
-            block_output,
-            residual,
-            normed_residual,
-            inject_weight,
-            4,
-            1000,
-        )
+@pytest.mark.parametrize("num_tokens", [1, 9, 32, 33])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_hc_combine_hidden_2048(dtype, num_tokens):
+    inputs = _make_inputs(num_tokens, dtype, hs=2048)
+    expected = _reference_hc_combine(
+        *inputs, HC_COUNT, 2048, compute_dtype=torch.float64
+    ).to(dtype)
+    result = hc_combine(*inputs, HC_COUNT, 2048)
+    torch.testing.assert_close(result, expected, **_TOLERANCES[dtype])
+
+    out = torch.full_like(inputs[1], float("nan"))
+    actual = hc_combine(*inputs, HC_COUNT, 2048, out=out)
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(actual, result, rtol=0, atol=0)
+
+    # Every gate needs the entire normalized row before any branch overwrites it.
+    aliased = hc_combine(*inputs, HC_COUNT, 2048, out=inputs[2])
+    torch.testing.assert_close(aliased, result, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

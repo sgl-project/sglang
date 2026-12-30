@@ -3,10 +3,12 @@
 
 mod forward;
 mod openai;
+mod pd_metadata;
 mod preparation;
 mod reorg;
 
 pub(super) use preparation::enforce_minimax_m31_thinking;
+pub use preparation::Preprocessor;
 
 use crate::buckets_reorg::BucketResolver;
 use crate::config::{SessionAffinityMode, DEFAULT_MIN_LOAD_CHOICES};
@@ -17,24 +19,28 @@ use crate::policies::selection::{
     select_decode_peer, select_prefill_worker, DecodeSelectionInputs, PrefillSelectionInputs,
 };
 use crate::policies::{Policy, PrefixLookupResult};
-use crate::proxy::grpc::{EngineRpc, GrpcResponse, TypedRpc};
+use crate::proxy::grpc::{GrpcResponse, RoutingView};
 use crate::server::app_context::{AppContext, ChatRouting};
 use crate::server::error::ApiError;
-use crate::server::metrics::{PolicySelectionFailureReason, RequestLogContext};
+use crate::server::metrics::{MediaCounts, PolicySelectionFailureReason, RequestLogContext};
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
-use crate::workers::Worker;
+use crate::workers::{ModalitySupport, Worker};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
 use bytes::Bytes;
 use forward::{forward_request, forward_request_grpc, RequestDurationGuard, SelectedWorkers};
 use preparation::{
-    forwarded_prompt_ids, parse_embedding_request, parse_routing_fields, PreparedRequest,
-    CHAT_PATH, CLASSIFY_PATH, COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH,
+    parse_embedding_request, parse_routing_fields, PreparedRequest, CHAT_PATH, CLASSIFY_PATH,
+    COMPLETIONS_PATH, EMBEDDINGS_PATH, GENERATE_PATH, RERANK_PATH,
 };
+use sglang_api_types::api::v1::{token_ids_or_list, GenerateRequest, TokenIds, TokenIdsOrList};
+use sglang_processor::openai::OpenAiSettings;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
+
+pub(super) const MESSAGES_STREAM_HEADER: &str = "x-sgl-messages-stream";
 
 const X_SGL_TTFT_SLO_MS: HeaderName = HeaderName::from_static("x-sgl-ttft-slo-ms");
 const X_SGL_TPS_SLO: HeaderName = HeaderName::from_static("x-sgl-tps-slo");
@@ -128,9 +134,10 @@ pub enum Endpoint {
 /// Validate, select workers, and forward a chat-completions request.
 pub async fn chat_completions(
     State(ctx): State<Arc<AppContext>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
+    headers.remove(MESSAGES_STREAM_HEADER);
     serve_http(ctx, Endpoint::Chat, headers, body).await
 }
 
@@ -180,73 +187,107 @@ pub async fn rerank(
     serve_http(ctx, Endpoint::Rerank, headers, body).await
 }
 
-async fn serve_http(
+pub(super) async fn serve_http(
     ctx: Arc<AppContext>,
     endpoint: Endpoint,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
-    let (request, routing) = prepare(&ctx, endpoint, &headers, body, false).await?;
+    let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    reject_unsupported_media(&ctx, &request.model, &request.media)?;
+    request.prefetch_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
 }
 
-/// A gRPC call whose request is `endpoint`'s HTTP body, sent to the engine as `rpc`.
-/// The log context is `None` when the call failed before dispatch.
-pub async fn route_grpc<R: EngineRpc>(
+/// Reject media the served model cannot read, instead of letting the request
+/// fail deep inside the engine's multimodal processor. A modality is
+/// unsupported only when every media-reading worker of the model reports its
+/// `has_*_understanding` as `false` on `/model_info` (sglang#62720); a worker
+/// with no verdict (an older engine, or an unanswered introspection) keeps
+/// the router forwarding. Only video gates today; see `unsupported_modality`.
+fn reject_unsupported_media(
     ctx: &AppContext,
-    endpoint: Endpoint,
-    rpc: R,
-    headers: HeaderMap,
-    body: Bytes,
-) -> (
-    Result<GrpcResponse<R::Reply>, ApiError>,
-    Option<RequestLogContext>,
-) {
-    let start = Instant::now();
-    match prepare(ctx, endpoint, &headers, body, true).await {
-        Ok((mut request, routing)) => {
-            forward_request_grpc(rpc, ctx, &mut request, &routing, headers, start).await
-        }
-        Err(error) => (Err(error), None),
+    model: &ModelId,
+    media: &MediaCounts,
+) -> Result<(), ApiError> {
+    if *media == MediaCounts::default() {
+        return Ok(());
     }
+    let workers = ctx.registry.workers_for(model);
+    if let Some(modality) = unsupported_modality(&workers, media) {
+        return Err(ApiError::BadRequest(format!(
+            "the served model does not support {modality} input"
+        )));
+    }
+    Ok(())
 }
 
-/// [`route_grpc`] for a typed request, prepared from its fields as `endpoint` prepares a body.
-pub async fn route_typed<R: TypedRpc>(
+/// The first modality of `media` that every media-reading worker in `workers`
+/// reports it cannot read; `None` when no such worker exists. Decode workers
+/// do not vote: they never run multimodal preprocessing and commonly serve
+/// with `--language-model-only`, whose all-`false` verdicts describe that
+/// process, not the model — and a transiently prefill-less fleet must answer
+/// "no prefill available", not 400.
+///
+/// Only the video verdict gates: `has_video_understanding` is derived from
+/// the model's multimodal processor (sglang#62720) and absent on engines
+/// that predate the audit. `has_image_understanding` / `has_audio_understanding`
+/// are config-shape heuristics with live false negatives — Qwen3-Omni reports
+/// image `false` while serving images, because only
+/// `thinker_config.vision_config` exists — so gating on them would 400 valid
+/// traffic; they ride on `ModalitySupport` for the engine-side audit to unlock.
+fn unsupported_modality(workers: &[Arc<Worker>], media: &MediaCounts) -> Option<&'static str> {
+    let cannot_read = |pick: fn(&ModalitySupport) -> Option<bool>| {
+        let mut readers = workers
+            .iter()
+            .filter(|w| w.mode() != WorkerMode::Decode)
+            .peekable();
+        readers.peek().is_some() && readers.all(|w| pick(&w.modality_support()) == Some(false))
+    };
+    if media.videos > 0 && cannot_read(|m| m.video) {
+        return Some("video");
+    }
+    None
+}
+
+/// Route one native Generate request without converting it through JSON.
+pub async fn route_generate(
     ctx: &AppContext,
-    endpoint: Endpoint,
-    request: R,
+    mut request: GenerateRequest,
     headers: HeaderMap,
-) -> (
-    Result<GrpcResponse<R::Reply>, ApiError>,
-    Option<RequestLogContext>,
-) {
+) -> (Result<GrpcResponse, ApiError>, Option<RequestLogContext>) {
     let start = Instant::now();
-    let prepared = async {
+    let prepared = (|| {
         let model = ModelId(ctx.config.model.id.clone());
         let routing = ModelRouting::lookup(ctx, &model)?;
-        let path = endpoint.path();
-        if path != GENERATE_PATH {
-            require_plain_workers(ctx, &model, path)?;
+        let view = RoutingView::try_from(&request)?;
+        reject_unsupported_media(ctx, &model, &view.media)?;
+        let prepared = ctx.preprocessor.typed(model, &view)?;
+        if view.text.is_some()
+            && !ctx.config.model.disable_input_ids_forwarding
+            && request.return_text_in_logprobs != Some(true)
+            && request.image_data.is_none()
+            && request.video_data.is_none()
+            && request.audio_data.is_none()
+        {
+            if let Some(tokens) = &prepared.tokens {
+                request.input_ids = Some(TokenIdsOrList {
+                    value: Some(token_ids_or_list::Value::One(TokenIds {
+                        ids: tokens.ids.iter().copied().map(i64::from).collect(),
+                    })),
+                });
+                request.text = None;
+            }
         }
-        let prepared = PreparedRequest::typed(ctx, path, model, &request.view())?;
         Ok::<_, ApiError>((prepared, routing))
-    };
-    match prepared.await {
+    })();
+    match prepared {
         Ok((mut prepared, routing)) => {
             forward_request_grpc(request, ctx, &mut prepared, &routing, headers, start).await
         }
         Err(error) => (Err(error), None),
     }
-}
-
-/// `text` as the ids `endpoint` would forward in its place over HTTP; `None`
-/// when it keeps the text, as under `--disable-input-ids-forwarding`.
-pub fn prompt_ids(ctx: &AppContext, endpoint: Endpoint, text: &str) -> Option<Vec<i32>> {
-    let model = ModelId(ctx.config.model.id.clone());
-    let ids = forwarded_prompt_ids(ctx, &model, endpoint.path(), text)?;
-    ids.into_iter().map(|id| i32::try_from(id).ok()).collect()
 }
 
 impl Endpoint {
@@ -271,11 +312,8 @@ async fn prepare<'a>(
     endpoint: Endpoint,
     headers: &HeaderMap,
     body: Bytes,
-    grpc: bool,
 ) -> Result<(PreparedRequest, ModelRouting<'a>), ApiError> {
-    off_worker::run_for_body(body.len(), || {
-        prepare_now(ctx, endpoint, headers, body, grpc)
-    })
+    off_worker::run_for_body(body.len(), || prepare_now(ctx, endpoint, headers, body))
 }
 
 fn prepare_now<'a>(
@@ -283,7 +321,6 @@ fn prepare_now<'a>(
     endpoint: Endpoint,
     headers: &HeaderMap,
     body: Bytes,
-    grpc: bool,
 ) -> Result<(PreparedRequest, ModelRouting<'a>), ApiError> {
     // One model is served, so any `model` name routes to it; the engine still
     // reads the name the body carries, with any `:adapter` suffix.
@@ -296,28 +333,36 @@ fn prepare_now<'a>(
             let sent =
                 ModelId(sent.ok_or_else(|| ApiError::BadRequest("missing `model` field".into()))?);
             let (_, body) = canonicalize_model_alias(ctx, sent, body)?;
-            let needs_tokens = routing.needs_request_tokens(ctx);
+            let needs_tokens =
+                routing.needs_request_tokens(ctx) || ctx.bucket_selector.is_enabled();
             let path = if matches!(endpoint, Endpoint::Chat) {
                 CHAT_PATH
             } else {
                 COMPLETIONS_PATH
             };
-            if grpc && matches!(endpoint, Endpoint::Completions) {
-                PreparedRequest::completion(ctx, model, fields, body, needs_tokens)?
-            } else if grpc {
-                PreparedRequest::openai_grpc(ctx, path, model, fields, headers, body, needs_tokens)?
-            } else {
-                PreparedRequest::openai(ctx, path, model, fields, headers, body, needs_tokens)?
-            }
+            let workers = ctx.registry.workers_for(&model);
+            ctx.preprocessor.openai(
+                model_openai_settings(&workers, &model)
+                    .as_ref()
+                    .map(|s| s.as_deref())
+                    .map_err(|_| ()),
+                path,
+                model,
+                fields,
+                headers,
+                body,
+                needs_tokens,
+                ctx.config.server.strict_openai_lowering,
+            )?
         }
-        Endpoint::Generate => PreparedRequest::generate(ctx, model, body)?,
+        Endpoint::Generate => ctx.preprocessor.generate(model, body)?,
         Endpoint::Embeddings | Endpoint::Classify => {
             let path = endpoint.path();
             let (sent, mut value) = parse_embedding_request(&body)?;
             let (sent, body) = canonicalize_model_alias(ctx, sent, body)?;
             value["model"] = sent.0.into();
             require_plain_workers(ctx, &model, path)?;
-            PreparedRequest::embeddings(ctx, path, model, body, value)?
+            ctx.preprocessor.embeddings(path, model, body, value)?
         }
         Endpoint::Rerank => {
             require_plain_workers(ctx, &model, RERANK_PATH)?;
@@ -361,6 +406,19 @@ fn require_plain_workers(ctx: &AppContext, model: &ModelId, path: &str) -> Resul
     Ok(())
 }
 
+/// Whether a selection could still land on workers the request has not tried:
+/// a plain worker, or in PD mode a prefill and a decode. A retry with nowhere
+/// to go returns the last failure at once, without a backoff.
+fn has_untried_worker(ctx: &AppContext, model: &ModelId, excluded: &[WorkerId]) -> bool {
+    let workers = ctx.registry.workers_for(model);
+    let untried = |mode| {
+        workers
+            .iter()
+            .any(|w| w.mode() == mode && !excluded.contains(&w.id))
+    };
+    untried(WorkerMode::Plain) || (untried(WorkerMode::Prefill) && untried(WorkerMode::Decode))
+}
+
 /// A model's routing state, resolved before the request is prepared.
 enum ModelRouting<'a> {
     Legacy(Arc<dyn Policy>),
@@ -377,11 +435,13 @@ impl<'a> ModelRouting<'a> {
     }
 
     fn needs_request_tokens(&self, ctx: &AppContext) -> bool {
+        // `--dp-aware` places the prompt on the rank holding its prefix under either path.
+        let dp_aware = ctx.config.model.dp_aware;
         match self {
-            Self::Legacy(policy) => policy.needs_request_tokens() || ctx.config.model.dp_aware,
-            // The same predicate gates `--no-tokenizer` at startup,
-            // so a load-only bucket skips the body parse.
-            Self::Reorg(resolver) => resolver.needs_request_tokens(),
+            Self::Legacy(policy) => policy.needs_request_tokens() || dp_aware,
+            // The resolver's predicate also gates `--no-tokenizer` at startup,
+            // so a load-only bucket without `--dp-aware` skips the body parse.
+            Self::Reorg(resolver) => resolver.needs_request_tokens() || dp_aware,
         }
     }
 
@@ -400,6 +460,9 @@ impl<'a> ModelRouting<'a> {
         let mut duration = None;
         for attempt in 0..ctx.config.proxy.max_attempts.get() {
             if attempt > 0 {
+                if !has_untried_worker(ctx, &request.model, &excluded) {
+                    break;
+                }
                 // A retry never starts past the request's stale deadline, so the
                 // backoff is capped by what remains of it. Backing off before
                 // selecting lets the pick see fresh breaker and load state.
@@ -499,6 +562,8 @@ async fn select_workers(
     let decode = pick_decode_worker(ctx, request, &prefill, resolver, &routing_context, true)?;
     record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
     Ok(SelectedWorkers {
+        cold_prefill_dp_rank: None,
+        cold_reservation: None,
         prefill,
         decode,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
@@ -716,6 +781,8 @@ async fn lookup_prefix_matches(
                 query_blocks,
                 pending_winners: Vec::new(),
                 block_hashes: None,
+                media_hashes: None,
+                media_winners: Vec::new(),
             })
         }
         // Without usable indexer inputs, try the in-process radix tree.
@@ -818,12 +885,164 @@ fn parse_optional_positive_f64_header(
     Ok(Some(parsed))
 }
 
+/// OpenAI settings shared by every worker of `model`: `Ok(Some(settings))` when all
+/// agree, `Ok(None)` when none report them, and `Err(())` when workers disagree.
+fn model_openai_settings(
+    workers: &[Arc<Worker>],
+    model: &ModelId,
+) -> Result<Option<Arc<OpenAiSettings>>, ()> {
+    let first = workers.first().and_then(|w| w.openai_settings());
+    if workers.iter().all(|w| w.openai_settings() == first) {
+        return Ok(first.cloned());
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(model = %model.0, "workers report different OpenAI server args; serving OpenAI requests through the engines' own routes");
+    }
+    Err(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::off_worker::test_support::{slow_chat_body, slow_template_dir, time_beside_a_timer};
     use crate::tokenizer::TokenizerRegistry;
     use std::time::Duration;
+
+    fn media_worker(image: Option<bool>, video: Option<bool>) -> Arc<Worker> {
+        pd_media_worker(WorkerMode::Plain, image, video)
+    }
+
+    fn pd_media_worker(mode: WorkerMode, image: Option<bool>, video: Option<bool>) -> Arc<Worker> {
+        let spec = crate::discovery::WorkerSpec {
+            id: WorkerId("http://w".into()),
+            url: "http://w".into(),
+            mode,
+            model_ids: vec![ModelId("m".into())],
+            bootstrap_port: None,
+            version_group: None,
+            services: Default::default(),
+        };
+        let profile = crate::workers::EngineProfile {
+            modality_support: ModalitySupport {
+                image,
+                audio: None,
+                video,
+            },
+            ..crate::workers::WireProtocol::Http1.into()
+        };
+        Arc::new(Worker::with_cb_config(spec, None, profile))
+    }
+
+    #[test]
+    fn media_gate_rejects_only_on_unanimous_false() {
+        let video_request = MediaCounts {
+            images: 1,
+            videos: 2,
+            audios: 0,
+        };
+        let image = Some(true);
+        // No workers, no verdict, or a disagreeing fleet: keep forwarding.
+        assert_eq!(unsupported_modality(&[], &video_request), None);
+        assert_eq!(
+            unsupported_modality(&[media_worker(image, None)], &video_request),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(
+                &[
+                    media_worker(image, Some(false)),
+                    media_worker(image, Some(true))
+                ],
+                &video_request
+            ),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(
+                &[media_worker(image, Some(false)), media_worker(image, None)],
+                &video_request
+            ),
+            None
+        );
+        // Every worker reports no video: the video request is named, an
+        // image-only or text-only one still passes.
+        let no_video = [
+            media_worker(image, Some(false)),
+            media_worker(image, Some(false)),
+        ];
+        assert_eq!(
+            unsupported_modality(&no_video, &video_request),
+            Some("video")
+        );
+        assert_eq!(
+            unsupported_modality(
+                &no_video,
+                &MediaCounts {
+                    images: 1,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            unsupported_modality(&no_video, &MediaCounts::default()),
+            None
+        );
+        // Only the audited video verdict gates: a unanimous image `false`
+        // (Qwen3-Omni misreports it while serving images) never rejects, and
+        // a text-only model still gates the video it carries.
+        let text_only = [media_worker(Some(false), Some(false))];
+        assert_eq!(
+            unsupported_modality(&text_only, &video_request),
+            Some("video")
+        );
+        assert_eq!(
+            unsupported_modality(
+                &text_only,
+                &MediaCounts {
+                    images: 1,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+    }
+
+    /// Decode workers never read media (`--language-model-only` reports every
+    /// modality `false` for the process, not the model), so only prefills vote.
+    #[test]
+    fn media_gate_ignores_decode_worker_verdicts() {
+        let video_request = MediaCounts {
+            images: 0,
+            videos: 1,
+            audios: 0,
+        };
+        // Healthy VLM PD pair: the prefill's verdict decides, whatever the
+        // decode reports — unanimous prefill `false` still gates...
+        let lm_only_decode = || pd_media_worker(WorkerMode::Decode, Some(false), Some(false));
+        let pd_image_only = [
+            pd_media_worker(WorkerMode::Prefill, Some(true), Some(false)),
+            lm_only_decode(),
+        ];
+        assert_eq!(
+            unsupported_modality(&pd_image_only, &video_request),
+            Some("video")
+        );
+        // ...a decode `false` never vetoes a capable prefill...
+        let pd_video_capable = [
+            pd_media_worker(WorkerMode::Prefill, Some(true), Some(true)),
+            lm_only_decode(),
+        ];
+        assert_eq!(
+            unsupported_modality(&pd_video_capable, &video_request),
+            None
+        );
+        // ...and a transiently prefill-less fleet forwards, so the dispatch
+        // layer answers "no prefill available" instead of a spurious 400.
+        let decode_only = [lm_only_decode()];
+        assert_eq!(unsupported_modality(&decode_only, &video_request), None);
+    }
 
     #[test]
     fn max_body_bytes_resolves_from_the_env_value() {
@@ -956,7 +1175,26 @@ mod tests {
         ctx.config.model.tokenizer_path = Some(dir.join("tokenizer.json").to_str().unwrap().into());
         // A token-aware route, so `prepare` renders and tokenizes the chat.
         ctx.config.model.dp_aware = true;
-        ctx.tokenizers = Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap());
+        ctx.preprocessor = Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            Arc::clone(&ctx.metrics),
+        );
+        ctx.registry
+            .add_with_cb(
+                crate::discovery::WorkerSpec {
+                    id: WorkerId("slow".into()),
+                    url: "http://127.0.0.1:1".into(),
+                    model_ids: vec![ModelId("stub-model".into())],
+                    ..Default::default()
+                },
+                None,
+                crate::workers::EngineProfile {
+                    openai: Some(Arc::default()),
+                    ..crate::workers::WireProtocol::default().into()
+                },
+            )
+            .unwrap();
         ctx.policies.insert(
             ModelId("stub-model".into()),
             Arc::new(crate::policies::round_robin::RoundRobinPolicy::new()),
@@ -971,13 +1209,19 @@ mod tests {
         let dir = slow_template_dir();
         let ctx = Arc::new(slow_render_ctx(dir.path()));
         let body = slow_chat_body(
-            |b| assert!(ctx.tokenizers.encode_chat("stub-model", b).is_some()),
+            |b| {
+                assert!(ctx
+                    .preprocessor
+                    .tokenizers()
+                    .encode_chat("stub-model", b)
+                    .is_some())
+            },
             Duration::from_millis(400),
         );
         let body = Bytes::from(body.to_string());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (took, ticked_after) = time_beside_a_timer(move || async move {
-            let tokens = prepare(&ctx, Endpoint::Chat, &HeaderMap::new(), body, false)
+            let tokens = prepare(&ctx, Endpoint::Chat, &HeaderMap::new(), body)
                 .await
                 .map(|(request, _)| request.tokens.is_some())
                 .map_err(|e| format!("{e:?}"));

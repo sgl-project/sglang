@@ -13,14 +13,12 @@ export const config = (() => {
             "--model-path " + modelOf(s),
             "--host 0.0.0.0",
             "--port {{PORT}}",
-            "--adjust-frames false",
             "--num-gpus 8",
             "--ring-degree 2",
             "--ulysses-degree 4",
-            "--tp 1",
+            "--tp-size 1",
             "--enable-torch-compile",
-            "--save-output",
-            '--output-dir "$SG_OUTPUT_DIR"',
+            "--output-path ./outputs",
           ],
           gpus: 8,
           topology: { tp_size: 1, ulysses_degree: 4, ring_degree: 2 },
@@ -39,10 +37,9 @@ export const config = (() => {
     modelName: "MOVA",
     supportedHardware: ["b200", "h200", "h100", "a100", "xeon"],
     hardware: [
-      { id: "a100", label: "A100", vram: "", vendor: "nvidia" },
+      { id: "a100", label: "A100", vram: "", vendor: "ampere" },
       { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
     ],
-    groupHardware: false,
     matchDims: [],
     overlayDims: [
       {

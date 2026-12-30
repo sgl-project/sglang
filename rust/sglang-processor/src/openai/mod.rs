@@ -8,19 +8,25 @@
 
 mod chat;
 mod completions;
-mod kimi_k3_tag;
 mod pieces;
 mod request;
+mod tag;
 mod wire;
 
 use serde::Deserialize;
 use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 
-pub use chat::{ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, lower_chat};
+pub use chat::{
+    ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias,
+    lower_chat, lower_chat_value,
+};
 pub use completions::{CompletionResponder, lower_completion};
 pub use pieces::TokenPieces;
 pub use sglang_api_types::api::v1::GenerateRequest;
 pub use wire::Reply;
+
+/// Python's `OPENAI_MAX_N`: the request models refuse an `n` past it.
+pub const OPENAI_MAX_N: i64 = 128;
 
 /// Builds the OpenAI response of a lowered request from the engine's `/generate` output.
 pub enum Responder {
@@ -89,11 +95,18 @@ impl Responder {
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
     pub completion_template: Option<String>,
+    /// Worker-side chat template override, when reported by `/server_info`.
+    pub chat_template: Option<String>,
+    /// Named checkpoint template selected by the worker.
+    pub hf_chat_template_name: Option<String>,
+    /// HTTP frontend as advertised by `/server_info` (`python` or `rust`).
+    pub frontend: Option<String>,
     /// `--context-length`; the model's own when unset.
     pub context_length: Option<u64>,
     pub default_chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     pub enable_cache_report: bool,
     pub incremental_streaming_output: bool,
+    pub supports_mistral_common_thinking: bool,
     pub reasoning_parser: Option<String>,
     pub return_input_ids: bool,
     pub return_output_ids: bool,
@@ -105,6 +118,10 @@ pub struct OpenAiSettings {
     pub tokenizer_metrics_allowed_custom_labels: Option<Vec<String>>,
     pub tool_call_parser: Option<String>,
 }
+
+/// The routing-key request header; must equal `ROUTING_KEY_HEADER` in
+/// python/sglang/srt/constants.py.
+pub const ROUTING_KEY_HEADER: &str = "x-sgl-routing-key";
 
 /// The request headers Python's OpenAI layer reads.
 #[derive(Debug, Clone, Copy, Default)]

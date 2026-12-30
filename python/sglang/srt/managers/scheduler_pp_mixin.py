@@ -1,38 +1,74 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
 
-from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
+from sglang.srt.configs.model_config import dsa_kv_source_layers, is_deepseek_dsa
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
+from sglang.srt.disaggregation.utils import (
+    MetadataBuffers,
+    all_reduce_flags,
+    defers_decode_allocation,
+    is_aborted,
+    poll_and_all_reduce_attn_cp_tp_group,
+)
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
+from sglang.srt.distributed.pp_copy_engine import (
+    PPCopyEngineTransport,
+    agree_on_copy_engine,
+    copy_engine_refusal,
+    plan_layout,
+    set_up_pp_copy_engine,
+)
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
+from sglang.srt.distributed.utils import get_last_pp_stage_layers, get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import (
+    CheckpointReqInput,
+    CheckpointReqType,
+    FlushCacheReqInput,
+)
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
-    allocate_distinct_stream,
+    copy_pp_prefill_result_to_host,
+    create_pp_comm_stream,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
+    pp_output_rows_to_host,
+    pp_output_rows_to_lists,
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -42,27 +78,69 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import async_d2h, is_cuda, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
 logger = logging.getLogger(__name__)
 
 # Keeps verdicts apart from the untagged objects the stages exchange.
-_RELEASE_VERDICT_TAG = 1
+_VERDICT_TAG = 1
+# Message key of a copy-engine staging descriptor (pp_copy_engine.py).
+_COPY_ENGINE_KEY = "__copy_engine__"
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
+        RpcReqInput,
+        RpcReqOutput,
     )
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.observability.forward_pass_metrics import FpmTiming
 
 
+_PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
+_PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
+
+# Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
+# on: no transferred state but these, and no MLA beside them. Others keep the
+# result path.
+# Mamba's send reads the request's own slot, which only its release frees.
+_PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
+
+
+def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
+    # Snapshot prepared lengths: Req fields may change during result processing.
+    return (
+        launch_seq,
+        tuple(
+            (req.rid, int(prefix), int(extend))
+            for req, prefix, extend in zip(
+                batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True
+            )
+        ),
+    )
+
+
+def _pp_validate_batch_layout(
+    proxy: PPProxyTensors, expected: tuple, batch: ScheduleBatch
+) -> None:
+    received = proxy.tensors.pop(_PP_BATCH_LAYOUT_KEY, None)
+    if received == expected:
+        return
+    boundaries = [
+        (req.rid, req.external_cache_hit_length, req.pp_external_boundary_frozen)
+        for req in batch.reqs
+    ]
+    raise RuntimeError(
+        f"PP batch layout mismatch: received={received!r}, expected={expected!r}, "
+        f"boundaries(rid,hit_len,frozen)={boundaries!r}"
+    )
+
+
 def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
-    """Check if output send/recv can be skipped for this batch."""
     return (
         envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.get()
         # The output message carries every chunk's routed experts to stage 0.
@@ -70,6 +148,8 @@ def _pp_can_skip_output_comm(batch: ScheduleBatch) -> bool:
         and batch is not None
         and batch.forward_mode == ForwardMode.EXTEND
         and len(batch.reqs) == 1
+        # The output trip carries the linker load verdict back to every stage.
+        and not batch.pp_linker_load
         and not batch.contains_last_prefill_chunk
         and not batch.return_logprob
     )
@@ -109,6 +189,8 @@ def _pp_exchange_outputs_before_forward(
 @dataclass
 class PPBatchMetadata:
     can_run_cuda_graph: bool
+    # Rows a linker verdict names, as launched.
+    linker_load_reqs: Optional[Tuple[Req, ...]] = None
     # PP+spec: forward-time snapshot of the microbatch (ScheduleBatch.copy()).
     # The live mb object can be merged/filtered in place before its relayed
     # result arrives, so relayed tensors must be applied against the
@@ -126,20 +208,95 @@ class PPBatchMetadata:
     unified_forward_done: Optional[torch.cuda.Event] = None
     # Rank-local: recorded on the forward stream after this forward, any pool.
     forward_done: Optional[torch.cuda.Event] = None
+    # Rank-local: whether the result stays on each stage. Decided once, at launch.
+    pd_local_result: bool = False
 
 
 class SchedulerPPMixin:
+    _pp_flush_probe = False
+    _pp_checkpoint_step: Optional[CheckpointReqType] = None
+
     # Gated PP+spec relay flow. Class-level default so schedulers that never
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_layout_launch_seq: int = 0
+    # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
+    _pp_prefill_result_async_d2h: bool = False
+    # Copy PP prefill EAGLE draft rows to host (`init_pp_loop_state`).
+    _pp_prefill_draft_async_d2h: bool = False
+    disagg_metadata_buffers: Optional[MetadataBuffers] = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
+    # The copy-engine PP transport, when chosen (made before KV sizing, kept across
+    # loop re-entry), and the staging-done event of the proxy sent since the last commit.
+    pp_copy_engine: Optional[PPCopyEngineTransport] = None
+    _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
     # the stages compare, and their digest up to this iteration (`init_pp_loop_state`).
     _pp_checked_allocator: Optional[ChainAllocator] = None
     _pp_capacity_digest: Optional[bytes] = None
-    _pp_release_reqs_awaiting_verdict: Tuple[ReleaseMemoryOccupationReqInput, ...] = ()
+    _pp_reqs_awaiting_verdict: Tuple[
+        Union[ReleaseMemoryOccupationReqInput, RpcReqInput], ...
+    ] = ()
+    # SGLANG_ENABLE_PP_PD_LOCAL_RESULT, once every PD prefill stage voted for it.
+    _pp_pd_local_result_on: bool = False
+    # The KV-sharing sources the model splits its PP stages along; set by the PD
+    # prefill loop.
+    _pp_kv_source_layers: Optional[List[int]] = None
+    pp_comm_stream = None
+    pp_comm_stream_ctx = nullcontext()
+    _pp_stage_capacity_initialized: bool = False
+    # Class-level default for SchedulerPPMixin stand-ins that skip Scheduler.__init__.
+    gracefully_exit: bool = False
+
+    def _pp_may_launch(self: Scheduler) -> bool:
+        if not self.pause_state.may_launch():
+            return False
+        if not self.gracefully_exit:
+            return True
+        # Under attention DP, a rank that honored ShutdownReq still runs one
+        # batch selection so its MLP-sync gather carries the vote to peers.
+        return self.dp_attn_adapter.shutdown_vote_pending()
+
+    def _pp_should_exit(self: Scheduler) -> bool:
+        return (
+            self.gracefully_exit
+            and all(mb is None for mb in self.mbs)
+            and self.pp_outputs is None
+            and not self.last_rank_comm_queue
+            and not self._pp_local_outputs
+        )
+
+    def _pp_finish_shutdown(
+        self: Scheduler,
+        extra_send_windows: Tuple[Optional[PPSyncSendWindow], ...] = (),
+    ) -> None:
+        # Peer receive order: prior iteration's output before this iteration's
+        # requests and capacity digest.
+        self._pp_commit_comm_work(self.send_output_work)
+        self._pp_commit_comm_work(self.send_req_work)
+        self._pp_commit_comm_work(self._pp_capacity_send_work)
+        tree_cache_send_window = (
+            self.tree_cache.pp_sync_send_window
+            if isinstance(self.tree_cache, UnifiedRadixCache)
+            else None
+        )
+        for window in (
+            self.pp_transfer_poll_send_window,
+            self.grammar_manager.pp_sync_send_window,
+            *extra_send_windows,
+            tree_cache_send_window,
+        ):
+            if window is not None:
+                window.drain()
+        self.device_module.synchronize()
+        # Fence all ranks sharing the store so none tears down communicators early.
+        if (
+            self.world_group.cpu_group is not None
+            and torch.distributed.is_initialized()
+        ):
+            torch.distributed.barrier(group=self.world_group.cpu_group)
 
     @DynamicGradMode()
     def event_loop_pp(self: Scheduler):
@@ -188,7 +345,7 @@ class SchedulerPPMixin:
                     self._pp_send_capacity_digest()
                 with torch.profiler.record_function("get_next_batch_to_run"):
                     batch = None
-                    if self.pause_state.may_launch():
+                    if self._pp_may_launch():
                         plan = self.get_next_batch_to_run(
                             running_batch=self.running_batch,
                             last_batch=self.last_batch,
@@ -205,11 +362,8 @@ class SchedulerPPMixin:
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
-                exchange_outputs_before_forward = _pp_exchange_outputs_before_forward(
-                    cur_batch=cur_batch,
-                    spec_relay=self._pp_spec_relay,
-                    is_last_rank=self.pp_group.is_last_rank,
-                    async_batch_depth=get_parallel().pp_async_batch_depth,
+                exchange_outputs_before_forward = (
+                    self._pp_should_exchange_outputs_before_forward(cur_batch)
                 )
                 if exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -251,7 +405,9 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
-                self._pp_answer_release_requests()
+                self._pp_answer_verdict_requests()
+                self._pp_finish_flush()
+                self._pp_finish_checkpoint()
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
@@ -261,10 +417,219 @@ class SchedulerPPMixin:
                 # pass the batch this iteration launched.
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
-            # When the server is idle, self-check and re-init some states
+                if self._pp_should_exit():
+                    self._pp_finish_shutdown()
+                    return
+
             if server_is_idle:
                 self._sched_idled = True
                 self.on_idle()
+
+    def _pp_pd_early_send_enabled(self: Scheduler) -> bool:
+        """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND, where the last chunk needs nothing
+        that only the result brings and the engine can leave the aux to another stage
+        (only the Mooncake sender takes ``send_aux``), on a verified layout."""
+        if not (
+            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get()
+            and get_parallel().pp_size > 1
+        ):
+            return False
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        return (
+            get_disagg().disaggregation_transfer_backend == "mooncake"
+            and isinstance(self.tree_cache, UnifiedRadixCache)
+            and not kv_mgr.is_hybrid_mla_backend
+            and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
+            and not defers_decode_allocation()
+            and self.kv_checksum_computer is None
+            and not self.enable_staging
+            and not self.enable_unified_cache_external_linker
+            and not self.spec_algorithm.is_eagle()
+            and not _is_npu
+        )
+
+    def _pp_pd_early_send_eligible(self: Scheduler, batch: ScheduleBatch, req: Req):
+        """Whether req finishes its prefill in batch and its last chunk can leave
+        before the result: bootstrapped, not aborted, aux needs only the token."""
+        return (
+            req is not batch.chunked_req
+            and req.extend_end >= len(req.origin_input_ids)
+            and not req.pending_bootstrap
+            and req.metadata_buffer_index >= 0
+            and req.discard_output_reason is None
+            and not is_aborted(req)
+            and _may_send_last_chunk_early(req)
+        )
+
+    def _pp_pd_early_send_last_chunks(
+        self: Scheduler, batch: ScheduleBatch, result, launch_event
+    ) -> None:
+        """Send the last KV chunk of each request batch finishes when this stage's
+        forward of it ends, not when its result returns pp_size - 1 micro-batches
+        later. A non-last stage sends now, fenced on the forward, without aux; the
+        last stage sends with the first token once its D2H lands."""
+        reqs = [
+            (i, req)
+            for i, req in enumerate(batch.reqs)
+            if self._pp_pd_early_send_eligible(batch, req)
+        ]
+        if not reqs:
+            return
+        if not self.pp_group.is_last_rank:
+            last_stage_layers = get_last_pp_stage_layers(
+                self.model_config.num_hidden_layers,
+                get_parallel().pp_size,
+                self._pp_kv_source_layers,
+            )
+            for _, req in reqs:
+                # A decode rank that never pulls the last stage (decode runs PP)
+                # reads its aux from this stage, so it keeps the result path.
+                sender = req.disagg_kv_sender
+                if sender.kv_mgr.decode_pulls_last_pp_stage(
+                    sender.bootstrap_room, last_stage_layers
+                ):
+                    self._pp_pd_send_last_chunk_early(req, launch_event, None)
+            return
+        logits_output = result.logits_output
+        # Auxiliary output can add customized_info only when the result is
+        # consumed, so its aux write must stay on that path. Earlier stages
+        # can still send KV without aux.
+        if (
+            result.forward_auxiliary_output is not None
+            or result.auxiliary_host_output is not None
+            or (
+                logits_output is not None
+                and (
+                    logits_output.customized_info is not None
+                    or logits_output.auxiliary_device_output is not None
+                )
+            )
+        ):
+            return
+        with self.forward_stream_ctx:
+            first_tokens = async_d2h(result.next_token_ids)
+            ready = self.device_module.Event()
+            ready.record(self.device_module.current_stream())
+        self.disagg_prefill_early_send_pending.append(
+            (batch.forward_iter, ready, first_tokens, reqs)
+        )
+
+    def _pp_pd_flush_early_sends(
+        self: Scheduler, block_upto_forward_iter: Optional[int] = None
+    ) -> None:
+        """Last stage: send the queued last chunks whose first-token D2H landed;
+        wait for those launched at or before block_upto_forward_iter."""
+        pending = self.disagg_prefill_early_send_pending
+        while pending:
+            forward_iter, ready, first_tokens, reqs = pending[0]
+            if (
+                block_upto_forward_iter is not None
+                and forward_iter <= block_upto_forward_iter
+            ):
+                ready.synchronize()
+            elif not ready.query():
+                return
+            pending.popleft()
+            for i, req in reqs:
+                # Aborted since launch: its result retires it instead.
+                if not is_aborted(req):
+                    self._pp_pd_send_last_chunk_early(req, None, int(first_tokens[i]))
+
+    def _pp_pd_send_last_chunk_early(
+        self: Scheduler, req: Req, wait_event, first_output_id: Optional[int]
+    ) -> None:
+        if wait_event is not None:
+            # Consumed by the first transfer chunk; the worker waits before reading.
+            req.disagg_kv_sender._next_send_wait_event = wait_event
+        self._send_kv(
+            req,
+            end_idx=len(req.origin_input_ids),
+            first_output_id=first_output_id,
+            send_aux=first_output_id is not None,
+        )
+        self.disagg_prefill_early_sent_rids.add(req.rid)
+        stats = self.disagg_prefill_early_send_stats
+        stats["early"] += 1
+        (logger.info if stats["early"] == 1 else logger.debug)(
+            "PP PD prefill early send: %d last chunks sent at forward end; "
+            "%d results held their checkpoint frees until the transfer's end.",
+            stats["early"],
+            stats["deferred"],
+        )
+
+    def _pp_pd_local_result_enabled(self: Scheduler) -> bool:
+        """SGLANG_ENABLE_PP_PD_LOCAL_RESULT, where an earlier stage needs nothing the
+        output ring brings and the engine can leave the aux to the last stage (only
+        the Mooncake sender takes ``send_aux``)."""
+        parallel = get_parallel()
+        if not (envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.get() and parallel.pp_size > 1):
+            return False
+        kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
+        stage_layers = range(
+            *get_pp_indices(
+                self.model_config.num_hidden_layers,
+                parallel.pp_rank,
+                parallel.pp_size,
+                self._pp_kv_source_layers,
+            )
+        )
+        return (
+            get_disagg().disaggregation_transfer_backend == "mooncake"
+            # Each stage's checksum travels in its own aux.
+            and self.kv_checksum_computer is None
+            and not self._pp_spec_relay
+            # On any other KV layout a decode's registration cannot show that it
+            # pulls the last stage, so those layouts keep the ring.
+            and kv_mgr.kv_layout_shows_pulled_layers(stage_layers)
+            # Both reach the first stage only over the ring.
+            and not get_exec().features.enable_return_routed_experts
+            and self.tp_worker.model_runner.sampling_observer is None
+            and not _is_npu
+        )
+
+    def _pp_pd_local_result(self: Scheduler, batch: ScheduleBatch) -> bool:
+        """Whether this PD prefill micro-batch's result stays on each stage: the
+        output ring would bring an earlier stage nothing but the sampled token and
+        draft state, which only decode's aux needs and the last stage writes."""
+        return (
+            self._pp_pd_local_result_on
+            and batch.forward_mode == ForwardMode.EXTEND
+            # A pure middle chunk already skips the ring, with nothing to keep.
+            and not _pp_can_skip_output_comm(batch)
+            # The output trip carries the linker load verdict back to every stage.
+            and not batch.pp_linker_load
+            and not batch.return_logprob
+            and not any(
+                req.grammar is not None
+                or req.return_sampling_mask
+                or not req.disagg_pp_local_result
+                # No decode reads the aux: the first stage may stream this token as
+                # the whole response, and the fake sender takes no ``send_aux``.
+                or req.bootstrap_host in (None, FAKE_BOOTSTRAP_HOST)
+                for req in batch.reqs
+            )
+        )
+
+    def _pp_make_local_result(
+        self: Scheduler, batch: ScheduleBatch, mb_metadata: PPBatchMetadata, mb_id: int
+    ) -> Tuple[None, GenerationBatchResult, torch.Event]:
+        """This stage's own result for a micro-batch off the output ring."""
+        if not self.pp_group.is_last_rank:
+            # The last stage owns the draft state decode needs.
+            batch.spec_info = None
+            return self._pp_make_skip_output_result(batch, mb_metadata)
+        ready_event, local_outputs = self._pp_local_outputs.pop(mb_id)
+        with self.copy_stream_ctx:
+            self.copy_stream.wait_stream(self.schedule_stream)
+            self.copy_stream.wait_event(ready_event)
+            batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
+            copy_pp_prefill_result_to_host(
+                batch_result,
+                copy_draft=self._pp_prefill_draft_async_d2h
+                and any(req is not batch.chunked_req for req in batch.reqs),
+            )
+            d2h_event = self._pp_result_done_event(mb_metadata)
+        return None, batch_result, d2h_event
 
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
@@ -280,33 +645,58 @@ class SchedulerPPMixin:
         Stage P
         recv ith req from previous stage
         pop bootstrapped reqs (PPConsensusStore + pp_sync polls)
-        recv ith transferred req from previous stage
         recv ith proxy from previous stage
         run ith batch
-        recv prev (i+1) % mb_size th release req from previous stage
-        local consensus on release req
         recv prev (i+1) % mb_size th outputs
         process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
+        release transferred reqs (PPConsensusStore + pp_sync polls)
         send ith req to next stage
-        send ith transferred req to next stage
         send ith proxy to next stage
         send current stage's outputs to next stage (can be stashed and delayed to send later)
 
         the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
         ====================================================================
-
-        Release Requests still use the two-pass PP consensus. Bootstrap uses
-        PPConsensusStore instead of the legacy two-round RID sync.
-
         """
         self.init_pp_loop_state()
+        # Split stages as the model does (deepseek_v2.py): a KV-sharing DSA model
+        # keeps each KV provider with its consumers.
+        hf_config = self.model_config.hf_config
+        self._pp_kv_source_layers = (
+            dsa_kv_source_layers(hf_config) if is_deepseek_dsa(hf_config) else None
+        )
 
-        # PD additional state initialization
-        tmbs = [None] * self.pp_loop_size
-        transferred_rids: Dict[str, bool] = {}
-        release_rids: Optional[Dict[str, bool]] = None
-        send_transfer_work = []
-        send_release_work = []
+        # All stages or none: results hold their checkpoint frees alike, even
+        # when stages have different settings or unsupported layouts. Likewise a
+        # stage must not wait on the output ring for a result no one sends.
+        votes = [None] * get_parallel().pp_size
+        torch.distributed.all_gather_object(
+            votes,
+            (self._pp_pd_early_send_enabled(), self._pp_pd_local_result_enabled()),
+            group=self.pp_group.cpu_group,
+        )
+        early_send = all(vote[0] for vote in votes)
+        if all(vote[1] for vote in votes):
+            self._pp_pd_local_result_on = True
+            self.disagg_prefill_bootstrap_queue.kv_manager.pp_local_result_last_stage_layers = get_last_pp_stage_layers(
+                self.model_config.num_hidden_layers,
+                get_parallel().pp_size,
+                self._pp_kv_source_layers,
+            )
+            logger.info(
+                "PP PD prefill: a micro-batch's result stays on each stage, and "
+                "only the last stage sends decode's aux "
+                "(SGLANG_ENABLE_PP_PD_LOCAL_RESULT)."
+            )
+        if early_send:
+            self.disagg_prefill_early_send_on = True
+            self.disagg_prefill_early_sent_rids = set()
+            self.disagg_prefill_early_send_pending = deque()
+            self.disagg_prefill_early_send_stats = {"early": 0, "deferred": 0}
+            self.disagg_prefill_deferred_frees = {}
+            logger.info(
+                "PP PD prefill: each stage sends a request's last KV chunk when its "
+                "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
+            )
 
         while True:
             server_is_idle = True
@@ -320,9 +710,11 @@ class SchedulerPPMixin:
                 next_mb_id = (mb_id + 1) % self.pp_loop_size
 
                 next_pp_outputs = None
-                next_release_rids = None
                 d2h_event = None
                 next_batch_result = None
+                # A forward launched from here on has no KV slot in the tree yet
+                # for a checkpoint of this iteration to find.
+                self.disagg_prefill_result_wait_event = self.launch_event
 
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
@@ -333,20 +725,24 @@ class SchedulerPPMixin:
 
                 self.process_bootstrapped_queue()
 
-                transferred_rids = self._pp_pd_get_prefill_transferred_ids()
-                self._pp_commit_comm_work(send_transfer_work)
-                tmbs[mb_id] = transferred_rids
-
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
-                    last_batch=self.last_batch, running_batch=self.running_batch
+                    last_batch=self.last_batch,
+                    running_batch=self.running_batch,
+                    hold_chunk=(
+                        self.enable_unified_cache_external_linker
+                        and self.chunked_req is not None
+                        and self.chunked_req.pp_linker_verdict_pending
+                    ),
                 )
                 self._process_hicache_events()
                 batch = None
-                if self.pause_state.may_launch():
+                if self._pp_may_launch():
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
+                    self.signal_prefill_start_decode_readiness(batch)
+                    self.pace_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
@@ -375,6 +771,12 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if early_send:
+                        self._pp_pd_early_send_last_chunks(
+                            cur_batch, result, self.launch_event
+                        )
+                if early_send:
+                    self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -382,38 +784,30 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
-                send_release_work, release_rids = (
-                    self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
-                    )
-                )
 
-                if tmbs[next_mb_id] is not None:
-                    next_release_rids = self._pp_recv_pyobj_from_prev_stage()
-                self._pp_commit_comm_work(send_release_work)
-                # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
+                    if early_send:
+                        # Its early sends must be made first; the queue is in
+                        # launch order, so later forwards stay queued on the GPU.
+                        self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
                     self._pp_process_batch_result(
                         self.mbs[next_mb_id],
                         next_batch_result,
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
-                if tmbs[next_mb_id] is not None:
-                    self.process_disagg_prefill_transfer_queue(next_release_rids)
+                self.process_disagg_prefill_transfer_queue()
                 if not self.pp_group.is_last_rank:
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
-                    send_transfer_work = self._pp_send_pyobj_to_next_stage(
-                        transferred_rids, async_send=True
-                    )
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
-                self._pp_answer_release_requests()
+                self._pp_answer_verdict_requests()
+                self._pp_finish_flush()
+                self._pp_finish_checkpoint()
 
                 self.pp_outputs = next_pp_outputs
-                release_rids = next_release_rids
                 if cur_batch:
                     self._pp_apply_war_barrier()
 
@@ -421,7 +815,14 @@ class SchedulerPPMixin:
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
-            # When the server is idle, self-check and re-init some states
+                if self._pp_should_exit():
+                    self._pp_finish_shutdown(
+                        extra_send_windows=(
+                            self.disagg_prefill_bootstrap_queue.pp_poll_send_window,
+                        )
+                    )
+                    return
+
             if server_is_idle:
                 self._sched_idled = True
                 if len(self.disagg_prefill_transfer_queue) == 0:
@@ -431,7 +832,6 @@ class SchedulerPPMixin:
     def event_loop_pp_disagg_decode(self: Scheduler):
         self.init_pp_loop_state()
 
-        # PD additional state initialization
         rmbs = [None] * self.pp_loop_size
         pmbs = [None] * self.pp_loop_size
         tmbs = [None] * self.pp_loop_size
@@ -470,8 +870,8 @@ class SchedulerPPMixin:
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
-                # Paused: open no new queue consensus; every stage skips together.
-                may_launch = self.pause_state.may_launch()
+                # Paused or shutting down: open no new queue consensus; every stage skips together.
+                may_launch = self._pp_may_launch()
                 retract_rids = prealloc_rids = transferred_rids = None
                 if may_launch:
                     # reaching consensus through PP ranks
@@ -485,7 +885,6 @@ class SchedulerPPMixin:
                 tmbs[mb_id] = transferred_rids
                 self._pp_commit_comm_work(send_transfer_work)
 
-                # get batch to run and proxy tensors if needed
                 batch = None
                 if may_launch:
                     plan = self.get_next_disagg_decode_batch_to_run(
@@ -505,7 +904,6 @@ class SchedulerPPMixin:
                     if not cur_batch.forward_mode.is_prebuilt():
                         pp_proxy_tensors = self._pp_recv_proxy_tensors()
 
-                # early send output if possible
                 if get_parallel().pp_async_batch_depth > 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -532,8 +930,6 @@ class SchedulerPPMixin:
                         )
                     )
 
-                # reach consensus on last rank and send to PP=0
-                # otherwise, just pass along previous consensus
                 send_consensus_retract_work, consensus_retract_rids = (
                     self._pp_pd_send_consensus_bootstrapped_ids(
                         rmbs,
@@ -582,7 +978,6 @@ class SchedulerPPMixin:
                     )
                 self._pp_commit_comm_work(send_release_work)
 
-                # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     if not self.mbs[next_mb_id].forward_mode.is_prebuilt():
                         d2h_event.synchronize()
@@ -613,7 +1008,9 @@ class SchedulerPPMixin:
                         send_transfer_work = []
                     if cur_batch and not cur_batch.forward_mode.is_prebuilt():
                         self._pp_send_proxy_to_next_stage(result)
-                self._pp_answer_release_requests()
+                self._pp_answer_verdict_requests()
+                self._pp_finish_flush()
+                self._pp_finish_checkpoint()
 
                 self.pp_outputs = next_pp_outputs
                 release_rids = next_release_rids
@@ -626,7 +1023,18 @@ class SchedulerPPMixin:
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
-            # When the server is idle, self-check and re-init some states
+                if (
+                    self._pp_should_exit()
+                    and all(x is None for x in rmbs)
+                    and all(x is None for x in pmbs)
+                    and all(x is None for x in tmbs)
+                    and consensus_retract_rids is None
+                    and consensus_prealloc_rids is None
+                    and release_rids is None
+                ):
+                    self._pp_finish_shutdown()
+                    return
+
             queue_size = (
                 len(self.waiting_queue)
                 + len(self.disagg_decode_transfer_queue.queue)
@@ -644,7 +1052,90 @@ class SchedulerPPMixin:
         """Hold a pause, and the inputs after it, until no micro-batch is
         unprocessed."""
         has_unprocessed_mb = any(mb is not None for mb in self.mbs)
-        return self.ingest_requests(stop_at_pause=has_unprocessed_mb)
+        received = self.ingest_requests(stop_at_pause=has_unprocessed_mb)
+        if self.pp_group.is_first_rank:
+            self._pp_flush_probe = self.flush_wrapper.prepare_pp_probe(
+                self._pp_vote_on_flush_probe
+            )
+            if self._pp_flush_probe:
+                received = [*received, FlushCacheReqInput(pp_probe=True)]
+            self._pp_checkpoint_step = self.checkpoint_manager.pp_step(
+                all_ranks=lambda ok: bool(self._pp_flush_vote([ok])[0])
+            )
+            if self._pp_checkpoint_step is not None:
+                received = [
+                    *received,
+                    CheckpointReqInput(
+                        req_type=self._pp_checkpoint_step, pp_probe=True
+                    ),
+                ]
+        else:
+            # The raw relay includes requests held behind a pause. Every stage
+            # must vote on the same iteration, even if its dispatcher is held.
+            self._pp_flush_probe = any(
+                isinstance(req, FlushCacheReqInput) and req.pp_probe for req in received
+            )
+            self._pp_checkpoint_step = next(
+                (
+                    req.req_type
+                    for req in received
+                    if isinstance(req, CheckpointReqInput) and req.pp_probe
+                ),
+                None,
+            )
+        return received
+
+    def _pp_flush_idle(self: Scheduler) -> bool:
+        return self.is_fully_idle(ignore_waiting=self.pause_state.paused)
+
+    def _pp_flush_vote(self: Scheduler, values, *, across_stages=False):
+        # A DP replica receives its own probe on the work channel. Only the
+        # ranks that share its queue may enter these conditional collectives.
+        groups = (
+            [self.attn_tp_group, self.attn_cp_group]
+            if get_parallel().attn_dp_enabled
+            else [self.tp_group]
+        )
+        if across_stages:
+            groups.append(self.pp_group)
+        for group in groups:
+            if group.world_size > 1:
+                values = all_reduce_flags(
+                    values, group.cpu_group, torch.distributed.ReduceOp.MIN
+                )
+        return values
+
+    def _pp_vote_on_flush_probe(self: Scheduler, deadline: float):
+        parallel = get_parallel()
+        leader = parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+        return self._pp_flush_vote(
+            [self._pp_flush_idle(), not leader or time.monotonic() < deadline]
+        )
+
+    def _pp_finish_flush(self: Scheduler) -> None:
+        if not self._pp_flush_probe:
+            return
+        self._pp_flush_probe = False
+        # All request, tensor and PD sends for this turn have been issued. A
+        # busy PP0 never waits here while later stages still need its sends.
+        (idle,) = self._pp_flush_vote([self._pp_flush_idle()], across_stages=True)
+        if idle:
+            # Fence every reset before PP0 can enqueue another storage ticket.
+            success = self.flush_cache(pp_all_idle=True)
+            (idle,) = self._pp_flush_vote([success], across_stages=True)
+        if self.pp_group.is_first_rank:
+            self.flush_wrapper.finish_pp_probe(bool(idle))
+
+    def _pp_finish_checkpoint(self: Scheduler) -> None:
+        step, self._pp_checkpoint_step = self._pp_checkpoint_step, None
+        if step is not None:
+            # Like a flush, after every send of this turn.
+            self.checkpoint_manager.run_pp_step(
+                step,
+                all_stages=lambda ok: bool(
+                    self._pp_flush_vote([ok], across_stages=True)[0]
+                ),
+            )
 
     def _pp_apply_war_barrier(self: Scheduler) -> None:
         """Order later schedule-stream writes after the launched forward's reads.
@@ -673,10 +1164,27 @@ class SchedulerPPMixin:
         self.mb_metadata: List[Optional[PPBatchMetadata]] = [None] * self.pp_loop_size
         self.pp_outputs: Optional[PPProxyTensors] = None
         self.last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]] = deque()
+        # Last stage, by micro-batch slot: its own outputs of a micro-batch off the
+        # output ring, from the slot's send turn until the slot is processed.
+        self._pp_local_outputs: Dict[int, Tuple[torch.Event, PPProxyTensors]] = {}
         self._pp_spec_relay = (
             pp_spec_stable_rows_enabled()
             and get_parallel().pp_size > 1
             and not self.spec_algorithm.is_none()
+        )
+        self._pp_prefill_result_async_d2h = (
+            envs.SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().pp_size > 1
+            and str(self.device).startswith("cuda")
+        )
+        self._pp_prefill_draft_async_d2h = (
+            self._pp_prefill_result_async_d2h
+            and self.spec_algorithm.is_eagle()
+            and not (
+                isinstance(self.disagg_metadata_buffers, MetadataBuffers)
+                and self.disagg_metadata_buffers.on_device
+            )
         )
 
         self.send_req_work = []
@@ -689,28 +1197,30 @@ class SchedulerPPMixin:
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
-        self.pp_comm_stream = None
-        self.pp_comm_stream_ctx = nullcontext()
-        if (
-            envs.SGLANG_PP_COMM_OVERLAP.get()
-            and torch.cuda.is_available()
-            and str(self.device).startswith("cuda")
-        ):
-            self.pp_comm_stream = allocate_distinct_stream(
-                self.device_module,
-                (self.schedule_stream, self.forward_stream, self.copy_stream),
+        if self.pp_comm_stream is None and envs.SGLANG_PP_COMM_OVERLAP.get():
+            self.pp_comm_stream = create_pp_comm_stream(
+                device=self.device,
+                device_module=self.device_module,
+                avoid_streams=(
+                    self.schedule_stream,
+                    self.forward_stream,
+                    self.copy_stream,
+                ),
             )
-            self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
-            logger.info(
-                "PP tensor communication overlap enabled on a dedicated CUDA stream"
-            )
+            if self.pp_comm_stream is not None:
+                self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
 
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
         ] = defaultdict(deque)
         self._pp_capacity_send_work: List[P2PWork] = []
-        self._pp_release_verdict_send_work: List[P2PWork] = []
-        self._pp_init_stage_capacity()
+        self._pp_verdict_send_work: List[P2PWork] = []
+        # Like the bootstrap poll forwards, the transfer-queue release decision
+        # forwards stay un-waited for the PP loop's depth.
+        self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
+        if not self._pp_stage_capacity_initialized:
+            self._pp_init_stage_capacity()
+            self._pp_stage_capacity_initialized = True
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so
@@ -769,35 +1279,13 @@ class SchedulerPPMixin:
         )
 
     def process_bootstrapped_queue(self: Scheduler):
-        self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
-
-    def _pp_pd_get_prefill_transferred_ids(self: Scheduler) -> Dict[str, bool]:
-        """Return {rid: failed} for the transfers every stage so far has concluded.
-
-        Each stage sends the KV of its own layers, so the stages can conclude the
-        same request differently: a client abort that lands after the first stage
-        finished sending fails the later stages only. The outcome travels with the
-        consensus (failed on any stage = failed on every stage) so every stage
-        releases the request through the same path and keeps its prefix cache in
-        step with the others.
-        """
-        succeeded, failed = self.get_rids(
-            self.disagg_prefill_transfer_queue,
-            True,
-            [KVPoll.Success],
-            [KVPoll.Failed],
-        )
-        curr_transferred = dict.fromkeys(succeeded, False)
-        curr_transferred.update(dict.fromkeys(failed, True))
-        if self.pp_group.is_first_rank:
-            return curr_transferred
-        # Intersect with the previous stage's consensus; a failure anywhere wins.
-        prev_transferred = self._pp_recv_pyobj_from_prev_stage()
-        return {
-            rid: prev_transferred[rid] or rid_failed
-            for rid, rid_failed in curr_transferred.items()
-            if rid in prev_transferred
-        }
+        # Local-result eligibility shares the bootstrap poll with parked requests.
+        if self._pp_pd_local_result_on or defers_decode_allocation(
+            get_disagg().disaggregation_decode_allocation_policy
+        ):
+            self.move_bootstrapped_and_resolve_parked_pp(self.waiting_queue)
+        else:
+            self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
 
     def _pp_pd_send_consensus_bootstrapped_ids(
         self: Scheduler,
@@ -806,7 +1294,6 @@ class SchedulerPPMixin:
         consensus_bootstrapped_rids: List[str],
         bootstrapped_rids: List[str],
     ):
-        # 3 (Release): send the release rids from last stage to the first stage
         send_consensus_bootstrapped_work = []
         if self.pp_group.is_last_rank:
             if bmbs[next_first_rank_mb_id] is not None:
@@ -814,7 +1301,6 @@ class SchedulerPPMixin:
                 send_consensus_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
                     consensus_bootstrapped_rids, async_send=True
                 )
-        # 4 (Release): send the release rids from non last rank to the next rank
         else:
             if consensus_bootstrapped_rids is not None:
                 send_consensus_bootstrapped_work = self._pp_send_pyobj_to_next_stage(
@@ -836,7 +1322,6 @@ class SchedulerPPMixin:
                 send_release_work = self._pp_send_pyobj_to_next_stage(
                     release_rids, async_send=True
                 )
-        # 4 (Release): send the release rids from non last rank to the next rank
         else:
             if release_rids is not None:
                 send_release_work = self._pp_send_pyobj_to_next_stage(
@@ -851,6 +1336,115 @@ class SchedulerPPMixin:
         event = self.device_module.Event()
         event.record(self.pp_comm_stream)
         return event
+
+    def maybe_init_pp_copy_engine(self: Scheduler) -> None:
+        """Choose the PP transport and set up the copy engine's staging, before KV
+        sizing measures free memory; collective over the PP group."""
+        parallel = get_parallel()
+        if parallel.pp_size == 1:
+            return
+        model_runner = self.tp_worker.model_runner
+        refusal = copy_engine_refusal(
+            backend=parallel.pp_transport_backend,
+            disaggregation_mode=get_disagg().disaggregation_mode,
+            on_cuda=is_cuda() and str(model_runner.device).startswith("cuda"),
+            attn_tp_size=parallel.attn_tp_size,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            enable_pd_role_switch=get_disagg().enable_pd_role_switch,
+        )
+        if refusal is None:
+            device = torch.device(model_runner.device, model_runner.gpu_id)
+            refusal, staging_bytes = agree_on_copy_engine(
+                cpu_group=parallel.pp_group.cpu_group,
+                device=device,
+                staging_bytes=self._pp_copy_engine_staging_bytes(model_runner),
+            )
+        if refusal is None:
+            self.pp_copy_engine, refusal = set_up_pp_copy_engine(
+                cpu_group=parallel.pp_group.cpu_group,
+                device_group=parallel.pp_group.device_group,
+                rank=parallel.pp_group.rank_in_group,
+                world_size=parallel.pp_group.world_size,
+                staging_bytes=staging_bytes,
+                device=device,
+            )
+        if refusal is None:
+            logger.info(
+                "PP transport: copy_engine, %.1f MiB of staging",
+                staging_bytes / (1 << 20),
+            )
+        elif parallel.pp_transport_backend == "copy_engine":
+            logger.warning("PP transport: nccl (%s)", refusal)
+        else:
+            logger.info("PP transport: nccl")
+
+    def _pp_copy_engine_staging_bytes(self: Scheduler, model_runner) -> int:
+        """Bytes of the largest proxy this stage receives: one prefill forward of
+        the chunk size, or of the prefill token budget that dynamic chunking may
+        reach or that bounds an unchunked prefill."""
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size
+        chunked = chunk is not None and chunk > 0
+        num_tokens = chunk if chunked else schedule.max_prefill_tokens
+        if chunked and schedule.enable_dynamic_chunking:
+            num_tokens = max(chunk, schedule.max_prefill_tokens)
+        model_config = model_runner.model_config
+        with torch.device("meta"):
+            tensors = allocate_pp_proxy_tensors(
+                max_num_tokens=num_tokens,
+                max_hidden_tokens=num_tokens,
+                hidden_size=model_config.hidden_size,
+                dtype=model_runner.dtype,
+                hc_hidden_size=model_config.hc_hidden_size,
+                pp_proxy_topk_size=model_runner.get_pp_proxy_topk_size(),
+                pp_proxy_residual_num_blocks=(
+                    model_runner.get_pp_proxy_residual_num_blocks()
+                ),
+                pp_proxy_dspark_hidden_size=(
+                    model_runner.get_pp_proxy_dspark_hidden_size()
+                ),
+            )
+        return plan_layout(list(tensors.items()))[1]
+
+    def _pp_send_proxy_by_copy_engine(
+        self: Scheduler,
+        tensor_dict: Dict[str, torch.Tensor],
+        *,
+        ready_event: torch.Event,
+    ) -> Optional[List[P2PWork]]:
+        """Stage the dict's device tensors for the next rank and send the rest, with
+        the staging descriptor, on the CPU channel; None to use the NCCL path."""
+        tensors = [
+            (key, value)
+            for key, value in tensor_dict.items()
+            if isinstance(value, torch.Tensor) and not value.is_cpu
+        ]
+        staged = self.pp_copy_engine.send(tensors, ready_event=ready_event)
+        if staged is None:
+            logger.warning_once(
+                "A PP proxy exceeds the copy-engine staging; sending it over NCCL."
+            )
+            return None
+        descriptor, self._pp_copy_engine_proxy_staged = staged
+        message = {
+            key: value
+            for key, value in tensor_dict.items()
+            if not (isinstance(value, torch.Tensor) and not value.is_cpu)
+        }
+        message[_COPY_ENGINE_KEY] = descriptor
+        return self.pp_group.send_tensor_dict(
+            tensor_dict=message, all_gather_group=None, async_send=True
+        )
+
+    def _pp_pull_copy_engine_message(
+        self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
+    ) -> torch.Event:
+        """Replace the descriptor of a copy-engine message by its pulled tensors."""
+        tensors, pulled = self.pp_copy_engine.recv(
+            tensor_dict.pop(_COPY_ENGINE_KEY), device=self.device
+        )
+        tensor_dict.update(tensors)
+        return pulled
 
     def _pp_commit_comm_work(
         self: Scheduler,
@@ -872,6 +1466,13 @@ class SchedulerPPMixin:
             self.send_proxy_work,
             fence_next_forward=self.send_proxy_requires_forward_fence,
         )
+        if (
+            self.send_proxy_requires_forward_fence
+            and self._pp_copy_engine_proxy_staged is not None
+        ):
+            # The graph's output buffers are free once staged.
+            self.pp_send_done_event = self._pp_copy_engine_proxy_staged
+        self._pp_copy_engine_proxy_staged = None
         self.send_proxy_requires_forward_fence = False
 
     def _pp_wait_forward_dependencies(self: Scheduler) -> None:
@@ -909,16 +1510,19 @@ class SchedulerPPMixin:
         return next_pp_outputs, next_batch_result, d2h_event
 
     def _pp_send_reqs_to_next_stage(self: Scheduler, recv_reqs: List) -> List[P2PWork]:
-        work = self._pp_send_pyobj_to_next_stage(
-            strip_mm_features_for_pp_relay(recv_reqs), async_send=True
+        work = self.request_receiver.send_pp_reqs(
+            strip_mm_features_for_pp_relay(recv_reqs)
         )
         # The next stage receives a verdict only once it has these requests.
-        work += self._pp_release_verdict_send_work
-        self._pp_release_verdict_send_work = []
+        work += self._pp_verdict_send_work
+        self._pp_verdict_send_work = []
         return work
 
     def _pp_send_pyobj_to_next_stage(
-        self: Scheduler, data, async_send: bool = False, tag: int = 0
+        self: Scheduler,
+        data,
+        async_send: bool = False,
+        tag: int = 0,
     ):
         p2p_work = []
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
@@ -940,41 +1544,44 @@ class SchedulerPPMixin:
             )
         return p2p_work
 
-    def _pp_pass_release_verdict(
+    def _pp_pass_verdict(
         self: Scheduler,
-        output: ReleaseMemoryOccupationReqOutput,
-        recv_req: ReleaseMemoryOccupationReqInput,
+        output: Union[ReleaseMemoryOccupationReqOutput, RpcReqOutput],
+        recv_req: Union[ReleaseMemoryOccupationReqInput, RpcReqInput],
     ) -> None:
         """Fold this stage's verdict into the earlier stages' and send it on."""
         if self.pp_group.is_first_rank:
-            first_stage_released = output.success
-            if first_stage_released:
-                self._pp_release_reqs_awaiting_verdict += (recv_req,)
+            first_stage_ok = output.success
+            if first_stage_ok:
+                self._pp_reqs_awaiting_verdict += (recv_req,)
             else:
-                # A busy pipeline stalls if this stage waits on a later one.
+                # Answer a failure at once: a release fails on a busy pipeline,
+                # which stalls if this stage waits on a later one.
                 self.send_control_output(output, recv_req)
         else:
-            first_stage_released, earlier = self._pp_recv_pyobj_from_prev_stage(
-                tag=_RELEASE_VERDICT_TAG
+            first_stage_ok, earlier = self._pp_recv_pyobj_from_prev_stage(
+                tag=_VERDICT_TAG
             )
             if not earlier.success:
                 output = earlier
         if not self.pp_group.is_last_rank:
-            self._pp_release_verdict_send_work += self._pp_send_pyobj_to_next_stage(
-                [first_stage_released, output],
+            self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
+                [first_stage_ok, output],
                 async_send=True,
-                tag=_RELEASE_VERDICT_TAG,
+                tag=_VERDICT_TAG,
             )
-        elif first_stage_released:
-            # Blocking: the first stage is idle and receives at the end of its iteration.
-            self._pp_send_pyobj_to_next_stage([output], tag=_RELEASE_VERDICT_TAG)
+        elif first_stage_ok:
+            # Blocking: a verdict is awaited only on an idle pipeline (a release
+            # succeeds only then, and an Engine RPC cannot overlap generation),
+            # and the first stage receives it at the end of its iteration.
+            self._pp_send_pyobj_to_next_stage([output], tag=_VERDICT_TAG)
 
-    def _pp_answer_release_requests(self: Scheduler) -> None:
+    def _pp_answer_verdict_requests(self: Scheduler) -> None:
         """Blocks on the last stage, so runs after the iteration's sends."""
-        for recv_req in self._pp_release_reqs_awaiting_verdict:
-            (verdict,) = self._pp_recv_pyobj_from_prev_stage(tag=_RELEASE_VERDICT_TAG)
+        for recv_req in self._pp_reqs_awaiting_verdict:
+            (verdict,) = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
             self.send_control_output(verdict, recv_req)
-        self._pp_release_reqs_awaiting_verdict = ()
+        self._pp_reqs_awaiting_verdict = ()
 
     def _pp_recv_pyobj_from_prev_stage(self: Scheduler, tag: int = 0):
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
@@ -1005,6 +1612,8 @@ class SchedulerPPMixin:
         tensor_dict = {
             "next_token_ids": result.next_token_ids,
         }
+        if result.pp_failed_load_rids:
+            tensor_dict[_PP_FAILED_LOAD_KEY] = result.pp_failed_load_rids
 
         if self._pp_spec_relay and result.accept_lens is not None:
             # PP+spec verify round: earlier stages need the accept results to
@@ -1076,6 +1685,12 @@ class SchedulerPPMixin:
                 "Consider adding msg_type='proxy' or 'output' to avoid recv conflicts."
             )
         tensor_dict["__msg_type__"] = msg_type
+        if self.pp_copy_engine is not None and msg_type == "proxy":
+            p2p_work = self._pp_send_proxy_by_copy_engine(
+                tensor_dict, ready_event=ready_event
+            )
+            if p2p_work is not None:
+                return p2p_work
         p2p_work = []
         with self.pp_comm_stream_ctx:
             if ready_event is not None:
@@ -1083,7 +1698,17 @@ class SchedulerPPMixin:
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
                     tensor_dict=tensor_dict,
-                    all_gather_group=(self.attn_tp_group),
+                    # Send last-stage outputs in full to stage 0 to avoid an
+                    # AllGather on the model group during graph replay.
+                    # The forward direction stays sharded for proxy messages.
+                    all_gather_group=(
+                        None
+                        if _is_npu
+                        and get_parallel().pp_size == 2
+                        and self.pp_group.is_last_rank
+                        and msg_type == "output"
+                        else self.attn_tp_group
+                    ),
                     async_send=async_send,
                 )
             )
@@ -1123,6 +1748,8 @@ class SchedulerPPMixin:
                     all_gather_group=all_gather_group
                 )
                 recv_event = self._pp_record_comm_event()
+            if _COPY_ENGINE_KEY in tensor_dict:
+                recv_event = self._pp_pull_copy_engine_message(tensor_dict)
             received_kind = tensor_dict.get("__msg_type__", "default")
             if received_kind == expected_kind:
                 if received_kind == "default":
@@ -1154,7 +1781,13 @@ class SchedulerPPMixin:
     ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]:
         return self._pp_recv_typed_dict(
             expected_kind="output",
-            all_gather_group=(self.attn_tp_group),
+            all_gather_group=(
+                None
+                if _is_npu
+                and get_parallel().pp_size == 2
+                and self.pp_group.is_first_rank
+                else self.attn_tp_group
+            ),
         )
 
     def _pp_make_skip_output_result(
@@ -1162,8 +1795,9 @@ class SchedulerPPMixin:
         batch: ScheduleBatch,
         mb_metadata: Optional[PPBatchMetadata],
     ):
-        bs = len(batch.reqs)
-        placeholder = torch.zeros(bs, dtype=torch.int64, device=self.device)
+        # On the host: read back from the device, it would wait for the schedule
+        # stream, which follows the newest forward.
+        placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64)
         # next_pp_outputs = None so non-last ranks skip forwarding
         # (pp_outputs is None gate). Placeholder carried in
         # batch_result.next_token_ids for process_batch_result_prefill.
@@ -1183,6 +1817,20 @@ class SchedulerPPMixin:
         )
         d2h_event = self._pp_result_done_event(mb_metadata, side_stream=True)
         return None, batch_result, d2h_event
+
+    def _pp_should_exchange_outputs_before_forward(
+        self: Scheduler,
+        cur_batch: Optional[ScheduleBatch],
+    ) -> bool:
+        return _pp_exchange_outputs_before_forward(
+            cur_batch=cur_batch,
+            spec_relay=self._pp_spec_relay,
+            is_last_rank=self.pp_group.is_last_rank,
+            async_batch_depth=get_parallel().pp_async_batch_depth,
+        )
+
+    def _pp_output_copy_waits_schedule_stream(self: Scheduler) -> bool:
+        return True
 
     def _pp_result_done_event(
         self: Scheduler,
@@ -1205,6 +1853,22 @@ class SchedulerPPMixin:
         event.record(stream)
         return event
 
+    def _pp_apply_linker_verdict(
+        self: Scheduler,
+        batch: ScheduleBatch,
+        mb_metadata: PPBatchMetadata,
+        failed_rids: Tuple[str, ...],
+    ) -> None:
+        linker_load_reqs = mb_metadata.linker_load_reqs
+        if failed_rids:
+            rows = linker_load_reqs or tuple(batch.reqs)
+            failed = self.tree_cache.mark_failed_linker_loads(rows, failed_rids)
+            if self.chunked_req in failed:
+                # Stop the next chunk before it can cache or transfer failed KV.
+                self._pending_chunked_abort_req = self.chunked_req
+        for req in linker_load_reqs or ():
+            req.pp_linker_verdict_pending = False
+
     def _pp_prep_batch_result(
         self: Scheduler,
         batch: ScheduleBatch,
@@ -1215,6 +1879,10 @@ class SchedulerPPMixin:
         extend_input_len_per_req = None
         extend_logprob_start_len_per_req = None
         routed_experts_rows = pp_outputs.tensors.pop(PP_ROUTED_EXPERTS_KEY, None)
+        # Not popped: the outputs travel on to the next stage, which applies it too.
+        failed_load_rids = pp_outputs.tensors.get(_PP_FAILED_LOAD_KEY, ())
+        if failed_load_rids or mb_metadata.linker_load_reqs is not None:
+            self._pp_apply_linker_verdict(batch, mb_metadata, failed_load_rids)
 
         if (
             batch.return_logprob
@@ -1319,6 +1987,16 @@ class SchedulerPPMixin:
             )
 
             next_draft_input = make_next_draft_input(
+                bonus_tokens=next_token_ids,
+                new_seq_lens=batch.seq_lens,
+            )
+            batch.spec_info = next_draft_input
+        elif batch.spec_algorithm.is_dflash():
+            from sglang.srt.speculative.draft_worker_common import (
+                make_draft_input_v2,
+            )
+
+            next_draft_input = make_draft_input_v2(
                 bonus_tokens=next_token_ids,
                 new_seq_lens=batch.seq_lens,
             )
@@ -1599,9 +2277,9 @@ class SchedulerPPMixin:
             if tree_mask_buf is not None or mask_mode == TreeMaskMode.QLEN_ONLY:
                 seq_lens_sum = 0  # preallocated / bs-sized -> kernel ignores it
             else:
-                # Conservative upper bound; backend-agnostic (not every
-                # attention backend exposes max_context_len).
-                seq_lens_sum = bs * self.tp_worker.model_runner.model_config.context_len
+                # Conservative upper bound: no request outgrows its row.
+                req_to_token_pool = self.tp_worker.model_runner.req_to_token_pool
+                seq_lens_sum = bs * req_to_token_pool.row_width
 
         (
             tree_mask,
@@ -1649,14 +2327,24 @@ class SchedulerPPMixin:
     ) -> List[P2PWork]:
         send_output_work = []
         if self.pp_group.is_last_rank:
-            # send ready PP output to rank 0
             target = mbs[next_first_rank_mb_id]
             if target is not None:
                 q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
-                if (
+                if self.mb_metadata[next_first_rank_mb_id].pd_local_result:
+                    # This stage processes them itself; nothing to send. Keep the
+                    # send's wait: the next proxy receive and its TP all-gather must
+                    # not run beside this forward's TP all-reduces (hangs on ROCm).
+                    with self.pp_comm_stream_ctx:
+                        self.device_module.current_stream().wait_event(q_event)
+                    self._pp_local_outputs[next_first_rank_mb_id] = (
+                        q_event,
+                        pp_outputs_to_send,
+                    )
+                elif (
                     not target.forward_mode.is_prebuilt()
                     and not _pp_can_skip_output_comm(target)
                 ):
+                    pp_output_rows_to_lists(pp_outputs_to_send.tensors, q_event)
                     with torch.profiler.record_function("send_res_dict_to_next_stage"):
                         send_output_work = self._pp_send_dict_to_next_stage(
                             pp_outputs_to_send.tensors,
@@ -1664,7 +2352,6 @@ class SchedulerPPMixin:
                             msg_type="output",
                             ready_event=q_event,
                         )
-        # send the outputs from the last round to let the next stage worker run post processing
         if not self.pp_group.is_last_rank:
             if pp_outputs:
                 with torch.profiler.record_function("send_res_dict_to_next_stage"):
@@ -1738,6 +2425,11 @@ class SchedulerPPMixin:
                     self._pp_make_skip_output_result(target, mb_metadata[next_mb_id])
                 )
                 return
+            if mb_metadata[next_mb_id].pd_local_result:
+                next_pp_outputs, batch_result, d2h_event = self._pp_make_local_result(
+                    target, mb_metadata[next_mb_id], next_mb_id
+                )
+                return
             with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
                 # An early recv spins on an SM and can stall or hang kernels that need every SM
                 # (e.g. flashinfer MLA); set SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD=1 then.
@@ -1755,12 +2447,20 @@ class SchedulerPPMixin:
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
                 next_pp_outputs = PPProxyTensors(tensor_dict)
             with self.copy_stream_ctx:
-                self.copy_stream.wait_stream(self.schedule_stream)
+                if self._pp_output_copy_waits_schedule_stream():
+                    self.copy_stream.wait_stream(self.schedule_stream)
                 if output_recv_event is not None:
                     self.copy_stream.wait_event(output_recv_event)
                 batch_result = self._pp_prep_batch_result(
                     target, mb_metadata[next_mb_id], next_pp_outputs
                 )
+                if self._pp_prefill_result_async_d2h:
+                    # Before the result event, so its synchronize covers the copies.
+                    copy_pp_prefill_result_to_host(
+                        batch_result,
+                        copy_draft=self._pp_prefill_draft_async_d2h
+                        and any(req is not target.chunked_req for req in target.reqs),
+                    )
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None
@@ -1811,7 +2511,6 @@ class SchedulerPPMixin:
 
         all_gather_group = self.attn_tp_group
 
-        # ---- Prepare send dict ----
         # On NPU, always send something (full output or a lightweight skip
         # marker) so the peer's recv in batch_isend_irecv always has a
         # matching send.  Without this, SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM
@@ -1830,6 +2529,7 @@ class SchedulerPPMixin:
                     else:
                         self.device_module.current_stream().wait_event(q_event)
                         send_dict = dict(pp_outputs_to_send.tensors)
+                        pp_output_rows_to_lists(send_dict, q_event)
                         send_dict["__msg_type__"] = "output"
         elif pp_outputs:
             if pp_outputs.tensors.get("__skip__"):
@@ -1838,7 +2538,6 @@ class SchedulerPPMixin:
                 send_dict = dict(pp_outputs.tensors)
                 send_dict["__msg_type__"] = "output"
 
-        # ---- Determine recv conditions ----
         # NOTE: skip_recv is NOT computed here.  The skip decision is made
         # by the sender (last rank) and communicated via the __skip__
         # marker.  The receiver always participates in the
@@ -1868,14 +2567,17 @@ class SchedulerPPMixin:
                     )
                     d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
 
-        # ---- Execute communication ----
         if send_dict is not None and should_recv:
             # Paired send + recv via batch_isend_irecv
             with torch.profiler.record_function("send_recv_res_dict"):
                 recv_dict = self.pp_group.send_recv_tensor_dict(
                     send_tensor_dict=send_dict,
-                    send_all_gather_group=all_gather_group,
-                    recv_all_gather_group=all_gather_group,
+                    send_all_gather_group=(
+                        None if self.pp_group.is_last_rank else all_gather_group
+                    ),
+                    recv_all_gather_group=(
+                        None if self.pp_group.is_first_rank else all_gather_group
+                    ),
                 )
             _handle_recv_dict(recv_dict)
         elif send_dict is not None:
@@ -1899,6 +2601,12 @@ class SchedulerPPMixin:
         mb_metadata: List[Optional[PPBatchMetadata]],
         last_rank_comm_queue: deque,
     ):
+        layout = self._pp_check_batch_layout(cur_batch, pp_proxy_tensors)
+        verdict_chunked_req = self._pp_mark_linker_verdict_batch(cur_batch)
+        pd_local_result = self._pp_pd_local_result(cur_batch)
+        earlier_failures = ()
+        if pp_proxy_tensors is not None:
+            earlier_failures = pp_proxy_tensors.tensors.pop(_PP_FAILED_LOAD_KEY, ())
         with torch.profiler.record_function("run_batch"):
             with self.forward_stream_ctx:
                 self._pp_wait_forward_dependencies()
@@ -1914,6 +2622,14 @@ class SchedulerPPMixin:
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
+                if verdict_chunked_req is not None:
+                    # After run_batch, so this forward's own early send still runs.
+                    verdict_chunked_req.pp_linker_verdict_pending = True
+                if earlier_failures:
+                    result.pp_failed_load_rids = tuple(
+                        dict.fromkeys((*earlier_failures, *result.pp_failed_load_rids))
+                    )
+                self._pp_attach_proxy_metadata(result, layout)
                 set_time_batch(
                     cur_batch.reqs,
                     "set_run_batch_cpu_end_time",
@@ -1924,6 +2640,9 @@ class SchedulerPPMixin:
                 event.record(self.device_module.current_stream())
                 mb_metadata[mb_id] = PPBatchMetadata(
                     can_run_cuda_graph=result.can_run_cuda_graph,
+                    linker_load_reqs=(
+                        tuple(cur_batch.reqs) if cur_batch.pp_linker_load else None
+                    ),
                     fwd_batch=_pp_snapshot_forward_batch(cur_batch),
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
                     fpm_timing=result.fpm_timing,
@@ -1931,18 +2650,84 @@ class SchedulerPPMixin:
                     forward_launch=result.forward_launch,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
+                    pd_local_result=pd_local_result,
                 )
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth
+                    tensor_dict = self._pp_prepare_tensor_dict(result, cur_batch)
+                    ready_event = event
+                    if mb_metadata[mb_id].pd_local_result:
+                        # Kept until this stage processes the micro-batch: copy
+                        # out of buffers a later forward (a CUDA graph replay) reuses.
+                        tensor_dict = {
+                            key: value.clone() if torch.is_tensor(value) else value
+                            for key, value in tensor_dict.items()
+                        }
+                        ready_event = self.device_module.Event()
+                        ready_event.record(self.device_module.current_stream())
+                    elif pp_output_rows_to_host(tensor_dict):
+                        # The send waits for these copies, which follow the forward.
+                        ready_event = self.device_module.Event()
+                        ready_event.record(self.device_module.current_stream())
                     last_rank_comm_queue.append(
-                        (
-                            event,
-                            PPProxyTensors(
-                                self._pp_prepare_tensor_dict(result, cur_batch)
-                            ),
-                        )
+                        (ready_event, PPProxyTensors(tensor_dict))
                     )
         return result, event
+
+    def _pp_check_batch_layout(
+        self: Scheduler,
+        cur_batch: ScheduleBatch,
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> Optional[tuple]:
+        """With the external linker every stage admits from its own tree; an
+        extend's requests and prepared lengths must match the first stage's."""
+        if not self.enable_unified_cache_external_linker or (
+            cur_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        ):
+            return None
+        self._pp_layout_launch_seq += 1
+        layout = _pp_batch_layout(cur_batch, self._pp_layout_launch_seq)
+        if not self.pp_group.is_first_rank:
+            _pp_validate_batch_layout(pp_proxy_tensors, layout, cur_batch)
+        return layout
+
+    def _pp_mark_linker_verdict_batch(
+        self: Scheduler, cur_batch: ScheduleBatch
+    ) -> Optional[Req]:
+        # The first forward covering a published boundary carries its load
+        # verdict; every stage picks the same one, whether or not it loaded.
+        cur_batch.pp_linker_load = False
+        if not (
+            self.enable_unified_cache_external_linker
+            and cur_batch.forward_mode.is_extend()
+        ):
+            return None
+        verdict_chunked_req = None
+        for req in cur_batch.reqs:
+            end = req.pp_linker_verdict_end
+            if end and req.extend_end >= end:
+                cur_batch.pp_linker_load = True
+                req.pp_linker_verdict_end = 0
+                if req is cur_batch.chunked_req:
+                    verdict_chunked_req = req
+        return verdict_chunked_req
+
+    def _pp_attach_proxy_metadata(
+        self: Scheduler, result: GenerationBatchResult, layout: Optional[tuple]
+    ) -> None:
+        if self.pp_group.is_last_rank:
+            return
+        metadata = {}
+        if layout is not None:
+            metadata[_PP_BATCH_LAYOUT_KEY] = layout
+        if result.pp_failed_load_rids:
+            metadata[_PP_FAILED_LOAD_KEY] = result.pp_failed_load_rids
+        if metadata:
+            # Attach to a private wrapper, never the graph's cached output.
+            proxy = result.pp_hidden_states_proxy_tensors
+            result.pp_hidden_states_proxy_tensors = PPProxyTensors(
+                {**proxy.tensors, **metadata}
+            )
 
     def get_rids(
         self: Scheduler, req_queue: List[Req], is_send: bool, *poll_statuses_group

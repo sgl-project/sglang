@@ -66,7 +66,8 @@ pub fn dynamo_tool_parser_name(parser: &str) -> &str {
     match parser {
         "llama3" => "llama3_json",
         "qwen" => "qwen25",
-        "glm" | "glm45" => "glm47",
+        "glm" => "glm47",
+        "inkling2" => "inkling",
         other => other,
     }
 }
@@ -114,6 +115,13 @@ pub fn tool_constraint(
     let Some(parser) = parser else {
         return Ok(None);
     };
+    // Inkling2Detector shares Inkling's wire format but opts out of non-strict auto tags.
+    if parser == "inkling2"
+        && *tool_choice == ToolChoice::Auto
+        && !tools.iter().any(|tool| tool.strict.unwrap_or(false))
+    {
+        return Ok(None);
+    }
     let parser = dynamo_tool_parser_name(parser);
     let config = get_tool_parser_map()
         .get(parser)
@@ -257,6 +265,7 @@ where
                                 name: named.then_some(call.name),
                                 arguments: Some(call.parameters),
                             }),
+                            custom: None,
                         }
                     });
                     choice.delta.tool_calls = Some(calls.collect());
@@ -337,7 +346,8 @@ mod tests {
     fn tool_parser_aliases() {
         assert_eq!(dynamo_tool_parser_name("llama3"), "llama3_json");
         assert_eq!(dynamo_tool_parser_name("qwen"), "qwen25");
-        assert_eq!(dynamo_tool_parser_name("glm45"), "glm47");
+        assert_eq!(dynamo_tool_parser_name("glm"), "glm47");
+        assert_eq!(dynamo_tool_parser_name("inkling2"), "inkling");
         assert_eq!(dynamo_tool_parser_name("deepseekv4"), "deepseekv4");
     }
 
@@ -377,6 +387,28 @@ mod tests {
             tag["format"]["tags"][0]["content"]["json_schema"]["required"][0],
             "city"
         );
+    }
+
+    #[test]
+    fn inkling2_auto_only_constrains_strict_tools() {
+        let auto = |parser, strict| {
+            tool_constraint(
+                Some(parser),
+                &ToolChoice::Auto,
+                &[tool("weather", strict)],
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(auto("inkling2", false), None);
+        assert!(matches!(
+            auto("inkling2", true),
+            Some(ToolConstraint::StructuralTag(_))
+        ));
+        assert!(matches!(
+            auto("inkling", false),
+            Some(ToolConstraint::StructuralTag(_))
+        ));
     }
 
     #[test]

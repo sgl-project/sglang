@@ -10,7 +10,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.decode import DecodeReqToTokenPool  # noqa: E402
-from sglang.srt.mem_cache import kv_cache_configurator as kcc  # noqa: E402
+from sglang.srt.mem_cache.kv_cache_configurator import configurator as kcc  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -59,7 +59,11 @@ class TestDecodeTableInitPools(CustomTestCase):
                     features=SimpleNamespace(enable_memory_saver=False)
                 ),
             ),
-            patch.object(kcc, "get_req_to_token_extra_context_len", return_value=0),
+            patch.object(
+                kcc,
+                "get_req_to_token_row_width",
+                side_effect=lambda context_len: context_len,
+            ),
             patch.object(kcc, "is_deepseek_dsa", return_value=False),
             patch.object(kcc, "is_deepseek_v4", return_value=False),
             patch.object(

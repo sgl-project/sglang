@@ -21,15 +21,18 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.utils.common import round_up
 from sglang.srt.utils.device import is_sm80_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import (
+    _run_single_gemm,
     awq_marlin_quantize,
     make_nvfp4_weight_and_ref,
     marlin_quantize,
 )
 
-register_cuda_ci(est_time=720, stage="extra-a", runner_config="1-gpu-large")
+# A cold SM90 run takes about 25 minutes to build and exercise these variants.
+register_cuda_ci(est_time=1500, stage="extra-a", runner_config="1-gpu-large")
 
 
 def stack_and_dev(tensors: list[torch.Tensor]):
@@ -86,60 +89,6 @@ def _setup_moe_weights(e, n, k, quant_type, group_size, act_order, dtype):
     zeros = stack_and_dev(zeros_l) if zeros_l else None
 
     return w_ref, qweight, scales, zeros, g_idx, sort_indices
-
-
-def _run_single_gemm(
-    fn,
-    a,
-    c,
-    qweight,
-    scales,
-    zeros,
-    g_idx,
-    sort_indices,
-    workspace,
-    sorted_token_ids,
-    expert_ids,
-    num_tokens_post_padded,
-    topk_weights,
-    quant_type,
-    block_size_m,
-    topk,
-    size_m,
-    size_n,
-    size_k,
-    mul_topk_weights,
-    is_k_full,
-    use_atomic_add,
-):
-    return fn(
-        a,
-        c,
-        qweight,
-        None,  # b_bias
-        scales,
-        None,  # global_scale
-        zeros,
-        g_idx,
-        sort_indices,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        moe_block_size=block_size_m,
-        top_k=topk,
-        mul_topk_weights=mul_topk_weights,
-        is_ep=False,
-        b_q_type=quant_type,
-        size_m=size_m,
-        size_n=size_n,
-        size_k=size_k,
-        is_k_full=is_k_full,
-        use_atomic_add=use_atomic_add,
-        use_fp32_reduce=True,
-        is_zp_float=False,
-    )
 
 
 def generate_test_cases():
@@ -408,6 +357,29 @@ def test_fused_marlin_moe_large_non_ep_schedule(m, has_bias):
     # The existing BF16/4-bit bias path has a few large-batch outliers just
     # above 0.04 even without the compile-time specialization.
     torch.testing.assert_close(output, output_ref.to(dtype), rtol=0.04, atol=0.06)
+
+
+def test_nvfp4_marlin_prep_refuses_a_split_scale_group():
+    """MoE TP32 over a 768-wide expert leaves 24 columns per rank, which splits
+    w2's 16-value block-scale groups, so weight prep refuses the shard before
+    padding it into a GEMM2 that has no scale layout."""
+    e, hidden, intermediate = 2, 256, 24
+    layer = torch.nn.Module()
+    layer.quant_config = SimpleNamespace(group_size=16)
+    layer.moe_runner_config = SimpleNamespace(is_gated=True)
+    layer.params_dtype = torch.bfloat16
+    for name, shape, dtype in (
+        ("w13_weight", (e, 2 * intermediate, hidden // 2), torch.uint8),
+        ("w2_weight", (e, hidden, intermediate // 2), torch.uint8),
+        ("w13_weight_scale", (e, 2 * intermediate, hidden // 16), torch.bfloat16),
+        ("w2_weight_scale", (e, hidden, intermediate // 16), torch.bfloat16),
+        ("w13_weight_scale_2", (e,), torch.bfloat16),
+        ("w2_weight_scale_2", (e,), torch.bfloat16),
+    ):
+        tensor = torch.zeros(shape, dtype=dtype)
+        setattr(layer, name, torch.nn.Parameter(tensor, requires_grad=False))
+    with pytest.raises(ValueError, match="divisible by 16"):
+        prepare_moe_nvfp4_layer_for_marlin(layer)
 
 
 @pytest.mark.skipif(
@@ -881,7 +853,6 @@ def _check_marlin_inactive_routes(
     ):
         flags = get_flags().moe
         flag_values = {name: getattr(flags, name) for name in flags.__struct_fields__}
-        flag_values["in_speculative_scope"] = False
         with (
             flags.override(**flag_values),
             get_parallel().override(
@@ -1232,7 +1203,9 @@ def test_moe_wna16_marlin_inactive_output_ownership(has_inactive_prefix_count):
 @pytest.mark.parametrize("use_expert_map", [False, True])
 @pytest.mark.parametrize("weight_first", [False, True])
 @pytest.mark.parametrize("fused_norm", [False, True])
-@pytest.mark.parametrize("hidden,intermediate", [(256, 256), (512, 128)])
+@pytest.mark.parametrize(
+    "hidden,intermediate", [(256, 256), (512, 128), (256, 96), (256, 160)]
+)
 def test_muse_marlin_inactive_routes(
     fused_norm, hidden, intermediate, weight_first, use_expert_map
 ):
@@ -1251,9 +1224,12 @@ def test_muse_marlin_inactive_routes(
     layer.quant_config = SimpleNamespace(group_size=16)
     layer.moe_runner_config = SimpleNamespace(is_gated=True)
     layer.params_dtype = dtype
+    layer.expert_tp_size = 1
     layer.intermediate_size_per_partition = intermediate
     layer.num_local_experts = local_experts
     layer.global_num_experts = 4 if use_expert_map else local_experts
+    # The test shapes are not the tuned SM90 W4A16 shape; exercise the Marlin path.
+    layer.use_fused_w4a16 = False
     layer._expert_map = (
         torch.tensor([-1, -1, 0, 1], device="cuda", dtype=torch.int32)
         if use_expert_map
@@ -1329,8 +1305,10 @@ def test_muse_marlin_inactive_routes(
         projection_buffers[::2], projection_buffers[1::2]
     ):
         assert gate_up_buffer.data_ptr() == down_buffer.data_ptr()
+        # Marlin prep pads each gated half to a multiple of 64.
+        padded = round_up(intermediate, 64)
         assert down_buffer.untyped_storage().nbytes() == (
-            rows * topk * max(2 * intermediate, hidden) * x.element_size()
+            rows * topk * max(2 * padded, hidden) * x.element_size()
         )
     torch.testing.assert_close(mapped, local_ids, rtol=0, atol=0)
     expected_experts = torch.zeros((rows, topk, hidden), device="cuda", dtype=dtype)

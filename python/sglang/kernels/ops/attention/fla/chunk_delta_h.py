@@ -2,12 +2,14 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import functools
 import os
 from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 
 from sglang.kernels.ops.attention.fla.index import (
     prepare_chunk_indices,
@@ -18,12 +20,74 @@ from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
     is_nvidia_hopper,
 )
+from sglang.srt.utils import is_hip
 
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
 GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "32"))
 GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
 GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
+
+_CHUNK_H_BV_CANDIDATES = (64, 32, 16)
+
+
+@functools.lru_cache(maxsize=None)
+def _num_compute_units(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.lru_cache(maxsize=None)
+def _is_gfx950(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    arch = getattr(props, "gcnArchName", "") or getattr(props, "name", "")
+    return "gfx950" in arch
+
+
+def _select_chunk_h_config(
+    N: int, H: int, V: int, NT: int, is_varlen: bool, device_index: int
+) -> tuple[int, int, int]:
+    """Select the ROCm GDN `chunk_h` launch geometry as (BV, num_warps, num_stages).
+
+    Other targets keep the configured default (BV 32, 4 warps, 2 stages); MI300
+    also needs it to fit three stages in 64 KiB LDS. On gfx950 the grid is
+    (N * H, cdiv(V, BV)) and every program re-reads k and w for its V slice, so
+    BV is the widest tile that still fills three quarters of the CUs. Narrower
+    tiles only add redundant loads, wider ones leave CUs idle. A long recurrence
+    on a grid that does not already fill the device takes three stages, and the
+    BV=32 tile runs best on two warps.
+    """
+    BV, num_warps, num_stages = (
+        GDN_CHUNK_H_BV,
+        GDN_CHUNK_H_NUM_WARPS,
+        GDN_CHUNK_H_NUM_STAGES,
+    )
+    if _is_gfx950(device_index):
+        num_cus = _num_compute_units(device_index)
+        candidates = [bv for bv in _CHUNK_H_BV_CANDIDATES if bv <= V] or [16]
+        BV = next(
+            (bv for bv in candidates if triton.cdiv(V, bv) * N * H >= num_cus * 3 // 4),
+            candidates[-1],
+        )
+        chunks_per_seq = NT // max(N, 1) if is_varlen else NT
+        programs = triton.cdiv(V, BV) * N * H
+        num_warps = 2 if BV == 32 else 4
+        num_stages = 3 if chunks_per_seq >= 32 and programs <= num_cus else 2
+    # Explicit overrides win over the tuned choice.
+    if (bv_env := os.getenv("SGLANG_GDN_CHUNK_H_BV")) is not None:
+        BV = int(bv_env)
+    if (warps_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS")) is not None:
+        num_warps = int(warps_env)
+    if (stages_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES")) is not None:
+        num_stages = int(stages_env)
+    return BV, num_warps, num_stages
+
+
+def _chunk_count_bucket(num_chunks: int) -> int:
+    if guard_or_false(num_chunks <= 32):
+        return 0
+    if guard_or_false(num_chunks <= 128):
+        return 1
+    return 2
 
 
 @triton.autotune(
@@ -83,7 +147,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     USE_EXP2: tl.constexpr,
     TRACK_STATE: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = (
@@ -108,12 +173,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_h4 = tl.zeros([BV, 64], dtype=tl.float32)
 
     # calculate offset
-    h += ((boh * H + i_h) * V * K).to(tl.int64)
-    v += ((bos * H + i_h) * V).to(tl.int64)
-    k += ((bos * Hg + i_h // (H // Hg)) * K).to(tl.int64)
-    w += ((bos * H + i_h) * K).to(tl.int64)
+    # Widen before the products: casting afterwards only widens a wrapped int32.
+    bos, boh = bos.to(tl.int64), boh.to(tl.int64)
+    h += (boh * H + i_h) * V * K
+    v += (bos * H + i_h) * V
+    k += (bos * Hg + i_h // (H // Hg)) * K
+    w += (bos * H + i_h) * K
     if SAVE_NEW_VALUE:
-        v_new += ((bos * H + i_h) * V).to(tl.int64)
+        v_new += (bos * H + i_h) * V
     stride_v = H * V
     stride_h = H * V * K
     stride_k = Hg * K
@@ -136,9 +203,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     if TRACK_STATE:
         i_track = tl.load(track_chunk_idx + i_n).to(tl.int32)
-        p_track_base = track_state + (i_n * stride_track_state + i_h * V * K).to(
-            tl.int64
-        )
+        p_track_base = track_state + i_n.to(tl.int64) * stride_track_state + i_h * V * K
     else:
         i_track = -1
         p_track_base = track_state
@@ -188,18 +253,25 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_h4 = h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k4[None, :]
             tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), mask=m_h4)
 
-        if TRACK_STATE and i_t == i_track:
-            p_t1 = p_track_base + o_v[:, None] * K + o_k1[None, :]
-            tl.store(p_t1, b_h1, mask=m_h1)
-            if K > 64:
-                p_t2 = p_track_base + o_v[:, None] * K + o_k2[None, :]
-                tl.store(p_t2, b_h2, mask=m_h2)
-            if K > 128:
-                p_t3 = p_track_base + o_v[:, None] * K + o_k3[None, :]
-                tl.store(p_t3, b_h3, mask=m_h3)
-            if K > 192:
-                p_t4 = p_track_base + o_v[:, None] * K + o_k4[None, :]
-                tl.store(p_t4, b_h4, mask=m_h4)
+        # The constexpr guard must nest: MUSA triton evaluates both operands of
+        # `TRACK_STATE and ...` and dereferences the None track_state pointer.
+        # TODO(musa-triton): MUSA's Triton pin (srt_musa: triton==3.2.0) does not
+        # short-circuit constexpr operands; upstream Triton >= 3.4 does. Merge
+        # the two guards back into `if TRACK_STATE and i_t == i_track:` once the
+        # MUSA pin moves to >= 3.4.
+        if TRACK_STATE:
+            if i_t == i_track:
+                p_t1 = p_track_base + o_v[:, None] * K + o_k1[None, :]
+                tl.store(p_t1, b_h1, mask=m_h1)
+                if K > 64:
+                    p_t2 = p_track_base + o_v[:, None] * K + o_k2[None, :]
+                    tl.store(p_t2, b_h2, mask=m_h2)
+                if K > 128:
+                    p_t3 = p_track_base + o_v[:, None] * K + o_k3[None, :]
+                    tl.store(p_t3, b_h3, mask=m_h3)
+                if K > 192:
+                    p_t4 = p_track_base + o_v[:, None] * K + o_k4[None, :]
+                    tl.store(p_t4, b_h4, mask=m_h4)
 
         p_w = w + o_t[:, None] * stride_w + o_k1[None, :]
         b_w = tl.load(p_w, mask=m_t[:, None] & m_k1[None, :], other=0.0)
@@ -332,6 +404,7 @@ def chunk_gated_delta_rule_fwd_h(
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
+    inplace_v_new: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert not (use_exp2 and g is not None), (
         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
@@ -364,12 +437,28 @@ def chunk_gated_delta_rule_fwd_h(
 
     h = k.new_empty(B, NT, H, V, K)
 
-    v_new = torch.empty_like(u) if save_new_value else None
+    if save_new_value:
+        # Safe in-place reuse relies on disjoint CTA/chunk RAW access and single-config autotune.
+        if inplace_v_new and u.is_contiguous() and not u.requires_grad:
+            v_new = u
+        else:
+            v_new = torch.empty_like(u)
+    else:
+        v_new = None
+
+    if is_hip() and g is not None:
+        BV, num_warps, num_stages = _select_chunk_h_config(
+            N, H, V, NT, cu_seqlens is not None, k.device.index
+        )
+        kernel = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
+        launch_kwargs = dict(BV=BV, num_warps=num_warps, num_stages=num_stages)
+    else:
+        kernel, launch_kwargs = chunk_gated_delta_rule_fwd_kernel_h_blockdim64, {}
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+        return (N * H, triton.cdiv(V, meta["BV"]))
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    kernel[grid](
         k=k,
         v=u,
         w=w,
@@ -399,8 +488,9 @@ def chunk_gated_delta_rule_fwd_h(
         INPLACE_UPDATE=inplace_update,
         SAVE_NEW_VALUE=v_new is not None,
         IS_VARLEN=cu_seqlens is not None,
-        NT_BUCKET=(0 if NT <= 32 else (1 if NT <= 128 else 2)),
+        NT_BUCKET=_chunk_count_bucket(NT),
         USE_EXP2=use_exp2,
         TRACK_STATE=track_state is not None,
+        **launch_kwargs,
     )
     return h, v_new
