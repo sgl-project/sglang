@@ -13,6 +13,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import ParallelTiledVAE
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
@@ -274,9 +277,17 @@ class LTX2AVDecodingStage(DecodingStage):
                     should_cast_vae = not vae_autocast_enabled
                     if not vae_autocast_enabled:
                         latents = latents.to(vae_dtype)
-                    with temporary_module_dtype(
-                        self.vae, vae_dtype, enabled=should_cast_vae
-                    ) as vae:
+                    quality = (
+                        "lossless"
+                        if batch.sampling_params is None
+                        else batch.sampling_params.quality
+                    )
+                    with (
+                        temporary_module_dtype(
+                            self.vae, vae_dtype, enabled=should_cast_vae
+                        ) as vae,
+                        use_vae_decode_quality(vae, quality),
+                    ):
                         decode_kwargs = (
                             {} if on_frames is None else {"on_frames": on_frames}
                         )

@@ -131,6 +131,30 @@ def _forward_result(unified_forward_done=None):
 
 
 class TestSkippedOutputRetirement(CustomTestCase):
+    def test_last_stage_discards_draft_for_skipped_middle_chunk(self):
+        """PD prefill expects the batch and the result to share the same draft."""
+        stage = _local_stage(is_last_rank=True)
+        # run_batch leaves the last stage's local draft on the batch.
+        batch = _local_batch(
+            spec_algorithm=SpeculativeAlgorithm.EAGLE, contains_last_prefill_chunk=False
+        )
+        meta = PPBatchMetadata(can_run_cuda_graph=False)
+        features = SimpleNamespace(enable_return_routed_experts=False)
+        with (
+            envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(True),
+            mock.patch.object(
+                scheduler_pp_mixin,
+                "get_exec",
+                return_value=SimpleNamespace(features=features),
+            ),
+        ):
+            _, result, _, _ = _exchange(
+                stage, 1, 1, 0, [batch, None], [meta, None], deque()
+            )
+        self.assertTrue(result.skipped_output_comm)
+        self.assertIsNone(result.next_draft_input)
+        self.assertIs(batch.spec_info, result.next_draft_input)
+
     def test_completion_follows_the_local_forward(self):
         stage = _Stage()
         unified_forward_done = object()
@@ -257,6 +281,9 @@ class _LoopStage(mock.Mock):
     """A stage in the PD prefill loop: the launch and the output exchange are the
     real ones, every other step is a no-op."""
 
+    gracefully_exit = False
+    _pp_may_launch = SchedulerPPMixin._pp_may_launch
+    _pp_should_exit = SchedulerPPMixin._pp_should_exit
     event_loop_pp_disagg_prefill = SchedulerPPMixin.event_loop_pp_disagg_prefill
     _pp_launch_batch = SchedulerPPMixin._pp_launch_batch
     _pp_commit_send_output_work_and_preprocess_output_tensors = (
@@ -270,6 +297,7 @@ class _LoopStage(mock.Mock):
     _pp_make_local_result = SchedulerPPMixin._pp_make_local_result
     _pp_make_skip_output_result = SchedulerPPMixin._pp_make_skip_output_result
     _pp_result_done_event = SchedulerPPMixin._pp_result_done_event
+    _pp_prefill_draft_async_d2h = SchedulerPPMixin._pp_prefill_draft_async_d2h
 
 
 def _run_loop(is_last_rank, kv_writes, hf_config=None):
@@ -596,7 +624,6 @@ class TestLocalResult(CustomTestCase):
             mla=False,
             kv_entries=2 * 2,
             layer_ids=[],
-            npu=False,
             kv_sources=None,
         )
 
@@ -634,7 +661,6 @@ class TestLocalResult(CustomTestCase):
             )
             with (
                 envs.SGLANG_ENABLE_PP_PD_LOCAL_RESULT.override(case["env"]),
-                mock.patch.object(scheduler_pp_mixin, "_is_npu", case["npu"]),
                 mock.patch.object(
                     scheduler_pp_mixin,
                     "get_parallel",
@@ -666,7 +692,6 @@ class TestLocalResult(CustomTestCase):
         for override in (
             dict(env=False),
             dict(pp_size=1),
-            dict(npu=True),
             # By position, a decode with draft pointers reads like one that runs PP,
             dict(kv_entries=2 * 2 + 2),
             # and so does one with compressed MLA's buffer groups or a page envelope.

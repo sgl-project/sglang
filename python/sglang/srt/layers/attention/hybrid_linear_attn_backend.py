@@ -82,6 +82,8 @@ _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
 class MambaAttnBackendBase(AttentionBackend):
+    needs_logical_num_tokens = True
+
     supports_mis: bool = False
     supports_retained_recurrent_state: bool = False
 
@@ -472,11 +474,14 @@ class MambaAttnBackendBase(AttentionBackend):
                     and forward_batch.tbo_parent_token_range is None
                 ):
                     logical_num_tokens = sum(forward_batch.extend_seq_lens_cpu)
-                else:
+                elif self.needs_logical_num_tokens or has_mamba_track_mask:
                     logical_num_tokens = int(query_start_loc[-1])
                 if has_mamba_track_mask:
                     track_conv_indices = self._init_track_conv_indices(
-                        query_start_loc, forward_batch, track_mask_indices
+                        query_start_loc,
+                        logical_num_tokens,
+                        forward_batch,
+                        track_mask_indices,
                     )
 
                     (
@@ -671,6 +676,7 @@ class MambaAttnBackendBase(AttentionBackend):
     def _init_track_conv_indices(
         self,
         query_start_loc: torch.Tensor,
+        num_tokens: int,
         forward_batch: ForwardBatch,
         track_mask_indices: Optional[torch.Tensor] = None,
     ):
@@ -703,8 +709,8 @@ class MambaAttnBackendBase(AttentionBackend):
             dtype=start_indices.dtype,
         )
 
-        # A tensor bound: a 0-dim CUDA tensor passed as a Python scalar syncs the host.
-        return torch.minimum(indices.clamp(min=0), query_start_loc[-1] - 1)
+        # num_tokens is query_start_loc[-1], already on the host.
+        return indices.clamp(min=0, max=num_tokens - 1)
 
     def _init_track_ssm_indices(
         self, mamba_cache_indices: torch.Tensor, forward_batch: ForwardBatch
