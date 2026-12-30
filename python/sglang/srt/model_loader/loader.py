@@ -1460,9 +1460,11 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     def _may_use_layouts(self) -> bool:
-        """Whether layouts are on. Subclasses and other formats have their own way."""
+        """Whether layouts are on. Subclasses and other formats have their own way, and
+        an Ascend build has parameters that no layout describes yet."""
         return (
             envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.get()
+            and not _is_npu
             and type(self) is DefaultModelLoader
             and self.load_config.load_format
             in (LoadFormat.AUTO, LoadFormat.SAFETENSORS)

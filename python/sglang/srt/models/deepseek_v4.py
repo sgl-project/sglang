@@ -5259,10 +5259,14 @@ class DeepseekV4ForCausalLM(
         "image_newline",
     )
 
-    # The released checkpoint, which has FP8 weights with their scales. The longest key
-    # decides. What it does not name has the same name in the checkpoint.
-    fp8_layout = ModelLayout(
-        when={"model_type": "deepseek_v41"},
+    # The released FP8 checkpoint. An export that is not quantized, or one in another
+    # format, loads as before. The longest key decides. What it does not name has the
+    # same name in the checkpoint.
+    weight_layout = ModelLayout(
+        when={
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "fp8"},
+        },
         names={"weight_scale_inv": "scale"},
         weights={
             "model.embed_tokens": "embed",
@@ -5320,13 +5324,6 @@ class DeepseekV4ForCausalLM(
         # The DSpark draft.
         ignore=["mtp.*"],
     )
-
-    def weight_layout(config, names: Set[str]) -> Optional[ModelLayout]:
-        """``fp8_layout``, or None to load as before: an export that is not quantized has
-        no scales, and an Ascend build has other parameters."""
-        if _is_npu or "layers.0.attn.wo_a.scale" not in names:
-            return None
-        return DeepseekV4ForCausalLM.fp8_layout
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:

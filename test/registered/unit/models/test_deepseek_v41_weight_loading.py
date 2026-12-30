@@ -24,7 +24,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.configs.model_config import ModelConfig  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.model_loader.weight_layout import Experts, experts  # noqa: E402
-from sglang.srt.models import deepseek_v4, deepseek_v4_dspark  # noqa: E402
+from sglang.srt.models import deepseek_v4  # noqa: E402
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM  # noqa: E402
 from sglang.srt.models.deepseek_v4_dspark import (  # noqa: E402
     DeepseekV4ForCausalLMDSpark,
@@ -333,7 +333,7 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
 
     def test_refuses_what_the_expert_loader_would_hide(self):
         """FusedMoE reports none of these, and leaves zeros or old memory behind."""
-        layout = DeepseekV4ForCausalLM.fp8_layout
+        layout = DeepseekV4ForCausalLM.weight_layout
         without_w3 = copy.deepcopy(layout)
         without_w3.weights["model.layers.{layer}.mlp.experts"] = Experts(
             "layers.{layer}.ffn.experts.{expert}",
@@ -390,6 +390,8 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
             ),
             # The checkpoint lacks the same tensors, so no name is missing or left over.
             (without_w3, {}, ".w3.", "the entry names no w3"),
+            # The existing loader only warns about a projection that is missing.
+            (layout, {}, ".0.attn.wo_a.", "has no layers.0.attn.wo_a.weight"),
         ):
             checkpoint = {
                 name: tensor.clone()
@@ -419,19 +421,23 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
             config = ModelConfig(str(self.path), dtype="bfloat16")
             self.assert_refused(DeepseekV4ForCausalLM, config, weights, "paged experts")
 
-    def test_other_exports_and_ascend_builds_load_as_before(self):
-        """The layouts describe the released checkpoint, as CUDA and ROCm build it."""
-        for module, model, tensors in (
-            (deepseek_v4, DeepseekV4ForCausalLM, TARGET),
-            (deepseek_v4_dspark, DeepseekV4ForCausalLMDSpark, DRAFT),
+    def test_only_the_fp8_checkpoint_has_a_layout(self):
+        """An export that is not quantized, or one in another format, loads as before."""
+        for quantization, applies in (
+            (CONFIG["quantization_config"], True),
+            ({"quant_method": "quark"}, False),
+            (None, False),
         ):
-            names = set(random_checkpoint(tensors))
-            not_quantized = {name for name in names if not name.endswith(".scale")}
-            with self.subTest(model=model.__name__):
-                self.assertIs(model.weight_layout(None, names), model.fp8_layout)
-                self.assertIsNone(model.weight_layout(None, not_quantized))
-                with patch.object(module, "_is_npu", True):
-                    self.assertIsNone(model.weight_layout(None, names))
+            config = {**CONFIG, "quantization_config": quantization}
+            if quantization is None:
+                del config["quantization_config"]
+            # A config is read once for each directory.
+            path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            (path / "config.json").write_text(json.dumps(config))
+            hf_config = ModelConfig(str(path), dtype="bfloat16").hf_config
+            for model in (DeepseekV4ForCausalLM, DeepseekV4ForCausalLMDSpark):
+                with self.subTest(model=model.__name__, quantization=quantization):
+                    self.assertEqual(model.weight_layout.applies_to(hf_config), applies)
 
 
 if __name__ == "__main__":

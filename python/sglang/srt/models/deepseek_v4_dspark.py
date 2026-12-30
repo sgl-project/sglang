@@ -4,7 +4,7 @@ import copy
 import functools
 import logging
 from contextlib import nullcontext
-from typing import Iterable, List, Optional, Set, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -694,11 +694,15 @@ def _uses_stage_local_draft_weights() -> bool:
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
 
-    # The released checkpoint. A stage is a decoder layer of the target under other
+    # The released FP8 checkpoint. A stage is a decoder layer of the target under other
     # names. Its attention keeps its projections apart, has no compressor, and has
     # wo_a in BF16.
-    fp8_layout = ModelLayout(
-        when={"model_type": "deepseek_v41", "num_nextn_predict_layers": 3},
+    weight_layout = ModelLayout(
+        when={
+            "model_type": "deepseek_v41",
+            "num_nextn_predict_layers": 3,
+            "quantization_config": {"quant_method": "fp8"},
+        },
         names={"weight_scale_inv": "scale"},
         weights={
             "stages.{stage}": "mtp.{stage}",
@@ -745,13 +749,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             "image_*",
         ],
     )
-
-    def weight_layout(config, names: Set[str]) -> Optional[ModelLayout]:
-        """``fp8_layout``, or None to load as before: an export that is not quantized has
-        no scales, and an Ascend build has other parameters."""
-        if _is_npu or "mtp.0.attn.wo_a.scale" not in names:
-            return None
-        return DeepseekV4ForCausalLMDSpark.fp8_layout
 
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading

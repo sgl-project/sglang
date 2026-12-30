@@ -16,8 +16,8 @@ from sglang.srt.model_loader.weight_layout.sources import Source, as_source
 class ModelLayout:
     """Where the weights of one model class come from.
 
-    when     Config attributes the layout is written for. Any other config loads as
-             before.
+    when     Config attributes the layout is written for. A dict asks for values inside
+             one, such as the quantization method. Any other config loads as before.
     names    What one part of a path is in the checkpoint, wherever it occurs below the
              key that decides. The key itself is taken as written.
     weights  Where each module or parameter comes from. Both names are full paths. A
@@ -57,7 +57,7 @@ class ModelLayout:
         _check_placeholders(key, source)
 
     def applies_to(self, config: Any) -> bool:
-        return all(getattr(config, k, None) == v for k, v in self.when.items())
+        return _has_all(config, self.when)
 
     def __repr__(self):
         width = max(map(len, self.weights), default=0)
@@ -69,6 +69,21 @@ class ModelLayout:
                 *(f"ignore {pattern}" for pattern in self.ignore),
             ]
         )
+
+
+def _has_all(config: Any, wanted: Mapping[str, Any]) -> bool:
+    """Whether a config, or a dict in one, has every wanted value."""
+    for key, value in wanted.items():
+        if isinstance(config, Mapping):
+            found = config.get(key)
+        else:
+            found = getattr(config, key, None)
+        if isinstance(value, Mapping):
+            if found is None or not _has_all(found, value):
+                return False
+        elif found != value:
+            return False
+    return True
 
 
 def _check_placeholders(key: str, source: Source) -> None:

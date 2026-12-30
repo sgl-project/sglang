@@ -394,6 +394,13 @@ class TestDefaultModelLoader(CustomTestCase):
                 device_config=SimpleNamespace(device="cpu"),
             )
 
+    def test_an_ascend_build_loads_as_before(self):
+        loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
+        with loader_mod.envs.SGLANG_ENABLE_DECLARATIVE_WEIGHT_LOADER.override(True):
+            self.assertTrue(loader._may_use_layouts())
+            with patch.object(loader_mod, "_is_npu", True):
+                self.assertFalse(loader._may_use_layouts())
+
     def test_a_layout_sees_the_names_that_load_weights_sees(self):
         """MXFP8 files spell a scale differently. A tensor in two files is refused."""
 

@@ -233,6 +233,16 @@ class TestWeightLayout(CustomTestCase):
 
         self.assertIsNone(get_weight_layout(Subclass()))
         self.assertIsNone(get_weight_layout(_Model(model_type="other")))
+        # A dict asks for values inside a config attribute, which can be a dict itself.
+        inside = ModelLayout(when={"quantization": {"method": "fp8"}})
+        for quantization, applies in (
+            ({"method": "fp8", "block": 32}, True),
+            (SimpleNamespace(method="fp8"), True),
+            ({"method": "fp4"}, False),
+            (None, False),
+        ):
+            config = SimpleNamespace(quantization=quantization)
+            self.assertEqual(inside.applies_to(config), applies, quantization)
 
     def test_a_malformed_layout_fails_where_it_is_written(self):
         for weights, reason in (
