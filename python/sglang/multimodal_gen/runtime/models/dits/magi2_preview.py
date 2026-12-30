@@ -29,6 +29,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
     FlashAttentionImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
+from sglang.multimodal_gen.runtime.layers.lora.magi2_modality import (
+    prepare_magi2_lora_adapter,
+    validate_magi2_non_expert_lora_layers,
+)
 from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
@@ -111,27 +115,13 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.__post_init__()
 
     def validate_lora_layers(self, layer_names: list[str]) -> None:
-        unsupported = [name for name in layer_names if ".moe_mlp." in name]
-        if unsupported:
-            examples = ", ".join(unsupported[:4])
-            raise ValueError(
-                "MAGI-2 LoRA supports non-expert layers only; unsupported expert/router "
-                f"target(s): {examples}"
-            )
+        validate_magi2_non_expert_lora_layers(layer_names)
         super().validate_lora_layers(layer_names)
 
     def prepare_lora_adapter(
         self, adapter: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
-        layer_names = sorted(
-            {
-                key.rsplit(".", 1)[0]
-                for key in adapter
-                if key.endswith((".lora_A", ".lora_B", ".lora_output_offset"))
-            }
-        )
-        self.validate_lora_layers(layer_names)
-        return adapter
+        return prepare_magi2_lora_adapter(self, adapter)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """Sink impls hold a dtype-cast copy of the logits, and the rope projection is

@@ -1573,6 +1573,9 @@ def test_magi2_modality_lora_tp_sharding_and_quantized_guards():
     row_b = (
         torch.randn((num_mod * row_out, rank), generator=gen, dtype=torch.float32) * 0.2
     )
+    row_off = (
+        torch.randn((num_mod * row_out,), generator=gen, dtype=torch.float32) * 0.1
+    )
     ref_row = wrap_with_lora_layer(
         Magi2ModalityLinear(full_row_in, row_out, num_modality=num_mod),
         lora_rank=rank,
@@ -1586,19 +1589,52 @@ def test_magi2_modality_lora_tp_sharding_and_quantized_guards():
         lin.weight.data.copy_(row_w.chunk(tp_size, dim=1)[tp_rank])
         row_shards.append(wrap_with_lora_layer(lin, lora_rank=rank, lora_alpha=rank))
     for merge in (True, False):
-        ref_row.set_lora_weights(row_a, row_b, clear_existing=True, merge_weights=merge)
+        ref_row.set_lora_weights(
+            row_a,
+            row_b,
+            output_offset=row_off,
+            clear_existing=True,
+            merge_weights=merge,
+        )
         ref_y = ref_row(x_row, ids)
         partial_sum = sum(
             sh(x_row.chunk(tp_size, dim=-1)[r], ids)
             for r, sh in enumerate(row_shards)
             if (
                 sh.set_lora_weights(
-                    row_a, row_b, clear_existing=True, merge_weights=merge
+                    row_a,
+                    row_b,
+                    output_offset=row_off,
+                    clear_existing=True,
+                    merge_weights=merge,
                 )
                 or True
             )
         )
         torch.testing.assert_close(partial_sum, ref_y, rtol=1e-5, atol=1e-5)
+
+    # Multi-LoRA stacked dynamic vs merged parity on multi-modality layer.
+    a_m1 = torch.randn((rank, in_f), generator=gen, dtype=torch.float32) * 0.1
+    b_m1 = (
+        torch.randn((num_mod * full_out, rank), generator=gen, dtype=torch.float32)
+        * 0.1
+    )
+    a_m2 = torch.randn((rank, in_f), generator=gen, dtype=torch.float32) * 0.1
+    b_m2 = (
+        torch.randn((num_mod * full_out, rank), generator=gen, dtype=torch.float32)
+        * 0.1
+    )
+    ref_lora.set_lora_weights(
+        a_m1, b_m1, strength=0.7, clear_existing=True, merge_weights=False
+    )
+    ref_lora.set_lora_weights(
+        a_m2, b_m2, strength=0.4, clear_existing=False, merge_weights=False
+    )
+    multi_dyn = ref_lora(x, ids)
+    ref_lora.merge_lora_weights()
+    multi_merged = ref_lora(x, ids)
+    torch.testing.assert_close(multi_dyn, multi_merged, rtol=1e-5, atol=1e-5)
+    ref_lora.unmerge_lora_weights()
 
     # Pre-mutation callback (QKV subgroup unpermute) + FP8 dynamic-only + BCG guard.
     mutate_calls = 0

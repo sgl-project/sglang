@@ -26,6 +26,32 @@ def has_active_lora_delta(module: nn.Module) -> bool:
     return isinstance(module, BaseLayerWithLoRA) and module.lora_active
 
 
+def validate_magi2_non_expert_lora_layers(layer_names: list[str]) -> None:
+    """Reject LoRA targets inside MAGI-2 MoE expert/router submodules."""
+    unsupported = [name for name in layer_names if ".moe_mlp." in name]
+    if unsupported:
+        examples = ", ".join(unsupported[:4])
+        raise ValueError(
+            "MAGI-2 LoRA supports non-expert layers only; unsupported expert/router "
+            f"target(s): {examples}"
+        )
+
+
+def prepare_magi2_lora_adapter(
+    model: nn.Module, adapter: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """Validate normalized LoRA targets before loading into a MAGI-2 DiT."""
+    layer_names = sorted(
+        {
+            key.rsplit(".", 1)[0]
+            for key in adapter
+            if key.endswith((".lora_A", ".lora_B", ".lora_output_offset"))
+        }
+    )
+    model.validate_lora_layers(layer_names)
+    return adapter
+
+
 def _resolve_modality_runs(
     modality_ids: torch.Tensor | None, rows: int
 ) -> list[tuple[int, int, int]]:
@@ -271,6 +297,11 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         offset = self._active_lora_output_offset()
         if offset is None:
             return out
+        spec = self.base_layer._tp_shard_spec
+        if spec is not None and not spec[2] and spec[1] != 0:
+            # Row-parallel callers all-reduce the output across TP ranks; add the
+            # constant offset once on rank 0 so the sum is not scaled by tp_size.
+            return out
         if not self.merged:
             offset = offset * self._runtime_lora_scale()
         width = self.out_features if col_width is None else col_width
@@ -308,6 +339,8 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
         col_start: int = 0,
         col_width: int | None = None,
     ) -> torch.Tensor:
+        if x.numel() == 0:
+            return out
         if isinstance(lora_B, DTensor):
             lora_B = lora_B.to_local()
             lora_A = lora_A.to_local()
@@ -522,7 +555,12 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
             x_for_lora = (
                 x_bf16
                 if x_bf16 is not None
-                else (x_q.to(torch.float32) * x_s).to(out_dtype)
+                else (
+                    x_q.reshape(-1, self.in_features).to(torch.float32)
+                    * x_s.reshape(-1, 1)
+                )
+                .view(*x_q.shape)
+                .to(out_dtype)
             )
             out = self._add_modality_lora_delta(
                 out, x_for_lora, modality_ids, runtime_lora_scale
@@ -552,7 +590,12 @@ class Magi2ModalityLinearWithLoRA(BaseLayerWithLoRA):
             x_for_lora = (
                 x_bf16
                 if x_bf16 is not None
-                else (x_q.to(torch.float32) * x_s).to(out_dtype)
+                else (
+                    x_q.reshape(-1, self.in_features).to(torch.float32)
+                    * x_s.reshape(-1, 1)
+                )
+                .view(*x_q.shape)
+                .to(out_dtype)
             )
             out = self._add_modality_lora_delta(
                 out,
