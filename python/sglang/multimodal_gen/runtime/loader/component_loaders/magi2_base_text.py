@@ -1081,7 +1081,7 @@ class Magi2BaseTextLoader(_Magi2WeightsLoader):
             return encoder.eval().requires_grad_(False)
 
         sp_group = get_tp_sp_group()
-        if is_qwen_tp_enabled(sp_group):
+        if is_qwen_tp_enabled(sp_group, server_args.encoder_parallel):
             rank = sp_group.rank_in_group
             try:
                 model = load_qwen_tp_sharded_model(
