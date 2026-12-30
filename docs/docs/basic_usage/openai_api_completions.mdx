@@ -214,20 +214,45 @@ SGLang does not restrict values to -100 to 100; it only requires them to be fini
 
 #### Getting Token IDs
 
-To find token IDs for `logit_bias`, send the text to `/v1/tokenize` on the SGLang server that will generate the response. Include any leading space that is part of the text you want to bias.
+Use the same SGLang server for tokenization and generation. Include any leading space in the text you want to bias and disable special tokens so the bias only applies to the text.
 
 ```python Example
-import requests
+from typing import Any
 
-response = requests.post(
-    f"http://127.0.0.1:{port}/v1/tokenize",
-    json={"prompt": " sunny", "add_special_tokens": False},
+from openai import OpenAI
+
+client = OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="None")
+token_ids = client.post(
+    "/tokenize",
+    body={"prompt": " sunny", "add_special_tokens": False},
+    cast_to=dict[str, Any],
+)["tokens"]
+
+bias = {str(token_id): 5 for token_id in token_ids}
+
+response = client.chat.completions.create(
+    model="qwen/qwen2.5-0.5b-instruct",
+    messages=[
+        {"role": "user", "content": "Complete this sentence: The weather today is"}
+    ],
+    temperature=0.7,
+    max_tokens=20,
+    logit_bias=bias,
 )
-response.raise_for_status()
-print(response.json()["tokens"])
+
+print(response.choices[0].message.content)
+
+response = client.completions.create(
+    model="qwen/qwen2.5-0.5b-instruct",
+    prompt="The weather today is",
+    logit_bias=bias,
+    max_tokens=20,
+)
+print(response.choices[0].text)
 ```
+
 <Tip>
-**Important:** The `logit_bias` parameter uses token IDs as string keys, not the actual words.
+If the text splits into multiple tokens, the bias applies to each token individually. It does not guarantee that the model will generate the whole word.
 </Tip>
 
 #### Example: DeepSeek-V3 Models
@@ -286,27 +311,6 @@ Answer: The word "strawberry" contains **3** instances of the letter "r". Here's
 <Note>
 DeepSeek-V3 models use the `thinking` parameter (not `enable_thinking`) to control reasoning output.
 </Note>
-
-```python Example
-# Example with logit_bias parameter
-# Note: You need to get the actual token IDs from your tokenizer
-# For demonstration, we'll use some example token IDs
-response = client.chat.completions.create(
-    model="qwen/qwen2.5-0.5b-instruct",
-    messages=[
-        {"role": "user", "content": "Complete this sentence: The weather today is"}
-    ],
-    temperature=0.7,
-    max_tokens=20,
-    logit_bias={
-        "12345": 50,  # Increase likelihood of token ID 12345
-        "67890": -50,  # Decrease likelihood of token ID 67890
-        "11111": 25,  # Slightly increase likelihood of token ID 11111
-    },
-)
-
-print_highlight(f"Response with logit bias: {response.choices[0].message.content}")
-```
 
 ### Parameters
 
@@ -439,25 +443,6 @@ token_ids = np.frombuffer(
     dtype=meta["output_token_sampling_mask_flat_b64_dtype"],
 )
 rows = np.split(token_ids, np.cumsum(lengths))[:-1]
-```
-
-```python Example
-# Example with logit_bias parameter for completions API
-# Note: You need to get the actual token IDs from your tokenizer
-# For demonstration, we'll use some example token IDs
-response = client.completions.create(
-    model="qwen/qwen2.5-0.5b-instruct",
-    prompt="The best programming language for AI is",
-    temperature=0.7,
-    max_tokens=20,
-    logit_bias={
-        "12345": 75,  # Strongly favor token ID 12345
-        "67890": -100,  # Completely avoid token ID 67890
-        "11111": -25,  # Slightly discourage token ID 11111
-    },
-)
-
-print_highlight(f"Response with logit bias: {response.choices[0].text}")
 ```
 
 ## Completions
