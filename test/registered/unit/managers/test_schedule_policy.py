@@ -563,7 +563,9 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         self.assertTrue(allows(hit, page + replay))
         self.assertFalse(allows(hit, replay))
         # Ranked by suffix plus replay, it does not share a shorter continuation's chunk.
-        short_floor, short_allows = plan_chunk(self.make_req("short_continuation", 4096))
+        short_floor, short_allows = plan_chunk(
+            self.make_req("short_continuation", 4096)
+        )
         self.assertIsNotNone(short_allows)
         self.assertFalse(short_allows(hit, 8192 - short_floor))
 

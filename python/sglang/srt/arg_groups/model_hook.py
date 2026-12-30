@@ -36,6 +36,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.embedding_model_spec import BCGPrefillPolicy
+from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
@@ -293,13 +294,14 @@ def handle_model_specific_adjustments(server_args: Any):
             chunked_prefill_size=-1,
         )
 
-    if nemotron_decision:
+    if nemotron_decision or ling_sparse_config_of(model_config) is not None:
         # Decision requests finish in prefill and never enter decode.
+        phase = Phase.DECODE if nemotron_decision else Phase.PREFILL
         declare_resolution(
             server_args,
             "_handle_model_specific_adjustments",
             cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                cfg.cuda_graph_config, phase, backend=Backend.DISABLED
             ),
         )
 

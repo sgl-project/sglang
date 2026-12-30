@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.gemm.blackwell_fp8_block_gemv import (
+    blackwell_fp8_block_gemv,
+    use_blackwell_fp8_block_gemv,
+)
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
@@ -324,7 +328,9 @@ def view_aiter_fused_rms_transposed_fp8_scale_tuple(
     return (value[0], view_aiter_fused_rms_transposed_fp8_scale(value[1]), *value[2:])
 
 
-def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> bool:
+def emit_transposed_bpreshuffle_scale(
+    m: int, *, on_bpreshuffle_gfx95: bool, bpreshuffled_gfx942: bool = False
+) -> bool:
     """Whether a producer should emit its fp8 scale already transposed.
 
     Producer sites choose between two equivalent gfx95 bpreshuffle scale layouts:
@@ -334,9 +340,11 @@ def emit_transposed_bpreshuffle_scale(m: int, *, on_bpreshuffle_gfx95: bool) -> 
     zero-copy path is only taken on gfx95 bpreshuffle and only for M(tokens) >= 2:
     at M == 1 the ``[1, G]`` and ``[G, 1]`` byte orders coincide, so the transposed
     emit buys nothing and the materialize path is used. Centralizes the gate shared
-    by the gfx95 bpreshuffle producer sites.
+    by the gfx95 bpreshuffle producer sites. ``bpreshuffled_gfx942`` opts in a
+    producer whose consumer runs the gfx942 preshuffled CK GEMM, which reads the
+    same layout.
     """
-    return on_bpreshuffle_gfx95 and m >= 2
+    return (on_bpreshuffle_gfx95 or bpreshuffled_gfx942) and m >= 2
 
 
 def use_aiter_triton_gemm_w8a8_tuned_gfx950(n: int, k: int) -> bool:
@@ -1997,6 +2005,25 @@ def _fp8_block_gemv_enabled() -> bool:
     return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
 
 
+def _use_blackwell_fp8_block_gemv(
+    m: int,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: List[int],
+) -> bool:
+    n, k = weight.shape
+    return (
+        use_blackwell_fp8_block_gemv(m, n, k, block_size)
+        and get_fp8_gemm_runner_backend().is_auto()
+        and not _deterministic_inference_enabled()
+        and not is_batch_invariant_mode_enabled()
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        and weight_scale.dtype == torch.int32
+        and weight_scale.shape == (n, ceil_div(k // 128, 4))
+    )
+
+
 def _use_fp8_block_gemv(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -2255,15 +2282,22 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
                 device=input.device,
             )
             return _finish(result)
-        result = w8a8_block_fp8_matmul_deepgemm(
-            input_2d,
-            weight,
-            input_scale,
-            weight_scale,
-            block_size,
-            output_dtype=output_dtype,
-            output=gemm_out,
-        )
+        if input_scale.dtype == torch.int32 and _use_blackwell_fp8_block_gemv(
+            input_2d.shape[0], weight, weight_scale, block_size
+        ):
+            result = blackwell_fp8_block_gemv(
+                input_2d, input_scale, weight, weight_scale, out=gemm_out
+            )
+        else:
+            result = w8a8_block_fp8_matmul_deepgemm(
+                input_2d,
+                weight,
+                input_scale,
+                weight_scale,
+                block_size,
+                output_dtype=output_dtype,
+                output=gemm_out,
+            )
         if bias is not None:
             result += bias
         if direct:

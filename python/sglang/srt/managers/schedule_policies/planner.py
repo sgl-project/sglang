@@ -199,9 +199,8 @@ class SchedulePlanner:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
         self._chunk_share_min_tokens = prefill_chunk_share_min_tokens
-        self._lpm_with_priority = (
-            policy_enum == SchedulePolicy.LPM and enable_priority_scheduling
-        )
+        self._is_lpm = policy_enum == SchedulePolicy.LPM
+        self._lpm_with_priority = self._is_lpm and enable_priority_scheduling
         # A fixed bounded batch could hold a new higher-priority request behind
         # committed lower-priority members, so lpm with priority sorts per pass instead.
         if self._lpm_with_priority and bounded_lpm_enabled:
@@ -217,12 +216,14 @@ class SchedulePlanner:
                 self._rank_bounded_batch,
                 WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
-            if policy_enum == SchedulePolicy.LPM and bounded_lpm_enabled
+            if self._is_lpm and bounded_lpm_enabled
             else None
         )
         self._fcfs_fallback = FcfsRanker()
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
+        # Passes each waiting request has spent in the unprioritized long-queue LPM head.
+        self._long_lpm_head_passes: dict[int, int] = {}
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
@@ -252,14 +253,18 @@ class SchedulePlanner:
             self.on_bounded_lpm_state_change(self._bounded.active)
 
         if self.bounded_lpm_active:
+            self._long_lpm_head_passes.clear()
             self._bounded.reset_skipped()
             # Non-members keep the FCFS refresh cadence and cap.
             tail = self._bounded.outside_members(waiting_queue)
             self._prepare_unranked_tail(tail, bootstrap_queue)
             return self._bounded.order(tail)
 
-        if self._lpm_with_priority:
+        if self._lpm_with_priority or (
+            self._is_lpm and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+        ):
             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
+        self._long_lpm_head_passes.clear()
 
         ranker = self._active_ranker(waiting_queue)
         if (
@@ -307,13 +312,12 @@ class SchedulePlanner:
         return waiting_queue
 
     def _sort_lpm_with_priority(
-        self, waiting_queue: List[Req], bootstrap_queue: Iterable[Req]
-    ) -> List[Req]:
-        """Priority first, then longest cached prefix within a priority.
+        self, waiting_queue: list[Req], bootstrap_queue: Iterable[Req]
+    ) -> list[Req]:
+        """Longest cached prefix first, within a priority if priorities are on.
 
         Only the first WAITING_QUEUE_PREFIX_MATCH_MAX requests in (priority, arrival)
-        order are prefix-matched; the tail keeps that order, so priority still holds
-        where plain lpm falls back to unsorted FCFS.
+        order are prefix-matched; the tail keeps that order.
         """
         self._priority_fcfs.sort(waiting_queue, set())
         # NOTE: a decode server's prefix_len and last_node come from prealloc or
@@ -327,7 +331,23 @@ class SchedulePlanner:
         temporary_deprioritized = self._compute_prefix_matches(
             head, self.ranker.match_plan.leader_key
         )
+        head_order = {id(r): idx for idx, r in enumerate(head)}
         self.ranker.sort(head, temporary_deprioritized)
+        if not self._lpm_with_priority and tail:
+            # Cap how many passes a request in the head window can be passed over.
+            next_passes = {
+                id(r): self._long_lpm_head_passes.get(id(r), 0) + 1 for r in head
+            }
+            self._long_lpm_head_passes = next_passes
+            starved = [
+                r for r in head if next_passes[id(r)] > WAITING_QUEUE_PREFIX_MATCH_MAX
+            ]
+            if starved:
+                starved.sort(key=lambda r: head_order[id(r)])
+                starved_ids = {id(r) for r in starved}
+                head = starved + [r for r in head if id(r) not in starved_ids]
+        else:
+            self._long_lpm_head_passes.clear()
         return head + tail
 
     def _matches_unranked_waiting(self) -> bool:
@@ -611,6 +631,13 @@ class SchedulePlanner:
             if (
                 not self.tree_cache.disable
                 and not self.waiting_queue_prefix_matched(candidates)
+                and not (
+                    self._is_lpm
+                    and not self._lpm_with_priority
+                    and not self.bounded_lpm_active
+                    and len(candidates) > WAITING_QUEUE_PREFIX_MATCH_MAX
+                    and self._long_lpm_head_passes
+                )
                 and get_disagg().disaggregation_mode != "decode"
             ):
                 # Fit is judged by uncached length. Head last, as in

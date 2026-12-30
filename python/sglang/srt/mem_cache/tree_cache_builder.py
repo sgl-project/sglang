@@ -4,7 +4,6 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
-from sglang.srt.mem_cache.unified_cache.swa_recompute import swa_recompute_len
 
 from sglang.srt.configs.hybrid_arch import uses_ssm_state
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
@@ -38,6 +37,7 @@ from sglang.srt.mem_cache.static_kv_storage import (
     has_per_token_kv_scales,
     kv_storage_of,
 )
+from sglang.srt.mem_cache.unified_cache.swa_recompute import swa_recompute_len
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multimodal.cache.prefix_identity import (
