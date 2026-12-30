@@ -1,16 +1,26 @@
 """Engine-side pointwise projection for exported features or stateless scores."""
 
 import math
+from functools import partial
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from sglang_activation_monitor_core.linear import LinearProjection
 from sglang_activation_monitor_core.mlp import mlp_scores_into
+from sglang_activation_monitor_core.projection import TORCH_DTYPES, projected_chunks
+from sglang_activation_monitor_core.schemas import RMSNormalization
 from sglang_activation_monitor_sidecar.checkpoint import (
     LoadedCheckpoint,
+    ProbeCheckpoint,
     load_checkpoint,
 )
+
+
+def _features_into(hidden, out, *, activation=None, **projection):
+    with torch.autocast(hidden.device.type, enabled=False):
+        for rows, features in projected_chunks(hidden, **projection):
+            out[rows].copy_(features if activation is None else activation(features))
 
 
 class FeatureProjector:
@@ -20,34 +30,50 @@ class FeatureProjector:
             if isinstance(checkpoint, LoadedCheckpoint)
             else load_checkpoint(checkpoint)
         )
-        self.config = self.checkpoint.config
+        config = self.config = self.checkpoint.config
+        weights = self.checkpoint.weights
         self.compatibility_id = self.checkpoint.compatibility_id
         self.device = torch.device(device)
         self.linear = None
-        if self.config.architecture == "linear":
-            self.linear = LinearProjection(self.config, self.checkpoint.weights)
+        if config.architecture == "linear":
+            self.linear = LinearProjection(config, weights)
             self.dtype = torch.float32
-            self.output_width = len(self.config.outputs)
+            self.output_width = len(config.outputs)
             return
-        self.compute_dtype = getattr(torch, self.config.compute_dtype)
-        self.is_mlp = self.config.architecture == "mlp"
-        self.dtype = torch.float32 if self.is_mlp else self.compute_dtype
-        self.output_width = (
-            len(self.config.outputs) if self.is_mlp else self.config.feature_size
-        )
-        weights = self.checkpoint.weights
-        self.gain = (
-            weights["input_norm.weight"].to(self.device)
-            if "input_norm.weight" in weights
-            else None
-        )
-        self.weight = weights["feature.weight"].to(self.device, self.compute_dtype)
-        self.bias = weights["feature.bias"].to(self.device, self.compute_dtype)
-        if self.is_mlp:
-            self.readout = weights["readout.weight"].to(self.device)
-            self.readout_bias = weights["readout.bias"].to(self.device)
+        compute_dtype = TORCH_DTYPES[config.compute_dtype]
+        prefix = "" if config.architecture == "covariance" else "feature."
+        self.weight = weights[prefix + "weight"].to(self.device, compute_dtype)
+        self.device = self.weight.device
+        self.dtype = self.weight.dtype
+        self.output_width = self.weight.shape[0]
+
+        if config.architecture == "mlp":
+            self.dtype = torch.float32
+            self.output_width = len(config.outputs)
+            normalization = config.normalization
+            project = partial(
+                mlp_scores_into,
+                readout_weight=weights["readout.weight"].to(self.device),
+                readout_bias=weights["readout.bias"].to(self.device),
+            )
+        elif isinstance(config, ProbeCheckpoint):
+            normalization = RMSNormalization(
+                "rms_norm", config.rms_epsilon, config.input_dtype, config.input_dtype
+            )
+            project = partial(_features_into, activation=F.gelu)
         else:
-            self.input_dtype = getattr(torch, self.config.input_dtype)
+            normalization = config.normalization
+            project = _features_into
+
+        gain = weights.get("input_norm.weight")
+        self._project = partial(
+            project,
+            feature_weight=self.weight,
+            feature_bias=weights[prefix + "bias"].to(self.device, compute_dtype),
+            compute_dtype=compute_dtype,
+            normalization=normalization,
+            norm_weight=gain.to(self.device) if gain is not None else None,
+        )
 
     def input_width(self, layer_id):
         return (
@@ -68,7 +94,7 @@ class FeatureProjector:
             with torch.autocast(hidden.device.type, enabled=False):
                 self.linear.on_tap(tap_id, hidden)
         else:
-            out[: hidden.shape[0]].copy_(self.project(hidden))
+            self.project(hidden, out=out)
 
     @torch.no_grad()
     def finish(self, out):
@@ -76,7 +102,10 @@ class FeatureProjector:
             self.linear.scores_into(out)
 
     @torch.no_grad()
-    def project(self, hidden: torch.Tensor) -> torch.Tensor:
+    def project(
+        self, hidden: torch.Tensor, *, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Project the active rows, reusing the export buffer when supplied."""
         if self.linear is not None:
             raise ValueError(
                 "Linear scores require on_tap() for each tap, then finish()"
@@ -88,43 +117,11 @@ class FeatureProjector:
             or not hidden.is_floating_point()
         ):
             raise ValueError("Probe input must contain residual rows on its device")
-        if self.is_mlp:
-            return self._mlp_scores(hidden)
-        features = torch.empty(
-            (hidden.shape[0], self.output_width), device=hidden.device, dtype=self.dtype
-        )
-        with torch.autocast(hidden.device.type, enabled=False):
-            # Bound FP32 normalization and any noncontiguous flattening copies.
-            for start in range(0, hidden.shape[0], 1024):
-                end = min(start + 1024, hidden.shape[0])
-                value = hidden[start:end].flatten(1).to(self.input_dtype)
-                value = F.rms_norm(
-                    value.float(),
-                    (value.shape[-1],),
-                    self.gain,
-                    self.config.rms_epsilon,
-                ).to(self.input_dtype)
-                features[start:end].copy_(
-                    F.gelu(F.linear(value.to(self.dtype), self.weight, self.bias))
-                )
-        return features
-
-    def _mlp_scores(self, hidden):
-        scores = torch.empty(
-            hidden.shape[0],
-            self.output_width,
-            device=hidden.device,
-            dtype=torch.float32,
-        )
-        mlp_scores_into(
-            hidden,
-            scores,
-            feature_weight=self.weight,
-            feature_bias=self.bias,
-            readout_weight=self.readout,
-            readout_bias=self.readout_bias,
-            compute_dtype=self.compute_dtype,
-            normalization=self.config.normalization,
-            norm_weight=self.gain,
-        )
-        return scores
+        if out is None:
+            out = hidden.new_empty(
+                (hidden.shape[0], self.output_width), dtype=self.dtype
+            )
+        else:
+            out = out[: hidden.shape[0]]
+        self._project(hidden, out)
+        return out

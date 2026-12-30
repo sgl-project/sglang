@@ -12,7 +12,12 @@ from sglang_activation_monitor_sidecar.features import FeatureProjector
 from sglang_activation_monitor_sidecar.scorers import ScoreResult, build_scorer
 from sglang_activation_monitor_sidecar.service import Sidecar
 from sglang_activation_monitor_sidecar.store import PrefixStore
-from test_features import make_checkpoint, make_mlp_checkpoint
+from test_covariance import score_in_calls
+from test_features import (
+    make_checkpoint,
+    make_covariance_checkpoint,
+    make_mlp_checkpoint,
+)
 
 from sglang.srt.activation_monitors.base import MonitorAllocation, TapSpec
 from sglang.srt.activation_monitors.sidecar_binding import SidecarBinding
@@ -26,7 +31,7 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 class TestSidecarCuda(unittest.TestCase):
     def test_concat_projection_cuda_graph_replay(self):
         for checkpoint, streams, dtype in product(
-            (make_checkpoint, make_mlp_checkpoint),
+            (make_checkpoint, make_mlp_checkpoint, make_covariance_checkpoint),
             (1, 2, 3, 5),
             ("float32", "bfloat16"),
         ):
@@ -178,6 +183,19 @@ class TestSidecarCuda(unittest.TestCase):
                         result = cuda.pool(rows[:, 0], history[:, 0], 32)
                     torch.testing.assert_close(result, torch.ones_like(result))
             self.assertEqual(len(compiled), 1)
+
+    def test_covariance_scores_on_unindexed_cuda_device(self):
+        """A scorer built on "cuda" holds tensors that report "cuda:0";
+        it must accept its own features and restored history."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            make_covariance_checkpoint(path, normalization=False)
+            hidden = torch.sin(torch.arange(33 * 7, dtype=torch.float32).reshape(33, 7))
+            expected = build_scorer(path).score(hidden).scores
+            gpu = build_scorer(path, "cuda")
+            features = gpu.projector.project(hidden.to(gpu.device))
+            scores, _ = score_in_calls(gpu, features, (1, 4, 28))
+            torch.testing.assert_close(scores.cpu(), expected, atol=6e-6, rtol=2e-5)
 
     def test_packed_requests_preserve_history_boundaries(self):
         for architecture, pool_window in (

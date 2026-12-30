@@ -4,6 +4,7 @@ import struct
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import partial
 from typing import ClassVar
 
 import msgspec
@@ -21,9 +22,14 @@ from sglang_activation_monitor_sidecar.contract import (
     encoder,
 )
 from sglang_activation_monitor_sidecar.delivery import Scores
+from sglang_activation_monitor_sidecar.scorers import build_scorer
 from sglang_activation_monitor_sidecar.service import Sidecar, create_app
 from sglang_activation_monitor_sidecar.store import PrefixStore
-from test_features import make_checkpoint, make_mlp_checkpoint
+from test_features import (
+    make_checkpoint,
+    make_covariance_checkpoint,
+    make_mlp_checkpoint,
+)
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -118,6 +124,7 @@ def start(
     role="aggregated",
     rid=None,
     history_source=None,
+    history_origins=(),
     input_scores=False,
     input_origins=(),
     cache_page_size=None,
@@ -129,11 +136,12 @@ def start(
         role,
         tuple(prefix),
         len(prefix),
-        ("probe-v1",),
+        service.identities,
         "model",
         prompt,
         producer,
         epoch,
+        history_origins=history_origins,
         cache_page_size=cache_page_size,
         input_scores=input_scores,
         input_origins=torch.tensor(input_origins, dtype=torch.int64).numpy().tobytes(),
@@ -234,9 +242,17 @@ def rows(
     features=None,
     output_length=None,
 ):
-    values = torch.tensor(features or tokens, dtype=torch.float32).reshape(-1, 1)
+    values = torch.as_tensor(
+        tokens if features is None else features, dtype=torch.float32
+    )
+    if values.ndim == 1:
+        values = values[:, None]
     feature = FeatureArray(
-        "probe", "probe-v1", "float32", tuple(values.shape), values.numpy().tobytes()
+        "probe",
+        service.identities[0],
+        "float32",
+        tuple(values.shape),
+        values.numpy().tobytes(),
     )
     send(
         service,
@@ -1267,56 +1283,38 @@ def test_lost_start_is_explicitly_unavailable_and_readmission_can_recover(servic
     assert scores(service, "client") == [[6.0]]
 
 
-@pytest.mark.parametrize("architecture", ["mingru", "local_attention_mingru"])
-def test_real_scorer_store_resume_matches_dense_history(tmp_path, architecture):
-    from sglang_activation_monitor_sidecar.scorers import build_scorer
-
-    make_checkpoint(tmp_path, architecture, pool_window=3)
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        partial(make_checkpoint, pool_window=3),
+        partial(make_checkpoint, architecture="local_attention_mingru"),
+        make_covariance_checkpoint,
+    ],
+    ids=["mingru", "local_attention_mingru", "covariance"],
+)
+def test_real_scorer_store_resume_matches_dense_history(tmp_path, checkpoint):
+    checkpoint(tmp_path)
     scorer = build_scorer(tmp_path)
     service = Sidecar({"probe": scorer})
-    features = torch.sin(torch.arange(44).reshape(11, 4) / 5)
-
-    def begin(key, tokens, prompt, history=()):
-        send(
-            service,
-            RequestStart(
-                key,
-                key,
-                None,
-                "aggregated",
-                tuple(tokens),
-                len(tokens),
-                (scorer.compatibility_id,),
-                "model",
-                prompt,
-                "w",
-                history_origins=history,
-            ),
-        )
+    width = scorer.projector.output_width
+    features = torch.sin(torch.arange(11 * width).reshape(11, width) / 5)
 
     def add(key, position, tokens, value):
-        data = FeatureArray(
-            "probe",
-            scorer.compatibility_id,
-            "float32",
-            tuple(value.shape),
-            value.numpy().tobytes(),
-        )
-        send(service, Rows(key, position, tuple(tokens), (data,), time.time(), "w"))
+        rows(service, position, tokens, key=key, features=value)
         service.tick()
 
-    begin("source", [], 6)
+    start(service, "source", prompt=6)
     add("source", 0, range(10, 15), features[:5])
     add("source", 5, range(15, 21), features[5:])
-    finish(service, 6, key="source", producer="w")
+    finish(service, 6, key="source")
     expected = scorer.score_features(features, scorer.empty_history()).scores[5:]
     torch.testing.assert_close(
         torch.tensor(scores(service, "source")), expected, atol=1e-5, rtol=1e-5
     )
-    begin("branch", range(10, 18), 8)
+    start(service, "branch", range(10, 18), prompt=8)
     new_features = -features[:2]
     add("branch", 8, [100, 101], new_features)
-    finish(service, 3, key="branch", producer="w")
+    finish(service, 3, key="branch")
     expected = scorer.score_features(
         torch.cat((features[:8], new_features)), scorer.empty_history()
     ).scores[7:]
@@ -1326,9 +1324,9 @@ def test_real_scorer_store_resume_matches_dense_history(tmp_path, architecture):
 
     # Canonical KV adoption can mix earlier rows while retaining the original
     # terminal memory. Restore the explicit window, not either parent chain.
-    begin("alternative", [], 6)
+    start(service, "alternative", prompt=6)
     add("alternative", 0, range(10, 21), -features)
-    finish(service, 6, key="alternative", producer="w")
+    finish(service, 6, key="alternative")
     computations = {
         key: scorer.score_features(value, scorer.empty_history())
         for key, value in (("source", features), ("alternative", -features))
@@ -1346,9 +1344,15 @@ def test_real_scorer_store_resume_matches_dense_history(tmp_path, architecture):
     expected = scorer.score_features(
         new_features, scorer.restore_history(8, state)
     ).scores
-    begin("mixed", range(10, 18), 8, tuple(origin(key, 0, p) for key, p in selected))
+    start(
+        service,
+        "mixed",
+        range(10, 18),
+        prompt=8,
+        history_origins=tuple(origin(key, 0, p) for key, p in selected),
+    )
     add("mixed", 8, [100, 101], new_features)
-    finish(service, 3, key="mixed", producer="w")
+    finish(service, 3, key="mixed")
     torch.testing.assert_close(
         torch.tensor(scores(service, "mixed"))[1:], expected, atol=1e-5, rtol=1e-5
     )
@@ -1358,8 +1362,6 @@ def test_real_scorer_store_resume_matches_dense_history(tmp_path, architecture):
 def test_mlp_restart_requires_only_the_missing_first_score(
     tmp_path, full_prompt_cached
 ):
-    from sglang_activation_monitor_sidecar.scorers import build_scorer
-
     make_mlp_checkpoint(tmp_path)
     scorer = build_scorer(tmp_path)
     service = Sidecar(
@@ -1446,6 +1448,19 @@ def test_delta_cursor_catches_up_without_skipping_pending_rows_and_invalidates(s
             ).status_code
             == 409
         )
+
+
+def test_request_budget_covers_active_covariance_history(tmp_path):
+    """A rank-128 history alone exceeds 128 KiB, even with prefix caching off."""
+    make_covariance_checkpoint(tmp_path, rank=128)
+    service = Sidecar(
+        {"probe": build_scorer(tmp_path)},
+        state_store_bytes=0,
+        request_state_bytes=128 << 10,
+    )
+    start(service)
+    service.tick()
+    assert service.result("r")["reason"] == "request_state_overflow"
 
 
 def test_request_budget_covers_retained_results_and_pinned_streams(service):

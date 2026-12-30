@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn.functional as F
+from sglang_activation_monitor_core.projection import projected_chunks
 
 
 def mlp_scores_into(
@@ -22,20 +23,13 @@ def mlp_scores_into(
     This function writes only the active output rows and never changes hidden.
     """
     with torch.autocast(hidden.device.type, enabled=False):
-        for start in range(0, hidden.shape[0], 1024):
-            end = min(start + 1024, hidden.shape[0])
-            value = hidden[start:end].flatten(1)
-            if normalization is not None:
-                value = value.to(getattr(torch, normalization.input_dtype))
-                value = F.rms_norm(
-                    value.float(),
-                    (value.shape[-1],),
-                    norm_weight,
-                    normalization.epsilon,
-                ).to(value.dtype)
-                value = value.to(getattr(torch, normalization.output_dtype))
-            features = F.gelu(
-                F.linear(value.to(compute_dtype), feature_weight, feature_bias)
-            )
-            torch.mm(features.float(), readout_weight.t(), out=out[start:end])
-            out[start:end].add_(readout_bias)
+        for rows, features in projected_chunks(
+            hidden,
+            feature_weight,
+            feature_bias,
+            compute_dtype=compute_dtype,
+            normalization=normalization,
+            norm_weight=norm_weight,
+        ):
+            torch.mm(F.gelu(features).float(), readout_weight.t(), out=out[rows])
+            out[rows].add_(readout_bias)

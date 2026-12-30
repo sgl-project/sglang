@@ -159,8 +159,8 @@ retain normal engine error handling.
 
 ## Sidecar feature export
 
-Use a stateless `linear` / `mlp` or stateful `mingru` / `local_attention_mingru`
-checkpoint at `/models/probe`:
+Use a stateless `linear` / `mlp` or stateful `mingru` / `local_attention_mingru` /
+`covariance` checkpoint at `/models/probe`:
 
 ```bash
 python -m sglang.launch_server \
@@ -176,6 +176,36 @@ does not wait for scoring or gate token delivery. `return_activation_monitors`
 only requests native scores; it does not retrieve results from the consumer.
 Each engine exporter has a **512 MiB** queue limit
 (`--activation-monitor-sidecar-queue-bytes`) and reports gaps and overflow to the consumer.
+
+A `covariance` probe exports `[u, v]` features, `2 * rank` per token; the consumer
+scores each token from the centered cross-covariance of `u` and `v` over the
+sequence up to that token. Its checkpoint format:
+
+```json
+{
+  "format_version": 1,
+  "architecture": "covariance",
+  "base_model": { "id": "MODEL_ID", "revision": "MODEL_COMMIT" },
+  "weights": "model.safetensors",
+  "tap_ids": ["layer.30.input"],
+  "outputs": [{ "name": "risk", "score_type": "logit" }],
+  "hidden_size": 4096,
+  "rank": 16,
+  "compute_dtype": "bfloat16",
+  "normalization": {
+    "type": "rms_norm", "epsilon": 1e-6,
+    "input_dtype": "bfloat16", "output_dtype": "bfloat16"
+  }
+}
+```
+
+Its FP32 tensors are `input_norm.weight`, `weight` and `bias` (`2 * rank` rows,
+`u` first), `aggregation.readout` (one `rank` x `rank` matrix per output, rows
+indexing `u` and columns `v`), and `aggregation.bias`. `compute_dtype` is
+`float32` or `bfloat16`, the dtypes the export carries. Omit `normalization` and
+`input_norm.weight` for a checkpoint trained without normalization. The consumer
+keeps `rank * (rank + 2)` FP64 running sums per cached token; size its
+[history store](#size-the-history-store) for them.
 
 Cached tokens carry a 16-byte computation ID shared by all exported probes.
 The ID follows full-token KV through moves, CPU backup, PD and HiCache; recomputing
