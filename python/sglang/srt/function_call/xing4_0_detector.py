@@ -23,6 +23,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.utils import convert_string_union_value
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,31 @@ def _is_string_type(tool_name: str, arg_name: str, tools: Sequence[Tool]) -> boo
             defs = {}
         return _schema_is_string(properties.get(arg_name, {}), defs)
     return False
+
+
+def _string_or_union_value(
+    value: str, tool_name: str, arg_name: str, tools: Sequence[Tool]
+) -> Any:
+    """Keep the text, unless a union also allows the null, list or object
+    it spells (the template writes non-strings with ``tojson``)."""
+    for tool in tools:
+        if tool.function.name != tool_name:
+            continue
+        parameters = _tool_parameters(tool)
+        properties = parameters.get("properties", {})
+        if not isinstance(properties, Mapping):
+            return value
+        schema = properties.get(arg_name, {})
+        if not isinstance(schema, Mapping):
+            return value
+        alternatives = schema.get("anyOf") or schema.get("oneOf") or ()
+        if value == "null" and any(
+            isinstance(item, Mapping) and item.get("type") == "null"
+            for item in alternatives
+        ):
+            return None
+        return convert_string_union_value(value, dict(schema), dict(parameters))
+    return value
 
 
 def _deserialize(value: str) -> Any:
@@ -170,7 +196,9 @@ def _parse_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, Dict[str, 
         # their whitespace is part of the value; trim only before parsing
         # a non-string.
         if _is_string_type(tool_name, arg_key, tools):
-            arguments[arg_key] = value
+            arguments[arg_key] = _string_or_union_value(
+                value, tool_name, arg_key, tools
+            )
         else:
             arguments[arg_key] = _deserialize(value.strip())
 

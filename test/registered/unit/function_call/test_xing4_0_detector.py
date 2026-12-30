@@ -125,6 +125,38 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
             json.loads(result.calls[0].parameters), {"city": city, "count": 42}
         )
 
+    def test_string_union_keeps_null_list_and_object_values(self):
+        # The template writes non-strings with tojson, so a union member
+        # spelled null/[...]/ {...} must not come back as a string.
+        cases = [
+            (
+                {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "null",
+                None,
+            ),
+            (
+                {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ]
+                },
+                '["a", "b"]',
+                ["a", "b"],
+            ),
+            (
+                {"anyOf": [{"type": "string"}, {"type": "object"}]},
+                '{"k": "v"}',
+                {"k": "v"},
+            ),
+        ]
+        for schema, raw, expected in cases:
+            tools = _tools()
+            tools[0].function.parameters["properties"]["city"] = schema
+            text = _tag_call("get_weather", [("city", raw)])
+            result = Xing4_0Detector().detect_and_parse(text, tools)
+            self.assertEqual(json.loads(result.calls[0].parameters), {"city": expected})
+
     def test_json_format_is_supported(self):
         text = _json_call("get_time", {"timezone": "UTC"})
 
