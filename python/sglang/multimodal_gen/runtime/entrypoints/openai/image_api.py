@@ -253,6 +253,7 @@ _IMAGE_SHARED_EXTRA_FIELDS = (
     "attention_backend_override",
     "cache_dit_params",
     "cfg_gate_step",
+    "cfg_gate_refresh_every",
     "enable_cache_dit",
     "skip_softmax_params",
     "step_precision",
@@ -349,6 +350,9 @@ async def generations(
             vae_decoder=request_extra_value(request, "vae_decoder"),
             cache_dit_params=request_extra_value(request, "cache_dit_params"),
             cfg_gate_step=request_extra_value(request, "cfg_gate_step"),
+            cfg_gate_refresh_every=request_extra_value(
+                request, "cfg_gate_refresh_every"
+            ),
             attention_backend_override=request_extra_value(
                 request, "attention_backend_override"
             ),
