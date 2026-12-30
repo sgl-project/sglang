@@ -580,7 +580,9 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
             # different: preserving the negative shortfall forces the complete
             # target-state solve to release enough memory before retrying.
             enforce_rank_feasibility = (
-                report.warmup_oom or report.require_feasible_placement
+                report.warmup_oom
+                or report.require_feasible_placement
+                or report.enforce_measured_budget
             )
             resource_budgets[resource_name] = (
                 available if enforce_rank_feasibility else max(0, available)

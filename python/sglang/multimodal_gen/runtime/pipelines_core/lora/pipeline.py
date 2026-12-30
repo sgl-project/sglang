@@ -553,23 +553,36 @@ class LoRAPipeline(ComposedPipelineBase):
             yield []
             return
 
-        current_platform.synchronize()
-        current_platform.empty_cache()
+        # Record every target, including coarse component offload, so the
+        # planner preserves full-weight materialization if it picks layerwise.
+        residency_manager = (
+            self.component_residency_manager
+            if isinstance(self, ComposedPipelineBase)
+            else None
+        )
+        residency_transition = (
+            residency_manager.full_weight_transition(module_names)
+            if residency_manager is not None
+            else nullcontext()
+        )
+        with residency_transition:
+            current_platform.synchronize()
+            current_platform.empty_cache()
 
-        offload_disabled_modules = []
-        try:
-            for module_name in module_names:
-                module = self._lora_module(module_name)
-                if isinstance(module, torch.nn.Module):
-                    restore_weight_snapshot(module)
-                if module is not None and is_layerwise_offloaded_module(module):
-                    module.disable_offload()
-                    offload_disabled_modules.append(module)
-            yield offload_disabled_modules
-        finally:
-            # Re-enable layerwise offload: sync weights to CPU and restore hooks
-            for module in offload_disabled_modules:
-                module.enable_offload()
+            offload_disabled_modules = []
+            try:
+                for module_name in module_names:
+                    module = self._lora_module(module_name)
+                    if isinstance(module, torch.nn.Module):
+                        restore_weight_snapshot(module)
+                    if module is not None and is_layerwise_offloaded_module(module):
+                        module.disable_offload()
+                        offload_disabled_modules.append(module)
+                yield offload_disabled_modules
+            finally:
+                # Re-enable layerwise offload: sync weights to CPU and restore hooks
+                for module in offload_disabled_modules:
+                    module.enable_offload()
 
     def _needs_lora_weight_update_context(
         self,

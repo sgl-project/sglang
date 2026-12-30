@@ -5,8 +5,10 @@ import gc
 import logging
 import multiprocessing as mp
 import os
+import pickle
 import tempfile
 import time
+import traceback
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -77,6 +79,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseUsageTracker,
+    is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
     configure_layerwise_offload_modules,
@@ -84,9 +87,27 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup impo
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply import (
+    apply_residency_changes,
+    rollback_residency_changes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+    plan_auto_residency,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
+    RESIDENT,
     SNAPSHOT_OFFLOAD,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.runtime import (
+    MAX_OOM_RETRIES,
+    MIN_ALLOCATOR_MARGIN_BYTES,
+    RESTORE_POLL_S,
+    RuntimeResidencyGovernor,
+    RuntimeRound,
+    failed_allocation_bytes,
+    format_runtime_change,
+    prepare_runtime_report,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
     collect_residency_targets,
@@ -98,11 +119,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
+    AutoResidencyRollbackError,
     DefaultWorkload,
     H2DBandwidth,
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
+    describe_error,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     estimate_allocator_headroom_bytes,
@@ -113,6 +136,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload i
     estimate_workload_phase_peaks,
     measured_failed_workload_phase_peaks,
     resolve_default_workload,
+    resolve_measured_default_workload,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
@@ -166,6 +190,7 @@ from sglang.multimodal_gen.runtime.realtime.video import (
 from sglang.multimodal_gen.runtime.server_args import PortArgs, ServerArgs
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     fixed_loading_residency_components,
+    runtime_residency_args_skip_reason,
 )
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
 from sglang.multimodal_gen.runtime.utils.device_errors import (
@@ -312,6 +337,12 @@ def _probe_workload_units(req: Req) -> int:
     )
 
 
+def _request_workload_units(req: Req) -> int | None:
+    if req.width is None or req.height is None:
+        return None
+    return _probe_workload_units(req)
+
+
 class _FatalDeviceError(SystemExit):
     """Escape request-level recovery when the device can no longer be trusted."""
 
@@ -322,6 +353,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     """
 
     metrics: DiffusionMetrics | None = None
+    _auto_residency_warmup_budget_bytes: int = 0
+    _runtime_residency: RuntimeResidencyGovernor | None = None
+    _runtime_residency_initialized: bool = False
+    _last_forward_oom: tuple[int, int, str] | None = None
 
     def __init__(
         self,
@@ -401,6 +436,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._auto_residency_reference_component_stages: dict[str, tuple[str, ...]] = {}
         self._auto_residency_repeated_components: set[str] = set()
         self._auto_residency_h2d_bandwidth: H2DBandwidth | None = None
+        self._auto_residency_warmup_budget_bytes = 0
+        self._runtime_residency = RuntimeResidencyGovernor()
+        self._runtime_residency_initialized = False
+        # (failed allocation bytes, allocated peak, traceback) of last retryable OOM
+        self._last_forward_oom = None
         # default workload resolved once for the per-request residency hint
         self._cached_default_workload: DefaultWorkload | None = None
         self._cached_default_workload_failed = False
@@ -714,7 +754,41 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             request_gc.mark_warmup()
         if req.is_warmup and req.extra.get("auto_residency_full_shape_probe"):
             self._fit_auto_residency_probe(req)
-        result = self._execute_forward_common(
+        retry_snapshot = None
+        if not warming_up and self._runtime_residency_active():
+            self._adapt_runtime_residency(req)
+            if not return_req:
+                retry_snapshot = self._runtime_residency_snapshot(req)
+        result = self._execute_single_forward(
+            req,
+            return_req=return_req,
+            defer_finalize=defer_finalize,
+            retry_on_oom=retry_snapshot is not None,
+        )
+        if retry_snapshot is not None:
+            result = self._handle_runtime_residency_result(
+                req=req,
+                result=result,
+                retry_snapshot=retry_snapshot,
+                return_req=return_req,
+                defer_finalize=defer_finalize,
+            )
+        if warming_up and (
+            req.extra.get("warmup_last")
+            or (isinstance(result, OutputBatch) and result.error is not None)
+        ):
+            request_gc.collect_after_warmup()
+        return result
+
+    def _execute_single_forward(
+        self,
+        req: Req,
+        *,
+        return_req: bool,
+        defer_finalize: bool,
+        retry_on_oom: bool,
+    ) -> OutputBatch | Req:
+        return self._execute_forward_common(
             req,
             forward_fn=lambda: self.forward_request(req),
             log_reqs=[req],
@@ -724,12 +798,55 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             ),
             error_context=f"request {req.request_id}",
             defer_finalize=defer_finalize,
+            retry_on_oom=retry_on_oom,
         )
-        if warming_up and (
-            req.extra.get("warmup_last")
-            or (isinstance(result, OutputBatch) and result.error is not None)
-        ):
-            request_gc.collect_after_warmup()
+
+    def _handle_runtime_residency_result(
+        self,
+        *,
+        req: Req,
+        result: OutputBatch | Req,
+        retry_snapshot: bytes,
+        return_req: bool,
+        defer_finalize: bool,
+    ) -> OutputBatch | Req:
+        assert self._runtime_residency is not None
+        for _ in range(MAX_OOM_RETRIES):
+            if self._last_forward_oom is None:
+                break
+            workload = self._runtime_residency_workload(req)
+            units = _request_workload_units(req) or workload.workload_units()
+            shape = _shape_label(req)
+            # The scheduler still holds this Req; resetting it in place drops
+            # the failed attempt's tensors before the live budget is read.
+            fresh = pickle.loads(retry_snapshot)
+            req.__dict__.clear()
+            req.__dict__.update(fresh.__dict__)
+            del fresh
+            gc.collect()
+            torch.get_device_module().empty_cache()
+            if units is None or not self._demote_after_oom(
+                workload=workload, units=units, shape=shape
+            ):
+                break
+            result = self._execute_single_forward(
+                req,
+                return_req=return_req,
+                defer_finalize=defer_finalize,
+                retry_on_oom=True,
+            )
+        if self._last_forward_oom is not None:
+            logger.error("%s\n%s", result.error, self._last_forward_oom[2])
+            logger.warning(OOM_MSG)
+        elif isinstance(result, OutputBatch) and result.error is None:
+            units = _request_workload_units(req)
+            if units is not None:
+                self._runtime_residency.record_request_peak(
+                    units=units,
+                    peak_allocated_bytes=int(
+                        torch.get_device_module().max_memory_allocated()
+                    ),
+                )
         return result
 
     def execute_forward_sequentially(self, batch: list[Req]) -> Iterator[OutputBatch]:
@@ -883,14 +1000,18 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         propagate_forward_errors: bool = False,
         defer_finalize: bool = False,
         check_cancelled: bool = True,
+        retry_on_oom: bool = False,
     ) -> OutputBatch | Req:
         """
         Args:
             forward_fn: the actual forward function for reqs
             check_cancelled: skip the forward when the client cancelled log_reqs
+            retry_on_oom: caller retries a forward OOM after lowering residency,
+                so record it in _last_forward_oom instead of logging an error
         """
         output_batch = None
         forward_failed = False
+        self._last_forward_oom = None
         # A closure left behind by an aborted dispatch must not pair with this
         # request's output.
         self._deferred_finalize = None
@@ -915,6 +1036,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         )
         warmup_baseline_allocated_bytes = 0
         warmup_baseline_reserved_bytes = 0
+        warmup_budget_bytes = 0
         layerwise_usage_tracker: LayerwiseUsageTracker | None = None
         try:
             if measure_server_warmup:
@@ -932,6 +1054,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 warmup_baseline_reserved_bytes = (
                     torch.get_device_module().memory_reserved()
                 )
+                warmup_budget_bytes = self._auto_residency_budget_bytes()
                 layerwise_usage_tracker = self._layerwise_usage_tracker(req)
 
             start_time = (
@@ -1077,12 +1200,20 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                         "Grouped pipeline returned fewer outputs than requests."
                     ) from e
                 raise
-            logger.error(
-                f"Error executing {error_context}: {e}",
-                exc_info=True,
-            )
-            if isinstance(e, _oom_exceptions()):
-                logger.warning(OOM_MSG)
+            if retry_on_oom and forward_failed and is_out_of_memory_error(e):
+                self._last_forward_oom = (
+                    failed_allocation_bytes(e),
+                    int(torch.get_device_module().max_memory_allocated()),
+                    traceback.format_exc(),
+                )
+                logger.warning("%s ran out of device memory: %s", error_context, e)
+            else:
+                logger.error(
+                    f"Error executing {error_context}: {e}",
+                    exc_info=True,
+                )
+                if is_out_of_memory_error(e):
+                    logger.warning(OOM_MSG)
             if output_batch is None:
                 output_batch = OutputBatch()
             output_batch.error = f"Error executing {error_context}: {e}"
@@ -1111,6 +1242,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     succeeded=output_batch is not None and output_batch.error is None,
                     layerwise_layer_uses=layerwise_layer_uses,
                     layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage,
+                    budget_bytes=warmup_budget_bytes,
                 )
         return output_batch
 
@@ -1235,6 +1367,17 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._cache_release_due = None
         with maybe_record_function("EMPTY_CACHE"):
             torch.get_device_module().empty_cache()
+        governor = self._runtime_residency
+        if governor is not None and governor.demoted and not self.is_sleeping():
+            try:
+                self._restore_runtime_residency_if_free()
+            except Exception as e:  # _FatalDeviceError inherits BaseException and exits
+                logger.warning(
+                    "Runtime residency: idle restore failed: %s", describe_error(e)
+                )
+        if governor is not None and governor.demoted:
+            # A co-tenant may release its memory long after the last request.
+            self._cache_release_due = time.monotonic() + RESTORE_POLL_S
         return None
 
     def take_deferred_finalize(self) -> Callable[[], None] | None:
@@ -1254,7 +1397,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         layerwise_layer_uses_by_stage: (
             dict[str, dict[str, dict[str, tuple[int, ...]]]] | None
         ) = None,
+        budget_bytes: int = 0,
     ) -> None:
+        if succeeded and budget_bytes > 0:
+            self._auto_residency_warmup_budget_bytes = budget_bytes
         # Warmup phases reset the device peak at every boundary, so the request
         # peak is the largest per-phase peak or what ran after the last phase.
         residency_manager = peek_global_component_residency_manager()
@@ -2612,6 +2758,285 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             fixed_loading_residency_components(self.server_args, self.pipeline.modules)
         )
         return fixed
+
+    @staticmethod
+    def _invalidate_component_strategies(component_names: List[str]) -> None:
+        manager = peek_global_component_residency_manager()
+        if manager is not None:
+            manager.invalidate_component_strategies(component_names)
+
+    def _runtime_residency_active(self) -> bool:
+        """Whether this single-GPU rank follows free VRAM between requests."""
+        governor = self._runtime_residency
+        if governor is None:
+            return False
+        if not self._runtime_residency_initialized:
+            self._runtime_residency_initialized = True
+            records = self._auto_residency_warmup_records
+            if (
+                records
+                and self.pipeline is not None
+                and runtime_residency_args_skip_reason(self.server_args) is None
+                and get_replica_group().world_size == 1
+            ):
+                try:
+                    self._calibrate_runtime_residency(records)
+                except Exception as e:
+                    logger.warning("Runtime residency disabled: %s", describe_error(e))
+        return governor.calibrated
+
+    def _runtime_default_workload(
+        self, records: list[WarmupMemoryRecord]
+    ) -> DefaultWorkload:
+        return resolve_measured_default_workload(
+            resolve_default_workload(self.server_args), records
+        )
+
+    def _calibrate_runtime_residency(self, records: list[WarmupMemoryRecord]) -> None:
+        assert self._runtime_residency is not None
+        modules = self._auto_residency_modules()
+        weights = component_runtime_weight_bytes(modules)
+        self._runtime_residency.calibrate(
+            records,
+            constant_weight_bytes=max(weights.values(), default=0),
+            budget_bytes=(
+                self._auto_residency_warmup_budget_bytes
+                or self._auto_residency_budget_bytes()
+            ),
+            default_units=self._runtime_default_workload(records).workload_units(),
+            residents=frozenset(
+                name
+                for name, module in modules.items()
+                if self.server_args.residency_mode(name) == RESIDENT
+                and not is_layerwise_offloaded_module(module)
+            ),
+        )
+
+    def _runtime_residency_workload(self, req: Req) -> DefaultWorkload:
+        workload = DefaultWorkload(
+            width=req.width,
+            height=req.height,
+            num_frames=req.num_frames or 1,
+            num_inference_steps=req.num_inference_steps or 0,
+        )
+        if workload.workload_units() is not None and workload.num_inference_steps:
+            return workload
+        assert self._runtime_residency is not None
+        default = self._runtime_default_workload(self._runtime_residency.records)
+        return DefaultWorkload(
+            width=workload.width or default.width,
+            height=workload.height or default.height,
+            num_frames=workload.num_frames,
+            num_inference_steps=(
+                workload.num_inference_steps or default.num_inference_steps
+            ),
+        )
+
+    @staticmethod
+    def _runtime_residency_snapshot(req: Req) -> bytes | None:
+        try:
+            return pickle.dumps(req)
+        except Exception as e:
+            logger.debug("request %s cannot be retried: %s", req.request_id, e)
+            return None
+
+    def _adapt_runtime_residency(self, req: Req) -> None:
+        assert self._runtime_residency is not None
+        governor = self._runtime_residency
+        units = _request_workload_units(req)
+        if units is None:
+            return
+        budget_bytes = self._auto_residency_budget_bytes()
+        margin_bytes = MIN_ALLOCATOR_MARGIN_BYTES
+        if governor.should_restore(
+            units=units, budget_bytes=budget_bytes, margin_bytes=margin_bytes
+        ):
+            self._restore_runtime_residency(budget_bytes)
+            return
+        shortfall_bytes = governor.shortfall_bytes(
+            units=units, budget_bytes=budget_bytes, margin_bytes=margin_bytes
+        )
+        if shortfall_bytes <= 0 or governor.demotion_known_to_fail(
+            units=units, budget_bytes=budget_bytes
+        ):
+            return
+        if not self._demote_runtime_residency(
+            workload=self._runtime_residency_workload(req),
+            correction_bytes=0,
+            reason=(
+                f"{budget_bytes / GIB_BYTES:.1f} GiB of VRAM is available, "
+                f"{shortfall_bytes / GIB_BYTES:.1f} GiB short of the peak "
+                f"{_shape_label(req)} measured on the current placement"
+            ),
+        ):
+            # The request still runs; a forward OOM triggers a corrected attempt.
+            governor.record_failed_demotion(units=units, budget_bytes=budget_bytes)
+
+    def _restore_runtime_residency_if_free(self) -> None:
+        """Restore while idle so serving requests do not pay the transition."""
+        assert self._runtime_residency is not None
+        governor = self._runtime_residency
+        units = governor.last_units
+        if units is None:
+            units = self._runtime_default_workload(governor.records).workload_units()
+        if units is None:
+            return
+        budget_bytes = self._auto_residency_budget_bytes()
+        if governor.calibrated_placement_fits(
+            units=units,
+            budget_bytes=budget_bytes,
+            margin_bytes=MIN_ALLOCATOR_MARGIN_BYTES,
+        ):
+            self._restore_runtime_residency(budget_bytes)
+
+    def _demote_after_oom(
+        self, *, workload: DefaultWorkload, units: int, shape: str
+    ) -> bool:
+        assert self._runtime_residency is not None
+        assert self._last_forward_oom is not None
+        failed_bytes, observed_peak_bytes, _ = self._last_forward_oom
+        correction_bytes = self._runtime_residency.record_oom(
+            units=units,
+            observed_peak_bytes=observed_peak_bytes,
+            failed_bytes=failed_bytes,
+        )
+        demoted = self._demote_runtime_residency(
+            workload=workload,
+            correction_bytes=correction_bytes,
+            reason=(
+                f"a {shape} request ran out of memory at "
+                f"{observed_peak_bytes / GIB_BYTES:.1f} GiB allocated"
+            ),
+        )
+        if demoted:
+            logger.info("Runtime residency: retrying the %s request.", shape)
+        return demoted
+
+    def _demote_runtime_residency(
+        self, *, workload: DefaultWorkload, correction_bytes: int, reason: str
+    ) -> bool:
+        assert self._runtime_residency is not None
+        governor = self._runtime_residency
+        # A component prefetch may still be copying on a side stream.
+        torch.get_device_module().synchronize()
+        try:
+            report = prepare_runtime_report(
+                self._build_auto_residency_report(
+                    workload=workload, records=governor.records
+                ),
+                calibrated_residents=governor.calibrated_residents,
+                correction_bytes=correction_bytes,
+            )
+            plan = plan_auto_residency(reports=[report])
+        except Exception as e:
+            logger.warning(
+                "Runtime residency: %s, but planning failed: %s",
+                reason,
+                describe_error(e),
+                exc_info=True,
+            )
+            return False
+        if plan.skip_reason is not None or not plan.changes:
+            logger.warning(
+                "Runtime residency: %s, and no lower-memory placement exists (%s)",
+                reason,
+                plan.skip_reason or "the current placement is already the lowest",
+            )
+            return False
+        try:
+            applied = apply_residency_changes(
+                plan=plan,
+                modules=self._auto_residency_modules(),
+                server_args=self.server_args,
+                rank=self.rank,
+            )
+        except AutoResidencyRollbackError as e:
+            logger.error(
+                "Runtime residency: could not undo a failed placement change: %s",
+                describe_error(e),
+                exc_info=True,
+            )
+            raise _FatalDeviceError(
+                "Mixed residency state after a failed change; restart the server."
+            ) from e
+        except Exception as e:
+            logger.warning(
+                "Runtime residency: %s, but the placement change failed and was "
+                "undone: %s",
+                reason,
+                describe_error(e),
+            )
+            return False
+        self._invalidate_component_strategies(
+            [candidate.component_name for candidate in plan.changes]
+        )
+        governor.record_round(plan, applied)
+        torch.get_device_module().empty_cache()
+        if self.defer_cache_release:
+            self._cache_release_due = time.monotonic() + RESTORE_POLL_S
+        logger.info(
+            "Runtime residency: %s; moved %s. The startup placement returns "
+            "when the VRAM is free again.",
+            reason,
+            ", ".join(format_runtime_change(candidate) for candidate in plan.changes),
+        )
+        return True
+
+    def _restore_runtime_residency(self, budget_bytes: int) -> None:
+        """Roll runtime rounds back newest-first; re-apply on failure."""
+        assert self._runtime_residency is not None
+        governor = self._runtime_residency
+        modules = self._auto_residency_modules()
+        torch.get_device_module().synchronize()
+        while governor.rounds:
+            current = governor.rounds[-1]
+            names = sorted({change.component_name for change in current.applied})
+            try:
+                rollback_residency_changes(
+                    applied=current.applied,
+                    modules=modules,
+                    server_args=self.server_args,
+                )
+            except Exception as e:
+                self._reapply_runtime_round(current, names, error=e)
+                return
+            governor.pop_round()
+            self._invalidate_component_strategies(names)
+        logger.info(
+            "Runtime residency: %.1f GiB of VRAM is available again; restored the "
+            "startup placement.",
+            budget_bytes / GIB_BYTES,
+        )
+
+    def _reapply_runtime_round(
+        self, current: RuntimeRound, names: list[str], *, error: Exception
+    ) -> None:
+        logger.warning(
+            "Runtime residency: restoring %s failed (%s); keeping the lowered "
+            "placement.",
+            ", ".join(names),
+            describe_error(error),
+        )
+        try:
+            # Keep the round's original snapshots so a later restore still
+            # returns to the placement before this round.
+            apply_residency_changes(
+                plan=current.plan,
+                modules=self._auto_residency_modules(),
+                server_args=self.server_args,
+                rank=self.rank,
+            )
+        except Exception as e:
+            logger.error(
+                "Runtime residency: could not return to the lowered placement "
+                "either: %s",
+                describe_error(e),
+                exc_info=True,
+            )
+            raise _FatalDeviceError(
+                "Mixed residency state after a failed restore; restart the server."
+            ) from e
+        self._invalidate_component_strategies(names)
 
     def set_lora(
         self,
