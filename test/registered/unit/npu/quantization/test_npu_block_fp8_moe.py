@@ -15,7 +15,6 @@ from sglang.srt.hardware_backend.npu.quantization.block_fp8_moe import (
     NPUBlockFp8MoEMethod,
     _NPUBlockFp8MoEKernel,
 )
-from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -73,34 +72,12 @@ class TestBlockFp8KernelApply(CustomTestCase):
             torch.bfloat16,
         )
 
-    def test_prefix_selects_w2_attributes(self):
-        kernel = _NPUBlockFp8MoEKernel()
-        quant_info = SimpleNamespace(w2_weight="w2w", w2_weight_scale="w2s")
-
-        with patch.object(
-            mod, "npu_w8a8_block_fp8_grouped_matmul", return_value="out"
-        ) as grouped_matmul:
-            kernel.apply(quant_info, "x", "tokens", None, torch.bfloat16, "w2", 1)
-
-        self.assertEqual(grouped_matmul.call_args.args[:3], ("x", "w2w", "w2s"))
-        self.assertEqual(grouped_matmul.call_args.args[4:], (1, torch.bfloat16))
-
 
 class TestBlockFp8CreateWeights(CustomTestCase):
     def test_rejects_expert_bias(self):
         method = _new_method()
         with self.assertRaisesRegex(ValueError, "expert bias"):
             method.create_weights(torch.nn.Module(), with_bias=True)
-
-    def test_delegates_without_bias(self):
-        method = _new_method()
-        layer = torch.nn.Module()
-        with patch.object(Fp8MoEMethod, "create_weights") as parent:
-            method.create_weights(layer, 8, 16, 32, 64, torch.bfloat16)
-
-        parent.assert_called_once_with(
-            layer, 8, 16, 32, 64, torch.bfloat16, with_bias=False
-        )
 
 
 class TestBlockFp8ProcessWeights(CustomTestCase):

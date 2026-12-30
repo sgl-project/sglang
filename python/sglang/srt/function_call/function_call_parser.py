@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Typ
 
 from sglang.srt.arg_groups.choices import removed_choice_message
 from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
     LegacyStructuralTagResponseFormat,
     StructuralTagResponseFormat,
     StructuresResponseFormat,
@@ -591,6 +592,24 @@ class FunctionCallParser:
             any(tool.function.strict for tool in self.tools)
             or self.tool_strict_level >= ToolStrictLevel.FUNCTION
         )
+
+    def validate_tool_call_prefill(
+        self, request: ChatCompletionRequest, *, output_constrained: bool = False
+    ) -> None:
+        if (
+            self.constrains_auto_tool_choice()
+            or output_constrained
+            or request.regex
+            or request.ebnf
+            or (
+                request.response_format is not None
+                and request.response_format.type != "text"
+            )
+        ):
+            raise ValueError(
+                "Cannot continue a prefilled tool call with strict tools or an "
+                "output grammar: decoding starts inside the arguments."
+            )
 
     def uses_full_assistant_constraint(self) -> bool:
         """Whether this parser generates a full-assistant EBNF constraint."""

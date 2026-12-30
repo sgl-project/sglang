@@ -92,7 +92,7 @@ export SGLANG_TORCH_PROFILER_DIR=/root/sglang/profile_log
 
 # start server; profiling needs an admin API key
 export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
-python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
+sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct
 
 # send profiling request from client
 python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile
@@ -119,8 +119,8 @@ export SGLANG_TORCH_PROFILER_DIR=/root/sglang/profile_log
 
 # start prefill and decode servers (see PD disaggregation docs for setup)
 export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
-python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --disaggregation-mode prefill
-python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --disaggregation-mode decode --port 30001 --base-gpu-id 1
+sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --disaggregation-mode prefill
+sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --disaggregation-mode decode --port 30001 --base-gpu-id 1
 
 # start router
 sgl-router --model-id meta-llama/Llama-3.1-8B-Instruct --no-tokenizer --worker-urls http://127.0.0.1:30000 http://127.0.0.1:30001 --host 0.0.0.0 --port 8000
@@ -294,7 +294,7 @@ This is only needed when you start profiling without specifying `num_steps`. If 
 # Terminal 1: Start the server
 export SGLANG_TORCH_PROFILER_DIR=/tmp/profiles
 export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
-python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
+sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct
 
 # Terminal 2: Start continuous profiling
 curl -X POST http://127.0.0.1:30000/start_profile \
@@ -375,7 +375,7 @@ export SGLANG_TORCH_PROFILER_DIR=/root/sglang/profile_log
 export SGLANG_GRAPH_BATCH_CAPTURE=1
 
 # launch the server with CUDA graph capture profiling enabled
-python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct --enable-profile-cuda-graph
+sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --enable-profile-cuda-graph
 ```
 
 Behavior and output:
@@ -395,7 +395,7 @@ This is likely a PyTorch Bug reported in [Bug: vLLM Profiler](https://github.com
 ```bash Command
 export SGLANG_PROFILE_WITH_STACK=False
 export SGLANG_ADMIN_API_KEY=<your-admin-api-key>
-python -m sglang.launch_server --model-path meta-llama/Llama-3.1-8B-Instruct
+sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct
 
 # in another terminal with the same SGLANG_ADMIN_API_KEY, once the server is up
 python -m sglang.benchmark.server_traffic --backend sglang --dataset-name random --num-prompts 10 --request-rate inf --profile
@@ -579,7 +579,7 @@ For simpler use cases where you don't need fine-grained control over profiling s
 ```bash Command
 # Terminal 1: Start server with layerwise NVTX
 # Note: --disable-decode-cuda-graph --disable-prefill-cuda-graph ensures all NVTX markers are emitted
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --enable-layerwise-nvtx-marker \
   --disable-decode-cuda-graph --disable-prefill-cuda-graph
