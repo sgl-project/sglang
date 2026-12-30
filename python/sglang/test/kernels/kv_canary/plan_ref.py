@@ -1,10 +1,15 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary.consts import REQ_POOL_IDX_PADDING
+from sglang.kernels.ops.kv_canary.consts import (
+    REQ_POOL_IDX_PADDING,
+    TOKEN_TO_KV_SLOT_PADDING,
+    UNBOUND_ROW,
+)
+from sglang.kernels.ops.kv_canary.plan.rows import resolve_rows
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
 
@@ -17,14 +22,18 @@ def launch_canary_plan_kernels_torch_reference(
     prefix_lens: torch.Tensor,
     extend_seq_lens: torch.Tensor,
     req_to_token: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    write_rows_out: torch.Tensor,
     swa_window_size: int,
-    full_to_swa_index_mapping: Optional[torch.Tensor],
+    id_table: Optional[torch.Tensor],
+    id_table_unit: int,
+    num_label_rows: int,
     verify_capacity: int,
     req_to_verify_expected_tokens: Optional[torch.Tensor],
     req_to_verify_expected_tokens_valid_lens: Optional[torch.Tensor],
     kv_token_id_vs_position_offset: int,
 ) -> None:
-    """Python reference for :func:`launch_canary_plan_kernels`. Same signature & byte-equal semantics."""
+    """Reference for explicit test plans. Forward checks borrow attention's rows."""
     bs = int(req_pool_indices.shape[0])
     work_device = torch.device("cpu")
 
@@ -45,9 +54,33 @@ def launch_canary_plan_kernels_torch_reference(
     )
     req_to_token_host = req_to_token.detach().to(device=work_device, dtype=torch.int64)
 
-    lut: Optional[torch.Tensor] = None
-    if full_to_swa_index_mapping is not None:
-        lut = full_to_swa_index_mapping.detach().to(device=work_device)
+    active = req_pool_indices_host != REQ_POOL_IDX_PADDING
+    bad = active & (
+        (req_pool_indices_host < 0)
+        | (req_pool_indices_host >= req_to_token.shape[0])
+        | (prefix_lens_host < 0)
+        | (prefix_lens_host > req_to_token.shape[1])
+        | (extend_seq_lens_host < 0)
+        | (extend_seq_lens_host > out_cache_loc.numel())
+    )
+    invalid = (
+        bool(bad.any())
+        or int(extend_seq_lens_host[active].sum()) > out_cache_loc.numel()
+    )
+    if invalid:
+        prefix_lens_host = prefix_lens_host.masked_fill(bad, 0)
+        extend_seq_lens_host = torch.zeros_like(extend_seq_lens_host)
+    table: Optional[torch.Tensor] = None
+    if id_table is not None:
+        table = id_table.detach().to(device=work_device, dtype=torch.int64)
+
+    def resolve(raw_id: int) -> int:
+        return _resolve_row(
+            raw_id,
+            id_table=table,
+            id_table_unit=id_table_unit,
+            num_label_rows=num_label_rows,
+        )
 
     expected_token_pool_host: Optional[torch.Tensor] = None
     req_to_verify_expected_tokens_valid_lens_host: Optional[torch.Tensor] = None
@@ -72,7 +105,7 @@ def launch_canary_plan_kernels_torch_reference(
         prefix_lens_host=prefix_lens_host,
         req_to_token_host=req_to_token_host,
         swa_window_size=swa_window_size,
-        lut=lut,
+        resolve=resolve,
         verify_capacity=verify_capacity,
         work_device=work_device,
         bs=bs,
@@ -87,41 +120,47 @@ def launch_canary_plan_kernels_torch_reference(
         prefix_lens_host=prefix_lens_host,
         extend_seq_lens_host=extend_seq_lens_host,
         req_to_token_host=req_to_token_host,
-        lut=lut,
+        resolve=resolve,
         write_req_capacity=write_req_capacity,
         work_device=work_device,
         bs=bs,
     )
 
-    _write_num_valid_and_enable(
-        verify_plan_out=verify_plan_out,
-        requested=total_verify,
-        verify_capacity=verify_capacity,
+    verify_plan_out.verify_num_valid.fill_(
+        0 if invalid else min(total_verify, verify_capacity)
+    )
+    verify_plan_out.enable.fill_(
+        -1 if invalid else int(total_verify <= verify_capacity)
+    )
+
+    total_write = int(write_plan_out.write_offsets[min(bs, write_req_capacity)].item())
+    num_write_rows = min(total_write, int(out_cache_loc.shape[0]))
+    write_rows_out[:num_write_rows].copy_(
+        resolve_rows(
+            out_cache_loc[:num_write_rows],
+            id_table=id_table,
+            id_table_unit=id_table_unit,
+            num_label_rows=num_label_rows,
+        ).to(write_rows_out.device)
     )
 
 
-def _write_num_valid_and_enable(
+def _resolve_row(
+    raw_id: int,
     *,
-    verify_plan_out: VerifyPlan,
-    requested: int,
-    verify_capacity: int,
-) -> None:
-    overflow = requested > verify_capacity
-    clamped = verify_capacity if overflow else requested
-    enable = 0 if overflow else 1
-    verify_plan_out.verify_num_valid.fill_(int(clamped))
-    verify_plan_out.enable.fill_(int(enable))
-
-
-def _swa_translate_slot(*, slot: int, lut: torch.Tensor) -> int:
-    if slot < 0:
-        return slot
-    lut_len = int(lut.shape[0])
-    if slot >= lut_len:
-        raise ValueError(
-            f"kv-canary: SWA slot {slot} is outside full_to_swa_index_mapping length {lut_len}"
-        )
-    return int(lut[slot].item())
+    id_table: Optional[torch.Tensor],
+    id_table_unit: int,
+    num_label_rows: int,
+) -> int:
+    row = raw_id
+    if id_table is not None:
+        if raw_id < 0 or raw_id // id_table_unit >= int(id_table.shape[0]):
+            return UNBOUND_ROW
+        entry = int(id_table[raw_id // id_table_unit].item())
+        if entry <= 0 or entry > (num_label_rows - 1) // id_table_unit:
+            return UNBOUND_ROW
+        row = entry * id_table_unit + raw_id % id_table_unit
+    return row if 0 < row < num_label_rows else UNBOUND_ROW
 
 
 def _materialize_verify_entries(
@@ -131,7 +170,7 @@ def _materialize_verify_entries(
     prefix_lens_host: torch.Tensor,
     req_to_token_host: torch.Tensor,
     swa_window_size: int,
-    lut: Optional[torch.Tensor],
+    resolve: Callable[[int], int],
     verify_capacity: int,
     work_device: torch.device,
     bs: int,
@@ -165,22 +204,15 @@ def _materialize_verify_entries(
 
         for j in range(verify_len):
             position = window_start + j
-            slot_full = int(req_to_token_host[rpi, position].item())
-
-            if lut is not None:
-                slot = _swa_translate_slot(slot=slot_full, lut=lut)
-            else:
-                slot = slot_full
+            slot = resolve(int(req_to_token_host[rpi, position].item()))
 
             prev_position = position - 1
             if prev_position < 0:
                 prev_slot = -1
             else:
-                prev_slot_full = int(req_to_token_host[rpi, prev_position].item())
-                if lut is not None:
-                    prev_slot = _swa_translate_slot(slot=prev_slot_full, lut=lut)
-                else:
-                    prev_slot = prev_slot_full
+                prev_slot = resolve(int(req_to_token_host[rpi, prev_position].item()))
+                if prev_slot == UNBOUND_ROW:
+                    prev_slot = TOKEN_TO_KV_SLOT_PADDING
 
             expected_input_id = -1
             if expected_token_pool_host is not None:
@@ -199,7 +231,7 @@ def _materialize_verify_entries(
     if total_verify == 0:
         return 0
 
-    # On overflow CUDA plan_entries skips scatter (verify_enable=0); mirror that.
+    # The explicit test plan skips its scatter on overflow.
     if total_verify > verify_capacity:
         return total_verify
 
@@ -241,7 +273,7 @@ def _materialize_write_metadata(
     prefix_lens_host: torch.Tensor,
     extend_seq_lens_host: torch.Tensor,
     req_to_token_host: torch.Tensor,
-    lut: Optional[torch.Tensor],
+    resolve: Callable[[int], int],
     write_req_capacity: int,
     work_device: torch.device,
     bs: int,
@@ -295,14 +327,9 @@ def _materialize_write_metadata(
             continue
 
         safe_seed_pos = min(prefix_len - 1, max(max_seq_len - 1, 0))
-        seed_slot_full = int(req_to_token_host[rpi, safe_seed_pos].item())
-
-        if lut is not None:
-            seed_slot = _swa_translate_slot(slot=seed_slot_full, lut=lut)
-        else:
-            seed_slot = seed_slot_full
-
-        seed_slots_list.append(seed_slot)
+        seed_slots_list.append(
+            resolve(int(req_to_token_host[rpi, safe_seed_pos].item()))
+        )
 
     if len(seed_slots_list) > 0:
         seed_slots_t = torch.tensor(

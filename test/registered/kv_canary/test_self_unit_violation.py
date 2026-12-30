@@ -46,6 +46,21 @@ def _make_row(
 
 
 class TestViolationReporter(CustomTestCase):
+    def test_unbound_verify_reports_both_slots(self) -> None:
+        missing = consts.UNBOUND_ROW
+        for slot, prev in ((missing, 17), (17, missing)):
+            row = _make_row(
+                slot_idx=slot,
+                expected_aux=prev,
+                fail_reason_bits=int(FailReason.VERIFY_ROW_UNBOUND),
+            )
+            out = _format_violation(
+                row=row, total=1, ring_overflow=False, step_when_pumped=0
+            )
+            self.assertIn("fail_reason=verify_row_unbound", out)
+            self.assertIn(f"current slot={slot} predecessor slot={prev}", out)
+            self.assertNotIn("prev_hash=", out)
+
     def test_format_violation_verify_path_labels_each_bit(self) -> None:
         """Verify verify-path violations render each fail-reason bit."""
         row = _make_row(

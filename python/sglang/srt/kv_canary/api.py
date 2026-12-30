@@ -31,6 +31,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
+from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
@@ -85,6 +86,10 @@ def install_canary(
 
     perturb_config = PerturbConfig.from_env()
     device = torch.device(model_runner.device)
+    if is_hip():
+        raise ValueError("kv-canary: ROCm is unsupported, including AITER and Triton")
+    if device.type != "cuda":
+        raise ValueError(f"kv-canary: {device.type} has no supported canary kernel")
     if torch_reference_conflicts_with_decode_graph(device):
         raise ValueError(
             f"kv-canary: {device.type} has no canary CUDA kernels and its torch reference "
@@ -125,6 +130,7 @@ def install_canary(
     swa_window_size = model_runner.sliding_window_size or 0
     speculative_num_steps = int(get_spec().speculative_num_steps or 1)
     manager = CanaryManager(
+        backend_provider=lambda: model_runner.attn_backend,
         config=config,
         perturb_config=perturb_config,
         bands=bands,
