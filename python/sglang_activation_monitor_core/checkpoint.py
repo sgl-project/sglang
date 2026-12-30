@@ -67,15 +67,3 @@ def mlp_tensor_shapes(config):
     if config.normalization is not None:
         shapes["input_norm.weight"] = (config.hidden_size,)
     return shapes
-
-
-def covariance_tensor_shapes(config):
-    shapes = {
-        "weight": (2 * config.rank, config.hidden_size),
-        "bias": (2 * config.rank,),
-        "aggregation.readout": (len(config.outputs), config.rank, config.rank),
-        "aggregation.bias": (len(config.outputs),),
-    }
-    if config.normalization is not None:
-        shapes["input_norm.weight"] = (config.hidden_size,)
-    return shapes
