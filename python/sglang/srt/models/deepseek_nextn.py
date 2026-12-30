@@ -400,7 +400,15 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
             is getattr(DeepseekMLAForwardMixin, hook)
             for hook in ("run_mla_indexer", "prepare_mla_qkv")
         )
-        return attn.use_dsa and not trtllm_fuses_rope and default_hooks
+        # On gfx950 the full pass rotates the key tail inside a fused kernel, so the split
+        # would store slightly different keys: only drafts without RoPE.
+        rope_differs = _is_gfx95 and attn.rotary_emb is not None
+        return (
+            attn.use_dsa
+            and not trtllm_fuses_rope
+            and default_hooks
+            and not rope_differs
+        )
 
     @torch.no_grad()
     def forward_kv_only(

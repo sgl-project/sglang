@@ -56,6 +56,7 @@ from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.device import (
     is_cpu,
     is_cuda,
+    is_gfx95_supported,
     is_hip,
     is_mlu,
     is_musa,
@@ -69,6 +70,7 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_hip = is_hip()
+_is_gfx95 = is_gfx95_supported()
 _is_mlu = is_mlu()
 _is_xpu = is_xpu()
 
@@ -444,7 +446,7 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 
 
 def can_split_prefill_draft_extend(draft_runner: ModelRunner) -> bool:
-    if not _is_cuda:
+    if not (_is_cuda or _is_gfx95):
         return False
     supports_forward_kv_only = getattr(
         draft_runner.model, "supports_forward_kv_only", None
@@ -512,8 +514,14 @@ def draft_extend_for_prefill(
         draft_prefill_graph_max_tokens=_prefill_graph_max_tokens(
             draft_runner.prefill_cuda_graph_runner
         ),
-        target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
-            target_worker.model_runner.prefill_cuda_graph_runner
+        # gfx950 also splits prefills above the target's graph bound: they are
+        # GPU-bound, which hides the extra pass's CPU time.
+        target_prefill_graph_max_tokens=(
+            0
+            if _is_gfx95
+            else _prefill_graph_max_tokens(
+                target_worker.model_runner.prefill_cuda_graph_runner
+            )
         ),
     ):
         return _draft_extend_for_prefill_split(

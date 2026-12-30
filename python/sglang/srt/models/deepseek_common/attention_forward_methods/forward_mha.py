@@ -183,11 +183,17 @@ class DeepseekMHAForwardMixin:
             ]
         else:
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
-        latent_cache, kv_a, k_pe = self._split_latent_cache(latent_cache)
+        _, kv_a, k_pe = self._split_latent_cache(latent_cache)
         if self.rotary_emb is not None:
             # The rope op also rotates a query; give it scratch rows.
             _, k_pe = self.rotary_emb(positions, torch.empty_like(k_pe), k_pe)
-        self._set_mla_kv_buffer(latent_cache, kv_a, k_pe, forward_batch)
+        # Not _set_mla_kv_buffer: its ROCm branch casts to FP8 without saturating.
+        get_kv_layers().layer(self.attn_mha.layer_id).store_mla(
+            self.attn_mha,
+            KVWriteLoc.for_batch(forward_batch),
+            kv_a.unsqueeze(1),
+            k_pe,
+        )
         if self.use_dsa and self.should_run_indexer():
             self.indexer.forward_k_only(
                 x=hidden_states,
