@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+from collections import defaultdict
+from itertools import count
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -53,12 +55,16 @@ class ProfileMerger:
 
         merged_trace = {"traceEvents": []}
         all_device_properties = []
+        next_flow_id = count(1).__next__
 
         for trace_file in sorted(trace_files, key=self._get_rank_sort_key):
             rank_info = self._extract_rank_info(trace_file)
             logger.info(f"Processing {trace_file} with rank info: {rank_info}")
 
-            output = self._handle_file(trace_file, rank_info)
+            # Kineto reuses flow IDs across processes. Perfetto matches them
+            # across the whole trace, independently of the rank-prefixed PID.
+            flow_ids = defaultdict(next_flow_id) if len(trace_files) > 1 else None
+            output = self._handle_file(trace_file, rank_info, flow_ids=flow_ids)
 
             merged_trace["traceEvents"].extend(output["traceEvents"])
 
@@ -121,7 +127,9 @@ class ProfileMerger:
 
         return f"[{'-'.join(parts)}]" if parts else "[Unknown]"
 
-    def _handle_file(self, path: str, rank_info: Dict[str, int]) -> Dict[str, Any]:
+    def _handle_file(
+        self, path: str, rank_info: Dict[str, int], flow_ids: Optional[Dict[int, int]]
+    ) -> Dict[str, Any]:
         logger.info(f"Processing file: {path}")
 
         try:
@@ -132,7 +140,7 @@ class ProfileMerger:
                 key: value for key, value in trace.items() if key != "traceEvents"
             }
             output["traceEvents"] = self._process_events(
-                trace.get("traceEvents", []), rank_info
+                trace.get("traceEvents", []), rank_info, flow_ids=flow_ids
             )
             return output
 
@@ -141,12 +149,24 @@ class ProfileMerger:
             return {"traceEvents": []}
 
     def _process_events(
-        self, events: List[Dict], rank_info: Dict[str, int]
+        self,
+        events: List[Dict],
+        rank_info: Dict[str, int],
+        flow_ids: Optional[Dict[int, int]],
     ) -> List[Dict]:
         """Process events: update sort_index and add rank labels to PIDs."""
         rank_label = self._create_rank_label(rank_info)
 
         for event in events:
+            if (
+                flow_ids is not None
+                and event.get("cat") == "ac2g"
+                and event.get("ph") in ("s", "t", "f")
+            ):
+                flow_id = self._parse_flow_id(event.get("id"))
+                if flow_id is not None:
+                    event["id"] = flow_ids[flow_id]
+
             if event.get("name") == "process_sort_index":
                 pid = self._maybe_cast_int(event.get("pid"))
                 if pid is not None and pid < self.pid_sort_index_threshold:
@@ -157,6 +177,23 @@ class ProfileMerger:
             event["pid"] = f"{rank_label} {event['pid']}"
 
         return events
+
+    @staticmethod
+    def _parse_flow_id(value: Any) -> Optional[int]:
+        # Perfetto reads JSON integers as signed 64-bit values and strings
+        # as hexadecimal, then matches both as unsigned flow IDs.
+        if isinstance(value, str):
+            # Perfetto's strtoull stops at the first NUL.
+            value = value.partition("\x00")[0]
+            if not re.fullmatch(r"\s*[+-]?(?:0[xX])?[0-9a-fA-F]+", value, re.ASCII):
+                return None
+            value = int(value, 16)
+            # Hex strings outside uint64 saturate in Perfetto's strtoull.
+            if abs(value) >= 1 << 64:
+                return (1 << 64) - 1
+        elif type(value) is not int or not -(1 << 63) <= value < 1 << 63:
+            return None
+        return value % (1 << 64)
 
     def _calculate_sort_index(self, rank_info: Dict[str, int], pid: int) -> int:
         sort_index = pid
