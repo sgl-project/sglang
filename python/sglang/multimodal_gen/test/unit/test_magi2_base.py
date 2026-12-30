@@ -897,7 +897,7 @@ def _tiny_qwen35_config(num_layers: int = 4):
     )
 
 
-def test_qwen_tp_size_resolution_and_env_gate(monkeypatch):
+def test_qwen_tp_size_resolution_and_encoder_parallel_gate():
     from types import SimpleNamespace
 
     from sglang.multimodal_gen.runtime.models.encoders.magi2_qwen_tp import (
@@ -914,14 +914,13 @@ def test_qwen_tp_size_resolution_and_env_gate(monkeypatch):
     assert resolve_qwen_tp_size(3) == 1
 
     _WARNED_UNSUPPORTED_TP_WORLDS.clear()
-    monkeypatch.delenv("SGLANG_MAGI2_QWEN_TP", raising=False)
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=4))
-    monkeypatch.setenv("SGLANG_MAGI2_QWEN_TP", "1")
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=2))
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=4))
-    assert is_qwen_tp_enabled(SimpleNamespace(world_size=8))
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=3))
-    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=1))
+    for policy in ("auto", "dp", "replicate"):
+        assert not is_qwen_tp_enabled(SimpleNamespace(world_size=4), policy)
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=2), "fold")
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=4), "fold")
+    assert is_qwen_tp_enabled(SimpleNamespace(world_size=8), "fold")
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=3), "fold")
+    assert not is_qwen_tp_enabled(SimpleNamespace(world_size=1), "fold")
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])

@@ -984,6 +984,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         )
         # The capability describes the DSA layout; a pool without an indexer
         # (dense MLA, ModelSlim KV) never uses the packed record.
+        self.dsa_kv_cache_store_hif8 = (
+            kv_capability is not None and kv_capability.is_hif8
+        )
+        if self.dsa_kv_cache_store_hif8 and (self.use_fia_nz or index_head_dim is None):
+            raise ValueError("HiF8 DSA requires a row-major KPool cache")
         if index_head_dim is None:
             kv_capability = None
         elif kv_capability is None:
@@ -1229,6 +1234,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     self.indexer_quant_mode = mode
                 elif (
                     self.dsa_kv_cache_store_fp8
+                    or self.dsa_kv_cache_store_hif8
                     or self._requested_indexer_quant_mode
                     in (
                         QUANT_MODE_TOKEN_FP8,
@@ -1802,6 +1808,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             )
 
         modelslim_kv_scheme = getattr(layer, "scheme", None)
+        if self.dsa_kv_cache_store_hif8 and modelslim_kv_scheme is None:
+            raise ValueError(f"Missing HiF8 scales for DSA layer {layer_id}")
         if modelslim_kv_scheme is not None:
             cache_k, cache_v, _ = modelslim_kv_scheme.quantize_cache(cache_k, cache_v)
         elif cache_k.dtype != self.dtype:
