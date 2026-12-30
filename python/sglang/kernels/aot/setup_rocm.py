@@ -74,15 +74,16 @@ if torch.cuda.is_available():
 else:
     print(f"Warning: torch.cuda not available. Using default target: {amdgpu_target}")
 
-# gfx942/gfx950 run 64-lane waves; gfx1250 and the RDNA3/RDNA4 targets (gfx1100/1101/1102, gfx1200/1201) run
-# 32-lane waves. Device code sees the target's wave size in WARP_SIZE, host launch code queries it at runtime
-# (see include/utils.h).
+# gfx942/gfx950 run 64-lane waves; gfx1250 and the RDNA3/RDNA3.5/RDNA4 targets
+# (gfx1100/1101/1102/1151, gfx1200/1201) run 32-lane waves. Device code sees the target's wave
+# size in WARP_SIZE, host launch code queries it at runtime (see include/utils.h).
 supported_targets = [
     "gfx942",
     "gfx950",
     "gfx1100",
     "gfx1101",
     "gfx1102",
+    "gfx1151",
     "gfx1200",
     "gfx1201",
     "gfx1250",
