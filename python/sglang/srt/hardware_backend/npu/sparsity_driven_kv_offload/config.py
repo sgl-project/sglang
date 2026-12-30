@@ -361,7 +361,7 @@ def get_sparse_kv_budget(
         prefill_workspace_tokens=prefill_rows * aligned_context,
         max_query_width=max_query_width,
         copy_sfa_query_heads=copy_sfa_query_heads,
-        decode_cell_size=index_k_and_draft_bytes_per_token if is_decode else None,
+        shared_decode_pool=is_decode,
     )
 
 

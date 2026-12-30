@@ -79,13 +79,14 @@ class BudgetPlan:
         prefill_workspace_tokens: int = 0,
         resident_rows: int | None = None,
         uses_fp8_kv: bool = False,
-        decode_cell_size: int | None = None,
+        shared_decode_pool: bool = False,
     ) -> None:
         resident_rows = request_rows if resident_rows is None else resident_rows
         if not 1 <= resident_rows <= request_rows:
             raise ValueError("Resident rows must be between 1 and request rows.")
         self.request_rows = request_rows
         self.resident_rows = resident_rows
+        self.shared_decode_pool = shared_decode_pool
         self.uses_fp8_kv = uses_fp8_kv
         self.context_len = context_len
         self.num_layers = num_layers
@@ -203,20 +204,6 @@ class BudgetPlan:
         self.adapter_bytes = sum(s.nbytes for s in self.adapter_buffers.values())
         self.host_token_capacity = None
         self.host_kv_spec = None
-        # The shared decode pool pays for its metadata and one padding page
-        # before the pool configurator converts the remaining HBM to tokens.
-        self.shared_decode_pool = decode_cell_size is not None
-        self.decode_overhead_bytes = 0
-        if decode_cell_size is not None:
-            self.decode_overhead_bytes = (
-                self.resident_buffers["short_resident_end"].nbytes
-                + self.manager_buffers["planner_hbm_block_table"].nbytes
-                + self.page_size * decode_cell_size
-            )
-            if resident_rows < request_rows:
-                self.decode_overhead_bytes += self.resident_buffers[
-                    "request_to_resident"
-                ].nbytes
 
     def validate_batch_size(self, batch_size: int, mode: str) -> None:
         if batch_size > self.resident_rows:
@@ -234,7 +221,6 @@ class BudgetPlan:
             + self.prefill_workspace_bytes
             + self.adapter_bytes
             + self.resident_buffers["last_prefix"].nbytes
-            + self.decode_overhead_bytes
         )
 
     def full_context_bytes_per_request(
@@ -332,7 +318,7 @@ def resolve_sparse_kv_budget(
     max_query_width: int = 1,
     prefill_workspace_tokens: int = 0,
     resident_rows: int | None = None,
-    decode_cell_size: int | None = None,
+    shared_decode_pool: bool = False,
 ) -> BudgetPlan:
     """Resolve and validate native persistent allocations before pool sizing."""
     kv_lora_rank = model_config.kv_lora_rank
@@ -391,7 +377,7 @@ def resolve_sparse_kv_budget(
         index_head_dim=index_head_dim,
         prefill_workspace_tokens=prefill_workspace_tokens,
         uses_fp8_kv=uses_fp8_kv,
-        decode_cell_size=decode_cell_size,
+        shared_decode_pool=shared_decode_pool,
     )
 
 

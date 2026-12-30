@@ -199,23 +199,17 @@ def test_shared_budget_is_decode_only(pd_budget):
     assert make_plan().resident_rows == 2
 
 
-def test_pd_shared_budget_includes_metadata_and_pool_padding(pd_budget):
+def test_pd_and_mixed_charge_the_same_resident_hbm(pd_budget):
     schedule, disagg, make_plan = pd_budget
+    schedule.max_running_requests = 8
+    schedule.max_total_tokens = 1318400
     disagg.disaggregation_decode_extra_slots = 2
-    plan = make_plan()
-    expected = (
-        sum(
-            spec.nbytes
-            for buffers in (
-                plan.resident_buffers,
-                plan.manager_buffers,
-                plan.adapter_buffers,
-            )
-            for spec in buffers.values()
-        )
-        + schedule.page_size * 512
-    )
-    assert plan.managed_hbm_bytes == expected
+    decode = make_plan()
+    disagg.disaggregation_mode = "null"
+    disagg.disaggregation_decode_extra_slots = 0
+    mixed = make_plan().without_prefill_workspace()
+    assert decode.resident_rows == mixed.resident_rows == 2
+    assert decode.managed_hbm_bytes == mixed.managed_hbm_bytes
 
 
 def test_pd_shared_budget_auto_tokens_and_request_limit(pd_budget):
