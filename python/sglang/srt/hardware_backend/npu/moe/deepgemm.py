@@ -16,7 +16,7 @@ import torch.distributed as dist
 
 from sglang.srt.hardware_backend.npu.moe.mega_moe import _BUFFER_NAME
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.layers.moe.mega_moe import MegaMoeInput, _mega_moe_input_in_buffer
+from sglang.srt.layers.moe.mega_moe import _mega_moe_input_in_buffer
 from sglang.srt.layers.moe.utils import is_sbo_enabled, is_tbo_enabled
 from sglang.srt.runtime_context import get_buffer, get_exec, get_parallel
 
@@ -127,11 +127,9 @@ def _shared_mxfp8_pair(weight: torch.Tensor, scales: torch.Tensor) -> _WeightPai
     return weight.detach().T.contiguous(), paired_scales.squeeze(-1)
 
 
-def _stage_activations(
-    buffer: SymmBuffer, hidden_states: torch.Tensor, quantize: Callable
-) -> None:
+def _stage_activations(buffer: SymmBuffer, hidden_states: torch.Tensor) -> None:
     num_rows = hidden_states.shape[0]
-    quantized_states, scales = quantize(
+    quantized_states, scales = torch.ops.npu.npu_dynamic_mx_quant(
         hidden_states.contiguous(),
         axis=1,
         round_mode="rint",
@@ -170,7 +168,6 @@ class DeepGemmMegaMoE:
                 )
 
         self.ops = inference
-        self._quantize = torch.ops.npu.npu_dynamic_mx_quant
         self.group = parallel.tp_group.device_group
         self.swiglu_limit = config.swiglu_limit
         self.capacity = capacity
@@ -273,23 +270,6 @@ class DeepGemmMegaMoE:
             return None
         return buffer.topk_idx[:rows], buffer.topk_weights[:rows]
 
-    def bind_mhc_input(self) -> Callable[[torch.Tensor], MegaMoeInput | None]:
-        """Use the same MXFP8 scale rule whether or not a batch fits in one tile."""
-        # MegaMHC uses ceil(log2(max(amax, 1e-4) / 448)) per block.
-        self._quantize = partial(
-            torch.ops.npu.npu_dynamic_mx_quant, scale_alg=1, max_low_bound=1e-4
-        )
-        return self.mhc_input
-
-    def mhc_input(self, x: torch.Tensor) -> MegaMoeInput | None:
-        """Borrow activation slots for the target model's next single-tile MoE."""
-        rows = x.shape[0]
-        buffer = self._registered_buffer(is_draft=False, rows=rows)
-        if buffer is None:
-            return None
-        # On Ascend the shared and routed experts read the same MXFP8 scales.
-        return MegaMoeInput(buffer, rows, buffer.x[:rows], buffer.x_sf[:rows], None, 0)
-
     def run(
         self, x: torch.Tensor, buffer: SymmBuffer, state: _MegaMoEState, max_rows: int
     ) -> torch.Tensor:
@@ -319,7 +299,7 @@ class DeepGemmMegaMoE:
         for start in range(0, max_rows, capacity):
             tile = slice(start, start + capacity)
             # A longer peer can force tiling even if all local rows fit. A slice
-            # would lose the tag that identifies MegaMHC's prequantized input.
+            # would lose the tag that identifies a prequantized input.
             reuse_input = start == 0 and x.shape[0] <= capacity
             local = x if reuse_input else x[tile]
             self._run_tile(
@@ -339,9 +319,9 @@ class DeepGemmMegaMoE:
         # Idle ranks skip staging but still join the collective.
         rows = x.shape[0]
         if rows:
-            # MegaMHC and MegaGate can write directly to the workspace.
+            # Reuse activations and routes already staged in this workspace.
             if not _mega_moe_input_in_buffer(x, buffer, rows):
-                _stage_activations(buffer, x, self._quantize)
+                _stage_activations(buffer, x)
             if ids.data_ptr() != buffer.topk_idx.data_ptr():
                 buffer.topk_idx[:rows].copy_(ids)
             if weights.data_ptr() != buffer.topk_weights.data_ptr():

@@ -520,6 +520,28 @@ class TestMegaMoEStateContract(CustomTestCase):
 
 
 class TestDeepGemmTiles(CustomTestCase):
+    def test_combine_scales_only_the_routed_sum(self):
+        from sglang.srt.hardware_backend.npu.moe.deepgemm import DeepGemmMegaMoE
+
+        def combine(routed, shared, shared_routed_post_scale=1.0):
+            return routed * shared_routed_post_scale + shared
+
+        provider = SimpleNamespace(
+            geometry={}, capacity=128, ops=SimpleNamespace(fp8_fp4_mega_moe=combine)
+        )
+        for fused in (False, True):
+            moe = SimpleNamespace(
+                config=SimpleNamespace(),
+                _shared_expert_tp1=True,
+                n_shared_experts=1,
+                shared_experts=object(),
+                routed_scaling_factor=2.5,
+                routed_scaling_factor_fused_in_topk=fused,
+            )
+            DeepGemmMegaMoE.configure_layer(provider, moe)
+            routed = 3.0 * (2.5 if fused else 1.0)
+            self.assertEqual(provider._mega_moe(routed, 7.0), 14.5)
+
     def test_uneven_ranks_wait_for_peers_before_workspace_reuse(self):
         """All ranks finish each tile in order. A single launch needs no waits."""
         from sglang.srt.hardware_backend.npu.moe import deepgemm

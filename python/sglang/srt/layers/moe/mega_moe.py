@@ -491,7 +491,7 @@ class MegaMoeInput(NamedTuple):
     num_tokens: int
     x: torch.Tensor
     routed_sf: torch.Tensor
-    shared_sf: Optional[torch.Tensor]
+    shared_sf: torch.Tensor
     shared_block_m: int
 
     def views(self):
