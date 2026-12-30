@@ -682,6 +682,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
         adp = serving_ergo.ErgoChatEncodingAdapter(**kw_a, chat_hooks=None)
         rr = lambda **k: ResponsesRequest(model="m", input="x", **k)
         kw_p = dict(request=rr(), require_reasoning=False, parse_tool_calls=True)
+        kw_p["tools"] = []
         fr_s, lps = {"type": "stop", "matched": "STOP"}, [f"lp{i}" for i in range(5)]
         ps_kw = {**kw_p, "output_ids": [3, 10, 11, 12, 13], "finish_reason": fr_s}
         segs = adp.parse_responses_segments(**ps_kw, output_logprobs=lps)
@@ -689,7 +690,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
         eq(segs, (("content", raw_arg, ["lp1", "lp2"]),))
         for keep, text in ((None, "hi"), (True, "hi a")):
             r = rr(stop="a", no_stop_trim=keep)
-            kw_s = dict(request=r, require_reasoning=False, parse_tool_calls=False)
+            kw_s = {**kw_p, "request": r, "parse_tool_calls": False}
             fr_a, out = {"type": "stop", "matched": "a"}, dict(output_ids=[16, 17])
             got = adp.parse_responses_output(**kw_s, **out, finish_reason=fr_a)[1]
             stream = adp.new_responses_stream(**kw_s)
@@ -765,6 +766,7 @@ class InklingResponsesStopTestCase(CustomTestCase):
                     "require_reasoning": False,
                     "separate_reasoning": True,
                     "parse_tool_calls": False,
+                    "tools": [],
                 }
                 _, content, _ = adapter.parse_responses_output(
                     **fields, output_ids=output_ids, finish_reason=finish_reason
