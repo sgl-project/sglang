@@ -90,6 +90,48 @@ class TestTorchSamplingTopKBound(CustomTestCase):
                 )
                 torch.testing.assert_close(bounded_ids, full_ids, rtol=0, atol=0)
 
+    def test_seeded_draw_trims_only_the_masked_tail(self):
+        vocab = 8192
+        probs = torch.full((BATCH_SIZE, vocab), 1 / vocab)
+        top_ks = torch.tensor([5, 1, 2, 4, 20, 8, 3, 16], dtype=torch.int32)
+
+        def sample(bound, capture):
+            with mock.patch.object(
+                sampler_module,
+                "multinomial_with_seed",
+                side_effect=lambda x, *_: x.argmax(dim=1, keepdim=True),
+            ) as draw:
+                result = top_k_top_p_min_p_sampling_from_probs_torch(
+                    probs,
+                    top_ks,
+                    torch.ones(BATCH_SIZE),
+                    torch.zeros(BATCH_SIZE),
+                    False,
+                    torch.arange(BATCH_SIZE),
+                    torch.arange(BATCH_SIZE),
+                    return_filtered_probs=capture,
+                    max_top_k=bound,
+                )
+            return draw.call_args.args[0], result
+
+        for capture in (False, True):
+            for k, width in (
+                (20, 4096),
+                (4095, 4096),
+                (4096, 4096),
+                (4097, 4097),
+                (vocab, vocab),
+            ):
+                with self.subTest(capture=capture, k=k):
+                    top_ks[-1] = k
+                    full, expected = sample(None, capture)
+                    prefix, actual = sample(k, capture)
+                    self.assertEqual(full.shape[1], vocab)
+                    self.assertTrue(torch.isfinite(full[-1, k - 1]))
+                    self.assertTrue(torch.isneginf(full[:, k:]).all())
+                    torch.testing.assert_close(prefix, full[:, :width], rtol=0, atol=0)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_return_filtered_probs_keeps_full_sort(self):
         probs = _probs(seed=0)
         top_ks = torch.full((BATCH_SIZE,), 20, dtype=torch.int32)

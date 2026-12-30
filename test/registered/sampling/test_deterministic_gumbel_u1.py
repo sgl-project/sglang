@@ -5,7 +5,10 @@ import unittest
 
 import torch
 
-from sglang.srt.layers.sampler import sampling_from_probs_torch
+from sglang.srt.layers.sampler import (
+    sampling_from_probs_torch,
+    top_k_top_p_min_p_sampling_from_probs_torch,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -36,6 +39,37 @@ class TestDeterministicGumbelU1(CustomTestCase):
         logits = torch.randn(1, VOCAB, device="cuda", dtype=torch.float32) * 4
         logits[:, CUTOFF:] = float("-inf")
         self.assertLess(_sample(logits), CUTOFF)
+
+    def test_seeded_top_k_matches_full_draw_with_masked_u1(self):
+        # The first row hashes U1_COLUMN to 0xffffffff. Top-k masks that
+        # rank, so dropping it must not affect the winning token. Uniform
+        # probabilities also exercise ties at each row's cutoff.
+        probs = torch.full((4, VOCAB), 1.0 / VOCAB, device="cuda")
+        top_ks = torch.tensor([20, 1, 7, 13], device="cuda", dtype=torch.int32)
+        seeds = torch.tensor([SEED, 0, -1, 42], device="cuda")
+        positions = torch.tensor([POSITION, 1, 2, 3], device="cuda")
+
+        def sample(bound, capture):
+            return top_k_top_p_min_p_sampling_from_probs_torch(
+                probs,
+                top_ks,
+                torch.ones(4, device="cuda"),
+                torch.zeros(4, device="cuda"),
+                False,
+                seeds,
+                positions,
+                return_filtered_probs=capture,
+                max_top_k=bound,
+            )
+
+        for capture in (False, True):
+            for bound in (20, 4097):
+                with self.subTest(capture=capture, bound=bound):
+                    top_ks[-1] = bound
+                    expected = sample(None, capture)
+                    torch.testing.assert_close(
+                        sample(bound, capture), expected, rtol=0, atol=0
+                    )
 
     def test_u1_bucket_does_not_dominate(self):
         # -40 keeps the column's softmax prob representable in fp32 (~1.7e-23);
