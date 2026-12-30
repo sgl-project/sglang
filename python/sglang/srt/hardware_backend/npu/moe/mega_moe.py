@@ -38,8 +38,9 @@ _COMPACT_INDEX_MIN_SOC_VERSION = 250
 _COMPACT_INDEX_SOC_VERSION_LIMIT = 260
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
-_MASK_CACHE: dict[tuple[int, torch.device, int, torch.dtype], torch.Tensor] = {}
+_MASK_CACHE: dict[tuple, torch.Tensor] = {}
 _MASK_CACHE_OWNER: Optional[weakref.ReferenceType] = None
+_MASK_CACHE_CAPTURING = False
 
 
 def _mega_moe_ops():
@@ -571,21 +572,27 @@ def _dummy_ids(topk: int, device: torch.device) -> torch.Tensor:
 
 
 def _mask_cache_for_current_forward() -> Optional[dict]:
-    """Mask cache scoped to the active ForwardContext (one per forward and per
-    graph-capture run_once())."""
+    """Share masks across layers within one forward and execution phase."""
     if not has_forward_context():
         return None
     owner = get_forward_context().moe_num_token_non_padded
     if owner is None:
         return None
-    global _MASK_CACHE, _MASK_CACHE_OWNER
-    if _MASK_CACHE_OWNER is None or _MASK_CACHE_OWNER() is not owner:
+    # Capture must record its own mask ops. On return to eager, the same input
+    # buffers may hold new row counts or token IDs, invalidating earlier masks.
+    global _MASK_CACHE_OWNER, _MASK_CACHE_CAPTURING
+    capturing = is_npu() and torch.npu.is_current_stream_capturing()
+    if (
+        _MASK_CACHE_OWNER is None
+        or _MASK_CACHE_OWNER() is not owner
+        or _MASK_CACHE_CAPTURING != capturing
+    ):
         try:
-            ref = weakref.ref(owner)
+            _MASK_CACHE_OWNER = weakref.ref(owner)
         except TypeError:
             return None
-        _MASK_CACHE_OWNER = ref
-        _MASK_CACHE = {}
+        _MASK_CACHE_CAPTURING = capturing
+        _MASK_CACHE.clear()
     return _MASK_CACHE
 
 

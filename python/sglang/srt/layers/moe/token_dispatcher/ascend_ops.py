@@ -183,6 +183,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.hidden_size = moe_runner_config.hidden_size
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
+        # A fused provider may own both the route buffers and the shared FFN.
+        self.fused_experts = None
         self._pad_buffers: dict[tuple, tuple] = {}
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None

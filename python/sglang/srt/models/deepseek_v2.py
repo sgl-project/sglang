@@ -283,6 +283,7 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
+    from sglang.srt.hardware_backend.npu.moe.topk import try_mega_gate
 else:
     pass
 
@@ -1153,6 +1154,13 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_mlu()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        self._combine_includes_shared = (
+            _is_npu
+            and self.moe_a2a_backend.is_ascend_ops()
+            and self.experts.dispatcher.fused_experts is not None
+        )
+        if self._combine_includes_shared:
+            self.experts.dispatcher.fused_experts.configure_layer(self)
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -1892,9 +1900,18 @@ class DeepseekV2MoE(nn.Module):
         )
 
         if hidden_states.shape[0] > 0:
-            # router_logits: (num_tokens, n_experts)
-            router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag and self.num_fused_shared_experts == 0:
+            topk_output = (
+                try_mega_gate(self, hidden_states, input_ids_global, forward_batch)
+                if _is_npu
+                else None
+            )
+            if topk_output is None:
+                router_logits = self.gate(hidden_states, forward_batch=forward_batch)
+            if (
+                not self._combine_includes_shared
+                and not sbo_enabled_flag
+                and self.num_fused_shared_experts == 0
+            ):
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
@@ -1910,16 +1927,9 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            topk_output = self.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
+            if topk_output is None:
+                topk_kwargs = {"input_ids": input_ids_global} if self.is_hash else {}
+                topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
         else:
             topk_output = self.topk.empty_topk_output(
                 hidden_states.device,
@@ -2080,6 +2090,9 @@ class DeepseekV2MoE(nn.Module):
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+        if self._combine_includes_shared and hidden_states.shape[0] > 0:
+            # MegaMoE already includes the scaled routed sum and the shared FFN.
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0

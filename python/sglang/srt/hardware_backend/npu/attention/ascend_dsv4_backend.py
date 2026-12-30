@@ -2593,9 +2593,13 @@ class LowRatioCompressAscendBackendMixin:
                 # capture reads the zero-length seeding, which skips the side.
                 cmp_topk_length=getattr(fm, f"dsv41_cmp_topk_length_c{compress_ratio}"),
             )
-        # The DSL attention is caller-allocated: pass the output and the
-        # (unused, empty) softmax-lse tensors explicitly.
-        attn_out = torch.empty(
+        # Breakable prefill reuses eager setup, which sets self.graph_mode to False.
+        # Check for the live-row mask to cover both decode and prefill graphs.
+        has_graph_live_mask = getattr(fm, "dsv41_live_mask_buf", None) is not None
+        # The DSL skips rows with no keys. Keep stale NaNs out of MegaGate.
+        clear_output = has_graph_live_mask and envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get()
+        allocate = torch.zeros if clear_output else torch.empty
+        attn_out = allocate(
             attention_q.shape, dtype=torch.bfloat16, device=attention_q.device
         )
         lse = torch.empty((0,), dtype=torch.float32, device=attention_q.device)
@@ -3523,6 +3527,11 @@ class DeepseekV4AscendAttnBackend(
                 topk_blocks,
             )
 
+    def _prefill_fits_kv_capacity(self, seq_lens_cpu: Optional[torch.Tensor]) -> bool:
+        if seq_lens_cpu is None or seq_lens_cpu.numel() == 0:
+            return True
+        return int(seq_lens_cpu.max()) <= self.max_kv_len
+
     def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
         if not self._dsv4_has_low_ratio:
             return True
@@ -3537,22 +3546,14 @@ class DeepseekV4AscendAttnBackend(
             return False
         if forward_batch.forward_mode.is_idle():
             return True
-        seq_lens_cpu = forward_batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
-                return False
-        return True
+        return self._prefill_fits_kv_capacity(forward_batch.seq_lens_cpu)
 
     def vote_prefill_cuda_graph(self, batch) -> bool:
         if not self._dsv4_has_low_ratio:
             return True
         if batch.forward_mode.is_mixed():
             return False
-        seq_lens_cpu = batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel():
-            if int(seq_lens_cpu.max()) > int(self.max_context_len):
-                return False
-        return True
+        return self._prefill_fits_kv_capacity(batch.seq_lens_cpu)
 
     def _validate_spec_support(self, spec_algorithm) -> None:
         """The gate for every speculative-decoding constraint of this backend.

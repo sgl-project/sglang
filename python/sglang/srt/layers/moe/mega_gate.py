@@ -17,7 +17,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
-from sglang.srt.utils import get_device_sm
+from sglang.srt.utils import get_device_sm, is_npu
 
 _device_sm = get_device_sm()
 
@@ -33,9 +33,15 @@ class MegaGateRouting(NamedTuple):
 
 
 def mega_gate_supported(moe) -> bool:
+    if is_npu():
+        from sglang.srt.hardware_backend.npu.moe.topk import supports_mega_gate
+
+        if not supports_mega_gate():
+            return False
+    elif _device_sm // 10 != 10:
+        return False
     if (
-        _device_sm // 10 != 10
-        or moe.config.model_type != "deepseek_v41"
+        moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
@@ -175,7 +181,7 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
 
 
 def run_mega_gate(
-    moe, hidden_states, input_ids, buf=None, forward_batch=None
+    moe, hidden_states, input_ids, buf=None, forward_batch=None, *, ascend_ops=False
 ) -> Optional[MegaGateRouting]:
     bound, dispatch_info = moe.topk.routing_inputs()
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
@@ -191,14 +197,22 @@ def run_mega_gate(
         and moe.gate.e_score_correction_bias_vl is not None
         and input_ids is not None
     )
-    valid, image = _gate_row_masks(
-        moe,
-        num_tokens,
-        bound,
-        input_ids if use_image else None,
-        hidden_states.device,
-        forward_batch,
-    )
+    image_input_ids = input_ids if use_image else None
+    simulate = not moe.is_hash and routing_simulation_enabled()
+    ascend_out = None
+    if ascend_ops:
+        from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
+
+        valid, image = npu_topk.mega_gate_row_masks(
+            moe, num_tokens, bound, image_input_ids
+        )
+        # Only the final, unobserved routes can live in reusable EP storage.
+        if dispatch_info is None and not simulate and not _captures_routed_experts(moe):
+            ascend_out = npu_topk.mega_gate_output(moe, num_tokens)
+    else:
+        valid, image = _gate_row_masks(
+            moe, num_tokens, bound, image_input_ids, hidden_states.device, forward_batch
+        )
     hash_ids = None
     if moe.is_hash:
         token_ids = input_ids[:num_tokens]
@@ -232,10 +246,10 @@ def run_mega_gate(
         out=(
             (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
             if in_buffer
-            else None
+            else ascend_out
         ),
     )
-    if not moe.is_hash and routing_simulation_enabled():
+    if simulate:
         top_k = ids.shape[1]
         apply_routing_simulation(
             ids,
@@ -256,6 +270,13 @@ def run_mega_gate(
             topk_ids=buf.topk_idx[:num_tokens]
         )
         return MegaGateRouting(None, None, 1.0, True)
+
+    output_scale = 1.0 if fused_in_topk else routed_scaling_factor
+    if ascend_ops:
+        # DeepGEMM accepts the gate's int64 IDs and ignores -1 on padded rows.
+        if ascend_out is None:
+            ids = npu_topk.finalize_mega_gate_ids(moe, ids, valid, dispatch_info)
+        return MegaGateRouting(weights, ids, output_scale, False)
 
     if moe.is_hash:
         config = TopKConfig(
@@ -280,6 +301,4 @@ def run_mega_gate(
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_ids
         )
-    return MegaGateRouting(
-        weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
-    )
+    return MegaGateRouting(weights, ids, output_scale, False)

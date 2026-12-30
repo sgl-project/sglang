@@ -3772,7 +3772,7 @@ class TestV41PrefillCapability(unittest.TestCase):
 class TestV41PrefillAdmission(unittest.TestCase):
     def test_mixed_and_over_context_batches_are_rejected(self):
         backend = _low_ratio_backend()
-        backend.max_context_len = 10
+        backend.max_kv_len = 10
         mixed = SimpleNamespace(
             forward_mode=SimpleNamespace(is_mixed=lambda: True, is_idle=lambda: False),
             _original_forward_mode=None,

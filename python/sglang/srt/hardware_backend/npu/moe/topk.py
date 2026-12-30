@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -8,6 +9,12 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
+from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+    _dummy_ids,
+    _get_active_mask,
+    _mask_cache_for_current_forward,
+)
+from sglang.srt.layers.moe import mega_gate
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -27,6 +34,105 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+@lru_cache(maxsize=1)
+def supports_mega_gate() -> bool:
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        return False
+    try:
+        from deep_gemm import bf16_mega_gate
+    except ImportError:
+        return False
+    return callable(bf16_mega_gate)
+
+
+def mega_gate_row_masks(
+    moe,
+    rows: int,
+    bound: torch.Tensor | None,
+    image_input_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Reuse the AscendOps forward cache for padding and image routing."""
+    valid = None
+    if bound is not None:
+        valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
+    if image_input_ids is None:
+        return valid, None
+
+    cache = _mask_cache_for_current_forward()
+    image_id = moe.config.image_token_id
+    key = ("image", rows, image_input_ids, image_id)
+    if cache is not None and key in cache:
+        return valid, cache[key]
+    image = (image_input_ids[:rows] == image_id).contiguous()
+    if cache is not None:
+        cache[key] = image
+    return valid, image
+
+
+def _expert_recording_configured() -> bool:
+    # Recording can start after graph capture, so check the configured mode.
+    return get_exec().moe.expert_distribution_recorder_mode is not None
+
+
+def mega_gate_output(moe, rows: int):
+    """Keep separate routing tensors for tiled or recorded batches."""
+    provider = moe.experts.dispatcher.fused_experts
+    if provider is None or rows > provider.capacity or _expert_recording_configured():
+        return None
+    return provider.route_slots(moe.experts.is_draft, rows)
+
+
+def finalize_mega_gate_ids(
+    moe,
+    ids: torch.Tensor,
+    valid: torch.Tensor | None,
+    dispatch_info: "ExpertLocationDispatchInfo | None",
+) -> torch.Tensor:
+    """Keep masked routes out of statistics while giving AscendOps legal IDs."""
+    # MegaGate already zeroed masked weights and wrote -1 for their IDs.
+    # Retain these IDs for the recorder when no expert remap is needed.
+    ids = ids.to(torch.int32)
+    recorder_ids = ids
+    if valid is not None:
+        ids = torch.where(valid[:, None], ids, _dummy_ids(ids.shape[1], ids.device))
+    if not moe.is_hash:
+        capture_routed_experts_if_allowed(moe.topk.topk_config, moe.layer_id, ids)
+    if dispatch_info is not None:
+        ids = topk_ids_logical_to_physical(ids, dispatch_info)
+        recorder_ids = ids
+        if valid is not None and _expert_recording_configured():
+            recorder_ids = torch.where(valid[:, None], ids, -1)
+    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+    return ids
+
+
+def try_mega_gate(
+    moe, hidden_states, input_ids, forward_batch
+) -> StandardTopKOutput | None:
+    """Fuse the gate projection and routing for AscendOps, or use the regular router."""
+    if not moe.moe_a2a_backend.is_ascend_ops():
+        return None
+
+    if not mega_gate.should_use_mega_gate(moe, hidden_states, forward_batch):
+        return None
+    routing = mega_gate.run_mega_gate(
+        moe, hidden_states, input_ids, forward_batch=forward_batch, ascend_ops=True
+    )
+    if routing is None:
+        return None
+
+    # AscendOps consumes only the selected weights and IDs. Hash routes
+    # come from the checkpoint and need not contain distinct expert IDs.
+    get_forward().set("npu_moe_valid_topk_ids", not moe.is_hash)
+    return StandardTopKOutput(
+        routing.topk_weights,
+        routing.topk_ids,
+        hidden_states.new_empty((0, moe.gate.weight.shape[0])),
+    )
+
+
 def fused_topk_npu(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -38,6 +144,19 @@ def fused_topk_npu(
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
     correction_bias = topk_config.correction_bias
+    # CANN can request scaling through the forward context. Apply the factor
+    # once to routed weights so the shared expert stays unscaled.
+    routed_scale = (
+        topk_config.routed_scaling_factor
+        if topk_config.apply_routed_scaling_factor_on_output
+        or get_forward().npu_mega_moe_shared_args is not None
+        else 1.0
+    )
+    plain_softmax = (
+        topk_config.scoring_func == "softmax"
+        and not use_grouped_topk
+        and correction_bias is None
+    )
 
     # The NPU gates select routed experts only; shared columns are appended in
     # _finalize_topk_npu according to the backend's shared-slot layout.
@@ -47,11 +166,6 @@ def fused_topk_npu(
     # sqrtsoftplus (DSV4 noaux_tc): top-k over (scores + bias); weights from
     # un-biased scores. norm_type=2 fuses softplus/sqrt/topk/gather/norm/cast.
     if topk_config.scoring_func == "sqrtsoftplus":
-        routed_scaling_factor = (
-            topk_config.routed_scaling_factor
-            if topk_config.apply_routed_scaling_factor_on_output
-            else 1.0
-        )
         topk_weights, topk_ids, _ = moe_gating_top_k(
             x=router_logits.to(torch.float32),
             k=k_routed,
@@ -61,18 +175,13 @@ def fused_topk_npu(
                 else None
             ),
             norm_type=2,
-            routed_scaling_factor=float(routed_scaling_factor),
+            routed_scaling_factor=float(routed_scale),
         )
         topk_weights = topk_weights.to(torch.float32)
 
-    # Fast path: simple top-k without grouped routing and bias. The op applies
-    # softmax scoring, so it must not match other scoring functions (e.g.
-    # sigmoid without bias).
-    elif (
-        not use_grouped_topk
-        and correction_bias is None
-        and topk_config.scoring_func == "softmax"
-    ):
+    # The softmax-only kernel cannot scale routed weights. With fused shared
+    # experts, scaling the combined output would also scale the shared FFN.
+    elif plain_softmax and routed_scale == 1.0:
         topk_weights, topk_ids, _ = torch.ops.npu.npu_moe_gating_top_k_softmax(
             router_logits,
             k=k_routed,
@@ -84,9 +193,9 @@ def fused_topk_npu(
             topk_weights = l1_norm(topk_weights)
         topk_weights = topk_weights.to(torch.float32)
 
-    # Support grouped top-k or correction bias or sigmoid or routed_scaling_factor
     elif (
-        correction_bias is not None
+        plain_softmax
+        or correction_bias is not None
         or topk_config.scoring_func == "sigmoid"
         or num_token_non_padded is not None
     ):
@@ -106,14 +215,7 @@ def fused_topk_npu(
             renorm=0 if topk_config.scoring_func == "sigmoid" else renormalize,
             # 1 for sigmoid, 0 for softmax
             norm_type=(0 if topk_config.scoring_func == "softmax" else 1),
-            # MegaMoE adds the unscaled shared expert after the routed sum.
-            # Apply the routed factor here exactly once, before that addition.
-            routed_scaling_factor=(
-                topk_config.routed_scaling_factor
-                if topk_config.apply_routed_scaling_factor_on_output
-                or get_forward().npu_mega_moe_shared_args is not None
-                else 1
-            ),
+            routed_scaling_factor=routed_scale,
             eps=float(1e-20),
         )
         topk_weights = topk_weights.to(torch.float32)
