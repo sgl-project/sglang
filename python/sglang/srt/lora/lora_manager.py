@@ -1146,6 +1146,13 @@ class LoRAManager:
 
     def set_lora_module(self, module_name, module, **kwargs):
         """Wrap any module (standard or MoE) with LoRA support."""
+        if self.device.type == "cpu" and (
+            isinstance(module, FusedMoE) or module_name.endswith("kv_b_proj")
+        ):
+            # Both rely on Triton kernels.
+            raise NotImplementedError(
+                f"LoRA on {module_name} is not supported on the CPU backend yet."
+            )
         lora_module = get_lora_layer(module, self.lora_backend, **kwargs)
         replace_submodule(self.base_model, module_name, lora_module)
         return lora_module

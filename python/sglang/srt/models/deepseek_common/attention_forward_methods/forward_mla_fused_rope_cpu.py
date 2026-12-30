@@ -10,6 +10,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cpu,
     _is_cpu_amx_available,
 )
+from sglang.srt.runtime_context import get_lora
 from sglang.srt.utils import BumpAllocator, use_intel_amx_backend
 
 if TYPE_CHECKING:
@@ -23,7 +24,13 @@ class DeepseekMLACpuForwardMixin:
         # If we have self.fused_qkv_a_proj_with_mqa and we're running on CPU, we will choose the torch.ops.sgl_kernel.qkv_proj_with_rope_fused_weight kernel
         # which requires self.w_kc and self.w_vc to be packed.
         # If not, we will use torch.bmm and weight shouldn't be packed in this case
-        if self.has_fused_proj and _is_cpu and _is_cpu_amx_available:
+        # The fused kernel also bypasses the LoRA wrappers.
+        if (
+            self.has_fused_proj
+            and _is_cpu
+            and _is_cpu_amx_available
+            and not get_lora().enable_lora
+        ):
             self.quant_method = PackWeightMethod(
                 weight_names=["w_kc", "w_vc"], transpose_dims=[[1, 2], [1, 2]]
             )

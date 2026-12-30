@@ -960,6 +960,10 @@ def validate_device_lora_backend(lora_backend: str, device: str) -> None:
         raise ValueError(
             f"--lora-backend intel_xpu requires --device xpu, got --device {device}"
         )
+    if device == "cpu" and lora_backend != "torch_native":
+        raise ValueError(
+            f"--device cpu requires --lora-backend torch_native, got {lora_backend}"
+        )
 
 
 def validate_ib_devices(device_str: Optional[str]) -> Optional[str]:

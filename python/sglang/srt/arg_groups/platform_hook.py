@@ -648,6 +648,12 @@ def handle_cpu_backends(server_args: Any):
                 "_handle_cpu_backends",
                 linear_attn_backend="intel_amx",
             )
+        if cfg.lora_backend == "csgmv":
+            declare_resolution(
+                server_args,
+                "_handle_cpu_backends",
+                lora_backend="torch_native",
+            )
         declare_resolution(
             server_args,
             "_handle_cpu_backends",
