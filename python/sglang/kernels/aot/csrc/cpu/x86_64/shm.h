@@ -37,7 +37,7 @@ static inline __m512 cvt_bf16_to_fp32(const __m256i src) {
 
 static inline __m256i cvt_fp32_to_bf16(const __m512 src) {
 #if defined(__AVX512BF16__)
-  return reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(src));
+  return (__m256i)(_mm512_cvtneps_pbh(src));
 #else
   __m512i value = _mm512_castps_si512(src);
   __m512i nan = _mm512_set1_epi32(0xffff);
@@ -55,7 +55,7 @@ static inline __m256i cvt_fp32_to_bf16(const __m512 src) {
 
 static inline __m512i cvt_fp32x2_to_bf16(const __m512 lo, const __m512 hi) {
 #if defined(__AVX512BF16__)
-  return reinterpret_cast<__m512i>(_mm512_cvtne2ps_pbh(hi, lo));
+  return (__m512i)(_mm512_cvtne2ps_pbh(hi, lo));
 #else
   __m256i b_lo = cvt_fp32_to_bf16(lo);
   __m256i b_hi = cvt_fp32_to_bf16(hi);
@@ -75,23 +75,23 @@ template <bool HasSecondDst = false>
 static inline void reduce_bf16_range(
     char* dst,
     char* __restrict__ dst2,
-    const char* local_src,
-    const char* const* peers,
-    int num_peers,
+    const char* const* srcs,
+    int num_srcs,
     size_t byte_offset,
     size_t num_elements) {
   constexpr size_t kElemSize = 2;
   size_t i = byte_offset;
   const size_t end_64 = byte_offset + (num_elements & ~size_t{31}) * kElemSize;
   const size_t end_all = byte_offset + num_elements * kElemSize;
+  const char* s0 = srcs[0];
 
-  if (num_peers == 1) {
-    const char* __restrict__ p0 = peers[0];
+  if (num_srcs == 2) {
+    const char* s1 = srcs[1];
     for (; i + 128 <= end_64; i += 128) {
-      __m512i a0 = _mm512_loadu_si512(local_src + i);
-      __m512i b0 = _mm512_loadu_si512(p0 + i);
-      __m512i a1 = _mm512_loadu_si512(local_src + i + 64);
-      __m512i b1 = _mm512_loadu_si512(p0 + i + 64);
+      __m512i a0 = _mm512_loadu_si512(s0 + i);
+      __m512i b0 = _mm512_loadu_si512(s1 + i);
+      __m512i a1 = _mm512_loadu_si512(s0 + i + 64);
+      __m512i b1 = _mm512_loadu_si512(s1 + i + 64);
       __m512 lo0 =
           _mm512_add_ps(cvt_bf16_to_fp32(_mm512_castsi512_si256(a0)), cvt_bf16_to_fp32(_mm512_castsi512_si256(b0)));
       __m512 hi0 = _mm512_add_ps(
@@ -110,8 +110,8 @@ static inline void reduce_bf16_range(
       }
     }
     for (; i < end_64; i += 64) {
-      __m512i a = _mm512_loadu_si512(local_src + i);
-      __m512i b = _mm512_loadu_si512(p0 + i);
+      __m512i a = _mm512_loadu_si512(s0 + i);
+      __m512i b = _mm512_loadu_si512(s1 + i);
       __m512 lo =
           _mm512_add_ps(cvt_bf16_to_fp32(_mm512_castsi512_si256(a)), cvt_bf16_to_fp32(_mm512_castsi512_si256(b)));
       __m512 hi = _mm512_add_ps(
@@ -124,11 +124,11 @@ static inline void reduce_bf16_range(
     }
   } else {
     for (; i < end_64; i += 64) {
-      __m512i a = _mm512_loadu_si512(local_src + i);
+      __m512i a = _mm512_loadu_si512(s0 + i);
       __m512 lo = cvt_bf16_to_fp32(_mm512_castsi512_si256(a));
       __m512 hi = cvt_bf16_to_fp32(_mm512_extracti64x4_epi64(a, 1));
-      for (int p = 0; p < num_peers; ++p) {
-        __m512i b = _mm512_loadu_si512(peers[p] + i);
+      for (int p = 1; p < num_srcs; ++p) {
+        __m512i b = _mm512_loadu_si512(srcs[p] + i);
         lo = _mm512_add_ps(lo, cvt_bf16_to_fp32(_mm512_castsi512_si256(b)));
         hi = _mm512_add_ps(hi, cvt_bf16_to_fp32(_mm512_extracti64x4_epi64(b, 1)));
       }
@@ -141,9 +141,9 @@ static inline void reduce_bf16_range(
   }
 
   for (; i + 32 <= end_all; i += 32) {
-    __m512 acc = cvt_bf16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(local_src + i)));
-    for (int p = 0; p < num_peers; ++p) {
-      acc = _mm512_add_ps(acc, cvt_bf16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(peers[p] + i))));
+    __m512 acc = cvt_bf16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)));
+    for (int p = 1; p < num_srcs; ++p) {
+      acc = _mm512_add_ps(acc, cvt_bf16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[p] + i))));
     }
     __m256i out = cvt_fp32_to_bf16(acc);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), out);
@@ -153,9 +153,9 @@ static inline void reduce_bf16_range(
   }
 
   for (; i < end_all; i += kElemSize) {
-    float val = static_cast<float>(*reinterpret_cast<const at::BFloat16*>(local_src + i));
-    for (int p = 0; p < num_peers; ++p) {
-      val += static_cast<float>(*reinterpret_cast<const at::BFloat16*>(peers[p] + i));
+    float val = static_cast<float>(*reinterpret_cast<const at::BFloat16*>(s0 + i));
+    for (int p = 1; p < num_srcs; ++p) {
+      val += static_cast<float>(*reinterpret_cast<const at::BFloat16*>(srcs[p] + i));
     }
     at::BFloat16 out_v = static_cast<at::BFloat16>(val);
     *reinterpret_cast<at::BFloat16*>(dst + i) = out_v;
@@ -169,22 +169,22 @@ template <bool HasSecondDst = false>
 static inline void reduce_fp16_range(
     char* dst,
     char* __restrict__ dst2,
-    const char* local_src,
-    const char* const* peers,
-    int num_peers,
+    const char* const* srcs,
+    int num_srcs,
     size_t byte_offset,
     size_t num_elements) {
   constexpr size_t kElemSize = 2;
   size_t i = byte_offset;
   const size_t end_64 = byte_offset + (num_elements & ~size_t{31}) * kElemSize;
   const size_t end_all = byte_offset + num_elements * kElemSize;
+  const char* s0 = srcs[0];
 
   for (; i < end_64; i += 64) {
-    __m512i a = _mm512_loadu_si512(local_src + i);
+    __m512i a = _mm512_loadu_si512(s0 + i);
     __m512 lo = cvt_fp16_to_fp32(_mm512_castsi512_si256(a));
     __m512 hi = cvt_fp16_to_fp32(_mm512_extracti64x4_epi64(a, 1));
-    for (int p = 0; p < num_peers; ++p) {
-      __m512i b = _mm512_loadu_si512(peers[p] + i);
+    for (int p = 1; p < num_srcs; ++p) {
+      __m512i b = _mm512_loadu_si512(srcs[p] + i);
       lo = _mm512_add_ps(lo, cvt_fp16_to_fp32(_mm512_castsi512_si256(b)));
       hi = _mm512_add_ps(hi, cvt_fp16_to_fp32(_mm512_extracti64x4_epi64(b, 1)));
     }
@@ -196,9 +196,9 @@ static inline void reduce_fp16_range(
   }
 
   for (; i + 32 <= end_all; i += 32) {
-    __m512 acc = cvt_fp16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(local_src + i)));
-    for (int p = 0; p < num_peers; ++p) {
-      acc = _mm512_add_ps(acc, cvt_fp16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(peers[p] + i))));
+    __m512 acc = cvt_fp16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + i)));
+    for (int p = 1; p < num_srcs; ++p) {
+      acc = _mm512_add_ps(acc, cvt_fp16_to_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(srcs[p] + i))));
     }
     __m256i out = cvt_fp32_to_fp16(acc);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), out);
@@ -208,9 +208,9 @@ static inline void reduce_fp16_range(
   }
 
   for (; i < end_all; i += kElemSize) {
-    float val = static_cast<float>(*reinterpret_cast<const at::Half*>(local_src + i));
-    for (int p = 0; p < num_peers; ++p) {
-      val += static_cast<float>(*reinterpret_cast<const at::Half*>(peers[p] + i));
+    float val = static_cast<float>(*reinterpret_cast<const at::Half*>(s0 + i));
+    for (int p = 1; p < num_srcs; ++p) {
+      val += static_cast<float>(*reinterpret_cast<const at::Half*>(srcs[p] + i));
     }
     at::Half out_v = static_cast<at::Half>(val);
     *reinterpret_cast<at::Half*>(dst + i) = out_v;
@@ -224,20 +224,20 @@ template <bool HasSecondDst = false>
 static inline void reduce_fp32_range(
     char* dst,
     char* __restrict__ dst2,
-    const char* local_src,
-    const char* const* peers,
-    int num_peers,
+    const char* const* srcs,
+    int num_srcs,
     size_t byte_offset,
     size_t num_elements) {
   constexpr size_t kElemSize = 4;
   size_t i = byte_offset;
   const size_t end_64 = byte_offset + (num_elements & ~size_t{15}) * kElemSize;
   const size_t end_all = byte_offset + num_elements * kElemSize;
+  const char* s0 = srcs[0];
 
   for (; i < end_64; i += 64) {
-    __m512 acc = _mm512_loadu_ps(reinterpret_cast<const float*>(local_src + i));
-    for (int p = 0; p < num_peers; ++p) {
-      acc = _mm512_add_ps(acc, _mm512_loadu_ps(reinterpret_cast<const float*>(peers[p] + i)));
+    __m512 acc = _mm512_loadu_ps(reinterpret_cast<const float*>(s0 + i));
+    for (int p = 1; p < num_srcs; ++p) {
+      acc = _mm512_add_ps(acc, _mm512_loadu_ps(reinterpret_cast<const float*>(srcs[p] + i)));
     }
     _mm512_storeu_ps(reinterpret_cast<float*>(dst + i), acc);
     if constexpr (HasSecondDst) {
@@ -246,9 +246,9 @@ static inline void reduce_fp32_range(
   }
 
   for (; i < end_all; i += kElemSize) {
-    float val = *reinterpret_cast<const float*>(local_src + i);
-    for (int p = 0; p < num_peers; ++p) {
-      val += *reinterpret_cast<const float*>(peers[p] + i);
+    float val = *reinterpret_cast<const float*>(s0 + i);
+    for (int p = 1; p < num_srcs; ++p) {
+      val += *reinterpret_cast<const float*>(srcs[p] + i);
     }
     *reinterpret_cast<float*>(dst + i) = val;
     if constexpr (HasSecondDst) {
@@ -261,19 +261,9 @@ static inline void
 reduce_bf16_buffers(int start_elements, int num_elements, char* to_buffer, char** buffers, int world_size) {
   constexpr int kElemSize = 2;
   const size_t total_bytes = static_cast<size_t>(num_elements) * kElemSize;
-  const char* peers[64];
-  for (int j = 1; j < world_size; ++j) {
-    peers[j - 1] = buffers[j];
-  }
   if (total_bytes <= 65536) {
     reduce_bf16_range(
-        to_buffer,
-        nullptr,
-        buffers[0],
-        peers,
-        world_size - 1,
-        static_cast<size_t>(start_elements) * kElemSize,
-        num_elements);
+        to_buffer, nullptr, buffers, world_size, static_cast<size_t>(start_elements) * kElemSize, num_elements);
     return;
   }
 #pragma omp parallel
@@ -287,9 +277,8 @@ reduce_bf16_buffers(int start_elements, int num_elements, char* to_buffer, char*
       reduce_bf16_range(
           to_buffer,
           nullptr,
-          buffers[0],
-          peers,
-          world_size - 1,
+          buffers,
+          world_size,
           (static_cast<size_t>(start_elements) + begin) * kElemSize,
           end - begin);
     }
@@ -300,19 +289,9 @@ static inline void
 reduce_fp16_buffers(int start_elements, int num_elements, char* to_buffer, char** buffers, int world_size) {
   constexpr int kElemSize = 2;
   const size_t total_bytes = static_cast<size_t>(num_elements) * kElemSize;
-  const char* peers[64];
-  for (int j = 1; j < world_size; ++j) {
-    peers[j - 1] = buffers[j];
-  }
   if (total_bytes <= 65536) {
     reduce_fp16_range(
-        to_buffer,
-        nullptr,
-        buffers[0],
-        peers,
-        world_size - 1,
-        static_cast<size_t>(start_elements) * kElemSize,
-        num_elements);
+        to_buffer, nullptr, buffers, world_size, static_cast<size_t>(start_elements) * kElemSize, num_elements);
     return;
   }
 #pragma omp parallel
@@ -326,9 +305,8 @@ reduce_fp16_buffers(int start_elements, int num_elements, char* to_buffer, char*
       reduce_fp16_range(
           to_buffer,
           nullptr,
-          buffers[0],
-          peers,
-          world_size - 1,
+          buffers,
+          world_size,
           (static_cast<size_t>(start_elements) + begin) * kElemSize,
           end - begin);
     }
@@ -339,19 +317,9 @@ static inline void
 reduce_fp32_buffers(int start_elements, int num_elements, char* to_buffer, char** buffers, int world_size) {
   constexpr int kElemSize = 4;
   const size_t total_bytes = static_cast<size_t>(num_elements) * kElemSize;
-  const char* peers[64];
-  for (int j = 1; j < world_size; ++j) {
-    peers[j - 1] = buffers[j];
-  }
   if (total_bytes <= 65536) {
     reduce_fp32_range(
-        to_buffer,
-        nullptr,
-        buffers[0],
-        peers,
-        world_size - 1,
-        static_cast<size_t>(start_elements) * kElemSize,
-        num_elements);
+        to_buffer, nullptr, buffers, world_size, static_cast<size_t>(start_elements) * kElemSize, num_elements);
     return;
   }
 #pragma omp parallel
@@ -365,9 +333,8 @@ reduce_fp32_buffers(int start_elements, int num_elements, char* to_buffer, char*
       reduce_fp32_range(
           to_buffer,
           nullptr,
-          buffers[0],
-          peers,
-          world_size - 1,
+          buffers,
+          world_size,
           (static_cast<size_t>(start_elements) + begin) * kElemSize,
           end - begin);
     }

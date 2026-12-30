@@ -99,6 +99,7 @@ constexpr int kNumCollectiveStates = STATE_GROUP_ALL_TO_ALL + 1;
 // idx=3 -- state for all_gather_into_tensor
 // idx=4 -- state for reduce_scatter
 // idx=5 -- state for all_to_all
+constexpr int kMaxShmGroupSize = 64;
 constexpr int kMaxShmThreads = 256;
 // Single-thread fallback only for tiny payloads (<= 1 KiB); larger payloads use per-thread sync to hide cross-SNC/UPI
 // latency.
@@ -235,20 +236,19 @@ static inline void reduce_range_dispatch(
     c10::ScalarType scalar_type,
     char* dst,
     char* dst2,
-    const char* local_src,
-    const char* const* peers,
-    int num_peers,
+    const char* const* srcs,
+    int num_srcs,
     size_t byte_offset,
     size_t num_elements) {
   switch (scalar_type) {
     case c10::ScalarType::BFloat16:
-      reduce_bf16_range<HasSecondDst>(dst, dst2, local_src, peers, num_peers, byte_offset, num_elements);
+      reduce_bf16_range<HasSecondDst>(dst, dst2, srcs, num_srcs, byte_offset, num_elements);
       break;
     case c10::ScalarType::Half:
-      reduce_fp16_range<HasSecondDst>(dst, dst2, local_src, peers, num_peers, byte_offset, num_elements);
+      reduce_fp16_range<HasSecondDst>(dst, dst2, srcs, num_srcs, byte_offset, num_elements);
       break;
     case c10::ScalarType::Float:
-      reduce_fp32_range<HasSecondDst>(dst, dst2, local_src, peers, num_peers, byte_offset, num_elements);
+      reduce_fp32_range<HasSecondDst>(dst, dst2, srcs, num_srcs, byte_offset, num_elements);
       break;
     default:
       assert(!"Should not get here");
@@ -279,6 +279,8 @@ void reduce_all_buffers(
 }
 
 int64_t shm_initialize(int size, int rank, const char* addr_string, const char* port_string, const char* group_name) {
+  TORCH_CHECK(
+      size > 0 && size <= kMaxShmGroupSize, "SHM group size must be in [1, ", kMaxShmGroupSize, "], got ", size);
   auto* ctx = (struct shm_context*)malloc(sizeof(struct shm_context));
   ctx->group_size = size;
   ctx->group_rank = rank;
@@ -332,7 +334,10 @@ int64_t shm_initialize(int size, int rank, const char* addr_string, const char* 
     workspace_buf->thread_states[t].states[0] = coll_alt2_allreduce_naive__copy_in_done;
     workspace_buf->thread_states[t].states[1] = coll_begin;
   }
-  workspace_buf->init_num_threads = omp_get_max_threads();
+  const int max_nth = omp_get_max_threads();
+  const bool can_use_per_thread =
+      max_nth > 0 && max_nth <= kMaxShmThreads && !omp_get_dynamic() && omp_get_thread_limit() >= max_nth;
+  workspace_buf->init_num_threads = can_use_per_thread ? max_nth : 0;
 
   // create the workspace pointer list
   ctx->workspace = (struct allreduce_workspace**)malloc(size * sizeof(struct allreduce_workspace*));
@@ -474,12 +479,9 @@ void symmetric_naive_all_reduce(
     }
     state_idx = (state_idx + 1) % 3;
 
-    const char* peers[64];
-    int num_peers = 0;
+    const char* srcs[kMaxShmGroupSize];
     for (int i = 0; i < group_size; ++i) {
-      if (i != group_rank) {
-        peers[num_peers++] = ctx->small_buffer[current_buffer][i];
-      }
+      srcs[i] = (i == group_rank) ? data_ptr : ctx->small_buffer[current_buffer][i];
     }
 
     copy_bytes_range(ctx->small_buffer[current_buffer][group_rank], data_ptr, chunk_size);
@@ -494,7 +496,7 @@ void symmetric_naive_all_reduce(
         }
       }
     }
-    reduce_range_dispatch<false>(scalar_type, data_ptr, nullptr, data_ptr, peers, num_peers, 0, chunk_el);
+    reduce_range_dispatch<false>(scalar_type, data_ptr, nullptr, srcs, group_size, 0, chunk_el);
     current_buffer = 1 - current_buffer;
     return;
   }
@@ -526,12 +528,9 @@ void symmetric_naive_all_reduce(
   state_idx = (state_idx + 1) % 3;
 
   char* local_shm = ctx->symmetric_buffer[current_buffer][group_rank];
-  const char* peers[64];
-  int num_peers = 0;
+  const char* srcs[kMaxShmGroupSize];
   for (int i = 0; i < group_size; ++i) {
-    if (i != group_rank) {
-      peers[num_peers++] = ctx->symmetric_buffer[current_buffer][i];
-    }
+    srcs[i] = (i == group_rank) ? data_ptr : ctx->symmetric_buffer[current_buffer][i];
   }
 
   const size_t el_size = chunk_size / chunk_el;
@@ -540,29 +539,38 @@ void symmetric_naive_all_reduce(
 
   if (uniform_nth > 0) {
     // All ranks share uniform_nth: each thread syncs only with peer tid, avoiding any OMP barrier.
+    int actual_nth = uniform_nth;
 #pragma omp parallel num_threads(uniform_nth)
     {
-      const int tid = omp_get_thread_num();
-      const size_t chunk_el_per_t = ((chunk_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
-      const size_t el_begin = std::min(static_cast<size_t>(tid) * chunk_el_per_t, chunk_el);
-      const size_t el_end = std::min(el_begin + chunk_el_per_t, chunk_el);
-      const size_t byte_begin = el_begin * el_size;
-      const size_t byte_len = (el_end - el_begin) * el_size;
+      const int nth = omp_get_num_threads();
+      if (nth != uniform_nth) {
+        if (omp_get_thread_num() == 0) {
+          actual_nth = nth;
+        }
+      } else {
+        const int tid = omp_get_thread_num();
+        const size_t chunk_el_per_t = ((chunk_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
+        const size_t el_begin = std::min(static_cast<size_t>(tid) * chunk_el_per_t, chunk_el);
+        const size_t el_end = std::min(el_begin + chunk_el_per_t, chunk_el);
+        const size_t byte_begin = el_begin * el_size;
+        const size_t byte_len = (el_end - el_begin) * el_size;
 
-      if (byte_len > 0) {
-        copy_bytes_range(local_shm + byte_begin, data_ptr + byte_begin, byte_len);
-      }
-      publish_thread_state(ctx, tid, 0, copy_current);
-      for (int i = 0; i < group_size; ++i) {
-        if (i != group_rank) {
-          wait_thread_state_until_2(ctx, i, tid, 0, copy_current, copy_next);
+        if (byte_len > 0) {
+          copy_bytes_range(local_shm + byte_begin, data_ptr + byte_begin, byte_len);
+        }
+        publish_thread_state(ctx, tid, 0, copy_current);
+        for (int i = 0; i < group_size; ++i) {
+          if (i != group_rank) {
+            wait_thread_state_until_2(ctx, i, tid, 0, copy_current, copy_next);
+          }
+        }
+        if (el_begin < el_end) {
+          reduce_range_dispatch<false>(scalar_type, data_ptr, nullptr, srcs, group_size, byte_begin, el_end - el_begin);
         }
       }
-      if (el_begin < el_end) {
-        reduce_range_dispatch<false>(
-            scalar_type, data_ptr, nullptr, data_ptr, peers, num_peers, byte_begin, el_end - el_begin);
-      }
     }
+    TORCH_CHECK(
+        actual_nth == uniform_nth, "SHM allreduce expected ", uniform_nth, " OpenMP threads but got ", actual_nth);
   } else {
 #pragma omp parallel
     {
@@ -587,8 +595,7 @@ void symmetric_naive_all_reduce(
         }
       }
       if (el_begin < el_end) {
-        reduce_range_dispatch<false>(
-            scalar_type, data_ptr, nullptr, data_ptr, peers, num_peers, byte_begin, el_end - el_begin);
+        reduce_range_dispatch<false>(scalar_type, data_ptr, nullptr, srcs, group_size, byte_begin, el_end - el_begin);
       }
     }
   }
@@ -640,77 +647,77 @@ void distributed_naive_reduce(
   get_slice(group_rank, own_start_el, own_len_el);
 
   char* local_shm = ctx->distributed_buffer[current_buffer][group_rank];
-  const char* peers[64];
-  int num_peers = 0;
+  const char* srcs[kMaxShmGroupSize];
   for (int i = 0; i < group_size; ++i) {
-    if (i != group_rank) {
-      peers[num_peers++] = ctx->distributed_buffer[current_buffer][i];
-    }
+    srcs[i] = (i == group_rank) ? data_ptr : ctx->distributed_buffer[current_buffer][i];
   }
 
   const int uniform_nth = ctx->uniform_num_threads;
   if (uniform_nth > 0) {
+    int actual_nth = uniform_nth;
 #pragma omp parallel num_threads(uniform_nth)
     {
-      const int tid = omp_get_thread_num();
-
-      for (int i = 1; i < group_size; ++i) {
-        const int r = (group_rank + i) % group_size;
-        size_t s_el = 0, l_el = 0;
-        get_slice(r, s_el, l_el);
-        const size_t per_t = ((l_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
-        const size_t b_el = std::min(static_cast<size_t>(tid) * per_t, l_el);
-        const size_t e_el = std::min(b_el + per_t, l_el);
-        if (b_el < e_el) {
-          const size_t off = (s_el + b_el) * el_size;
-          copy_bytes_range(local_shm + off, data_ptr + off, (e_el - b_el) * el_size);
+      const int nth = omp_get_num_threads();
+      if (nth != uniform_nth) {
+        if (omp_get_thread_num() == 0) {
+          actual_nth = nth;
         }
-      }
+      } else {
+        const int tid = omp_get_thread_num();
 
-      publish_thread_state(ctx, tid, 1, copy_current);
-      for (int i = 0; i < group_size; ++i) {
-        if (i != group_rank) {
-          wait_thread_state_until_2(ctx, i, tid, 1, copy_current, reduce_current);
+        for (int i = 1; i < group_size; ++i) {
+          const int r = (group_rank + i) % group_size;
+          size_t s_el = 0, l_el = 0;
+          get_slice(r, s_el, l_el);
+          const size_t per_t = ((l_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
+          const size_t b_el = std::min(static_cast<size_t>(tid) * per_t, l_el);
+          const size_t e_el = std::min(b_el + per_t, l_el);
+          if (b_el < e_el) {
+            const size_t off = (s_el + b_el) * el_size;
+            copy_bytes_range(local_shm + off, data_ptr + off, (e_el - b_el) * el_size);
+          }
         }
-      }
 
-      {
-        const size_t per_t = ((own_len_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
-        const size_t b_el = std::min(static_cast<size_t>(tid) * per_t, own_len_el);
-        const size_t e_el = std::min(b_el + per_t, own_len_el);
-        if (b_el < e_el) {
-          reduce_range_dispatch<true>(
-              scalar_type,
-              data_ptr,
-              local_shm,
-              data_ptr,
-              peers,
-              num_peers,
-              (own_start_el + b_el) * el_size,
-              e_el - b_el);
+        publish_thread_state(ctx, tid, 1, copy_current);
+        for (int i = 0; i < group_size; ++i) {
+          if (i != group_rank) {
+            wait_thread_state_until_2(ctx, i, tid, 1, copy_current, reduce_current);
+          }
         }
-      }
 
-      publish_thread_state(ctx, tid, 1, reduce_current);
-      for (int i = 0; i < group_size; ++i) {
-        if (i != group_rank) {
-          wait_thread_state_until_2(ctx, i, tid, 1, reduce_current, copy_next);
+        {
+          const size_t per_t = ((own_len_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
+          const size_t b_el = std::min(static_cast<size_t>(tid) * per_t, own_len_el);
+          const size_t e_el = std::min(b_el + per_t, own_len_el);
+          if (b_el < e_el) {
+            reduce_range_dispatch<true>(
+                scalar_type, data_ptr, local_shm, srcs, group_size, (own_start_el + b_el) * el_size, e_el - b_el);
+          }
         }
-      }
 
-      for (int i = 1; i < group_size; ++i) {
-        const int r = (group_rank + i) % group_size;
-        size_t s_el = 0, l_el = 0;
-        get_slice(r, s_el, l_el);
-        const size_t per_t = ((l_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
-        const size_t b_el = std::min(static_cast<size_t>(tid) * per_t, l_el);
-        const size_t e_el = std::min(b_el + per_t, l_el);
-        if (b_el < e_el) {
-          const size_t off = (s_el + b_el) * el_size;
-          copy_bytes_range(data_ptr + off, ctx->distributed_buffer[current_buffer][r] + off, (e_el - b_el) * el_size);
+        publish_thread_state(ctx, tid, 1, reduce_current);
+        for (int i = 0; i < group_size; ++i) {
+          if (i != group_rank) {
+            wait_thread_state_until_2(ctx, i, tid, 1, reduce_current, copy_next);
+          }
+        }
+
+        for (int i = 1; i < group_size; ++i) {
+          const int r = (group_rank + i) % group_size;
+          size_t s_el = 0, l_el = 0;
+          get_slice(r, s_el, l_el);
+          const size_t per_t = ((l_el + uniform_nth - 1) / uniform_nth + align_el - 1) & ~(align_el - 1);
+          const size_t b_el = std::min(static_cast<size_t>(tid) * per_t, l_el);
+          const size_t e_el = std::min(b_el + per_t, l_el);
+          if (b_el < e_el) {
+            const size_t off = (s_el + b_el) * el_size;
+            copy_bytes_range(data_ptr + off, ctx->distributed_buffer[current_buffer][r] + off, (e_el - b_el) * el_size);
+          }
         }
       }
     }
+    TORCH_CHECK(
+        actual_nth == uniform_nth, "SHM allreduce expected ", uniform_nth, " OpenMP threads but got ", actual_nth);
   } else {
 #pragma omp parallel
     {
@@ -746,14 +753,7 @@ void distributed_naive_reduce(
         const size_t e_el = std::min(b_el + per_t, own_len_el);
         if (b_el < e_el) {
           reduce_range_dispatch<true>(
-              scalar_type,
-              data_ptr,
-              local_shm,
-              data_ptr,
-              peers,
-              num_peers,
-              (own_start_el + b_el) * el_size,
-              e_el - b_el);
+              scalar_type, data_ptr, local_shm, srcs, group_size, (own_start_el + b_el) * el_size, e_el - b_el);
         }
       }
 
