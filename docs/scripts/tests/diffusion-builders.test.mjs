@@ -662,12 +662,35 @@ test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
       assert.deepEqual(result.builder.errors, []);
       assert.ok(result.flags.includes("--performance-mode speed"));
       assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--quantization")));
       assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
       if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
       if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
       if (ulysses > 1) assert.ok(result.flags.includes(`--ulysses-degree ${ulysses}`));
+
+      const fp8 = resolve(wan22, { hw, gpus_per_node: gpus, precision: "fp8" });
+      assert.deepEqual(fp8.builder.errors, []);
+      assert.ok(fp8.flags.includes("--quantization fp8"));
+      assert.equal(fp8.verified, hw === "b200" || hw === "b300");
     }
   }
+  const h3 = get("/MiniMax/MiniMax-H3.mdx");
+  assert.equal(
+    resolve(h3, { hw: "b200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "gb200", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "FlashInfer cute-dsl (main) / cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "b300", gpus_per_node: 8 }).builder.resolvedSettings.attention,
+    "Dynamic cuDNN / FA (auto)",
+  );
+  assert.equal(
+    resolve(h3, { hw: "gb300", gpus_per_node: 4 }).builder.resolvedSettings.attention,
+    "Dynamic cuDNN / FA (auto)",
+  );
   const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
   assert.deepEqual(h100g4.builder.errors, []);
   for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
@@ -998,6 +1021,14 @@ test("diffusion benchmark & quality card stays config-driven and validates MAGI-
   assert.match(diffBenchSrc, /NotAllowedError/);
   assert.match(diffBenchSrc, /onPeerWaiting/);
   assert.match(diffBenchSrc, /onPeerCanPlay/);
+  assert.match(diffBenchSrc, /diffStartingPlayRef/);
+  assert.match(diffBenchSrc, /diffTargetTimeRef/);
+  assert.match(diffBenchSrc, /onSyncFrameReady/);
+  assert.match(diffBenchSrc, /syncDiffVideoEl/);
+  assert.match(diffBenchSrc, /onSeeked=\{onSyncFrameReady\}/);
+  assert.match(diffBenchSrc, /onLoadedData=\{onSyncFrameReady\}/);
+  assert.match(diffBenchSrc, /topology_mode\s*=\s*"auto"/);
+  assert.doesNotMatch(diffBenchSrc, /activeComparison\.kind\s*[!=]==\s*"exact"/);
   assert.match(diffBenchSrc, /refEl\.load\(\)/);
   assert.match(diffBenchSrc, /diffSeekSeqRef/);
 

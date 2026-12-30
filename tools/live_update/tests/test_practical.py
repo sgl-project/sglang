@@ -112,9 +112,12 @@ def test_request_local_result_and_bounded_rewrite():
     )
 
 
-def test_same_local_import_in_two_functions(tmp_path):
+def test_same_local_import_in_two_functions(tmp_path, monkeypatch):
     import math
 
+    from sglang_live_update.contracts import STAGE_DEFAULTS
+
+    monkeypatch.setitem(STAGE_DEFAULTS, PATH, Stage.SERVE)
     old = "def f(x): return x\ndef g(x): return x\n"
     new = old.replace(
         " return x", "\n    from math import sqrt as root\n    return root(x)"
@@ -155,6 +158,7 @@ def test_new_helper_is_installed_before_caller_and_removed_by_undo(
 
     import sglang.srt
 
+    monkeypatch.setitem(STAGE_DEFAULTS, PATH, Stage.SERVE)
     helper = "srt/_trial_norm.py"
     monkeypatch.setitem(STAGE_DEFAULTS, helper, Stage.SERVE)
     old = "def f(x): return x + 1"
@@ -184,7 +188,7 @@ def test_new_helper_is_installed_before_caller_and_removed_by_undo(
 
 def test_unmapped_server_local_import_requires_real_new_file_and_restart(tmp_path):
     old = "def f():\n    return 1\n"
-    new = "def f():\n    from sglang.srt.layers._fresh import foo\n    return foo()\n"
+    new = "def f():\n    from sglang.srt._fresh import foo\n    return foo()\n"
     module = types.ModuleType("shared")
     module.__file__ = str(tmp_path / PATH)
     exec(compile(old, module.__file__, "exec", dont_inherit=True), vars(module))
@@ -196,17 +200,17 @@ def test_unmapped_server_local_import_requires_real_new_file_and_restart(tmp_pat
     )
     change = edit(old, new)
     assert check(change, records=records).full_restart
-    helper = edit(None, "def foo(): return 1\n", "srt/layers/_fresh.py")
+    helper = edit(None, "def foo(): return 1\n", "srt/_fresh.py")
     p = check(change, helper, records=records)
     assert p.level == Level.WARM_RESTART and not p.live_eligible
     report = swap.apply(module, old, new)
     swap.rollback(report)
     assert module.f() == 1
     assert check(
-        change, edit(None, "def broken(:", "srt/layers/_fresh.py"), records=records
+        change, edit(None, "def broken(:", "srt/_fresh.py"), records=records
     ).diagnostics
     assert check(
-        change, edit(None, "def bar(): pass", "srt/layers/_fresh.py"), records=records
+        change, edit(None, "def bar(): pass", "srt/_fresh.py"), records=records
     ).full_restart
 
 
@@ -759,7 +763,7 @@ def test_config_boundaries_and_plan_consistency():
     live = check(edit(original, original.replace("1", "2")))
     assert evaluate_apply_policy(live).action == "live"
     for field in ("reload_weights", "worker_restart", "rebuild_graphs"):
-        invalid = msgspec.structs.replace(live, **{field: True})
+        invalid = msgspec.structs.replace(live, **{field: not getattr(live, field)})
         assert evaluate_apply_policy(invalid, allow_fallback=True).action == "reject"
 
 

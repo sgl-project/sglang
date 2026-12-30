@@ -22,6 +22,7 @@ from sglang_live_update.contracts import (
     default_stage,
     is_multimodal_pool_module,
     is_startup_only,
+    unobserved_stage,
 )
 from sglang_live_update.diagnostics import REFUSAL_CODES, Diagnostic, diagnostic
 from sglang_live_update.differ import diff_source
@@ -376,9 +377,12 @@ class _Planner:
                 level = _restart_level(role)
 
         if not seen and level not in RESTARTS:
-            fallback = default_stage(path)
-            if fallback in STARTUP_STAGES:
-                level = Level.WARM_RESTART if fallback == Stage.WEIGHTS else owner
+            fallback = unobserved_stage(path, name)
+            if fallback is None and not inferred:
+                level = owner
+                self.reject("LU_RESTART_REQUIRED", path, name, level, "Unknown stage")
+            elif fallback in STARTUP_STAGES:
+                level = owner
                 self.reject("LU_STARTUP_ONLY", path, name, level, fallback.value)
 
         # A first request can miss a different branch already in a captured graph.

@@ -205,6 +205,8 @@ class RankUpdater:
             self._retire_graphs(tx, epoch)
         if tx.reversing:
             self._undo(tx, step, epoch, builds)
+        elif isinstance(plan, config_update.GraphPlan):
+            config_update.install_graph_settings(plan)
         else:
             self._swap(tx, old, files, builds)
         tx.resource_generation = self.resets.run_resets(graph=graph)
@@ -255,7 +257,12 @@ class RankUpdater:
         if self.raw:
             after = stages.capture_scheduler_invariants(self.raw)
             stages.verify_scheduler_invariants(
-                tx.invariants, after, graph_changed=tx.plan.level == Level.MODEL_FORWARD
+                tx.invariants,
+                after,
+                graph_changed=tx.plan.level == Level.MODEL_FORWARD,
+                graph_target=tx.plan.graph_settings["cuda_graph_config"]
+                if isinstance(tx.plan, config_update.GraphPlan)
+                else None,
             )
 
     def _verified(self, tx):
@@ -307,7 +314,11 @@ class RankUpdater:
             if budget:
                 stages.refresh_deepgemm_budget(budget)
             if not tx.noop:
-                self._last = None if tx.reversing else tx
+                self._last = (
+                    None
+                    if tx.reversing or isinstance(tx.plan, config_update.GraphPlan)
+                    else tx
+                )
             if tx.plan and tx.plan.reenter_event_loop:
                 self._scheduler.request_event_loop_reentry()
         self._tx = None
@@ -765,7 +776,11 @@ class LiveUpdateManager:
                 ):
                     payload["stash_epoch"] = change.stash
                     action = "restore"
-                elif not undo and all(r.can_stash_graphs for r in votes):
+                elif (
+                    not undo
+                    and not change.config
+                    and all(r.can_stash_graphs for r in votes)
+                ):
                     change.stash = payload["stash_epoch"] = u.tx_id
             step = RankStep.UNDO if undo else RankStep.SWAP_AND_FLUSH
             results = self._step(change, step, end, **payload)
@@ -959,7 +974,11 @@ class LiveUpdateManager:
         try:
             epoch = "" if change.restart else change.undo_id
             votes = self._step(
-                change, RankStep.QUIESCE, end, plan=u.plan, stash_epoch=epoch
+                change,
+                RankStep.QUIESCE,
+                end,
+                plan=(change.config.graph_plan if change.config else None) or u.plan,
+                stash_epoch=epoch,
             )
             self._recheck(change, votes, end)
             _remaining(end)
@@ -992,6 +1011,11 @@ class LiveUpdateManager:
                 if change.undo_id and change.http_swaps:
                     self._undo_http(change)
                 action = "restart"
+            elif change.config and change.config.graph_plan:
+                # Recheck the original empty source diff before dispatching a graph-only plan.
+                change.prepared = self.current
+                action = self._run_live(change, votes, end)
+                self.previous = None
             elif change.config:
                 change.finalizing = True
                 self._step(
@@ -1155,8 +1179,13 @@ class LiveUpdateManager:
         if config is not None:
             try:
                 change.config = config_update.prepare(
-                    self.host, config, restart=phase == Phase.RESTART
+                    self.host,
+                    config,
+                    restart=None if phase == Phase.CHECK else phase == Phase.RESTART,
+                    allow_graph=self.flags["backend_certified"] and self._text_only,
                 )
+                if change.config is None:
+                    return {"graph_action": "noop"}
             except (ValueError, TypeError, AssertionError) as exc:
                 raise _Failure("bad_request", str(exc)) from exc
         if not change.undo_id:
@@ -1173,18 +1202,22 @@ class LiveUpdateManager:
             if not decision.allowed:
                 detail = "" if phase == Phase.CHECK else self.current.plan.level.value
                 raise _Failure(decision.action, detail)
-            if phase == Phase.CHECK:
-                return {}
             # A repeated payload must not retire the last real graph or undo slot.
-            if phase != Phase.RESTART and not change.new and not change.config:
+            if (
+                phase in (Phase.COMMIT, Phase.PREPARE)
+                and not change.new
+                and not change.config
+            ):
                 raise _Failure(
                     "no_changes", "No source changes. Undo history unchanged."
                 )
             change.restart = phase == Phase.RESTART or decision.action == "restart"
             if change.config:
+                change.restart = change.restart or change.config.restart
                 self.current = msgspec.structs.replace(
                     self.current,
-                    plan=Plan(
+                    plan=change.config.graph_plan
+                    or Plan(
                         level=Level.WARM_RESTART if change.restart else Level.RUNTIME,
                         worker_restart=change.restart,
                         fallback_level=Level.WARM_RESTART if change.restart else None,
@@ -1192,6 +1225,8 @@ class LiveUpdateManager:
                         live_eligible=not change.restart,
                     ),
                 )
+            if phase == Phase.CHECK:
+                return {}
         if deadline_s is None:
             if change.restart:
                 end = start + _RESTART_S
@@ -1259,7 +1294,7 @@ class LiveUpdateManager:
             ):
                 raise _Failure("bad_request", "Unexpected transaction payload")
             if config is not None and (
-                phase not in (Phase.RESTART, Phase.COMMIT)
+                phase not in (Phase.CHECK, Phase.RESTART, Phase.COMMIT)
                 or not base_digest
                 or tx_id
                 or files is not None
@@ -1268,7 +1303,7 @@ class LiveUpdateManager:
             ):
                 raise _Failure(
                     "bad_request",
-                    "Config requires a standalone commit or restart with base_digest",
+                    "Config requires a standalone check, commit or restart with base_digest",
                 )
             restart_flags = target_digest or force_reload_weights
             if (restart_flags and phase != Phase.RESTART) or (
@@ -1388,7 +1423,12 @@ def handle_scheduler_live_update_step(updater, recv_req, tp_rank=0, all_gather=N
             step,
             recv_req.old_files,
             recv_req.files,
-            msgspec.convert(recv_req.plan_payload, type=Plan | None),
+            msgspec.convert(
+                recv_req.plan_payload,
+                type=config_update.GraphPlan
+                if "graph_settings" in (recv_req.plan_payload or {})
+                else Plan | None,
+            ),
             msgspec.convert(recv_req.kernel_builds_payload, type=list[KernelBuild]),
             recv_req.stash_epoch,
             recv_req.min_free_bytes,
