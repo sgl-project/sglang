@@ -2342,6 +2342,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 insert_params=insert_params,
             )
 
+        if not req.finished():
+            effective_cache_len = self._stop_below_shared_window(
+                req, token_ids, effective_cache_len
+            )
+
         radix_key = RadixKey.from_req(
             req,
             token_ids[:effective_cache_len],
@@ -2545,6 +2550,39 @@ class UnifiedRadixCache(BasePrefixCache):
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def _stop_below_shared_window(
+        self, req: Req, token_ids: Sequence[int], cache_len: int
+    ) -> int:
+        """Where a running request's insert ends so that the window its next step
+        reads stays on its own rows, under decoder SWA bounded replay.
+
+        An extend writes the late layers' window KV for its last window only. The
+        tree's rows of these pages may come from a longer prompt, whose late
+        layers never wrote them. Inserting over them frees the request's own
+        complete rows as duplicates and repoints it to the tree's: the next step
+        then reads late-layer rows nobody wrote, or an earlier owner's. So the
+        insert ends below the window where the tree already holds its pages; the
+        final insert covers the rest, once nothing reads the window any more.
+        0: nothing beyond what the request has already inserted.
+        """
+        if not self.decoder_swa_bounded_replay:
+            return cache_len
+        tail = self.window_reprefill_tail_tokens(req)
+        if not tail:
+            return cache_len
+        protected = req.kv.cache_protected_len
+        window_page = max(0, len(token_ids) - tail) // self.page_size * self.page_size
+        end = max(window_page, protected)
+        if cache_len // self.page_size * self.page_size <= end:
+            return cache_len
+        key = RadixKey.from_req(
+            req, token_ids[:cache_len], is_bigram=self.tree_core.is_eagle
+        )
+        matched_len, _, _ = self.tree_core.match_full_device_prefix(key)
+        if matched_len <= end:
+            return cache_len
+        return end if end > protected else 0
 
     def _bidir_state_block_fallback(
         self,
