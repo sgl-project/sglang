@@ -5755,6 +5755,14 @@ class Scheduler(
             running_batch=running_batch,
         )
 
+        if (
+            isinstance(self.tree_cache, UnifiedRadixCache)
+            and self.tree_cache.is_mamba_enabled
+        ):
+            self.tree_cache.set_waiting_mamba_prefix(
+                self.waiting_queue[0] if self.waiting_queue else None
+            )
+
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
                 actual_prefill_bs=ret.batch_size() if ret is not None else 0

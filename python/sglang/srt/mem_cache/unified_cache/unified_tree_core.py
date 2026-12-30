@@ -2299,6 +2299,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         return result
 
+    def set_waiting_mamba_node(self, node_id: NodeId | None) -> None:
+        self.component_of(TREE_STATE).waiting_node_id = node_id
+
     def evict_excess_path_states(
         self,
         tail_node_id: NodeId,

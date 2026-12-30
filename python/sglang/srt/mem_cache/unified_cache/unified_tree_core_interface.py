@@ -641,6 +641,11 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def set_waiting_mamba_node(self, node_id: NodeId | None) -> None:
+        """Exempt the queue head's checkpoint from path pruning only."""
+        ...
+
+    @abstractmethod
     def evict_excess_path_states(
         self,
         tail_node_id: NodeId,

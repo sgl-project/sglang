@@ -68,7 +68,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     default_belief_policy,
 )
 from sglang.srt.mem_cache.capacity import owner_rows_ready
-from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.common import RetractionBackup, _req_radix_key
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolHitPolicy,
@@ -411,6 +411,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_mamba_extra_buffer = (
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
         )
+        self._protect_waiting_mamba = (
+            self.enable_mamba_extra_buffer
+            and not self.disable
+            and self.components[ComponentType.MAMBA].mamba_max_states_per_path > 0
+        )
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
@@ -634,6 +639,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Parked slots go back now: a reap after the pool clear would free them twice.
         self._reap_parked_mamba_slots()
         self.tree_core.reset()
+        self._waiting_mamba_request: CacheRequestHandle | None = None
+        if self._protect_waiting_mamba:
+            self.tree_core.set_waiting_mamba_node(None)
         self.session_refs.reset()
 
         # Reset Controller.
@@ -927,12 +935,29 @@ class UnifiedRadixCache(BasePrefixCache):
             and get_disagg().disaggregation_mode != "decode"
         )
 
+    def set_waiting_mamba_prefix(self, req: Req | None) -> None:
+        handle = req.cache_request_handle if req is not None else None
+        if not self._protect_waiting_mamba or handle is self._waiting_mamba_request:
+            return
+        node = req.best_match_node if req is not None else None
+        if req is not None and node is None:
+            ids = req.origin_input_ids + req.output_ids
+            key = _req_radix_key(
+                self, req, ids, req._compute_max_prefix_len(len(ids)), shared_only=True
+            )
+            node = self._touch_prefix(key)
+        self.tree_core.set_waiting_mamba_node(node)
+        self._waiting_mamba_request = handle
+
     def touch_prefix(self, key: RadixKey) -> None:
         # Tree walk only; skips match_prefix's session shortcut, finalizers and linker.
-        if self.disable:
-            return
+        if not self.disable:
+            self._touch_prefix(key)
+
+    def _touch_prefix(self, key: RadixKey) -> NodeId:
         result = self.tree_core.match_prefix(MatchPrefixParams(key=key))
         self._apply_cache_actions(result.cache_actions)
+        return result.best_match_node
 
     def supports_prefix_sharing(self) -> bool:
         return not self.disable

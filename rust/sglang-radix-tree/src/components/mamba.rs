@@ -535,6 +535,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             if tree_core.evictable_device_leaves.contains(node_id) {
                 continue;
             }
+            if Some(node.id) == tree_core.waiting_mamba_node {
+                excess -= 1;
+                continue;
+            }
             let free_host =
                 node.has_host_value(MAMBA) && host_freeable && (count_host || !has_device);
             for (evict, layer) in [

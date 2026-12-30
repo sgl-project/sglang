@@ -1075,6 +1075,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         return self._fill_evict_result(binding_result, DriveHostEvictionResult())
 
+    def set_waiting_mamba_node(self, node_id: NodeId | None) -> None:
+        self._binding.set_waiting_mamba_node(node_id)
+
     def evict_excess_path_states(
         self,
         tail_node_id: NodeId,
