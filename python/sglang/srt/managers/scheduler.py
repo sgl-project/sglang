@@ -2570,7 +2570,8 @@ class Scheduler(
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused:
-                self._check_ft_pause_deadline()
+                if is_fault_tolerance_enabled():
+                    self._check_ft_pause_deadline()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -2620,7 +2621,8 @@ class Scheduler(
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused:
-                self._check_ft_pause_deadline()
+                if is_fault_tolerance_enabled():
+                    self._check_ft_pause_deadline()
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
@@ -3499,7 +3501,7 @@ class Scheduler(
             get_require_mlp_sync=lambda: self.require_mlp_sync,
             get_shutting_down=lambda: self.gracefully_exit,
             on_peer_shutdown=self.handle_peer_shutdown,
-            **self._ft_pause_vote_callbacks(),
+            **(self._ft_pause_vote_callbacks() if is_fault_tolerance_enabled() else {}),
             **self.gc_controller.full_gc_vote_callbacks(),
             **self.profiler_manager.dp_decode_hold_callbacks(),
             **self._dp_drain_column_callbacks(),
@@ -8370,7 +8372,7 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
     def continue_generation(self, recv_req: ContinueGenerationReqInput):
-        if self._ft_pause_deadline is not None:
+        if is_fault_tolerance_enabled() and self._ft_pause_deadline is not None:
             return
         if recv_req.torch_empty_cache:
             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)

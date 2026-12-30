@@ -20,22 +20,24 @@ def test_active_ranks_and_ft_routing(enabled):
         **topology, fault_tolerance_on_error_strategy="continue"
     ):
         tm.init_fault_tolerance()
+        if not enabled:
+            del tm.fault_tolerance
         tm.init_request_dispatcher()
 
-    full = io.ActiveRanksOutput(status=[True, True, True])
-    partial = io.ActiveRanksOutput(status=[True, False, True])
-    if not enabled:
-        tm._result_dispatcher(partial)
+        full = io.ActiveRanksOutput(status=[True, True, True])
+        partial = io.ActiveRanksOutput(status=[True, False, True])
+        if not enabled:
+            tm._result_dispatcher(partial)
+            send.assert_called_once_with(partial)
+            return
+        tm._result_dispatcher(io.FaultToleranceDPExitOutput(dp_rank=1))
+        tm._result_dispatcher(full)
+        fan_out.assert_called_once_with({0, 2})
         send.assert_called_once_with(partial)
-        return
-    tm._result_dispatcher(io.FaultToleranceDPExitOutput(dp_rank=1))
-    tm._result_dispatcher(full)
-    fan_out.assert_called_once_with({0, 2})
-    send.assert_called_once_with(partial)
-    tm._result_dispatcher(io.FaultToleranceDPRecoveredOutput(dp_ranks=[1]))
-    tm._result_dispatcher(partial)
-    assert fan_out.call_args_list == [call({0, 2}), call({0, 1, 2}), call({0, 2})]
-    assert send.call_args_list == [call(partial), call(full), call(partial)]
+        tm._result_dispatcher(io.FaultToleranceDPRecoveredOutput(dp_ranks=[1]))
+        tm._result_dispatcher(partial)
+        assert fan_out.call_args_list == [call({0, 2}), call({0, 1, 2}), call({0, 2})]
+        assert send.call_args_list == [call(partial), call(full), call(partial)]
 
 
 def test_watchdog_heartbeat_is_not_inference_progress(monkeypatch):

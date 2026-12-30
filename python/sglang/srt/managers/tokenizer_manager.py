@@ -89,6 +89,7 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.entrypoints.request_headers import prefill_received_ts
 from sglang.srt.environ import envs
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.hf_transformers import (
     get_processor,
     get_tokenizer_from_processor,
@@ -1422,7 +1423,7 @@ class TokenizerManager(
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
             ]
         )
-        if self.fault_tolerance is not None:
+        if is_fault_tolerance_enabled():
             self._result_dispatcher += self.fault_tolerance.init_request_dispatcher()
         self.init_communicators()
 
@@ -3642,7 +3643,7 @@ class TokenizerManager(
 
     def _validate_request_routing(self, obj) -> None:
         self._validate_routed_dp_rank(obj)
-        if self.fault_tolerance is not None:
+        if is_fault_tolerance_enabled():
             self._validate_ft_admission(obj)
 
     def _validate_routed_dp_rank(self, obj) -> None:
@@ -4510,8 +4511,10 @@ class TokenizerManager(
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
-        ft = self.fault_tolerance
-        if ft is not None and ft.is_paused_or_recovering():
+        if (
+            is_fault_tolerance_enabled()
+            and self.fault_tolerance.is_paused_or_recovering()
+        ):
             raise fastapi.HTTPException(
                 status_code=409, detail="Fault tolerance recovery is required."
             )
@@ -4687,7 +4690,7 @@ class TokenizerManager(
         self, obj: UpdateWeightFromDiskReqInput
     ) -> Tuple[bool, str]:
         expected_workers = self.elastic_worker_count
-        if self.fault_tolerance is not None:
+        if is_fault_tolerance_enabled():
             expected_workers = len(self.fault_tolerance.routed_dp_ranks())
         self.model_update_expected_workers = expected_workers
         self.model_update_tmp = []
@@ -6085,7 +6088,7 @@ class TokenizerManager(
         state.event.set()
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
-        if self.fault_tolerance is not None:
+        if is_fault_tolerance_enabled():
             self.fault_tolerance.observe_active_ranks(ranks)
         else:
             self._dispatch_to_scheduler(ranks)
@@ -6128,7 +6131,7 @@ class TokenizerManager(
             self._open_elastic_shrink_gate()
             return
 
-        if self.fault_tolerance is not None:
+        if is_fault_tolerance_enabled():
             self.fault_tolerance.observe_elastic_scale(msg)
         self._dispatch_to_scheduler(msg)
         self.elastic_worker_count = physical_ep_size_to_dp_size(
