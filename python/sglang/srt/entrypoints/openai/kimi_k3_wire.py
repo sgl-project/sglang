@@ -161,6 +161,17 @@ class KimiK3WireResponse(_KimiK3StreamWire):
     def headers(self) -> dict[str, str]:
         return self._headers or {}
 
+    def usage_headers(self, usage: Optional[UsageInfo]) -> dict[str, str]:
+        """The accumulated counts, which a multi-turn body reports as its own;
+        its first turn's prefill is only part of what the answer cost."""
+        if usage is None:
+            return self.headers()
+        details = usage.prompt_tokens_details
+        return self._headers_for(
+            prompt=usage.prompt_tokens or 0,
+            cached=details.cached_tokens if details is not None else 0,
+        )
+
     def observe(self, index: int, content: dict[str, Any]) -> None:
         if self._headers is None:
             self._headers = self._usage_headers(content["meta_info"])
@@ -217,11 +228,16 @@ class KimiK3WireResponse(_KimiK3StreamWire):
     def _usage_headers(self, meta_info: dict[str, Any]) -> dict[str, str]:
         """Prompt-side counts are fixed after prefill, so the first event's
         agree with the final usage even when the stream drops before it."""
+        return self._headers_for(
+            prompt=reported_prompt_tokens(meta_info, GENERATION_STUB_TOKENS),
+            cached=meta_info.get("cached_tokens", 0) or 0,
+        )
+
+    @staticmethod
+    def _headers_for(*, prompt: int, cached: int) -> dict[str, str]:
         prefix = envs.SGLANG_USAGE_HEADER_PREFIX.get()
         if not prefix:
             return {}
-        prompt = reported_prompt_tokens(meta_info, GENERATION_STUB_TOKENS)
-        cached = meta_info.get("cached_tokens", 0) or 0
         return {
             f"{prefix}-Prompt-Tokens": str(prompt),
             f"{prefix}-Cached-Tokens": str(cached),

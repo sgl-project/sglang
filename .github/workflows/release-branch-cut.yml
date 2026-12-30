@@ -244,11 +244,16 @@ jobs:
 
   run-pr-tests-ppu:
     needs: cut-release-branch
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     uses: ./.github/workflows/pr-test-ppu.yml
     with:
       ref: ${{ needs.cut-release-branch.outputs.branch_name }}
       run_all_tests: true
-    secrets: inherit
 
   run-nightly-tests-nvidia:
     needs: cut-release-branch
