@@ -62,14 +62,17 @@ def _greedy_packing(
     rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
     for k in range(num_groups):
         group = order[:, k]
-        has_room = pack_items < groups_per_pack
-        # argmin returns the first minimum, matching min() over ascending ids.
-        pack = np.where(has_room, pack_weights, np.inf).argmin(axis=1)
-        assert has_room[layers, pack].all()
+        # Full packs stay at infinity. argmin still breaks ties by pack index.
+        pack = pack_weights.argmin(axis=1)
+        used = pack_items[layers, pack]
+        assert (used < groups_per_pack).all()
         pack_index[layers, group] = pack
-        rank_in_pack[layers, group] = pack_items[layers, pack]
-        pack_weights[layers, pack] += weight[layers, group]
-        pack_items[layers, pack] += 1
+        rank_in_pack[layers, group] = used
+        used += 1
+        pack_items[layers, pack] = used
+        updated = pack_weights[layers, pack] + weight[layers, group]
+        updated[used == groups_per_pack] = np.inf
+        pack_weights[layers, pack] = updated
     return pack_index, rank_in_pack
 
 
