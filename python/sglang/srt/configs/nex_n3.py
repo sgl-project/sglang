@@ -39,8 +39,10 @@ _EXPERT_GROUP_KEYS = {"n_group", "topk_group"}
 # Uncompressed layers run unscaled RoPE at main's rope_theta, the only main key
 # the runtime reads; partial_rotary_factor is checked against the head dims.
 _UNSCALED_MAIN_ROPE = {"type": "default", "rope_type": "default", "factor": 1}
-# The V4 attention backend and KV layout are built for 512-wide heads.
+# The V4 attention backend and KV layout are built for 512-wide heads that rotate
+# their last 64 channels.
 _RUNTIME_HEAD_DIM = 512
+_RUNTIME_ROPE_DIM = 64
 # The compress keys transformers derives the YaRN attention factor from.
 _COMPRESS_SCALE_KEYS = ("attention_factor", "mscale", "mscale_all_dim")
 # The nested keys the flat schema drops but the runtime still constrains.
@@ -90,8 +92,16 @@ def _nested_rope(values: dict) -> dict:
     return rope
 
 
+def _branch_rope(values: dict) -> dict:
+    # A flat dict is the V4 schema's compress branch.
+    rope = values.get("rope_scaling") or values.get("rope_parameters")
+    if not isinstance(rope, dict):
+        return {}
+    return _nested_rope(values) or {"compress": rope}
+
+
 def _given_branch_rope(rope: dict) -> dict:
-    # Per branch the nested rope dict declares, the _BRANCH_ROPE_KEYS it gives.
+    # Per branch the rope dict declares, the _BRANCH_ROPE_KEYS it gives.
     given = {}
     for branch, keys in _BRANCH_ROPE_KEYS.items():
         if branch in rope:
@@ -255,6 +265,17 @@ def _sync_rope_type_aliases(values: dict) -> None:
             values[key] = {**rope, **dict.fromkeys(_ROPE_TYPE_ALIASES, given[0])}
 
 
+def _sync_main_rope_theta(values: dict) -> None:
+    # get_rope_config reads the rope dict's rope_theta before the attribute,
+    # so a top-level override must reach the dict; one given there wins.
+    if "rope_theta" not in values:
+        return
+    key = "rope_scaling" if "rope_scaling" in values else "rope_parameters"
+    rope = values.get(key, {})
+    if isinstance(rope, dict):
+        values[key] = {"rope_theta": values["rope_theta"], **rope}
+
+
 def _resolve_architectures(values: dict) -> None:
     # Some NexN3 checkpoints name the DeepSeek-V4 class, or no class at all.
     if "architectures" in values and values["architectures"] in _LEGACY_ARCHITECTURES:
@@ -302,7 +323,7 @@ class NexN3Config(DeepseekV3Config):
     n_dense_layers = 0
     swiglu_limit = None
     router_fp32 = False
-    # The _BRANCH_ROPE_KEYS each declared nested branch gives, kept because the
+    # The _BRANCH_ROPE_KEYS each declared branch gives, kept because the
     # flat schema drops them; overrides are judged on them merged with their own.
     branch_rope_settings = {}
 
@@ -311,6 +332,7 @@ class NexN3Config(DeepseekV3Config):
             "branch_rope_settings", self.branch_rope_settings
         )
         nested_rope = _nested_rope(kwargs)
+        given_branch_rope = _given_branch_rope(_branch_rope(kwargs))
         kwargs = normalize_nex_n3_config(kwargs)
         kwargs.setdefault("architectures", [_NEX_N3_ARCHITECTURE])
         # DeepseekV3Config defaults to one MTP layer; these checkpoints bundle none.
@@ -329,13 +351,15 @@ class NexN3Config(DeepseekV3Config):
         _check_ungrouped_routing(n_group=self.n_group, topk_group=self.topk_group)
         if nested_rope:
             self.branch_rope_settings = _checkpoint_branch_rope(nested_rope)
-            _check_compress_attention_factor(
-                settings=self.branch_rope_settings,
-                factor=self.rope_parameters.get("factor", 1.0),
-            )
         else:
-            # A saved config is flat; its settings were checked when first loaded.
-            self.branch_rope_settings = saved_branch_rope
+            # A saved config is flat and carries the settings it was loaded with.
+            self.branch_rope_settings = _merge_branch_rope(
+                loaded=saved_branch_rope, override=given_branch_rope
+            )
+        _check_compress_attention_factor(
+            settings=self.branch_rope_settings,
+            factor=(self.rope_parameters or {}).get("factor", 1.0),
+        )
 
     def to_dict(self):
         values = super().to_dict()
@@ -344,19 +368,28 @@ class NexN3Config(DeepseekV3Config):
 
 
 def normalize_nex_n3_overrides(overrides: dict, *, config: NexN3Config) -> dict:
+    if {"rope_scaling", "rope_parameters"} <= overrides.keys():
+        # get_config would merge both into the one dict the checks see half of.
+        raise ValueError(
+            "Unsupported nex_n3 override: rope_scaling and rope_parameters name "
+            "the same settings; give only one"
+        )
     # A single-key override forms a pair with the other key's config value.
     if _EXPERT_GROUP_KEYS & overrides.keys():
         _check_ungrouped_routing(
             n_group=overrides.get("n_group", config.n_group),
             topk_group=overrides.get("topk_group", config.topk_group),
         )
-    given = _given_branch_rope(_nested_rope(overrides))
+    given = _given_branch_rope(_branch_rope(overrides))
     settings = _merge_branch_rope(loaded=config.branch_rope_settings, override=given)
     values = normalize_nex_n3_config(overrides)
     _sync_rope_type_aliases(values)
+    _sync_main_rope_theta(values)
     _check_compress_attention_factor(
         settings=settings,
-        factor=_effective_rope_factor(overrides=values, loaded=config.rope_parameters),
+        factor=_effective_rope_factor(
+            overrides=values, loaded=config.rope_parameters or {}
+        ),
     )
     if given:
         # get_config sets the merge for its rotary check, later overrides and saves.
@@ -367,15 +400,14 @@ def normalize_nex_n3_overrides(overrides: dict, *, config: NexN3Config) -> dict:
 def check_nex_n3_rotary(config: NexN3Config) -> None:
     # get_config calls this once the overrides are assigned,
     # so the factors are judged on the head dims the runtime reads.
-    head_dims = {
-        "qk_rope_head_dim": config.qk_rope_head_dim,
-        "head_dim": config.head_dim,
-    }
-    for key, value in head_dims.items():
-        if type(value) is not int or value <= 0:
+    for key, value, supported in (
+        ("qk_rope_head_dim", config.qk_rope_head_dim, _RUNTIME_ROPE_DIM),
+        ("head_dim", config.head_dim, _RUNTIME_HEAD_DIM),
+    ):
+        if type(value) is not int or value != supported:
             raise ValueError(
                 f"Unsupported nex_n3 config: {key}={value!r}; "
-                "the DeepSeek-V4 runtime needs a positive integer"
+                f"the DeepSeek-V4 runtime only implements {supported}"
             )
     _check_rotary_factors(
         settings=config.branch_rope_settings,

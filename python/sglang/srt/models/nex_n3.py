@@ -68,7 +68,6 @@ class NexN3DecoderLayer(DeepseekV4DecoderLayer):
         )
         self.is_dense_ffn = _is_dense_ffn_layer(config=config, layer_id=layer_id)
         self.hc_identity = hc_identity
-        self.batch_invariant = is_batch_invariant_mode_enabled()
 
     @staticmethod
     def stage_builder(config, layer_id, *, layer=None):
@@ -171,7 +170,7 @@ class NexN3DecoderLayer(DeepseekV4DecoderLayer):
             norm_eps=self.rms_norm_eps,
             hc_eps=self.hc_eps,
             post_eps=_IDENTITY_POST_EPS,
-            batch_invariant=self.batch_invariant,
+            batch_invariant=is_batch_invariant_mode_enabled(),
         )
         # No comb, so hc_post keeps the streams unmixed; the caller applies the norm.
         return y, post, None, False
@@ -189,7 +188,7 @@ class NexN3DecoderLayer(DeepseekV4DecoderLayer):
             output=x,
             residual=residual,
             post=post,
-            batch_invariant=self.batch_invariant,
+            batch_invariant=is_batch_invariant_mode_enabled(),
             # The released NexN3 iHC rounds the gate and gate * output to BF16.
             round_gated_output=True,
         )

@@ -3305,6 +3305,7 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
             speculative_algorithm=None,
             disaggregation_mode="null",
             enable_hierarchical_cache=False,
+            enable_lmcache=False,
             enable_hisparse=False,
             enable_prefill_cp=False,
             attn_cp_size=1,
@@ -3336,6 +3337,7 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
             ("speculative decoding", dict(speculative_algorithm="NEXTN")),
             ("PD disaggregation", dict(disaggregation_mode="prefill")),
             ("HiCache", dict(enable_hierarchical_cache=True)),
+            ("LMCache", dict(enable_lmcache=True)),
             ("context parallel", dict(dcp_size=2)),
         )
         # A replay that resolution turned on is a declaration, not a record field.

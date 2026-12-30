@@ -1818,6 +1818,12 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             speculative_num_draft_tokens=draft_tokens,
         )
 
+    if cfg.speculative_eagle_topk is None:
+        raise ValueError(
+            "--speculative-num-steps without --speculative-eagle-topk requires "
+            "adaptive speculative decoding, which is off or was disabled."
+        )
+
     if cfg.speculative_eagle_topk > 1 and getattr(
         model_config_of(server_args).hf_config, "dsa_draft_attends_to_own_chain", False
     ):

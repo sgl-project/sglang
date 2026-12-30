@@ -420,6 +420,8 @@ def _features_on_fp8_cache_rows(cfg) -> list[str]:
         features.append("PD disaggregation")
     if cfg.enable_hierarchical_cache:
         features.append("HiCache / host offload")
+    if cfg.enable_lmcache:
+        features.append("LMCache")
     if cfg.enable_hisparse:
         features.append("HiSparse")
     if cfg.enable_prefill_cp or cfg.attn_cp_size > 1 or cfg.dcp_size > 1:

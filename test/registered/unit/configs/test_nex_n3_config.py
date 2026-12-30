@@ -106,6 +106,13 @@ class TestNexN3Config(CustomTestCase):
                 # grouped 8/4 pair and a head_dim copied from qk_rope_head_dim.
                 self.assertEqual(config.topk_group, config.n_group)
                 self.assertEqual((config.qk_rope_head_dim, config.head_dim), (64, 512))
+                # The runtime reads the rope dict's theta, not the attribute.
+                config = get_config(
+                    path,
+                    trust_remote_code=False,
+                    model_override_args={"rope_theta": 20000.0},
+                )
+                self.assertEqual(get_rope_config(config)[0], 20000.0)
 
     def test_declares_every_v4_runtime_default(self):
         """NexN3Config stands alone on DeepseekV3Config, so a runtime default the V4
@@ -126,6 +133,7 @@ class TestNexN3Config(CustomTestCase):
             ("hc_residual_mode", "attnres"),
             ("first_k_dense_replace", 2),
             ("topk_group", 4),
+            ("rope_scaling", {**PUBLIC_V4_YARN, "attention_factor": 2.0}),
         ):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 NexN3Config(**_checkpoint(**{key: value}))
@@ -152,7 +160,18 @@ class TestNexN3Config(CustomTestCase):
             self._write_and_resave(),
             (
                 ("topk_group=1", {"topk_group": 1}),
-                ("partial_rotary_factor=0.125", {"qk_rope_head_dim": 128}),
+                # Keeps the released 1/8 rotary ratio, at a width the runtime lacks.
+                ("qk_rope_head_dim=32", {"head_dim": 256, "qk_rope_head_dim": 32}),
+                # A flat dict is the compress branch, under either name.
+                ("factor=0.25", {"rope_scaling": {"partial_rotary_factor": 0.25}}),
+                ("factor=2.0", {"rope_parameters": {"attention_factor": 2.0}}),
+                (
+                    "give only one",
+                    {
+                        "rope_scaling": {"factor": 16},
+                        "rope_parameters": {"partial_rotary_factor": 0.25},
+                    },
+                ),
                 (
                     "attention factor of 2.0",
                     {"rope_scaling": {"compress": {"attention_factor": 2.0}}},
