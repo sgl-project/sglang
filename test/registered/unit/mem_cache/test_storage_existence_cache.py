@@ -167,6 +167,26 @@ class TestPoolExistenceBeliefsAdaptive(CustomTestCase):
         self.assertEqual(rank0.ghost_hits, rank1.ghost_hits)
         self.assertEqual(rank0.promotions, rank1.promotions)
 
+    def test_verified_readd_refreshes_protected_clock(self):
+        """Re-adding an already-protected entry (e.g. via heal_from_query) must
+        refresh its aging clock alongside its LRU position."""
+        beliefs = PoolExistenceBeliefs(max_entries=4)
+        beliefs.add(["a", "b"])
+        self.assertTrue(beliefs.covered(["a", "b"]))
+        self.assertEqual(beliefs.protected_size, 2)
+
+        # Interleave verified re-adds of ["a", "b"] with > 4 * max_entries
+        # distinct new admissions; ongoing verification must prevent aging out
+        # at every step (especially at step 16 where age reaches 4 * C).
+        for i in range(20):
+            beliefs.add(["a", "b"])
+            beliefs.add([f"new_{i}"])
+            self.assertEqual(beliefs.protected_size, 2)
+            self.assertIn("a", beliefs._protected)
+            self.assertIn("b", beliefs._protected)
+
+        self.assertTrue(beliefs.covered(["a", "b"]))
+
     def test_edge_capacities(self):
         zero = PoolExistenceBeliefs(max_entries=0)
         zero.add(["a", "b"])

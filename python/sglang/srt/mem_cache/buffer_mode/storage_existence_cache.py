@@ -216,6 +216,7 @@ class PoolExistenceBeliefs:
         protected_cap = self._protected_cap
         for h in hashes:
             if h in protected:
+                protected[h] = self._admissions
                 protected.move_to_end(h)
                 continue
             if h in probation:
