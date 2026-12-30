@@ -69,6 +69,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
+    get_device_sm,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -327,6 +328,32 @@ def _has_insufficient_smem_for_fa4_sm80(device_index: Optional[int]) -> bool:
         0,
     )
     return 0 < shared_mem < _FA4_SM80_MIN_SMEM_BYTES
+
+
+@lru_cache(maxsize=8)
+def _device_sm(device_index: Optional[int]) -> int:
+    return get_device_sm(device_index)
+
+
+def _use_triton_splitk_decode(
+    q: torch.Tensor,
+    k_buffer: torch.Tensor,
+    kv_scales,
+    topk_indices: torch.Tensor,
+) -> bool:
+    if is_hip():
+        return True
+    if not is_sm80_supported():
+        return False
+    if (
+        kv_scales is not None
+        or q.dtype not in (torch.bfloat16, torch.float16)
+        or k_buffer.dim() != 3
+        or q.shape[0] != topk_indices.shape[0]
+    ):
+        return False
+    # Triton has no native float8_e4m3fn support below SM89 (A100/SM86).
+    return k_buffer.dtype != torch.float8_e4m3fn or _device_sm(q.device.index) >= 89
 
 
 def _use_triton_packed_decode(device: torch.device) -> bool:
@@ -2876,7 +2903,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip():
+        if _use_triton_splitk_decode(q, k_buffer, kv_scales, topk_indices):
+            logger.info_once(
+                "QSA sparse decode runs on Triton split-K paged decode over the KV pool"
+            )
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -2909,30 +2939,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata,
                 topk_indices,
             )
-
-        if (
-            is_sm80_supported()
-            and kv_scales is None
-            and q.dtype in (torch.bfloat16, torch.float16)
-            and k_buffer.dim() == 3
-            and k_buffer.stride(-1) == 1
-            and v_buffer.stride(-1) == 1
-            and q.shape[0] == topk_indices.shape[0]
-        ):
-            logger.info_once(
-                "QSA sparse decode runs on Triton split-K paged decode over the KV pool"
-            )
-            output = sparse_gqa_decode_splitk_triton(
-                q.contiguous(),
-                k_buffer,
-                v_buffer,
-                self.req_to_token_pool.req_to_token,
-                row_req_pool_indices,
-                topk_indices,
-                metadata.sequence_lengths,
-                layer.scaling,
-            )
-            return output.reshape(q.shape[0], -1)
 
         logger.info_once("QSA sparse decode runs on the packed K/V fallback")
         batch, topk = topk_indices.shape

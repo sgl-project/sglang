@@ -670,6 +670,9 @@ def _sparse_gqa_decode_combine(
 # Programs one split-K decode launch aims for: enough to spread a few rows'
 # 2K-token selections over every CU without splitting below one key tile.
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
+# Fixed split count under deterministic inference: keeps every row's reduction
+# order batch-invariant without collapsing small-batch decode to one CTA.
+_DETERMINISTIC_DECODE_SPLITS = 16
 
 
 def sparse_gqa_decode_splitk_triton(
@@ -704,7 +707,7 @@ def sparse_gqa_decode_splitk_triton(
     num_tiles = triton.cdiv(topk, block_n)
     if num_splits is None:
         num_splits = (
-            1
+            _DETERMINISTIC_DECODE_SPLITS
             if is_batch_invariant_mode_enabled()
             else triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
         )
