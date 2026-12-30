@@ -1,38 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Windowed SSA2 over the video prefix of a packed MAGI-2 Preview sequence."""
+"""Architecture-specific selected-block attention helpers for SSA2."""
 
 from __future__ import annotations
 
-import math
 from functools import lru_cache
 
 import torch
 
-from sglang.kernels.ops.attention import ssa2_prepare
-from sglang.kernels.ops.attention.ssa2_merge import ssa2_merge
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
     _cached_block_sizes,
     _sm90_sparse_attention,
 )
 
 _SCALE = 128**-0.5
-
-
-def _pack(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """Reuse a packed Ulysses allocation when the three views are interleaved."""
-    n, h, d = q.shape
-    if (
-        q.stride() == k.stride() == v.stride() == (h * 3 * d, 3 * d, 1)
-        and q.data_ptr() % 16 == 0
-        and q.data_ptr() + d * q.element_size()
-        == k.data_ptr()
-        == v.data_ptr() - d * v.element_size()
-        and q.untyped_storage().data_ptr()
-        == k.untyped_storage().data_ptr()
-        == v.untyped_storage().data_ptr()
-    ):
-        return q.as_strided((n, h, 3, d), (h * 3 * d, 3 * d, d, 1))
-    return torch.stack((q, k, v), dim=2)
 
 
 @lru_cache(maxsize=1)
@@ -50,7 +30,7 @@ def _sm120_ops():
     )
 
 
-def _deco_selected(plan, *, fast: bool):
+def _deco_selected(plan, *, backend: str):
     try:
         from deco_lse.api import bsa_attn_sm120_blk64_deco_fwd
     except ModuleNotFoundError as exc:
@@ -62,6 +42,7 @@ def _deco_selected(plan, *, fast: bool):
         ) from exc
 
     # Treat each independent head as a batch item so BSHD is a view of HSD.
+    fast = backend.endswith("_fast")
     indices = plan.indices.unsqueeze(1)
     counts = torch.full(
         indices.shape[:3], indices.shape[-1], dtype=torch.int32, device=indices.device
@@ -72,6 +53,7 @@ def _deco_selected(plan, *, fast: bool):
         plan.v.unsqueeze(2),
         indices,
         counts,
+        backend="cake" if backend.startswith("deco_cake") else "cute_dsl",
         sorted_unique=True,
         pv_mass_skip=fast,
         skip_v_mean_compensation=fast,
@@ -80,10 +62,10 @@ def _deco_selected(plan, *, fast: bool):
 
 
 def _selected(plan, backend: str = "sage"):
-    if backend in ("deco", "deco_fast"):
+    if backend != "sage":
         if torch.cuda.get_device_capability(plan.q.device) != (12, 0):
             raise ValueError("SSA2 DeCo requires SM120")
-        return _deco_selected(plan, fast=backend == "deco_fast")
+        return _deco_selected(plan, backend=backend)
 
     q, k, v = plan.q, plan.k, plan.v
     ids = plan.indices.unsqueeze(0)
@@ -135,83 +117,3 @@ def _selected(plan, backend: str = "sage"):
     else:
         raise ValueError(f"Unsupported SSA2 compute capability {sm}")
     return out[0].transpose(0, 1), lse[0], None
-
-
-def video_attention(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    grid: tuple[int, int, int],
-    valid_tokens: int,
-    sparsity: float,
-    dense,
-    backend: str = "sage",
-) -> torch.Tensor | None:
-    """One Ulysses head shard in token-major order, with optional pad rows.
-
-    Dense context queries attend to all valid keys. Video queries attend to
-    context keys (including the sink) and two disjoint sets of video keys.
-    Return None for a grid outside the sparse contract, before any launches.
-    """
-    from sglang.srt.runtime_context import get_stream
-
-    video_tokens = math.prod(grid)
-    blocks = video_tokens // 64
-    n = blocks * 64
-    keep = blocks - math.floor(sparsity * blocks)
-    if (
-        q.device.type != "cuda"
-        or any(t.device != q.device or t.dtype != torch.bfloat16 for t in (q, k, v))
-        or q.shape[-1] != 128
-        or q.shape != k.shape
-        or q.shape != v.shape
-        or not video_tokens < valid_tokens <= q.shape[0]
-        or min(grid) < 1
-        or not 12 <= keep < blocks
-        or q.shape[1] * blocks * blocks >= 2**31
-        or (
-            n * q.shape[1] * 384 >= 2**31
-            and torch.cuda.get_device_capability(q.device) != (10, 3)
-        )
-        or torch.cuda.get_device_capability(q.device)
-        not in ((9, 0), (10, 0), (10, 3), (12, 0))
-    ):
-        return None
-    with torch.cuda.device(q.device):
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("SSA2 requires eager attention")
-        current = torch.cuda.current_stream(q.device)
-        aux = get_stream(f"ssa2_context_{q.device.index}")
-        aux.wait_stream(current)
-        for tensor in (q, k, v):
-            tensor.record_stream(aux)
-        # Context has a separate softmax denominator, including the sink once.
-        with torch.cuda.stream(aux):
-            ctx_out = dense.forward(
-                q[None, n:valid_tokens], k[None, :valid_tokens], v[None, :valid_tokens]
-            )
-            ctx, ctx_lse = dense.forward(
-                q[None, :n],
-                k[None, n:valid_tokens],
-                v[None, n:valid_tokens],
-                return_softmax_lse=True,
-            )
-        plan = ssa2_prepare(
-            _pack(q[:n], k[:n], v[:n]), keep, frame_tokens=grid[1] * grid[2]
-        )
-        selected, lse, centering = _selected(plan, backend)
-        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
-        current.wait_stream(aux)
-        for tensor in (ctx_out, ctx, ctx_lse):
-            tensor.record_stream(current)
-        ssa2_merge(
-            selected, lse, plan, ctx[0], ctx_lse[0], out[:n], centering=centering
-        )
-        out[n:valid_tokens].copy_(ctx_out[0])
-        # Padding is a separate varlen sequence. It must never act as context.
-        if valid_tokens < q.shape[0]:
-            out[valid_tokens:] = dense.forward(
-                q[None, valid_tokens:], k[None, valid_tokens:], v[None, valid_tokens:]
-            )[0]
-    return out

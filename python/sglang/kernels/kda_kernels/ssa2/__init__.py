@@ -77,17 +77,18 @@ def ssa2_prepare(
     over the entire sequence. Blocks are selected by descending
     score with ties resolved by ascending block ID.
     """
-    if qkv.ndim == 6 and frame_tokens is None and qkv.is_contiguous():
-        frame_tokens = qkv.shape[1] * qkv.shape[2]
-        qkv = qkv.view(-1, *qkv.shape[3:])
     if (
-        qkv.ndim != 4
-        or qkv.shape[-2:] != (3, 128)
-        or not qkv.is_cuda
+        not qkv.is_cuda
         or qkv.dtype != torch.bfloat16
         or not qkv.is_contiguous()
         or qkv.data_ptr() % 16
+        or qkv.shape[-2:] != (3, 128)
     ):
+        raise ValueError("SSA2 requires aligned contiguous CUDA BF16 packed QKV")
+    if qkv.ndim == 6 and frame_tokens is None:
+        frame_tokens = qkv.shape[1] * qkv.shape[2]
+        qkv = qkv.view(-1, *qkv.shape[3:])
+    elif qkv.ndim != 4:
         raise ValueError("SSA2 requires aligned contiguous CUDA BF16 packed QKV")
     tokens, heads = qkv.shape[:2]
     if frame_tokens is None:

@@ -3322,18 +3322,11 @@ class Runner:
             launch_pdl=reorder_gdc,
         )
         use_gdc = cb >= 128
-        scatter_select = BLK >= 512
-        selector1280 = (
-            cb == 1260 and h == 2 and not compact and tcmask and scatter_select
-        )
-        selector1792 = (
-            cb == 1792 and h == 3 and not compact and tcmask and scatter_select
-        )
-        selector1920 = (
-            cb == 1920 and h == 3 and not compact and tcmask and scatter_select
-        )
-        selector896 = cb == 896 and h == 6 and not compact and tcmask and scatter_select
-        selector3k = cb == 2880 and h == 1 and not compact and tcmask and scatter_select
+        selector1280 = cb == 1260 and h == 2 and not compact and tcmask
+        selector1792 = cb == 1792 and h == 3 and not compact and tcmask
+        selector1920 = cb == 1920 and h == 3 and not compact and tcmask
+        selector896 = cb == 896 and h == 6 and not compact and tcmask
+        selector3k = cb == 2880 and h == 1 and not compact and tcmask
         if cb == 546 and h == 6:
             self._lk(
                 _select576,
@@ -3463,7 +3456,7 @@ class Runner:
         else:
             self._lk(
                 _select,
-                (launch_key, 8, compact, tcmask, scatter_select),
+                (launch_key, 8, compact, tcmask),
                 (cb, h),
                 (
                     temp32,

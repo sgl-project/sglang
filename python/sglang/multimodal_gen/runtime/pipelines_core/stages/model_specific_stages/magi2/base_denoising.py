@@ -70,7 +70,8 @@ def _ssa2_partition(
     n = blocks * 64
     keep = blocks - math.floor(sparsity * blocks)
     if (
-        device.type != "cuda"
+        not current_platform.is_cuda()
+        or device.type != "cuda"
         or min(grid) < 1
         or video_tokens > valid
         or n >= valid

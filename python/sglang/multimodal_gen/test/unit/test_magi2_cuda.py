@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-import math
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
-from sglang.multimodal_gen.configs.models.dits.magi2 import Magi2PreviewArchConfig
+from sglang.multimodal_gen.configs.models.dits.magi2 import (
+    Magi2BaseArchConfig,
+    Magi2PreviewArchConfig,
+)
 from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     Magi2BlockGrid,
     Magi2BlockGridAttention,
@@ -233,57 +236,261 @@ class TestMhcMixOutputKernel(unittest.TestCase):
         torch.testing.assert_close(got.cpu().float(), cpu.float(), rtol=0, atol=0.07)
 
 
-@unittest.skipUnless(
-    torch.cuda.is_available()
-    and torch.cuda.get_device_capability() in ((9, 0), (10, 0), (10, 3), (12, 0)),
-    "Requires an SSA2 kernel",
-)
-class TestPreviewSSA2(CustomTestCase):
-    def test_three_partitions_count_the_sink_once(self):
-        """With constant video K/V, the omitted-block approximation is exact."""
-        from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
-        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
-            video_attention,
+def _selected_block_reference(sq, sk, sv, indices):
+    """Exact FP32 selected-block attention and natural-log LSE in sorted order."""
+    heads, n, dim = sq.shape
+    blocks = n // 64
+    keep = indices.shape[-1]
+    scale = dim**-0.5
+    q_blk = sq.view(heads, blocks, 64, dim).float()
+    k_blk = sk.view(heads, blocks, 64, dim).float()
+    v_blk = sv.view(heads, blocks, 64, dim).float()
+    out = torch.empty((heads, blocks, 64, dim), device=sq.device, dtype=torch.float32)
+    lse = torch.empty((heads, blocks, 64), device=sq.device, dtype=torch.float32)
+    head_idx = torch.arange(heads, device=sq.device)[:, None, None]
+    for start in range(0, blocks, 16):
+        stop = min(start + 16, blocks)
+        idx = indices[:, start:stop].long()
+        k_sel = k_blk[head_idx, idx].reshape(heads, stop - start, keep * 64, dim)
+        v_sel = v_blk[head_idx, idx].reshape(heads, stop - start, keep * 64, dim)
+        logits = torch.einsum("hbqd,hbkd->hbqk", q_blk[:, start:stop], k_sel) * scale
+        lse[:, start:stop] = torch.logsumexp(logits, dim=-1)
+        out[:, start:stop] = torch.einsum(
+            "hbqk,hbkd->hbqd", torch.softmax(logits, dim=-1), v_sel
+        )
+    return out.reshape(heads, n, dim), lse.reshape(heads, n)
+
+
+def _merge_three_partitions(sel_out, sel_lse, missed_out, missed_lse, ctx_out, ctx_lse):
+    w = torch.stack((sel_lse, missed_lse, ctx_lse)).softmax(0)
+    return (
+        sel_out * w[0, :, :, None]
+        + missed_out * w[1, :, :, None]
+        + ctx_out * w[2, :, :, None]
+    ).transpose(0, 1)
+
+
+def _grouped_ssa2_reference(q_valid, k_valid, v_valid, sinks, *, n, keep, frame_tokens):
+    """Independent grouped PyTorch reference counting learned sinks once."""
+    from sglang.test.kernels.ssa2_reference import ssa2_reference
+
+    valid, num_heads, head_dim = q_valid.shape
+    num_kv_heads = k_valid.shape[1]
+    group = num_heads // num_kv_heads
+    scale = head_dim**-0.5
+    device = q_valid.device
+    ref_video = torch.empty(
+        (n, num_heads, head_dim), device=device, dtype=torch.float32
+    )
+    ref_video_no_sink = torch.empty_like(ref_video)
+    ref_tail = torch.empty(
+        (valid - n, num_heads, head_dim), device=device, dtype=torch.float32
+    )
+    selected_refs = []
+
+    for g in range(num_kv_heads):
+        heads = slice(g * group, (g + 1) * group)
+        qg, kg, vg, sg = q_valid[:, heads], k_valid[:, g], v_valid[:, g], sinks[heads]
+        qkv_g = torch.stack(
+            (qg[:n], kg[:n, None].expand_as(qg[:n]), vg[:n, None].expand_as(qg[:n])),
+            dim=2,
+        )
+        sq, sk, sv, q_order, _, indices, missed, missed_lse = ssa2_reference(
+            qkv_g, keep, frame_tokens=frame_tokens
+        )
+        sel_out_ref, sel_lse_ref = _selected_block_reference(sq, sk, sv, indices)
+        selected_refs.append((qkv_g, sel_out_ref, sel_lse_ref))
+
+        inv = q_order.argsort(dim=1)
+        pos = inv[..., None].expand(-1, -1, head_dim)
+        sel_out_orig = sel_out_ref.gather(1, pos)
+        sel_lse_orig = sel_lse_ref.gather(1, inv)
+        missed_orig = missed.float().gather(1, pos)
+        missed_lse_orig = missed_lse.gather(1, inv)
+
+        # Dense suffix [n:valid] holds the partial trailing video block + context.
+        ctx_logits = torch.einsum("qhd,kd->hqk", qg[:n].float(), kg[n:].float()) * scale
+        ctx_with_sink = torch.cat(
+            (ctx_logits, sg[:, None, None].expand(group, n, 1)), dim=-1
+        )
+        ctx_lse = torch.logsumexp(ctx_with_sink, dim=-1)
+        ctx_out = torch.einsum(
+            "hqk,kd->hqd",
+            torch.softmax(ctx_with_sink, dim=-1)[..., :-1],
+            vg[n:].float(),
+        )
+        ref_video[:, heads] = _merge_three_partitions(
+            sel_out_orig, sel_lse_orig, missed_orig, missed_lse_orig, ctx_out, ctx_lse
+        )
+        ref_video_no_sink[:, heads] = _merge_three_partitions(
+            sel_out_orig,
+            sel_lse_orig,
+            missed_orig,
+            missed_lse_orig,
+            torch.einsum(
+                "hqk,kd->hqd", torch.softmax(ctx_logits, dim=-1), vg[n:].float()
+            ),
+            torch.logsumexp(ctx_logits, dim=-1),
         )
 
-        video, context, pad = 4096, 128, 4
-        valid = video + context
-        x = torch.full(
-            (valid + pad, 3, 3, 128), 0.25, dtype=torch.bfloat16, device="cuda"
+        tail_logits = torch.einsum("qhd,kd->hqk", qg[n:].float(), kg.float()) * scale
+        tail_with_sink = torch.cat(
+            (tail_logits, sg[:, None, None].expand(group, valid - n, 1)), dim=-1
         )
-        q, k, v = x.unbind(2)
-        v[:video].fill_(1.0)
-        v[video:valid].fill_(2.0)
+        ref_tail[:, heads] = torch.einsum(
+            "hqk,kd->hqd",
+            torch.softmax(tail_with_sink, dim=-1)[..., :-1],
+            vg.float(),
+        ).transpose(0, 1)
+
+    return ref_video, ref_video_no_sink, ref_tail, selected_refs
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.cuda is not None
+    and torch.cuda.get_device_capability() in ((9, 0), (10, 0), (10, 3), (12, 0)),
+    "Requires an SSA2 CUDA kernel",
+)
+class TestMagi2BaseSSA2(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        previous = torch.backends.cuda.matmul.allow_tf32
+        self.addCleanup(setattr, torch.backends.cuda.matmul, "allow_tf32", previous)
+        torch.backends.cuda.matmul.allow_tf32 = False
+
+    @torch.inference_mode()
+    def test_grouped_nonuniform_partial_block_sink_and_padding(self):
+        """GQA SSA2 matches an independent grouped reference counting sinks once."""
+        from sglang.kernels.ops.attention import ssa2_prepare
+        from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
+            _selected,
+        )
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            set_forward_context,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.magi2_base import _Attention
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_denoising import (
+            _ssa2_partition,
+        )
+
+        device = torch.device("cuda")
+        gen = torch.Generator(device=device).manual_seed(7)
+        group, num_kv_heads, head_dim = 8, 2, 128
+        num_heads = group * num_kv_heads
+        # 11 * 15 * 25 = 4125 video tokens = 64 full blocks (4096) + 29 trailing
+        # partial video tokens; frame stride 375 is intentionally unaligned to 16.
+        grid = [11, 15, 25]
+        video_tokens = 11 * 15 * 25
+        valid = video_tokens + 83
+        total = valid + 13
+        partition = _ssa2_partition(grid, valid=valid, sparsity=0.75, device=device)
+        self.assertEqual(partition, (4096, 16, 375))
+        n, keep, frame_tokens = partition
+
+        q = (
+            torch.randn(
+                (total, num_heads, head_dim),
+                device=device,
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            * 0.6
+        )
+        k = (
+            torch.randn(
+                (total, num_kv_heads, head_dim),
+                device=device,
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            * 0.6
+        )
+        v = (
+            torch.randn(
+                (total, num_kv_heads, head_dim),
+                device=device,
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            * 0.5
+        )
+        # Separate the two KV groups and the partial-video/context suffix so
+        # group mix-ups, missing sinks, or suffix leaks show up immediately.
+        k[:, 0] += 0.15
+        k[:, 1] -= 0.15
+        v[:video_tokens, 0] += 0.75
+        v[:video_tokens, 1] -= 1.25
+        v[video_tokens:valid, 0] -= 0.9
+        v[video_tokens:valid, 1] += 1.4
+        # Garbage in padded rows must never leak into valid rows.
+        q[valid:].fill_(32.0)
+        k[valid:].fill_(32.0)
         v[valid:].fill_(64.0)
-        sinks = torch.tensor([6.0, 8.0, 10.0], device="cuda", dtype=q.dtype)
-        dense = flash_attn.FlashAttentionImpl(
-            num_heads=3,
-            num_kv_heads=3,
-            head_size=128,
+        sinks = torch.linspace(4.0, 9.0, num_heads, device=device, dtype=torch.float32)
+
+        ref_video, ref_video_no_sink, ref_tail, selected_refs = _grouped_ssa2_reference(
+            q[:valid],
+            k[:valid],
+            v[:valid],
+            sinks,
+            n=n,
+            keep=keep,
+            frame_tokens=frame_tokens,
+        )
+        # Ensure the sink contribution is large enough that omitting it fails.
+        self.assertGreater((ref_video - ref_video_no_sink).abs().max().item(), 0.25)
+
+        scale = head_dim**-0.5
+        for qkv_g, sel_out_ref, sel_lse_ref in selected_refs:
+            plan = ssa2_prepare(qkv_g, keep, frame_tokens=frame_tokens)
+            sel_out, sel_lse, centering = _selected(plan)
+            if centering is not None:
+                qi, qs, k_mean = centering
+                bias = (
+                    (qi[0].float() * k_mean[0, :, None].float()).sum(-1)
+                    * qs[0].repeat_interleave(32, 1)
+                    * scale
+                )
+                sel_lse = sel_lse + bias
+            torch.testing.assert_close(
+                sel_out.float(), sel_out_ref, atol=0.06, rtol=0.05
+            )
+            torch.testing.assert_close(sel_lse, sel_lse_ref, atol=0.08, rtol=0.02)
+
+        cfg = Magi2BaseArchConfig(
+            hidden_size=256,
+            num_attention_heads=num_heads,
+            num_query_groups=num_kv_heads,
+            head_dim=head_dim,
+        )
+        attn = _Attention(cfg, modalities=3, size=1, rank=0).to(device)
+        attn.impl = flash_attn.FlashAttentionImpl(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_size=head_dim,
             causal=False,
-            softmax_scale=128**-0.5,
-            sinks=sinks,
-            window_size=(-1, -1),
+            softmax_scale=scale,
         )
         version = 3 if torch.cuda.get_device_capability() == (9, 0) else 4
-        with mock.patch.object(flash_attn, "fa_ver", version):
-            actual = video_attention(
-                q,
-                k,
-                v,
-                grid=(8, 16, 32),
-                valid_tokens=valid,
-                sparsity=0.75,
-                dense=dense,
-            )
-        self.assertIsNotNone(actual)
-        logit = math.sqrt(128) * 0.25**2
-        expected = (video + 2 * context) / (valid + torch.exp(sinks.float() - logit))
+        batch = SimpleNamespace(extra={"_magi2_ssa2": (partition, "sage")})
+        with (
+            mock.patch.object(flash_attn, "fa_ver", version),
+            set_forward_context(0, None, forward_batch=batch, quality="high"),
+        ):
+            actual = attn._attend_group(q[None], k[None], v[None], valid, sinks)
+
+        self.assertEqual(actual.shape, (1, total, num_heads, head_dim))
+        self.assertEqual(actual.dtype, torch.bfloat16)
         torch.testing.assert_close(
-            actual[:valid].float(),
-            expected[None, :, None].expand_as(actual[:valid]),
-            atol=0.012,
-            rtol=0.01,
+            actual[0, :n].float(), ref_video, atol=0.06, rtol=0.05
+        )
+        torch.testing.assert_close(
+            actual[0, n:valid].float(), ref_tail, atol=0.015, rtol=0.015
+        )
+        self.assertTrue(
+            torch.equal(actual[0, valid:], torch.zeros_like(actual[0, valid:]))
         )
 
 

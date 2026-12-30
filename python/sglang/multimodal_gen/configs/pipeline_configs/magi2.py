@@ -27,28 +27,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-def _ssa2_enabled(config) -> bool:
-    enabled = config.get("ssa2", False)
-    if not isinstance(enabled, bool):
-        raise ValueError("MAGI-2 ssa2 must be a boolean")
-    backend = config.get("ssa2_backend", "sage")
-    if backend not in ("sage", "deco", "deco_fast"):
-        raise ValueError("ssa2_backend must be sage, deco or deco_fast")
-    if not enabled and backend != "sage":
-        raise ValueError("DeCo requires ssa2=true")
-    return enabled
-
-
-def preview_ssa2_sparsity(config) -> float | None:
-    """Resolve the opt-in video partition without changing the dense backend."""
-    if not config or not _ssa2_enabled(config):
-        return None
-    value = config.get("sparsity", 0.75)
-    if type(value) not in (float, int) or not 0 < value < 1:
-        raise ValueError("MAGI-2 SSA2 sparsity must be in (0, 1)")
-    return float(value)
-
-
 @dataclass
 class Magi2PipelineConfig(PipelineConfig):
     """MAGI-2-preview: joint audio-video generation from one MoE checkpoint.
@@ -215,7 +193,6 @@ class Magi2PipelineConfig(PipelineConfig):
                 "--enable-cfg-parallel would double-apply the guidance"
             )
 
-        preview_ssa2_sparsity(getattr(server_args, "attention_backend_config", None))
         if server_args.attention_backend not in (None, "fa"):
             raise ValueError(
                 "MAGI-2's preview DiT needs FlashAttention for its per-head sink "
@@ -353,7 +330,16 @@ class Magi2BasePipelineConfig(PipelineConfig):
             Magi2PipelineConfig._stream_text_encoder_by_default(server_args)
         cfg = server_args.attention_backend_config or {}
         self.ssa2_config = None
-        if _ssa2_enabled(cfg):
+        if not isinstance(cfg.get("ssa2", False), bool):
+            raise ValueError("MAGI-2 ssa2 must be a boolean")
+        backend = cfg.get("ssa2_backend", "sage")
+        if backend not in ("sage", "deco", "deco_fast", "deco_cake", "deco_cake_fast"):
+            raise ValueError(
+                "ssa2_backend must be sage, deco, deco_fast, deco_cake or deco_cake_fast"
+            )
+        if backend != "sage" and not cfg.get("ssa2"):
+            raise ValueError("DeCo requires ssa2=true")
+        if cfg.get("ssa2"):
             if (
                 not current_platform.is_cuda()
                 or server_args.attention_backend not in (None, "fa")

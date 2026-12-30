@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import torch
 
-from sglang.multimodal_gen.configs.pipeline_configs.magi2 import preview_ssa2_sparsity
 from sglang.multimodal_gen.configs.sample.magi2 import MAGI2_REFINER_FPS
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
@@ -259,16 +258,11 @@ class Magi2DenoisingStage(DenoisingStage):
         timestep: torch.Tensor,
         ref_patches: torch.Tensor | None = None,
         ref_special: torch.Tensor | None = None,
-        ssa2_sparsity: float | None = None,
-        ssa2_backend: str = "sage",
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         extra = {}
         # Only the preview accepts ref images; the refiner's allowlist raises on them.
         if ref_patches is not None:
             extra = {"ref_patches": ref_patches, "ref_special": ref_special}
-        if ssa2_sparsity is not None:
-            extra["ssa2_sparsity"] = ssa2_sparsity
-            extra["ssa2_backend"] = ssa2_backend
         return self.transformer(
             video_latents=video,
             audio_latents=audio,
@@ -319,17 +313,7 @@ class Magi2DenoisingStage(DenoisingStage):
             batch.extra["magi2_ref_special"] if ref_patches is not None else None
         )
 
-        sparsity = None
-        backend = "sage"
-        if not self.refiner_only and batch.sampling_params.quality == "high":
-            config = getattr(server_args, "attention_backend_config", None)
-            sparsity = preview_ssa2_sparsity(config)
-            if sparsity is not None:
-                backend = config.get("ssa2_backend", "sage")
-
         for step, timestep in enumerate(batch.timesteps):
-            # Use the same ten dense steps for both guidance branches.
-            active_sparsity = sparsity if step >= 10 else None
             # Per token, not a scalar: text and ref-image rows must read zero.
             step_t = timestep.to(device)
             t = packed_sequence.build_timesteps(
@@ -345,8 +329,6 @@ class Magi2DenoisingStage(DenoisingStage):
                 timestep=t,
                 ref_patches=ref_patches,
                 ref_special=ref_special,
-                ssa2_sparsity=active_sparsity,
-                ssa2_backend=backend,
             )
 
             if negative is not None:
@@ -361,8 +343,6 @@ class Magi2DenoisingStage(DenoisingStage):
                     ),
                     ref_patches=ref_patches,
                     ref_special=ref_special,
-                    ssa2_sparsity=active_sparsity,
-                    ssa2_backend=backend,
                 )
                 cond_video = apply_guidance(
                     latent=video,

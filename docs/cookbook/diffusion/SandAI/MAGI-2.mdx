@@ -316,7 +316,7 @@ the contribution of the rest. It extends
 [Subblock Sparse Attention](https://github.com/sgl-project/sglang/pull/34148).
 
 **Start with 80% sparsity for speed.** In the
-[ten-prompt MAGI-2 benchmark](https://github.com/sgl-project/sglang/pull/62700#end-to-end-video-generation-against-dense),
+[ten-prompt MAGI-2 benchmark](https://github.com/sgl-project/sglang/pull/61263),
 SSA2 delivered **1.45× to 2.24× end-to-end speedup** over dense
 FlashAttention across four eight-GPU nodes (SM90, SM100, SM103 and SM120).
 On each node, SSA2 at 80% was faster than Sol at `tau=1.0` and produced
@@ -344,18 +344,24 @@ and Cache-DiT off. Both sparse methods used the same two dense steps.
 Reference inputs, first-frame conditioning, rollout, `exact` and `lossless`
 use dense attention.
 
-#### Optional DeCo backend on SM120
+#### Compare DeCo with Sage on SM120
 
-SSA2 uses Sage for selected blocks by default. To try DeCo, install the
-[experimental DeCo build with FP32 log-sum-exp output](https://github.com/sgl-project/sglang/pull/62691)
-and use `--attention-backend-config '{"ssa2":true,"ssa2_backend":"deco"}'`.
-The build must support an odd number of 64-token blocks for MAGI-2 Base.
-The default clip has 3,543 complete blocks.
+SSA2 uses Sage by default. To try DeCo, follow the
+[version-pinned setup for the optional DeCo extension](https://github.com/sgl-project/sglang/pull/62691#install-the-experimental-extension).
+The extension returns the FP32 log-sum-exp needed to merge selected blocks
+with the dense context and the estimate for omitted blocks. It also supports
+the 3,543 complete video blocks in a 10-second clip.
 
-DeCo quantizes Q and K to NVFP4 and uses FP8 for the probability–value
-product. The optional `deco_fast` mode skips some of these products and
-disables V mean compensation, which can reduce fidelity. Both modes keep
-SSA2's compensation for omitted blocks and the same dense steps.
+Use the same generation command and replace `--attention-backend-config`
+with `'{"ssa2":true,"ssa2_backend":"deco"}'` for CuTe DSL or
+`'{"ssa2":true,"ssa2_backend":"deco_cake"}'` for CAKE. Both use NVFP4 Q/K
+and FP8 PV. CAKE supports up to 908 selected blocks per query block.
+The default 80% setting selects 709.
+
+The experimental `deco_fast` and `deco_cake_fast` modes skip low-mass PV
+products and disable V mean compensation. This can reduce fidelity.
+All four options keep SSA2's block selection, omitted-block compensation
+and initial dense steps unchanged.
 
 <a id="try-sol-on-four-nvidia-gpus" />
 

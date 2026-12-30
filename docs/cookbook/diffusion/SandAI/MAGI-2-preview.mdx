@@ -414,64 +414,6 @@ To skip loading the refiner weights altogether rather than skipping the pass,
 turn the refiner off in the pipeline configuration. There is no CLI flag for it;
 see the configuration notes below.
 
-### Optional SSA2 video attention
-
-SSA2 sparsifies the video-to-video part of Preview attention. Enable it with
-`--quality high` and `--attention-backend-config '{"ssa2":true}'`. The default
-sparsity is **75%**. Leave the attention backend on FlashAttention for dense
-steps, audio, text, reference images and the refiner. Requests at `exact` or
-`lossless` keep dense attention.
-
-On SM120, Preview also supports the
-[optional DeCo backend](/cookbook/diffusion/SandAI/MAGI-2#optional-deco-backend-on-sm120)
-for selected video blocks. The backend choice leaves Preview's sparsity
-and dense steps unchanged.
-
-The following command uses the `06_basketball_drive` prompt from the
-[ten-prompt SSA2 evaluation](https://github.com/sgl-project/sglang/pull/61263).
-For each prompt, reset the seed to **42** for the dense reference and again
-for every sparse method. On eight GPUs, set `ep_size` to 4 and disable the
-refiner in the pipeline configuration.
-
-```bash
-printf '%s\n' '{"ep_size": 4, "enable_refiner": false}' > ssa2-preview.json
-sglang generate \
-  --model-path sand-ai/MAGI-2-preview \
-  --num-gpus 8 --ulysses-degree 8 \
-  --pipeline-config-path ssa2-preview.json \
-  --width 896 --height 512 --num-inference-steps 100 \
-  --quality high --attention-backend fa \
-  --attention-backend-config '{"ssa2":true,"sparsity":0.75}' \
-  --prompt "A sideline camera pans quickly across an indoor basketball court as one player dribbles past a defender and makes a layup. Bright overhead lights reflect on the polished floor. Hear the individual bounces, quick sneaker squeaks, and the swish of the net as the ball goes through. The empty gym adds a short echo. No commentary or music." \
-  --seed 42 --save-output
-```
-
-The eight-GPU SM120 video evaluation used Python 3.12.16, PyTorch 2.14.1+cu130,
-CUDA 13.0, Triton 3.8.0 and stock FlashInfer 0.7.8. Its CuTe DSL backend
-returns the FP32 log-sum-exp values needed to merge the attention outputs.
-
-Both guidance branches use dense attention for the first ten denoising steps.
-On subsequent steps SSA2 fits a shared pair of Ritz projections for each local
-head, then sorts individual queries and keys independently within consecutive
-windows of 512 video tokens. Values follow the key order. The window limits
-reordering only. Each query block can select key blocks across the whole video.
-Each query block of 64 scores key blocks of 64 using four groups of 16 on each
-side. Blocks are selected by score alone, with ties resolved by lower block index.
-At 57,344 video tokens and 75% sparsity, each query block selects 224 of 896
-key blocks for token-level attention.
-
-For each query, SSA2 approximates the mass and value of the remaining blocks
-using their key and value means. Residual second moments come from one group
-of 16 original tokens per 16 groups. The final kernel combines the selected
-blocks, the approximation and the dense context using their log-sum-exp
-weights, counts the attention sink once and restores the original query order.
-
-The eager BF16 path uses 128-dimensional heads. SM100 and SM103 use FlashInfer
-Sage FP8, SM120 uses INT8 queries and keys with FP8 values, and SM90 uses
-BF16 block-sparse FlashAttention. Video grids need whole groups of 16 tokens
-per frame and whole blocks of 64 per video. Unsupported grids, including
-budgets below 12 blocks or with no omitted blocks, use dense attention.
-
 ## 6. Offload
 
 The preview DiT's expert weights are the memory driver. There are 256 experts
