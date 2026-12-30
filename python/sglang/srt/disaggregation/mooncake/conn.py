@@ -47,6 +47,7 @@ from sglang.srt.disaggregation.common.legacy import (
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     ChunkReady,
     Inbound,
     KvStatus,
@@ -109,7 +110,6 @@ from sglang.srt.disaggregation.mooncake.utils import (
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
-    AuxData,
     DecodeInbound,
     PrefillInbound,
 )

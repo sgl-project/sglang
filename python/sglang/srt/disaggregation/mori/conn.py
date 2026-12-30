@@ -33,6 +33,7 @@ from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     AckTarget,
+    AuxData,
     Inbound,
     KvStatus,
     WireAuxData,
@@ -66,7 +67,6 @@ from sglang.srt.disaggregation.mori.transport import (
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
 from sglang.srt.disaggregation.mori.wire import v1 as mori_v1
 from sglang.srt.disaggregation.mori.wire.legacy import (
-    AuxData,
     DecodeInbound,
     PrefillInbound,
 )
