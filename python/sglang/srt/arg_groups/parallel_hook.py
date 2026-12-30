@@ -31,7 +31,12 @@ from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeA2ABackend
-from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    should_capture_decode_graphs_on_role_switch,
+    with_phase,
+)
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
@@ -582,7 +587,9 @@ def _graph_may_capture_collectives(server_args: Any) -> bool:
     config = view.cuda_graph_config
     if config is None:
         return True
-    return any(config[phase].backend != Backend.DISABLED for phase in Phase.ALL)
+    return any(
+        config[phase].backend != Backend.DISABLED for phase in Phase.ALL
+    ) or should_capture_decode_graphs_on_role_switch(view, config)
 
 
 def _disable_nccl_graph_buffer_registration(reason: str) -> None:

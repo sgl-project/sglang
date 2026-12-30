@@ -236,7 +236,11 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
     return largest_bs * (cfg.speculative_num_draft_tokens or 1)
 
 
-def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
+def mega_moe_decode_input_rows_per_rank(
+    cfg, model_arch: str, decode_tokens: int
+) -> int:
+    if model_arch != ERNIE5_5_MOE_ARCH:
+        return decode_tokens
     rows = _ernie_moe_rows_per_rank(
         cfg, decode_tokens, sharded=_gathered_buffer_required_of(cfg)
     )
@@ -253,6 +257,19 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     return rows
 
 
+def mega_moe_decode_row_multiplier(cfg) -> tuple[int, int]:
+    """Per-rank dispatch rows per decode token for PD role switching."""
+    if not cfg.enable_pd_role_switch or cfg.moe_a2a_backend != "megamoe":
+        return 1, 1
+    attn_tp_size = attn_tp_size_of(cfg)
+    if attn_tp_size == 1:
+        return 1, 1
+    # Use a full attention-TP group so sharding divides evenly before rounding.
+    arch = model_config_of(cfg).hf_config.architectures[0]
+    rows = mega_moe_decode_input_rows_per_rank(cfg, arch, attn_tp_size)
+    return rows, attn_tp_size
+
+
 def validate_mega_moe_token_budget(
     server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False
 ) -> None:
@@ -265,13 +282,16 @@ def validate_mega_moe_token_budget(
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
-    if cfg.disaggregation_mode != "prefill":
+    if cfg.disaggregation_mode != "prefill" or cfg.enable_pd_role_switch:
         request_cap = cfg.max_running_requests
-        if (sm90_mxfp4 or model_label == ERNIE5_5_MOE_ARCH) and request_cap is None:
+        if request_cap is None and (
+            cfg.enable_pd_role_switch or sm90_mxfp4 or model_label == ERNIE5_5_MOE_ARCH
+        ):
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if request_cap is not None and (
-            sm90_mxfp4
+            cfg.enable_pd_role_switch
+            or sm90_mxfp4
             or model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
         ):
             # Repacked experts need the eager batch to fit even past the last graph.
@@ -282,8 +302,9 @@ def validate_mega_moe_token_budget(
                 else 1
             )
             decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
-        if model_label == ERNIE5_5_MOE_ARCH:
-            decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
+        decode_tokens = mega_moe_decode_input_rows_per_rank(
+            cfg, model_label, decode_tokens
+        )
         if max_tokens_per_rank < decode_tokens:
             cap_note = ""
             if request_cap is not None:
@@ -300,7 +321,7 @@ def validate_mega_moe_token_budget(
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
-    if cfg.disaggregation_mode == "decode":
+    if cfg.disaggregation_mode == "decode" and not cfg.enable_pd_role_switch:
         # decode node will skip the check because decode bs is not relevant with --chunk-prefill-size
         return
 

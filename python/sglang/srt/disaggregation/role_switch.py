@@ -8,20 +8,32 @@ Kept out of scheduler.py to avoid growing it further.
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
+
+import torch
 
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
     ListKind,
     assert_empty,
 )
-from sglang.srt.runtime_context import get_context, get_device, get_disagg
+from sglang.srt.runtime_context import (
+    get_context,
+    get_device,
+    get_disagg,
+    get_exec,
+    get_parallel,
+)
 from sglang.srt.utils import get_available_gpu_memory
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.managers.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
@@ -52,6 +64,13 @@ def handle_pd_role_switch(
     idle; rebuild failure is fatal to the instance (no in-place rollback)."""
     old_role = scheduler.disaggregation_mode.value
     new_role = (recv_req.new_role or "").lower()
+    parallel = get_parallel()
+    a2a_backend = get_exec().moe.moe_a2a_backend
+    ep_group = None
+    if a2a_backend == "deepep" and parallel.moe_ep_size > 1:
+        ep_group = parallel.tp_group
+    elif a2a_backend == "megamoe":
+        ep_group = parallel.moe_ep_group
 
     def _fail(msg: str, safe_to_restore: bool = False) -> PdRoleSwitchReqOutput:
         logger.warning(
@@ -65,7 +84,9 @@ def handle_pd_role_switch(
             safe_to_restore=safe_to_restore,
         )
 
-    rejection = _reject_reason(scheduler, new_role)
+    rejection, capture_bs = _check_before_role_switch(
+        scheduler, recv_req, new_role, ep_group
+    )
     if rejection is not None:
         return _fail(*rejection)
     if new_role == old_role:
@@ -75,54 +96,6 @@ def handle_pd_role_switch(
             old_role=old_role,
             new_role=new_role,
         )
-    if not scheduler.is_fully_idle():
-        return _fail(
-            "instance is not idle; drain all requests before switching",
-            safe_to_restore=True,
-        )
-    # is_fully_idle skips them so a weight update can flush during a retract
-    # pause, but the teardown would drop them unanswered.
-    if scheduler.request_lists().get(ListKind.PD_HELD):
-        return _fail(
-            "a retract pause holds requests; resume generation and drain them "
-            "before switching",
-            safe_to_restore=True,
-        )
-
-    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
-    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
-    # bypassed while the capture still runs.
-    will_capture_graphs = (
-        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
-    )
-    if will_capture_graphs and required_graph_gb is None:
-        return _fail(
-            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
-            safe_to_restore=True,
-        )
-    if will_capture_graphs and required_graph_gb is not None:
-        if required_graph_gb < 0:
-            return _fail(
-                "decode_cuda_graph_memory_gb must be non-negative",
-                safe_to_restore=True,
-            )
-        try:
-            available_graph_gb = get_available_gpu_memory(
-                scheduler.device, get_device().gpu_id
-            )
-        except Exception as e:
-            return _fail(
-                f"failed to check decode CUDA graph headroom: {e}",
-                safe_to_restore=True,
-            )
-        if available_graph_gb < required_graph_gb:
-            return _fail(
-                "insufficient decode CUDA graph headroom: "
-                f"required={required_graph_gb:.3f} GB, "
-                f"available={available_graph_gb:.3f} GB",
-                safe_to_restore=True,
-            )
-
     if recv_req.prepare_only:
         # The tokenizer checks every DP worker before allowing any teardown.
         return PdRoleSwitchReqOutput(
@@ -135,38 +108,40 @@ def handle_pd_role_switch(
 
     scheduler._pd_role_switch_in_progress = True
     try:
-        # Teardown + role flip + rebuild are one logical atomic step. If any of
-        # them raises, the instance is left half-torn-down (old role released,
-        # new role not up) and isn't safe to serve, so mark it unhealthy. There
-        # is no in-place rollback.
-        try:
-            teardown_disaggregation(scheduler)
-            scheduler.gc_controller.on_cache_reset()
-            get_context().override("role_switch.flip", disaggregation_mode=new_role)
-            scheduler.init_disaggregation()
-        except Exception as e:
-            scheduler._pd_role_switch_unhealthy = True
-            logger.critical(
-                "PD role switch (%s -> %s) failed during teardown/rebuild; "
-                "instance unhealthy: %s",
-                old_role,
-                new_role,
-                e,
-            )
-            return _fail(
-                f"role switch failed; instance unhealthy, restart required: {e}"
-            )
+        if ep_group is not None:
+            # Scheduler-idle is a CPU condition. Complete all expert communication
+            # work on every CUDA stream before releasing transfer resources.
+            torch.cuda.synchronize()
+            ep_group.barrier()
 
-        if new_role == "decode":
-            # Best-effort deferred capture; a failure only degrades to eager.
+        teardown_disaggregation(scheduler)
+        scheduler.gc_controller.on_cache_reset()
+        # Decode admission and checkpointing must agree on the live tree.
+        if not scheduler.disable_radix_cache and not _supports_decode_radix(scheduler):
+            scheduler.tree_cache.disable = new_role == "decode"
+        sharing = scheduler.tree_cache.supports_prefix_sharing()
+        decode_radix = new_role == "decode" and sharing
+        scheduler.enable_decode_hicache = (
+            decode_radix and scheduler.enable_hierarchical_cache
+        )
+        get_context().override(
+            "role_switch.flip",
+            disaggregation_mode=new_role,
+            disaggregation_decode_enable_radix_cache=decode_radix,
+            disable_radix_cache=not sharing,
+        )
+        scheduler.init_disaggregation()
+
+        if capture_bs is not None:
+            worker = scheduler.tp_worker
             try:
-                scheduler.tp_worker.ensure_decode_cuda_graphs(
-                    recv_req.decode_cuda_graph_bs
-                )
-            except Exception:
-                logger.exception("Decode CUDA graph capture on role switch failed")
+                worker.ensure_decode_cuda_graphs(capture_bs)
             finally:
                 scheduler.emit_graph_memory_usage()
+            if ep_group is not None and not worker.get_decode_cuda_graph_bs():
+                raise RuntimeError("Decode CUDA graph capture produced no graphs")
+        if ep_group is not None:
+            ep_group.barrier()
 
         # Break out of the old-role event loop so the supervisor re-dispatches.
         scheduler._event_loop_should_restart = True
@@ -175,10 +150,140 @@ def handle_pd_role_switch(
             success=True, message="ok", old_role=old_role, new_role=new_role
         )
     except Exception as e:
+        if ep_group is not None:
+            # A peer may be blocked inside rebuild or graph capture. Let the
+            # scheduler's fatal handler stop the instance rather than voting here.
+            raise
+        scheduler._pd_role_switch_unhealthy = True
         logger.exception("PD role switch failed")
-        return _fail(f"role switch raised: {e}")
+        return _fail(f"role switch failed; instance unhealthy, restart required: {e}")
     finally:
         scheduler._pd_role_switch_in_progress = False
+
+
+def _supports_decode_radix(scheduler: Scheduler) -> bool:
+    if scheduler.is_hybrid_swa:
+        from sglang.srt.mem_cache.tree_cache_builder import validate_decode_radix_cache
+
+        try:
+            validate_decode_radix_cache(
+                model_config=scheduler.model_config,
+                token_to_kv_pool=scheduler.tp_worker.model_runner.token_to_kv_pool,
+                is_hybrid_swa=scheduler.is_hybrid_swa,
+                enable_hierarchical_cache=scheduler.enable_hierarchical_cache,
+            )
+        except ValueError:
+            return False
+    return not scheduler.enable_hisparse
+
+
+def _check_before_role_switch(
+    scheduler: Scheduler,
+    req: PdRoleSwitchReqInput,
+    new_role: str,
+    ep_group: GroupCoordinator | None,
+) -> tuple[tuple[str, bool] | None, tuple[int, ...] | None]:
+    """Check this rank, then combine the results across the expert ranks."""
+    try:
+        rejection, capture_bs = _check_rank_can_switch(scheduler, req, new_role)
+    except Exception as e:
+        logger.exception("PD role switch check failed")
+        rejection, capture_bs = (f"role switch check failed: {e}", True), None
+
+    if ep_group is not None:
+        # Even a rank that fails its check must join the gather.
+        rank_state = (scheduler.disaggregation_mode.value, capture_bs)
+        rejection = _merge_ep_rank_results(ep_group, rejection, rank_state)
+    return rejection, capture_bs if rejection is None else None
+
+
+def _merge_ep_rank_results(
+    ep_group: GroupCoordinator,
+    rejection: tuple[str, bool] | None,
+    rank_state: tuple[str, tuple[int, ...] | None],
+) -> tuple[str, bool] | None:
+    """Reject if any rank failed or if current roles or capture sizes differ."""
+    records = ep_group.all_gather_object((rejection, rank_state))
+    same_role = all(role == rank_state[0] for _, (role, _) in records)
+    failures = [
+        (rank, error) for rank, (error, _) in enumerate(records) if error is not None
+    ]
+    if failures:
+        return (
+            "; ".join(f"EP rank {rank}: {error[0]}" for rank, error in failures),
+            same_role and all(error[1] for _, error in failures),
+        )
+    if any(peer_state != rank_state for _, peer_state in records):
+        return "inconsistent role-switch or CUDA graph state across EP ranks", same_role
+    return None
+
+
+def _check_rank_can_switch(
+    scheduler: Scheduler,
+    req: PdRoleSwitchReqInput,
+    new_role: str,
+) -> tuple[tuple[str, bool] | None, tuple[int, ...] | None]:
+    """Check whether this rank can switch and return any capture buckets it needs."""
+    rejection = _reject_reason(scheduler, new_role)
+    if rejection is not None or new_role == scheduler.disaggregation_mode.value:
+        return rejection, None
+    if not scheduler.is_fully_idle():
+        return ("instance is not idle; drain all requests before switching", True), None
+    # is_fully_idle skips requests parked by a retract pause.
+    if scheduler.request_lists().get(ListKind.PD_HELD):
+        return (
+            "a retract pause holds requests; resume generation and drain them before switching",
+            True,
+        ), None
+    if new_role != "decode":
+        return None, None
+
+    if get_exec().moe.moe_a2a_backend == "deepep":
+        # The runtime admission cap can be lifted after the switch.
+        eager_rows = scheduler.max_running_requests
+        if scheduler.require_mlp_sync:
+            eager_rows = ceil_align(eager_rows, get_parallel().attn_tp_size)
+        capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        if eager_rows > capacity:
+            return (
+                "DeepEP eager decode dispatch exceeds per-rank capacity: "
+                f"required={eager_rows}, capacity={capacity}. Lower "
+                "--max-running-requests or raise "
+                "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.",
+                True,
+            ), None
+
+    worker = scheduler.tp_worker
+    if not worker.needs_decode_cuda_graph_capture():
+        return None, None
+    capture_bs = tuple(req.decode_cuda_graph_bs or ())
+    if any(bs <= 0 for bs in capture_bs):
+        return ("decode_cuda_graph_bs must contain positive batch sizes", True), None
+    required = req.decode_cuda_graph_memory_gb
+    if required is None:
+        return (
+            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
+            True,
+        ), None
+    if not math.isfinite(required) or required < 0:
+        return (
+            "decode_cuda_graph_memory_gb must be finite and non-negative",
+            True,
+        ), None
+    capture_bs = tuple(worker.compute_decode_cuda_graph_capture_bs(capture_bs))
+    if not capture_bs:
+        return (
+            "no aligned decode CUDA graph batch size fits the dispatch capacity",
+            True,
+        ), None
+    available = get_available_gpu_memory(scheduler.device, get_device().gpu_id)
+    if available < required:
+        return (
+            "insufficient decode CUDA graph headroom: "
+            f"required={required:.3f} GB, available={available:.3f} GB",
+            True,
+        ), None
+    return None, capture_bs
 
 
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:

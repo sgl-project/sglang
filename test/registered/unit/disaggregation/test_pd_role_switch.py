@@ -1,12 +1,19 @@
 import concurrent.futures
+import tempfile
 import unittest
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import torch.distributed as dist
+
 from sglang.srt import runtime_context as rc  # noqa: E402
+from sglang.srt.arg_groups.pd_disaggregation_hook import validate_pd_role_switch_config
 from sglang.srt.disaggregation import role_switch  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+from sglang.srt.distributed.parallel_state import init_world_group
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     PdRoleSwitchReqInput,
@@ -19,8 +26,9 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 )
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=21, suite="base-a-test-cpu")
 
 
 def _switch_role(scheduler, role, **options):
@@ -43,27 +51,321 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def tearDown(self):
         rc.reset_context()
 
-    def _scheduler(self, mode, *, enable=True, idle=True):
+    def _scheduler(self, mode, *, idle=True, server_args=None):
         s = Scheduler.__new__(Scheduler)
-        sa = ServerArgs(
+        sa = server_args or ServerArgs(
             model_path="dummy",
             disaggregation_mode=mode.value,
-            enable_pd_role_switch=enable,
+            enable_pd_role_switch=True,
         )
         rc.get_context().set_server_args(sa)
         s.server_args = sa
+        s.max_running_requests = 8
+        s.require_mlp_sync = False
         s.is_fully_idle = MagicMock(return_value=idle)
         s.request_lists = MagicMock(return_value={})
         teardown_patcher = patch.object(role_switch, "teardown_disaggregation")
         s.teardown_disaggregation = teardown_patcher.start()
         self.addCleanup(teardown_patcher.stop)
         s.init_disaggregation = MagicMock()
+        s.tree_cache = MagicMock()
+        s.disable_radix_cache = s.tree_cache.disable = False
+        s.tree_cache.supports_prefix_sharing.side_effect = lambda: (
+            not s.tree_cache.disable
+        )
+        s.enable_hierarchical_cache = s.enable_hisparse = s.is_hybrid_swa = False
         s.gc_controller = MagicMock()
         s._event_loop_should_restart = False
         s._pd_role_switch_in_progress = False
         s._pd_role_switch_unhealthy = False
         s.tp_worker = MagicMock()
+        s.tp_worker.needs_decode_cuda_graph_capture.return_value = False
+        s.tp_worker.compute_decode_cuda_graph_capture_bs.return_value = [1, 2]
         return s
+
+    def test_decode_admission_uses_the_live_tree_at_queue_creation(self):
+        """Decode must see the tree's prefix policy before allocating any KV."""
+        for disabled, compressed in ((False, False), (True, False), (False, True)):
+            with self.subTest(disabled=disabled, compressed=compressed):
+                s = self._scheduler(DisaggregationMode.PREFILL)
+                s.disable_radix_cache = s.tree_cache.disable = disabled
+                s.is_hybrid_swa = compressed
+                s.model_config = SimpleNamespace(is_compressed_kv_arch=compressed)
+                s.tp_worker.model_runner.token_to_kv_pool = SimpleNamespace(
+                    supports_decode_radix_cache=False
+                )
+                observed = []
+                s.init_disaggregation.side_effect = lambda: observed.append(
+                    rc.get_disagg().disaggregation_decode_enable_radix_cache
+                )
+                for role in ("decode", "prefill", "decode"):
+                    out = Scheduler.handle_pd_role_switch(
+                        s, PdRoleSwitchReqInput(new_role=role)
+                    )
+                    self.assertTrue(out.success, out.message)
+                    self.assertEqual(
+                        s.tree_cache.disable, rc.get_memory().disable_radix_cache
+                    )
+                    if role == "prefill":
+                        self.assertEqual(s.tree_cache.disable, disabled)
+                enabled = not disabled and not compressed
+                self.assertEqual(observed, [enabled, False, enabled])
+
+    def test_decode_graph_is_captured_once_unless_disabled(self):
+        from sglang.srt.arg_groups.cuda_graph_hook import (
+            apply_cuda_graph_disaggregation_roles,
+            parse_cuda_graph_config,
+        )
+        from sglang.srt.managers.tp_worker import TpModelWorker
+
+        for kwargs in (
+            {},
+            {"disable_cuda_graph": True},
+            {"disable_decode_cuda_graph": True},
+            {"cuda_graph_config": {"decode": {"backend": "disabled"}}},
+        ):
+            with self.subTest(**kwargs):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="prefill",
+                    enable_pd_role_switch=True,
+                    **kwargs,
+                )
+                parse_cuda_graph_config(sa)
+                apply_cuda_graph_disaggregation_roles(sa)
+                s = self._scheduler(DisaggregationMode.PREFILL, server_args=sa)
+                s.device = "cuda"
+                worker = s.tp_worker
+                worker.server_args = sa
+                worker.model_runner.decode_cuda_graph_captured = False
+                worker.needs_decode_cuda_graph_capture.side_effect = lambda: (
+                    TpModelWorker.needs_decode_cuda_graph_capture(worker)
+                )
+                worker.ensure_decode_cuda_graphs.side_effect = lambda _: setattr(
+                    worker.model_runner, "decode_cuda_graph_captured", True
+                )
+                request = PdRoleSwitchReqInput(
+                    new_role="decode",
+                    decode_cuda_graph_memory_gb=None if kwargs else 1.0,
+                )
+                with patch.object(
+                    role_switch, "get_available_gpu_memory", return_value=2.0
+                ) as memory:
+                    for target in ("decode", "prefill", "decode"):
+                        request.new_role = target
+                        out = Scheduler.handle_pd_role_switch(s, request)
+                        self.assertTrue(out.success, out.message)
+                        request.decode_cuda_graph_memory_gb = None
+                self.assertEqual(memory.call_count, int(not kwargs))
+                self.assertEqual(
+                    worker.ensure_decode_cuda_graphs.call_count, int(not kwargs)
+                )
+
+    def test_role_switch_filters_buckets_with_startup_row_multiplier(self):
+        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+        from sglang.srt.managers.tp_worker import TpModelWorker
+
+        for backend, arch, gathered, multiplier, expected in (
+            ("deepep", "DeepseekV4ForCausalLM", False, (1, 1), 128),
+            ("megamoe", "DeepseekV4ForCausalLM", True, (2, 2), 128),
+            ("megamoe", ERNIE5_5_MOE_ARCH, True, (1, 2), 256),
+            ("megamoe", ERNIE5_5_MOE_ARCH, False, (4, 2), 64),
+        ):
+            with self.subTest(backend=backend, arch=arch, gathered=gathered):
+                args = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="prefill",
+                    enable_pd_role_switch=True,
+                    tp_size=4,
+                    ep_size=4,
+                    attn_dp_size=2,
+                    moe_a2a_backend=backend,
+                    moe_dense_tp_size=1,
+                    enable_dp_lm_head=True,
+                    disable_attn_tp_gather=not gathered,
+                )
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[arch])
+                )
+                rc.get_context().set_server_args(args)
+                self.assertEqual(
+                    rc.get_exec().graph.mega_moe_decode_row_multiplier, multiplier
+                )
+                runner = MagicMock(server_args=args)
+                runner.req_to_token_pool.size = 512
+                runner.decode_num_tokens_per_req.return_value = 1
+                runner.decode_graph_gather_requirements.return_value = (gathered, False)
+                worker = SimpleNamespace(model_runner=runner)
+                with (
+                    envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+                    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                        128
+                    ),
+                ):
+                    buckets = TpModelWorker.compute_decode_cuda_graph_capture_bs(
+                        worker, [512]
+                    )
+                self.assertEqual(buckets, [expected])
+
+    def test_deepep_eager_decode_capacity_is_independent_of_graph_capture(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.device = "cuda"
+        s.require_mlp_sync = True
+        group = MagicMock()
+        group.all_gather_object.side_effect = lambda record: [record, record]
+        request = PdRoleSwitchReqInput(
+            new_role="decode",
+            prepare_only=True,
+            decode_cuda_graph_bs=[2],
+            decode_cuda_graph_memory_gb=1.0,
+        )
+        with (
+            rc.get_context().override_server_args(
+                disaggregation_mode="prefill", moe_a2a_backend="deepep"
+            ),
+            patch.object(
+                role_switch,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    moe_ep_size=2, tp_group=group, attn_tp_size=2
+                ),
+            ),
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(9),
+            patch.object(role_switch, "get_available_gpu_memory", return_value=2.0),
+        ):
+            needs_capture = s.tp_worker.needs_decode_cuda_graph_capture
+            for capture in (True, False):
+                needs_capture.return_value = capture
+                with self.subTest(capture=capture):
+                    s.max_running_requests = 9
+                    result = Scheduler.handle_pd_role_switch(s, request)
+                    self.assertFalse(result.success)
+                    self.assertTrue(result.safe_to_restore)
+                    self.assertIn("required=10, capacity=9", result.message)
+                    needs_capture.assert_not_called()
+
+                    s.max_running_requests = 7
+                    result = Scheduler.handle_pd_role_switch(s, request)
+                    self.assertTrue(result.success, result.message)
+                    needs_capture.assert_called_once()
+                    needs_capture.reset_mock()
+        s.teardown_disaggregation.assert_not_called()
+        s.init_disaggregation.assert_not_called()
+
+    def test_ep_capture_error_is_fatal(self):
+        self._check_ep_capture_failure(RuntimeError("capture failed"), "capture failed")
+        self._check_ep_capture_failure(None, "capture produced no graphs")
+
+    def _check_ep_capture_failure(self, error, message):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.device = "cuda"
+        s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
+        s.tp_worker.ensure_decode_cuda_graphs.side_effect = error
+        s.tp_worker.get_decode_cuda_graph_bs.return_value = []
+        group = MagicMock()
+        group.all_gather_object.side_effect = lambda record: [record, record]
+        with (
+            patch.object(
+                role_switch,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    moe_ep_size=2,
+                    tp_group=group,
+                ),
+            ),
+            rc.get_context().override_server_args(
+                disaggregation_mode="prefill", moe_a2a_backend="deepep"
+            ),
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+            patch.object(role_switch, "get_available_gpu_memory", return_value=2.0),
+            patch.object(role_switch.torch.cuda, "synchronize"),
+            self.assertRaisesRegex(RuntimeError, message),
+        ):
+            Scheduler.handle_pd_role_switch(
+                s,
+                PdRoleSwitchReqInput(
+                    new_role="decode",
+                    decode_cuda_graph_bs=[1, 2],
+                    decode_cuda_graph_memory_gb=1.0,
+                ),
+            )
+        self.assertFalse(s._pd_role_switch_unhealthy)
+        self.assertFalse(s._event_loop_should_restart)
+        self.assertFalse(s._pd_role_switch_in_progress)
+
+    def test_non_ep_preflight_exception_rejects_switch(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.is_fully_idle.side_effect = RuntimeError("idle check failed")
+        out = Scheduler.handle_pd_role_switch(
+            s, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertFalse(out.success)
+        self.assertTrue(out.safe_to_restore)
+        self.assertIn("idle check failed", out.message)
+        self.assertFalse(s._pd_role_switch_unhealthy)
+        s.teardown_disaggregation.assert_not_called()
+
+    def test_non_ep_capture_error_after_teardown_requires_restart(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.device = "cuda"
+        s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
+        s.tp_worker.ensure_decode_cuda_graphs.side_effect = RuntimeError(
+            "capture failed"
+        )
+        with patch.object(role_switch, "get_available_gpu_memory", return_value=2.0):
+            out = Scheduler.handle_pd_role_switch(
+                s,
+                PdRoleSwitchReqInput(new_role="decode", decode_cuda_graph_memory_gb=1),
+            )
+        self.assertFalse(out.success)
+        self.assertFalse(out.safe_to_restore)
+        self.assertTrue(s._pd_role_switch_unhealthy)
+        self.assertFalse(s._event_loop_should_restart)
+        self.assertIn("capture failed", out.message)
+
+    def test_ep_uses_only_the_agreed_capture_plan(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.device = "cuda"
+        s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
+        group = MagicMock()
+        group.all_gather_object.side_effect = lambda record: [record] * 2
+        self.enterContext(
+            patch.object(
+                role_switch,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    moe_ep_size=2, tp_group=group, moe_ep_group=group
+                ),
+            )
+        )
+        self.enterContext(
+            patch.object(role_switch, "get_available_gpu_memory", return_value=2.0)
+        )
+        req = PdRoleSwitchReqInput(
+            new_role="decode",
+            decode_cuda_graph_bs=[1, 256],
+            decode_cuda_graph_memory_gb=1.0,
+        )
+        compute_bs = s.tp_worker.compute_decode_cuda_graph_capture_bs
+        with (
+            rc.get_context().override_server_args(
+                disaggregation_mode="prefill", moe_a2a_backend="deepep"
+            ),
+            patch.object(role_switch.torch.cuda, "synchronize"),
+        ):
+            compute_bs.return_value = []
+            out = Scheduler.handle_pd_role_switch(s, req)
+            self.assertFalse(out.success)
+            self.assertTrue(out.safe_to_restore)
+            s.teardown_disaggregation.assert_not_called()
+            compute_bs.reset_mock()
+            compute_bs.return_value = [1]
+            s.tp_worker.get_decode_cuda_graph_bs.return_value = [1]
+            out = Scheduler.handle_pd_role_switch(s, req)
+            self.assertTrue(out.success, out.message)
+            compute_bs.assert_called_once_with((1, 256))
+            group.all_gather_object.assert_called_with((None, ("prefill", (1,))))
+            s.tp_worker.ensure_decode_cuda_graphs.assert_called_once_with((1,))
 
     def test_rejected_when_not_idle(self):
         s = self._scheduler(DisaggregationMode.PREFILL, idle=False)
@@ -86,7 +388,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
 
     def test_rejected_when_decode_graph_headroom_is_missing(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
-        s.tp_worker.get_decode_cuda_graph_bs.return_value = []
+        s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
         out = _switch_role(s, "decode")
 
         self.assertFalse(out.success)
@@ -97,7 +399,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def test_rejected_when_decode_graph_headroom_is_insufficient(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.device = "cuda"
-        s.tp_worker.get_decode_cuda_graph_bs.return_value = []
+        s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
         with patch.object(role_switch, "get_available_gpu_memory", return_value=0.5):
             out = _switch_role(s, "decode", decode_cuda_graph_memory_gb=1.0)
 
@@ -172,81 +474,156 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertEqual(s.disaggregation_mode, DisaggregationMode.PREFILL)
 
 
-class TestPdRoleSwitchStartupValidation(unittest.TestCase):
-    """--enable-pd-role-switch only rebuilds the small role-specific disagg
-    structures on a flip; the per-role buffers of EP / MoE
-    all-to-all / pipeline parallelism are sized at startup and not rebuilt, so
-    a flip with those on would silently deadlock. The PD arg hook must reject
-    the combination up-front instead of failing at flip time."""
-
-    def setUp(self):
-        super().setUp()
-        # Rust-server mode does not serve /pd_role_switch, and its PD arg hook
-        # imports the transfer backend (mori here, not installed in CI) to
-        # check its bootstrap server, so pin the mode against an inherited
-        # SGLANG_RUST_SERVER=1.
-        self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
-
-    def _sa(self, **kw):
-        base = dict(
-            disaggregation_transfer_backend="mori",
-            disaggregation_mode="prefill",
-            disaggregation_decode_host_receive_threshold=1.0,
-            enable_pd_role_switch=True,
-            attn_dp_size=1,
-            ep_join_mode=None,
-            ep_size=1,
-            moe_a2a_backend="none",
-            pp_size=1,
-            dp_size=1,
-            dcp_size=1,
-            speculative_algorithm=None,
+@unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+class TestPdRoleSwitchAcrossEpRanks(unittest.TestCase):
+    @staticmethod
+    def _run_role_switch_checks_on_rank(rank, rendezvous):
+        dist.init_process_group(
+            "gloo",
+            init_method=rendezvous,
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=30),
         )
-        base.update(kw)
-        # Keep the production defaults for fields read by the shared PD hook.
-        return ServerArgs(model_path="dummy", **base)
+        try:
+            parallel = SimpleNamespace(moe_ep_size=2)
+            worker = MagicMock()
+            worker.needs_decode_cuda_graph_capture.return_value = True
+            worker.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
+            scheduler = SimpleNamespace(
+                server_args=ServerArgs(model_path="dummy", enable_pd_role_switch=True),
+                device="cuda",
+                disaggregation_mode=DisaggregationMode.PREFILL,
+                max_running_requests=8,
+                require_mlp_sync=False,
+                _pd_role_switch_unhealthy=False,
+                _pd_role_switch_in_progress=False,
+                is_fully_idle=MagicMock(),
+                request_lists=dict,
+                tp_worker=worker,
+            )
+            rc.get_context().set_server_args(scheduler.server_args)
+            group = init_world_group(ranks=[0, 1], local_rank=rank, backend="gloo")
+            req = PdRoleSwitchReqInput(
+                new_role="decode", prepare_only=True, decode_cuda_graph_memory_gb=1.0
+            )
+            with (
+                patch.object(role_switch, "get_parallel", return_value=parallel),
+                patch.object(
+                    role_switch, "get_available_gpu_memory", return_value=2.0
+                ) as memory,
+                patch.object(role_switch, "teardown_disaggregation") as teardown,
+                envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(128),
+            ):
+                for backend in ("deepep", "megamoe"):
+                    parallel.tp_group = group if backend == "deepep" else None
+                    parallel.moe_ep_group = group if backend == "megamoe" else None
+                    with rc.get_context().override_server_args(moe_a2a_backend=backend):
+                        scheduler.is_fully_idle.return_value = rank == 0
+                        worker.compute_decode_cuda_graph_capture_bs.return_value = (
+                            [1, 2] if rank else [1]
+                        )
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert not out.success and out.safe_to_restore, (backend, out)
+                        assert "EP rank 1: instance is not idle" in out.message
 
-    def _run(self, sa):
-        from sglang.srt.arg_groups.pd_disaggregation_hook import (
-            handle_pd_disaggregation,
-        )
+                        scheduler.is_fully_idle.return_value = True
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert not out.success and out.safe_to_restore, (backend, out)
+                        assert "inconsistent" in out.message
 
-        handle_pd_disaggregation(sa)
+                        if rank == 1:
+                            scheduler.disaggregation_mode = DisaggregationMode.DECODE
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert not out.success and not out.safe_to_restore, (
+                            backend,
+                            out,
+                        )
+                        assert "inconsistent" in out.message
+                        scheduler.is_fully_idle.return_value = False
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert not out.success and not out.safe_to_restore, out
+                        assert "EP rank 0: instance is not idle" in out.message
+                        scheduler.is_fully_idle.return_value = True
+                        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
 
-    def test_reject_dp_attention_local_control_broadcast(self):
-        with self.assertRaisesRegex(ValueError, "local control broadcast"):
-            self._run(
-                self._sa(
-                    tp_size=2,
-                    attn_dp_size=2,
-                    enable_dp_attention_local_control_broadcast=True,
-                )
+                        worker.compute_decode_cuda_graph_capture_bs.return_value = [
+                            1,
+                            2,
+                        ]
+                        if rank == 1:
+                            memory.side_effect = RuntimeError("memory query failed")
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert not out.success and out.safe_to_restore, (backend, out)
+                        assert (
+                            "EP rank 1: role switch check failed: memory query failed"
+                            in out.message
+                        )
+
+                        memory.side_effect = None
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert out.success and out.message == "ready", (backend, out)
+                teardown.assert_not_called()
+        finally:
+            dist.destroy_process_group()
+
+    def test_all_ranks_get_the_same_switch_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rendezvous = (Path(directory) / "gloo").as_uri()
+            fork_ranks(
+                self._run_role_switch_checks_on_rank, args=(rendezvous,), nprocs=2
             )
 
-    def test_reject_expert_parallelism(self):
-        with self.assertRaises(ValueError) as ctx:
-            self._run(self._sa(ep_size=8))
-        self.assertIn("expert parallelism", str(ctx.exception))
 
-    def test_reject_moe_a2a(self):
-        with self.assertRaises(ValueError) as ctx:
-            self._run(self._sa(moe_a2a_backend="mori"))
-        self.assertIn("MoE all-to-all", str(ctx.exception))
+class TestPdRoleSwitchStartupValidation(unittest.TestCase):
+    @staticmethod
+    def _args(**kwargs):
+        return ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            enable_pd_role_switch=True,
+            **kwargs,
+        )
 
-    def test_reject_pipeline_parallelism(self):
-        with self.assertRaises(ValueError) as ctx:
-            self._run(self._sa(pp_size=2))
-        self.assertIn("pipeline parallelism", str(ctx.exception))
+    def test_allows_fixed_ep_backends(self):
+        for backend in ("deepep", "megamoe"):
+            with self.subTest(backend=backend):
+                validate_pd_role_switch_config(
+                    self._args(
+                        tp_size=2,
+                        ep_size=2,
+                        moe_a2a_backend=backend,
+                        deepep_mode="auto",
+                    )
+                )
 
-    def test_reject_decode_context_parallelism(self):
-        with self.assertRaises(ValueError) as ctx:
-            self._run(self._sa(dcp_size=2))
-        self.assertIn("decode context parallelism", str(ctx.exception))
-
-    def test_reject_speculative_decoding(self):
-        with self.assertRaises(ValueError) as ctx:
-            self._run(self._sa(speculative_algorithm="EAGLE"))
-        self.assertIn("speculative decoding", str(ctx.exception))
+    def test_rejects_unsupported_configurations(self):
+        dp_control = dict(
+            tp_size=2, attn_dp_size=2, enable_dp_attention_local_control_broadcast=True
+        )
+        for fields, error in (
+            (dp_control, "local control broadcast"),
+            (dict(ep_size=2), "expert parallelism"),
+            (
+                dict(moe_a2a_backend="deepep", deepep_mode="normal"),
+                "--deepep-mode auto",
+            ),
+            (
+                dict(moe_a2a_backend="deepep", deepep_mode="low_latency"),
+                "--deepep-mode auto",
+            ),
+            (
+                dict(moe_a2a_backend="deepep", elastic_ep_backend="nixl"),
+                "elastic expert",
+            ),
+            (dict(moe_a2a_backend="mori"), "MoE all-to-all"),
+            (dict(pp_size=2), "pipeline parallelism"),
+            (dict(dcp_size=2), "decode context parallelism"),
+            (dict(speculative_algorithm="EAGLE"), "speculative decoding"),
+        ):
+            with self.subTest(**fields), self.assertRaisesRegex(ValueError, error):
+                validate_pd_role_switch_config(self._args(**fields))
 
 
 # --- teardown: transfer-worker thread-leak fix + prefix-cache release (radix ON) ---
@@ -544,6 +921,9 @@ class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):
             scheduler.device = "cuda"
             scheduler.tp_worker.get_decode_cuda_graph_bs.return_value = (
                 [] if insufficient_memory else [1]
+            )
+            scheduler.tp_worker.needs_decode_cuda_graph_capture.return_value = (
+                insufficient_memory
             )
         # The workers share this process's context, so each one's role is kept
         # here and published before its handler runs.

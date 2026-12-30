@@ -34,8 +34,10 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.cuda_graph_hook import (
     apply_cuda_graph_compatibility,
+    apply_cuda_graph_disaggregation_roles,
     finalize_cuda_graph_prefill_max_context,
     handle_cuda_graph_config,
+    parse_cuda_graph_config,
 )
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
 from sglang.srt.arg_groups.hicache_hook import (
@@ -987,6 +989,7 @@ class TestPrepareServerArgs(CustomTestCase):
                 speculative_num_draft_tokens=6,
                 moe_a2a_backend="megamoe",
                 disaggregation_mode="decode",
+                enable_pd_role_switch=False,
             )
 
         # A Hopper MXFP4 worker can verify 64 requests eagerly even when its
@@ -1031,6 +1034,68 @@ class TestPrepareServerArgs(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "largest decode / verify"),
             ):
                 validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+
+    def test_megamoe_role_switch_validates_both_phases(self):
+        from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
+
+        for role, requests, chunk, error in (
+            ("prefill", 1024, 128, "largest decode / verify"),
+            ("decode", 32, 256, "chunked.prefill"),
+        ):
+            with (
+                self.subTest(role=role),
+                override_platform(is_hip=False),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(128),
+            ):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode=role,
+                    moe_a2a_backend="megamoe",
+                    tp_size=4,
+                    attn_dp_size=4,
+                    ep_size=4,
+                    max_running_requests=requests,
+                    chunked_prefill_size=chunk,
+                )
+                validate_mega_moe_token_budget(sa, "DeepseekV4ForCausalLM")
+                sa.enable_pd_role_switch = True
+                with self.assertRaisesRegex(ValueError, error):
+                    validate_mega_moe_token_budget(sa, "DeepseekV4ForCausalLM")
+
+    def test_pd_role_switch_rejects_deepep_auto_resolved_to_low_latency(self):
+        from transformers import LlamaConfig
+
+        with (
+            tempfile.TemporaryDirectory() as model,
+            patch.dict(os.environ),
+            envs.SGLANG_RUST_SERVER.override(False),
+            envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.override(False),
+            override_platform(
+                is_cuda=True, is_hip=False, is_sm100=True, is_blackwell=True
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=81920,
+            ),
+        ):
+            LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(model)
+            sa = ServerArgs(
+                model_path=model,
+                device="cuda",
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="mooncake",
+                enable_pd_role_switch=True,
+                tp_size=2,
+                moe_a2a_backend="deepep",
+                deepep_mode="auto",
+                moe_runner_backend="flashinfer_cutedsl",
+                quantization="modelopt_fp4",
+            )
+            with self.assertRaisesRegex(
+                ValueError, "DeepEP modes other than --deepep-mode auto"
+            ):
+                sa.resolve_once()
+            self.assertEqual(resolution_result(sa, "deepep_mode"), "low_latency")
 
     def test_w4a4_mxfp4_megamoe_disabled_preserves_deepgemm_env(self):
         deepgemm_env = {
@@ -6379,6 +6444,8 @@ class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
         )
         fields.update(kwargs)
         server_args = ServerArgs(**fields)
+        parse_cuda_graph_config(server_args)
+        apply_cuda_graph_disaggregation_roles(server_args)
         parallel_hook.handle_data_parallelism(server_args)
         return server_args
 
@@ -6472,6 +6539,25 @@ class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
                 )
             )
             self.assertNotIn("NCCL_GRAPH_REGISTER", os.environ)
+
+    def test_decode_capture_after_role_switch_disables_nccl_graph_register(self):
+        for disabled in (False, True):
+            with self.subTest(disabled=disabled), patch.dict(os.environ):
+                os.environ.pop("NCCL_GRAPH_REGISTER", None)
+                args = self._resolve(
+                    disaggregation_mode="prefill",
+                    enable_pd_role_switch=True,
+                    disable_decode_cuda_graph=disabled,
+                    disable_prefill_cuda_graph=True,
+                    cuda_graph_config=None,
+                )
+                self.assertEqual(
+                    (Phase.DECODE, "backend") in args._cuda_graph_config_locked,
+                    disabled,
+                )
+                self.assertEqual(
+                    os.environ.get("NCCL_GRAPH_REGISTER"), None if disabled else "0"
+                )
 
 
 class TestDcpCommBackendDefault(CustomTestCase):
