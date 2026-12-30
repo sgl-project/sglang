@@ -150,18 +150,31 @@ def allows_explicit_warmup_residency_calibration(server_args: ServerArgs) -> boo
     )
 
 
-def _short_validation_step_limit(server_args: ServerArgs) -> int:
-    """Steps for the resident-only validation pass: one, unless the pipeline
-    requires a higher minimum step count."""
-    pipeline_class_name = server_args.pipeline_class_name
-    if pipeline_class_name:
-        from sglang.multimodal_gen.registry import get_pipeline_config_classes
+async def _rollback_auto_residency_and_rewarm(
+    server_args: ServerArgs,
+    forward: Callable[[Any], Awaitable[OutputBatch]],
+    error: Exception,
+    *,
+    context: str = "Post-adjustment calibration failed",
+) -> None:
+    from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
+        AutoResidencyReq,
+    )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+        PLACEMENT_STATUS_ROLLED_BACK,
+    )
 
-        config_classes = get_pipeline_config_classes(pipeline_class_name)
-        if config_classes is not None:
-            _, sampling_params_cls = config_classes
-            return max(1, int(sampling_params_cls.min_num_inference_steps))
-    return 1
+    logger.warning("%s (%s); rolling back auto residency", context, error)
+    rollback = await forward(AutoResidencyReq(action="rollback"))
+    if (
+        rollback.error is not None
+        or _auto_residency_status(rollback) != PLACEMENT_STATUS_ROLLED_BACK
+    ):
+        raise RuntimeError(
+            f"auto residency rollback failed: {rollback.error}"
+        ) from error
+    # Restore warm caches for the original placement before turning ready.
+    await run_async_client_warmup(server_args, forward, rewarm=True)
 
 
 async def maybe_apply_auto_residency(
@@ -172,8 +185,8 @@ async def maybe_apply_auto_residency(
 
     Runs between the synthetic warmup and the ready signal, so the residency
     is frozen before ``/health`` turns 200. If an adjustment or its calibration
-    fails, the workers roll back that round and retain the last calibrated
-    placement; only a failed rollback raises and aborts startup.
+    fails, the workers roll back and retain the original placement; only a
+    failed rollback or fatal device error raises and aborts startup.
     """
     from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
         AutoResidencyReq,
@@ -187,8 +200,6 @@ async def maybe_apply_auto_residency(
 
     skip_reason = auto_residency_skip_reason(server_args)
     if skip_reason is not None:
-        # Whoever asked for auto needs to hear why it did nothing; on any other
-        # server this is just a note about a mode they did not pick.
         log = logger.info if server_args.performance_mode == "auto" else logger.debug
         log("Auto residency: skipped (%s)", skip_reason)
         return
@@ -197,44 +208,32 @@ async def maybe_apply_auto_residency(
         "Server warmup complete; adjusting component residency for the "
         "default workload (--performance-mode auto)."
     )
-    # An optional placement adjustment may fail before changing any weights.
     fail_open = allows_explicit_warmup_residency_calibration(server_args)
-
-    async def rollback_and_rewarm(error: Exception) -> None:
-        logger.warning(
-            "Post-adjustment calibration failed (%s); rolling back auto residency",
-            error,
-        )
-        rollback = await forward(AutoResidencyReq(action="rollback"))
-        if (
-            rollback.error is not None
-            or _auto_residency_status(rollback) != PLACEMENT_STATUS_ROLLED_BACK
-        ):
-            raise RuntimeError(
-                f"auto residency rollback failed: {rollback.error}"
-            ) from error
-        # Restore warm caches for the previous calibrated placement before
-        # turning ready. Once placement was mutated, failure to revalidate the
-        # restored state is unsafe to ignore.
-        await run_async_client_warmup(server_args, forward, rewarm=True)
 
     try:
         response = await forward(AutoResidencyReq(action="apply"))
     except Exception as error:
         if not fail_open:
             raise
-        logger.warning(
-            "Auto residency apply request failed; continuing on the original "
-            "strategy: %s",
+        # Fan-out applies sequentially across DP replicas, so an RPC failure
+        # on a later replica may leave earlier replicas adjusted. Roll back
+        # every replica and rewarm before continuing on the original strategy.
+        await _rollback_auto_residency_and_rewarm(
+            server_args,
+            forward,
             error,
+            context="Auto residency apply request failed",
         )
         return
+
     status = _auto_residency_status(response)
     recovering_from_oom = bool(
         isinstance(response.output, dict) and response.output.get("recovering_from_oom")
     )
     if status == PLACEMENT_STATUS_ROLLBACK_FAILED:
         raise RuntimeError(f"auto residency rollback failed: {response.error}")
+    if response.fatal_error is not None:
+        raise RuntimeError(response.error or response.fatal_error)
     if response.error is not None:
         if status == PLACEMENT_STATUS_ROLLED_BACK:
             await run_async_client_warmup(server_args, forward, rewarm=True)
@@ -255,31 +254,22 @@ async def maybe_apply_auto_residency(
     short_validation = bool(
         isinstance(response.output, dict) and response.output.get("short_validation")
     )
-    # This pass physically realizes the selected placement and measures phases
-    # that overlap under it. Resident-only changes need one minimum-step
-    # full-shape pass for memory safety; other changes retain the longer
-    # regression timing sample.
+    # Resident-only changes need one minimum-step full-shape pass for memory
+    # safety (clamped to each sampling class's minimum inside
+    # build_client_warmup_reqs); other changes keep the longer timing sample.
     try:
-        validation_options = (
-            {"step_limit": _short_validation_step_limit(server_args)}
-            if short_validation
-            else {}
-        )
+        validation_options = {"step_limit": 1} if short_validation else {}
         await run_async_client_warmup(
             server_args,
             forward,
             rewarm=True,
             **validation_options,
         )
-    except Exception as error:
-        await rollback_and_rewarm(error)
-        return
-
-    try:
         validation = await forward(AutoResidencyReq(action="validate"))
     except Exception as error:
-        await rollback_and_rewarm(error)
+        await _rollback_auto_residency_and_rewarm(server_args, forward, error)
         return
+
     validation_status = _auto_residency_status(validation)
     if validation_status == PLACEMENT_STATUS_ROLLBACK_FAILED:
         raise RuntimeError(f"auto residency rollback failed: {validation.error}")
@@ -287,11 +277,13 @@ async def maybe_apply_auto_residency(
         await run_async_client_warmup(server_args, forward, rewarm=True)
         return
     if validation.error is not None or validation_status != PLACEMENT_STATUS_VALIDATED:
-        await rollback_and_rewarm(
+        await _rollback_auto_residency_and_rewarm(
+            server_args,
+            forward,
             RuntimeError(
                 validation.error
                 or "post-adjustment calibration returned no validation result"
-            )
+            ),
         )
 
 

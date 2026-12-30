@@ -10,7 +10,6 @@ IPC wire serialization of AutoResidencyReq.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, patch
@@ -56,7 +55,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types impo
     PLACEMENT_STATUS_ROLLED_BACK,
     PLACEMENT_STATUS_SKIPPED,
     PLACEMENT_STATUS_VALIDATED,
-    AppliedResidencyChange,
     AutoResidencyRollbackError,
     DefaultWorkload,
     H2DBandwidth,
@@ -174,6 +172,43 @@ def _warmup_args(
         num_gpus=1,
         pipeline_config=pipeline_config,
         is_arg_explicitly_set=lambda _name: False,
+    )
+
+
+def _vae_promotion_report(*, include_savings: bool = True) -> RankResidencyReport:
+    candidate = ResidencyTarget(
+        component_name="vae",
+        residency_mode=COMPONENT_OFFLOAD,
+        target_resident_weight_bytes=64,
+        h2d_bytes_per_request=10 * GIB_BYTES,
+        permanent_residency=True,
+        target_residency_mode=RESIDENT,
+        target_device_weight_bytes=64,
+    )
+    current = ResidencyTarget(
+        component_name="vae",
+        residency_mode=COMPONENT_OFFLOAD,
+        target_resident_weight_bytes=0,
+        h2d_bytes_per_request=0,
+        target_residency_mode=COMPONENT_OFFLOAD,
+        current_placement=True,
+    )
+    savings = (
+        {
+            current.option_key(): 0,
+            candidate.option_key(): 1_000_000_000,
+        }
+        if include_savings
+        else {}
+    )
+    return RankResidencyReport(
+        rank=0,
+        budget_bytes=30 * GIB_BYTES,
+        estimated_peak_bytes=10 * GIB_BYTES,
+        target_workload_measured=True,
+        estimated_request_duration_ns=10_000_000_000 if include_savings else 0,
+        candidate_latency_savings_ns=savings,
+        candidates=[current, candidate],
     )
 
 
@@ -484,7 +519,6 @@ def test_undeclared_video_model_fits_calls_and_timing_from_blackbox_probe():
     )
     repeated = GPUWorker._repeated_residency_components(
         records=records,
-        target_units=target_units,
         layerwise_layer_uses=uses,
         measured_component_stages=component_stages,
     )
@@ -535,7 +569,6 @@ def test_single_iteration_probe_counts_repeated_stage_layers_per_iteration():
 
 
 def test_rewarm_step_limit_honors_sampling_params_minimum_steps():
-    @dataclass
     class _TwoStepFloorParams(SamplingParams):
         min_num_inference_steps: ClassVar[int] = 2
 
@@ -554,35 +587,7 @@ def test_rewarm_step_limit_honors_sampling_params_minimum_steps():
 
 def test_controller_apply_validate_commit_roundtrip_and_skips_idle_dp_replica():
     vae = nn.Linear(4, 4, bias=False)
-    candidate = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
-        target_resident_weight_bytes=64,
-        h2d_bytes_per_request=10 * GIB_BYTES,
-        permanent_residency=True,
-        target_residency_mode=RESIDENT,
-        target_device_weight_bytes=64,
-    )
-    current = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
-        target_resident_weight_bytes=0,
-        h2d_bytes_per_request=0,
-        target_residency_mode=COMPONENT_OFFLOAD,
-        current_placement=True,
-    )
-    apply_report = RankResidencyReport(
-        rank=0,
-        budget_bytes=30 * GIB_BYTES,
-        estimated_peak_bytes=10 * GIB_BYTES,
-        target_workload_measured=True,
-        estimated_request_duration_ns=10_000_000_000,
-        candidate_latency_savings_ns={
-            current.option_key(): 0,
-            candidate.option_key(): 1_000_000_000,
-        },
-        candidates=[current, candidate],
-    )
+    apply_report = _vae_promotion_report()
     validate_report = RankResidencyReport(
         rank=0,
         budget_bytes=30 * GIB_BYTES,
@@ -623,7 +628,6 @@ def test_controller_apply_validate_commit_roundtrip_and_skips_idle_dp_replica():
         val_resp = controller.apply_round([_record()], validate_only=True)
     assert val_resp.error is None
     assert val_resp.output["status"] == PLACEMENT_STATUS_VALIDATED
-    assert controller.round_sizes == []
     assert controller.applied == []
     assert controller.last_applied_plan is None
     assert server_args.residency_mode("vae") == RESIDENT
@@ -713,45 +717,51 @@ def test_validation_rolls_back_non_resident_round_on_regression_or_shortfall(
     assert val_resp.output["status"] == PLACEMENT_STATUS_ROLLED_BACK
     assert val_resp.error is not None and expected_fragment in val_resp.error
     assert server_args.residency_mode("transformer") == RESIDENT
-    assert controller.round_sizes == []
     assert controller.applied == []
 
 
-def test_multi_rank_peer_failure_rolls_back_only_latest_round_and_fences_setup():
-    """When rank 1 fails apply (round_size=0), rank 0 undoes only the latest
-    round and preserves earlier calibrated rounds; an exception in local report
-    setup still enters the collective as a skip report."""
-    prior = AppliedResidencyChange("transformer", COMPONENT_OFFLOAD)
-    latest = AppliedResidencyChange("vae", COMPONENT_OFFLOAD)
+def test_multi_rank_peer_failure_rolls_back_applied_ranks_and_fences_setup():
+    """When rank 1 fails apply, rank 0 rolls back its pending changes; a rank
+    with no pending changes no-ops cleanly; setup errors enter all_gather as a
+    skip report instead of parking peers."""
     vae = nn.Linear(4, 4, bias=False)
+    gather_step = 0
+
+    def peer_fails_apply(item):
+        nonlocal gather_step
+        gather_step += 1
+        if gather_step == 1:
+            return [item]
+        if gather_step == 2:
+            # Rank 0 succeeded apply; peer rank 1 failed and rolled itself back.
+            return [item, ("peer OOM during apply", False)]
+        return [item, None]
+
     controller, server_args, invalidated = _make_controller(
         modules={"vae": vae},
         modes={"vae": COMPONENT_OFFLOAD},
+        reports=[_vae_promotion_report()],
+        all_gather=peer_fails_apply,
     )
-    server_args.set_auto_residency_mode("vae", RESIDENT)
-    controller.applied = [prior, latest]
-    controller.round_sizes = [1, 1]
 
-    resp = controller.rollback_round()
-    assert resp.error is None
+    resp = controller.apply_round([_record()], validate_only=False)
     assert resp.output["status"] == PLACEMENT_STATUS_ROLLED_BACK
-    assert controller.applied == [prior]
-    assert controller.round_sizes == [1]
+    assert resp.error is not None and "peer OOM during apply" in resp.error
+    assert controller.applied == []
+    assert controller.last_applied_plan is None
     assert server_args.residency_mode("vae") == COMPONENT_OFFLOAD
     assert invalidated == [["vae"]]
 
-    # A zero-size trailing round (rank failed transactional apply) leaves prior
-    # rounds untouched.
-    controller.round_sizes.append(0)
-    assert controller.rollback_applied_changes(latest_round_only=True) is None
-    assert controller.applied == [prior]
-    assert controller.round_sizes == [1]
+    # A rank with no pending changes no-ops cleanly on rollback_round.
+    idle_controller, _, _ = _make_controller()
+    idle_rb = idle_controller.rollback_round()
+    assert idle_rb.error is None
+    assert idle_rb.output["status"] == PLACEMENT_STATUS_ROLLED_BACK
 
     # A peer that already failed local rollback produces rollback_failed.
-    fatal_resp = controller.rollback_everywhere(
+    fatal_resp = idle_controller.rollback_everywhere(
         cause="peer failed",
         already_failed=True,
-        latest_round_only=True,
     )
     assert fatal_resp.output["status"] == PLACEMENT_STATUS_ROLLBACK_FAILED
     assert fatal_resp.error is not None and "peer failed" in fatal_resp.error
@@ -775,31 +785,9 @@ def test_multi_rank_peer_failure_rolls_back_only_latest_round_and_fences_setup()
 
 def test_peer_apply_rollback_error_surfaces_rollback_failed():
     """An AutoResidencyRollbackError on any rank marks the replica fatal."""
-    candidate = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
-        target_resident_weight_bytes=64,
-        h2d_bytes_per_request=10 * GIB_BYTES,
-        permanent_residency=True,
-        target_residency_mode=RESIDENT,
-        target_device_weight_bytes=64,
+    controller, _, _ = _make_controller(
+        reports=[_vae_promotion_report(include_savings=False)]
     )
-    current = ResidencyTarget(
-        component_name="vae",
-        residency_mode=COMPONENT_OFFLOAD,
-        target_resident_weight_bytes=0,
-        h2d_bytes_per_request=0,
-        target_residency_mode=COMPONENT_OFFLOAD,
-        current_placement=True,
-    )
-    report = RankResidencyReport(
-        rank=0,
-        budget_bytes=30 * GIB_BYTES,
-        estimated_peak_bytes=10 * GIB_BYTES,
-        target_workload_measured=True,
-        candidates=[current, candidate],
-    )
-    controller, _, _ = _make_controller(reports=[report])
 
     with patch.object(
         orchestrator_module,
@@ -885,6 +873,41 @@ def test_peer_apply_rollback_error_surfaces_rollback_failed():
             [],
             "found no feasible placement",
         ),
+        (
+            [
+                TimeoutError("replica 2 timed out"),
+                OutputBatch(output={"status": PLACEMENT_STATUS_ROLLED_BACK}),
+            ],
+            [None],
+            ["apply", "rollback"],
+            [{"rewarm": True}],
+            None,
+        ),
+        (
+            [
+                TimeoutError("replica 2 timed out"),
+                OutputBatch(
+                    error="replica 2 still wedged",
+                    output={"status": PLACEMENT_STATUS_ROLLBACK_FAILED},
+                ),
+            ],
+            [],
+            ["apply", "rollback"],
+            [],
+            "auto residency rollback failed",
+        ),
+        (
+            [
+                OutputBatch(
+                    error="CUDA illegal memory access",
+                    fatal_error="CUDA illegal memory access",
+                )
+            ],
+            [],
+            ["apply"],
+            [],
+            "CUDA illegal memory access",
+        ),
     ],
     ids=[
         "short-validate-pass",
@@ -892,6 +915,9 @@ def test_peer_apply_rollback_error_surfaces_rollback_failed():
         "rewarm-oom-rolls-back",
         "failed-rollback-aborts",
         "unrecoverable-oom-aborts",
+        "apply-rpc-timeout-rolls-back-and-rewarms",
+        "apply-rpc-timeout-rollback-failed-aborts",
+        "apply-fatal-error-aborts",
     ],
 )
 def test_maybe_apply_auto_residency_state_transitions(
@@ -905,7 +931,10 @@ def test_maybe_apply_auto_residency_state_transitions(
     async def forward(req):
         assert isinstance(req, AutoResidencyReq)
         actions.append(req.action)
-        return next(reply_iter)
+        outcome = next(reply_iter)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
     async def fake_rewarm(_args, _forward, **kwargs):
         rewarm_kwargs.append(kwargs)

@@ -103,7 +103,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets im
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
-    AppliedResidencyChange,
     DefaultWorkload,
     H2DBandwidth,
     RankResidencyReport,
@@ -121,6 +120,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload i
     measure_h2d_bandwidth,
     measured_failed_workload_phase_peaks,
     resolve_default_workload,
+    two_point_growing_components,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
@@ -2108,33 +2108,8 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         return self._auto_residency.apply_round(records, validate_only=validate_only)
 
     def rollback_auto_residency(self) -> OutputBatch:
-        """Undo the latest adjustment round after its calibration failed."""
+        """Undo pending adjustments after calibration or apply failed."""
         return self._auto_residency.rollback_round()
-
-    def _commit_auto_residency_changes(
-        self, changes: list[AppliedResidencyChange]
-    ) -> None:
-        self._auto_residency.commit_changes(changes)
-
-    def _rollback_everywhere(
-        self,
-        *,
-        cause: str | None,
-        already_failed: bool,
-        latest_round_only: bool = False,
-    ) -> OutputBatch:
-        return self._auto_residency.rollback_everywhere(
-            cause=cause,
-            already_failed=already_failed,
-            latest_round_only=latest_round_only,
-        )
-
-    def _rollback_applied_residency_changes(
-        self, *, latest_round_only: bool = False
-    ) -> str | None:
-        return self._auto_residency.rollback_applied_changes(
-            latest_round_only=latest_round_only
-        )
 
     def _auto_residency_all_gather(self, obj: Any) -> list[Any]:
         replica_group = get_replica_group()
@@ -2321,7 +2296,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def _repeated_residency_components(
         *,
         records: List[WarmupMemoryRecord],
-        target_units: int,
         layerwise_layer_uses: Mapping[str, Mapping[str, tuple[int, ...]]],
         measured_component_stages: Mapping[str, tuple[str, ...]],
     ) -> set[str]:
@@ -2348,38 +2322,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 for stage_name in stage_names
             )
         )
-        # Under two-point black-box probes, any component whose measured layer
-        # calls grow with num_inference_steps at a measured shape is repeated,
-        # regardless of its component or registered stage name. Check all
-        # shapes (largest first) so video calibration's bounded two-point pair
-        # still identifies repeated components when the full-shape probe ran at
-        # a single step count.
-        grouped_by_shape: dict[tuple[int, int, int], list[WarmupMemoryRecord]] = {}
-        for record in successful:
-            shape = (record.width, record.height, record.num_frames)
-            grouped_by_shape.setdefault(shape, []).append(record)
-        for shape_records in sorted(
-            grouped_by_shape.values(),
-            key=lambda group: group[0].workload_units(),
-            reverse=True,
-        ):
-            if len({record.num_inference_steps for record in shape_records}) < 2:
-                continue
-            calls_by_component_steps: dict[str, dict[int, int]] = {}
-            for record in shape_records:
-                for component_name, groups in record.layerwise_layer_uses.items():
-                    total_calls = sum(
-                        count for counts in groups.values() for count in counts
-                    )
-                    by_steps = calls_by_component_steps.setdefault(component_name, {})
-                    steps = record.num_inference_steps
-                    by_steps[steps] = max(total_calls, by_steps.get(steps, 0))
-            for component_name, by_steps in calls_by_component_steps.items():
-                if (
-                    len(by_steps) >= 2
-                    and by_steps[max(by_steps)] > by_steps[min(by_steps)]
-                ):
-                    repeated_components.add(component_name)
+        repeated_components.update(two_point_growing_components(successful))
         return repeated_components
 
     def _estimate_residency_timing(
@@ -2411,7 +2354,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         )
         repeated_components = self._repeated_residency_components(
             records=records,
-            target_units=target_units,
             layerwise_layer_uses=layerwise_layer_uses,
             measured_component_stages=measured_component_stages,
         )

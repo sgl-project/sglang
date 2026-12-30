@@ -23,7 +23,6 @@ from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     _CONTROL_REQ_TYPES,
     AsyncSchedulerClient,
     SchedulerClient,
-    _is_warmup_batch,
     _merge_auto_residency_results,
     _merge_fanout_results,
     _select_replica,
@@ -69,13 +68,6 @@ def test_control_reqs_are_recognized():
     assert isinstance(ShutdownReq(), _CONTROL_REQ_TYPES)
     assert not isinstance([_req()], _CONTROL_REQ_TYPES)
     assert not isinstance(_req(), _CONTROL_REQ_TYPES)
-
-
-def test_warmup_reqs_are_fanned_out_to_every_replica():
-    assert _is_warmup_batch(_req(is_warmup=True))
-    assert _is_warmup_batch([_req(is_warmup=True), _req(is_warmup=True)])
-    assert not _is_warmup_batch(_req())
-    assert not _is_warmup_batch([])
 
 
 def test_fanout_merge_surfaces_the_failing_replica():

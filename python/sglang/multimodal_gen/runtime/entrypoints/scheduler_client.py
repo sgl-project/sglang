@@ -187,11 +187,6 @@ def _select_replica(batch: Any, dp_size: int, counter: "itertools.count") -> int
     return next(counter) % dp_size
 
 
-def _is_warmup_batch(batch: Any) -> bool:
-    reqs = batch if isinstance(batch, list) else [batch]
-    return bool(reqs) and all(isinstance(req, Req) and req.is_warmup for req in reqs)
-
-
 def _is_fatal_reply(result: Any) -> bool:
     return (
         isinstance(result, OutputBatch)
@@ -228,18 +223,18 @@ def _merge_auto_residency_results(results: list[Any]) -> Any:
     Fatal device errors and failed local rollbacks take precedence over all
     other outcomes.
     """
+
+    def first_with_status(status: str) -> Any:
+        return next(
+            (result for result in results if _auto_residency_status(result) == status),
+            None,
+        )
+
     fatal = next((result for result in results if _is_fatal_reply(result)), None)
     if fatal is not None:
         return fatal
 
-    rollback_failed = next(
-        (
-            result
-            for result in results
-            if _auto_residency_status(result) == PLACEMENT_STATUS_ROLLBACK_FAILED
-        ),
-        None,
-    )
+    rollback_failed = first_with_status(PLACEMENT_STATUS_ROLLBACK_FAILED)
     if rollback_failed is not None:
         return rollback_failed
 
@@ -270,14 +265,7 @@ def _merge_auto_residency_results(results: list[Any]) -> Any:
             )
         return adjusted
 
-    rolled_back = next(
-        (
-            result
-            for result in results
-            if _auto_residency_status(result) == PLACEMENT_STATUS_ROLLED_BACK
-        ),
-        None,
-    )
+    rolled_back = first_with_status(PLACEMENT_STATUS_ROLLED_BACK)
     if rolled_back is not None:
         return rolled_back
 
@@ -298,14 +286,7 @@ def _merge_auto_residency_results(results: list[Any]) -> Any:
     if isinstance(merged, OutputBatch) and merged.error is not None:
         return merged
 
-    validated = next(
-        (
-            result
-            for result in results
-            if _auto_residency_status(result) == PLACEMENT_STATUS_VALIDATED
-        ),
-        None,
-    )
+    validated = first_with_status(PLACEMENT_STATUS_VALIDATED)
     return validated if validated is not None else merged
 
 
@@ -417,9 +398,7 @@ class SchedulerClient:
             if check_worker_health is not None
             else {}
         )
-        if isinstance(batch, _CONTROL_REQ_TYPES) or (
-            replica is None and _is_warmup_batch(batch)
-        ):
+        if isinstance(batch, _CONTROL_REQ_TYPES):
             results = []
             for ep in endpoints:
                 reply = self._forward_one(ep, batch, timeout_ms, **forward_kwargs)
@@ -522,9 +501,7 @@ class AsyncSchedulerClient:
             )
 
         endpoints = self.server_args.scheduler_endpoints
-        if isinstance(batch, _CONTROL_REQ_TYPES) or (
-            replica is None and _is_warmup_batch(batch)
-        ):
+        if isinstance(batch, _CONTROL_REQ_TYPES):
             results = []
             for ep in endpoints:
                 reply = await self._forward_one(ep, batch, timeout_ms)

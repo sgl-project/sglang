@@ -172,7 +172,6 @@ class AutoResidencyController:
         self._ensure_h2d_bandwidth = ensure_h2d_bandwidth
         self._resolve_workload = resolve_workload
         self.applied: list[AppliedResidencyChange] = []
-        self.round_sizes: list[int] = []
         self.last_applied_plan: AutoResidencyPlan | None = None
 
     def apply_round(
@@ -189,7 +188,7 @@ class AutoResidencyController:
         skip report so an exception on one rank cannot leave peers parked in
         the collective until timeout.
         """
-        if validate_only and not self.round_sizes and self.last_applied_plan is None:
+        if validate_only and not self.applied and self.last_applied_plan is None:
             return OutputBatch(output={"status": PLACEMENT_STATUS_SKIPPED})
 
         workload, local_report = self._gather_safe_report(
@@ -205,10 +204,8 @@ class AutoResidencyController:
         )
 
     def rollback_round(self) -> OutputBatch:
-        """Undo the latest adjustment round after its calibration failed."""
-        return self.rollback_everywhere(
-            cause=None, already_failed=False, latest_round_only=True
-        )
+        """Undo pending adjustments after calibration or apply failed."""
+        return self.rollback_everywhere(cause=None, already_failed=False)
 
     def commit_changes(self, changes: list[AppliedResidencyChange]) -> None:
         modules = (
@@ -240,15 +237,12 @@ class AutoResidencyController:
         *,
         cause: str | None,
         already_failed: bool,
-        latest_round_only: bool = False,
     ) -> OutputBatch:
         """Roll this rank back and gather the replica-wide outcome.
 
         Collective-symmetric: every rank gathers exactly once.
         """
-        rollback_error = self.rollback_applied_changes(
-            latest_round_only=latest_round_only
-        )
+        rollback_error = self.rollback_applied_changes()
         gathered = self._all_gather(rollback_error)
         rank_errors = [error for error in gathered if error is not None]
         if already_failed and not rank_errors:
@@ -264,49 +258,25 @@ class AutoResidencyController:
                 output={"status": PLACEMENT_STATUS_ROLLBACK_FAILED},
             )
         if cause is not None:
-            restored = (
-                "previously calibrated placement"
-                if self.applied
-                else "original strategy"
-            )
             return OutputBatch(
                 error=(
-                    f"auto residency adjustment failed; {restored} restored: {cause}"
+                    f"auto residency adjustment failed; original strategy restored: {cause}"
                 ),
                 output={"status": PLACEMENT_STATUS_ROLLED_BACK},
             )
         if self.is_output_rank:
-            if self.applied:
-                logger.info(
-                    "Auto residency: rolled back the latest adjustment round; "
-                    "the previously calibrated placement remains active."
-                )
-            else:
-                logger.info(
-                    "Auto residency: rolled back; the residency configured at "
-                    "startup is in effect again (no equivalent server-arg "
-                    "changes remain)."
-                )
+            logger.info(
+                "Auto residency: rolled back; the residency configured at "
+                "startup is in effect again (no equivalent server-arg "
+                "changes remain)."
+            )
         return OutputBatch(output={"status": PLACEMENT_STATUS_ROLLED_BACK})
 
-    def rollback_applied_changes(
-        self, *, latest_round_only: bool = False
-    ) -> str | None:
-        if latest_round_only:
-            if not self.round_sizes:
-                return None
-            round_size = self.round_sizes[-1]
-            if round_size == 0:
-                self.round_sizes.pop()
-                return None
-            if round_size > len(self.applied):
-                return "auto residency round history is inconsistent"
-            applied = self.applied[-round_size:]
-        else:
-            if not self.applied:
-                self.round_sizes = []
-                return None
-            applied = self.applied
+    def rollback_applied_changes(self) -> str | None:
+        if not self.applied:
+            self.last_applied_plan = None
+            return None
+        applied = self.applied
         try:
             rollback_residency_changes(
                 applied=applied,
@@ -324,40 +294,23 @@ class AutoResidencyController:
         self._invalidate_strategies(
             [adjustment.component_name for adjustment in applied]
         )
-        if latest_round_only and self.round_sizes:
-            del self.applied[-len(applied) :]
-            self.round_sizes.pop()
-        else:
-            self.applied = []
-            self.round_sizes = []
+        self.applied = []
         self.last_applied_plan = None
         return None
 
-    def latest_round(self) -> list[AppliedResidencyChange]:
-        if not self.round_sizes:
-            return []
-        round_size = self.round_sizes[-1]
-        if round_size <= 0 or round_size > len(self.applied):
-            return []
-        return self.applied[-round_size:]
-
-    def latest_round_is_resident_only(self) -> bool:
-        """Whether validation follows only execution-monotonic promotions.
+    def _pending_changes_are_resident_only(self) -> bool:
+        """Whether pending adjustments are execution-monotonic promotions.
 
         Moving an offloaded component to resident removes transfers and hooks
         from its compute path. Validation still checks VRAM safety, but a noisy
-        timing sample must not undo a pure promotion.
+        timing sample must not undo a pure promotion and one minimum-step pass
+        covers every changed execution path.
         """
-        changes = self.latest_round()
-        return bool(changes) and all(
+        return bool(self.applied) and all(
             adjustment.residency_mode != RESIDENT
             and self.server_args.residency_mode(adjustment.component_name) == RESIDENT
-            for adjustment in changes
+            for adjustment in self.applied
         )
-
-    def latest_round_supports_short_validation(self) -> bool:
-        """Whether one full-shape step covers every changed execution path."""
-        return self.latest_round_is_resident_only()
 
     def _gather_safe_report(
         self,
@@ -449,14 +402,10 @@ class AutoResidencyController:
                     f"{invalid_report.rank}: {reason}"
                 ),
                 already_failed=False,
-                latest_round_only=True,
             )
 
-        if (
-            self.round_sizes
-            and not recovering_from_oom
-            and not self.latest_round_is_resident_only()
-        ):
+        short_validation = self._pending_changes_are_resident_only()
+        if self.applied and not recovering_from_oom and not short_validation:
             regression = self._find_duration_regression(reports)
             if regression is not None:
                 reference_ns, measured_ns, subject = regression
@@ -473,7 +422,6 @@ class AutoResidencyController:
                 return self.rollback_everywhere(
                     cause=cause,
                     already_failed=False,
-                    latest_round_only=True,
                 )
 
         shortfall_bytes = current_placement_reserve_shortfall_bytes(reports)
@@ -482,13 +430,12 @@ class AutoResidencyController:
             if self.is_output_rank:
                 logger.warning(
                     "Auto residency calibration exceeded the VRAM budget by "
-                    "%.1f GiB; rolling back the latest adjustment round.",
+                    "%.1f GiB; rolling back the pending adjustment round.",
                     shortfall_gib,
                 )
             return self.rollback_everywhere(
                 cause=f"VRAM budget exceeded by {shortfall_gib:.1f} GiB",
                 already_failed=False,
-                latest_round_only=True,
             )
 
         plan = self.last_applied_plan
@@ -496,14 +443,10 @@ class AutoResidencyController:
             return self.rollback_everywhere(
                 cause="post-adjustment validation lost the selected plan",
                 already_failed=False,
-                latest_round_only=True,
             )
 
-        latest_round = self.latest_round()
-        short_validation = self.latest_round_supports_short_validation()
-        self.commit_changes(latest_round)
+        self.commit_changes(self.applied)
         self.applied = []
-        self.round_sizes = []
         self.last_applied_plan = None
         if self.is_output_rank:
             self._log_validation_passed(
@@ -573,10 +516,6 @@ class AutoResidencyController:
 
         apply_error: str | None = None
         local_rollback_failed = False
-        # Keep round history aligned across ranks: a zero entry marks a rank
-        # whose transactional apply failed before committing so a peer-induced
-        # rollback leaves earlier calibrated rounds untouched.
-        self.round_sizes.append(0)
         try:
             newly_applied = apply_residency_changes(
                 plan=plan,
@@ -587,7 +526,6 @@ class AutoResidencyController:
             if not newly_applied:
                 raise RuntimeError("placement plan applied no residency changes")
             self.applied.extend(newly_applied)
-            self.round_sizes[-1] = len(newly_applied)
         except AutoResidencyRollbackError as error:
             logger.error(
                 "Auto residency adjustment failed on rank %d and the rank "
@@ -614,7 +552,6 @@ class AutoResidencyController:
             return self.rollback_everywhere(
                 cause=rank_errors[0],
                 already_failed=any_rollback_failed,
-                latest_round_only=True,
             )
 
         self._invalidate_strategies(
@@ -628,6 +565,6 @@ class AutoResidencyController:
             output=plan_summary_payload(
                 plan=plan,
                 status=PLACEMENT_STATUS_ADJUSTED,
-                short_validation=self.latest_round_supports_short_validation(),
+                short_validation=self._pending_changes_are_resident_only(),
             )
         )

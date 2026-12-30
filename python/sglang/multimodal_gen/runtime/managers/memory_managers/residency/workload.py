@@ -146,7 +146,7 @@ def estimate_layerwise_layer_uses(
         all_successful=all_successful,
         target_num_inference_steps=target_steps,
     )
-    observed_growing_components = _two_point_growing_components(all_successful)
+    observed_growing_components = two_point_growing_components(all_successful)
 
     estimated: dict[str, dict[str, list[int]]] = {}
     for record in successful:
@@ -352,6 +352,16 @@ def _fit_layerwise_layer_uses(
     return fitted
 
 
+def _two_point_shape_groups(
+    records: Sequence[WarmupMemoryRecord],
+) -> list[tuple[tuple[int, int, int], list[WarmupMemoryRecord]]]:
+    return [
+        (shape, shape_records)
+        for shape, shape_records in _records_by_shape_desc(records)
+        if len({record.num_inference_steps for record in shape_records}) >= 2
+    ]
+
+
 def _fill_shape_invariant_layer_use_fits(
     *,
     fitted: dict[str, dict[str, tuple[int, ...]]],
@@ -378,10 +388,8 @@ def _fill_shape_invariant_layer_use_fits(
     largest_points = _layer_use_points(largest_series)
     if not largest_points:
         return
-    for shape, shape_records in _records_by_shape_desc(all_successful):
+    for shape, shape_records in _two_point_shape_groups(all_successful):
         if shape == largest_shape:
-            continue
-        if len({record.num_inference_steps for record in shape_records}) < 2:
             continue
         for (component_name, layer_name), by_steps in _layer_use_points(
             shape_records
@@ -401,14 +409,12 @@ def _fill_shape_invariant_layer_use_fits(
                 fitted.setdefault(component_name, {})[layer_name] = counts
 
 
-def _two_point_growing_components(
+def two_point_growing_components(
     records: Sequence[WarmupMemoryRecord],
 ) -> set[str]:
     """Components whose layer calls strictly grow with steps at some shape."""
     growing: set[str] = set()
-    for _, shape_records in _records_by_shape_desc(records):
-        if len({record.num_inference_steps for record in shape_records}) < 2:
-            continue
+    for _, shape_records in _two_point_shape_groups(records):
         calls_by_component: dict[str, dict[int, int]] = {}
         for record in shape_records:
             steps = record.num_inference_steps
@@ -462,9 +468,7 @@ def _two_point_stage_step_behavior(
 
     growing_stages: set[str] = set()
     constant_stages: set[str] = set()
-    for _, shape_records in _records_by_shape_desc(all_successful):
-        if len({record.num_inference_steps for record in shape_records}) < 2:
-            continue
+    for _, shape_records in _two_point_shape_groups(all_successful):
         for stage_name in representative.stage_duration_ms:
             if stage_name in growing_stages or stage_name in constant_stages:
                 continue
