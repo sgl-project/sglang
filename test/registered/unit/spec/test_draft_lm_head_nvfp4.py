@@ -12,6 +12,7 @@ from torch import nn
 
 from sglang.srt.arg_groups.speculative_hook import _resolve_dspark_lm_head_dtype
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     _model_load_weights_direct,
@@ -192,14 +193,23 @@ class TestDsparkNvfp4LmHead(CustomTestCase):
         self._assert_projects(head, source.weight.data)
 
     def test_unsupported_setups_are_rejected(self):
-        for is_sm120, deterministic in ((False, False), (True, True)):
-            with self.subTest(is_sm120=is_sm120), override_platform(is_sm120=is_sm120):
+        for reason, is_sm120, fp32_env, flags in (
+            ("sm120", False, False, {}),
+            ("FP32_LM_HEAD", True, True, {}),
+            ("megakernel", True, False, {"enable_megakernel": True}),
+            ("deterministic", True, False, {"enable_deterministic_inference": True}),
+        ):
+            with (
+                self.subTest(reason=reason),
+                override_platform(is_sm120=is_sm120),
+                envs.SGLANG_DSPARK_FP32_LM_HEAD.override(fp32_env),
+            ):
                 args = ServerArgs(
                     model_path="dummy",
                     speculative_dspark_lm_head_dtype="nvfp4",
-                    enable_deterministic_inference=deterministic,
+                    **flags,
                 )
-                with self.assertRaisesRegex(ValueError, "nvfp4"):
+                with self.assertRaisesRegex(ValueError, f"nvfp4.*{reason}"):
                     _resolve_dspark_lm_head_dtype(args)
 
 

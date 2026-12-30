@@ -16,7 +16,10 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessor,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -507,10 +510,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 )
             if nvfp4_lm_head:
-                if lm_head.weight.dtype != torch.bfloat16:
+                if (
+                    lm_head.weight.dtype != torch.bfloat16
+                    or should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)
+                ):
                     raise ValueError(
-                        "--speculative-dspark-lm-head-dtype nvfp4 needs a BF16 target "
-                        f"lm_head, got {lm_head.weight.dtype}."
+                        "--speculative-dspark-lm-head-dtype nvfp4 needs an unquantized "
+                        f"BF16 target lm_head, got {lm_head.weight.dtype} with "
+                        f"{type(lm_head.quant_method).__name__}."
                     )
                 # After the attach, which reads the BF16 weight's dtype and layout.
                 self.draft_model.lm_head = make_nvfp4_draft_lm_head(
