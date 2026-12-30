@@ -4,7 +4,7 @@ import copy
 import functools
 import logging
 from contextlib import nullcontext
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, Optional, Set, Tuple
 
 import msgspec
 import torch
@@ -58,8 +58,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_layout import (
-    ByDtype,
-    Concat,
     Experts,
     Hook,
     Init,
@@ -696,8 +694,10 @@ def _uses_stage_local_draft_weights() -> bool:
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
 
-    # A stage is a decoder layer of the target, under other names.
-    weight_layout = ModelLayout(
+    # The released checkpoint. A stage is a decoder layer of the target under other
+    # names. Its attention keeps its projections apart, has no compressor, and has
+    # wo_a in BF16.
+    fp8_layout = ModelLayout(
         when={"model_type": "deepseek_v41", "num_nextn_predict_layers": 3},
         names={"weight_scale_inv": "scale"},
         weights={
@@ -705,20 +705,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             "stages.{stage}.input_layernorm": "mtp.{stage}.attn_norm",
             "stages.{stage}.post_attention_layernorm": "mtp.{stage}.ffn_norm",
             "stages.{stage}.self_attn": "mtp.{stage}.attn",
-            "stages.{stage}.self_attn.wqkv_a": Concat(
-                "mtp.{stage}.attn.wq_a", "mtp.{stage}.attn.wkv"
-            ),
-            "stages.{stage}.self_attn.compressor.wkv_gate": Concat(
-                "mtp.{stage}.attn.compressor.wkv", "mtp.{stage}.attn.compressor.wgate"
-            ),
-            # The checkpoint has FP8. The build keeps it where the kernel can.
-            "stages.{stage}.self_attn.wo_a.weight": ByDtype(
-                fp8="mtp.{stage}.attn.wo_a.weight",
-                bf16=Hook(
-                    "deepseek_v4.dequant_fp8@1",
-                    "mtp.{stage}.attn.wo_a.weight",
-                    "mtp.{stage}.attn.wo_a.scale",
-                ),
+            "stages.{stage}.self_attn.wo_a.weight": Hook(
+                "deepseek_v4.dequant_fp8@1",
+                "mtp.{stage}.attn.wo_a.weight",
+                "mtp.{stage}.attn.wo_a.scale",
             ),
             "stages.{stage}.self_attn.attn": Init(
                 "KV cache scales, not in this checkpoint"
@@ -755,6 +745,13 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             "image_*",
         ],
     )
+
+    def weight_layout(config, names: Set[str]) -> Optional[ModelLayout]:
+        """``fp8_layout``, or None to load as before: an export that is not quantized has
+        no scales, and an Ascend build has other parameters."""
+        if _is_npu or "mtp.0.attn.wo_a.scale" not in names:
+            return None
+        return DeepseekV4ForCausalLMDSpark.fp8_layout
 
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading

@@ -24,7 +24,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.configs.model_config import ModelConfig  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.model_loader.weight_layout import Experts, experts  # noqa: E402
-from sglang.srt.models import deepseek_v4  # noqa: E402
+from sglang.srt.models import deepseek_v4, deepseek_v4_dspark  # noqa: E402
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM  # noqa: E402
 from sglang.srt.models.deepseek_v4_dspark import (  # noqa: E402
     DeepseekV4ForCausalLMDSpark,
@@ -333,7 +333,7 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
 
     def test_refuses_what_the_expert_loader_would_hide(self):
         """FusedMoE reports none of these, and leaves zeros or old memory behind."""
-        layout = DeepseekV4ForCausalLM.weight_layout
+        layout = DeepseekV4ForCausalLM.fp8_layout
         without_w3 = copy.deepcopy(layout)
         without_w3.weights["model.layers.{layer}.mlp.experts"] = Experts(
             "layers.{layer}.ffn.experts.{expert}",
@@ -378,6 +378,16 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
                 None,
                 "only as FP8 .* this weight is torch.int8",
             ),
+            # The scale is as short as its weight, so the two agree with each other.
+            (
+                layout,
+                {
+                    f"{shared}.weight": weights[f"{shared}.weight"][:32],
+                    scale: weights[scale][:1],
+                },
+                None,
+                "as FP4, .* 32 of the 64 intermediate",
+            ),
             # The checkpoint lacks the same tensors, so no name is missing or left over.
             (without_w3, {}, ".w3.", "the entry names no w3"),
         ):
@@ -408,6 +418,20 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
         with _server(), patch.object(experts, "get_exec", return_value=paged):
             config = ModelConfig(str(self.path), dtype="bfloat16")
             self.assert_refused(DeepseekV4ForCausalLM, config, weights, "paged experts")
+
+    def test_other_exports_and_ascend_builds_load_as_before(self):
+        """The layouts describe the released checkpoint, as CUDA and ROCm build it."""
+        for module, model, tensors in (
+            (deepseek_v4, DeepseekV4ForCausalLM, TARGET),
+            (deepseek_v4_dspark, DeepseekV4ForCausalLMDSpark, DRAFT),
+        ):
+            names = set(random_checkpoint(tensors))
+            not_quantized = {name for name in names if not name.endswith(".scale")}
+            with self.subTest(model=model.__name__):
+                self.assertIs(model.weight_layout(None, names), model.fp8_layout)
+                self.assertIsNone(model.weight_layout(None, not_quantized))
+                with patch.object(module, "_is_npu", True):
+                    self.assertIsNone(model.weight_layout(None, names))
 
 
 if __name__ == "__main__":

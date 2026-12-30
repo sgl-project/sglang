@@ -16,7 +16,6 @@ import torch
 from torch import nn
 
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
-from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.srt.model_loader.weight_layout.paths import is_path, join
 from sglang.srt.model_loader.weight_layout.sources import Rules, Source, plain_name
 from sglang.srt.model_loader.weight_layout.steps import (
@@ -128,10 +127,11 @@ class Experts(_ExpertSource):
             _SameShape(),
             partial(_check_sizes, projection, field, param),
         ]
+        as_fp4 = partial(_check_becomes_fp4, projection, field, param)
         fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
         for i, expert in enumerate(experts):
             # FusedMoE makes FP4 of an FP8 shared expert itself. The file's tensor is
-            # then not what the parameter stores, and only its dtype can be checked.
+            # then not what the parameter stores.
             converted = fp4 and expert in shared and field in _BECOMES_FP4
             yield LoadStep(
                 fills=f"{param.path}[{i}].{projection}",
@@ -139,7 +139,7 @@ class Experts(_ExpertSource):
                 store=param.loader(
                     weight_name=param.path, shard_id=projection, expert_id=i
                 ),
-                checks=[partial(_check_becomes_fp4, field)] if converted else as_built,
+                checks=[as_fp4] if converted else as_built,
                 skip="" if slots[i] else "belong to experts of other ranks",
             )
 
@@ -268,26 +268,60 @@ def _check_sizes(
                 f"{size} intermediate channels do not split over {moe.moe_tp_size} ranks"
             )
         size //= moe.moe_tp_size
-    # The FP8 method of FusedMoE notes on the parameter whether it rounded the buffer
-    # up. No other method does, so for those the runner and a 4-bit dtype have to tell.
-    if type(moe.quant_method) is Fp8MoEMethod:
-        padded = getattr(tensor, "weight_padded", False)
-    else:
-        four_bit = tensor.dtype in (torch.int8, torch.uint8)
-        padded = moe.use_flashinfer_mxfp4_moe or four_bit
-    padded = padded or moe.use_flashinfer_trtllm_moe
-    rounded_up = {-(-size // multiple) * multiple for multiple in (32, 64, 128, 256)}
-    if size != built and not (padded and built in rounded_up):
+    if size != built and not _lacks_only_padding(moe, tensor, size, built):
         raise Mismatch(
             f"{tuple(value.shape)} gives this rank {size} of the {built} intermediate "
             f"channels of {projection}"
         )
 
 
-def _check_becomes_fp4(field: str, value: torch.Tensor) -> None:
-    """Refuse what FusedMoE would not turn into FP4. It would leave the slot unset."""
+def _lacks_only_padding(
+    moe: nn.Module, tensor: nn.Parameter, size: int, built: int
+) -> bool:
+    """Whether a weight that is shorter than its buffer has every channel of the model.
+
+    ``size`` and ``built`` count the elements that this rank gets and that the buffer
+    has. A packed w2 has fewer elements than channels.
+    """
+    # The channels that the model has on this rank, and those that the buffers are for.
+    wanted = getattr(tensor, "moe_intermediate_size", 0) // moe.moe_tp_size
+    room = moe.w13_weight.shape[1] // (2 if moe.moe_runner_config.is_gated else 1)
+    if 0 < wanted <= room:
+        return size * room == built * wanted
+    # The build did not note the size of the model on the parameter, so the runner and
+    # a 4-bit dtype have to tell whether it rounded the buffer up.
+    padded = (
+        moe.use_flashinfer_trtllm_moe
+        or moe.use_flashinfer_mxfp4_moe
+        or tensor.dtype in (torch.int8, torch.uint8)
+    )
+    rounded_up = {-(-size // multiple) * multiple for multiple in (32, 64, 128, 256)}
+    return padded and built in rounded_up
+
+
+def _check_becomes_fp4(
+    projection: str, field: str, param: ModelParam, value: torch.Tensor
+) -> None:
+    """Refuse what FusedMoE would not turn into FP4 of the sizes that were built.
+
+    It leaves the slot unset for another dtype, and fills a short weight with zeros.
+    """
     if value.dtype not in _BECOMES_FP4[field]:
         raise Mismatch(
             f"a shared expert joins FP4 experts only as FP8 with an E8M0 or FP32 "
             f"scale, and this {field} is {value.dtype}"
         )
+    if value.dim() != 2:
+        raise Mismatch(f"{tuple(value.shape)} is not a matrix, as an expert has here")
+    rows, columns = value.shape
+    if field == "weight":
+        # FP4 has two values in a byte.
+        columns //= 2
+    else:
+        # An FP8 scale is for a block of the weight. FP4 has one for 32 values of a row.
+        block_rows, block_columns = param.module.quant_config.weight_block_size
+        rows, columns = rows * block_rows, columns * block_columns // 32
+    try:
+        _check_sizes(projection, field, param, value.new_empty(rows, columns))
+    except Mismatch as e:
+        raise Mismatch(f"as FP4, {e}") from None

@@ -5259,9 +5259,9 @@ class DeepseekV4ForCausalLM(
         "image_newline",
     )
 
-    # The longest key decides. What it does not name has the same name in the checkpoint.
-    # The layer entries are repeated for the stages of the DSpark draft.
-    weight_layout = ModelLayout(
+    # The released checkpoint, which has FP8 weights with their scales. The longest key
+    # decides. What it does not name has the same name in the checkpoint.
+    fp8_layout = ModelLayout(
         when={"model_type": "deepseek_v41"},
         names={"weight_scale_inv": "scale"},
         weights={
@@ -5320,6 +5320,13 @@ class DeepseekV4ForCausalLM(
         # The DSpark draft.
         ignore=["mtp.*"],
     )
+
+    def weight_layout(config, names: Set[str]) -> Optional[ModelLayout]:
+        """``fp8_layout``, or None to load as before: an export that is not quantized has
+        no scales, and an Ascend build has other parameters."""
+        if _is_npu or "layers.0.attn.wo_a.scale" not in names:
+            return None
+        return DeepseekV4ForCausalLM.fp8_layout
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5913,6 +5920,10 @@ class DeepseekV4ForCausalLM(
         A second call changes nothing.
         """
         self._link_layers()
+        self._wait_for_ranks()
+
+    def _wait_for_ranks(self) -> None:
+        """The steps of the binding in which every rank waits for the others."""
         for i, layer in enumerate(self.model.layers):
             if getattr(layer, "engram", None) is not None:
                 layer.engram.embed.finish_load(label=f"layer {i}")
@@ -6424,10 +6435,10 @@ class DeepseekV4ForCausalLM(
                 f"Some weights are not initialized from checkpoints: {unloaded_params}"
             )
 
+        # The hook has linked the layers, so only the rest of ``bind_runtime`` is left.
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
         if not is_nextn:
-            # The layers are linked twice here. The second time changes nothing.
-            self.bind_runtime()
+            self._wait_for_ranks()
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
