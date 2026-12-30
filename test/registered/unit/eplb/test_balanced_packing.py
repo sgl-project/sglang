@@ -126,6 +126,21 @@ class TestLocalityPacking(CustomTestCase):
         )
         self.assertEqual(layout.tolist(), [[0, 2, 1, 0]])
 
+    def test_retiring_copy_can_avoid_a_remote_import(self):
+        # Keeping 5 on the second node would import 3 into its old slot
+        # on the first. They have equal load and can both stay local.
+        layout, _, _ = rebalance_experts(
+            torch.tensor([[[3, 13, 14, 2, 9, 2]]]),
+            num_physical_experts=8,
+            num_local_physical_experts=2,
+            num_groups=None,
+            num_nodes=2,
+            algorithm=EplbAlgorithm.deepseek_locality,
+            previous_layout=torch.tensor([[2, 0, 1, 5, 4, 5, 3, 3]]),
+        )
+        self.assertIn(5, layout[0, :4].tolist())
+        self.assertIn(3, layout[0, 4:].tolist())
+
     def test_node_exchanges_use_available_headroom(self):
         """Allow reciprocal pairs to return home even when a single swap would overload a rank."""
         for nodes, weights in (

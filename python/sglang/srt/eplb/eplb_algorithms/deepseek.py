@@ -362,10 +362,31 @@ def _reduce_migrations(
     movable = unique[result]
     if num_nodes > 1 and num_gpus % num_nodes == 0:
         per_node = width // num_nodes
-        # Only traffic that already crosses nodes is eligible. A unique old
-        # owner makes the source unambiguous even after the rank swaps.
-        cross = movable & (np.bincount(old, minlength=weight.size)[result] == 1)
-        cross &= old_slot[result] // per_node != slots // per_node
+        cross = movable & (old_slot[result] // per_node != slots // per_node)
+        if width > weight.shape[1]:
+            # The chosen owner may be remote even when another old copy is
+            # on this node. A rank swap can also change the destination.
+            destination = np.zeros_like(old_slot)
+            destination[result] = slots
+            resident = np.zeros(weight.size, dtype=bool)
+            local = destination[old] // per_node == slots // per_node
+            resident[old[local]] = True
+            cross &= ~resident[result]
+
+            # A remote import can displace one of several old copies. If
+            # the survivor is local on the source node, exchanging equal
+            # loads can keep both local. Use each survivor just once.
+            dst = slots[cross & unique[old]]
+            other = destination[old[dst]]
+            pair = (
+                ~cross[other]
+                & (old_slot[result[dst]] // per_node == other // per_node)
+                & (weight.ravel()[result[dst]] == weight.ravel()[old[dst]])
+            )
+            src, first = np.unique(other[pair], return_index=True)
+            dst = dst[pair][first]
+            result[dst], result[src] = result[src], result[dst]
+            cross[dst] = False
         dst = slots[cross]
         ids = result[dst]
         keys = (weight.ravel()[ids], dst // width)
