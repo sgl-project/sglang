@@ -15,10 +15,11 @@ from sglang.multimodal_gen.runtime.models.dits import helios
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.helios_denoising import (
     HeliosChunkedDenoisingStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.host_sync_guard import tiny_dit_runtime
 
 # the model's fused layers need a GPU on a GPU platform; elsewhere run on the CPU
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+_DEVICE = torch.device(current_platform.device_type)
 
 
 class _Transformer:

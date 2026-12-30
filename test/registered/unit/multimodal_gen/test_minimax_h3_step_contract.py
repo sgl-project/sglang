@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.timestep_preparation import (
     MiniMaxH3TimestepPreparationStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import server_args as server_args_module
 from sglang.multimodal_gen.tools import (
     build_minimax_h3_adaln_cache,
@@ -47,6 +48,8 @@ register_cuda_ci(
     est_time=15, stage="base-b-diffusion-unit", runner_config="1-gpu-large"
 )
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
+
+_DEV = current_platform.device_type
 
 
 @pytest.fixture(autouse=True)
@@ -108,9 +111,9 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     )
     branch = MiniMaxH3DenoiseBranch(
         packed=packed,
-        text_embeddings=torch.zeros(3, 5120, device="cuda"),
+        text_embeddings=torch.zeros(3, 5120, device=_DEV),
         token_tags=packed["token_tags"],
-        device=torch.device("cuda"),
+        device=torch.device(_DEV),
     )
     calls = []
     plans = []
@@ -122,20 +125,20 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     def forward(_model, _kwargs, step):
         calls.append(step)
         return (
-            torch.ones(int(branch.update_mask.sum()), 96, device="cuda"),
-            torch.ones(branch.audio_pos.numel(), 32, device="cuda"),
+            torch.ones(int(branch.update_mask.sum()), 96, device=_DEV),
+            torch.ones(branch.audio_pos.numel(), 32, device=_DEV),
         )
 
     video, audio = minimax_h3_denoise_loop(
         model=SimpleNamespace(prepare_adaln_plans=prepare_plans),
         model_forward=forward,
         positive=branch,
-        initial_video_rows=torch.zeros(branch.img_pos.numel(), 96, device="cuda"),
-        initial_audio_rows=torch.zeros(branch.audio_pos.numel(), 32, device="cuda"),
+        initial_video_rows=torch.zeros(branch.img_pos.numel(), 96, device=_DEV),
+        initial_audio_rows=torch.zeros(branch.audio_pos.numel(), 32, device=_DEV),
         keyframe_cond_rows=None,
         sigmas_video=sigmas["video"],
         sigmas_audio=sigmas["audio"],
-        device=torch.device("cuda"),
+        device=torch.device(_DEV),
     )
     assert calls == list(range(steps)) and len(plans) == steps
     # H3's velocity convention gives a +1 denoised target for a unit

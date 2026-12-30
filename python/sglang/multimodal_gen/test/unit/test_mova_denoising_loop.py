@@ -32,6 +32,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages i
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.mova import (
     MOVADenoisingStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.host_sync_guard import (
     CountedUploads,
     SyncOnRead,
@@ -40,8 +41,8 @@ from sglang.multimodal_gen.test.unit.host_sync_guard import (
 
 # the models' fused layers need a GPU on a GPU platform; elsewhere run on the CPU,
 # in fp32 there (the time embedding's fp32 autocast is a GPU feature)
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-_DTYPE = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+_DEVICE = torch.device(current_platform.device_type)
+_DTYPE = torch.float32 if _DEVICE.type == "cpu" else torch.bfloat16
 
 _POS = 1.0
 _NEG = 0.5

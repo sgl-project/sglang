@@ -2100,21 +2100,24 @@ def _distributed_worker(rank, world_size, backend, port, func, result_queue, kwa
 
     import torch.distributed as dist
 
-    if backend == "nccl":
-        torch.cuda.set_device(rank)
-    dist.init_process_group(
-        backend=backend,
-        init_method=f"tcp://127.0.0.1:{port}",
-        world_size=world_size,
-        rank=rank,
-    )
     try:
+        if backend in ("nccl", "xccl", "hccl"):
+            torch.get_device_module().set_device(rank)
+        dist.init_process_group(
+            backend=backend,
+            init_method=f"tcp://127.0.0.1:{port}",
+            world_size=world_size,
+            rank=rank,
+        )
         func(rank, **kwargs)
         result_queue.put(None)
     except Exception as e:
+        # The parent blocks on one queue entry per rank, so setup errors must
+        # be reported here too.
         result_queue.put(f"Rank {rank}: {e}\n{traceback.format_exc()}")
     finally:
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def maybe_stub_sgl_kernel():

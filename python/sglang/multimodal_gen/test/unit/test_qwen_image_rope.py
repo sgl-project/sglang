@@ -16,9 +16,10 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     QwenEmbedRope,
     QwenImageTransformer2DModel,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 # the DiT's fused kernels need a GPU on a GPU platform; elsewhere run on the CPU
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+_DEVICE = torch.device(current_platform.device_type)
 
 
 def _reference_freqs(coordinates, axes, device):

@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.timestep_preparation import (
     MiniMaxH3TimestepPreparationStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import (
     get_global_server_args,
     set_global_server_args,
@@ -74,6 +75,14 @@ def server(default_global_server_args, tmp_path, monkeypatch):
         yield args
     finally:
         set_global_server_args(previous)
+
+
+# The stages draw request noise from a generator on the platform device.
+_DEVICE = current_platform.device_type
+
+
+def _generator(seed):
+    return torch.Generator(device=_DEVICE).manual_seed(seed)
 
 
 def make_req(server, task="t2i", seed=17):
@@ -125,7 +134,10 @@ class ZeroVelocityModel(torch.nn.Module):
         get_forward_context()
         positions = kwargs["img_pos_for_infer_output_info"]["position_ids"]
         self.calls.append(kwargs)
-        return torch.zeros(len(positions), 96), torch.empty(0, 32)
+        device = positions.device
+        return torch.zeros(len(positions), 96, device=device), torch.empty(
+            0, 32, device=device
+        )
 
 
 class RecordingVAE:
@@ -133,13 +145,11 @@ class RecordingVAE:
         # The real ViT decoder's CUDA attention asserts a forward context.
         get_forward_context()
         self.raw = x.clone()
-        return torch.full((1, 3, x.shape[-2] * 16, x.shape[-1] * 16), 0.25)
+        return torch.full(
+            (1, 3, x.shape[-2] * 16, x.shape[-1] * 16), 0.25, device=x.device
+        )
 
 
-@pytest.mark.skipif(
-    torch.cuda.is_available(),
-    reason="CPU-only weight-free test; it mixes CPU and CUDA tensors on GPU hosts",
-)
 @pytest.mark.parametrize("task", ["t2i", "edit"])
 def test_real_denoise_loop_from_stage_state_to_rgb(server, task):
     req = make_req(server, task)
@@ -151,10 +161,8 @@ def test_real_denoise_loop_from_stage_state_to_rgb(server, task):
     original = minimax_h3_unpatchify_video_tokens(
         state["initial_video_rows"], latent_shape=(1, 1, 2, 24), patch_size=(1, 2, 2)
     )
-    expected = torch.randn(
-        (1, 24, 1, 2, 4), generator=torch.Generator().manual_seed(17)
-    )
-    torch.testing.assert_close(original, expected, rtol=0, atol=0)
+    expected = torch.randn((1, 24, 1, 2, 4), generator=_generator(17), device=_DEVICE)
+    torch.testing.assert_close(original.cpu(), expected.cpu(), rtol=0, atol=0)
     model = ZeroVelocityModel()
     stage = MiniMaxH3DenoisingStage(model)
     assert stage.component_uses(server)[0].target_dtype is None
@@ -168,7 +176,7 @@ def test_real_denoise_loop_from_stage_state_to_rgb(server, task):
     vae = RecordingVAE()
     output = MiniMaxH3DecodingStage(vae, None).forward(req, server)
     assert output.output.shape == (1, 3, 32, 64)
-    assert torch.equal(output.output, torch.full((1, 3, 32, 64), 0.25))
+    assert torch.equal(output.output.cpu(), torch.full((1, 3, 32, 64), 0.25))
     assert torch.equal(vae.raw, req.latents * 2 + 1)
     assert output.audio is None
 
@@ -181,13 +189,9 @@ def _pattern(latent_h, latent_w):
 class PatternVAE:
     def decode_image_raw(self, x):
         get_forward_context()
-        return _pattern(x.shape[-2], x.shape[-1])
+        return _pattern(x.shape[-2], x.shape[-1]).to(x.device)
 
 
-@pytest.mark.skipif(
-    torch.cuda.is_available(),
-    reason="CPU-only weight-free test; it mixes CPU and CUDA tensors on GPU hosts",
-)
 def test_min_generation_area_generates_the_canvas_and_delivers_the_request(server):
     # 40x20 is below the 2048-pixel area: generated as 64x32, delivered as 40x20.
     req = prepare_request(
@@ -222,7 +226,7 @@ def test_min_generation_area_generates_the_canvas_and_delivers_the_request(serve
     )
     assert output.output.shape == (1, 3, 20, 40)
     # The writer's (x * 255).to(uint8) maps the result back to the PIL bytes.
-    delivered = (output.output[0] * 255).clamp(0, 255).to(torch.uint8)
+    delivered = (output.output[0].cpu() * 255).clamp(0, 255).to(torch.uint8)
     assert np.array_equal(delivered.permute(1, 2, 0).numpy(), expected)
 
 

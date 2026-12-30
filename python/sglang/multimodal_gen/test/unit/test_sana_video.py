@@ -23,10 +23,11 @@ from sglang.multimodal_gen.runtime.models.dits.sana_video import (
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.host_sync_guard import RecordOps
 
 # the DiT's fused kernels need a GPU on a GPU platform; elsewhere run on the CPU
-_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+_DEVICE = torch.device(current_platform.device_type)
 
 
 def test_sana_video_registry_resolution(monkeypatch):

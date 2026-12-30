@@ -6,7 +6,6 @@ reference, then the reference VAE posterior samples; nothing touches the
 process-global RNG.
 """
 
-import pytest
 import torch
 from PIL import Image
 
@@ -42,7 +41,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MiniMaxH3VisualEncodingStage,
 )
 from sglang.multimodal_gen.test.unit.test_minimax_h3_image_pipeline import (
+    _DEVICE,
     ZeroVelocityModel,
+    _generator,
     make_req,
 )
 from sglang.multimodal_gen.test.unit.test_minimax_h3_image_pipeline import (
@@ -56,8 +57,8 @@ TARGET_GRID = (2, 4)
 
 
 def _rows(generator, grid):
-    noise = torch.randn((1, 24, 1, *grid), generator=generator)
-    return minimax_h3_patchify_video_latent(noise, patch_size=[1, 2, 2])
+    noise = torch.randn((1, 24, 1, *grid), generator=generator, device=_DEVICE)
+    return minimax_h3_patchify_video_latent(noise, patch_size=[1, 2, 2]).cpu()
 
 
 class SamplingVAE(torch.nn.Module):
@@ -73,7 +74,12 @@ class SamplingVAE(torch.nn.Module):
     def encode_images(self, image, use_fp16_latent, generator=None):
         self.generators.append(generator)
         width, height = image.size
-        return [torch.randn(24, 1, height // 16, width // 16, generator=generator)]
+        device = generator.device if generator is not None else None
+        return [
+            torch.randn(
+                24, 1, height // 16, width // 16, generator=generator, device=device
+            )
+        ]
 
 
 def _encode_references(req, server, monkeypatch, sizes):
@@ -109,10 +115,6 @@ def _denoise(req, server, monkeypatch):
     return captured["keyframe_cond_rows"]
 
 
-@pytest.mark.skipif(
-    torch.cuda.is_available(),
-    reason="CPU-only weight-free test; it mixes CPU and CUDA tensors on GPU hosts",
-)
 def test_draws_target_then_anchors_then_posteriors(server, monkeypatch):
     req = make_req(server, "edit")
     before = torch.random.get_rng_state().clone()
@@ -120,19 +122,19 @@ def test_draws_target_then_anchors_then_posteriors(server, monkeypatch):
     anchors = _denoise(req, server, monkeypatch)
     assert torch.equal(before, torch.random.get_rng_state())
 
-    expected = torch.Generator().manual_seed(17)
+    expected = _generator(17)
     target = _rows(expected, TARGET_GRID)
     anchor_noise = [_rows(expected, (2, 4)), _rows(expected, (2, 6))]
-    assert torch.equal(req.extra[STATE]["initial_video_rows"], target)
-    clean = [ref["rows"] for ref in req.extra[REFS]["images"]]
+    assert torch.equal(req.extra[STATE]["initial_video_rows"].cpu(), target)
+    clean = [ref["rows"].cpu() for ref in req.extra[REFS]["images"]]
     assert torch.equal(
-        anchors,
+        anchors.cpu(),
         torch.cat([T * c + (1.0 - T) * n for c, n in zip(clean, anchor_noise)]),
     )
     # Both references sampled from the request generator, after the anchors.
     assert vae.generators == [req.extra[NOISE].generator] * 2
-    torch.randn(24, 1, 2, 4, generator=expected)
-    torch.randn(24, 1, 2, 6, generator=expected)
+    torch.randn(24, 1, 2, 4, generator=expected, device=_DEVICE)
+    torch.randn(24, 1, 2, 6, generator=expected, device=_DEVICE)
     assert torch.equal(req.extra[NOISE].generator.get_state(), expected.get_state())
 
 
@@ -150,10 +152,6 @@ def test_noise_is_a_function_of_the_seed(server, monkeypatch):
     assert not torch.equal(anchors, other_anchors)
 
 
-@pytest.mark.skipif(
-    torch.cuda.is_available(),
-    reason="CPU-only weight-free test; it mixes CPU and CUDA tensors on GPU hosts",
-)
 def test_ranks_without_the_encode_draw_get_the_same_noise(server, monkeypatch):
     # Rank 0 draws in visual encoding; a receiving rank (or dedup sibling) only
     # sees the published rows and draws in latent preparation.
