@@ -2,8 +2,15 @@ import itertools
 import sys
 
 import pytest
+import sgl_kernel
 import torch
-from sgl_kernel import topk_softmax
+
+if not hasattr(sgl_kernel, "topk_softmax"):
+    pytest.skip(
+        "This wheel does not build native topk_softmax", allow_module_level=True
+    )
+
+topk_softmax = sgl_kernel.topk_softmax
 
 
 def compare_topk_values(gating_output, topk_indices_ref, topk_indices):
@@ -160,9 +167,6 @@ def test_topk_softmax_renormalize(num_tokens, num_experts, topk):
         (num_tokens, topk), dtype=torch.float32, device="cuda"
     )
     topk_indices_ref = torch.empty((num_tokens, topk), dtype=torch.int32, device="cuda")
-    token_expert_indices_ref = torch.empty(
-        (num_tokens, topk), dtype=torch.int32, device="cuda"
-    )
 
     topk_softmax(
         topk_weights_ref,

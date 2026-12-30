@@ -26,7 +26,15 @@ class _StubTokenizerManager:
         self.last_receive_tstamp = 0.0
         self.rid_to_state = {}
         self.probes = 0
+        self.finished = []
         self._exit_error_after_probe = exit_error_after_probe
+
+    def create_health_check_rid(self):
+        return f"probe{self.probes}"
+
+    def finish_health_check(self, rid):
+        self.finished.append(rid)
+        self.rid_to_state.pop(rid, None)
 
     async def generate_request(self, obj, request=None):
         self.probes += 1
@@ -72,7 +80,7 @@ class TestHealthGenerateSchedulerExit(CustomTestCase):
         self.assertEqual(self._call(tm).status_code, 503)
         self.assertEqual(tm.probes, 1)
         self.assertEqual(tm.server_status, ServerStatus.UnHealthy)
-        self.assertEqual(tm.rid_to_state, {})
+        self.assertEqual(tm.finished, ["probe0"])
 
 
 if __name__ == "__main__":

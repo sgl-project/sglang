@@ -106,6 +106,14 @@ class _ProbeTokenizerManager:
         self.answers = answers
         self.last_receive_tstamp = time.time()
         self.rid_to_state = {}
+        self.finished = []
+
+    def create_health_check_rid(self):
+        return "probe"
+
+    def finish_health_check(self, rid):
+        self.finished.append(rid)
+        self.rid_to_state.pop(rid, None)
 
     async def generate_request(self, obj):
         self.rid_to_state[obj.rid] = obj
@@ -129,14 +137,14 @@ class TestRayEngineHealthProbe(CustomTestCase):
     def test_answered_probe_passes(self):
         engine = self._engine(answers=True)
         asyncio.run(engine.check_health(timeout_s=5))
-        self.assertEqual(engine.tokenizer_manager.rid_to_state, {})
+        self.assertEqual(engine.tokenizer_manager.finished, ["probe"])
 
     def test_hung_scheduler_fails_probe(self):
         """A scheduler that is alive but stuck never answers; check_health must raise."""
         engine = self._engine(answers=False)
         with self.assertRaisesRegex(RuntimeError, "did not answer a health probe"):
             asyncio.run(engine.check_health(timeout_s=0.3))
-        self.assertEqual(engine.tokenizer_manager.rid_to_state, {})
+        self.assertEqual(engine.tokenizer_manager.finished, ["probe"])
 
     def test_exit_during_probe_fails_it(self):
         """Output arriving after a scheduler exit must not pass a waiting probe."""
@@ -158,7 +166,7 @@ class TestRayEngineHealthProbe(CustomTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "scheduler actor died"):
             asyncio.run(run())
-        self.assertEqual(engine.tokenizer_manager.rid_to_state, {})
+        self.assertEqual(engine.tokenizer_manager.finished, ["probe"])
 
 
 if __name__ == "__main__":

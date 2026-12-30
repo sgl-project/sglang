@@ -20,7 +20,6 @@ import dataclasses
 import logging
 import threading
 import time
-import uuid
 from typing import Callable, List, Optional
 
 import ray
@@ -28,7 +27,6 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.engine import (
     Engine,
@@ -43,7 +41,12 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
 )
-from sglang.srt.server_args import PortArgs, ServerArgs, compute_world_size
+from sglang.srt.server_args import (
+    PortArgs,
+    ServerArgs,
+    compute_world_size,
+    translate_renamed_kwargs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -249,6 +252,8 @@ class RayEngine(Engine):
         self._placement_group = kwargs.pop("placement_group", None)
         self._scheduler_monitor_stopped = threading.Event()
         self._scheduler_exit_error: Optional[RuntimeError] = None
+        if kwargs.get("dllm_algorithm") == "NemotronFastDiffuser":
+            kwargs.setdefault("use_ray", True)
         if "log_level" not in kwargs:
             kwargs["log_level"] = "error"
         # Schedulers are separate Ray actors; default to the Ray-backed
@@ -257,6 +262,7 @@ class RayEngine(Engine):
             from sglang.srt.observability.ray_wrappers import build_ray_stat_loggers
 
             kwargs["stat_loggers"] = build_ray_stat_loggers()
+        translate_renamed_kwargs(kwargs)
         super().__init__(server_args=ServerArgs(**kwargs))
         threading.Thread(
             target=self._monitor_schedulers, daemon=True, name="ray_scheduler_monitor"
@@ -269,7 +275,7 @@ class RayEngine(Engine):
         """
         if self._scheduler_exit_error is not None:
             raise self._scheduler_exit_error
-        rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+        rid = self.tokenizer_manager.create_health_check_rid()
         sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
         if self.tokenizer_manager.is_generation:
             probe = GenerateReqInput(
@@ -313,7 +319,7 @@ class RayEngine(Engine):
                 await asyncio.sleep(_HEALTH_PROBE_POLL_S)
         finally:
             task.cancel()
-            self.tokenizer_manager.rid_to_state.pop(probe.rid, None)
+            self.tokenizer_manager.finish_health_check(rid)
 
     def _monitor_schedulers(self) -> None:
         """Report the first scheduler event loop to end, unless shutdown() ended it."""
