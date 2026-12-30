@@ -2277,6 +2277,7 @@ class USPAttention(nn.Module):
             or not supports_pipelined_attention(self.backend, self.attn_impl, q.device)
             or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
+            or _is_2d_ulysses_kv_gather()
             or k.shape[2] % get_ulysses_parallel_world_size() != 0
         ):
             return None
@@ -2441,6 +2442,8 @@ class USPAttention(nn.Module):
             self.skip_sequence_parallel
             or get_sequence_parallel_world_size() == 1
             or get_ring_parallel_world_size() > 1
+            or self.sp_attention_mode == "kv_gather"
+            or _is_2d_ulysses_kv_gather()
             or self.enable_packed_qkv_input_a2a
             or get_request_skip_softmax_params() is not None
         ):
@@ -2789,10 +2792,6 @@ class USPAttention(nn.Module):
         num_replicated_kv_prefix: int,
     ) -> torch.Tensor:
         """2D SP: inner Ulysses all-to-all (size U) x outer K/V all-gather (size K)."""
-        if attn_mask is not None and num_replicated_kv_prefix:
-            raise NotImplementedError(
-                "K/V-gather SP masked attention does not support a KV-only prefix."
-            )
         u_ws, u_rank = get_ulysses_ctx()
         kv_ws, kv_rank = get_kv_gather_ctx()
 

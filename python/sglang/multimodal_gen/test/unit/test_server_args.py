@@ -4462,6 +4462,8 @@ class TestKVGatherDegree(unittest.TestCase):
     def test_higher_sp_auto_factors_non_divisible_heads_via_gcd(self):
         # Non-divisible TP-local query heads auto-factor via u = gcd(local_q, sp):
         # 2D U x K when u > 1, 1D K=sp when u == 1.
+        tp4_56h_cfg = PipelineConfig()
+        tp4_56h_cfg.dit_config.arch_config.num_attention_heads = 56
         odd_cfg = PipelineConfig()
         odd_cfg.dit_config.arch_config.num_attention_heads = 15
         cases = (
@@ -4471,8 +4473,8 @@ class TestKVGatherDegree(unittest.TestCase):
             (ZImagePipelineConfig(), 8, 1, 8, 2, 4),
             # SANA-WM 20H on 8 GPUs -> gcd(20, 8) = 4 -> U=4 x K=2
             (SanaWMPipelineConfig(), 8, 1, 8, 4, 2),
-            # MiniMax-H3 56H with tp=4 -> local_q=14, sp=4 -> gcd(14, 4)=2 -> U=2 x K=2
-            (MiniMaxH3PipelineConfig(), 16, 4, 4, 2, 2),
+            # 56H with tp=4 -> local_q=14, sp=4 -> gcd(14, 4)=2 -> U=2 x K=2
+            (tp4_56h_cfg, 16, 4, 4, 2, 2),
             # Odd 15H on 4 GPUs -> gcd(15, 4) = 1 -> 1D U=1 x K=4
             (odd_cfg, 4, 1, 4, 1, 4),
         )
@@ -4602,6 +4604,100 @@ class TestKVGatherDegree(unittest.TestCase):
                     "performance_mode": "manual",
                 }
             )
+
+    def test_custom_sp_pipelines_reject_partial_ulysses_and_explicit_kv_gather(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.magi2 import (
+            Magi2BasePipelineConfig,
+            Magi2PipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.nomas import (
+            NomasPipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            Wan_Animate_2_14B_Config,
+        )
+
+        # MiniMax-H3 video DiT rejects both auto-2D (TP=4, SP=4 -> U=2, K=2)
+        # and explicit K/V-gather.
+        h3_cfg = MiniMaxH3PipelineConfig()
+        for overrides in (
+            {"num_gpus": 16, "tp_size": 4},
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="MiniMaxH3PipelineConfig", overrides=overrides):
+                with self.assertRaisesRegex(ValueError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        h3_cfg,
+                    )
+
+        # Wan-Animate-2 rejects explicit K/V-gather and 2D U x K, while allowing
+        # the sp=2 auto-alias (where ulysses_degree == sp_degree == 2).
+        wan_anim_cfg = Wan_Animate_2_14B_Config()
+        for overrides in (
+            {"num_gpus": 2, "kv_gather_degree": 2},
+            {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+        ):
+            with self.subTest(cfg="Wan_Animate_2_14B_Config", overrides=overrides):
+                with self.assertRaisesRegex(NotImplementedError, "K/V-gather"):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        wan_anim_cfg,
+                    )
+        wan_anim_sp2 = _from_dict_without_model_resolution(
+            {"model_path": "/fake", "num_gpus": 2, "performance_mode": "manual"},
+            wan_anim_cfg,
+        )
+        self.assertEqual(wan_anim_sp2.ulysses_degree, 2)
+        self.assertEqual(wan_anim_sp2.kv_gather_degree, 2)
+
+        # MAGI-2 preview/base and Nomas require full-SP Ulysses (ulysses == sp).
+        for cfg, overrides, pattern in (
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2PipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "must equal --sp-degree",
+            ),
+            (
+                Magi2BasePipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "span the full SP group",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 4, "ulysses_degree": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+            (
+                NomasPipelineConfig(),
+                {"num_gpus": 2, "kv_gather_degree": 2},
+                "ulysses_degree=sp_degree",
+            ),
+        ):
+            with self.subTest(cfg=type(cfg).__name__, overrides=overrides):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    _from_dict_without_model_resolution(
+                        {
+                            "model_path": "/fake",
+                            "performance_mode": "manual",
+                            **overrides,
+                        },
+                        cfg,
+                    )
 
 
 class TestFSDPShardConditions(unittest.TestCase):

@@ -510,72 +510,32 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
         attn.enable_packed_qkv_input_a2a = False
 
         # Partition global sequence across sp_rank = kv_rank * u_ws + u_rank.
-        if num_replicated_prefix > 0:
-            q_shards = [
-                torch.cat([q_full[:, :num_replicated_prefix], s], dim=1)
-                for s in q_full[:, num_replicated_prefix:].chunk(sp_ws, dim=1)
-            ]
-            k_shards = [
-                torch.cat([k_full[:, :num_replicated_prefix], s], dim=1)
-                for s in k_full[:, num_replicated_prefix:].chunk(sp_ws, dim=1)
-            ]
-            v_shards = [
-                torch.cat([v_full[:, :num_replicated_prefix], s], dim=1)
-                for s in v_full[:, num_replicated_prefix:].chunk(sp_ws, dim=1)
-            ]
-            mask_shards = (
-                [
-                    torch.cat([attn_mask_full[:, :num_replicated_prefix], s], dim=1)
-                    for s in attn_mask_full[:, num_replicated_prefix:].chunk(
-                        sp_ws, dim=1
-                    )
+        def _shard_tensor(t, rep_prefix=0, rep_suffix=0):
+            if t is None:
+                return [None] * sp_ws
+            if rep_prefix > 0:
+                return [
+                    torch.cat([t[:, :rep_prefix], s], dim=1)
+                    for s in t[:, rep_prefix:].chunk(sp_ws, dim=1)
                 ]
-                if attn_mask_full is not None
-                else [None] * sp_ws
-            )
-        elif num_replicated_suffix > 0:
-            q_shards = [
-                torch.cat([s, q_full[:, -num_replicated_suffix:]], dim=1)
-                for s in q_full[:, :-num_replicated_suffix].chunk(sp_ws, dim=1)
-            ]
-            k_shards = [
-                torch.cat([s, k_full[:, -num_replicated_suffix:]], dim=1)
-                for s in k_full[:, :-num_replicated_suffix].chunk(sp_ws, dim=1)
-            ]
-            v_shards = [
-                torch.cat([s, v_full[:, -num_replicated_suffix:]], dim=1)
-                for s in v_full[:, :-num_replicated_suffix].chunk(sp_ws, dim=1)
-            ]
-            mask_shards = (
-                [
-                    torch.cat([s, attn_mask_full[:, -num_replicated_suffix:]], dim=1)
-                    for s in attn_mask_full[:, :-num_replicated_suffix].chunk(
-                        sp_ws, dim=1
-                    )
+            if rep_suffix > 0:
+                return [
+                    torch.cat([s, t[:, -rep_suffix:]], dim=1)
+                    for s in t[:, :-rep_suffix].chunk(sp_ws, dim=1)
                 ]
-                if attn_mask_full is not None
-                else [None] * sp_ws
+            return list(t.chunk(sp_ws, dim=1))
+
+        kv_prefix = num_replicated_prefix or num_replicated_kv_prefix
+        q_shards = _shard_tensor(q_full, num_replicated_prefix, num_replicated_suffix)
+        k_shards = _shard_tensor(k_full, kv_prefix, num_replicated_suffix)
+        v_shards = _shard_tensor(v_full, kv_prefix, num_replicated_suffix)
+        mask_shards = (
+            [None] * sp_ws
+            if num_replicated_kv_prefix > 0
+            else _shard_tensor(
+                attn_mask_full, num_replicated_prefix, num_replicated_suffix
             )
-        elif num_replicated_kv_prefix > 0:
-            q_shards = list(q_full.chunk(sp_ws, dim=1))
-            k_shards = [
-                torch.cat([k_full[:, :num_replicated_kv_prefix], s], dim=1)
-                for s in k_full[:, num_replicated_kv_prefix:].chunk(sp_ws, dim=1)
-            ]
-            v_shards = [
-                torch.cat([v_full[:, :num_replicated_kv_prefix], s], dim=1)
-                for s in v_full[:, num_replicated_kv_prefix:].chunk(sp_ws, dim=1)
-            ]
-            mask_shards = [None] * sp_ws
-        else:
-            q_shards = list(q_full.chunk(sp_ws, dim=1))
-            k_shards = list(k_full.chunk(sp_ws, dim=1))
-            v_shards = list(v_full.chunk(sp_ws, dim=1))
-            mask_shards = (
-                list(attn_mask_full.chunk(sp_ws, dim=1))
-                if attn_mask_full is not None
-                else [None] * sp_ws
-            )
+        )
 
         # Build exact per-rank Ulysses and K/V-gather collective views for
         # deterministic single-process verification across all 4 ranks.
@@ -713,16 +673,15 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
                 merged_heads = merged_heads[:, :, :-pad_h]
             outer_shard_outs.append(merged_heads)
         full_shard_out = torch.cat(outer_shard_outs, dim=1)
-        if num_replicated_prefix > 0:
+        if num_replicated_prefix > 0 or num_replicated_suffix > 0:
             rep_0 = torch.cat([rep_out_by_rank[u_r] for u_r in range(u_ws)], dim=2)
             if pad_h:
                 rep_0 = rep_0[:, :, :-pad_h]
-            return torch.cat([rep_0, full_shard_out], dim=1)
-        if num_replicated_suffix > 0:
-            rep_0 = torch.cat([rep_out_by_rank[u_r] for u_r in range(u_ws)], dim=2)
-            if pad_h:
-                rep_0 = rep_0[:, :, :-pad_h]
-            return torch.cat([full_shard_out, rep_0], dim=1)
+            return (
+                torch.cat([rep_0, full_shard_out], dim=1)
+                if num_replicated_prefix > 0
+                else torch.cat([full_shard_out, rep_0], dim=1)
+            )
         return full_shard_out
 
     def test_2d_dense_tail_pad_mask_replicated_gqa_and_head_padding(self):
@@ -791,6 +750,61 @@ class Test2DUlyssesKVGatherSimulation(unittest.TestCase):
             scale,
         )
         torch.testing.assert_close(out_kvp, ref_kvp, atol=1e-5, rtol=1e-5)
+
+    def test_forward_qk_filled_declines_2d_and_kv_gather_before_fill(self):
+        attn = _make_attention(8)
+        attn.enable_packed_qkv_input_a2a = False
+        q = torch.randn(1, 4, 4, 8)
+        called = False
+
+        def fail_if_called(*_args, **_kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("fill_all must not run when 2D/K-V gather declines")
+
+        for mode, sp_ws, u_ws, kv_ws in (
+            ("kv_gather", 4, 2, 2),
+            ("ulysses", 4, 2, 2),
+            ("kv_gather", 2, 2, 2),
+        ):
+            attn.sp_attention_mode = mode
+            with (
+                self.subTest(mode=mode, sp_ws=sp_ws, u_ws=u_ws, kv_ws=kv_ws),
+                patch(f"{_LAYER}.get_sequence_parallel_world_size", return_value=sp_ws),
+                patch(f"{_LAYER}.get_ring_parallel_world_size", return_value=1),
+                patch(f"{_LAYER}.get_ulysses_ctx", return_value=(u_ws, 0)),
+                patch(f"{_LAYER}.get_kv_gather_ctx", return_value=(kv_ws, 0)),
+                patch(f"{_LAYER}.get_request_skip_softmax_params", return_value=None),
+                patch.object(
+                    USPAttention,
+                    "_pipelined_ulysses",
+                    side_effect=AssertionError(
+                        "must decline before _pipelined_ulysses"
+                    ),
+                ),
+            ):
+                self.assertIsNone(attn.forward_qk_filled(q, q, q, fail_if_called))
+        self.assertFalse(called)
+
+    def test_lingbot_causal_ulysses_strategy_rejects_partial_ulysses(self):
+        from sglang.multimodal_gen.runtime.models.dits import (
+            lingbot_world as lingbot_world_module,
+        )
+
+        with (
+            patch.object(
+                lingbot_world_module, "get_ring_parallel_world_size", return_value=1
+            ),
+            patch.object(
+                lingbot_world_module, "get_ulysses_parallel_world_size", return_value=2
+            ),
+        ):
+            with self.assertRaisesRegex(
+                NotImplementedError, r"ulysses_degree \(2\) == sp_degree \(4\)"
+            ):
+                lingbot_world_module._validate_lingbot_causal_sp("ulysses", sp_size=4)
+            # Full-SP Ulysses (including sp=2 auto-alias) remains accepted.
+            lingbot_world_module._validate_lingbot_causal_sp("ulysses", sp_size=2)
 
 
 class TestReplicatedModeCountCompile(CustomTestCase):

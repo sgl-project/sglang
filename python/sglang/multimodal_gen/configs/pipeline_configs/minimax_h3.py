@@ -387,6 +387,17 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
     def validate_server_args(self, server_args) -> None:
         # Reject known-inexact VAE modes before any large component download.
         self.vae_config.resolved_parallel_decode_mode()
+        if server_args.kv_gather_degree > 1 and not (
+            server_args.sp_split_auto
+            and server_args.ulysses_degree == server_args.sp_degree
+        ):
+            # The auto-assigned sp_degree=2 alias is fine: the H3 DiT exchanges
+            # sequence shards with its own Ulysses all-to-all and never takes
+            # the K/V-gather path, so an explicit or 2D request cannot be met.
+            raise ValueError(
+                "MiniMax-H3 does not implement K/V-gather sequence parallelism; "
+                "use --ulysses-degree (or --ring-degree) instead"
+            )
         if server_args.performance_mode == "memory":
             # Batched decoder tiles add activations on top of the resident
             # decoder; memory mode keeps the one-tile recipe at every tier.

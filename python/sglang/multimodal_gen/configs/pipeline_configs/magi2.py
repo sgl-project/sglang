@@ -222,6 +222,16 @@ class Magi2PipelineConfig(PipelineConfig):
                 f"--ring-degree ({server_args.ring_degree}) must be 1. Put the "
                 "whole degree in --ulysses-degree."
             )
+        if server_args.sp_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise ValueError(
+                "MAGI-2 shards its packed sequence over the full SP group but "
+                "exchanges attention heads over the Ulysses group only; "
+                f"--ulysses-degree ({server_args.ulysses_degree}) must equal "
+                f"--sp-degree ({server_args.sp_degree}) (got --kv-gather-degree "
+                f"{server_args.kv_gather_degree})."
+            )
 
         num_gpus = server_args.num_gpus
         ep_size = self.ep_size or num_gpus
@@ -342,6 +352,15 @@ class Magi2BasePipelineConfig(PipelineConfig):
             n != 1 for n in (server_args.dp_size, server_args.ring_degree)
         ):
             raise ValueError("MAGI-2 requires DP=Ring=1 and no CFG parallelism")
+        if server_args.sp_degree > 1 and (
+            server_args.ulysses_degree != server_args.sp_degree
+        ):
+            raise ValueError(
+                "MAGI-2 requires --ulysses-degree to span the full SP group "
+                f"(got ulysses_degree={server_args.ulysses_degree}, "
+                f"sp_degree={server_args.sp_degree}, "
+                f"kv_gather_degree={server_args.kv_gather_degree})"
+            )
         if server_args.tp_size > 1 and (
             not current_platform.is_cuda()
             or server_args.attention_backend not in (None, "fa")

@@ -433,8 +433,6 @@ def _usp_input_all_to_all_packed_qkv(
     if world_size <= 1:
         return q, k, v
 
-    k, v = _expand_kv_heads_for_ulysses(k, v, q.shape[2], world_size, head_dim=2)
-
     if q.is_cuda and not _UNCACHED_STAGING:
         fast = flashinfer_ulysses.exchange_qkv(q, k, v, get_sp_group().ulysses_group)
         if fast is not None:
@@ -768,7 +766,6 @@ def _usp_input_all_to_all_gqa(
     if world <= 1:
         return q, k, v
     _, rows, heads, dim = q.shape
-    k, v = _expand_kv_heads_for_ulysses(k, v, heads, world, head_dim=2)
     kv_heads = k.shape[2]
     if (
         q.shape[0] != 1

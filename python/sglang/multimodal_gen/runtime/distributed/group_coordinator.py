@@ -503,12 +503,6 @@ class GroupCoordinator:
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
-        # Allocate output tensor.
-        input_size = list(input_.size())
-        input_size[0] *= world_size
-        output_tensor = torch.empty(
-            input_size, dtype=input_.dtype, device=input_.device
-        )
 
         # Group-aware CPU SHM all-gather.
         if (
@@ -524,35 +518,13 @@ class GroupCoordinator:
                 return list(output_tensor.chunk(world_size, dim=dim))
             return output_tensor
 
-        # Fallback.
-        if not input_.is_contiguous():
-            input_ = input_.contiguous()
-        all_gather_single(output_tensor, input_, group=self.device_group)
-
-        if dim != 0:
-            input_size[0] //= world_size
-            output_tensor = output_tensor.reshape(
-                [
-                    world_size,
-                ]
-                + input_size
-            )
-            output_tensor = output_tensor.movedim(0, dim)
-
-        if separate_tensors:
-            tensor_list = [
-                output_tensor.reshape(-1)
-                .narrow(0, input_.numel() * i, input_.numel())
-                .view_as(input_)
-                for i in range(world_size)
-            ]
-            return tensor_list
-        else:
-            input_size = list(input_.size())
-            input_size[dim] = input_size[dim] * world_size
-            # Reshape
-            output_tensor = output_tensor.reshape(input_size)
-            return output_tensor
+        return _all_gather_tensor(
+            self.device_group,
+            world_size,
+            input_,
+            dim,
+            separate_tensors=separate_tensors,
+        )
 
     def gather(self, input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor:
         """
@@ -929,12 +901,14 @@ class GroupCoordinator:
             self.mq_broadcaster = None
 
 
-def _subgroup_all_gather(
+def _all_gather_tensor(
     group: ProcessGroup,
     world_size: int,
     input_: torch.Tensor,
     dim: int,
-) -> torch.Tensor:
+    *,
+    separate_tensors: bool = False,
+) -> Union[torch.Tensor, List[torch.Tensor]]:
     if world_size == 1:
         return input_
     assert -input_.dim() <= dim < input_.dim(), (
@@ -951,6 +925,13 @@ def _subgroup_all_gather(
     all_gather_single(output_tensor, input_, group=group)
     if dim != 0:
         output_tensor = output_tensor.reshape([world_size, *input_size]).movedim(0, dim)
+    if separate_tensors:
+        return [
+            output_tensor.reshape(-1)
+            .narrow(0, input_.numel() * i, input_.numel())
+            .view_as(input_)
+            for i in range(world_size)
+        ]
     input_size[dim] *= world_size
     return output_tensor.reshape(input_size)
 
@@ -1045,7 +1026,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             return input_
         if self.kv_gather_world_size == self.world_size:
             return self.all_gather(input_, dim=dim)
-        return _subgroup_all_gather(
+        return _all_gather_tensor(
             self.kv_gather_group, self.kv_gather_world_size, input_, dim
         )
 
@@ -1054,6 +1035,6 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             return input_
         if self.ulysses_world_size == self.world_size:
             return self.all_gather(input_, dim=dim)
-        return _subgroup_all_gather(
+        return _all_gather_tensor(
             self.ulysses_group, self.ulysses_world_size, input_, dim
         )
