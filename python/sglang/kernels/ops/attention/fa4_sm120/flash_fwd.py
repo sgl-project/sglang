@@ -33,6 +33,7 @@ from sglang.kernels.ops.attention.fa4_sm120.policy import (
     visible_decode_seqlen_k,
 )
 from sglang.kernels.ops.attention.fa4_sm120.scheduler import (
+    CompactTileScheduler,
     Sm120UniformBatchScheduler,
 )
 from sglang.kernels.ops.attention.flash_attn.cute_legacy import (
@@ -91,6 +92,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         has_bias: bool = False,
         bias_block_size: int = 64,
         rel_extent_padded: int = 128,
+        compact_wide: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -101,6 +103,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         self.has_bias = has_bias
         self.bias_block_size = bias_block_size
         self.rel_extent_padded = rel_extent_padded
+        self.compact_wide = compact_wide
+        if compact_wide:
+            assert self.is_split_kv and not has_bias and not self.has_aux_tensors
         if has_bias:
             assert not self._uses_split_pv_warps()
             assert self.tile_n == 128
@@ -117,9 +122,12 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
         seqlen: SeqlenInfoQK,
         m_block: Int32,
         split_idx: Int32,
-        num_splits: Int32,
+        tile_scheduler,
     ):
-        """Balance ragged decode requests without changing the workspace bound."""
+        """Read explicit verify ranges or use the standard scheduler."""
+        if const_expr(self.compact_wide):
+            return tile_scheduler.begin, tile_scheduler.end
+        num_splits = tile_scheduler.params.num_splits
         if const_expr(self.split_kv_blocks_per_cta <= 0):
             return block_info.get_n_block_min_max(
                 seqlen, m_block, split_idx, num_splits
@@ -1312,6 +1320,8 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             scheduling_mode=SchedulingMode.STATIC,
         )
         grid_dim = TileScheduler.get_grid_shape(tile_sched_params)
+        if const_expr(self.compact_wide):
+            grid_dim = (aux_data.tensors[0].shape[0], 1, 1)
         if const_expr(self.has_bias):
             base_softmax_scale = softmax_scale
             softmax_scale_log2, softmax_scale = utils.LOG2_E, None
@@ -1331,7 +1341,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             mK,
             self.qhead_per_kvhead,
             self.pack_gqa,
-            aux_data.tensors,
+            None if const_expr(self.compact_wide) else aux_data.tensors,
             mPageTable,
         )
 
@@ -1561,7 +1571,12 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                 defer_sync=True,
                 name="sm120_final",
             )
-        tile_scheduler = TileScheduler.create(tile_sched_params)
+        if const_expr(self.compact_wide):
+            tile_scheduler = CompactTileScheduler.create(
+                aux_data.tensors[0], aux_data.tensors[1]
+            )
+        else:
+            tile_scheduler = TileScheduler.create(tile_sched_params)
         work_tile = tile_scheduler.initial_work_tile_info()
         if work_tile.is_valid_tile:
             m_block, head_idx, batch_idx, split_idx = work_tile.tile_idx
@@ -1601,7 +1616,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
                     seqlen,
                     m_block,
                     split_idx,
-                    tile_scheduler.params.num_splits,
+                    tile_scheduler,
                 )
                 is_empty_split = n_block_min >= n_block_max
                 if is_empty_split:
@@ -2061,7 +2076,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             seqlen,
             m_block,
             split_idx,
-            tile_scheduler.params.num_splits,
+            tile_scheduler,
         )
         head_idx_kv = (
             head_idx if const_expr(self.pack_gqa) else head_idx // self.qhead_per_kvhead
@@ -2167,7 +2182,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             seqlen,
             m_block,
             split_idx,
-            tile_scheduler.params.num_splits,
+            tile_scheduler,
         )
         head_idx_kv = (
             head_idx if const_expr(self.pack_gqa) else head_idx // self.qhead_per_kvhead
@@ -2388,7 +2403,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             seqlen,
             m_block,
             split_idx,
-            tile_scheduler.params.num_splits,
+            tile_scheduler,
         )
         head_idx_kv = (
             head_idx if const_expr(self.pack_gqa) else head_idx // self.qhead_per_kvhead
@@ -2488,7 +2503,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             seqlen,
             m_block,
             split_idx,
-            tile_scheduler.params.num_splits,
+            tile_scheduler,
         )
         self.mma_pv_pipeline(
             mO,
@@ -3153,7 +3168,7 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             seqlen,
             m_block,
             split_idx,
-            tile_scheduler.params.num_splits,
+            tile_scheduler,
         )
         mma_fn = partial(
             self.mma,

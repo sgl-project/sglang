@@ -23,6 +23,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     resolve_window_id_space,
@@ -78,6 +79,7 @@ from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide import CompactWide
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
@@ -217,6 +219,10 @@ class FlashAttentionMetadata:
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
 
+    # Per-bucket SM120 CompactWide Split-KV planner shared across eligible verify layers.
+    compact_verify_plan: Optional[CompactWide] = None
+    compact_verify_first_layer: Optional[int] = None
+
 
 class FlashAttentionBackend(AttentionBackend):
     """FlashAttention backend implementation.
@@ -253,6 +259,9 @@ class FlashAttentionBackend(AttentionBackend):
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
     supports_full_cuda_graph_chunked_prefix = True
+
+    _enable_compact_verify: bool = False
+    _compact_verify_plans: Optional[dict] = None
 
     def __init__(
         self,
@@ -490,6 +499,23 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self._compact_verify_plans: dict[tuple, CompactWide] = {}
+        self._enable_compact_verify = (
+            envs.SGLANG_OPT_FA4_SM120_COMPACT_VERIFY.get()
+            and not self.is_draft_runner
+            and self.fa_impl_ver == 4
+            and self.device_capability[0] == 12
+            and self._decode_uses_static_max_seqlen_k
+            and self.decode_num_splits == 0
+            and not self.use_mla
+            and self.page_size == 1
+            and self.kv_cache_dtype == torch.bfloat16
+            and not self.mxfp8_via_bf16
+            and self.head_dim == 128
+            and self.topk <= 1
+            and self.speculative_num_draft_tokens is not None
+            and self.speculative_num_draft_tokens >= 1
+        )
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -943,6 +969,77 @@ class FlashAttentionBackend(AttentionBackend):
         else:
             self.cuda_graph_swa_out_cache_loc[:n].copy_(swa_out_cache_loc)
 
+    @staticmethod
+    def _compact_verify_plan_key(bs: int, metadata: FlashAttentionMetadata) -> tuple:
+        return (
+            bs,
+            metadata.cu_seqlens_q.data_ptr(),
+            metadata.cache_seqlens_int32.data_ptr(),
+        )
+
+    def _bind_compact_verify(self, forward_batch: ForwardBatch) -> None:
+        if not (
+            self._enable_compact_verify
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.encoder_lens is None
+        ):
+            return
+        from sglang.kernels.ops.attention.fa4_sm120.compact_wide_config import (
+            CompactWideConfig,
+        )
+
+        bs = forward_batch.batch_size
+        max_q_len = int(self.speculative_num_draft_tokens)
+        num_tokens = forward_batch.positions.numel()
+        if not (
+            1 <= bs <= CompactWideConfig.max_slots and 1 <= num_tokens <= bs * max_q_len
+        ):
+            return
+        config = CompactWideConfig(
+            self.num_attention_heads,
+            self.num_kv_heads,
+            max_q_len=max_q_len,
+        )
+        if not config.supported:
+            return
+        metadata = self.target_verify_metadata[bs]
+        key = self._compact_verify_plan_key(bs, metadata)
+        plan = self._compact_verify_plans.get(key)
+        if plan is None or plan.config != config:
+            from sglang.kernels.ops.attention.fa4_sm120.compact_wide import (
+                CompactWide,
+            )
+
+            plan = CompactWide(
+                metadata.cu_seqlens_q, metadata.cache_seqlens_int32, config
+            )
+            self._compact_verify_plans[key] = plan
+        layout = forward_batch.ragged_verify_layout
+        if layout is not None:
+            plan.set_live(layout.bs, valid_tokens=layout.qo_indptr_device[-1:])
+        else:
+            plan.set_live(bs, valid_tokens=bs * max_q_len)
+        metadata.compact_verify_plan = plan
+        metadata.compact_verify_first_layer = None
+
+    def _refresh_compact_verify_live(self, forward_batch: ForwardBatch) -> None:
+        bs = forward_batch.batch_size
+        metadata = self.target_verify_metadata.get(bs)
+        if metadata is None:
+            return
+        plan = self._compact_verify_plans.get(
+            self._compact_verify_plan_key(bs, metadata)
+        )
+        if plan is None:
+            return
+        layout = forward_batch.ragged_verify_layout
+        if layout is not None:
+            plan.set_live(layout.bs, valid_tokens=layout.qo_indptr_device[-1:])
+        else:
+            padding = getattr(forward_batch, "num_padding", 0) or 0
+            live_rows = max(0, bs - padding)
+            plan.set_live(live_rows, valid_tokens=live_rows * plan.config.max_q_len)
+
     def _init_full_cg_decode_metadata(
         self, forward_batch: ForwardBatch, in_capture: bool
     ):
@@ -959,6 +1056,13 @@ class FlashAttentionBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             self._refill_swa_write_locations(forward_batch, in_capture=in_capture)
 
+        if (
+            not in_capture
+            and self._compact_verify_plans
+            and forward_mode.is_target_verify()
+        ):
+            self._refresh_compact_verify_live(forward_batch)
+
         if self._capture_unified_verify_metadata(forward_batch):
             if in_capture:
                 self._bind_metadata_buffers(
@@ -969,6 +1073,7 @@ class FlashAttentionBackend(AttentionBackend):
                     spec_info,
                     seq_lens.device,
                 )
+                self._bind_compact_verify(forward_batch)
             self.forward_metadata = self.target_verify_metadata[bs]
             self.forward_metadata_spec_decode_expand = None
             # The runner records the device-side update at the start of the
@@ -987,6 +1092,7 @@ class FlashAttentionBackend(AttentionBackend):
                 spec_info,
                 seq_lens.device,
             )
+            self._bind_compact_verify(forward_batch)
 
             if (
                 forward_mode.is_decode_or_idle()
@@ -2555,6 +2661,38 @@ class FlashAttentionBackend(AttentionBackend):
                 # wrapper does not take the argument.
                 if forward_max_seqlen_k is not None:
                     kwargs["max_seqlen_k"] = forward_max_seqlen_k
+                if (
+                    metadata.compact_verify_plan is not None
+                    and target_verify_uses_decode_policy
+                    and forward_num_splits == 0
+                    and not return_lse
+                    and not use_cascade_attn
+                    and not use_image_mask
+                    and fa_k_descale is None
+                    and fa_v_descale is None
+                    and not self.kv_cache_is_mxfp8
+                    and not self.mxfp8_via_bf16
+                    and (layer.out_dtype is None or layer.out_dtype == torch.bfloat16)
+                    and layer.tp_q_head_num
+                    == metadata.compact_verify_plan.config.num_q_heads
+                    and layer.tp_k_head_num
+                    == layer.tp_v_head_num
+                    == metadata.compact_verify_plan.config.num_kv_heads
+                    and layer.head_dim == layer.v_head_dim == 128
+                    and max_seqlen_q == metadata.compact_verify_plan.config.max_q_len
+                    and layer.pack_gqa is not False
+                    and not layer.window_anchor_at_start
+                    and window_size == (-1, -1)
+                    and cache_seqlens is metadata.cache_seqlens_int32
+                    and cu_seqlens_q is metadata.cu_seqlens_q
+                    and 1 <= q.shape[0] <= cache_seqlens.numel() * max_seqlen_q
+                ):
+                    if metadata.compact_verify_first_layer is None:
+                        metadata.compact_verify_first_layer = layer.layer_id
+                    if layer.layer_id == metadata.compact_verify_first_layer:
+                        metadata.compact_verify_plan()
+                    kwargs["compact_plan"] = metadata.compact_verify_plan
+                    kwargs["pack_gqa"] = True
                 result = self.flash_attn_with_kvcache(
                     q=q,
                     k_cache=key_cache,

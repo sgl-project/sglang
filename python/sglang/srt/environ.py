@@ -2153,6 +2153,9 @@ class Envs:
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")
     SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE = EnvBool(False)
+    # SM120 FA4: opt-in length-aware Split-KV task planner for topk<=1 target-verify
+    # CUDA graphs (covers both fixed-width and compact ragged tiers).
+    SGLANG_OPT_FA4_SM120_COMPACT_VERIFY = EnvBool(False)
     # Skip draft_extend while adaptive spec is at steps=0 (drafting disabled).
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).

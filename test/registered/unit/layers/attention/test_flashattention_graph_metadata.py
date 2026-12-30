@@ -233,6 +233,53 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
             backend.target_verify_metadata[2].max_seq_len_k, backend.max_kv_len
         )
 
+    def test_compact_wide_config_geometry_and_bounds(self):
+        """TP-local head ratios must satisfy single-M-tile and split-capacity invariants."""
+        from sglang.kernels.ops.attention.fa4_sm120.compact_wide_config import (
+            CompactWideConfig,
+        )
+
+        for q_heads, kv_heads, max_q_len, cap, grid_2 in (
+            (4, 1, 8, 96, 111),
+            (16, 2, 8, 48, 126),
+            (24, 3, 8, 32, 141),
+            (32, 4, 8, 24, 156),
+            (32, 8, 8, 12, 216),
+            (32, 8, 16, 12, 216),
+            (64, 16, 8, 6, 336),
+        ):
+            with self.subTest(q=q_heads, kv=kv_heads, max_q_len=max_q_len):
+                cfg = CompactWideConfig(q_heads, kv_heads, max_q_len=max_q_len)
+                self.assertTrue(cfg.supported)
+                self.assertEqual(cfg.num_m_blocks, 1)
+                self.assertEqual(cfg.split_capacity, cap)
+                self.assertEqual(cfg.grid_size(2), grid_2)
+                self.assertEqual(
+                    cfg.grid_size(cfg.max_slots),
+                    kv_heads * (cap - 1 + cfg.max_slots),
+                )
+
+        # Exceeding one 64-row M tile or split capacity bounds must report unsupported.
+        self.assertEqual(CompactWideConfig(32, 2, max_q_len=8).num_m_blocks, 2)
+        self.assertFalse(CompactWideConfig(32, 2, max_q_len=8).supported)
+        self.assertFalse(CompactWideConfig(32, 4, max_q_len=9).supported)
+        self.assertFalse(CompactWideConfig(64, 64, max_q_len=8).supported)
+        self.assertFalse(CompactWideConfig(8, 1, target_ctas=257).supported)
+
+        for bad_kwargs in (
+            {"num_q_heads": 0, "num_kv_heads": 1},
+            {"num_q_heads": 32, "num_kv_heads": 0},
+            {"num_q_heads": 32, "num_kv_heads": 3},
+            {"num_q_heads": 32, "num_kv_heads": 4, "max_q_len": 0},
+            {"num_q_heads": 32, "num_kv_heads": 4, "target_ctas": 0},
+        ):
+            with self.assertRaises(ValueError):
+                CompactWideConfig(**bad_kwargs)
+        with self.assertRaises(ValueError):
+            CompactWideConfig(32, 4).grid_size(0)
+        with self.assertRaises(ValueError):
+            CompactWideConfig(32, 4).grid_size(129)
+
 
 class TestFlashAttentionGraphMetadata(CustomTestCase):
     def test_full_prefill_swa_buffer_uses_capture_token_capacity(self):

@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.fa4_sm120.compact_wide import CompactWide
 
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.kernels.ops.attention.fa4_sm120.dispatch import (
@@ -94,6 +97,7 @@ def flash_attn_varlen_func(
     rel_bias_prep_cache: Optional[dict] = None,
     return_softmax_lse: bool = False,
     out: Optional[torch.Tensor] = None,
+    compact_plan: Optional[CompactWide] = None,
     **_: object,
 ):
     if _flash_attn_varlen_func is None:  # pragma: no cover
@@ -144,6 +148,8 @@ def flash_attn_varlen_func(
     if rel_bias_prep_cache is not None:
         rel_bias_kwargs["rel_bias_prep_cache"] = rel_bias_prep_cache
 
+    compact_kwargs = {"compact_plan": compact_plan} if compact_plan is not None else {}
+
     result = _flash_attn_varlen_func(
         q=q,
         k=k,
@@ -171,6 +177,7 @@ def flash_attn_varlen_func(
         **sf_kwargs,
         **descale_kwargs,
         **rel_bias_kwargs,
+        **compact_kwargs,
     )
     result = _unpad_mla_result(result, mla_head_padding)
 
@@ -224,6 +231,7 @@ def flash_attn_with_kvcache(
     return_softmax_lse: bool = False,
     out: Optional[torch.Tensor] = None,
     max_seqlen_k: Optional[int] = None,
+    compact_plan: Optional[CompactWide] = None,
     **_: object,
 ):
     _validate_out_contract(out)
@@ -243,6 +251,7 @@ def flash_attn_with_kvcache(
     forward_arch = get_forward_arch(q.device)
     if (
         forward_arch is not None
+        and compact_plan is None
         and not return_softmax_lse
         and softcap in (None, 0.0)
         and all(
@@ -291,6 +300,7 @@ def flash_attn_with_kvcache(
         if fast_result is not None:
             return fast_result[0]
 
+    compact_kwargs = {"compact_plan": compact_plan} if compact_plan is not None else {}
     result = flash_attn_varlen_func(
         q=q,
         k=k_cache,
@@ -321,6 +331,7 @@ def flash_attn_with_kvcache(
         rel_bias_prep_cache=rel_bias_prep_cache,
         return_softmax_lse=return_softmax_lse if forward_arch is not None else True,
         out=out,
+        **compact_kwargs,
     )
 
     if return_softmax_lse:
