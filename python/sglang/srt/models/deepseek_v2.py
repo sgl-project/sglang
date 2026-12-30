@@ -1916,17 +1916,16 @@ class DeepseekV2MoE(nn.Module):
                         torch.cuda.current_stream().wait_event(shared_event)
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
+        else:
+            topk_output = self.topk.empty_topk_output(hidden_states.device)
+
+        if topk_output is None:
             topk_kwargs = (
                 {"input_ids": input_ids_global}
                 if getattr(self, "is_hash", False)
                 else {}
             )
-            if topk_output is None:
-                topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
-        else:
-            topk_output = self.topk.empty_topk_output(
-                hidden_states.device,
-            )
+            topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
 
         if sbo_overlap_dispatch_flag:
             shared_output = None
