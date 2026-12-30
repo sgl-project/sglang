@@ -21,12 +21,16 @@ python -m pip install -e ./tools/live_update
   package. Use `sglang-dev launch` or the existing `--enable-live-update`
   switch to opt in. Both use the same explicit interface.
 - SGLang defines the [API 3 lifecycle contract](../../python/sglang/srt/live_update/lifecycle.py),
-  wire messages, scheduler interfaces and resource hooks.
+  the HTTP request format, scheduler interfaces and resource hooks.
 - The [development package](sglang_live_update/) runs inside the existing
   processes. It handles observation, source comparison, planning, transactions
   and kernel adapters. [Worker control](sglang_live_update/worker.py),
   [resource checks](sglang_live_update/stages.py) and
   [AllReduce registration](sglang_live_update/all_reduce.py) live here too.
+- In the isolated development server, the tool registers its [worker messages](sglang_live_update/ipc.py)
+  with SGLang's IPC decoder and dispatchers. An after-hook selects the rollback-aware
+  communicator only when SGLang selects CUDA CustomAllReduceV2. No global plugin
+  installation or extra launch flag is needed.
 - Install the provider from the same checkout as the engine. The client tracks
   source edits under `python/sglang/`. Changes to `tools/live_update/` take effect
   on the next development server launch with an editable install.

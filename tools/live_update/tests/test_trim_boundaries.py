@@ -3,9 +3,8 @@
 from types import SimpleNamespace as NS
 
 import pytest
+from sglang_live_update.ipc import LiveUpdateWorkerReqInput
 from sglang_live_update.worker import SchedulerAdapter
-
-from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
 
 
 def msg(step):
@@ -13,13 +12,17 @@ def msg(step):
 
 
 @pytest.mark.parametrize("last", ["finalize", "abort"])
-def test_gate_mid_batch_and_held_fifo(last):
+@pytest.mark.parametrize("memory_saver", [False, True])
+def test_gate_mid_batch_and_held_fifo(last, memory_saver):
+    from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
+
+    kv_gate = KVReleaseGate(offload_tags=set()) if memory_saver else None
     seen = []
     sc = NS(gracefully_exit=False)
     a = SchedulerAdapter(sc)
 
     def process(items):
-        for x in a.filter_requests(items):
+        for x in a.filter_requests(items, kv_gate):
             if isinstance(x, LiveUpdateWorkerReqInput):
                 seen.append(x.step)
                 a.set_live_update_gate(x.step == "quiesce")

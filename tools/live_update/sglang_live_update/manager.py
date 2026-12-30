@@ -1422,7 +1422,7 @@ class LiveUpdateManager:
 
 
 def handle_scheduler_live_update_step(updater, recv_req, tp_rank=0, all_gather=None):
-    from sglang.srt.managers.io_struct import LiveUpdateWorkerReqOutput
+    from sglang_live_update.ipc import LiveUpdateWorkerReqOutput
 
     tx = recv_req.tx_id
     try:

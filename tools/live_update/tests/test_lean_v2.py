@@ -484,7 +484,7 @@ class _FakeSupervisor:
         files=None,
         stash_epoch="",
     ):
-        from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
+        from sglang_live_update.ipc import LiveUpdateWorkerReqInput
 
         req = LiveUpdateWorkerReqInput(
             rid="r",

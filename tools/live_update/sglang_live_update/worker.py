@@ -108,13 +108,17 @@ class SchedulerAdapter:
             all_gather=control_request_all_gather_object,
         )
 
-    def filter_requests(self, requests):
+    def filter_requests(self, requests, kv_gate=None):
         if not self.closed and self.held:
-            requests, self.held = self.held + list(requests), []
+            requests, self.held = self.held + requests, []
+        # KVReleaseGate materializes its input. Check the update gate after it
+        # yields each item so a quiesce can still close the rest of this batch.
+        if kv_gate is not None:
+            requests = kv_gate.admit(requests)
         return self._iter_requests(requests) if requests else requests
 
     def _iter_requests(self, requests):
-        from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
+        from sglang_live_update.ipc import LiveUpdateWorkerReqInput
 
         for req in requests:
             if isinstance(req, LiveUpdateWorkerReqInput):
@@ -223,8 +227,8 @@ class SchedulerAdapter:
 
 def init_rank(scheduler, rank):
     from sglang_live_update.host import default_kernel_adapters
+    from sglang_live_update.ipc import LiveUpdateWorkerReqInput
 
-    from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
     from sglang.srt.utils.common import TypeBasedDispatcher
 
     recorder.bind_process(recorder.ProcessRole.RANK, rank)
@@ -260,7 +264,7 @@ _pending = _committed = None
 def handle_detokenizer_live_update(req):
     """One pending change, one undo slot. Commit replaces the slot only on finalize."""
     global _pending, _committed
-    from sglang.srt.managers.io_struct import LiveUpdateWorkerReqOutput
+    from sglang_live_update.ipc import LiveUpdateWorkerReqOutput
 
     def reply(ok=True, **extra):
         return LiveUpdateWorkerReqOutput(
