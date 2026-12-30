@@ -1368,27 +1368,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ]
 
         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
-            if poll is None:
-                continue
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
+            # Under PP, poll_and_all_reduce_pp returns None for a request that
+            # neither stage has classified as good/bad: it is still
+            # Bootstrapping. The timeout decision is already synchronized by
+            # request id above, so handle it before the None early-continue.
+            if poll in (None, KVPoll.Bootstrapping) and timeout_flags[i]:
+                error_message = (
+                    f"Decode prealloc timeout for request rank={self.tp_rank} "
+                    f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
+                    f"after {bootstrap_timeout}s"
+                )
+                logger.error(error_message)
+                prepare_abort(
+                    decode_req.req,
+                    error_message,
+                    status_code=HTTPStatus.GATEWAY_TIMEOUT,
+                )
+                if self.scheduler.metrics_reporter.enable_metrics:
+                    self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+                continue
+            if poll is None:
+                continue
             if poll == KVPoll.Bootstrapping:
-                if timeout_flags[i]:
-                    error_message = (
-                        f"Decode prealloc timeout for request rank={self.tp_rank} "
-                        f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=} "
-                        f"after {bootstrap_timeout}s"
-                    )
-                    logger.error(error_message)
-                    prepare_abort(
-                        decode_req.req,
-                        error_message,
-                        status_code=HTTPStatus.GATEWAY_TIMEOUT,
-                    )
-                    if self.scheduler.metrics_reporter.enable_metrics:
-                        self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
-            elif poll == KVPoll.WaitingForInput:
+                continue
+            if poll == KVPoll.WaitingForInput:
                 decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
