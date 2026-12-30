@@ -441,15 +441,18 @@ struct QuantTrait {
 // Flat schedule: one subwarp (kNumLanes) per group over a linear grid. With
 // kSortedRows, rows are in the sorted MoE layout and padding rows are skipped.
 // ---------------------------------------------------------------------------
+// One CTA of the flat schedule; block_idx lets a fused kernel place it after its
+// own CTAs.
 template <typename Trait, bool kUsePDL, bool kSortedRows = false>
-__global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_kernel(
-    const __grid_constant__ std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams> kernel_params) {
+SGL_DEVICE void per_token_group_quant_flat_block(
+    const std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams>& kernel_params,
+    const uint32_t block_idx) {
   using namespace device;
   const QuantKernelParams& params = detail::base_params(kernel_params);
   constexpr uint32_t kNumLanes = Trait::kNumLanes;
   constexpr uint32_t kWorkPerWarp = kWarpThreads / kNumLanes;
   const auto num_groups = params.scale.num_groups;
-  const auto global_tid = blockIdx.x * Trait::kBlockSize + threadIdx.x;
+  const auto global_tid = block_idx * Trait::kBlockSize + threadIdx.x;
   // only exit when the whole warp is invalid
   const auto global_warp_id = global_tid / kWarpThreads;
   const auto total_work = params.num_tokens * num_groups;
@@ -472,6 +475,12 @@ __global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_
   }
   Trait::run(params, 0, token_idx, group_idx, lane_id);
   PDLTriggerSecondary<kUsePDL>();
+}
+
+template <typename Trait, bool kUsePDL, bool kSortedRows = false>
+__global__ __launch_bounds__(Trait::kBlockSize) void per_token_group_quant_flat_kernel(
+    const __grid_constant__ std::conditional_t<kSortedRows, SortedQuantKernelParams, QuantKernelParams> kernel_params) {
+  per_token_group_quant_flat_block<Trait, kUsePDL, kSortedRows>(kernel_params, blockIdx.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -625,13 +634,17 @@ QuantHostContext<Trait> build_quant_context( //
   };
 }
 
+template <typename Trait>
+uint32_t flat_num_blocks(const QuantKernelParams& p) {
+  const int64_t total_threads = int64_t{p.num_tokens} * p.scale.num_groups * Trait::kNumLanes;
+  return static_cast<uint32_t>(host::div_ceil(total_threads, int64_t{Trait::kBlockSize}));
+}
+
 template <typename Trait, bool kUsePDL, bool kSortedRows, typename Params>
 void launch_flat_kernel(const QuantHostContext<Trait>& ctx, const Params& params) {
   using namespace host;
-  const auto& p = ctx.params;
-  const int64_t total_threads = int64_t{p.num_tokens} * p.scale.num_groups * Trait::kNumLanes;
-  if (total_threads == 0) return;
-  const uint32_t num_blocks = div_ceil(total_threads, int64_t{Trait::kBlockSize});
+  const uint32_t num_blocks = flat_num_blocks<Trait>(ctx.params);
+  if (num_blocks == 0) return;
   LaunchKernel(num_blocks, Trait::kBlockSize, ctx.device)
       .config({.use_pdl = kUsePDL})(per_token_group_quant_flat_kernel<Trait, kUsePDL, kSortedRows>, params);
 }
@@ -674,10 +687,19 @@ template <
     bool kRowMajor,
     bool kAligned,
     bool kFuseSiluAndMul,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kDenseSiluAndMul = false>
 struct PerTokenGroupQuantSortedKernel {
-  using Trait =
-      QuantTrait<InputType, QuantType, kGroupSize, kUe8m0, kPackedScale, kRowMajor, kAligned, kFuseSiluAndMul>;
+  using Trait = QuantTrait<
+      InputType,
+      QuantType,
+      kGroupSize,
+      kUe8m0,
+      kPackedScale,
+      kRowMajor,
+      kAligned,
+      kFuseSiluAndMul,
+      kDenseSiluAndMul>;
 
   /// \brief Flat quantization over the sorted, block-padded MoE layout.
   /// \param sorted_token_ids moe_align_block_size output; entries >= num_valid_tokens are padding.
