@@ -73,8 +73,8 @@ from sglang.srt.multimodal.processors.executor import run_media_batch
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     MAX_PIXELS,
     MIN_PIXELS,
-    DeferredVideoRetry,
     VIDEO_TOTAL_PIXELS,
+    DeferredVideoRetry,
     _get_processor_video_config,
     is_qwen4_vl_processor,
     normalize_qwen_chat_messages,
