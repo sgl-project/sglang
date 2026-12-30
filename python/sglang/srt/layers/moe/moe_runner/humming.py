@@ -175,6 +175,17 @@ class HummingRunnerCore(MoeRunnerCore):
         self.num_experts = config.num_local_experts
         self.global_num_experts = config.num_experts
         self.activation = config.activation
+        if self.activation == "situ":
+            if not config.is_gated or config.gate_up_interleaved:
+                raise ValueError("SiTU expects separate gate and up halves")
+            beta = config.gemm1_alpha
+            linear_beta = config.gemm1_clamp_limit
+            if beta is None or not math.isfinite(beta) or beta <= 0:
+                raise ValueError("SiTU requires a finite positive gate softcap")
+            if linear_beta is not None and (
+                not math.isfinite(linear_beta) or linear_beta <= 0
+            ):
+                raise ValueError("Invalid SiTU up-projection softcap")
         self.swiglu_limit = config.swiglu_limit
         self.layer: torch.nn.Module | None = None
         self.humming_gemm_configs = {}
@@ -362,6 +373,13 @@ class HummingRunnerCore(MoeRunnerCore):
         return buffers
 
     def apply_activation(self, inputs: torch.Tensor, outputs: torch.Tensor):
+        if self.activation == "situ":
+            from sglang.kernels.ops.activation import situ_and_mul
+
+            situ_and_mul(
+                inputs, outputs, self.config.gemm1_alpha, self.config.gemm1_clamp_limit
+            )
+            return
         if self.activation == "silu" and self.swiglu_limit is not None:
             from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
                 act_and_mul_triton,

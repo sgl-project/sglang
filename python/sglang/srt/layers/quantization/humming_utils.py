@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 import regex as re
 import torch
 from humming.layer import HummingInputSchema, HummingMethod
+from humming.ops import get_stream_k_locks_numel
 from humming.schema import BaseWeightSchema, HummingWeightSchema
 
 from sglang.srt.environ import envs
@@ -13,6 +14,17 @@ from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+
+def create_humming_locks(device: torch.device | None = None) -> torch.Tensor:
+    if device is None:
+        # Respect scoped allocation contexts, including CPU and meta loading.
+        device = torch.empty(0).device
+    # CPU-only weight preparation does not launch Stream-K kernels.
+    count = 1024
+    if device.type == "cuda" or torch.cuda.is_available():
+        count = get_stream_k_locks_numel(device if device.type == "cuda" else None)
+    return torch.zeros(count, dtype=torch.int32, device=device)
 
 
 def humming_is_layer_skipped(config: dict[str, Any], prefix: str):
@@ -143,7 +155,7 @@ def prepare_humming_moe_layer(layer: FusedMoE, quant_config: dict):
 
     if not hasattr(layer, "locks"):
         device = layer.w13_weight.device
-        locks = torch.zeros(1024, dtype=torch.int32, device=device)
+        locks = create_humming_locks(device)
         layer.register_buffer("locks", locks)
 
 

@@ -900,6 +900,7 @@ class HummingLinearMethod(LinearMethodBase):
         skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
+        from sglang.srt.layers.quantization.humming_utils import create_humming_locks
         from sglang.srt.model_loader.weight_utils import default_weight_loader
 
         layer.is_fallback = False
@@ -964,7 +965,7 @@ class HummingLinearMethod(LinearMethodBase):
             param = prepare_param(tensor, name, extra_attrs)
             setattr(layer, name, param)
 
-        locks = torch.zeros(1024, dtype=torch.int32)
+        locks = create_humming_locks()
         layer.register_buffer("locks", locks)
 
         if not hasattr(layer, "weight"):
@@ -1109,6 +1110,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         with_bias: bool = False,
         **extra_weight_attrs,
     ):
+        from sglang.srt.layers.quantization.humming_utils import create_humming_locks
         from sglang.srt.model_loader.weight_utils import default_weight_loader
 
         layer.num_experts = num_experts
@@ -1169,7 +1171,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
                 param = prepare_moe_param(tensor, name, extra_attrs)
                 setattr(layer, f"{sublayer_name}_{name}", param)
 
-        locks = torch.zeros(1024, dtype=torch.int32)
+        locks = create_humming_locks()
         layer.register_buffer("locks", locks)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
