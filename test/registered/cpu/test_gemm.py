@@ -109,6 +109,25 @@ class TestGemm(CustomTestCase):
         atol = rtol = precision[ref.dtype]
         torch.testing.assert_close(ref, out, atol=atol, rtol=rtol)
 
+    @parametrize(
+        M=[1, 3, 16, 64, 256],
+        N=[8, 36, 128, 256],
+        K=[53, 512],
+        dtype=[torch.bfloat16, torch.float16],
+        has_bias=[False, True],
+    )
+    def test_linear_bf16_fp32_cpu(self, M, N, K, dtype, has_bias):
+        mat1 = torch.randn(M, K, dtype=dtype) * 0.25
+        mat2 = torch.randn(N, K, dtype=torch.float32) * 0.25
+        bias = torch.randn(N, dtype=torch.float32) * 0.1 if has_bias else None
+
+        ref = torch.nn.functional.linear(mat1.float(), mat2, bias)
+        out = torch.ops.sgl_kernel.linear_bf16_fp32_cpu(mat1, mat2, bias)
+
+        self.assertEqual(out.dtype, torch.float32)
+        tol = 1e-3 if (dtype == torch.bfloat16 and M >= 64 and K % 32 == 0) else 1e-4
+        torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+
     @parametrize(M=[2, 128], N=[32 * 12], K=[32 * 17], has_bias=[False, True])
     def test_int8_gemm(self, M, N, K, has_bias):
         dtype = torch.bfloat16

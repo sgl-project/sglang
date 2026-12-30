@@ -401,6 +401,92 @@ inline void brgemm_with_post_op(
   BrgemmPostOp<out_t, scale_mode, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc, scale_bias);
 }
 
+// Choose K-split factor for skinny/small-M linear kernels (weight_packed_linear and linear_bf16_fp32_cpu).
+template <typename weight_t>
+inline int64_t choose_splitk_splits(int64_t M, int64_t N, int64_t K) {
+  if constexpr (std::is_same_v<weight_t, at::Half>) {
+    return 1;
+  }
+  constexpr int64_t kBlockM = std::is_same_v<weight_t, float> ? 4 : block_size_m();
+  constexpr int64_t kBlockN = block_size_n();
+  constexpr int64_t kMinKPerSplit = 4 * TILE_K;  // 128 elements
+  constexpr int64_t kTinyWeightElems = std::is_same_v<weight_t, float> ? 16384 : 32768;
+  // Skip Split-K (and OpenMP via parallel_2d(1, 1)) for tiny weights where fork/join dominates.
+  if (M <= 4 && N * K <= kTinyWeightElems) {
+    return 1;
+  }
+  const int64_t num_threads = at::get_num_threads();
+  const int64_t mn_tasks = div_up(M, kBlockM) * div_up(N, kBlockN);
+  if (num_threads <= 1 || mn_tasks >= num_threads || K < 2 * kMinKPerSplit) {
+    return 1;
+  }
+  const int64_t target_splits = num_threads / mn_tasks;
+  const int64_t max_k_splits = K / kMinKPerSplit;
+  return std::min(target_splits, max_k_splits);
+}
+
+// Reduce k_splits FP32 partial tiles [k_splits, tile_m, BLOCK_N] into out [mb_size, nb_size] with optional bias.
+template <typename out_t, bool has_bias>
+inline void reduce_splitk_tile(
+    out_t* __restrict__ out,
+    const float* __restrict__ tile_partials,
+    const float* __restrict__ bias,
+    int64_t mb_size,
+    int64_t nb_size,
+    int64_t k_splits,
+    int64_t tile_m,
+    int64_t out_strideM) {
+  constexpr int64_t BLOCK_N = block_size_n();
+  const int64_t split_stride = tile_m * BLOCK_N;
+#if defined(CPU_CAPABILITY_AVX512)
+  for (int64_t m = 0; m < mb_size; ++m) {
+    out_t* out_row = out + m * out_strideM;
+    const float* base_row = tile_partials + m * BLOCK_N;
+    int64_t n = 0;
+    for (; n <= nb_size - 16; n += 16) {
+      __m512 acc = has_bias ? _mm512_loadu_ps(bias + n) : _mm512_setzero_ps();
+      for (int64_t ks = 0; ks < k_splits; ++ks) {
+        acc = _mm512_add_ps(acc, _mm512_loadu_ps(base_row + ks * split_stride + n));
+      }
+      if constexpr (std::is_same_v<out_t, float>) {
+        _mm512_storeu_ps(out_row + n, acc);
+      } else if constexpr (std::is_same_v<out_t, at::BFloat16>) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + n), (__m256i)(_mm512_cvtneps_pbh(acc)));
+      } else {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + n), _mm512_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
+      }
+    }
+    if (n < nb_size) {
+      const __mmask16 mask = static_cast<__mmask16>((1U << (nb_size - n)) - 1);
+      __m512 acc = has_bias ? _mm512_maskz_loadu_ps(mask, bias + n) : _mm512_setzero_ps();
+      for (int64_t ks = 0; ks < k_splits; ++ks) {
+        acc = _mm512_add_ps(acc, _mm512_maskz_loadu_ps(mask, base_row + ks * split_stride + n));
+      }
+      if constexpr (std::is_same_v<out_t, float>) {
+        _mm512_mask_storeu_ps(out_row + n, mask, acc);
+      } else if constexpr (std::is_same_v<out_t, at::BFloat16>) {
+        _mm256_mask_storeu_epi16(reinterpret_cast<__m256i*>(out_row + n), mask, (__m256i)(_mm512_cvtneps_pbh(acc)));
+      } else {
+        _mm256_mask_storeu_epi16(
+            reinterpret_cast<__m256i*>(out_row + n), mask, _mm512_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
+      }
+    }
+  }
+#else
+  for (int64_t m = 0; m < mb_size; ++m) {
+    out_t* out_row = out + m * out_strideM;
+    const float* base_row = tile_partials + m * BLOCK_N;
+    for (int64_t n = 0; n < nb_size; ++n) {
+      float acc = has_bias ? bias[n] : 0.f;
+      for (int64_t ks = 0; ks < k_splits; ++ks) {
+        acc += base_row[ks * split_stride + n];
+      }
+      out_row[n] = static_cast<out_t>(acc);
+    }
+  }
+#endif
+}
+
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
@@ -410,6 +496,9 @@ at::Tensor weight_packed_linear(
     const std::optional<at::Tensor>& bias,
     bool is_vnni,
     std::optional<at::ScalarType> out_dtype = std::nullopt);
+
+at::Tensor
+linear_bf16_fp32_cpu(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias = std::nullopt);
 
 // pack mxfp4 e8m0 scales for w4a16
 at::Tensor convert_scale_packed(at::Tensor& scale);

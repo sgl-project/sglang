@@ -852,6 +852,12 @@ def register_fake_ops(tp_size: int):
             output_shape, dtype=out_dtype if out_dtype is not None else mat1.dtype
         )
 
+    @register_cpu_compile_fake("linear_bf16_fp32_cpu")
+    def _(mat1, mat2, bias=None):
+        output_shape = list(mat1.shape)
+        output_shape[-1] = mat2.shape[0]
+        return mat1.new_empty(output_shape, dtype=torch.float32)
+
     @register_cpu_compile_fake("per_token_quant_int8_cpu")
     def _(input):
         M = input.shape[0]

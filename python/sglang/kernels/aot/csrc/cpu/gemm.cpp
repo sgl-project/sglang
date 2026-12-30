@@ -494,88 +494,6 @@ void tinygemm_kernel(
 #undef LAUNCH_TINYGEMM_KERNEL_NN_ROW
 #undef LAUNCH_TINYGEMM_KERNEL_NN_REMAINDER
 
-inline int64_t choose_splitk_splits(at::ScalarType dtype, int64_t M, int64_t N, int64_t K) {
-  if (dtype != at::kBFloat16) {
-    return 1;
-  }
-  constexpr int64_t BLOCK_M = block_size_m();
-  constexpr int64_t BLOCK_N = block_size_n();
-  constexpr int64_t kMinKPerSplit = 4 * TILE_K;  // 128 elements
-  // Skip Split-K (and OpenMP via parallel_2d(1, 1)) for tiny weights where fork/join dominates.
-  if (M <= 4 && N * K <= 32768) {
-    return 1;
-  }
-  const int64_t num_threads = at::get_num_threads();
-  const int64_t mn_tasks = div_up(M, BLOCK_M) * div_up(N, BLOCK_N);
-  if (num_threads <= 1 || mn_tasks >= num_threads || K < 2 * kMinKPerSplit) {
-    return 1;
-  }
-  const int64_t target_splits = num_threads / mn_tasks;
-  const int64_t max_k_splits = K / kMinKPerSplit;
-  return std::min(target_splits, max_k_splits);
-}
-
-template <typename out_t, bool has_bias>
-inline void reduce_splitk_tile(
-    out_t* __restrict__ out,
-    const float* __restrict__ tile_partials,
-    const float* __restrict__ bias,
-    int64_t mb_size,
-    int64_t nb_size,
-    int64_t k_splits,
-    int64_t tile_m,
-    int64_t out_strideM) {
-  constexpr int64_t BLOCK_N = block_size_n();
-  const int64_t split_stride = tile_m * BLOCK_N;
-#if defined(CPU_CAPABILITY_AVX512)
-  for (int64_t m = 0; m < mb_size; ++m) {
-    out_t* out_row = out + m * out_strideM;
-    const float* base_row = tile_partials + m * BLOCK_N;
-    int64_t n = 0;
-    for (; n <= nb_size - 16; n += 16) {
-      __m512 acc = has_bias ? _mm512_loadu_ps(bias + n) : _mm512_setzero_ps();
-      for (int64_t ks = 0; ks < k_splits; ++ks) {
-        acc = _mm512_add_ps(acc, _mm512_loadu_ps(base_row + ks * split_stride + n));
-      }
-      if constexpr (std::is_same_v<out_t, float>) {
-        _mm512_storeu_ps(out_row + n, acc);
-      } else if constexpr (std::is_same_v<out_t, at::BFloat16>) {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + n), (__m256i)(_mm512_cvtneps_pbh(acc)));
-      } else {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_row + n), _mm512_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
-      }
-    }
-    if (n < nb_size) {
-      const __mmask16 mask = static_cast<__mmask16>((1U << (nb_size - n)) - 1);
-      __m512 acc = has_bias ? _mm512_maskz_loadu_ps(mask, bias + n) : _mm512_setzero_ps();
-      for (int64_t ks = 0; ks < k_splits; ++ks) {
-        acc = _mm512_add_ps(acc, _mm512_maskz_loadu_ps(mask, base_row + ks * split_stride + n));
-      }
-      if constexpr (std::is_same_v<out_t, float>) {
-        _mm512_mask_storeu_ps(out_row + n, mask, acc);
-      } else if constexpr (std::is_same_v<out_t, at::BFloat16>) {
-        _mm256_mask_storeu_epi16(reinterpret_cast<__m256i*>(out_row + n), mask, (__m256i)(_mm512_cvtneps_pbh(acc)));
-      } else {
-        _mm256_mask_storeu_epi16(
-            reinterpret_cast<__m256i*>(out_row + n), mask, _mm512_cvtps_ph(acc, _MM_FROUND_TO_NEAREST_INT));
-      }
-    }
-  }
-#else
-  for (int64_t m = 0; m < mb_size; ++m) {
-    out_t* out_row = out + m * out_strideM;
-    const float* base_row = tile_partials + m * BLOCK_N;
-    for (int64_t n = 0; n < nb_size; ++n) {
-      float acc = has_bias ? bias[n] : 0.f;
-      for (int64_t ks = 0; ks < k_splits; ++ks) {
-        acc += base_row[ks * split_stride + n];
-      }
-      out_row[n] = static_cast<out_t>(acc);
-    }
-  }
-#endif
-}
-
 template <typename scalar_t, typename out_t>
 void weight_packed_linear_kernel_impl(
     out_t* __restrict__ out,
@@ -983,10 +901,9 @@ at::Tensor weight_packed_linear(
     bias_data = bias.value().data_ptr<float>();
   }
 
-  const int64_t k_splits = choose_splitk_splits(dispatch_type, M, N, K);
-
   CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(dispatch_type, output_type, [&] {
     using out_t = param_t;
+    const int64_t k_splits = choose_splitk_splits<scalar_t>(M, N, K);
     if (k_splits > 1) {
       weight_packed_linear_splitk_kernel_impl<scalar_t, out_t>(
           out.data_ptr<out_t>(),
@@ -1063,9 +980,9 @@ at::Tensor fused_linear_sigmoid_mul(
 
   cpu::Workspace ws;
   float* gates = ws.alloc<float>(M);
-  const int64_t k_splits = choose_splitk_splits(dispatch_type, M, 1, K);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(dispatch_type, "fused_linear_sigmoid_mul", [&] {
+    const int64_t k_splits = choose_splitk_splits<scalar_t>(M, 1, K);
     if (k_splits > 1) {
       weight_packed_linear_splitk_kernel_impl<scalar_t, float>(
           gates, mat1.data_ptr<scalar_t>(), packed_w.data_ptr<scalar_t>(), nullptr, M, 1, K, mat1_strideM, 1, k_splits);
