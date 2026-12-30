@@ -17,8 +17,10 @@ from common_utils import (
     get_config_n,
     get_configs_compute_bound,
     get_default_batch_sizes,
+    get_interval_validation_points,
     get_model_config,
     save_configs,
+    select_best_config_over_interval,
     sort_config,
 )
 from ray.experimental.tqdm_ray import tqdm
@@ -69,6 +71,31 @@ def get_runtime_down_config(
     if down_configs is None:
         return None
     return down_configs[min(down_configs.keys(), key=lambda x: abs(x - num_tokens))]
+
+
+def get_runtime_existing_up_config(
+    num_tokens: int,
+    num_experts: int,
+    shard_intermediate_size: int,
+    dtype_str: Optional[str],
+    per_channel_quant: bool,
+    block_shape: Optional[List[int]],
+    is_gated: bool,
+    use_int4_w4a16: bool,
+) -> Optional[Dict[str, Any]]:
+    """The currently shipped up config at this batch size, if a config file exists."""
+    up_configs = get_moe_configs(
+        num_experts,
+        get_config_n(shard_intermediate_size, is_gated, use_int4_w4a16),
+        dtype_str,
+        block_shape[0] if block_shape else 0,
+        block_shape[1] if block_shape else 0,
+        per_channel_quant=per_channel_quant,
+        down_moe=False,
+    )
+    if up_configs is None:
+        return None
+    return up_configs[min(up_configs.keys(), key=lambda x: abs(x - num_tokens))]
 
 
 def benchmark_config(
@@ -393,9 +420,13 @@ class BenchmarkWorker:
         search_space: List[Dict[str, int]],
         activation: str = "silu",
         is_gated: bool = True,
+        validation_batch_sizes: Optional[List[int]] = None,
+        validate_top_k: int = 8,
+        interval_objective: str = "minimax",
     ) -> Dict[str, int]:
         best_config = None
         best_time = float("inf")
+        scored_candidates: List[Tuple[float, Dict[str, int]]] = []
         dtype_str = get_config_dtype_str(
             dtype,
             use_int8_w8a16=use_int8_w8a16,
@@ -453,12 +484,112 @@ class BenchmarkWorker:
                     # Some configurations may be invalid and fail to compile.
                     continue
 
+                scored_candidates.append((kernel_time, config))
                 if kernel_time < best_time:
                     best_time = kernel_time
                     best_config = config
+
+            assert best_config is not None
+            extra_probes = [
+                m
+                for m in (validation_batch_sizes or [])
+                if m != num_tokens
+            ]
+            if extra_probes and validate_top_k > 0:
+                scored_candidates.sort(key=lambda item: item[0])
+                finalists: List[Tuple[Dict[str, int], Dict[int, float]]] = []
+                seen_keys = set()
+                for key_time, cfg in scored_candidates:
+                    sig = tuple(sorted(sort_config(cfg).items()))
+                    if sig in seen_keys:
+                        continue
+                    seen_keys.add(sig)
+                    finalists.append((cfg, {num_tokens: key_time}))
+                    if len(finalists) >= validate_top_k:
+                        break
+
+                existing_cfg = get_runtime_existing_up_config(
+                    num_tokens,
+                    num_experts,
+                    shard_intermediate_size,
+                    dtype_str,
+                    per_channel_quant,
+                    block_shape,
+                    is_gated=is_gated,
+                    use_int4_w4a16=use_int4_w4a16,
+                )
+                if existing_cfg is not None:
+                    sig = tuple(sorted(sort_config(existing_cfg).items()))
+                    if sig not in seen_keys:
+                        seen_keys.add(sig)
+                        finalists.append((existing_cfg, {}))
+
+                probe_down_configs = {
+                    m: get_runtime_down_config(
+                        m,
+                        num_experts,
+                        shard_intermediate_size,
+                        dtype_str,
+                        per_channel_quant,
+                        block_shape,
+                        is_gated=is_gated,
+                        use_int4_w4a16=use_int4_w4a16,
+                    )
+                    for m in [num_tokens, *extra_probes]
+                }
+
+                validated: List[Tuple[Dict[str, int], Dict[int, float]]] = []
+                for cfg, times in finalists:
+                    ok = True
+                    for m in [num_tokens, *extra_probes]:
+                        if m in times:
+                            continue
+                        probe_down = probe_down_configs[m]
+                        try:
+                            times[m] = benchmark_config(
+                                cfg,
+                                m,
+                                num_experts,
+                                shard_intermediate_size,
+                                hidden_size,
+                                topk,
+                                dtype,
+                                use_fp8_w8a8,
+                                use_int8_w8a8,
+                                use_int8_w8a16,
+                                use_int4_w4a16,
+                                per_channel_quant,
+                                block_shape,
+                                num_iters=10,
+                                activation=activation,
+                                is_gated=is_gated,
+                                down_config=(
+                                    probe_down if probe_down is not None else cfg
+                                ),
+                            )
+                        except (triton.runtime.autotuner.OutOfResources, RuntimeError):
+                            ok = False
+                            break
+                    if ok:
+                        validated.append((cfg, times))
+
+                if validated:
+                    best_config, summary = select_best_config_over_interval(
+                        validated,
+                        key=num_tokens,
+                        objective=interval_objective,
+                    )
+                    if summary["changed"]:
+                        print(
+                            f"[Interval validation key={num_tokens}, probes={summary['probe_points']}, "
+                            f"objective={interval_objective}] Replaced key-only pick "
+                            f"(times={summary['key_only_times_us']}, ratios={summary['key_only_ratios']}) "
+                            f"with interval winner (times={summary['winner_times_us']}, "
+                            f"ratios={summary['winner_ratios']})"
+                        )
+
         now = datetime.now()
         print(f"{now.ctime()}] Completed tuning for batch_size={num_tokens}")
-        assert best_config is not None
         return best_config
 
 
@@ -566,6 +697,13 @@ def main(args: argparse.Namespace):
                     search_space,
                     activation,
                     is_gated,
+                    (
+                        get_interval_validation_points(batch_size, batch_sizes)
+                        if args.validate_interval_top_k > 0 and len(batch_sizes) > 1
+                        else None
+                    ),
+                    args.validate_interval_top_k,
+                    args.interval_objective,
                 )
                 for batch_size in batch_sizes
             ],
@@ -640,6 +778,23 @@ if __name__ == "__main__":
         help="JSON file containing an explicit list of Triton configs to evaluate with --tune.",
     )
     parser.add_argument("--disable-shared-experts-fusion", action="store_true")
+    parser.add_argument(
+        "--validate-interval-top-k",
+        type=int,
+        default=8,
+        help=(
+            "Re-benchmark the top-K candidates (plus any existing shipped config) "
+            "at the batch-size boundaries each key serves to avoid regressions "
+            "between tuned keys. Set to 0 to disable interval validation."
+        ),
+    )
+    parser.add_argument(
+        "--interval-objective",
+        type=str,
+        choices=["minimax", "geomean"],
+        default="minimax",
+        help="Selection objective across a key's served batch-size interval.",
+    )
     args = parser.parse_args()
 
     main(args)

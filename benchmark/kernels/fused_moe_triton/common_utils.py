@@ -1,6 +1,7 @@
 import json
+import math
 from types import SimpleNamespace
-from typing import Dict, List, Tuple, TypedDict
+from typing import Any, Dict, List, Optional, Sequence, Tuple, TypedDict
 
 import torch
 
@@ -374,3 +375,122 @@ def get_default_batch_sizes() -> List[int]:
         3072,
         4096,
     ]
+
+
+def get_key_served_interval(key: int, all_keys: Sequence[int]) -> Tuple[int, int]:
+    """Return inclusive ``(low, high)`` batch sizes served by ``key`` at runtime.
+
+    Mirrors ``try_get_optimal_moe_config``'s nearest-key lookup:
+    ``min(sorted_keys, key=lambda x: abs(x - M))``, where exact midpoints tie-break
+    to the smaller key.
+    """
+    sorted_keys = sorted(set(int(k) for k in all_keys))
+    if key not in sorted_keys:
+        raise ValueError(f"key {key} not found in all_keys={sorted_keys}")
+    idx = sorted_keys.index(key)
+    low = 1 if idx == 0 else ((sorted_keys[idx - 1] + key) // 2) + 1
+    high = key if idx == len(sorted_keys) - 1 else (key + sorted_keys[idx + 1]) // 2
+    return low, high
+
+
+def get_interval_validation_points(
+    key: int, all_keys: Sequence[int]
+) -> List[int]:
+    """Return probe batch sizes covering ``key`` and its served interval bounds.
+
+    Always places ``key`` first, followed by distinct upper and lower endpoints of
+    ``get_key_served_interval(key, all_keys)``.
+    """
+    low, high = get_key_served_interval(key, all_keys)
+    points = [int(key)]
+    for m in (high, low):
+        if m not in points:
+            points.append(m)
+    return points
+
+
+def select_best_config_over_interval(
+    candidates: Sequence[Tuple[BenchmarkConfig, Dict[int, float]]],
+    *,
+    key: int,
+    objective: str = "minimax",
+) -> Tuple[BenchmarkConfig, Dict[str, Any]]:
+    """Pick the best config across all batch sizes served by ``key``.
+
+    Each candidate is ``(config, {batch_size: latency_us})``. Slowdowns are
+    normalized per batch size against the fastest candidate at that batch size so
+    larger batch sizes do not dominate purely by absolute latency.
+
+    Objectives:
+      - ``"minimax"``: minimize the worst-case relative slowdown across probe
+        batch sizes, tie-breaking by geometric-mean slowdown then key latency.
+      - ``"geomean"``: minimize the geometric-mean relative slowdown across probe
+        batch sizes, tie-breaking by worst-case slowdown then key latency.
+    """
+    if objective not in ("minimax", "geomean"):
+        raise ValueError(
+            f"Unsupported interval objective {objective!r}; expected 'minimax' or 'geomean'"
+        )
+    if not candidates:
+        raise ValueError("candidates must be non-empty")
+
+    # Determine common probe batch sizes from the first valid candidate that includes `key`.
+    probe_points: Optional[List[int]] = None
+    for _, times in candidates:
+        if key in times and all(math.isfinite(v) and v > 0 for v in times.values()):
+            probe_points = sorted(times.keys())
+            break
+    if not probe_points:
+        raise ValueError(f"No valid candidate timings found for key={key}")
+
+    valid = [
+        (cfg, times)
+        for cfg, times in candidates
+        if all(
+            m in times and math.isfinite(times[m]) and times[m] > 0
+            for m in probe_points
+        )
+    ]
+    if not valid:
+        raise ValueError(
+            f"No candidate has finite positive timings across probe points {probe_points}"
+        )
+
+    best_per_m = {m: min(times[m] for _, times in valid) for m in probe_points}
+
+    def _metrics(times: Dict[int, float]) -> Tuple[float, float, Dict[int, float]]:
+        ratios = {m: times[m] / best_per_m[m] for m in probe_points}
+        max_ratio = max(ratios.values())
+        geomean_ratio = math.exp(
+            sum(math.log(r) for r in ratios.values()) / len(probe_points)
+        )
+        return max_ratio, geomean_ratio, ratios
+
+    key_only_cfg, key_only_times = min(valid, key=lambda item: item[1][key])
+    _, _, key_only_ratios = _metrics(key_only_times)
+
+    def _score(item: Tuple[BenchmarkConfig, Dict[int, float]]):
+        _, times = item
+        max_r, geo_r, _ = _metrics(times)
+        if objective == "minimax":
+            return (max_r, geo_r, times[key])
+        return (geo_r, max_r, times[key])
+
+    winner_cfg, winner_times = min(valid, key=_score)
+    winner_max_r, winner_geo_r, winner_ratios = _metrics(winner_times)
+
+    summary = {
+        "key": key,
+        "probe_points": probe_points,
+        "objective": objective,
+        "changed": sort_config(winner_cfg) != sort_config(key_only_cfg),
+        "key_only_config": key_only_cfg,
+        "winner_config": winner_cfg,
+        "key_only_times_us": dict(key_only_times),
+        "winner_times_us": dict(winner_times),
+        "key_only_ratios": key_only_ratios,
+        "winner_ratios": winner_ratios,
+        "winner_max_ratio": winner_max_r,
+        "winner_geomean_ratio": winner_geo_r,
+    }
+    return winner_cfg, summary
