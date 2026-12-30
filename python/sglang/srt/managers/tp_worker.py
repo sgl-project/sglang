@@ -55,6 +55,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     allocate_runner_memory_pool,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.graph_memory_usage import (
@@ -89,6 +90,10 @@ logger = logging.getLogger(__name__)
 
 
 class BaseTpWorker(ABC):
+    def enable_execution_lookahead(self) -> Optional[Callable[..., None]]:
+        """Enable worker-managed lookahead and return its scheduler fence."""
+        return None
+
     @abstractmethod
     def forward_batch_generation(self, forward_batch: ForwardBatch):
         pass
@@ -297,6 +302,20 @@ class BaseTpWorker(ABC):
 
 class TpModelWorker(BaseTpWorker):
     """A tensor parallel model worker."""
+
+    def enable_execution_lookahead(self) -> Optional[Callable[..., None]]:
+        if (
+            get_exec().graph.mps_execution_backend != "mlx-compiled"
+            or get_exec().graph.cuda_graph_config.decode.backend == Backend.DISABLED
+        ):
+            return None
+        from sglang.srt.hardware_backend.mps.compiled_runner import CompiledMlxRunner
+
+        runner = self.model_runner.decode_cuda_graph_runner
+        if not isinstance(runner, CompiledMlxRunner):
+            raise RuntimeError("Asynchronous MPS decode requires the compiled runner")
+        runner.enable_lookahead()
+        return runner.drain
 
     def __init__(
         self,

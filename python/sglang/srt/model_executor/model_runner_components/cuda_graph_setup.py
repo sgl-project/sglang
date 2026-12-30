@@ -488,8 +488,21 @@ def capture_cuda_graphs(
     )
 
     decode_runner: Optional[BaseRunner] = None
+    if (
+        model_runner.device == "mps"
+        and get_exec().graph.cuda_graph_config.decode.backend == Backend.DISABLED
+    ):
+        capture_decode_cuda_graph = False
     if capture_decode_cuda_graph:
-        if current_platform.capabilities.graph_capture:
+        if (
+            model_runner.device == "mps"
+            and get_exec().graph.mps_execution_backend == "mlx-compiled"
+        ):
+            decode_runner = _capture_mlx_graph(
+                model_runner=model_runner,
+                phase="draft_decode" if model_runner.is_draft_worker else "decode",
+            )
+        elif current_platform.capabilities.graph_capture:
             decode_runner = capture_decode_graph(
                 model_runner=model_runner, prefill_runner=prefill_runner
             )
@@ -526,6 +539,19 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+def _capture_mlx_graph(
+    *, model_runner: ModelRunner, phase: str, prefill: bool = False
+) -> BaseRunner:
+    from sglang.srt.hardware_backend.mps.compiled_runner import CompiledMlxRunner
+
+    with measure_graph_capture(
+        phase=phase, device=model_runner.device, gpu_id=model_runner.gpu_id
+    ) as capture:
+        runner = CompiledMlxRunner(model_runner, prefill=prefill)
+    runner.capture_usage = capture.usage
+    return runner
+
+
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
@@ -537,6 +563,16 @@ def capture_prefill_graph(
     memory_phase = "draft_prefill" if model_runner.is_draft_worker else "prefill"
     role = "draft" if model_runner.is_draft_worker else "target"
 
+    if model_runner.device == "mps":
+        if (
+            model_runner.is_draft_worker
+            or get_exec().graph.mps_execution_backend != "mlx-compiled"
+            or get_exec().graph.cuda_graph_config.prefill.backend != Backend.FULL
+        ):
+            return eager_runner
+        return _capture_mlx_graph(
+            model_runner=model_runner, phase=memory_phase, prefill=True
+        )
     # CPU prefill graph capture is owned by CPUGraphRunner; keep the shared
     # setup path eager for unsupported CPU configurations.
     if getattr(model_runner, "device", None) == "cpu":

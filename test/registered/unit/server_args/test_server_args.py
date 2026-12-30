@@ -208,6 +208,32 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             POSITIONAL_FIELD_ORDER,
         )
 
+    def test_mps_backend_preserves_existing_positional_slots(self):
+        """Adding the MPS backend must not reinterpret pre-existing positional calls."""
+        fields = msgspec.structs.fields(ServerArgs)
+        for index, name in (
+            (563, "disable_multimodal"),
+            (567, "enable_dsa_fp4_indexer"),
+            (568, "dense_dwdp_size"),
+            (569, "weight_cache_transport"),
+            (585, "disaggregation_decode_first_token_stream"),
+            (640, "mps_execution_backend"),
+        ):
+            with self.subTest(index=index):
+                self.assertEqual(fields[index].name, name)
+        defaults = ServerArgs(model_path="dummy")
+        positional = [getattr(defaults, field.name) for field in fields[:640]]
+        positional[567:570] = [True, 2, "shm"]
+        positional[585] = "first_decode"
+
+        args = ServerArgs(*positional)
+
+        self.assertTrue(args.enable_dsa_fp4_indexer)
+        self.assertEqual(args.dense_dwdp_size, 2)
+        self.assertEqual(args.weight_cache_transport, "shm")
+        self.assertEqual(args.disaggregation_decode_first_token_stream, "first_decode")
+        self.assertEqual(args.mps_execution_backend, "eager")
+
 
 class TestMuseSparkLaunchDefaults(CustomTestCase):
     """Minimal recipes must resolve before generic memory/backend defaults."""

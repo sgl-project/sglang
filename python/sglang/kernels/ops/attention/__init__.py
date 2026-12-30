@@ -1,4 +1,4 @@
-"""Attention compute kernels (Triton): decode / extend / prefill / metadata.
+"""Attention compute kernels: decode / extend / prefill / metadata.
 
 The Triton kernels migrated here live in this package
 (``sglang.kernels.ops.attention.<module>``); import them from there. Their
@@ -15,6 +15,13 @@ from sglang.kernels.fused_op import register_cuda_fused_op
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+
+register_op(
+    "attention.mlx_radix_decode",
+    KernelBackend.AOT,
+    capabilities=frozenset({CapabilityRequirement(device=spec.DeviceType.MPS)}),
+    target="sglang.kernels.ops.attention.mlx.radix_attention:radix_decode",
+)
 
 if TYPE_CHECKING:
     import torch
