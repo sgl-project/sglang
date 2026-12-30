@@ -3311,9 +3311,7 @@ class AscendAttnBackend(AttentionBackend):
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
 
-    def _forward_mha_with_lse(
-        self, q, k, v, layer, forward_batch, save_kv_cache, **kwargs
-    ):
+    def _forward_mha_with_lse(self, q, k, v, layer, forward_batch, save_kv_cache, **kwargs):
         """Eager reference path: gather paged KV and request BSND FIA LSE.
 
         Intentionally per-request, not graph-safe or intended for throughput.
@@ -3345,7 +3343,10 @@ class AscendAttnBackend(AttentionBackend):
                 self.runner_ids, self.forward_metadata.swa_out_cache_loc
             )
             self.token_to_kv_pool.set_kv_buffer(
-                layer, KVWriteLoc(forward_batch.out_cache_loc, window_locs=window_locs), k, v
+                layer,
+                KVWriteLoc(forward_batch.out_cache_loc, window_locs=window_locs),
+                k,
+                v,
             )
         key_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
             -1, layer.tp_k_head_num, layer.qk_head_dim
@@ -3379,24 +3380,27 @@ class AscendAttnBackend(AttentionBackend):
             keys = key_cache[indices].unsqueeze(0).contiguous()
             values = value_cache[indices].unsqueeze(0).contiguous()
             result, row_lse = torch_npu.npu_fused_infer_attention_score(
-                query[offset:offset + query_len].unsqueeze(0).contiguous(),
-                keys, values,
+                query[offset : offset + query_len].unsqueeze(0).contiguous(),
+                keys,
+                values,
                 num_heads=layer.tp_q_head_num,
                 num_key_value_heads=layer.tp_k_head_num,
-                input_layout="BSND", scale=layer.scaling,
-                atten_mask=self.fia_mask,
+                input_layout="BSND",
+                scale=layer.scaling,
+                # For one query the gather already contains only visible keys.
+                atten_mask=None if query_len == 1 else self.fia_mask,
                 sparse_mode=sparse_mode,
-                pre_tokens=(
-                    FULL_ATTENTION_WINDOW if pre_tokens is None else pre_tokens
-                ),
+                pre_tokens=(FULL_ATTENTION_WINDOW if pre_tokens is None else pre_tokens),
                 next_tokens=0,
                 softmax_lse_flag=True,
             )
             expected = (1, layer.tp_q_head_num, query_len, 1)
             if tuple(row_lse.shape) != expected:
-                raise RuntimeError(f"Unsupported FIA LSE layout {row_lse.shape}; expected {expected}.")
-            output[offset:offset + query_len] = result[0]
-            lse[offset:offset + query_len] = row_lse[0, :, :, 0].transpose(0, 1)
+                raise RuntimeError(
+                    f"Unsupported FIA LSE layout {row_lse.shape}; expected {expected}."
+                )
+            output[offset : offset + query_len] = result[0]
+            lse[offset : offset + query_len] = row_lse[0, :, :, 0].transpose(0, 1)
             offset += query_len
         return output, lse
 

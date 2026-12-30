@@ -2,6 +2,7 @@
 Unit tests for the Ascend attention backends.
 """
 
+import math
 import sys
 import unittest
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=5, suite="extra-a-test-npu")
+register_npu_ci(est_time=10, suite="extra-b-test-1-npu-a3")
 
 maybe_stub_npu()  # must precede any import that pulls in torch_npu
 
@@ -1492,7 +1494,7 @@ class TestForwardMixedReturnLse(CustomTestCase):
         keyword there raised TypeError for models (IQuest-Q1) that always ask
         for LSE, before forward_extend could serve the request.
         """
-        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend, *_ = _make_flash_attn_backend()
         seen = []
 
         def fake_forward_extend(*args, **kwargs):
@@ -1515,31 +1517,24 @@ class TestForwardMixedReturnLse(CustomTestCase):
 
 
 class TestMhaLseWindowedGather(CustomTestCase):
-    def _run(self, *, seq_lens, query_lens, sliding_window_size):
+    def _make_case(self, query, key_cache, value_cache, window):
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
-        head_dim, kv_heads, heads = 8, 1, 2
-        pool_size = max(seq_lens)
-        key_cache = torch.arange(
-            pool_size * kv_heads * head_dim, dtype=torch.bfloat16
-        ).view(pool_size, kv_heads, head_dim)
-        pool = SimpleNamespace(
-            get_key_buffer=lambda _layer_id: key_cache,
-            get_value_buffer=lambda _layer_id: key_cache,
-        )
-        req_to_token = torch.arange(pool_size, dtype=torch.int32).view(1, -1)
+        query_len, heads, head_dim = query.shape
+        seq_len, kv_heads, _ = key_cache.shape
+        req_to_token = torch.arange(seq_len, dtype=torch.int32, device=query.device)
 
-        backend = AscendAttnBackend.__new__(AscendAttnBackend)
-        backend.use_mla = False
-        backend.graph_mode = False
-        backend.use_quant_flash_attn = False
-        backend.use_alibi = False
-        backend.attn_cp_size = 1
-        backend.dcp_size = 1
-        backend.is_hybrid_swa = False
-        backend.fia_mask = torch.zeros(8, 8, dtype=torch.bool)
-        backend.token_to_kv_pool = pool
-        backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+        backend, *_ = _make_flash_attn_backend()
+        backend.fia_mask = AscendAttnMaskBuilder.generate_mask_flag(2048).to(
+            query.device
+        )
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_key_buffer=lambda _layer_id: key_cache,
+            get_value_buffer=lambda _layer_id: value_cache,
+        )
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=req_to_token.unsqueeze(0)
+        )
         backend.forward_metadata = SimpleNamespace()
 
         layer = SimpleNamespace(
@@ -1552,28 +1547,32 @@ class TestMhaLseWindowedGather(CustomTestCase):
             tp_v_head_num=kv_heads,
             qk_head_dim=head_dim,
             v_head_dim=head_dim,
-            sliding_window_size=sliding_window_size,
+            sliding_window_size=window,
             scaling=head_dim**-0.5,
         )
         batch = ForwardBatch(
-            forward_mode=ForwardMode.EXTEND,
+            forward_mode=ForwardMode.DECODE if query_len == 1 else ForwardMode.EXTEND,
             batch_size=1,
-            input_ids=torch.zeros(sum(query_lens), dtype=torch.int64),
+            input_ids=torch.zeros(query_len, dtype=torch.int64),
             req_pool_indices=torch.zeros(1, dtype=torch.int64),
-            seq_lens=torch.tensor(seq_lens),
-            seq_lens_cpu=torch.tensor(seq_lens),
-            seq_lens_sum=sum(seq_lens),
-            out_cache_loc=torch.arange(sum(query_lens)),
-            extend_num_tokens=sum(query_lens),
-            extend_seq_lens_cpu=query_lens,
+            seq_lens=torch.tensor([seq_len]),
+            seq_lens_cpu=torch.tensor([seq_len]),
+            seq_lens_sum=seq_len,
+            out_cache_loc=torch.arange(query_len),
+            extend_num_tokens=query_len,
+            extend_seq_lens_cpu=[query_len],
         )
-        q = torch.zeros(sum(query_lens), heads, head_dim, dtype=torch.bfloat16)
+        return backend, layer, batch
 
+    def _run(self, *, seq_len, query_len, window):
+        q = torch.zeros(query_len, 2, 8, dtype=torch.bfloat16)
+        k = torch.zeros(seq_len, 1, 8, dtype=q.dtype)
+        backend, layer, batch = self._make_case(q, k, k, window)
         calls = []
 
         def fake_fia(query, key, value, **kwargs):
             calls.append(SimpleNamespace(query=query, key=key, **kwargs))
-            lse = torch.zeros(1, heads, query.shape[1], 1)
+            lse = torch.zeros(1, query.shape[2], query.shape[1], 1)
             return torch.zeros_like(query), lse
 
         with patch(
@@ -1587,9 +1586,7 @@ class TestMhaLseWindowedGather(CustomTestCase):
         return calls, lse
 
     def test_prefix_past_the_window_gathers_only_the_window(self):
-        calls, lse = self._run(
-            seq_lens=[5000], query_lens=[100], sliding_window_size=4096
-        )
+        calls, lse = self._run(seq_len=5000, query_len=100, window=4096)
         self.assertEqual(len(calls), 1)
         call = calls[0]
         # prefix=4900, window=4096: keys come from [804, 5000).
@@ -1597,13 +1594,91 @@ class TestMhaLseWindowedGather(CustomTestCase):
         self.assertEqual(call.sparse_mode, 4)
         self.assertEqual(call.pre_tokens, 4096)
         self.assertEqual(call.next_tokens, 0)
+        self.assertEqual(tuple(call.atten_mask.shape), (2048, 2048))
         self.assertEqual(tuple(lse.shape), (100, 2))
 
     def test_full_attention_keeps_the_whole_prefix(self):
-        calls, _ = self._run(seq_lens=[500], query_lens=[100], sliding_window_size=-1)
+        calls, _ = self._run(seq_len=500, query_len=100, window=-1)
         self.assertEqual(calls[0].key.shape[1], 500)
         self.assertEqual(calls[0].sparse_mode, 3)
         self.assertEqual(calls[0].next_tokens, 0)
+
+    def test_single_query_uses_all_visible_keys_without_a_mask(self):
+        for seq_len, window in ((4097, -1), (4097, 4096), (4104, 4096)):
+            with self.subTest(seq_len=seq_len, window=window):
+                (call,), _ = self._run(seq_len=seq_len, query_len=1, window=window)
+                self.assertEqual(call.key.shape[1], 4097)
+                self.assertEqual(call.sparse_mode, 0)
+                self.assertIsNone(call.atten_mask)
+
+    @unittest.skipUnless(
+        hasattr(torch, "npu") and torch.npu.is_available(), "Requires Ascend NPU"
+    )
+    def test_fia_output_lse_and_sink_match_explicit_attention(self):
+        from sglang.srt.models.iquest_q1 import _apply_learned_sink
+
+        generator = torch.Generator().manual_seed(42)
+        heads, kv_heads, head_dim = 3, 1, 128  # IQuest-Q1 at TP16.
+        cases = (
+            (97, 8, -1),
+            (4097, 1, -1),
+            (4097, 1, 4096),
+            (4104, 1, 4096),
+            (4112, 8, 4096),
+        )
+        for seq_len, query_len, window in cases:
+            with self.subTest(seq_len=seq_len, query_len=query_len, window=window):
+                q = torch.randn(
+                    query_len, heads, head_dim, generator=generator
+                ).bfloat16()
+                k, v = torch.randn(
+                    2, seq_len, kv_heads, head_dim, generator=generator
+                ).bfloat16()
+                # Keep the sink contribution measurable even with thousands of keys.
+                q[..., 0] = 1
+                sink = torch.zeros(kv_heads, head_dim, dtype=q.dtype)
+                sink[:, 0] = math.log(seq_len) * math.sqrt(head_dim)
+
+                q_npu = q.npu()
+                backend, layer, batch = self._make_case(q_npu, k.npu(), v.npu(), window)
+                output, lse = backend._forward_mha_with_lse(
+                    q_npu, None, None, layer, batch, save_kv_cache=False
+                )
+                gated = _apply_learned_sink(
+                    q_npu, sink.npu(), output, lse, layer.scaling
+                )
+
+                group_size = heads // kv_heads
+                keys = k.float().repeat_interleave(group_size, dim=1)
+                values = v.float().repeat_interleave(group_size, dim=1)
+                positions = torch.arange(seq_len)
+                query_positions = positions[-query_len:].unsqueeze(1)
+                visible = positions <= query_positions
+                if window >= 0:
+                    visible &= positions >= query_positions - window
+                scores = torch.einsum("qhd,khd->qhk", q.float(), keys) * layer.scaling
+                scores.masked_fill_(~visible.unsqueeze(1), -torch.inf)
+                expected_lse = torch.logsumexp(scores, dim=-1)
+                expected_output = torch.einsum(
+                    "qhk,khd->qhd", scores.softmax(-1), values
+                )
+                sink_logits = (
+                    q.float() * sink.float().repeat_interleave(group_size, dim=0)
+                ).sum(-1) * layer.scaling
+                weights = torch.cat(
+                    (scores, sink_logits.unsqueeze(-1)), dim=-1
+                ).softmax(-1)
+                expected_gated = torch.einsum("qhk,khd->qhd", weights[..., :-1], values)
+
+                torch.testing.assert_close(
+                    lse.cpu(), expected_lse, rtol=1e-3, atol=1e-2
+                )
+                torch.testing.assert_close(
+                    output.float().cpu(), expected_output, rtol=2e-2, atol=3e-3
+                )
+                torch.testing.assert_close(
+                    gated.float().cpu(), expected_gated, rtol=2e-2, atol=3e-3
+                )
 
 
 if __name__ == "__main__":

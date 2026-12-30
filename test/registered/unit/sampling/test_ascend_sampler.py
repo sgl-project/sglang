@@ -3,13 +3,18 @@
 import unittest
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import torch
 
 from sglang.srt import runtime_context as rc
+from sglang.srt.layers import logits_processor
 from sglang.srt.layers import sampler as sampler_module
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput, SamplingMaskStatus
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessor,
+    LogitsProcessorOutput,
+    SamplingMaskStatus,
+)
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -17,8 +22,51 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.sampling_test_utils import make_sampling_req, publish_sampling_context
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_npu_ci(est_time=2, suite="extra-a-test-npu")
+
+
+class TestAscendLMHead(CustomTestCase):
+    def test_scratch_matches_fp32_casts(self):
+        """CUDA-compatible NPU tensors still need buffers for explicit FP32 casts."""
+        hidden = torch.tensor([[1.0, 1.0]], dtype=torch.bfloat16)
+        weight = torch.tensor([[1.0, 1 / 1024], [1.0, 1 / 512]], dtype=hidden.dtype)
+        lm_head = SimpleNamespace(weight=weight)
+        with published_topology():
+            processor = LogitsProcessor(SimpleNamespace(vocab_size=weight.shape[0]))
+
+        fp32_bytes = torch.empty((), dtype=torch.float32).element_size()
+        for fp32_head, expected_scratch, expected_logits in (
+            (
+                True,
+                (weight.numel() * fp32_bytes, hidden.shape[-1] * fp32_bytes),
+                hidden.float() @ weight.float().T,
+            ),
+            (False, (0, 0), hidden @ weight.T),
+        ):
+            with (
+                self.subTest(fp32_head=fp32_head),
+                patch.object(logits_processor, "_is_npu", True),
+                patch.object(logits_processor, "_is_cpu", False),
+                patch.object(
+                    torch.Tensor,
+                    "is_cuda",
+                    new_callable=PropertyMock,
+                    return_value=True,
+                ),
+            ):
+                processor.use_fp32_lm_head = fp32_head
+                processor.use_fp32_lm_head_output = not fp32_head
+                self.assertEqual(
+                    processor.lm_head_scratch_bytes(hidden, lm_head), expected_scratch
+                )
+                torch.testing.assert_close(
+                    processor._compute_lm_head(hidden, lm_head),
+                    expected_logits,
+                    rtol=0,
+                    atol=0,
+                )
 
 
 class AscendPublicOperatorTest(unittest.TestCase):
