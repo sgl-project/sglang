@@ -739,9 +739,9 @@ class AutoencoderKLQwenImage21(ParallelTiledVAE):
                 for (a, b), n in zip(plan[0], source.shape[-2:])
             )
         (top, bottom), (left, right) = plan[0]
-        x = self._tile_contiguous(
-            source[..., top:bottom, left:right], channels_last=channels_last
-        )
+        x = source[..., top:bottom, left:right]
+        if channels_last and x.dim() == 5:
+            x = x.contiguous(memory_format=torch.channels_last_3d)
         if not encode:
             x = self.post_quant_conv(x)
         for index, (block, _, scale) in enumerate(stages):

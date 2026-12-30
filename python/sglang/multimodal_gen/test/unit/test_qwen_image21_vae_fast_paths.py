@@ -45,6 +45,9 @@ def _tiny_qwen21_vae(
         num_res_blocks=1,
         temperal_downsample=(False, False, False),
         is_residual=True,
+        scale_factor_spatial=8,
+        spatial_compression_ratio=8,
+        vae_scale_factor=8,
     )
     cfg = QwenImage21VAEConfig(
         arch_config=arch,
@@ -65,6 +68,7 @@ def _tiny_qwen21_vae(
 def test_context_tiled_preserves_channels_last_when_layout_enabled() -> None:
     """_context_tiled calls branch._sgl_ensure_layout() and keeps channels_last_3d."""
     model = _tiny_qwen21_vae(use_tiling=True)
+    assert model._context_tiles_supported is True
     seen_channels_last: list[bool] = []
     ensure_calls = 0
 
@@ -90,6 +94,31 @@ def test_context_tiled_preserves_channels_last_when_layout_enabled() -> None:
 
     assert ensure_calls == 1
     assert seen_channels_last and all(seen_channels_last)
+
+
+def test_context_tiled_exact_preserves_initial_slice_layout() -> None:
+    """When channels_last fast path is off, _context_prefix leaves the initial slice layout unchanged."""
+    model = _tiny_qwen21_vae(use_tiling=True)
+    assert model._context_tiles_supported is True
+    seen_strides: list[tuple[int, ...]] = []
+
+    def _hook(_mod, inp):
+        seen_strides.append(inp[0].stride())
+
+    handle = model.encoder.conv_in.register_forward_pre_hook(_hook)
+    try:
+        img = torch.randn(1, 4, 1, 80, 80).contiguous(
+            memory_format=torch.channels_last_3d
+        )
+        with torch.inference_mode():
+            model.encode(img)
+    finally:
+        handle.remove()
+
+    assert seen_strides
+    assert all(
+        s[-4] == 1 for s in seen_strides
+    )  # channel stride stays 1 (channels-last)
 
 
 def test_npu_installer_passthrough_and_state_dict_keys() -> None:
@@ -186,7 +215,19 @@ def test_cuda_encoder_and_tiled_fast_path_accuracy_and_exact_identity(
             exact_enc = model.encode(img).mode()
             exact_dec = model.decode(z)
 
-    torch.testing.assert_close(opt_enc, ref_enc, atol=5e-2, rtol=2e-2)
+    # Encoder latents are unclamped (random-weight magnitudes can exceed ~10 in BF16,
+    # where 1 ULP is ~0.0625 across channels_last vs NCHW cuDNN accumulation), so
+    # verify high cosine similarity and bounded relative L2 error, while exact mode
+    # must remain bit-for-bit identical.
+    enc_cos = torch.nn.functional.cosine_similarity(
+        opt_enc.float().flatten(), ref_enc.float().flatten(), dim=0
+    ).item()
+    enc_rel_l2 = (
+        (opt_enc.float() - ref_enc.float()).norm()
+        / ref_enc.float().norm().clamp_min(1e-6)
+    ).item()
+    assert enc_cos > 0.999, f"encoder cosine similarity too low: {enc_cos}"
+    assert enc_rel_l2 < 3e-2, f"encoder relative L2 error too high: {enc_rel_l2}"
     torch.testing.assert_close(opt_dec, ref_dec, atol=5e-2, rtol=2e-2)
     assert torch.equal(exact_enc, ref_enc)
     assert torch.equal(exact_dec, ref_dec)
