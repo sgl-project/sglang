@@ -1,15 +1,22 @@
-"""What a Mori prefill rank learns about a decode peer: its packed engine and
-buffer descriptors, from REGISTER, and per request where to write, from
-TRANSFER. The wire codecs produce and consume these; handlers never see
-frames."""
+"""What a Mori prefill rank learns about a decode peer: its buffers, from
+REGISTER, and per request where to write, from TRANSFER. The wire codecs
+produce and consume these; handlers never see frames."""
 
 from __future__ import annotations
 
 import dataclasses
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
+import msgspec
 import numpy as np
 import numpy.typing as npt
+
+from sglang.srt.disaggregation.common.peer import PeerLayout
+from sglang.srt.disaggregation.mori.buffers import (
+    BufferKeys,
+    MoriBufferDesc,
+    MoriBufferKey,
+)
 
 
 @dataclasses.dataclass
@@ -30,29 +37,28 @@ class TransferInfo:
     decode_prefix_len: Optional[int] = None
 
 
-@dataclasses.dataclass
-class KVArgsRegisterInfo:
+class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
+    """A REGISTER decoded from either wire version, before local layout checks."""
+
     endpoint: str
     dst_port: int
-    engine_key: str
-    engine_desc: bytes
-    # mem_desc_blobs() returns Optional[bytes]; only state lists carry None
-    # (for a zero-length buffer, which has no MemoryDesc).
-    dst_kv_mem_descs: List[Optional[bytes]]
-    dst_aux_mem_descs: List[Optional[bytes]]
-    dst_state_mem_descs: List[List[Optional[bytes]]]
-    # Unused by Mori prefill; None under tv1, which omits it from MoriExport.
-    gpu_id: Optional[int]
-    decode_tp_size: int
-    decode_tp_rank: int
-    dst_kv_item_len: int
-    dst_state_item_lens: List[List[int]]
-    dst_state_dim_per_tensor: List[List[int]]
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    dst_state_layer_ids: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_kv_layer_ids: List[int] = dataclasses.field(default_factory=list)
-    requires_dcp_relayout: bool = False
-    dcp_token_item_lens: Optional[List[int]] = None
-    dst_aux_item_lens: Optional[List[int]] = None
-    aux_layout_error: Optional[str] = None
+    keys: BufferKeys
+    desc: MoriBufferDesc
+    layout: PeerLayout
+    # Legacy frame 7, which an older prefill parses as an int; unused by Mori
+    # prefill and None under tv1, which does not carry it.
+    gpu_id: Optional[int] = None
+
+    @property
+    def addr(self) -> Tuple[str, int]:
+        return (self.endpoint, self.dst_port)
+
+    @property
+    def engine_key(self) -> str:
+        return self.desc.engine_key
+
+    @property
+    def export_keys(self) -> List[MoriBufferKey]:
+        """One key per MemoryDesc in desc, in the same order: KV, aux, then
+        each state type's."""
+        return self.keys.flat()
