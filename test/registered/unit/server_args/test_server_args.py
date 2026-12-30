@@ -5254,13 +5254,86 @@ class TestNixlEPDispatchTokenBudget(CustomTestCase):
             self.assertIsNone(args.max_running_requests)
             self.assertEqual(resolved_view(args).max_running_requests, 2048)
 
-    def test_cap_rounds_down_to_attn_tp_size(self):
+    def test_attn_tp_ranks_split_the_decode_batch(self):
         from sglang.srt.arg_groups.model_override_base import resolved_view
 
-        # attn_tp_size=3: 1024 // 3 * 3 = 1023 per worker, so the eager
-        # warmup's round-up to a multiple of 3 stays at or under 1024.
-        args = self._resolve(1024, tp_size=3, attn_dp_size=1)
-        self.assertEqual(resolved_view(args).max_running_requests, 1023)
+        # TP8 without attention DP: each rank dispatches 1/8 of the rows, so
+        # 128 tokens per rank hold 1024 requests.
+        tp8 = {"tp_size": 8, "attn_dp_size": 1}
+        args = self._resolve(128, **tp8)
+        self.assertEqual(resolved_view(args).max_running_requests, 1024)
+        for requested in (512, 1024):
+            args = self._resolve(128, max_running_requests=requested, **tp8)
+            self.assertEqual(resolved_view(args).max_running_requests, requested)
+        # 1025 pads to 1032 rows, 129 per rank.
+        with self.assertRaisesRegex(ValueError, "to 1024 or less"):
+            self._resolve(128, max_running_requests=1025, **tp8)
+
+    def test_cap_is_a_multiple_of_attn_tp_size(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # The eager warmup rounds the batch up to attn_tp_size=3.
+        args = self._resolve(1000, tp_size=3, attn_dp_size=1)
+        self.assertEqual(resolved_view(args).max_running_requests, 3000)
+
+    def test_unpadded_batches_count_whole(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # Without attention DP, --disable-attn-tp-gather leaves a batch that
+        # does not divide over attention TP whole on every rank.
+        unpadded = {"tp_size": 8, "attn_dp_size": 1, "disable_attn_tp_gather": True}
+        args = self._resolve(128, **unpadded)
+        self.assertEqual(resolved_view(args).max_running_requests, 128)
+        with self.assertRaisesRegex(ValueError, "to 128 or less"):
+            self._resolve(128, max_running_requests=512, **unpadded)
+        # Attention DP pads regardless of the flag: 2 workers x 4 ranks x 128.
+        args = self._resolve(128, **{**unpadded, "attn_dp_size": 2})
+        self.assertEqual(resolved_view(args).max_running_requests, 1024)
+
+    def test_unset_stays_unset_when_the_automatic_limit_fits(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # TP8 at 1024 holds 8192 requests; automatic sizing stops at 4096.
+        args = self._resolve(1024, tp_size=8, attn_dp_size=1)
+        self.assertIsNone(resolved_view(args).max_running_requests)
+
+    def test_unset_keeps_the_auto_kv_sizing_decision(self):
+        from sglang.srt.arg_groups.auto_kv_sizing import (
+            AutoKVSizingDecision,
+            record_auto_kv_sizing,
+        )
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        # Post-capture sizing caps an unset limit at the decode graph max_bs
+        # and turns off, failing at KV setup, for a declared value above it.
+        for limit, active, expected in (
+            (1024, True, None),
+            (128, True, 256),
+            (1024, False, 2048),
+        ):
+            with self.subTest(limit=limit, active=active):
+                args = self._args(
+                    cuda_graph_config=CudaGraphConfig(
+                        decode=PhaseConfig(backend=Backend.FULL, max_bs=512)
+                    )
+                )
+                record_auto_kv_sizing(args, AutoKVSizingDecision(active, "test"))
+                with envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
+                    limit
+                ):
+                    handle_nixl_dispatch_token_budget(args)
+                self.assertEqual(resolved_view(args).max_running_requests, expected)
+
+    def test_speculative_tokens_count_per_request(self):
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+
+        spec = {"speculative_algorithm": "EAGLE3", "speculative_num_draft_tokens": 4}
+        args = self._resolve(128, max_running_requests=64, **spec)
+        self.assertEqual(resolved_view(args).max_running_requests, 64)
+        with self.assertRaisesRegex(ValueError, "to 64 or less"):
+            self._resolve(128, max_running_requests=66, **spec)
+        with self.assertRaisesRegex(ValueError, "cannot hold one decode step"):
+            self._resolve(3, **spec)
 
     def test_explicit_value_within_limit_is_kept(self):
         from sglang.srt.arg_groups.model_override_base import resolved_view
