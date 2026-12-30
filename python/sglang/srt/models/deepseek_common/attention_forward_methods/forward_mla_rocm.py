@@ -801,6 +801,33 @@ class DeepseekMLARocmForwardMixin:
             self._dcp_asm_mla_ok = eligible
         return eligible
 
+    def _run_rocm_indexer(
+        self: DeepseekV2AttentionMLA,
+        hidden_states: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        prev_topk_indices: Optional[torch.Tensor],
+        k_nope: torch.Tensor,
+        latent_cache: torch.Tensor,
+        pack_q8_for_asm: bool,
+    ) -> Tuple[Optional[torch.Tensor], Optional[Fp8DsMlaRows]]:
+        if not self.should_run_indexer(prev_topk_indices):
+            return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices), None
+
+        mla_rows = _indexer_front_mla_rows(
+            self, forward_batch, k_nope, latent_cache, pack_q8_for_asm
+        )
+        topk_indices = self.indexer(
+            x=hidden_states,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
+            layer_id=self.layer_id,
+            **({} if mla_rows is None else {"mla_rows": mla_rows}),
+        )
+        return topk_indices, mla_rows
+
     def forward_absorb_rocm_prepare(
         self: DeepseekV2AttentionMLA,
         positions: torch.Tensor,
@@ -823,26 +850,32 @@ class DeepseekMLARocmForwardMixin:
         # the q / kv norms, q_b: ``_mono_pre``) hands its outputs in.
         pre = self.__dict__.get("_mono_pre")
         if self.q_lora_rank is not None and pre is not None:
-            q = pre["q"].view(-1, self.num_local_heads, self.qk_head_dim)
-            pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
             latent_cache = pre["latent"]
+            num_tokens = latent_cache.shape[0]
+            num_heads = self.num_local_heads * (
+                self.dcp_size if q_replicate_active else 1
+            )
+            shape = (num_tokens, num_heads, self.qk_head_dim)
+            flat_shape = (num_tokens, num_heads * self.qk_head_dim)
+            q = pre["q"]
+            if q.shape not in (flat_shape, shape):
+                raise ValueError(
+                    f"_mono_pre['q'] shape {tuple(q.shape)} does not match "
+                    f"expected {flat_shape} or {shape} (q_replicate_active={q_replicate_active})"
+                )
+            q = q.view(shape)
+            pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
             k_nope = pre["k_nope"].unsqueeze(1)
-            q_lora = pre["q_lora"]
-            if self.should_run_indexer(prev_topk_indices):
-                mla_rows = _indexer_front_mla_rows(
-                    self, forward_batch, pre["k_nope"], latent_cache, pack_q8_for_asm
-                )
-                topk_indices = self.indexer(
-                    x=hidden_states,
-                    q_lora=q_lora,
-                    positions=positions,
-                    forward_batch=forward_batch,
-                    layer_id=self.layer_id,
-                    **({} if mla_rows is None else {"mla_rows": mla_rows}),
-                )
-            else:
-                topk_indices = maybe_capture_indexer_topk(
-                    self.layer_id, prev_topk_indices
+            if self.use_dsa:
+                topk_indices, mla_rows = self._run_rocm_indexer(
+                    hidden_states,
+                    pre["q_lora"],
+                    positions,
+                    forward_batch,
+                    prev_topk_indices,
+                    pre["k_nope"],
+                    latent_cache,
+                    pack_q8_for_asm,
                 )
         elif self.q_lora_rank is not None:
             q, latent_cache = (
@@ -948,24 +981,16 @@ class DeepseekMLARocmForwardMixin:
                 with torch.cuda.stream(self.alt_stream):
                     k_nope = k_nope.unsqueeze(1)
                     q = self.q_b_proj_forward(q)
-                if self.should_run_indexer(prev_topk_indices):
-                    mla_rows = _indexer_front_mla_rows(
-                        self, forward_batch, k_nope_2d, latent_cache, pack_q8_for_asm
-                    )
-                    topk_indices = self.indexer(
-                        x=hidden_states,
-                        q_lora=q_lora,
-                        positions=positions,
-                        forward_batch=forward_batch,
-                        layer_id=self.layer_id,
-                        **({} if mla_rows is None else {"mla_rows": mla_rows}),
-                    )
-                else:
-                    # skip_topk reuses prev layer's indices; mirror into this
-                    # layer's slot so the captured buffer matches what's used.
-                    topk_indices = maybe_capture_indexer_topk(
-                        self.layer_id, prev_topk_indices
-                    )
+                topk_indices, mla_rows = self._run_rocm_indexer(
+                    hidden_states,
+                    q_lora,
+                    positions,
+                    forward_batch,
+                    prev_topk_indices,
+                    k_nope_2d,
+                    latent_cache,
+                    pack_q8_for_asm,
+                )
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope_2d = k_nope
@@ -981,26 +1006,16 @@ class DeepseekMLARocmForwardMixin:
                 pack_q8_for_asm = self._pack_q8_for_asm(q_replicate_active, q)
 
                 if q_lora is not None:
-                    if self.should_run_indexer(prev_topk_indices):
-                        mla_rows = _indexer_front_mla_rows(
-                            self,
-                            forward_batch,
-                            k_nope_2d,
-                            latent_cache,
-                            pack_q8_for_asm,
-                        )
-                        topk_indices = self.indexer(
-                            x=hidden_states,
-                            q_lora=q_lora,
-                            positions=positions,
-                            forward_batch=forward_batch,
-                            layer_id=self.layer_id,
-                            **({} if mla_rows is None else {"mla_rows": mla_rows}),
-                        )
-                    else:
-                        topk_indices = maybe_capture_indexer_topk(
-                            self.layer_id, prev_topk_indices
-                        )
+                    topk_indices, mla_rows = self._run_rocm_indexer(
+                        hidden_states,
+                        q_lora,
+                        positions,
+                        forward_batch,
+                        prev_topk_indices,
+                        k_nope_2d,
+                        latent_cache,
+                        pack_q8_for_asm,
+                    )
         else:
             if q_replicate_active:
                 q = a16w16_linear(hidden_states, self.q_b_proj_qrep_weight).view(
