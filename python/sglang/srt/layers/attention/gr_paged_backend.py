@@ -47,7 +47,8 @@ class _DecodeMetadata(msgspec.Struct, frozen=True):
     persist_current: torch.Tensor | None = None
     beam_widths: torch.Tensor | None = None
     row_indices: torch.Tensor | None = None
-    decode_workspace: dict = msgspec.field(default_factory=dict)
+    # Graph warmup and capture must use the same static tensor layouts.
+    decode_workspace = None
 
     @property
     def batch_size(self):

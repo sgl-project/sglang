@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from math import gcd
 
 import cuda.bindings.driver as cuda
@@ -11,7 +12,10 @@ from cutlass.memory import SmemAllocator
 from quack import layout_utils
 
 _LOG2_E = 1.4426950408889634
-_COMPILED = {}
+_MAX_EAGER_KERNELS = 128
+_COMPILED = OrderedDict()
+# Graph replay needs the compiled module even after eager LRU eviction.
+_CAPTURED = {}
 
 
 def gr_paged_decode_attention(
@@ -71,7 +75,7 @@ def gr_paged_decode_attention(
         and all(s % 8 == 0 for s in t.stride()[:-1])
         for t in (key_pool, value_pool, current_key, current_value)
     )
-    cache_key = (
+    kernel_config = (
         q.device,
         page_size,
         aligned_kv,
@@ -81,12 +85,13 @@ def gr_paged_decode_attention(
         bounded_current_beams,
         copy_current_vectorized,
         mapped_qo_rows,
-        tensor_specs,
     )
     # The backend owns this scratch for one forward over its static KV pool.
-    if _workspace is not None and not torch.cuda.is_current_stream_capturing():
+    capturing = torch.cuda.is_current_stream_capturing()
+    if _workspace is not None and not capturing:
         workspace_key = (
-            cache_key,
+            kernel_config,
+            tensor_specs,
             torch.cuda.current_stream(q.device).cuda_stream,
         )
         prepared = _workspace.get(workspace_key)
@@ -97,15 +102,35 @@ def gr_paged_decode_attention(
             return out
     else:
         _workspace = None
-    compiled, num_splits = _COMPILED.get(cache_key, (None, 0))
+    # Target 256 CTAs on Hopper. Different unpadded lengths in one bucket
+    # may need different split-KV reduction orders.
     batch, width, q_heads, dim = tensor_specs[0][1]
+    num_ctas = batch * q_heads * ((width + 63) // 64)
+    context_capacity = context_pages.shape[1] * page_size
+    num_splits = min(16, max(1, 256 // num_ctas), max(1, context_capacity // 256))
+    dynamic_metadata = _workspace is not None and all(
+        t.is_contiguous() for t in (context_pages, beam_pages, ancestor_columns)
+    )
+    if dynamic_metadata:
+        # Bucket only the compile key. Beam pages can reserve more steps than
+        # the current ancestry, so use the active history for both tables.
+        pages = 1 << (max(1, context_pages.shape[1]) - 1).bit_length()
+        steps = 1 << (max(4, ancestor_columns.shape[2]) - 1).bit_length()
+        metadata_specs = (
+            (context_pages.dtype, context_pages.shape[0], pages),
+            (beam_pages.dtype, beam_pages.shape[0], steps, beam_pages.shape[2]),
+            (ancestor_columns.dtype, ancestor_columns.shape[:2], steps),
+        )
+        tensor_specs = tensor_specs[:3] + metadata_specs + tensor_specs[6:]
+    cache_key = (kernel_config, tensor_specs, num_splits)
+    compiled = _CAPTURED.get(cache_key)
+    if compiled is None:
+        compiled = _COMPILED.get(cache_key)
 
     if compiled is None:
+        if torch.cuda.get_device_capability(q.device) != (9, 0):
+            raise ValueError("GR paged decode requires SM90")
         kv_heads = key_pool.shape[1]
-        # Target 256 CTAs on Hopper; limit splits using the context capacity.
-        num_ctas = batch * q_heads * ((width + 63) // 64)
-        context_capacity = context_pages.shape[1] * page_size
-        num_splits = min(16, max(1, 256 // num_ctas), max(1, context_capacity // 256))
         async_kv = aligned_kv and all(
             t.stride(-1) == 1
             and all(s * t.element_size() % 16 == 0 for s in t.stride()[:-1])
@@ -152,6 +177,12 @@ def gr_paged_decode_attention(
                 for i, t in enumerate(tensors)
             ]
 
+            if dynamic_metadata:
+                for i, axis in ((3, 1), (4, 1), (5, 2)):
+                    cute_tensors[i] = cute_tensors[i].mark_compact_shape_dynamic(
+                        mode=axis, stride_order=tuple(range(inputs[i].ndim))
+                    )
+
             kernel = _GRPagedDecode(
                 dim,
                 q_heads // kv_heads,
@@ -178,7 +209,14 @@ def gr_paged_decode_attention(
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 options="--enable-tvm-ffi",
             )
-        _COMPILED[cache_key] = compiled, num_splits
+    if capturing:
+        compiled = _CAPTURED.setdefault(cache_key, compiled)
+        _COMPILED.pop(cache_key, None)
+    elif cache_key not in _CAPTURED:
+        _COMPILED[cache_key] = compiled
+        _COMPILED.move_to_end(cache_key)
+        if len(_COMPILED) > _MAX_EAGER_KERNELS:
+            _COMPILED.popitem(last=False)
 
     if _workspace is not None:
         _workspace[workspace_key] = (
