@@ -40,7 +40,7 @@ def _make_scheduler():
     scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
     scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
-        move_bootstrapped=Mock(return_value=[])
+        move_bootstrapped=Mock(return_value=[]), readiness_pacer=None
     )
     scheduler.ngram_embedding_manager = SimpleNamespace(
         prepare_for_forward=lambda batch, chunked_req: batch

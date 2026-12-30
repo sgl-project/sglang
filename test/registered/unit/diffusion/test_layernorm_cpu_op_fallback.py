@@ -29,6 +29,10 @@ _CASES = [
 
 
 def _make_inputs(num_inputs: int, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
+    # Fixed inputs: the fallback runs under torch.compile, which rounds bf16
+    # differently from the eager reference, and about 1 in 1000 random draws
+    # put one element just over the tolerance.
+    torch.manual_seed(0)
     x = torch.randn(1, 4, H, dtype=dtype)
     shift = torch.randn(1, 1, H, dtype=torch.float32)
     scale = torch.randn(1, 1, H, dtype=torch.float32)

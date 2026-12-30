@@ -204,23 +204,49 @@ class TestSamplingParamsTruncation(CustomTestCase):
                     ],
                 )
 
-    def test_truncated_prompt_keeps_its_reserved_tokens(self):
-        """Reserved tokens count in the total after truncation; a multimodal prompt is rejected instead."""
+    def _manager_with_reservation(self, reserved, *, allow_auto_truncate):
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
         manager.is_single_token_read = False
         manager.max_req_len = 100
-        manager.max_req_input_len = 91
-        manager.num_reserved_tokens = 3
+        manager.max_req_input_len = 94 - reserved
+        manager.num_reserved_tokens = reserved
         manager._embedding_preserve_last_token_id = None
-        manager.allow_auto_truncate = True
+        manager.allow_auto_truncate = allow_auto_truncate
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
             joint_head_config=None, pointer_head=None
         )
+        return manager
+
+    def test_speculative_context_boundary(self):
+        manager = self._manager_with_reservation(4, allow_auto_truncate=False)
+        req = GenerateReqInput(
+            input_ids=[1] * 80, sampling_params={"max_new_tokens": 16}
+        )
+        req.normalize_batch_and_arguments()
+        manager._validate_one_request(req, req.input_ids)
+        self.assertEqual(req.sampling_params["max_new_tokens"], 16)
+
+        req.sampling_params["max_new_tokens"] = 17
+        with self.assertRaises(ValueError) as caught:
+            manager._validate_one_request(req, req.input_ids)
+        message = str(caught.exception)
+        self.assertIn("a total of 97 tokens", message)
+        self.assertIn("80 tokens from the input", message)
+        self.assertIn("4 tokens reserved", message)
+        self.assertIn("at most 16 completion tokens", message)
+
+        manager.allow_auto_truncate = True
+        manager._validate_one_request(req, req.input_ids)
+        self.assertEqual(req.sampling_params["max_new_tokens"], 16)
+
+    def test_truncated_prompt_keeps_its_reserved_tokens(self):
+        """Reserved tokens count in the total after truncation; a multimodal prompt is rejected instead."""
+        manager = self._manager_with_reservation(3, allow_auto_truncate=True)
         req = GenerateReqInput(
             input_ids=[1] * 120, sampling_params={"max_new_tokens": 20}
         )
