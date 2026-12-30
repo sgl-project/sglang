@@ -309,7 +309,9 @@ def main():
                     eager_scores,
                     atol=args.atol,
                     rtol=0,
-                    msg=lambda msg: f"{transport}: zero-weight graph decode differs from eager: {msg}",
+                    msg=lambda msg: (
+                        f"{transport}: zero-weight graph decode differs from eager: {msg}"
+                    ),
                 )
                 assert same_prefix.all(), (
                     f"{transport}: zero-weight decode prefixes differ from eager"
