@@ -203,6 +203,8 @@ class TestElasticRecover4To4(CustomTestCase):
         log_file = open(log_path, "w")
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = ",".join(visible_devices)
+        # Both logical nodes share one host, so probe IPC across the two GPU groups.
+        env["MC_DEVICE_API_P2P_ALLOW_CROSS_LOGICAL_NODE"] = "1"
         process = subprocess.Popen(
             _server_args(node_rank, port, recover),
             env=env,
