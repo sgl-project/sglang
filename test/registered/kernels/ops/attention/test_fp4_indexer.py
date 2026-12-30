@@ -16,6 +16,8 @@ from sglang.kernels.ops.attention.dsv4 import (
     fused_q_indexer_rope_hadamard_fp4_quant,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+    _candidate_row_lens_kernel,
+    candidate_row_lens,
     select_candidate_block_ids,
     select_candidate_block_ids_triton,
 )
@@ -416,23 +418,30 @@ def test_fp4_logits_invisible_tiles_ignore_nonfinite_queries(value):
 
 
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA kernels")
-def test_finish_kernel_compiles_once_for_all_batch_sizes():
+def test_count_and_finish_kernels_compile_once_for_all_batch_sizes():
     """A batch size that no decode graph covers must not stall serving on a
     compilation."""
     device = torch.cuda.current_device()
+    count_cache = _candidate_row_lens_kernel.device_caches[device][0]
     finish_cache = _finish_paged_indexer_topk_kernel.device_caches[device][0]
     req_table = torch.arange(16 * 8, device="cuda", dtype=torch.int32).view(16, 8)
     # CI can retry in the same process, where a failed attempt left its variants.
-    with patch.dict(finish_cache, clear=True):
+    with (
+        patch.dict(count_cache, clear=True),
+        patch.dict(finish_cache, clear=True),
+    ):
         # Triton specializes integers on the value 1 and on multiples of 16.
         for batch in (3, 1, 16):
+            _, lengths = candidate_row_lens(
+                torch.full((batch,), 4, device="cuda", dtype=torch.int32), topk_blocks=1
+            )
             pages = torch.empty((batch, 4), device="cuda", dtype=torch.int32)
             finish_paged_indexer_topk(
                 indices=torch.tensor([[2, 0, 5, 1]], device="cuda", dtype=torch.int32)
                 .expand(batch, -1)
                 .contiguous(),
                 scores=torch.zeros((batch, 8), device="cuda"),
-                lengths=torch.full((batch,), 4, device="cuda", dtype=torch.int32),
+                lengths=lengths,
                 req=torch.arange(batch, device="cuda", dtype=torch.int32),
                 req_table=req_table,
                 page_indices=pages,
@@ -443,7 +452,7 @@ def test_finish_kernel_compiles_once_for_all_batch_sizes():
             expected = req_table[:batch, [0, 1, 2, 0]].clone()
             expected[:, 3] = -1
             torch.testing.assert_close(pages, expected)
-            assert len(finish_cache) == 1
+            assert len(count_cache) == len(finish_cache) == 1
 
 
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA kernels")
