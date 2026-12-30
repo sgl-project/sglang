@@ -84,11 +84,12 @@ logger = logging.getLogger(__name__)
 
 def _dsv41_is_capturing() -> bool:
     """Whether the current NPU stream is inside a graph capture."""
-    return (
-        hasattr(torch, "npu")
-        and torch.npu.is_available()
-        and torch.npu.is_current_stream_capturing()
-    )
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        try:
+            return torch.npu.is_current_stream_capturing()
+        except Exception:
+            return False
+    return False
 
 
 # Ascend 950 kv-quant KV layout: nope is quantized in groups of 64 and the RoPE half is
@@ -4461,10 +4462,9 @@ class DeepseekV4AscendAttnBackend(
         num_padding = int(getattr(forward_batch, "num_padding", 0) or 0)
 
         raw_bs = bs - num_padding
-        device = forward_batch.seq_lens.device
+        # A5 V4.1 derives lengths from the device, even when a mixed
+        # batch supplies a CPU mirror. V4 compressors still use host lengths.
         is_capturing_glue = _dsv41_is_capturing()
-        # A5 V4.1 (and MetadataGlueGraph capture) derives lengths strictly on
-        # device, even when a mixed batch supplies a CPU mirror.
         seq_lens_cpu = (
             None
             if self._dsv41_device_seq_lens or is_capturing_glue
@@ -4473,6 +4473,8 @@ class DeepseekV4AscendAttnBackend(
         # Mirrorless replay: no host mirror; live/final derivations stay on
         # device and the ctx *_cpu fields may hold device tensors.
         mirrorless = seq_lens_cpu is None
+
+        device = forward_batch.seq_lens.device
         tokens_per_bs = (
             self._dsv4_graph_tokens_per_req
             if graph_mode.is_target_verify() or graph_mode.is_draft_extend_v2()
@@ -5085,68 +5087,64 @@ class DeepseekV4AscendAttnBackend(
         # Draft SWA ring workers carry no compression ratios and refresh
         # swa_page_table directly from the fixed per-request ring table, so
         # neither block_tables nor block_tables_swa is read during replay.
-        if self._draft_swa_ring_size is None or self._dsv4_compress_ratios:
-            bs = forward_batch.batch_size
-            req_pool_indices = forward_batch.req_pool_indices
-            is_capturing_glue = not in_capture and _dsv41_is_capturing()
-            seq_lens_cpu = None
-            if not self._dsv41_device_seq_lens and not is_capturing_glue:
-                seq_lens_cpu = (
-                    forward_batch.seq_lens.cpu()
-                    if in_capture
-                    else forward_batch.seq_lens_cpu
-                )
-            forward_mode = forward_batch.forward_mode
-            spec_info = forward_batch.spec_info
+        need_block_tables = self._draft_swa_ring_size is None or bool(
+            self._dsv4_compress_ratios
+        )
+        bs = forward_batch.batch_size
+        req_pool_indices = forward_batch.req_pool_indices
+        seq_lens_cpu = None
+        if need_block_tables and not self._dsv41_device_seq_lens:
+            seq_lens_cpu = (
+                forward_batch.seq_lens.cpu()
+                if in_capture
+                else forward_batch.seq_lens_cpu
+            )
+        forward_mode = forward_batch.forward_mode
+        spec_info = forward_batch.spec_info
 
-            if seq_lens_cpu is not None:
-                max_len = seq_lens_cpu[:bs].max().item()
-                is_dflash_verify = (
-                    spec_info is not None
-                    and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
-                )
-                if forward_mode.is_target_verify() and not is_dflash_verify:
-                    max_len += self.speculative_num_draft_tokens
-                elif forward_mode.is_decode_or_idle() and spec_info is not None:
-                    max_len += self.speculative_step_id + 1
-                max_seq_pages = (max_len + self.page_size - 1) // self.page_size
-            else:
-                # Mirrorless: bound by the scheduler's max_seq_len_host hint
-                # (+1 page overlap-lag slack) when available, else the full
-                # captured width.  During MetadataGlueGraph capture, ignore the
-                # host hint so capture-time lengths never freeze a narrow slice,
-                # while clamping to req_to_token's width so copy_ shapes match.
-                hint = (
-                    None
-                    if is_capturing_glue
-                    else getattr(forward_batch, "max_seq_len_host", None)
-                )
-                max_len = (
-                    hint + self.page_size
-                    if hint
-                    else metadata.block_tables.shape[1] * self.page_size
-                )
-                req_pages = (
-                    self.req_to_token.shape[1] + self.page_size - 1
-                ) // self.page_size
-                max_seq_pages = min(
-                    (max_len + self.page_size - 1) // self.page_size,
-                    metadata.block_tables.shape[1],
-                    req_pages,
-                )
-                max_len = min(max_len, max_seq_pages * self.page_size)
+        if seq_lens_cpu is not None:
+            max_len = seq_lens_cpu[:bs].max().item()
+            is_dflash_verify = (
+                spec_info is not None
+                and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            )
+            if forward_mode.is_target_verify() and not is_dflash_verify:
+                max_len += self.speculative_num_draft_tokens
+            elif forward_mode.is_decode_or_idle() and spec_info is not None:
+                max_len += self.speculative_step_id + 1
+            max_seq_pages = (max_len + self.page_size - 1) // self.page_size
+        elif need_block_tables:
+            # Mirrorless: bound by the scheduler's max_seq_len_host hint
+            # (+1 page overlap-lag slack) when available, else the full
+            # captured width.
+            hint = getattr(forward_batch, "max_seq_len_host", None)
+            max_len = (
+                hint + self.page_size
+                if hint
+                else metadata.block_tables.shape[1] * self.page_size
+            )
+            max_seq_pages = min(
+                (max_len + self.page_size - 1) // self.page_size,
+                metadata.block_tables.shape[1],
+            )
+            max_len = min(max_len, max_seq_pages * self.page_size)
 
-            if self.is_hybrid_swa and self.full_to_swa_index_mapping is not None:
-                full_page_locs = self.req_to_token[
-                    req_pool_indices[:bs],
-                    0 : max_len : self.page_size,
-                ]
-                swa_page_table = (
-                    self.full_to_swa_index_mapping[full_page_locs] // self.page_size
-                )
-                metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
-                metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
+        if (
+            need_block_tables
+            and self.is_hybrid_swa
+            and self.full_to_swa_index_mapping is not None
+        ):
+            full_page_locs = self.req_to_token[
+                req_pool_indices[:bs],
+                0 : max_len : self.page_size,
+            ]
+            swa_page_table = (
+                self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+            )
+            metadata.block_tables_swa[:bs, :max_seq_pages].copy_(swa_page_table)
+            metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
 
+        if need_block_tables:
             metadata.block_tables[:bs, :max_seq_pages].copy_(
                 self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
                 // self.page_size
@@ -5224,21 +5222,15 @@ class DeepseekV4AscendAttnBackend(
         ):
             return False
 
-        positions = ctx.forward_batch.positions
-        why = (
-            self.glue_draft_metadata()
-            or ("ragged verify layout" if ctx.ragged_layout is not None else "")
-            or (
-                "no draft metadata plan"
-                if getattr(ctx.fm, "draft_metadata_plan", None) is None
-                else ""
-            )
-            or (
-                "positions shape mismatch"
-                if positions is None or positions.numel() != ctx.bs * ctx.tokens_per_bs
-                else ""
-            )
-        )
+        why = self.glue_draft_metadata()
+        if not why:
+            positions = getattr(ctx.forward_batch, "positions", None)
+            if ctx.ragged_layout is not None:
+                why = "ragged verify layout"
+            elif getattr(ctx.fm, "draft_metadata_plan", None) is None:
+                why = "no draft metadata plan"
+            elif positions is None or positions.numel() != ctx.bs * ctx.tokens_per_bs:
+                why = "positions shape mismatch"
         if why:
             if not self._draft_glue_skip_logged and self._is_dspark_draft_worker:
                 self._draft_glue_skip_logged = True
