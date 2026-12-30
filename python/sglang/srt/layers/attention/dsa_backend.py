@@ -127,7 +127,6 @@ from sglang.srt.layers.attention.dsa.utils import (
     resolve_paged_mqa_logits_metadata_fn,
     shard_q_row_bounds,
     should_use_dsa_fused_topk,
-    should_use_eagle_draft_noseed_cuda_graph,
 )
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -6020,10 +6019,6 @@ class DeepseekSparseAttnMultiStepBackend:
         self.runner_ids = model_runner.runner_ids
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
-        self._refresh_step0_without_seed = (
-            seed_dsa_topk_from_draft_extend
-            and should_use_eagle_draft_noseed_cuda_graph()
-        )
         self.attn_backends = []
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends.append(
@@ -6258,15 +6253,6 @@ class DeepseekSparseAttnMultiStepBackend:
                         metadata, precomputed, ForwardMode.DECODE
                     )
                     backend.forward_metadata = metadata
-                if (
-                    self._refresh_step0_without_seed
-                    and forward_batch.spec_info is not None
-                    and forward_batch.spec_info.dsa_topk_indices is None
-                ):
-                    self.attn_backends[0]._refresh_decode_paged_mqa_metadata(
-                        metadata0, bs
-                    )
-
                 # Copy remaining backends one by one (if > 3 backends)
                 for i in range(3, self.speculative_num_steps - 1):
                     self.attn_backends[

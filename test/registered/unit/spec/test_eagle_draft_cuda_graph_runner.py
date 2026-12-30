@@ -410,12 +410,10 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         ):
             for name, flag, buf, seed, expected in cases:
                 with self.subTest(case=name):
-                    runner = EAGLEDraftCudaGraphRunner.__new__(
-                        EAGLEDraftCudaGraphRunner
-                    )
+                    runner = self._build_runner(_RecordingDraftBackend())
                     if flag is not None:
                         runner._draft_noseed_cuda_graph = flag
-                    runner.buffers = SimpleNamespace(dsa_seed_topk=buf)
+                    runner.buffers.dsa_seed_topk = buf
                     fb = SimpleNamespace(
                         sampling_info=None,
                         spec_info=SimpleNamespace(dsa_topk_indices=seed),
