@@ -2,6 +2,7 @@ import logging
 import os
 import time
 
+import msgspec
 import numpy as np
 import torch
 import torchvision
@@ -160,7 +161,19 @@ def smart_nframes(
     return nframes
 
 
-def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
+class DeferredVideoRetry(msgspec.Struct, frozen=True):
+    reader: VideoDecoderWrapper
+    indices: np.ndarray
+    total_frames: int
+    fps: float
+
+
+def _decode_frames_on_cpu(vr, indices):
+    with vr.on_cpu() as cpu_decoder:
+        return cpu_decoder.get_frames_as_tensor(indices)
+
+
+def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom, *, defer_cpu_retry=False):
     """Decode frames, retrying on CPU after a CUDA memory failure when enabled.
 
     Only a CUDA OOM in either spelling or a creation failure on the decode
@@ -196,8 +209,9 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
         # A sticky CUDA failure makes empty_cache raise its own error; raise
         # the decode failure it was cleaning up after instead.
         raise failure from cache_error
-    with vr.on_cpu() as cpu_decoder:
-        return cpu_decoder.get_frames_as_tensor(indices)
+    if defer_cpu_retry:
+        return None
+    return _decode_frames_on_cpu(vr, indices)
 
 
 def _resize_frames(
@@ -251,22 +265,32 @@ def preprocess_video_sync(
     image_factor: int = IMAGE_FACTOR,
     video_config: dict = {},
     retry_on_cpu_after_gpu_oom: bool = False,
-) -> tuple[torch.Tensor, dict | None]:
-    # preprocessed video
-    is_video_obj = isinstance(vr, VideoDecoderWrapper)
-    if not is_video_obj:
-        return vr, None
+    *,
+    defer_cpu_retry: bool = False,
+) -> tuple[torch.Tensor, dict | None] | DeferredVideoRetry:
     entry_time = time.perf_counter()
-
-    total_frames, video_fps = len(vr), vr.avg_fps
-
-    nframes = smart_nframes(
-        video_config, total_frames=total_frames, video_fps=video_fps
-    )
-    idx = np.linspace(0, total_frames - 1, num=nframes, dtype=np.int64)
-    idx = np.unique(idx)
-
-    video = _decode_frames(vr, idx.tolist(), retry_on_cpu_after_gpu_oom)
+    if isinstance(vr, DeferredVideoRetry):
+        idx, total_frames, video_fps = vr.indices, vr.total_frames, vr.fps
+        video = _decode_frames_on_cpu(vr.reader, idx.tolist())
+    elif isinstance(vr, VideoDecoderWrapper):
+        total_frames, video_fps = len(vr), vr.avg_fps
+        nframes = smart_nframes(
+            video_config, total_frames=total_frames, video_fps=video_fps
+        )
+        idx = np.linspace(0, total_frames - 1, num=nframes, dtype=np.int64)
+        idx = np.unique(idx)
+        video = _decode_frames(
+            vr,
+            idx.tolist(),
+            retry_on_cpu_after_gpu_oom,
+            defer_cpu_retry=defer_cpu_retry,
+        )
+        if video is None:
+            return DeferredVideoRetry(
+                reader=vr, indices=idx, total_frames=total_frames, fps=video_fps
+            )
+    else:
+        return vr, None
 
     video = video.permute(0, 3, 1, 2)  # NHWC -> TCHW
 
