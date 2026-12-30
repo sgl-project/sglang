@@ -689,15 +689,22 @@ def _fwd_grouped_kernel_stage1(
     # tile) instead of one per split, and each takes the splits split_kv_id,
     # split_kv_id + SPLIT_STRIDE, ... up to the request's own count. Every split is
     # computed and stored exactly as with one program per split.
+    # With SPLIT_STRIDE == 0 the bounds are constants, so the one-pass loop folds
+    # away and the kernel compiles to the same code as without the loop.
     if SPLIT_STRIDE > 0:
+        split_first = split_kv_id
         split_last = kv_splits
         split_step: tl.constexpr = SPLIT_STRIDE
     else:
-        split_last = split_kv_id + 1
+        split_first: tl.constexpr = 0
+        split_last: tl.constexpr = 1
         split_step: tl.constexpr = 1
-    split_first = split_kv_id
-    for split_kv_id in tl.range(split_first, split_last, split_step):
-        split_kv_start = kv_len_per_split * split_kv_id
+    for split_iter in tl.range(split_first, split_last, split_step):
+        if SPLIT_STRIDE > 0:
+            split_id = split_iter
+        else:
+            split_id = split_kv_id
+        split_kv_start = kv_len_per_split * split_id
         split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
         e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
@@ -849,7 +856,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o = (
                 cur_batch * stride_mid_ob
                 + cur_head[:, None] * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
                 + offs_dv[None, :]
             )
 
@@ -862,7 +869,7 @@ def _fwd_grouped_kernel_stage1(
             offs_mid_o_1 = (
                 cur_batch * stride_mid_ob
                 + cur_head * stride_mid_oh
-                + split_kv_id * stride_mid_os
+                + split_id * stride_mid_os
             ) // Lv
 
             tl.store(
@@ -1433,9 +1440,11 @@ def decode_attention_fwd(
     # capture in a CUDA graph. Whether Lean pays off for a given shape is decided cheaply by
     # the backend's host-side seqlen gate (lean_decode_seqlen_gate) before we get here.
     # Lean handles both page sizes: the kernel does page-aware address math.
-    # ROCm/AMD only: Lean is validated on MI300X/MI355X; CUDA/NVIDIA uses the standard kernel.
+    # ROCm/AMD CDNA3/CDNA4 only: Lean is tuned and validated on MI300X/MI355X (gfx94x/gfx95x);
+    # RDNA (wave32/WMMA, 64 KiB LDS, no 8-XCD) and other GPUs use the standard kernel.
     if (
-        _is_hip
+        enable_lean
+        and _lean_arch_ok()
         and _lean_head_dim_ok(k_buffer.shape[-1], v_buffer.shape[-1])
         and _should_use_lean_decode(
             enable_lean, logit_cap, sinks, xai_temperature_len, score_mod
@@ -1530,6 +1539,21 @@ def decode_attention_fwd(
 _LEAN_BLOCK_M = 16
 
 _NUM_CU = None
+
+
+@functools.lru_cache(maxsize=1)
+def _lean_arch_ok() -> bool:
+    """Whether the current GPU architecture supports the Lean decode kernel.
+
+    Lean decode is tuned and validated for AMD CDNA3/CDNA4 (gfx94x/gfx95x) with
+    8-XCD topology and wave64 MFMA tiling. RDNA architectures (wave32/WMMA,
+    64 KiB LDS, no 8-XCD) and other GPUs are unsupported and fall back to the
+    standard SplitK kernel.
+    """
+    if not _is_hip:
+        return False
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch.startswith(("gfx94", "gfx95"))
 
 
 def _lean_head_dim_ok(qk_head_dim: int, v_head_dim: int) -> bool:

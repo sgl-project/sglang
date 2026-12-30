@@ -13,8 +13,10 @@ from sglang.srt.lora.moe.base_gemm_provider.base import (
     admit_weight_layout,
     expected_rows_per_expert,
     prepare_buffer,
+    stage_buffers,
 )
 from sglang.srt.lora.moe.quant_info import StandardLayoutQuantInfo
+from sglang.srt.lora.workspace import MoeStageGroup, MoeStageSpec
 
 if TYPE_CHECKING:
     from sglang.srt.lora.workspace import LoraWorkspace
@@ -42,6 +44,16 @@ class MaskedRowDomainProvider(MoeBaseProvider):
     def __init__(self, quant_info: StandardLayoutQuantInfo):
         self.quant_info = quant_info
         self._gate_up_slices = admit_weight_layout(quant_info)
+
+    def stage_rows(self, num_tokens: int, top_k: int) -> tuple[int, ...]:
+        num_experts = self.quant_info.num_local_experts
+        expected_m = expected_rows_per_expert(num_tokens * top_k, num_experts)
+        return (num_experts, self._plan_rows(num_tokens, expected_m)[1])
+
+    def stage_specs(
+        self, lead: tuple[int, ...], *, fused_act: bool
+    ) -> tuple[MoeStageSpec, ...]:
+        return self._input_specs("masked", lead)
 
     def prepare(
         self,
@@ -86,6 +98,18 @@ class MaskedRowDomainProvider(MoeBaseProvider):
             ),
         )
 
+    def _input_specs(
+        self, prefix: str, lead: tuple[int, ...]
+    ) -> tuple[MoeStageSpec, ...]:
+        return (
+            MoeStageSpec(
+                group=MoeStageGroup.INPUT,
+                name=f"{prefix}:hidden_permuted",
+                shape=(*lead, self.quant_info.hidden_size),
+                dtype=torch.bfloat16,
+            ),
+        )
+
     def _input_buffers(
         self,
         workspace: LoraWorkspace | None,
@@ -94,12 +118,8 @@ class MaskedRowDomainProvider(MoeBaseProvider):
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, RowBuffers]:
         """Allocate BF16 rows without clearing. The fill writes the live rows."""
-        rows = prepare_buffer(
-            workspace,
-            f"{prefix}:hidden_permuted",
-            (*lead, hidden_states.size(1)),
-            dtype=torch.bfloat16,
-            device=hidden_states.device,
+        (rows,) = stage_buffers(
+            workspace, self._input_specs(prefix, lead), hidden_states.device
         )
         return rows, {}
 
