@@ -18,7 +18,12 @@ from typing import Any, Union
 import torch
 
 from sglang.srt.model_loader.weight_layout.paths import is_path, join
-from sglang.srt.model_loader.weight_layout.steps import LoadStep, Mismatch, ModelParam
+from sglang.srt.model_loader.weight_layout.steps import (
+    LoadStep,
+    Mismatch,
+    ModelParam,
+    shard_sizes,
+)
 
 _HOOK_ID = re.compile(r"\w+(\.\w+)+@\d+")
 _DTYPES = {
@@ -117,6 +122,11 @@ class Shards(Source):
         self.shards = tuple(pieces)
 
     def load_steps(self, param):
+        # A shard that is not named would keep its initial value.
+        built = shard_sizes(param.module)
+        if built and built.keys() != set(self.shards):
+            shards = ", ".join(map(str, built))
+            raise Mismatch(f"the layer has the shards {shards}, not those of {self}")
         for shard, name in zip(self.shards, self.names):
             yield param.fill((name,), shard=shard, via=f"shard {shard}")
 

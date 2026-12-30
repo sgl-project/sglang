@@ -2,9 +2,11 @@
 """The weight layouts of Beam load what ``load_weights`` does, from separate and from
 packed experts."""
 
+import copy
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -14,6 +16,8 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.configs.beam import BeamConfig  # noqa: E402
+from sglang.srt.model_loader.weight_layout import Shards  # noqa: E402
+from sglang.srt.models import beam  # noqa: E402
 from sglang.srt.models.beam import BeamForCausalLM  # noqa: E402
 from sglang.test.weight_layout_utils import (  # noqa: E402
     WeightLayoutTestCase,
@@ -116,12 +120,14 @@ class TestBeamWeightLoading(WeightLayoutTestCase):
     def test_refuses_what_the_loaders_would_pad_cut_or_repeat(self):
         gate_up, down = EXPERTS + "gate_up_proj", EXPERTS + "down_proj"
         gates = [f"{EXPERTS}{i}.gate_proj.weight" for i in range(4)]
+        q, k, o = ([ATTENTION + f"{p}_proj.weight"] for p in "qko")
         for packed, names, edit, reason in (
             (False, [gates[1]], None, f"no {gates[1]}"),
-            (False, [ATTENTION + "q_proj.weight"], lambda t: t[:13], "13 of the 16"),
-            (False, [ATTENTION + "k_proj.weight"], lambda t: t.repeat(2, 1), "32 of"),
-            (False, [ATTENTION + "o_proj.weight"], lambda t: t[:, :13], "13 of the 16"),
-            (False, gates, lambda t: t[:, :1], "1 of the 16 hidden"),
+            (False, q, lambda t: t[:13], r"\(13, 16\) is not \(16, 16\)"),
+            (False, q, lambda t: t[:, :15], r"\(16, 15\) is not \(16, 16\)"),
+            (False, k, lambda t: t.repeat(2, 1), r"\(32, 16\) is not \(16, 16\)"),
+            (False, o, lambda t: t[:, :13], r"\(16, 13\) is not \(16, 16\)"),
+            (False, gates, lambda t: t[:, :1], "1 along the hidden size, not 16"),
             (False, gates, lambda t: torch.cat((t, t[:1])), "13 inter.* over 2 ranks"),
             # On this rank all experts are too short, so they agree with each other.
             (False, gates[2:], lambda t: t[:10], "10 of the 12 intermediate"),
@@ -142,6 +148,18 @@ class TestBeamWeightLoading(WeightLayoutTestCase):
                 ep_size = 2 if names == gates[2:] else 1
                 with one_rank(size=2, rank=1, ep_size=ep_size):
                     self.assert_refused(BeamForCausalLM, self.config, weights, reason)
+        # A shard that neither the layout nor the checkpoint has would stay unset.
+        layout = copy.deepcopy(beam._PER_EXPERT_LAYOUT)
+        layout.names["qkv_gate_proj"] = Shards({0: "q_proj", 1: "k_proj", 2: "v_proj"})
+        weights = {
+            name: tensor
+            for name, tensor in _checkpoint(packed=False).items()
+            if ".self_attn.gate_proj." not in name
+        }
+        with one_rank(), patch.object(beam, "_PER_EXPERT_LAYOUT", layout):
+            self.assert_refused(
+                BeamForCausalLM, self.config, weights, "has the shards 0, 1, 2, 3"
+            )
 
 
 if __name__ == "__main__":

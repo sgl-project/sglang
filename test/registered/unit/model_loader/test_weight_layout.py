@@ -241,6 +241,7 @@ class TestWeightLayout(CustomTestCase):
             ({"a?.b": "c"}, "is not a module or parameter"),
             ({"a": "b "}, "is not a checkpoint name"),
             ({"a": "b.{layer}"}, "uses .*layer.*, but its key does not"),
+            ({"a.{n}.b.{n}": "c"}, "has a placeholder twice"),
             (
                 {"a": Experts("e.{layer}.{expert}", w1="x", w2="y")},
                 "uses .'layer'., but its key does not",

@@ -51,6 +51,9 @@ class ModelLayout:
             raise ValueError(f"{key!r} is not a module or parameter of a model")
         if key.endswith("?") and key[:-1] in self.weights:
             raise ValueError(f"{key[:-1]} is listed twice")
+        used = placeholders_in(key)
+        if len(set(used)) < len(used):
+            raise ValueError(f"{key!r} has a placeholder twice")
         _check_placeholders(key, source)
 
     def applies_to(self, config: Any) -> bool:

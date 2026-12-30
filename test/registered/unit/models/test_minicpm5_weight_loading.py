@@ -81,6 +81,16 @@ MOE = {
 }
 
 
+def _model_config(path, experts=2):
+    return SimpleNamespace(
+        model_path=path,
+        revision=None,
+        quantization=None,
+        dtype=torch.float32,
+        hf_config=PretrainedConfig(**{**CONFIG, "n_routed_experts": experts}),
+    )
+
+
 class TestMiniCPM5WeightLoading(WeightLayoutTestCase):
     def test_same_weights(self):
         dense = {"model.layers.1.mlp": _mlp(64)}
@@ -94,17 +104,21 @@ class TestMiniCPM5WeightLoading(WeightLayoutTestCase):
                 tempfile.TemporaryDirectory() as path,
                 one_rank(fused_shared=fused),
             ):
-                config = SimpleNamespace(
-                    model_path=path,
-                    revision=None,
-                    quantization=None,
-                    dtype=torch.float32,
-                    hf_config=PretrainedConfig(
-                        **{**CONFIG, "n_routed_experts": experts}
-                    ),
-                )
                 checkpoint = random_checkpoint({**COMMON, **layer}, torch.float32)
-                self.assert_same_weights(MiniCPM5ForCausalLM, config, checkpoint)
+                self.assert_same_weights(
+                    MiniCPM5ForCausalLM, _model_config(path, experts), checkpoint
+                )
+
+    def test_refuses_a_bias_that_the_loader_would_cut(self):
+        checkpoint = random_checkpoint({**COMMON, **MOE}, torch.float32)
+        checkpoint["model.layers.0.self_attn.q_proj.bias"] = torch.zeros(65)
+        with tempfile.TemporaryDirectory() as path, one_rank():
+            self.assert_refused(
+                MiniCPM5ForCausalLM,
+                _model_config(path),
+                checkpoint,
+                r"qkv_proj.bias: \(65,\) is not \(64,\)",
+            )
 
 
 if __name__ == "__main__":

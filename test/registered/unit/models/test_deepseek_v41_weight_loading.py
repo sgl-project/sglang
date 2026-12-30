@@ -345,8 +345,27 @@ class TestDeepseekV41WeightLoading(WeightLayoutTestCase):
         expert, shared = "layers.2.ffn.experts.1.w1", "layers.2.ffn.shared_experts.w1"
         scale = f"{shared}.scale"
         short = {f"{expert}.weight": weights[f"{expert}.weight"][1:]}
+
+        def in_every_expert(field, change):
+            # All experts agree with each other, so only the build can tell.
+            names = [f"layers.2.ffn.experts.{i}.w1.{field}" for i in range(EXPERTS)]
+            return {name: change(weights[name]) for name in names}
+
         for used, changed, left_out, reason in (
             (layout, short, None, "is not .*, as in the experts before it"),
+            (
+                layout,
+                in_every_expert("weight", lambda t: t[:32]),
+                None,
+                "32 of the 64 intermediate",
+            ),
+            (layout, in_every_expert("weight", lambda t: t[0]), None, "not a matrix"),
+            (
+                layout,
+                in_every_expert("scale", lambda t: t[:, :1]),
+                None,
+                "1 along the hidden size, not 4",
+            ),
             (
                 layout,
                 {scale: weights[scale].to(torch.bfloat16)},

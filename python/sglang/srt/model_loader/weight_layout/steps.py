@@ -18,6 +18,7 @@ from torch import nn
 
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
@@ -96,7 +97,7 @@ class ModelParam(msgspec.Struct, frozen=True, eq=False):
         checks = [partial(check_dtype, self.tensor)]
         if shard is None:
             checks.append(partial(_check_shape, self.tensor))
-        checks.append(partial(_check_channels, self, shard))
+        checks.append(partial(_check_linear, self, shard))
         store = self.loader() if shard is None else self.loader(shard)
         return LoadStep(self.path, inputs, store, checks, **how)
 
@@ -126,35 +127,54 @@ def _check_shape(param: nn.Parameter, value: torch.Tensor) -> None:
         raise Mismatch(f"{tuple(value.shape)} does not match {tuple(param.shape)}")
 
 
-def _check_channels(param: ModelParam, shard: Any, value: torch.Tensor) -> None:
-    """Refuse a weight that has not as many channels as its linear layer, on all ranks.
+def shard_sizes(layer: nn.Module) -> dict[Any, int]:
+    """The output channels of each shard of a fused linear layer, on all ranks.
 
-    The loader of a layer that is split over ranks fills missing ones with zeros, and
-    leaves out those that are too many.
+    Empty for any other module: only its own loader knows its shards.
     """
-    layer = param.module
-    if not param.path.endswith(".weight") or value.dim() != 2:
-        return
-    if getattr(layer, "use_presharded_weights", False):
-        return
-    if isinstance(layer, RowParallelLinear):
-        dim, size = param.tensor.input_dim, layer.input_size
-    elif isinstance(layer, QKVParallelLinear):
+    if isinstance(layer, QKVParallelLinear):
         # Its output_sizes count a head again on each rank that has a copy of it.
         kv_heads = layer.total_num_kv_heads
-        sizes = {
+        return {
             "q": layer.total_num_heads * layer.head_size,
             "k": kv_heads * layer.head_size,
             "v": kv_heads * layer.v_head_size,
         }
-        dim = param.tensor.output_dim
-        size = sum(sizes.values()) if shard is None else sizes[shard]
+    if isinstance(layer, MergedColumnParallelLinear):
+        return dict(enumerate(layer.output_sizes))
+    return {}
+
+
+def _check_linear(param: ModelParam, shard: Any, value: torch.Tensor) -> None:
+    """Refuse a weight or a bias that has not the shape of its linear layer on all ranks.
+
+    The loader of a layer that is split over ranks takes this rank's channels. It fills
+    missing ones with zeros, and leaves out those that are too many. A wrong size in
+    another dimension stops it, but only after the weights were read.
+    """
+    layer, tensor = param.module, param.tensor
+    if param.path.rpartition(".")[2] not in ("weight", "bias"):
+        return
+    if getattr(layer, "use_presharded_weights", False):
+        return
+    # The dimension that the layer splits, and its size on all ranks.
+    if isinstance(layer, RowParallelLinear):
+        split, size = getattr(tensor, "input_dim", None), layer.input_size
     elif isinstance(layer, ColumnParallelLinear):
-        dim = param.tensor.output_dim
-        size = layer.output_size if shard is None else layer.output_sizes[shard]
+        sizes = shard_sizes(layer)
+        split = getattr(tensor, "output_dim", None)
+        if shard is None:
+            size = sum(sizes.values()) if sizes else layer.output_size
+        elif shard in sizes:
+            size = sizes[shard]
+        else:
+            return
     else:
         return
-    if value.shape[dim] != size:
+    expected = list(tensor.shape)
+    if split is not None:
+        expected[split] = size
+    if list(value.shape) != expected:
         raise Mismatch(
-            f"{tuple(value.shape)} has {value.shape[dim]} of the {size} channels"
+            f"{tuple(value.shape)} is not {tuple(expected)}, its shape on all ranks"
         )

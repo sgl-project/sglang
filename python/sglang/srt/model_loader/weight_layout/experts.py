@@ -16,6 +16,7 @@ import torch
 from torch import nn
 
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.srt.model_loader.weight_layout.paths import is_path, join
 from sglang.srt.model_loader.weight_layout.sources import Rules, Source, plain_name
 from sglang.srt.model_loader.weight_layout.steps import (
@@ -122,9 +123,11 @@ class Experts(_ExpertSource):
 
         leaf = join(self.projections[projection], plain_name(field, rules))
         # One check of the shape for all experts: each must be like the first.
-        as_built = [partial(check_dtype, tensor), _SameShape()]
-        if field == "weight":
-            as_built.append(partial(_check_width, projection, param))
+        as_built = [
+            partial(check_dtype, tensor),
+            _SameShape(),
+            partial(_check_sizes, projection, field, param),
+        ]
         fp4 = getattr(moe.quant_config, "is_fp4_experts", False)
         for i, expert in enumerate(experts):
             # FusedMoE makes FP4 of an FP8 shared expert itself. The file's tensor is
@@ -172,14 +175,14 @@ class PackedExperts(_ExpertSource):
         def store(experts):
             moe.load_stacked_expert_weights(tensor, experts, param.path, projection)
 
-        def check_width(experts):
-            _check_width(projection, param, experts[0])
+        def check_sizes(experts):
+            _check_sizes(projection, field, param, experts[0])
 
         yield LoadStep(
             fills=f"{param.path}.{projection}",
             inputs=(w2 if projection == "w2" else w13,),
             store=store,
-            checks=[partial(check_dtype, tensor), check_width],
+            checks=[partial(check_dtype, tensor), check_sizes],
             convert=partial(_unpack, projection, moe),
             via="PackedExperts",
         )
@@ -229,16 +232,21 @@ class _SameShape:
             )
 
 
-def _check_width(projection: str, param: ModelParam, value: torch.Tensor) -> None:
+def _check_sizes(
+    projection: str, field: str, param: ModelParam, value: torch.Tensor
+) -> None:
     """Refuse an expert whose sizes are not the ones that were built.
 
-    FusedMoE repeats a single hidden channel, and fills missing intermediate ones with
-    zeros. The latter is right only where the build rounded the size of its own buffer up,
-    for a FlashInfer runner or for a 4-bit kernel.
+    FusedMoE repeats a tensor that has a dimension less or a size of 1. It fills missing
+    intermediate channels with zeros, which is right only where the build rounded the
+    size of its own buffer up.
     """
     moe, tensor = param.module, param.tensor
-    if value.dim() != 2 or tensor.dim() != 3 or getattr(tensor, "is_transposed", False):
+    # FusedMoE has other loaders for a parameter with one value or one row per expert.
+    if tensor.dim() != 3 or getattr(tensor, "is_transposed", False):
         return
+    if value.dim() != 2:
+        raise Mismatch(f"{tuple(value.shape)} is not a matrix, as an expert has here")
     if projection == "w2":
         hidden, size = value.shape
         built_hidden, built = tensor.shape[1:]
@@ -248,19 +256,26 @@ def _check_width(projection: str, param: ModelParam, value: torch.Tensor) -> Non
         built //= 2 if moe.moe_runner_config.is_gated else 1
     if hidden != built_hidden:
         raise Mismatch(
-            f"{tuple(value.shape)} has {hidden} of the {built_hidden} hidden channels"
+            f"{tuple(value.shape)} has {hidden} along the hidden size, not "
+            f"{built_hidden}"
         )
+    if field != "weight":
+        # Along the intermediate size, a build can keep its scales on a finer grid.
+        return
     if not moe.use_presharded_weights:
         if size % moe.moe_tp_size:
             raise Mismatch(
                 f"{size} intermediate channels do not split over {moe.moe_tp_size} ranks"
             )
         size //= moe.moe_tp_size
-    padded = (
-        moe.use_flashinfer_trtllm_moe
-        or moe.use_flashinfer_mxfp4_moe
-        or tensor.dtype in (torch.int8, torch.uint8)
-    )
+    # The FP8 method of FusedMoE notes on the parameter whether it rounded the buffer
+    # up. No other method does, so for those the runner and a 4-bit dtype have to tell.
+    if type(moe.quant_method) is Fp8MoEMethod:
+        padded = getattr(tensor, "weight_padded", False)
+    else:
+        four_bit = tensor.dtype in (torch.int8, torch.uint8)
+        padded = moe.use_flashinfer_mxfp4_moe or four_bit
+    padded = padded or moe.use_flashinfer_trtllm_moe
     rounded_up = {-(-size // multiple) * multiple for multiple in (32, 64, 128, 256)}
     if size != built and not (padded and built in rounded_up):
         raise Mismatch(
