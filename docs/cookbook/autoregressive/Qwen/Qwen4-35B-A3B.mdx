@@ -213,6 +213,7 @@ RTX 5090 (32 GB) serves the **NVFP4** checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`
 
 - **None** and **DFlash2** (with `--speculative-use-block-verification`) run with `--mem-fraction-static 0.90`, `--max-total-tokens 32768`, and radix cache enabled (`~27.9–29.6 GiB` VRAM).
 - **MTP** with FlashInfer GDN + NEXTN `3/1/4` peaks at `~28.8 GiB` VRAM and sets `--mem-fraction-static 0.93 --disable-radix-cache --max-total-tokens 16384 --max-running-requests 4 --cuda-graph-max-bs-decode 4`.
+- All three strategies pass `--moe-runner-backend marlin`, which shortens each decode step by 3 to 8% compared with `auto` (`flashinfer_cutlass`) at the same peak VRAM.
 
 ### 2.7 NVFP4 throughput with 8K input and 1K output
 
