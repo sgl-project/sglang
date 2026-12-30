@@ -20,7 +20,11 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import get_device_sm, is_npu
 
 _device_sm = get_device_sm()
-_is_npu = is_npu()
+if is_npu():
+    from sglang.srt.hardware_backend.npu.moe import topk as npu_topk
+else:
+    npu_topk = None
+
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
@@ -89,16 +93,12 @@ def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> boo
     mode = forward_batch.forward_mode
     limit = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
     max_rows = limit.get()
-    # AscendOps sizes its route slots from the scheduler, not the CUDA default.
     if (
         hidden_states.shape[0] > max_rows
-        and _is_npu
-        and moe.moe_a2a_backend.is_ascend_ops()
+        and npu_topk is not None
         and not limit.is_set()
     ):
-        provider = moe.experts.dispatcher.fused_experts
-        if provider is not None:
-            max_rows = provider.capacity
+        max_rows = npu_topk.mega_gate_capacity(moe, max_rows)
     return (
         (mode.is_decode() or mode.is_extend())
         and moe.mega_gate_supported
@@ -223,10 +223,8 @@ def run_mega_gate(
     out = None
     if in_buffer:
         out = (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
-    elif _is_npu:
-        from sglang.srt.hardware_backend.npu.moe.topk import mega_gate_route_slots
-
-        out = mega_gate_route_slots(moe, num_tokens, dispatch_info)
+    elif npu_topk is not None:
+        out = npu_topk.mega_gate_route_slots(moe, num_tokens, dispatch_info)
 
     to_physical_map = logical_count = None
     if out is not None and dispatch_info is not None:

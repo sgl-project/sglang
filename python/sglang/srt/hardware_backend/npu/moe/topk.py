@@ -8,7 +8,6 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
-from sglang.srt.layers.moe import mega_gate
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -145,7 +144,18 @@ def fused_topk_npu(
     )
 
 
+def mega_gate_capacity(moe, default):
+    # AscendOps sizes its route slots from the scheduler unless explicitly capped.
+    if moe.moe_a2a_backend.is_ascend_ops():
+        provider = moe.experts.dispatcher.fused_experts
+        if provider is not None:
+            return provider.capacity
+    return default
+
+
 def mega_gate_route_slots(moe, rows, dispatch_info):
+    from sglang.srt.layers.moe.mega_gate import _captures_routed_experts
+
     provider = moe.experts.dispatcher.fused_experts
     if (
         provider is None
@@ -154,7 +164,7 @@ def mega_gate_route_slots(moe, rows, dispatch_info):
             and dispatch_info.ep_dispatch_algorithm != "static"
         )
         or (not moe.is_hash and routing_simulation_enabled())
-        or mega_gate._captures_routed_experts(moe)
+        or _captures_routed_experts(moe)
         or get_exec().moe.expert_distribution_recorder_mode is not None
     ):
         return None

@@ -94,7 +94,7 @@ class TestMegaGateDirectSlots(CustomTestCase):
         hidden = torch.ones(2, 256, dtype=torch.bfloat16)
         with (
             get_context().override_server_args(expert_distribution_recorder_mode=None),
-            patch.object(mega_gate, "_is_npu", True),
+            patch.object(mega_gate, "npu_topk", npu_topk),
             patch.object(
                 mega_gate, "get_parallel", return_value=SimpleNamespace(moe_ep_rank=0)
             ),
