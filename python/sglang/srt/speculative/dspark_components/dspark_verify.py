@@ -69,24 +69,26 @@ from sglang.srt.speculative.spec_utils import (
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_npu, is_xpu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 logger = logging.getLogger(__name__)
 
 
-def _capturing(device: torch.device) -> bool:
-    """Whether ``device``'s current stream is mid graph capture."""
-    if device.type == "xpu":
-        return torch.xpu.is_current_stream_capturing()
-    if device.type == "npu":
-        return torch.npu.is_current_stream_capturing()
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-
-
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
+
+
+def _capturing(device: torch.device) -> bool:
+    """Whether ``device``'s current stream is mid graph capture."""
+    if _is_xpu:
+        return torch.xpu.is_current_stream_capturing()
+    if _is_npu:
+        return torch.npu.is_current_stream_capturing()
+    return _is_cuda and torch.cuda.is_current_stream_capturing()
+
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
