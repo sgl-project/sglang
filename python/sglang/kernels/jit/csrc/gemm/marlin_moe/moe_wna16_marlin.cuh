@@ -162,7 +162,7 @@ typedef struct {
   thread_config_t tb_cfg;
 } exec_config_t;
 
-constexpr int kSharedMemoryValidityMargin = 512;
+constexpr int kSharedMemoryValidityMargin = 256;
 constexpr int kSharedMemoryLaunchReserve = 1024;
 
 int get_scales_cache_size(
@@ -220,9 +220,7 @@ int get_kernel_cache_size(
   int tb_n = th_config.thread_n;
   int tb_m = thread_m_blocks * 16;
 
-  // shm size for block_sorted_ids/rd_block_sorted_ids/block_topk_weights
-  // both of them requires tb_m * 4 bytes (tb_m * int32 or tb_m * float32)
-  int sh_block_meta_size = tb_m * 4;
+  int sh_route_tables_size = route_tables_int4(m_block_size_8 ? 8 : tb_m) * 16;
   int sh_a_size = pipe_stages * (tb_m * tb_k) * 2;
   int sh_b_size = pipe_stages * (tb_k * tb_n / pack_factor) * 4;
   int sh_red_size = tb_m * (tb_n + 8) * 2;
@@ -232,7 +230,7 @@ int get_kernel_cache_size(
 
   int sh_s_size =
       get_scales_cache_size(th_config, prob_m, prob_n, prob_k, num_bits, group_size, has_act_order, is_k_full);
-  int sh_g_idx_size = has_act_order && !is_k_full ? pipe_stages * tb_k / 4 : 0;
+  int sh_g_idx_size = has_act_order && !is_k_full ? pipe_stages * tb_k * 4 : 0;
   int sh_zp_size = 0;
   if (has_zp) {
     if (is_zp_float)
@@ -243,7 +241,7 @@ int get_kernel_cache_size(
       sh_zp_size = sh_s_size / 2;
   }
 
-  int total_size = tmp_size + sh_a_size + sh_s_size + sh_zp_size + sh_g_idx_size + sh_block_meta_size;
+  int total_size = tmp_size + sh_a_size + sh_s_size + sh_zp_size + sh_g_idx_size + sh_route_tables_size;
 
   return total_size;
 }
