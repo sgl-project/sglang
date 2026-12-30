@@ -1,15 +1,10 @@
-"""SGLang DSv4.1 prefill integration of Mega mHC.
+"""SGLang DSv4.1 integration of Mega mHC.
 
 Credit: DeepSeek's DeepGEMM project provides the fused Mega mHC kernel.
 https://github.com/deepseek-ai/DeepGEMM
 """
 
 import torch
-
-from sglang.srt.utils import is_cuda
-
-if is_cuda():
-    import deep_gemm
 
 
 def mhc_mega_boundary(
@@ -34,11 +29,13 @@ def mhc_mega_boundary(
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
     produced from the updated residual. Preserve this DSv4.1 shifted ordering.
-    Used by the opt-in SM10x prefill path. Before CUDA graph capture, warm up
+    Used by SM10x prefill and Ascend MegaMoE. Before CUDA graph capture, warm up
     on the capture stream to initialize DeepGEMM's per-stream barriers.
     ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
     """
-    rows, hidden = x.shape
+    import deep_gemm
+
+    rows = x.shape[0]
     hc = residual.shape[1]
     updated = torch.empty_like(residual)
     normalized = torch.empty_like(x)

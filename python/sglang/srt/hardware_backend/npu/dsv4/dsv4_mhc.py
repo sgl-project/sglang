@@ -6,10 +6,25 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v4_mhc import HcSubLayer
+
+
+def bind_moe_input(layer):
+    """Bind the target model only. The workspace itself is resolved per batch."""
+    if not envs.SGLANG_NPU_DEEPGEMM_MHC_DIRECT.get():
+        return None
+    cfg = layer.hc_cfg
+    if cfg.cp_prefill or cfg.mult != 4 or cfg.sinkhorn_iters < 1:
+        return None
+    experts = layer.mlp.experts
+    if experts.is_draft:
+        return None
+    provider = experts.dispatcher.fused_experts
+    return provider.bind_mhc_input() if provider is not None else None
 
 
 def try_draft_premix(x, pre):
