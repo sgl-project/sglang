@@ -15,16 +15,6 @@ import torch.nn as nn
 from sglang.multimodal_gen.configs.models.dits.base import DiTConfig
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import Cosmos3VideoConfig
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.ernie_image import (
-    ErnieImagePipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.flux import (
-    Flux2PipelineConfig,
-    FluxPipelineConfig,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.glm_image import (
-    GlmImagePipelineConfig,
-)
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPipelineConfig,
     QwenImagePipelineConfig,
@@ -33,7 +23,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
     QwenImage21PipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
-from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
+from sglang.multimodal_gen.configs.post_training.denoising_env import (
+    denoising_env_args_of,
+)
 from sglang.multimodal_gen.configs.post_training.rl_rollout import PRIMARY_STREAM
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType, get_module_role
@@ -155,30 +147,18 @@ def test_server_args_skip_load_validation():
             pipeline_config=types.SimpleNamespace(light_decoder_path="/tmp/light"),
         )._validate_light_decoder()
 
-    # Pipeline configs whose cond kwargs read a DiT-owned module (e.g. rotary_emb)
-    # fail closed under --skip-dit-load, while still allowing --vae-load-mode none.
+    # Qwen-Image builds its cond kwargs without rotary_emb and keeps freqs_cis out
+    # of the denoising env, so a skip-DiT engine returns the same env.
     for cfg_cls in (
-        ErnieImagePipelineConfig,
-        FluxPipelineConfig,
-        Flux2PipelineConfig,
-        GlmImagePipelineConfig,
+        WanT2V480PConfig,
+        QwenImage21PipelineConfig,
         QwenImagePipelineConfig,
         QwenImageEditPipelineConfig,
-        ZImagePipelineConfig,
     ):
-        cfg = cfg_cls()
-        with pytest.raises(ValueError, match="DiT-owned module"):
-            _make_server_args(skip_dit_load=True, pipeline_config=cfg)._adjust_warmup()
-        vae_only = _make_server_args(
-            vae_load_mode=VAELoadMode.NONE.value, pipeline_config=cfg
-        )
-        vae_only._adjust_warmup()
-        assert vae_only.warmup_mode == "off"
-
-    for cfg_cls in (WanT2V480PConfig, QwenImage21PipelineConfig):
         ok_args = _make_server_args(skip_dit_load=True, pipeline_config=cfg_cls())
         ok_args._adjust_warmup()
         assert ok_args.warmup_mode == "off"
+    assert "freqs_cis" not in denoising_env_args_of(QwenImagePipelineConfig())
 
 
 def test_transformer_and_vae_loaders_return_zero_byte_stubs(tmp_path: Path):
@@ -584,13 +564,6 @@ def test_minimax_h3_pipeline_and_custom_loaders_skip_load_guards():
         skip_dit_load=True, vae_load_mode=VAELoadMode.NONE.value
     )
     opt_in_pipe._validate_skip_load_before_load()
-    opt_in_pipe.server_args = types.SimpleNamespace(
-        skip_dit_load=True,
-        vae_load_mode=VAELoadMode.FULL.value,
-        pipeline_config=Flux2PipelineConfig(),
-    )
-    with pytest.raises(ComponentCheckpointUnsupportedError, match="DiT-owned module"):
-        opt_in_pipe._validate_skip_load_before_load()
 
     pipe = object.__new__(_DummyPipeline)
     pipe._extra_config_module_map = {}

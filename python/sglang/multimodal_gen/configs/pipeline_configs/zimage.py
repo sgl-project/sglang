@@ -1,7 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 import math
 from dataclasses import dataclass, field
-from typing import Callable, ClassVar
+from typing import Callable
 
 import torch
 import torch.distributed as dist
@@ -81,7 +81,6 @@ def zimage_postprocess_text(
 
 @dataclass
 class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
-    cond_kwargs_require_dit_module: ClassVar[bool] = True
     cfg_policy: CFGPolicy = field(default_factory=ZImageCFGPolicy)
     should_use_guidance: bool = False
     task_type: ModelTaskType = ModelTaskType.T2I

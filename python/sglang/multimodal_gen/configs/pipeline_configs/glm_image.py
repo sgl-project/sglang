@@ -1,6 +1,5 @@
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import ClassVar
 
 import torch
 from diffusers.image_processor import VaeImageProcessor
@@ -31,7 +30,6 @@ def _decode_scale_and_shift(latents_mean, latents_std, channels, device, dtype):
 class GlmImagePipelineConfig(SpatialImagePipelineConfig):
     """Configuration for the GlmImage pipeline."""
 
-    cond_kwargs_require_dit_module: ClassVar[bool] = True
     vae_precision: str = "bf16"
 
     should_use_guidance: bool = False

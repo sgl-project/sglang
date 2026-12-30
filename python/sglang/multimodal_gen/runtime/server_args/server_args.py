@@ -1676,12 +1676,6 @@ class ServerArgs(DisaggServerArgsMixin):
         active_flags: list[str] = []
         if self.skip_dit_load:
             active_flags.append("--skip-dit-load")
-            if getattr(self.pipeline_config, "cond_kwargs_require_dit_module", False):
-                raise ValueError(
-                    f"--skip-dit-load is not supported by "
-                    f"{type(self.pipeline_config).__name__}: conditioning kwargs "
-                    "require a DiT-owned module (such as rotary_emb)"
-                )
             for forbidden, cli_flag in (
                 (self.lora_path, "--lora-path"),
                 (self.lora_paths, "--lora-paths"),
