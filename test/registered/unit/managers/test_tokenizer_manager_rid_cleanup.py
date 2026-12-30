@@ -3160,6 +3160,9 @@ class TestChatDisconnectAbort(CustomTestCase):
         tm.abort_request("job")
         group = tm._dispatch_to_scheduler.call_args.args[0]
         self.assertTrue(group.matches("job_0"))
+        self.assertTrue(group.matches("job_10"))
+        self.assertFalse(group.matches("job_1_extra"))
+        self.assertFalse(group.matches("job-other"))
         self.assertFalse(group.matches("other"))
         tm.abort_request(abort_all=True)
         self.assertTrue(tm._dispatch_to_scheduler.call_args.args[0].matches("other"))
@@ -3238,15 +3241,11 @@ class TestChatDisconnectAbort(CustomTestCase):
         asyncio.run(drive())
 
     def test_orphan_unfinished_output_sends_no_abort(self):
-        """An output for an rid with no state must not abort by rid prefix.
-
-        The scheduler matches AbortReq rids with startswith, so aborting "job"
-        here would also stop a live "job-1".
-        """
+        """An orphan output must not abort a live member of the same group."""
         tm = _make_tokenizer_manager(self)
         tm._dispatch_to_scheduler = Mock()
-        live = _make_req_state("job-1")
-        tm.rid_to_state["job-1"] = live
+        live = _make_req_state("job_1")
+        tm.rid_to_state["job_1"] = live
 
         asyncio.run(
             tm._handle_batch_output(
@@ -3255,7 +3254,7 @@ class TestChatDisconnectAbort(CustomTestCase):
         )
 
         tm._dispatch_to_scheduler.assert_not_called()
-        self.assertIs(tm.rid_to_state["job-1"], live)
+        self.assertIs(tm.rid_to_state["job_1"], live)
         self.assertFalse(live.abort_sent)
 
     def test_streaming_disconnect_aborts_before_next_chunk(self):

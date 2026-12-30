@@ -157,6 +157,7 @@ from sglang.srt.managers.io_struct import (
     decode_customized_info,
     decode_object_fields,
     flat_top_logprobs_layout,
+    matches_abort_group,
     row_output_ids,
     sock_send,
 )
@@ -4415,7 +4416,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def abort_request(
         self, rid: str = "", abort_all: bool = False, *, exact_match: bool = False
     ):
-        # Empty rid would startswith-match every request on the scheduler.
         if not abort_all and not rid:
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
@@ -4539,7 +4539,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if (
                     not pending.dispatched
                     and not pending.abort_sent
-                    and pending_rid.startswith(obj.rid)
+                    and matches_abort_group(obj.rid, pending_rid)
                 ):
                     pending.abort_sent = True
                     aborted_rids.add(pending_rid)

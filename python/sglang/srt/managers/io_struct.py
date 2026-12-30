@@ -2393,6 +2393,14 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     control_id: Optional[str] = None
 
 
+def matches_abort_group(group: str, rid: str) -> bool:
+    """A batch expands a single request ID into <id>_<decimal index>."""
+    if rid == group:
+        return True
+    parent, sep, index = rid.rpartition("_")
+    return bool(sep) and parent == group and index.isascii() and index.isdecimal()
+
+
 class AbortBroadcastReq(BaseReq, kw_only=True):
     """Sent from router to tokenizer workers to cancel queued local waiters."""
 
@@ -2792,7 +2800,9 @@ class AbortReq(BaseReq, kw_only=True):
         """Whether this abort targets the request `rid`."""
         if self.abort_all:
             return True
-        return rid == self.rid if self.exact_match else rid.startswith(self.rid)
+        if self.exact_match:
+            return rid == self.rid
+        return matches_abort_group(self.rid, rid)
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

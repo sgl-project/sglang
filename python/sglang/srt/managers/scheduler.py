@@ -8258,7 +8258,7 @@ class Scheduler(
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
                 if recv_req.rid != chunked_req.rid:
-                    # Matched by prefix only: the reason belongs to another
+                    # Matched by group or abort_all: the reason belongs to another
                     # request, so keep whatever this one already recorded.
                     return
                 reason = recv_req.finished_reason
