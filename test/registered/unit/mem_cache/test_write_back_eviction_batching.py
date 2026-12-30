@@ -434,8 +434,9 @@ class _WriteBackBatchingSuite:
         self.assertIsNotNone(allocator.alloc(16))
         cache.sanity_check()
 
-    def test_swa_backup_ack_does_not_republish_reclaimed_full_host_copy(self):
-        """A delayed SWA ack must not advertise an ancestor's reclaimed Full KV."""
+    def _queue_swa_backup_over_settled_parent(self):
+        """Queue a leaf's write-back whose SWA copy also covers its parent,
+        after the parent's Full host copy was acked."""
         cache, allocator, kv_host, _ = hybrid_write_back_cache(
             self.tree_core_backend,
             device_tokens=4 * BATCH_TOKENS,
@@ -468,6 +469,19 @@ class _WriteBackBatchingSuite:
         copied = cache.ongoing_write_through[leaf].publish_node_ids
         self.assertIn(parent, copied)
         cache.tree_core.mark_write_back_queued(leaf, copied)
+        return cache, seq, parent, leaf
+
+    def _host_stores_at_ack(self, cache):
+        cache.writing_check(write_back=True)
+        return [
+            event
+            for event in cache.take_events()
+            if isinstance(event, BlockStored) and event.medium == StorageMedium.CPU
+        ]
+
+    def test_swa_backup_ack_does_not_republish_reclaimed_full_host_copy(self):
+        """A delayed SWA ack must not advertise an ancestor's reclaimed Full KV."""
+        cache, seq, parent, leaf = self._queue_swa_backup_over_settled_parent()
         self.assertEqual(cache.evict_host(PAGE), PAGE)
         self.assertFalse(cache.tree_core.is_backuped(parent))
         removed = [
@@ -477,12 +491,7 @@ class _WriteBackBatchingSuite:
         ]
         self.assertEqual(len(removed), 1)
 
-        cache.writing_check(write_back=True)
-        stored = [
-            event
-            for event in cache.take_events()
-            if isinstance(event, BlockStored) and event.medium == StorageMedium.CPU
-        ]
+        stored = self._host_stores_at_ack(cache)
         # The leaf is still backed up and must retain its positive store event.
         self.assertEqual([event.token_ids for event in stored], [seq[PAGE:]])
         removed_hashes = set(removed[0].block_hashes)
@@ -493,6 +502,13 @@ class _WriteBackBatchingSuite:
         cache._demote(leaf, {ct: 0 for ct in cache.tree_components})
         cache.tree_core.evict_device_end(ComponentType.FULL)
         cache.sanity_check()
+
+    def test_swa_backup_ack_does_not_republish_settled_full_host_copy(self):
+        """An SWA ack must not advertise an ancestor's published host copy again."""
+        cache, seq, _, _ = self._queue_swa_backup_over_settled_parent()
+
+        stored = self._host_stores_at_ack(cache)
+        self.assertEqual([event.token_ids for event in stored], [seq[PAGE:]])
 
     def _shared_host_window_cache(self):
         """A FULL+SWA write-back cache with a one-token window whose host pools share one arena, built by init_hicache."""

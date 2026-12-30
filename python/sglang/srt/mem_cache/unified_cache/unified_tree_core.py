@@ -153,6 +153,8 @@ class UnifiedTreeNode:
         self.id = UnifiedTreeNode.counter
         UnifiedTreeNode.counter += 1
         self.write_through_pending_id: Optional[int] = None
+        # A committed Full host copy whose CPU store event waits for the ack.
+        self.host_store_unpublished = False
         # Queued for its demote by the running write-back eviction walk.
         self.write_back_queued = False
         # Anchor NodeId of an in-flight H->D load-back reading this node's
@@ -1720,6 +1722,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ack_id = child.write_through_pending_id
         if ack_id is not None:
             new_node.write_through_pending_id = ack_id
+        new_node.host_store_unpublished = child.host_store_unpublished
         if ack_id is not None or self.is_host_memory_buffer_only:
             action = UpdatePendingBackupOnNodeSplit(
                 ack_id=ack_id,
@@ -3157,6 +3160,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 transfers=[kv_xfer],
                 cache_actions=cache_actions,
             )
+            node.host_store_unpublished = True
         for ct, xfers in comp_xfers.items():
             self.components_by_type[ct].commit_hicache_transfer(
                 node,
@@ -3316,8 +3320,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node.external_cache_stored |= success
 
     def finish_write_through(self, node_ids: list[NodeId], ack_id: int) -> None:
-        """Clear the write-through-pending mark (when it matches ack_id) and record the
-        host store event for each acked node."""
+        """Clear the write-through-pending mark (when it matches ack_id),
+        and record the host store event of each unpublished Full host copy."""
         # mark_write_back_queued already registered a batch's copies.
         ack_node = self._node_arena.get(ack_id)
         queued_copy = ack_node is not None and ack_node.write_back_queued
@@ -3328,9 +3332,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 if not queued_copy:
                     # The backed-up copy becomes a tracked duplicate only now.
                     self._update_duplicate_tracking(node)
-            # A queued SWA backup can cover an ancestor whose settled Full
-            # host copy was reclaimed before this ack. Do not republish it.
-            if node.backuped:
+            # Publish once, at the ack after the commit;
+            # a component backup also covers nodes already published or reclaimed.
+            if node.host_store_unpublished:
+                node.host_store_unpublished = False
                 self.kv_events.record_store(node, medium=StorageMedium.CPU)
 
     def _walk_span(self, key: RadixKey, end: int):

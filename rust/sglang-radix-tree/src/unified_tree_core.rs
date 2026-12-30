@@ -2602,6 +2602,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if let Some(ack_id) = ack_id {
             self.arena.node_mut(new_node_id).write_through_pending_id = Some(ack_id);
         }
+        self.arena.node_mut(new_node_id).host_store_unpublished =
+            self.arena.node(child_id).host_store_unpublished;
         // Buffer-only writes are tracked by the cache rather than a node ack.
         let action = if ack_id.is_some() || self.is_host_memory_buffer_only {
             Some(UpdatePendingBackupOnNodeSplit {
@@ -5119,6 +5121,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     /* insert_result = */ None,
                     /* pool_storage_result = */ None,
                 );
+            self.arena.node_mut(node_id).host_store_unpublished = true;
         }
         for (component_type, transfers) in comp_xfers {
             self.component_by_type_(component_type)
@@ -5374,8 +5377,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(())
     }
 
-    /// Clear the write-through-pending mark (when it matches ack_id) and record the
-    /// host store event for each acked node.
+    /// Clear the write-through-pending mark (when it matches ack_id),
+    /// and record the host store event of each unpublished Full host copy.
     pub fn finish_write_through(
         &mut self,
         node_ids: Vec<NodeId>,
@@ -5398,9 +5401,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     self.update_full_coexisting_host_tracking_(node_idx);
                 }
             }
-            // A queued SWA backup can cover an ancestor whose settled Full
-            // host copy was reclaimed before this ack. Do not republish it.
-            if self.arena.node(node_idx).has_host_value(FULL) {
+            // Publish once, at the ack after the commit;
+            // a component backup also covers nodes already published or reclaimed.
+            let node = self.arena.node_mut(node_idx);
+            if std::mem::take(&mut node.host_store_unpublished) {
                 self.record_store_event_(
                     node_idx,
                     StorageMedium::Cpu,
