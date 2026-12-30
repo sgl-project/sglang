@@ -75,6 +75,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mistral5_mx import Mistral5MxConfig
 from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -539,14 +540,16 @@ def route_mistral5(
     return weights * routed_scale, ids
 
 
-def _check_clamped_relu2_backend() -> None:
+def _check_clamped_relu2_backend(quant_config: Optional[QuantizationConfig]) -> None:
     backend = get_moe_runner_backend()
     if backend.is_flashinfer_cutedsl() or backend.is_triton():
         return
+    if isinstance(quant_config, Mistral5MxConfig) and quant_config.use_marlin():
+        return
     raise ValueError(
-        "Nemotron Shortcut experts use a soft-clamped squared ReLU; launch with "
-        "--moe-runner-backend flashinfer_cutedsl (triton for BF16 experts) "
-        "and --speculative-moe-runner-backend triton."
+        "Nemotron Shortcut experts use a soft-clamped squared ReLU. Set "
+        "--moe-runner-backend to flashinfer_cutedsl for quantized experts, triton for BF16 "
+        "or marlin for Mistral 5 MXFP4 experts on SM12x."
     )
 
 
@@ -573,7 +576,7 @@ class NemotronShortcutMoE(nn.Module):
         self.gate.e_score_correction_bias = nn.Parameter(
             torch.empty(config.n_routed_experts, dtype=torch.float32)
         )
-        _check_clamped_relu2_backend()
+        _check_clamped_relu2_backend(quant_config)
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=config.n_routed_experts,
             top_k=config.num_experts_per_tok,
@@ -1272,6 +1275,49 @@ class NemotronShortcutModel(nn.Module):
         return self.language_model(input_ids, forward_batch, input_embeds)
 
 
+def forward_shortcut_generation(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    forward_batch: ForwardBatch,
+    input_embeds: Optional[torch.Tensor],
+):
+    if _prefill_graph_enabled():
+        # Both text and image batches must enter the captured wrapper.
+        if (
+            model.has_vision
+            and input_embeds is None
+            and forward_batch.contains_mm_inputs()
+        ):
+            hidden_states = general_mm_embed_routine(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                language_model=model.model,
+                multimodal_model=model,
+                positions=positions,
+            )
+        else:
+            if input_embeds is None:
+                input_embeds = model.model.language_model.embed_tokens(input_ids)
+            hidden_states = model.model(
+                input_ids, positions, forward_batch, input_embeds=input_embeds
+            )
+    elif model.has_vision and input_embeds is None:
+        hidden_states = general_mm_embed_routine(
+            input_ids=input_ids,
+            forward_batch=forward_batch,
+            language_model=model.model.language_model,
+            multimodal_model=model,
+        )
+    else:
+        hidden_states = model.model.language_model(
+            input_ids, forward_batch, input_embeds
+        )
+    return model.logits_processor(
+        input_ids, hidden_states, model.lm_head, forward_batch
+    )
+
+
 class NemotronShortcutForConditionalGeneration(nn.Module):
     vision_weight_prefixes = ("model.vision_tower.", "model.multi_modal_projector.")
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
@@ -1333,40 +1379,8 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if _prefill_graph_enabled():
-            # The prefill graph replaces self.model.forward: go through it, not
-            # language_model directly, for text and image batches alike.
-            if (
-                self.has_vision
-                and input_embeds is None
-                and forward_batch.contains_mm_inputs()
-            ):
-                hidden_states = general_mm_embed_routine(
-                    input_ids=input_ids,
-                    forward_batch=forward_batch,
-                    language_model=self.model,
-                    multimodal_model=self,
-                    positions=positions,
-                )
-            else:
-                if input_embeds is None:
-                    input_embeds = self.model.language_model.embed_tokens(input_ids)
-                hidden_states = self.model(
-                    input_ids, positions, forward_batch, input_embeds=input_embeds
-                )
-        elif self.has_vision and input_embeds is None:
-            hidden_states = general_mm_embed_routine(
-                input_ids=input_ids,
-                forward_batch=forward_batch,
-                language_model=self.model.language_model,
-                multimodal_model=self,
-            )
-        else:
-            hidden_states = self.model.language_model(
-                input_ids, forward_batch, input_embeds
-            )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        return forward_shortcut_generation(
+            self, input_ids, positions, forward_batch, input_embeds
         )
 
     def _skip_weight(self, name: str) -> bool:

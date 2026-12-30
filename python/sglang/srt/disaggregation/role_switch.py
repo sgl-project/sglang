@@ -165,6 +165,8 @@ def handle_pd_role_switch(
                 )
             except Exception:
                 logger.exception("Decode CUDA graph capture on role switch failed")
+            finally:
+                scheduler.emit_graph_memory_usage()
 
         # Break out of the old-role event loop so the supervisor re-dispatches.
         scheduler._event_loop_should_restart = True
@@ -271,7 +273,10 @@ def teardown_disaggregation(scheduler: Scheduler) -> None:
             if km is not None:
                 km.teardown()
             scheduler.disagg_decode_prealloc_queue = None
-        scheduler.disagg_decode_transfer_queue = None
+        tq = scheduler.disagg_decode_transfer_queue
+        if tq is not None:
+            tq.close()
+            scheduler.disagg_decode_transfer_queue = None
         # clear socket ctx in CommonKVReceiver
         CommonKVReceiver.close_all_sockets()
     scheduler.disagg_metadata_buffers = None
