@@ -3855,6 +3855,9 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = status
         elif status == KVPoll.Bootstrapping and self._prefill_wait_start is not None:
             if time.time() - self._prefill_wait_start >= self.kv_mgr.waiting_timeout:
+                # Same reason as the transfer timeout: the peer may no longer
+                # speak the version the cached /route answer negotiated.
+                self.kv_mgr.note_stale_route(self.bootstrap_addr, self.bootstrap_room)
                 self.abort()
                 self.kv_mgr.record_failure(
                     self.bootstrap_room, "Timed out waiting for prefill completion"

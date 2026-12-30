@@ -392,6 +392,25 @@ class TestReceiverControlMessages(CustomTestCase):
 
         self.assertNotIn("prefill:8998", mgr.prefill_info_table)
 
+    def test_a_room_waiting_out_its_prefill_renegotiates_too(self):
+        """Under a deferred policy the room waits in Bootstrapping instead, so
+        the same reasoning has to reach that timeout: a tv1 prefill drops the
+        tv2 BOOTSTRAP and the room never gets as far as the transfer."""
+        receiver, _ = self._make_receiver("mooncake")
+        mgr = receiver.kv_mgr
+        mgr.prefill_info_table["prefill:8998"] = object()
+        mgr.connection_pool, mgr.connection_lock = {}, threading.Lock()
+        mgr.waiting_timeout = 0.0
+        mgr.request_status = {17: KVPoll.Bootstrapping}
+        mgr.record_failure = Mock()
+        receiver.abort = lambda: None
+        receiver._prefill_wait_start = 0.0
+
+        self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+        receiver.clear()
+        self.assertNotIn("prefill:8998", mgr.prefill_info_table)
+
     def test_a_bound_rebootstrap_keeps_its_own_route(self):
         """A timeout or a replacement at the same address rewrites the shared
         /route answer. A request already bound to that address still has to
