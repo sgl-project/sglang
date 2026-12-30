@@ -428,6 +428,7 @@ from sglang.srt.mem_cache.kv_cache_configurator import (
     allocate_target_memory_pool,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.l2_transfer import register_l2_transfer_side_stream_sms
 from sglang.srt.mem_cache.post_capture_kv_resize import finalize_post_capture_kv
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
@@ -1346,6 +1347,9 @@ class Scheduler(
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan and CPU-retraction registration read it.
         resolve_decode_retraction_backend(tp_worker=self.tp_worker)
+        # Re-register L2 transfer SM demand now that backup-only host-pool
+        # retraction is resolved, before CUDA graph capture freezes the registry.
+        register_l2_transfer_side_stream_sms()
         if self.spec_worker is not None:
             self.spec_worker.init_memory_pool()
         self.kv_cache_allocation_time = time.perf_counter() - tic
