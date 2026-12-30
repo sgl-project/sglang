@@ -37,11 +37,17 @@ def _rank0_shard_lens(kv_lens):
     return ((kv_lens + _DCP_SIZE - 1) // _DCP_SIZE).tolist()
 
 
-def _dcp_verify_backend(asm_cprr):
-    """An MLA backend at DCP8 rank 0, with the cuda graph buffers it allocates."""
+def _mla_backend():
+    """An MLA backend on CPU without the model runner its constructor takes."""
     backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
     backend.device = torch.device("cpu")
     backend.use_mla = True
+    return backend
+
+
+def _dcp_verify_backend(asm_cprr):
+    """An MLA backend at DCP8 rank 0, with the cuda graph buffers it allocates."""
+    backend = _mla_backend()
     backend.use_mla_dcp_asm = False
     backend._use_unified_verify = False
     backend.use_sliding_window_kv_pool = False
@@ -235,9 +241,7 @@ class TestAsmMlaDecodeSkipsTokenKvIndices(CustomTestCase):
     must both skip the token-level index build and leave its fields unset."""
 
     def _metadata(self, *, eager, asm):
-        backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
-        backend.device = torch.device("cpu")
-        backend.use_mla = True
+        backend = _mla_backend()
         backend.use_sliding_window_kv_pool = False
         backend.decode_uses_page_table = False
         backend.dcp_world_size = 1
