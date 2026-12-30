@@ -1207,10 +1207,16 @@ class ModelConfig:
         # Key on the tower, not the attribute: several config classes default
         # vision_config to None, which presence alone would read as image-capable
         # (MuseGlimmerConfig's text-only layouts are one such case).
+        # Omni-style configs nest the tower under `thinker_config.vision_config`
+        # (Qwen2.5-Omni, Qwen3-Omni), so probe both levels; Qwen3-ASR's thinker
+        # carries no vision_config and stays image-incapable.
         # TODO: requires further polishing
-        self.is_image_understandable_model = (
-            self.is_multimodal
-            and getattr(self.hf_config, "vision_config", None) is not None
+        self.is_image_understandable_model = self.is_multimodal and (
+            getattr(self.hf_config, "vision_config", None) is not None
+            or getattr(
+                getattr(self.hf_config, "thinker_config", None), "vision_config", None
+            )
+            is not None
         )
         if self.is_multimodal and has_dsv41_vision:
             self.is_image_understandable_model = True

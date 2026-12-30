@@ -479,6 +479,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 target_indexer_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=self._num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not dsa_shards_index_k():
                     target_indexer_size *= dcp_size
@@ -497,6 +498,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 num_layers=draft_num_layers,
                 allocate_all_layers=True,
                 kv_cache_dtype=draft_dtype,
+                kv_cache_dtype_str=draft_dtype_str,
             )
             return (draft_kv_size + draft_indexer_size) * dcp_size
 
@@ -646,6 +648,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_cell_size = self._compute_dsa_indexer_cell_size(
                     kvc=kvc,
                     num_layers=num_layers,
+                    kv_cache_dtype_str=self.kv_cache_dtype_str,
                 )
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
@@ -854,6 +857,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         num_layers: int,
         allocate_all_layers: bool = False,
         kv_cache_dtype: Optional[torch.dtype] = None,
+        kv_cache_dtype_str: Optional[str] = None,
     ) -> int:
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
@@ -881,6 +885,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype,
                     dtype,
+                    main_kv_cache_dtype_str=kv_cache_dtype_str,
                     kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1
                     and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )
