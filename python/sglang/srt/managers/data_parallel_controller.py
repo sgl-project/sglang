@@ -464,7 +464,7 @@ class DataParallelController:
             envs.SGLANG_SCHEDULER_MAX_RECV_PER_POLL.get() < 0
             and not get_observability().enable_trace
         ):
-            start = self._send_full_rounds(batch_req, active)
+            start = self._send_grouped_runs(batch_req, active)
         self._dispatch_individually(items[start:])
 
     @staticmethod
@@ -475,8 +475,7 @@ class DataParallelController:
         # options shared by tokenizer siblings on separate messages.
         params = req.sampling_params
         return (
-            req.routed_dp_rank is None
-            and req.input_ids is not None
+            req.input_ids is not None
             and len(req.input_ids) <= 512
             and req.mm_inputs is None
             and req.positional_embed_overrides is None
@@ -488,28 +487,42 @@ class DataParallelController:
             and not is_health_check_generate_req(req)
         )
 
-    def _send_full_rounds(self, batch_req, active: list[int]) -> int:
+    def _send_grouped_runs(self, batch_req, active: list[int]) -> int:
         # Full rounds leave the cursor unchanged. Bound each frame to eight
         # requests so a large batch cannot hold up the other workers.
         width = len(active)
         items = batch_req.batch
         start = width
-        while len(items) - start >= 3 * width:
-            limit = min(start + 8 * width, len(items))
+        while start < len(items):
+            rank = items[start].routed_dp_rank
+            stride = width if rank is None else 1
+            if len(items) - start < 3 * stride:
+                break
             end = start
-            while end < limit and self._can_group_request(items[end]):
-                end += 1
-            if end - start < 3 * width:
-                # Send through the first ineligible request, then resume at the new cursor.
+            if rank is None or (rank in active and self.workers[rank] is not None):
+                limit = min(start + 8 * stride, len(items))
+                while (
+                    end < limit
+                    and items[end].routed_dp_rank == rank
+                    and self._can_group_request(items[end])
+                ):
+                    end += 1
+            if end - start < 3 * stride:
+                # Preserve individual aborts and resume at the next live cursor.
                 self._dispatch_individually(items[start : end + 1])
                 start = end + 1
                 continue
-            end -= (end - start) % width
-            # The active set may have shrunk since the last automatic pick.
-            self.round_robin_counter %= width
-            for i in range(width):
-                slot = active[(self.round_robin_counter + i) % width]
-                group = items[start + i : end : width]
+            end -= (end - start) % stride
+            if rank is None:
+                # The active set may have shrunk since the last automatic pick.
+                self.round_robin_counter %= width
+            for i in range(stride):
+                slot = (
+                    rank
+                    if rank is not None
+                    else active[(self.round_robin_counter + i) % width]
+                )
+                group = items[start + i : end : stride]
                 stats = [self._begin_dispatch(req) for req in group]
                 sock_send(self.workers[slot], type(batch_req)(batch=group))
                 for req, timing in zip(group, stats):
