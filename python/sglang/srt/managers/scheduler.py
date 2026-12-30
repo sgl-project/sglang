@@ -57,6 +57,7 @@ from sglang.srt.runtime_context import (
     get_serving,
     get_spec,
     install_model_execution_configs,
+    is_pure_pd_decode,
     is_scheduler_io_rank,
     publish,
     spawn_world_rank,
@@ -261,7 +262,11 @@ from sglang.srt.managers.mm_schedule import (
     release_held_video_tail,
 )
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
+from sglang.srt.managers.multimodal_processor import (
+    get_mm_processor,
+    get_mm_processor_cls,
+    import_processors,
+)
 from sglang.srt.managers.overlap_utils import (
     FutureMap,
     RelayPayload,
@@ -450,6 +455,9 @@ from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borro
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
+)
+from sglang.srt.multimodal.processors.base_processor import (
+    should_skip_decode_mm_receiver,
 )
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -2064,16 +2072,33 @@ class Scheduler(
             self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
 
         # Init mm receiver for EPD disaggregation mode
-        if get_disagg().language_only and get_disagg().encoder_transfer_backend in [
-            "zmq_to_scheduler",
-            "mooncake",
-        ]:
+        if (
+            get_disagg().language_only
+            and get_disagg().encoder_transfer_backend
+            in [
+                "zmq_to_scheduler",
+                "mooncake",
+            ]
+            and not self._should_skip_decode_mm_receiver()
+        ):
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
                 hf_config=self.model_config.hf_config,
                 scheduler=self,
             )
+
+    def _should_skip_decode_mm_receiver(self) -> bool:
+        if not is_pure_pd_decode():
+            return False
+        processor_or_cls = getattr(self, "_mm_processor", None)
+        if processor_or_cls is None and self.model_config.is_multimodal:
+            import_processors("sglang.srt.multimodal.processors")
+            register_token_space_models()
+            processor_or_cls = get_mm_processor_cls(
+                self.model_config.hf_config, self.model_config
+            )
+        return should_skip_decode_mm_receiver(processor_or_cls)
 
     def init_streams(self, model_runner) -> None:
         # A scheduler that runs ahead of forwards gets its own stream so its

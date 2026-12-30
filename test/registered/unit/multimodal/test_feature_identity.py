@@ -1222,5 +1222,31 @@ class TestFeatureIdentity(CustomTestCase):
                 self.assertEqual(match.device_prefix_len, 16)
 
 
+    def test_snapshot_pil_clears_raw_profile_exif_after_in_place_clear(self):
+        """Clearing cached Pillow EXIF must also clear PNG Raw profile type exif
+        metadata so orientation is not resurrected in snapshots."""
+        import io
+        from PIL import ExifTags, Image, PngImagePlugin
+        from sglang.srt.multimodal.cache.identity import snapshot_media
+
+        ex = Image.Exif()
+        ex[ExifTags.Base.Orientation] = 6
+        raw_exif = ex.tobytes()
+        hex_body = raw_exif.hex()
+        profile = f"\nexif\n{len(raw_exif):8d}\n{hex_body}\n"
+        pnginfo = PngImagePlugin.PngInfo()
+        pnginfo.add_text("Raw profile type exif", profile, zip=True)
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 16), (10, 20, 30)).save(buf, format="PNG", pnginfo=pnginfo)
+
+        with Image.open(io.BytesIO(buf.getvalue())) as opened:
+            opened.load()
+            self.assertEqual(opened.getexif().get(ExifTags.Base.Orientation), 6)
+            opened.getexif().clear()
+            snap = snapshot_media(opened)
+            self.assertNotIn("Raw profile type exif", snap.data.info)
+            self.assertIsNone(snap.data.getexif().get(ExifTags.Base.Orientation))
+
+
 if __name__ == "__main__":
     unittest.main()
