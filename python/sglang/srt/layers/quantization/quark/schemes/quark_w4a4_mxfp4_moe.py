@@ -155,8 +155,6 @@ _TRITON_W4A16_NUM_WARPS = 8
 # The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
 # it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
 _W4A16_EXPERTS_GFX942_MAX_ROWS = 64
-# With the weights in AITER's layout, its grouped GEMMs take over above this many rows.
-_W4A16_EXPERTS_GFX942_PRESHUFFLED_MAX_ROWS = 32
 # An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
 # its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
 _W4A16_W13_ROWS = "gate rows first"
@@ -1549,7 +1547,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from sglang.kernels.ops.moe.w4a16_experts_gfx942 import grouped
 
         limit = self._w4a16_clamp_limit or None  # none: plain SwiGLU
-        if not grouped.covers(self.intermediate_size, self._w4a16_alpha, limit):
+        top_k = self.moe_runner_config.top_k
+        if not grouped.covers(self.intermediate_size, top_k, self._w4a16_alpha, limit):
             return False
         experts = self._prepare_w4a16_experts_gfx942(
             layer, w13_rows=w13_rows, preshuffle=True
@@ -1572,7 +1571,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             or batch_invariant_or_deterministic()
         ):
             return None
-        from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
+        from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
+            MAX_ROWS,
+            grouped,
+            prepare,
+        )
 
         assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
         # Without a clamp the layer runs plain SwiGLU and ignores alpha.
@@ -1609,7 +1612,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if experts is not None:
             rows, rest = _W4A16_EXPERTS_GFX942_MAX_ROWS, "triton_kernels"
             if preshuffle:
-                rows = _W4A16_EXPERTS_GFX942_PRESHUFFLED_MAX_ROWS
+                rows = grouped.small_batch_rows(experts)
                 rest = "AITER's a16w4 grouped GEMMs"
             logger.info_once(
                 f"Quark MXFP4 W4A16 on gfx942: batches of up to {rows} rows run in "
@@ -1626,7 +1629,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         )
 
         bf16 = x.to(torch.bfloat16)
-        if x.shape[0] <= _W4A16_EXPERTS_GFX942_PRESHUFFLED_MAX_ROWS:
+        if x.shape[0] <= grouped.small_batch_rows(self._w4a16_experts):
             out = w4a16_experts_gfx942(
                 layer=self._w4a16_experts,
                 x=bf16,

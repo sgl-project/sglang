@@ -1,8 +1,8 @@
 """The routed experts' down product of one rank on gfx942, one launch.
 
 ``y[pair] = gamma[pair] W2[expert of pair] act[pair]``: W2 ``[E, 6144, I]`` MXFP4
-(``mxfp4_bf16``), act ``[4 S, I]`` BF16 (the SwiGLU output), gamma the routing
-weights, y ``[4 S, 6144]`` f32 (what the stock down kernel leaves for the top-k sum).
+(``mxfp4_bf16``), act ``[top_k S, I]`` BF16 (the SwiGLU output), gamma the routing
+weights, y ``[top_k S, 6144]`` f32 (what the stock down kernel leaves for the top-k sum).
 The slot table keeps one pair an expert a row, so that pair's gamma is the sum over
 the row's pairs that name the expert: a row that names it twice counts both weights.
 
@@ -26,7 +26,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int64
 
-from . import HIDDEN, TOP_K
+from . import HIDDEN
 from ._isa import (
     _STREAM,
     BLOCKS,
@@ -37,6 +37,7 @@ from ._isa import (
     WAVES,
     ld_i32,
     ld_vec,
+    ld_words,
     rsrc,
     slot_tasks,
     uniform,
@@ -150,11 +151,12 @@ def _down_task(a, task, lane):
     e = uniform(ld_i32(a["tab"], slot))
     cnt = uniform(ld_i32(a["tab"], slot + 1))
     pair = ld_i32(a["tab"], slot + TAB_PAIR + fx.min(col, cnt - 1))
-    first = pair - pair % TOP_K
-    experts = ld_vec(a["ids"], first, TOP_K)
-    gammas = ld_vec(a["gam"], first, TOP_K).bitcast(fx.Float32)
+    top_k = a["top_k"]
+    first = pair - pair % top_k
+    experts = ld_words(a["ids"], first, top_k)
+    gammas = [g.bitcast(fx.Float32) for g in ld_words(a["gam"], first, top_k)]
     gamma = fx.Float32(0.0)
-    for n in range_constexpr(TOP_K):
+    for n in range_constexpr(top_k):
         gamma = gamma + (experts[n] == e).select(gammas[n], fx.Float32(0.0))
     at = pair * (a["inter"] // 2) + 16 * q
     row = e * HIDDEN + 16 * a["groups"] * j + col
@@ -175,8 +177,8 @@ def _run(a, bid, tid):
 
 
 # launch(w2, s2, actp, tab, ids, gam, out, stream) takes addresses;
-# ids int32 and gam f32 are [4 S], out is f32 [4 S, 6144].
-def build_down(inter: int, preshuffled: bool = False):
+# ids int32 and gam f32 are [top_k S], out is f32 [top_k S, 6144].
+def build_down(inter: int, top_k: int, preshuffled: bool = False):
     name = "w4a16_experts_gfx942_down" + ("_preshuffled" if preshuffled else "")
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -199,7 +201,7 @@ def build_down(inter: int, preshuffled: bool = False):
             "out": out,
         }
         a["inter"], a["tasks"] = inter, slot_tasks(inter)
-        a["preshuffled"] = preshuffled
+        a["preshuffled"], a["top_k"] = preshuffled, top_k
         a["steps"] = inter // 128  # 128-K steps, and a row's scale bytes / 4
         a["groups"] = HIDDEN // (16 * a["tasks"])  # 16-row groups a task
         _run(a, fx.block_idx.x, fx.thread_idx.x)

@@ -3,17 +3,20 @@ slot table and the K-permuted activations. One launch.
 
 The table (``_isa``) groups the step's (token, expert) pairs by expert, in expert
 order, up to SLOT_COLS a slot, an expert's pairs in the order they come. One wave
-builds it, a lane for two experts (its index and its index + 64):
+builds it, a lane for every 64th expert from its index on:
 
 1. Which rows route to the lane's experts, as bit masks over the rows, one mask a
    position in the row. The rows are walked once (not the pairs), each of a row's
-   four experts broadcast to the lanes.
+   experts broadcast to the lanes.
 2. A prefix sum over the lanes of the slots each expert needs: where its slots start.
 3. Every lane writes its experts' slots itself, a set bit of its masks at a time.
 
 ``xp`` is x with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7: a byte permute, a
 thread taking 8 K at a time.
 """
+
+import functools
+import operator
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -23,7 +26,7 @@ from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
-from . import HIDDEN, MAX_EXPERTS, MAX_ROWS, TOP_K
+from . import HIDDEN, MAX_ROWS
 from ._isa import (
     _STREAM,
     BLOCKS,
@@ -45,12 +48,12 @@ from .mxfp4_bf16 import perm
 # Byte selectors over two words of two BF16 each: their low halves, their high halves.
 _LOW_HALVES = 0x05040100
 _HIGH_HALVES = 0x07060302
-# A lane's row masks are two 32-bit words, and it stands for two experts.
-assert MAX_ROWS == 64 and MAX_EXPERTS == 128 and TOP_K == 4
+# A lane's row masks are two 32-bit words.
+assert MAX_ROWS == 64
 
 
 def _any(masks):
-    return masks[0] | masks[1] | masks[2] | masks[3]
+    return functools.reduce(operator.or_, masks)
 
 
 def _popcount(v):
@@ -72,45 +75,45 @@ def _wave_prefix(x, lane):
     return x + below, rows[0] + rows[1] + rows[2] + rows[3]
 
 
-# (masks of expert lane, of expert lane + 64) over rows 32 word ..;
-# bit t of mask j says pair j of row 32 word + t goes to it.
+# A mask a position in the row for each of the lane's experts, lane + 64 g, over rows
+# 32 word ..; bit t of mask j says pair j of row 32 word + t goes to it.
 @flyc.jit
-def _row_masks(ids, gam, rows, lane, word):
-    zero = fx.Int32(0)
-    lo = (zero, zero, zero, zero)
-    hi = (zero, zero, zero, zero)
-    for half in range_constexpr(2):
-        first = 32 * word + 16 * half
-        # 16 rows of pairs, a lane each; an unrouted pair matches no expert
-        at = fx.max(fx.min(TOP_K * first + lane, TOP_K * rows - 1), 0)
+def _row_masks(ids, gam, rows, lane, word, top_k, groups):
+    masks = tuple(fx.Int32(0) for _ in range(groups * top_k))
+    step = 64 // top_k  # rows whose pairs are a lane each
+    for part in range_constexpr(32 // step):
+        first = 32 * word + step * part
+        # an unrouted pair matches no expert
+        at = fx.max(fx.min(top_k * first + lane, top_k * rows - 1), 0)
         expert = ld_i32(ids, at)
         expert = routed(expert, ld_i32(gam, at)).select(expert, fx.Int32(-1))
-        for t in range(first, fx.min(first + 16, rows)):
+        for t in range(first, fx.min(first + step, rows)):
             bit = fx.Int32(1) << (t - 32 * word)
-            e = [read_lane(expert, TOP_K * (t - first) + j) for j in range(TOP_K)]
-            lo = tuple((lane == e[j]).select(lo[j] | bit, lo[j]) for j in range(TOP_K))
-            hi = tuple(
-                ((lane + 64) == e[j]).select(hi[j] | bit, hi[j]) for j in range(TOP_K)
+            e = [read_lane(expert, top_k * (t - first) + j) for j in range(top_k)]
+            masks = tuple(
+                ((lane + 64 * (n // top_k)) == e[n % top_k]).select(m | bit, m)
+                for n, m in enumerate(masks)
             )
-    return lo, hi
+    return masks
 
 
 # Writes the expert's pairs of rows 32 word .. into its slots, lowest row first,
 # after the done pairs already written; returns the new done.
 @flyc.jit
 def _write_slots(tab, masks, word, expert, first_slot, count, done):
+    top_k = len(masks)
     left = _any(masks)
     while left != 0:
         bit = left & (fx.Int32(0) - left)
         left = left ^ bit
         row = 32 * word + _popcount(bit - 1)
         # The expert's position in the row: the first, should the row name it twice.
-        j = ((masks[2] & bit) != 0).select(fx.Int32(2), fx.Int32(3))
-        j = ((masks[1] & bit) != 0).select(fx.Int32(1), j)
-        j = ((masks[0] & bit) != 0).select(fx.Int32(0), j)
+        j = fx.Int32(top_k - 1)
+        for n in range_constexpr(top_k - 2, -1, -1):
+            j = ((masks[n] & bit) != 0).select(fx.Int32(n), j)
         slot = TAB0 + TAB_SLOT * (first_slot + done // SLOT_COLS)
         col = done % SLOT_COLS
-        bo.buffer_store(TOP_K * row + j, rsrc(tab), slot + TAB_PAIR + col)
+        bo.buffer_store(top_k * row + j, rsrc(tab), slot + TAB_PAIR + col)
         if col == 0:
             bo.buffer_store(expert, rsrc(tab), slot)
             bo.buffer_store(fx.min(count - done, SLOT_COLS), rsrc(tab), slot + 1)
@@ -119,30 +122,27 @@ def _write_slots(tab, masks, word, expert, first_slot, count, done):
 
 
 @flyc.jit
-def _build_table(ids, gam, tab, rows, lane, tasks):
-    lo0, hi0 = _row_masks(ids, gam, rows, lane, 0)
-    lo1, hi1 = _row_masks(ids, gam, rows, lane, 1)
-    count_lo = _popcount(_any(lo0)) + _popcount(_any(lo1))
-    count_hi = _popcount(_any(hi0)) + _popcount(_any(hi1))
-    slots_lo = (count_lo + (SLOT_COLS - 1)) // SLOT_COLS
-    slots_hi = (count_hi + (SLOT_COLS - 1)) // SLOT_COLS
-    upto_lo, total_lo = _wave_prefix(slots_lo, lane)
-    upto_hi, total_hi = _wave_prefix(slots_hi, lane)
-    done = _write_slots(tab, lo0, 0, lane, upto_lo - slots_lo, count_lo, fx.Int32(0))
-    _write_slots(tab, lo1, 1, lane, upto_lo - slots_lo, count_lo, done)
-    first_hi = total_lo + upto_hi - slots_hi
-    done = _write_slots(tab, hi0, 0, lane + 64, first_hi, count_hi, fx.Int32(0))
-    _write_slots(tab, hi1, 1, lane + 64, first_hi, count_hi, done)
+def _build_table(ids, gam, tab, rows, lane, tasks, top_k, groups):
+    words = [_row_masks(ids, gam, rows, lane, w, top_k, groups) for w in range(2)]
+    first = fx.Int32(0)  # the slots of the experts of the groups before
+    for g in range_constexpr(groups):
+        lo, hi = (m[top_k * g : top_k * (g + 1)] for m in words)
+        count = _popcount(_any(lo)) + _popcount(_any(hi))
+        slots = (count + (SLOT_COLS - 1)) // SLOT_COLS
+        upto, total = _wave_prefix(slots, lane)
+        at, expert = first + upto - slots, lane + 64 * g
+        done = _write_slots(tab, lo, 0, expert, at, count, fx.Int32(0))
+        _write_slots(tab, hi, 1, expert, at, count, done)
+        first = first + total
     if lane == 0:
-        slots = total_lo + total_hi
-        bo.buffer_store(slots * tasks, rsrc(tab), 0)
-        bo.buffer_store(slots, rsrc(tab), 1)
+        bo.buffer_store(first * tasks, rsrc(tab), 0)
+        bo.buffer_store(first, rsrc(tab), 1)
 
 
 @flyc.jit
-def _run(ids, gam, x, tab, xp, rows, bid, tid, tasks):
+def _run(ids, gam, x, tab, xp, rows, bid, tid, tasks, top_k, groups):
     if (bid == 0) & (uniform(tid // 64) == 0):
-        _build_table(ids, gam, tab, rows, tid % 64, tasks)
+        _build_table(ids, gam, tab, rows, tid % 64, tasks, top_k, groups)
     for v in range(bid * THREADS + tid, rows * (HIDDEN // 8), BLOCKS * THREADS):
         w = ld_vec(x, 4 * v, 4)
         out = fx.Vector.from_elements(
@@ -157,14 +157,15 @@ def _run(ids, gam, x, tab, xp, rows, bid, tid, tasks):
         bo.buffer_store(out, rsrc(xp), 4 * v)
 
 
-# launch(ids, gam, x, tab, xp, rows, stream): ids int32 and gam f32 [S, 4],
-# x and xp BF16 [S, 6144], tab int32 of tab_words(4 S).
-def build_prep(inter: int):
-    tasks = slot_tasks(inter)
+# launch(ids, gam, x, tab, xp, rows, stream): ids int32 and gam f32 [S, top_k],
+# x and xp BF16 [S, 6144], tab int32 of tab_words(top_k S).
+def build_prep(inter: int, top_k: int, max_experts: int):
+    tasks, groups = slot_tasks(inter), max_experts // 64
 
     @flyc.kernel(name="w4a16_experts_gfx942_prep", known_block_size=[THREADS, 1, 1])
     def kernel(ids: Int64, gam: Int64, x: Int64, tab: Int64, xp: Int64, rows: Int32):
-        _run(ids, gam, x, tab, xp, rows, fx.block_idx.x, fx.thread_idx.x, tasks)
+        block, thread = fx.block_idx.x, fx.thread_idx.x
+        _run(ids, gam, x, tab, xp, rows, block, thread, tasks, top_k, groups)
 
     @flyc.jit
     def launch(

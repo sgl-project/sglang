@@ -2,7 +2,7 @@
 
 The slot table (int32) is written by ``prep`` and read by the gate/up and down kernels.
 A slot is an expert and up to SLOT_COLS of the step's (token, expert) pairs routed to
-it; a pair is ``TOP_K * token + j``. Word 0 holds the slots times ``slot_tasks`` and word 1
+it; a pair is ``top_k * token + j``. Word 0 holds the slots times ``slot_tasks`` and word 1
 the slots; slot ``u`` starts at ``TAB0 + TAB_SLOT * u`` with its expert and its pair
 count, and its pairs follow from ``+ TAB_PAIR``.
 """
@@ -61,6 +61,12 @@ def ld_vec(ptr, dword, n, cm=0):
     return fx.Vector(
         bo.buffer_load(rsrc(ptr), dword, vec_width=n, dtype=T.i32, cache_modifier=cm)
     )
+
+
+# n dwords, more than the 4 of one load.
+def ld_words(ptr, dword, n):
+    parts = [ld_vec(ptr, dword + i, 4) for i in range(0, n, 4)]
+    return [parts[i // 4][i % 4] for i in range(n)]
 
 
 # v must be the same in every lane of the wave; the result is a scalar.

@@ -13,6 +13,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
+    COVERED,
     GATE_ROWS_FIRST,
     grouped,
     prepare,
@@ -22,15 +23,16 @@ from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=240, stage="base-a-jit-kernel-unit", runner_config="amd")
 
-# The shapes the kernel covers; the expert count is free up to 128.
-EXPERTS, MAX_EXPERTS, HIDDEN, TOP_K = 8, 128, 6144, 4
-INTERS = (384, 768, 1536)  # MiniMax-M3.1 at TP8, TP4 and TP2
-# The layers whose larger batches run in AITER's GEMMs: (intermediate columns, SwiGLU).
-# SwiGLU-OAI is MiniMax-M3.1's activation, plain SwiGLU Mistral-Large-4's (768, TP8).
-GROUPED = [(768, "oai"), (1536, "oai"), (768, "plain")]
-# (intermediate columns, whether the weights are in AITER's preshuffled layout, SwiGLU)
-SHAPES = [(inter, False, "oai") for inter in INTERS] + [(768, False, "plain")]
-SHAPES += [(inter, True, swiglu) for inter, swiglu in GROUPED]
+# The shapes the kernel covers; the expert count is free up to COVERED's.
+EXPERTS, HIDDEN = 16, 6144
+# The layers whose larger batches run in AITER's GEMMs: (intermediate columns, top-k,
+# SwiGLU). SwiGLU-OAI is MiniMax-M3.1's activation (TP4, TP2), plain SwiGLU
+# Mistral-Large-4's (TP8) and GLM-5.4's (TP4).
+GROUPED = [(768, 4, "oai"), (1536, 4, "oai"), (768, 4, "plain"), (512, 8, "plain")]
+# The same and whether the weights are in AITER's preshuffled layout; 384 is
+# MiniMax-M3.1 at TP8.
+SHAPES = [(*shape, False) for shape in [(384, 4, "oai"), *GROUPED]]
+SHAPES += [(*shape, True) for shape in GROUPED]
 ALPHA, LIMIT = 1.702, 7.0
 _MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 # The order the kernels keep the 8 K of a weight dword in between their launches.
@@ -53,7 +55,7 @@ def _decode(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     return value * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=-1)
 
 
-def _prepare(packed, **changes):
+def _prepare(packed, top_k, **changes):
     w13, s13, w2, s2 = packed
     args = dict(
         w13=w13.transpose(1, 2),
@@ -64,11 +66,10 @@ def _prepare(packed, **changes):
         num_experts=w13.shape[0],
         hidden_size=HIDDEN,
         intermediate_size=2 * w2.shape[2],
-        top_k=TOP_K,
         alpha=ALPHA,
         limit=LIMIT,
     )
-    return prepare(**(args | changes))
+    return prepare(**(args | dict(top_k=top_k) | changes))
 
 
 # Random experts with every E2M1 code pair and E8M0 codes drawn from scale_codes;
@@ -76,6 +77,7 @@ def _prepare(packed, **changes):
 def _experts(
     seed: int,
     inter: int,
+    top_k: int,
     scale_codes,
     swiglu: str,
     identity=False,
@@ -103,13 +105,14 @@ def _experts(
         w13[0, n, n // 2] = (2 << (4 * (n % 2))).to(torch.uint8)
         s13[0] = 127
     changes = {} if swiglu == "oai" else dict(alpha=None, limit=None)
-    layer = _prepare((w13, s13, w2, s2), preshuffle=preshuffle, **changes)
+    layer = _prepare((w13, s13, w2, s2), top_k, preshuffle=preshuffle, **changes)
     assert layer is not None
     return SimpleNamespace(
         layer=layer,
         packed=(w13, s13, w2, s2),
         count=count,
         inter=inter,
+        top_k=top_k,
         swiglu=_SWIGLU[swiglu],
     )
 
@@ -123,10 +126,11 @@ def _values(experts, e: int):
 @pytest.fixture(scope="module", params=SHAPES, ids=str)
 def experts(request):
     # Scales that keep a random activation's products near one.
-    inter, preshuffle, swiglu = request.param
+    inter, top_k, swiglu, preshuffle = request.param
     return _experts(
         seed=0,
         inter=inter,
+        top_k=top_k,
         preshuffle=preshuffle,
         swiglu=swiglu,
         scale_codes=range(116, 122),
@@ -136,10 +140,11 @@ def experts(request):
 @pytest.fixture(scope="module", params=SHAPES, ids=str)
 def edge_experts(request):
     # Both ends of the range the decode covers (2 .. 252), and both parities.
-    inter, preshuffle, swiglu = request.param
+    inter, top_k, swiglu, preshuffle = request.param
     return _experts(
         seed=1,
         inter=inter,
+        top_k=top_k,
         preshuffle=preshuffle,
         swiglu=swiglu,
         scale_codes=(2, 3, 120, 121, 251, 252),
@@ -149,15 +154,16 @@ def edge_experts(request):
 
 @pytest.fixture(scope="module", params=SHAPES, ids=str)
 def all_experts(request):
-    # As many experts as the model has: the slot table gives a lane two of them.
-    inter, preshuffle, swiglu = request.param
+    # As many experts as the model has: the slot table gives a lane two or four of them.
+    inter, top_k, swiglu, preshuffle = request.param
     return _experts(
         seed=2,
         inter=inter,
+        top_k=top_k,
         preshuffle=preshuffle,
         swiglu=swiglu,
         scale_codes=range(116, 122),
-        count=MAX_EXPERTS,
+        count=COVERED[inter, top_k],
     )
 
 
@@ -175,29 +181,31 @@ _BOUNDARY_ROWS = (
 )
 
 
-# topk_ids int32 and topk_weights f32, both [rows, 4].
-def _route(rows: int, pattern: str, seed: int, count: int = EXPERTS):
+# topk_ids int32 and topk_weights f32, both [rows, top_k].
+def _route(rows: int, pattern: str, seed: int, top_k: int, count: int = EXPERTS):
     g = torch.Generator().manual_seed(seed)
     if pattern == "same":
-        ids = torch.arange(TOP_K).repeat(rows, 1)
+        ids = torch.arange(top_k).repeat(rows, 1)
     elif pattern == "split":  # every expert once in two rows
-        ids = (torch.arange(rows)[:, None] % 2) * TOP_K + torch.arange(TOP_K)
+        ids = (torch.arange(rows)[:, None] % 2) * top_k + torch.arange(top_k)
     elif pattern == "boundaries":
         ids = torch.tensor(
             [_BOUNDARY_ROWS[r % len(_BOUNDARY_ROWS)] for r in range(rows)]
         )
+        if top_k == 8:  # and the same lanes of the experts above 128
+            ids = torch.cat([ids, 128 + ids.flip(0)], dim=1)
     else:
         ids = torch.stack(
-            [torch.randperm(count, generator=g)[:TOP_K] for _ in range(rows)]
+            [torch.randperm(count, generator=g)[:top_k] for _ in range(rows)]
         )
-    weights = torch.rand(rows, TOP_K, generator=g) + 0.05
+    weights = torch.rand(rows, top_k, generator=g) + 0.05
     return ids.to(torch.int32).cuda(), weights.cuda()
 
 
 # Routing that sends every row to expert 0 alone, with weight 1.
-def _only_expert_0(rows: int):
-    ids = torch.arange(TOP_K, dtype=torch.int32).repeat(rows, 1).cuda()
-    weights = torch.zeros((rows, TOP_K), device="cuda")
+def _only_expert_0(rows: int, top_k: int):
+    ids = torch.arange(top_k, dtype=torch.int32).repeat(rows, 1).cuda()
+    weights = torch.zeros((rows, top_k), device="cuda")
     weights[:, 0] = 1.0
     return ids, weights
 
@@ -227,11 +235,11 @@ _SWIGLU = {"oai": _clamped_swiglu_oai, "plain": _plain_swiglu}
 
 
 # The kernel's first two launches alone: the SwiGLU of the gate/up product,
-# BF16 [4 S, I] in K order, zeros for a pair without a slot.
+# BF16 [top_k S, I] in K order, zeros for a pair without a slot.
 def _gate_up(*, layer, x, ids, weights) -> torch.Tensor:
     from sglang.kernels.ops.moe.w4a16_experts_gfx942._isa import tab_words
 
-    rows, pairs = x.shape[0], x.shape[0] * TOP_K
+    rows, pairs = x.shape[0], x.shape[0] * layer.top_k
     stream = torch.cuda.current_stream()
     gam = weights.to(torch.float32).contiguous()
     tab = torch.zeros(tab_words(pairs), dtype=torch.int32, device="cuda")
@@ -258,7 +266,7 @@ def test_gate_up_of_a_one_hot_activation_is_the_swiglu_of_a_weight_column(
     # A one-hot activation makes the gate/up product a weight column, exactly;
     # two rows of disjoint experts take the one-pair form, 48 rows the 16-column one.
     g = torch.Generator().manual_seed(rows)
-    ids, weights = _route(rows, pattern, seed=rows)
+    ids, weights = _route(rows, pattern, seed=rows, top_k=experts.top_k)
     gate_up_of = [_values(experts, e)[0] for e in range(experts.count)]
     for _ in range(4):
         hot = torch.randint(0, HIDDEN, (rows,), generator=g).cuda()
@@ -275,10 +283,11 @@ def test_gate_up_of_a_one_hot_activation_is_the_swiglu_of_a_weight_column(
 
 # A BF16 gate whose SwiGLU with this up is exactly 1.
 def _unit_gate(swiglu, up: float) -> float:
+    columns = 384
     gates = torch.arange(1.0, 1.5, 1 / 128, device="cuda").to(torch.bfloat16)
-    gate_up = torch.zeros((1, 2 * INTERS[0]), dtype=torch.bfloat16, device="cuda")
+    gate_up = torch.zeros((1, 2 * columns), dtype=torch.bfloat16, device="cuda")
     gate_up[0, : len(gates)] = gates
-    gate_up[0, INTERS[0] :] = up
+    gate_up[0, columns:] = up
     unit = gates[swiglu(gate_up)[0, : len(gates)] == 1.0]
     assert len(unit) > 0
     return float(unit[0])
@@ -289,7 +298,7 @@ def test_block_of_a_one_hot_activation_is_a_down_weight_column(edge_experts):
     # the block's output is one column of its down weight, exactly.
     rows = 64
     g = torch.Generator().manual_seed(7)
-    ids, weights = _only_expert_0(rows)
+    ids, weights = _only_expert_0(rows, edge_experts.top_k)
     up = 0.0 if edge_experts.swiglu is _clamped_swiglu_oai else 1.0
     gate = _unit_gate(edge_experts.swiglu, up)
     down = _values(edge_experts, 0)[1]
@@ -314,7 +323,7 @@ def test_swiglu_is_identical_to_the_stock_one_on_every_bf16_gate(edge_experts, r
     # An infinite activation would turn every row's sum into NaN.
     gates = gates[torch.isfinite(gates.float())]
     gates = torch.cat([gates, gates.new_zeros((-len(gates)) % inter)]).view(-1, inter)
-    ids, weights = _only_expert_0(rows)
+    ids, weights = _only_expert_0(rows, edge_experts.top_k)
     layer = edge_experts.layer
     for up in (0.0, 1.0, 0.37109375, -2.75, 6.5, -9.0, 123.0):
         for first in range(0, len(gates), rows):
@@ -322,7 +331,9 @@ def test_swiglu_is_identical_to_the_stock_one_on_every_bf16_gate(edge_experts, r
             x = torch.zeros((rows, HIDDEN), dtype=torch.bfloat16, device="cuda")
             x[: len(chunk), :inter] = chunk
             x[: len(chunk), inter : 2 * inter] = up
-            act = _gate_up(layer=layer, x=x, ids=ids, weights=weights)[::TOP_K]
+            act = _gate_up(layer=layer, x=x, ids=ids, weights=weights)[
+                :: edge_experts.top_k
+            ]
             want = edge_experts.swiglu(x[:, : 2 * inter])
             # By value: the product of a -0 activation is +0.
             assert torch.equal(act.float(), want.float()), (up, first)
@@ -332,7 +343,9 @@ def test_swiglu_is_identical_to_the_stock_one_on_every_bf16_gate(edge_experts, r
 # the stock SwiGLU, f32 after down, the top-k sum in order, a repeated expert twice.
 def _reference(*, experts, x, ids, weights):
     rows = x.shape[0]
-    terms = torch.zeros((rows, TOP_K, HIDDEN), dtype=torch.float32, device="cuda")
+    terms = torch.zeros(
+        (rows, experts.top_k, HIDDEN), dtype=torch.float32, device="cuda"
+    )
     routed = (ids >= 0) & (weights != 0)
     for e in ids[routed].unique().tolist():
         gate_up_weight, down_weight = _values(experts, e)
@@ -342,7 +355,7 @@ def _reference(*, experts, x, ids, weights):
             term = (down_weight @ act.double()) * weights[token, j].double()
             terms[token, j] = term.float()
     out = terms[:, 0]
-    for j in range(1, TOP_K):
+    for j in range(1, experts.top_k):
         out = out + terms[:, j]
     return out.to(torch.bfloat16)
 
@@ -382,7 +395,7 @@ def _rows_of(pattern: str):
 )
 @pytest.mark.parametrize("unrouted", ["none", "padded", "other-rank", "repeat"])
 def test_block_matches_a_float64_reference(experts, rows, pattern, unrouted):
-    ids, weights = _route(rows, pattern, seed=rows)
+    ids, weights = _route(rows, pattern, seed=rows, top_k=experts.top_k)
     g = torch.Generator().manual_seed(100 + rows)
     x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
     if unrouted == "padded":  # what a padded batch adds: expert 0, weight 0
@@ -400,7 +413,7 @@ def test_block_matches_a_float64_reference(experts, rows, pattern, unrouted):
 def _block_over_nan_buffers(*, layer, x, ids, weights) -> torch.Tensor:
     from sglang.kernels.ops.moe.w4a16_experts_gfx942._isa import tab_words
 
-    rows, pairs = x.shape[0], x.shape[0] * TOP_K
+    rows, pairs = x.shape[0], x.shape[0] * layer.top_k
     stream = torch.cuda.current_stream()
     gam = weights.to(torch.float32).contiguous()
     nan = float("nan")
@@ -432,7 +445,7 @@ def test_no_launch_reads_what_none_has_written(experts, unrouted):
     # The entry's buffers are uninitialized and a pair without a slot has no row there;
     # NaN buffers show a read that would otherwise pass or fail by the allocator.
     rows = 8
-    ids, weights = _route(rows, "rand", seed=17)
+    ids, weights = _route(rows, "rand", seed=17, top_k=experts.top_k)
     g = torch.Generator().manual_seed(500)
     x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
     if unrouted == "padded":
@@ -451,10 +464,14 @@ def test_no_launch_reads_what_none_has_written(experts, unrouted):
 
 
 @pytest.mark.parametrize("rows,pattern", [(8, "boundaries"), (8, "rand"), (64, "rand")])
-def test_block_matches_a_float64_reference_over_128_experts(all_experts, rows, pattern):
+def test_block_matches_a_float64_reference_over_every_expert(
+    all_experts, rows, pattern
+):
     # Only the slot table's build depends on the expert index; with 8 experts,
     # the second expert of a lane and the prefix sum across rows of lanes stay idle.
-    ids, weights = _route(rows, pattern, seed=rows, count=all_experts.count)
+    ids, weights = _route(
+        rows, pattern, seed=rows, top_k=all_experts.top_k, count=all_experts.count
+    )
     g = torch.Generator().manual_seed(200 + rows)
     x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
     _assert_block_matches(experts=all_experts, x=x, ids=ids, weights=weights)
@@ -462,7 +479,7 @@ def test_block_matches_a_float64_reference_over_128_experts(all_experts, rows, p
 
 def test_ids_and_weights_of_other_dtypes_and_strides_give_the_same_bits(experts):
     rows = 8
-    ids, weights = _route(rows, "rand", seed=5)
+    ids, weights = _route(rows, "rand", seed=5, top_k=experts.top_k)
     # BF16 values, so that the f32 and the BF16 tensor carry the same weights.
     weights = weights.to(torch.bfloat16)
     g = torch.Generator().manual_seed(400)
@@ -490,7 +507,7 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
     # Replays whose routing and slot count change catch a table baked in at capture,
     # host work that depends on the routing, and a step that leans on the last one.
     g = torch.Generator().manual_seed(300 + rows)
-    ids, weights = _route(rows, "rand", seed=rows)
+    ids, weights = _route(rows, "rand", seed=rows, top_k=experts.top_k)
     x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
     static = dict(x=x.clone(), topk_ids=ids.clone(), topk_weights=weights.clone())
     graph = torch.cuda.CUDAGraph()
@@ -499,7 +516,9 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
     steps = ("rand", "same", "rand", "padded", "split", "rand", "other-rank", "rand")
     for step, pattern in enumerate(steps):
         named = pattern if pattern in ("same", "split") else "rand"
-        new_ids, new_weights = _route(rows, named, seed=1000 * (step + 1) + rows)
+        new_ids, new_weights = _route(
+            rows, named, seed=1000 * (step + 1) + rows, top_k=experts.top_k
+        )
         if pattern == "padded":
             new_ids[rows // 2 :] = 0
             new_weights[rows // 2 :] = 0.0
@@ -518,12 +537,13 @@ def test_cuda_graph_replays_are_bit_identical_to_eager(experts, rows):
 # The layers whose larger batches run in AITER's grouped GEMMs.
 @pytest.fixture(scope="module", params=GROUPED, ids=str)
 def grouped_experts(request):
-    inter, swiglu = request.param
-    if not grouped.covers(inter, ALPHA, LIMIT if swiglu == "oai" else None):
+    inter, top_k, swiglu = request.param
+    if not grouped.covers(inter, top_k, ALPHA, LIMIT if swiglu == "oai" else None):
         pytest.skip("this AITER has no BF16 x MXFP4 grouped GEMMs")
     return _experts(
         seed=3,
         inter=inter,
+        top_k=top_k,
         preshuffle=True,
         swiglu=swiglu,
         scale_codes=range(116, 122),
@@ -558,7 +578,12 @@ def _exact(*, experts, x, ids, weights):
 @pytest.mark.parametrize("rows", [33, 96, 97, 128, 129, 256, 257, 600, 5000])
 @pytest.mark.parametrize("pattern", ["rand", "same", "padded", "zeros", "other-rank"])
 def test_grouped_batches_match_an_exact_reference(grouped_experts, rows, pattern):
-    ids, weights = _route(rows, "same" if pattern == "same" else "rand", seed=rows)
+    ids, weights = _route(
+        rows,
+        "same" if pattern == "same" else "rand",
+        seed=rows,
+        top_k=grouped_experts.top_k,
+    )
     if pattern == "padded":  # as the router marks the rows of a padded batch
         ids[rows // 2 :] = -1
         weights[rows // 2 :] = 0.0
@@ -572,7 +597,10 @@ def test_grouped_batches_match_an_exact_reference(grouped_experts, rows, pattern
     batch = dict(x=x, ids=ids, weights=weights)
     # What the sort drops is never written: leave NaN where the allocator takes it from.
     stale = torch.full(
-        (TOP_K * rows, HIDDEN), float("nan"), dtype=torch.bfloat16, device="cuda"
+        (grouped_experts.top_k * rows, HIDDEN),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device="cuda",
     )
     del stale
     got = _grouped(grouped_experts, **batch)
@@ -591,7 +619,7 @@ def test_grouped_cuda_graph_replays_are_bit_identical_to_eager(grouped_experts, 
     g = torch.Generator().manual_seed(700 + rows)
 
     def batch(seed, pattern="rand"):
-        ids, weights = _route(rows, pattern, seed=seed)
+        ids, weights = _route(rows, pattern, seed=seed, top_k=grouped_experts.top_k)
         x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
         return dict(x=x, ids=ids, weights=weights)
 
@@ -611,7 +639,7 @@ def test_grouped_cuda_graph_replays_are_bit_identical_to_eager(grouped_experts, 
 
 def test_grouped_batches_past_the_pass_limit_are_cut(grouped_experts, monkeypatch):
     rows = 200
-    ids, weights = _route(rows, "rand", seed=9)
+    ids, weights = _route(rows, "rand", seed=9, top_k=grouped_experts.top_k)
     g = torch.Generator().manual_seed(9)
     x = torch.randn((rows, HIDDEN), generator=g).to(torch.bfloat16).cuda()
     monkeypatch.setattr(grouped, "MAX_PASS_ROWS", 80)
@@ -650,9 +678,10 @@ def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
     elif change == "intermediate":  # MiniMax-M3.1 on one GPU
         changes["intermediate_size"] = 3072
     elif change == "top_k":
-        changes["top_k"] = 8
+        changes["top_k"] = 6
     elif change == "experts":  # one more than the slot table's lanes stand for
-        more = torch.arange(MAX_EXPERTS + 1, device="cuda") % experts.count
+        most = COVERED[experts.inter, experts.top_k]
+        more = torch.arange(most + 1, device="cuda") % experts.count
         packed = tuple(t[more] for t in experts.packed)
     elif change == "layout":  # row-major bytes without triton_kernels' transpose
         changes["w13"] = w13
@@ -673,7 +702,7 @@ def test_prepare_rejects_what_the_kernel_does_not_cover(experts, change):
         changes["alpha"] = None
     elif change == "alpha without limit":
         changes["limit"] = None
-    assert _prepare(packed, **changes) is None
+    assert _prepare(packed, **(dict(top_k=experts.top_k) | changes)) is None
 
 
 def test_a_build_that_fails_is_warned_about_once_and_not_retried(
@@ -692,8 +721,8 @@ def test_a_build_that_fails_is_warned_about_once_and_not_retried(
     monkeypatch.setattr(package, "_build", broken_build)
     monkeypatch.setattr(package, "_compiled", {})
     with caplog.at_level(logging.WARNING, logger=package.__name__):
-        assert _prepare(experts.packed) is None
-        assert _prepare(experts.packed) is None
+        assert _prepare(experts.packed, experts.top_k) is None
+        assert _prepare(experts.packed, experts.top_k) is None
     assert len(builds) == 1
     assert [r.levelname for r in caplog.records] == ["WARNING"]
     assert caplog.records[0].exc_info is not None
@@ -709,8 +738,8 @@ def test_a_missing_flydsl_or_aiter_is_a_reason_not_a_failure(
     monkeypatch.setitem(sys.modules, package.__name__ + "._isa", None)
     monkeypatch.setattr(package, "_compiled", {})
     with caplog.at_level(logging.INFO, logger=package.__name__):
-        assert _prepare(experts.packed) is None
-        assert _prepare(experts.packed) is None
+        assert _prepare(experts.packed, experts.top_k) is None
+        assert _prepare(experts.packed, experts.top_k) is None
     assert [r.levelname for r in caplog.records] == ["INFO"]
     assert "missing or too old" in caplog.records[0].getMessage()
 
@@ -724,7 +753,7 @@ def test_an_error_in_the_coverage_checks_is_not_swallowed(experts, monkeypatch):
 
     monkeypatch.setattr(package, "_row_major_bytes", broken_check)
     with pytest.raises(TypeError, match="a bug in the checks"):
-        _prepare(experts.packed)
+        _prepare(experts.packed, experts.top_k)
 
 
 if __name__ == "__main__":

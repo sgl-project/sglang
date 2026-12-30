@@ -1,7 +1,7 @@
 """The routed experts' gate/up product and SwiGLU of one rank on gfx942, one launch.
 
 ``act[pair] = swiglu(W13[expert of pair] x[token of pair])``: W13 ``[E, 2 I, 6144]``
-MXFP4 (``mxfp4_bf16``), gate rows then up rows; x ``[S, 6144]`` BF16; act ``[4 S, I]``
+MXFP4 (``mxfp4_bf16``), gate rows then up rows; x ``[S, 6144]`` BF16; act ``[top_k S, I]``
 BF16 with every 8 K in the order 0, 2, 4, 6, 1, 3, 5, 7 (what ``down`` reads). I is
 the rank's intermediate width, a constant of the build.
 
@@ -37,7 +37,7 @@ from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int64
 
-from . import HIDDEN, TOP_K
+from . import HIDDEN
 from ._isa import (
     _STREAM,
     BLOCKS,
@@ -182,7 +182,7 @@ def _bf16_pair(lo, hi):
 def _row_task(a, slot, j, lane):
     pair = sload(a["tab"], slot + TAB_PAIR)
     row0 = _task_row0(a, slot, j)
-    at = (pair // TOP_K) * (HIDDEN // 2) + 16 * lane
+    at = (pair // a["top_k"]) * (HIDDEN // 2) + 16 * lane
     xs = [
         [ld_vec(a["xp"], at + 1024 * ld + 4 * d, 4) for d in range(4)]
         for ld in range(ROW_LOADS)
@@ -245,7 +245,7 @@ def _x_loads(a, tok, q, step):
 def _wide_task(a, slot, cnt, j, lane):
     col, q = lane % 16, lane // 16
     pair = ld_i32(a["tab"], slot + TAB_PAIR + fx.min(col, cnt - 1))
-    tok = pair // TOP_K
+    tok = pair // a["top_k"]
     # As a row of the MFMA, lane % 16 is one of 8 gate rows, then of the 8 up rows.
     row = _mfma_row(a, _task_row0(a, slot, j), col)
     pend = [_quad_loads(a, row, q, b) for b in range(QUADS_AHEAD)]
@@ -295,11 +295,12 @@ def _run(a, bid, tid):
 
 # launch(w13, s13, xp, tab, act_table, out, stream) takes addresses. act_table is f32,
 # indexed by BF16 bits: the sigmoid, or SiLU when alpha and limit are None.
-# out: BF16 [4 S, inter].
+# out: BF16 [top_k S, inter].
 def build_gate_up(
     alpha: Optional[float],
     limit: Optional[float],
     inter: int,
+    top_k: int,
     preshuffled: bool = False,
 ):
     name = "w4a16_experts_gfx942_gate_up" + ("_preshuffled" if preshuffled else "")
@@ -317,7 +318,7 @@ def build_gate_up(
             "out": out,
         }
         a["alpha"], a["limit"] = alpha, limit
-        a["preshuffled"] = preshuffled
+        a["preshuffled"], a["top_k"] = preshuffled, top_k
         a["inter"], a["tasks"] = inter, slot_tasks(inter)
         a["slds"] = _scale_lds()
         a["wave"] = uniform(fx.thread_idx.x // 64)
