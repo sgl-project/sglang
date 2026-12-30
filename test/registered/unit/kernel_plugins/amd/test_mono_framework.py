@@ -168,6 +168,14 @@ def runner(*, capture_bs, is_draft_worker=False):
     )
 
 
+class FakeRound:
+    bindings = frozenset({"verify_epilogue", "verify_executor"})
+    target_graph_runner = draft_graph_runner = None
+
+    def __init__(self, binding, built):
+        self.binding, self.built = binding, built
+
+
 class Lm(torch.nn.Module):
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         return "normal"
@@ -587,6 +595,34 @@ class TestMonokernelFramework(CustomTestCase):
             # the target's own runner is still checked
             with self.assertRaisesRegex(ValueError, "none of the 1 captured decode"):
                 check(runner(capture_bs=[1]), None, batch("decode", 1, 1), 1)
+
+    def test_a_build_offers_a_dspark_runtime(self):
+        """The same seam as an NVIDIA megakernel's: a class name on the build."""
+        from sglang.srt.kernel_plugins.nvidia import binding as nvidia
+        from sglang.srt.kernel_plugins.nvidia import dspark_runtime_binding as rounds
+
+        lm, built = switched(mode="target_verify", tokens=6)
+        self.assertIs(binding.built_monokernel(lm), built)
+        self.assertIsNone(binding.built_monokernel(Lm()))
+        self.assertIsNone(binding.built_monokernel(None))
+        worker = SimpleNamespace(_verify_epilogue=None, _verify_executor="executor")
+        parallel = SimpleNamespace(attn_dp_enabled=False, tp_rank=0)
+        with (
+            patch.object(rounds, "megakernel_enabled", return_value=False),
+            patch.object(rounds, "get_parallel", return_value=parallel),
+            patch.object(nvidia, "_gather_tp", side_effect=lambda x, group=None: [x]),
+        ):
+            # no build, or one that names no runtime: SGLang's round, and no collective
+            self.assertIsNone(rounds.bind_dspark_runtime(worker, Lm()))
+            self.assertIsNone(rounds.bind_dspark_runtime(worker, lm))
+            built.dspark_runtime = ""
+            self.assertIsNone(rounds.bind_dspark_runtime(worker, lm))
+            built.dspark_runtime = f"{__name__}:FakeRound"
+            bound = rounds.bind_dspark_runtime(worker, lm)
+        self.assertIsInstance(bound, FakeRound)
+        self.assertIs(bound.built, built)
+        self.assertIsNone(bound.binding.pull("verify_epilogue"))
+        self.assertEqual(bound.binding.pull("verify_executor"), "executor")
 
     def test_the_runtime_reads_the_published_config(self):
         graphs = with_phase(default_cuda_graph_config(), Phase.DECODE, bs=[1, 2, 8])
