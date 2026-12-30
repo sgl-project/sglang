@@ -2841,8 +2841,6 @@ class Scheduler(
             received_reqs, stop_at_pause=stop_at_pause
         )
 
-        if adapter is not None:
-            recv_reqs = adapter.filter_requests(recv_reqs)
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
@@ -2944,11 +2942,13 @@ class Scheduler(
         )
         # Every rank and pipeline stage releases and resumes the KV cache in
         # the same iteration, so each holds and dispatches the same inputs.
-        inputs = (
-            recv_reqs
-            if self.kv_release_gate is None
-            else self.kv_release_gate.admit(recv_reqs)
-        )
+        inputs = recv_reqs
+        if self.live_update_adapter is not None:
+            inputs = self.live_update_adapter.filter_requests(
+                recv_reqs, self.kv_release_gate
+            )
+        elif self.kv_release_gate is not None:
+            inputs = self.kv_release_gate.admit(recv_reqs)
         dispatched_ids = getattr(self, "_last_dispatched_req_ids", None)
         try:
             for recv_req in inputs:

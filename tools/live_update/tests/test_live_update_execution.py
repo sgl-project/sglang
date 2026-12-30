@@ -23,7 +23,7 @@ from sglang_live_update.plan import Level
 from sglang_live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang_live_update.source_tree import SourceTree
 
-from sglang.srt.managers.io_struct import parse_live_update_http_json
+from sglang.srt.live_update.manager import parse_live_update_http_json
 
 MODEL = "srt/models/example.py"
 SAMPLER = "srt/layers/sampler.py"
@@ -1169,16 +1169,19 @@ def test_admin_startup_exclusions_are_validated_at_launch(monkeypatch):
 
 
 def test_rank_wire_rejects_missing_outcome_and_out_of_order_finalize(engine):
+    from sglang_live_update.ipc import LiveUpdateWorkerReqInput
     from sglang_live_update.manager import handle_scheduler_live_update_step
 
-    from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
+    from sglang.srt.managers.io_struct import msgpack_decode, msgpack_encode
 
     _, group, _ = engine
     updater = group.ranks[0].updater
 
     def rpc(step, tx="tx"):
         request = LiveUpdateWorkerReqInput(rid="rid", tx_id=tx, step=step.value)
-        return handle_scheduler_live_update_step(updater, request)
+        decoded = msgpack_decode(msgpack_encode(request))
+        reply = handle_scheduler_live_update_step(updater, decoded)
+        return msgpack_decode(msgpack_encode(reply))
 
     output = rpc(RankStep.QUIESCE)
     assert decode_rank_step_replies([output])[0].ok

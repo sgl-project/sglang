@@ -245,7 +245,7 @@ class HttpWorkerSupervisor:
             raise TimeoutError("Live update RPC timed out") from None
 
     def _request(self, timeout, **kwargs):
-        from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
+        from sglang_live_update.ipc import LiveUpdateWorkerReqInput
 
         req = LiveUpdateWorkerReqInput(rid=uuid.uuid4().hex, **kwargs)
         output = self._on_loop(self._exchange(req), timeout, tx_id=req.tx_id)
@@ -650,10 +650,16 @@ def _warm_workload(tokenizer, examples, *, optional=False):
 
 
 def wire_http_server(*, tree, app, tokenizer, launch_callback, **workers):
+    from sglang_live_update.ipc import LiveUpdateWorkerReqOutput
+
     from sglang.srt.model_executor.cuda_graph_config import Backend
     from sglang.srt.runtime_context import get_exec, get_observability
+    from sglang.srt.utils.common import TypeBasedDispatcher
 
     host = _supervisor(tokenizer=tokenizer, **workers)
+    tokenizer._result_dispatcher += TypeBasedDispatcher(
+        [(LiveUpdateWorkerReqOutput, host.receive)]
+    )
     # Mark HTTP transition from BOOT to SERVE right before uvicorn/warmup starts
     # so warmup HTTP requests are recorded under Stage.SERVE rather than Stage.BOOT.
     recorder.enter_serving()

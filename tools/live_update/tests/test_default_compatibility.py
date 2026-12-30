@@ -18,6 +18,7 @@ import pytest
 )
 def test_communicator_class_is_opt_in(monkeypatch, published, enabled, v2, expected):
     from sglang_live_update.all_reduce import LiveUpdateAllReduce
+    from sglang_live_update.bootstrap import _select_all_reduce
 
     from sglang.srt import runtime_context
     from sglang.srt.distributed.device_communicators import (
@@ -36,7 +37,10 @@ def test_communicator_class_is_opt_in(monkeypatch, published, enabled, v2, expec
     monkeypatch.setattr(dispatch, "_is_hip", False)
     monkeypatch.setattr(dispatch, "_use_custom_all_reduce_v2", lambda *_: True)
     monkeypatch.setattr(impl, "can_use_custom_all_reduce_v2", lambda **_: v2)
-    cls = dispatch.dispatch_custom_allreduce(None, None)
+    monkeypatch.setattr("sglang.srt.utils.is_cuda", lambda: True)
+    selected = dispatch.dispatch_custom_allreduce(None, None)
+    assert selected is (impl.CustomAllReduceV2 if v2 else dispatch.CustomAllreduce)
+    cls = _select_all_reduce(selected)
     assert (
         cls
         is {
@@ -82,9 +86,9 @@ def test_plain_v2_failure_and_close_match_upstream(monkeypatch):
 @pytest.mark.parametrize("overlap", [False, True])
 def test_ordinary_scheduler_never_enters_update_adapter(monkeypatch, overlap):
     from sglang_live_update import worker
+    from sglang_live_update.ipc import LiveUpdateWorkerReqInput
 
     from sglang.srt.managers import scheduler
-    from sglang.srt.managers.io_struct import LiveUpdateWorkerReqInput
 
     def forbidden(*a, **kw):
         pytest.fail("disabled scheduler reached an update hook")
