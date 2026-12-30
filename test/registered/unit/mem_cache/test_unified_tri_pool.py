@@ -847,7 +847,9 @@ class TestTriFactorySizing(_PoolTestCase):
                     with self.subTest(
                         tri_pool=tri_pool, lazy=lazy, keep=keep_checkpoint
                     ):
-                        from sglang.srt.mem_cache import kv_cache_configurator as cfg
+                        from sglang.srt.mem_cache.kv_cache_configurator import (
+                            configurator as cfg,
+                        )
 
                         kw = self._factory_kwargs()
                         model = SimpleNamespace(
