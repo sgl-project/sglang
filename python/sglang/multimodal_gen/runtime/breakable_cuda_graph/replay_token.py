@@ -29,3 +29,17 @@ def replay_token_scope():
         yield
     finally:
         _current_replay_token_var.reset(token)
+
+
+# Request LoRA adapters the DiT layers carry (None: the server's own). A graph
+# replays the adapters of its capture, so runners key every capture by them.
+_request_lora_graph_key: object = None
+
+
+def get_request_lora_graph_key() -> object:
+    return _request_lora_graph_key
+
+
+def set_request_lora_graph_key(key: object) -> None:
+    global _request_lora_graph_key
+    _request_lora_graph_key = key
