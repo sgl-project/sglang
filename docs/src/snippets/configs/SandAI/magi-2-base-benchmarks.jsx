@@ -43,6 +43,7 @@ export const benchmarks = (() => {
   };
 
   const RTX_W4A4 = { ...RTX_TEXT, gpus_per_node: 1, checkpoint: "nvfp4_prequant", profile: "nvfp4_w4a4", cache: "off" };
+  const RTX_PREFETCH = { ...RTX_TEXT, gpus_per_node: 1, profile: "rtx_prefetch", cache: "off" };
   const RTX_SOL = { ...RTX_TEXT, profile: "rtx_sol" };
 
   return {
@@ -103,6 +104,35 @@ export const benchmarks = (() => {
       },
     ],
     entries: [
+      {
+        match: { ...RTX_PREFETCH, hw: "rtx5090", checkpoint: "nvfp4_prequant" },
+        label: "1× 5090 · NVFP4 W4A4 + prefetch · 5s 720p",
+        sglang_version: "f33db0a66a",
+        weights_revision: "MAGI-2-NVFP4 @ 95c0f349",
+        latency_s: 1950.35,
+        peak_vram_gib: 29.27,
+        notes: "Host RAM 17.90 GiB (peak PSS). First request with per-head prefetch on a 59.2 GiB host with local NVMe.",
+      },
+      {
+        match: { ...RTX_PREFETCH, hw: "rtx5090", checkpoint: "gptq_int4" },
+        label: "1× 5090 · INT4 + prefetch · 5s 720p",
+        sglang_version: "351749c7 + EP1 prototype",
+        weights_revision: "RadixArk/MAGI-2-INT4 V1",
+        latency_s: 2010.51,
+        peak_vram_gib: 28.45,
+        quality: { psnr_db: 21.87, lpips: 0.1962, pcm_cos: 0.9861 },
+        notes: "Host RAM 90.63 GiB (peak PSS). First request with cached weights and per-head prefetch. Quality vs B300 BF16.",
+      },
+      {
+        match: { ...RTX_PREFETCH, hw: "rtxpro6000", checkpoint: "gptq_int4" },
+        label: "1× PRO 6000 · INT4 + prefetch · 5s 720p",
+        sglang_version: "351749c7 + EP1 prototype",
+        weights_revision: "RadixArk/MAGI-2-INT4 V1",
+        latency_s: 1289.85,
+        peak_vram_gib: 69.51,
+        quality: { psnr_db: 18.64, lpips: 0.3678, pcm_cos: 0.9772 },
+        notes: "Host RAM 50.35 GiB (peak combined PSS). First request with cached weights and per-layer prefetch. Quality vs B300 BF16.",
+      },
       {
         match: { ...RTX_W4A4, hw: "rtx5090" },
         label: "1× 5090 · NVFP4 W4A4 · 5s 720p",

@@ -19,6 +19,9 @@ export const config = (() => {
 
   const dualPro = (s) => s.hw === "rtxpro6000" && Number(s.gpus_per_node) === 2;
   const quad5090 = (s) => s.hw === "rtx5090" && Number(s.gpus_per_node) === 4;
+  const singleRtxPrefetch = (s) =>
+    RTX.has(s.hw) && Number(s.gpus_per_node) === 1 &&
+    (s.checkpoint === "gptq_int4" || (s.hw === "rtx5090" && s.checkpoint === "nvfp4_prequant"));
   const rtxSol = (s) =>
     ((dualPro(s) || quad5090(s)) && s.checkpoint === "gptq_int4") ||
     (dualPro(s) && s.checkpoint === "nvfp4_prequant");
@@ -85,7 +88,11 @@ export const config = (() => {
     if (tp !== 1) return result;
 
     const singleW4A4 = RTX.has(s.hw) && n === 1 && s.checkpoint === "nvfp4_prequant" && s.profile === "nvfp4_w4a4";
-    if (singleW4A4 || (s.profile === "rtx_sol" && rtxSol(s))) {
+    if (
+      singleW4A4 ||
+      (s.profile === "rtx_prefetch" && singleRtxPrefetch(s)) ||
+      (s.profile === "rtx_sol" && rtxSol(s))
+    ) {
       result.serve = "offline";
       const cache = quad5090(s) ? "s6_joint" : "off";
       if (s.mode === "text" && s.clip === "five" && quality === "high" && s.cache === cache) {
@@ -174,7 +181,7 @@ export const config = (() => {
             label: "GPTQ INT4",
             subtitle: "RadixArk/MAGI-2-INT4",
             recommendedWhen: (s) => RTX.has(s.hw) || (s.hw === "h200" && [1, 2].includes(Number(s.gpus_per_node))),
-            description: "Prepacked asymmetric INT4 experts (271 GiB on NVMe; ~285–325 GiB host RAM on 1 GPU). Requires Hopper (H200) or SM120 (RTX PRO 6000 / 5090).",
+            description: "Prepacked asymmetric INT4 experts (271 GiB on disk) for H200, RTX PRO 6000 and RTX 5090.",
             disabled: (s) => !supportsGptq(s),
             disableReason: "GPTQ INT4 experts require NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).",
             hints: [
@@ -298,6 +305,13 @@ export const config = (() => {
             description: "Unpacks prepacked asymmetric INT4 experts (group 64) to BF16. Auto-places resident on 4/8 × H200 and streams on 1/2 × H200 or RTX GPUs.",
             disabled: (s) => !supportsGptq(s),
             disableReason: "GPTQ INT4 experts require NVIDIA Hopper (H200) or SM120 (RTX PRO 6000 / RTX 5090).",
+          },
+          {
+            id: "rtx_prefetch",
+            showWhen: singleRtxPrefetch,
+            label: "FA + expert prefetch",
+            description: "Stream GPTQ INT4 or NVFP4 W4A4 experts on one GPU. Use local NVMe when weights do not fit in host RAM.",
+            learnMore: "#single-gpu-options",
           },
           {
             id: "rtx_sol",
@@ -476,7 +490,10 @@ export const config = (() => {
         const q = effectiveQuality(s);
         const rtx = s.profile === "rtx_sol";
         const sol = s.profile === "fp8_sol" || rtx;
-        const profile = rtx ? (s.checkpoint === "gptq_int4" ? "gptq_int4" : "nvfp4_cost") : s.profile;
+        const singlePrefetch = s.profile === "rtx_prefetch";
+        const prefetch = rtx || singlePrefetch;
+        const nvfp4Tier = singlePrefetch ? "nvfp4_w4a4" : "nvfp4_cost";
+        const profile = prefetch ? (s.checkpoint === "gptq_int4" ? "gptq_int4" : nvfp4Tier) : s.profile;
 
         if (s.checkpoint === "official" && !supportsOfficial(s)) {
           errors.push("Official BF16 is not supported on this GPU count; choose GPTQ INT4 (RadixArk/MAGI-2-INT4) or Pre-quantized NVFP4.");
@@ -575,8 +592,12 @@ export const config = (() => {
         const isFp8 = s.profile === "fp8_dense" || s.profile === "fp8_sol";
         if (tier && !errors.length) {
           env.push("SGLANG_MAGI2_BASE_TIER=" + tier);
+          if (prefetch) flags.push("--layerwise-prefetch-size experts=1");
+          if (singlePrefetch) {
+            flags.push("--pin-cpu-memory false", "--disable-conditioning-cache");
+            if (tier === "nvfp4_w4a4") env.push('TMPDIR="${TMPDIR:?Set TMPDIR to a local NVMe directory}"');
+          }
           if (rtx) {
-            flags.push("--layerwise-prefetch-size experts=1");
             if (profile === "nvfp4_cost") flags.push('--component-paths.dense "$INT4_DIR/v1/MAGI-2-int4/base"');
             if (quad5090(s)) flags.push("--disable-conditioning-cache");
           }
@@ -597,10 +618,7 @@ export const config = (() => {
         }
         if (s.checkpoint === "gptq_int4") {
           warnings.push("Point MODEL_PATH at assembled RadixArk/MAGI-2-INT4 (v1/MAGI-2-int4 + companion codecs). Do not mix BF16 and GPTQ indices.");
-          if (RTX.has(s.hw) && n === 1) {
-            const memory = s.hw === "rtx5090" ? "27.64 GiB VRAM and 322.55 GiB host RAM" : "44.77 GiB VRAM and 285.00 GiB host RAM";
-            warnings.push("Single-GPU INT4 peaked at " + memory + " in a short check. Full clips may need more.");
-          }
+          if (singlePrefetch) warnings.push("The INT4 timings used cached weights. Reading from disk on every step can take longer.");
         }
         if (s.checkpoint === "nvfp4_prequant") {
           warnings.push("Point MODEL_PATH at assembled mesmertech/MAGI-2-NVFP4 (rev 95c0f349 + companion codecs).");
@@ -609,9 +627,10 @@ export const config = (() => {
           warnings.push("Single-GPU BF16 needs ~740–1000 GiB host RAM; for ~285 GiB host RAM on 1 × H200, switch Checkpoint to GPTQ INT4 (RadixArk/MAGI-2-INT4).");
         }
         if (NVFP4_PROFILES.has(profile) && RTX.has(s.hw)) {
-          warnings.push("RTX NVFP4 requires FlashInfer with CuTe DSL and B12xMoEWrapper. Budget ~300–340 GiB host RAM for expert streaming.");
+          warnings.push("RTX NVFP4 requires FlashInfer with CuTe DSL and B12xMoEWrapper." +
+            (singlePrefetch ? " Set TMPDIR to a private directory on local NVMe with at least 34 GiB free for dense weights." : " Budget ~300–340 GiB host RAM for expert streaming."));
         }
-        if (s.profile === "nvfp4_w4a4") {
+        if (profile === "nvfp4_w4a4") {
           warnings.push("NVFP4 W4A4 quantizes audio and early-step activations; check speech timing against NVFP4 mixed (nvfp4_cost).");
         }
         if (s.clip === "long") {
@@ -662,7 +681,7 @@ export const config = (() => {
               "TP " + t.tp_size + " × Ulysses " + t.ulysses_degree + " · EP " + n + " · " + residencySummary,
             resolvedSettings: {
               checkpoint: checkpointSummaryOf(s.checkpoint),
-              profile: profileSummaryOf(s.hw, profile) + (rtx ? " + Sol + prefetch" : ""),
+              profile: profileSummaryOf(s.hw, profile) + (rtx ? " + Sol + prefetch" : singlePrefetch ? " + FA + prefetch" : ""),
               quality: s.quality === "auto" ? "Auto (" + q + ")" : q,
             },
             errors,
