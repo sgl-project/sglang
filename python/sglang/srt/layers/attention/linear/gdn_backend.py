@@ -66,6 +66,7 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+from sglang.srt.layers.dp_attention import require_mlp_sync
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
@@ -75,6 +76,8 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_schedule,
+    get_serving,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
@@ -429,12 +432,25 @@ class GDNKernelDispatcher:
 
             xpu_kernel = XpuGDNKernel()
 
+        cpu_kernel = None
+        if any(
+            backend.is_intel_amx()
+            for backend in (decode_backend, prefill_backend, verify_backend)
+        ):
+            if not is_cpu():
+                raise ValueError("--linear-attn-backend intel_amx requires CPU")
+            from sglang.srt.layers.attention.linear.kernels.gdn_cpu import CpuGDNKernel
+
+            cpu_kernel = CpuGDNKernel()
+
         cutedsl_kernel = None
         flashinfer_kernel = None
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
         elif decode_backend.is_intel_xpu():
             self.decode_kernel = xpu_kernel
+        elif decode_backend.is_intel_amx():
+            self.decode_kernel = cpu_kernel
         elif decode_backend.is_cutedsl():
             if not is_cuda():
                 raise ValueError("GDN CuTe DSL backend requires CUDA")
@@ -464,6 +480,8 @@ class GDNKernelDispatcher:
             self.extend_kernel = triton_kernel
         elif prefill_backend.is_intel_xpu():
             self.extend_kernel = xpu_kernel
+        elif prefill_backend.is_intel_amx():
+            self.extend_kernel = cpu_kernel
         elif prefill_backend.is_cutedsl():
             if not is_cuda():
                 raise ValueError("GDN CuTe DSL backend requires CUDA")
@@ -513,6 +531,10 @@ class GDNKernelDispatcher:
         elif verify_backend.is_intel_xpu():
             self.verify_kernel = xpu_kernel
             self.tree_verify_kernel = xpu_kernel
+            self.verify_kernel_is_flashinfer = False
+        elif verify_backend.is_intel_amx():
+            self.verify_kernel = cpu_kernel
+            self.tree_verify_kernel = cpu_kernel
             self.verify_kernel_is_flashinfer = False
         elif verify_backend.is_aiter():
             if not use_aiter():
@@ -1008,6 +1030,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         forward_batch: ForwardBatch,
         cache_indices: torch.Tensor,
     ) -> None:
+        self._fold_pending_spec_ring(forward_batch)
         if forward_batch.mamba_track_indices is not None:
             # Same one-time in-place translation as the eager metadata path.
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
@@ -1074,6 +1097,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         # Graph replay must not reuse an eager batch's schedule.
         self.kernel_prefill_metadata = None
+        if not in_capture:
+            # A full prefill graph replays a mixed batch through this entry.
+            self._fold_pending_spec_ring(forward_batch)
         if self._capture_decode_state(forward_batch):
             # Bind the same buffers at capture and replay. The in-graph node
             # refreshes their contents before any recurrent layer reads them.
@@ -1096,6 +1122,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
+        self._fold_pending_spec_ring(forward_batch)
         super().init_forward_metadata(forward_batch)
         self._fold_decode_ring_before_extend(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
@@ -1168,6 +1195,68 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ),
                 )
         self._init_prefill_conv_block_table(forward_batch)
+
+    def _fold_pending_spec_ring(self, forward_batch: ForwardBatch) -> None:
+        """Fold the batch rows' committed spec-ring history into `temporal` before
+        an extend, which reads `temporal` alone: a lazy verify commit leaves the
+        accepted tokens of a mixed step's decode tails, or of a streaming session's
+        last turn, in the ring. A mixed batch can carry the EXTEND label here, so
+        every row is folded; rows without history, such as new prefills, are left
+        unchanged."""
+        mode = forward_batch.forward_mode
+        if not mode.is_extend() or mode.is_target_verify():
+            return
+        pool = self.state_pool
+        if (
+            pool is None
+            or pool.replayssm_cache_base is None
+            or pool.replayssm_spec_fold
+            or pool.replayssm_is_kda
+            # The cursors exist under the spec-ring flag even without spec decoding.
+            or not isinstance(pool.mamba_cache, MambaPool.SpeculativeState)
+        ):
+            return
+        # DFlash and DSpark fold every commit.
+        if self.is_draft_worker or self._model_runner.spec_algorithm.is_dflash_family():
+            return
+        # Only mixed chunking and streaming sessions bring a row with ring history
+        # into an extend. Without them, and without MLP-sync padding relabeling
+        # batches across ranks, every extend row is a fresh prefill. A feature
+        # that reuses decoded rows in an extend must be added here.
+        if (
+            not get_schedule().enable_mixed_chunk
+            and not get_serving().enable_streaming_session
+            and not require_mlp_sync()
+        ):
+            return
+        from sglang.srt.speculative.spec_utils import gdn_ring_commit_leaves_history
+
+        spec_state = pool.get_speculative_mamba2_params_all_layers()
+        if not gdn_ring_commit_leaves_history(spec_state):
+            return
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            fold_gdn_replayssm_pending,
+        )
+
+        rows = forward_batch.req_pool_indices
+        # Padding rows carry the reserved row 0, which never holds ring history.
+        real_bs = forward_batch._original_batch_size
+        if real_bs is not None:
+            rows = rows[:real_bs]
+        # An idle DP rank presents a padded extend with no real rows.
+        if rows.numel() == 0:
+            return
+        fold_gdn_replayssm_pending(
+            spec_state=spec_state,
+            write_pos=pool.replayssm_spec_write_pos,
+            cache_base=pool.replayssm_cache_base,
+            is_flush=pool.replayssm_is_flush,
+            state_batch_indices=self._translate_mamba_indices(
+                self.req_to_token_pool.get_mamba_indices(rows)
+            ),
+            replay_indices=self._request_ids.ids(rows).to(torch.int32),
+            commit_circular=self.replayssm_dispatcher.commit_circular,
+        )
 
     def _fold_decode_ring_before_extend(self, forward_batch: ForwardBatch) -> None:
         # Decode and verify graph replay views lack logical_forward_mode.
@@ -1635,6 +1724,39 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _fused_prefill_prepare(
+        self,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        *,
+        strided_target_verify_qkv: bool,
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """HIP only: (normalized q, normalized k, v, g, beta) from one launch, or None where
+        the separate kernels run. Captured and eager extend must both take it: its Q/K
+        norm sums in another order than l2norm_fwd, so mixing them changes the output."""
+        if not _use_fused_prefill_prepare(
+            layer,
+            self.kernel_dispatcher.extend_kernel,
+            own_prefill_gates=(
+                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
+            ),
+            strided_target_verify_qkv=strided_target_verify_qkv,
+        ):
+            return None
+        return fused_gdn_prefill_prepare(
+            mixed_qkv,
+            layer.A_log,
+            a,
+            b,
+            layer.dt_bias,
+            layer.num_k_heads,
+            layer.num_v_heads,
+            layer.head_k_dim,
+            layer.head_v_dim,
+        )
+
     def _forward_extend_in_graph(
         self,
         *,
@@ -1674,8 +1796,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer, mixed_qkv, a, b, strided_target_verify_qkv=False
+            )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
+        else:
+            query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None
@@ -1698,6 +1828,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            use_qk_l2norm_in_kernel=prepared is None,
             track_state=h_track,
             needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
@@ -1743,26 +1874,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        use_fused_prepare = is_hip() and _use_fused_prefill_prepare(
-            layer,
-            self.kernel_dispatcher.extend_kernel,
-            own_prefill_gates=(
-                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
-            ),
-            strided_target_verify_qkv=self._use_strided_target_verify_qkv,
-        )
-        if use_fused_prepare:
-            query, key, value, g, beta = fused_gdn_prefill_prepare(
+        prepared = None
+        if is_hip():
+            prepared = self._fused_prefill_prepare(
+                layer,
                 mixed_qkv,
-                layer.A_log,
                 a,
                 b,
-                layer.dt_bias,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_k_dim,
-                layer.head_v_dim,
+                strided_target_verify_qkv=self._use_strided_target_verify_qkv,
             )
+        if prepared is not None:
+            query, key, value, g, beta = prepared
         else:
             query, key, value = self._split_eager_qkv(layer, mixed_qkv)
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
@@ -1801,7 +1923,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             output=kwargs.get("linear_attn_output"),
-            use_qk_l2norm_in_kernel=not use_fused_prepare,
+            use_qk_l2norm_in_kernel=prepared is None,
             prefill_metadata=self.kernel_prefill_metadata,
             layer_id=layer.layer_id,
             extend_prefix_lens=forward_batch.extend_prefix_lens,

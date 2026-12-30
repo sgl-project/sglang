@@ -42,6 +42,9 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     IPC_A2A_MULTI,
     IpcPeerTimeoutError,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+    SdmaTransferError,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_cfg_group,
     get_classifier_free_guidance_rank,
@@ -118,6 +121,9 @@ from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
 from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
     request_gc,
 )
+from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
+    SDMA_FAILURE_EXIT_CODE,
+)
 from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
@@ -162,6 +168,9 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     fixed_loading_residency_components,
 )
 from sglang.multimodal_gen.runtime.utils.common import set_cuda_arch, set_musa_arch
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    FatalDistributedForward as _FatalDistributedForward,
+)
 from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
@@ -301,10 +310,6 @@ def _probe_workload_units(req: Req) -> int:
         * max(1, int(req.height or 1))
         * max(1, int(req.num_frames or 1))
     )
-
-
-class _FatalDistributedForward(SystemExit):
-    """Escape request-level recovery when ranks can no longer run in lockstep."""
 
 
 class _FatalDeviceError(SystemExit):
@@ -969,6 +974,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             # this request, before its output is saved or returned
             try:
                 IPC_A2A_MULTI.check_timeout()
+                if torch.version.hip is not None:
+                    from sglang.multimodal_gen.runtime.distributed.device_communicators.sdma_a2a import (
+                        SDMA_A2A,
+                    )
+
+                    SDMA_A2A.check_timeout()
             except IpcPeerTimeoutError:
                 # a decode that encodes while it decodes (Cosmos 3) has already
                 # written the request's file
@@ -1031,7 +1042,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 output_batch = OutputBatch()
             output_batch.error = str(e)
             output_batch.cancelled = True
+        except _FatalDistributedForward:
+            measure_server_warmup = False
+            raise
         except Exception as e:
+            if SdmaTransferError.caused(e):
+                measure_server_warmup = False
+                raise _FatalDistributedForward(SDMA_FAILURE_EXIT_CODE) from e
             if (
                 forward_failed
                 and is_out_of_memory_error(e)
@@ -1886,9 +1903,10 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             merged.output = torch.cat(parts.tensor_outputs, dim=0)
         elif parts.list_outputs:
             merged.output = parts.list_outputs
+        if audio_sample_rate is not None:
+            merged.audio_sample_rate = audio_sample_rate
         if parts.tensor_audio:
             merged.audio = torch.cat(parts.tensor_audio, dim=0)
-            merged.audio_sample_rate = audio_sample_rate
         if parts.trajectory_latents:
             merged.trajectory_latents = torch.cat(parts.trajectory_latents, dim=0)
         if parts.noise_preds:
@@ -2612,6 +2630,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._ensure_host_pin_budget()
             self._restore_server_lora()
             self.pipeline.set_lora(
                 lora_nickname,
@@ -2642,6 +2661,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not isinstance(self.pipeline, LoRAPipeline):
             return OutputBatch(error="Lora is not enabled")
         try:
+            self._ensure_host_pin_budget()
             self._restore_server_lora()
             self.pipeline.merge_lora_weights(target, strength)
         finally:
@@ -2665,6 +2685,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             self._update_lora_metrics()
             self._drop_breakable_cuda_graphs("LoRA changed")
         return OutputBatch()
+
+    def _ensure_host_pin_budget(self) -> None:
+        # a merge snapshots device-resident weights against the worker's host pin
+        # budget, which the residency manager owns and the first request creates
+        get_global_component_residency_manager(self.pipeline, self.server_args)
 
     def _drop_breakable_cuda_graphs(self, reason: str) -> None:
         # captured graphs replay the weights and LoRA branches of capture time
@@ -2848,13 +2873,22 @@ def run_scheduler_process(
         logger.exception("Worker %d cannot safely continue: %s", rank, e)
         # CUDA/NCCL teardown can hang on a peer's collective and a broken
         # allocator can fail in cleanup; the HTTP worker monitor rejects new work.
-        os._exit(1)
+        os._exit(SDMA_FAILURE_EXIT_CODE if e.code == SDMA_FAILURE_EXIT_CODE else 1)
     except _oom_exceptions() as _e:
         logger.warning(OOM_MSG)
         raise
     finally:
-        # Clean up resources to speed up shutdown
+        # Drop captured breakable CUDA graphs before destroy_process_group()
+        # so live graph collectives cannot hang teardown; keep no extra local
+        # reference to scheduler.worker past del scheduler.
         if "scheduler" in locals():
+            try:
+                scheduler.worker._drop_breakable_cuda_graphs("scheduler shutdown")
+            except Exception:
+                logger.warning(
+                    "Failed to drop breakable CUDA graphs during scheduler shutdown",
+                    exc_info=True,
+                )
             del scheduler
         gc.collect()
         if _device_initialized():

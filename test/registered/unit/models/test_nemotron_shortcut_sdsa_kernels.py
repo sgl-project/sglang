@@ -59,6 +59,9 @@ class TestSdsaSparseAttention(CustomTestCase):
         backend.index_topk = TOPK
         backend.req_to_token = self.req_to_token
         backend.score_width = width
+        backend.decode_select = None
+        backend.decode_select_prep = None
+        backend.extend_rows = None
         backend.workspace_buffer = torch.zeros(
             256 << 20, dtype=torch.uint8, device="cuda"
         )
@@ -103,8 +106,11 @@ class TestSdsaSparseAttention(CustomTestCase):
             requests=torch.tensor(requests, dtype=torch.int32, device="cuda"),
             context_lens=torch.tensor(context_lens, dtype=torch.int32, device="cuda"),
         )
+        pool_rows = torch.tensor(self.pool_rows, device="cuda")
         batch = types.SimpleNamespace(
-            req_pool_indices=torch.tensor(self.pool_rows, device="cuda")
+            req_pool_indices=pool_rows,
+            seq_lens=torch.tensor(self.lens, device="cuda"),
+            positions=torch.tensor(self.lens, device="cuda") - 1,
         )
         out = self.backend._sparse_attention(q, self.layer, batch, index_q, sdsa_rows)
         self.assertEqual(out.dtype, torch.bfloat16)
@@ -115,6 +121,34 @@ class TestSdsaSparseAttention(CustomTestCase):
 
     def test_decode_rows(self):
         self._check(list(range(len(self.lens))), self.lens)
+
+    def _decode_select_rows(self, r):
+        # r consecutive rows per request; row j sees j keys more than row 0
+        requests = [i for i in range(len(self.lens)) for _ in range(r)]
+        lens = [max(1, n - (r - 1) + j) for n in self.lens for j in range(r)]
+        return requests, lens
+
+    def _check_decode_select(self, r, tol=2e-2):
+        self.backend.decode_select_prep = None  # tables are per forward
+        requests, lens = self._decode_select_rows(r)
+        self._check(requests, lens, tol=tol)
+        self.assertIsNotNone(self.backend.decode_select_prep)  # the fused path ran
+
+    def test_decode_select_decode_rows(self):
+        # Fewer than 8 rows (5 requests x 1 row) take the default path.
+        self.backend.decode_select_prep = None
+        requests, lens = self._decode_select_rows(1)
+        self._check(requests, lens)
+        self.assertIsNone(self.backend.decode_select_prep)
+        self._check_decode_select(2)  # 10 rows
+
+    def test_decode_select_verify_rows(self):
+        self._check_decode_select(3)
+
+    def test_decode_select_fp8_kv_cache(self):
+        self._use_fp8_cache()
+        self._check_decode_select(2, tol=5e-2)
+        self._check_decode_select(3, tol=5e-2)
 
     def test_extend_rows_in_score_chunks(self):
         # Several causal rows per request; a tiny score budget forces one row
