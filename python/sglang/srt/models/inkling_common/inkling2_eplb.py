@@ -42,6 +42,11 @@ MAX_REFITS = 4
 APPLY_DELAY = 64
 # Only prefill steps of at least this many tokens are counted (decode steps do not set the prefill imbalance).
 COUNT_MIN_TOKENS = 8192
+# A direct weight update writes in place, skipping load_weights (which quiesces and loads into the current slots).
+_DIRECT_UPDATE_ERROR = (
+    "Inkling-2 --enable-eplb moves experts between slots at runtime, so a direct weight update cannot match the "
+    "current placement; update through load_weights (load_format=None or from disk)."
+)
 
 
 def _expert_tensors(experts):
@@ -72,6 +77,7 @@ class InklingExpertPlacement:
         # routes its own block and every rank counts (Inkling2Gate.forward's sp_tokens); _start_plan sums the ranks.
         counting = group.rank_in_group == 0
         for moe in moes:
+            moe._direct_weight_update_error = _DIRECT_UPDATE_ERROR
             moe.gate.eplb_counts = torch.zeros(
                 self.num_experts, dtype=torch.int32, device=self.device
             )

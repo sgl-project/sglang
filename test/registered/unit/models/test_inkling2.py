@@ -2210,6 +2210,72 @@ def test_eplb_load_weights_quiesces_before_reading_a_tensor():
     assert events == ["quiesce", "read"]
 
 
+def test_eplb_refuses_a_direct_weight_update_between_launch_and_finish(monkeypatch):
+    """A direct update writes parameters without load_weights: it cannot know which experts the slots hold after the
+    moves, and a move launched but not applied copies its staged bytes over it. It is refused before writing."""
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        WeightUpdater,
+    )
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+    from sglang.test.test_utils import published_topology
+
+    layer = nn.Module()  # one MoE layer's gate and two local expert slots
+    layer.gate, layer.experts = nn.Module(), nn.Module()
+    layer.gate.weight = nn.Parameter(torch.zeros(4, 1), requires_grad=False)
+    layer.gate.bias = None
+    for name in ("w13_weight", "w13_scale", "w2_weight", "w2_scale"):
+        ones = torch.ones(2, 4, dtype=torch.int8)
+        setattr(layer.experts, name, nn.Parameter(ones, requires_grad=False))
+    layer.experts.num_global_experts, layer.experts.expert_slots = 4, None
+    target = _eplb_model()
+    target.llm = nn.ModuleList([layer])
+    # no devices: no transfers to open, no stream to wait on, nothing to pin
+    monkeypatch.setattr(
+        eplb.InklingExpertPlacement,
+        "_open_transfers",
+        lambda self: setattr(self, "staging", torch.empty(0)),
+    )
+    stream = SimpleNamespace(wait_event=lambda _: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    group = SimpleNamespace(rank_in_group=0, world_size=2)
+    monkeypatch.setattr(
+        eplb,
+        "create",
+        lambda moes: eplb.InklingExpertPlacement(moes=[layer], group=group),
+    )
+    target.post_load_weights()
+    # launched and not applied: the peer's expert (7s) is staged for local slot 1
+    staged = [torch.full((4,), 7, dtype=torch.uint8) for _ in range(4)]
+    target.expert_placement.inflight = (layer, [0, 2, 1, 3], [(1, staged)], None)
+
+    updater = WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: target,
+        update_model_fields=lambda *args, **kwargs: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: None,
+    )
+    new = torch.full((2, 4), 42, dtype=torch.int8)
+    with (
+        published_topology(device="cpu"),
+        patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        ),
+    ):
+        ok, reason = updater.update_weights_from_tensor(
+            [("llm.0.experts.w13_weight", new)], load_format="direct"
+        )
+    assert not ok and "--enable-eplb" in reason
+    target.expert_placement._finish_layer()
+    assert layer.experts.w13_weight[:, 0].tolist() == [1, 7]
+
+
 @pytest.mark.parametrize("encoder_only", [False, True])
 def test_eplb_controller_only_where_there_are_moe_layers(monkeypatch, encoder_only):
     """An encoder-only (EPD) server has no MoE layers to place: no controller; a language server builds one, once."""
