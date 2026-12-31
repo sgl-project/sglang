@@ -1764,6 +1764,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 return None
         return normalized
 
+    def _needs_legacy_list_retokenize(self, input_text) -> bool:
+        return (
+            isinstance(input_text, list)
+            and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+            and not self.mm_preprocess_cache.enabled
+            and not self._hf_processor_takes_input_ids
+            and self.model_type not in ("qwen3_vl", "qwen3_vl_moe")
+        )
+
     def _tokenize_image_prompt(
         self,
         input_text,
@@ -1772,13 +1781,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         video_count: int = 0,
         add_special_tokens: Optional[bool],
     ) -> Optional[list[int]]:
-        if (
-            isinstance(input_text, list)
-            and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
-            and not self.mm_preprocess_cache.enabled
-            and not self._hf_processor_takes_input_ids
-            and self.model_type not in ("qwen3_vl", "qwen3_vl_moe")
-        ):
+        if self._needs_legacy_list_retokenize(input_text):
             # preserve legacy decode+retokenize drift for newly migrated uncached
             # models without bypassing artifact preparation or mm_content_hashes
             input_text = self._image_prompt_tokenizer.decode(input_text)
@@ -2172,18 +2175,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if cache_enabled
             else self.prepare_media_artifacts_without_cache
         )
-        # Pre-tokenized list[int] image-only prompts that do not need legacy
-        # decode+retokenize skip thread-pool submission and context-copy overhead.
-        needs_legacy_retokenize = (
-            isinstance(input_text, list)
-            and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
-            and not cache_enabled
-            and self.model_type not in ("qwen3_vl", "qwen3_vl_moe")
-        )
+        # pre-tokenized list[int] image-only prompts that do not need legacy
+        # decode+retokenize skip thread-pool submission and context-copy overhead
         if (
             isinstance(input_text, list)
             and not has_videos
-            and not needs_legacy_retokenize
+            and not self._needs_legacy_list_retokenize(input_text)
         ):
             image_artifacts = await prepare_artifacts(
                 image_data,
