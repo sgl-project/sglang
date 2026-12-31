@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
 )
+from sglang.srt.configs.glm_loop import is_glm_loop_config
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.ling import ling_sparse_config_of
 from sglang.srt.configs.model_config import (
@@ -1122,6 +1123,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 model_config=model_config, kv_cache_dtype=kv_cache_dtype
             )
             self._full_per_token = full_kv_elements * kv_size
+            if (
+                envs.SGLANG_GLM_LOOP_DCP.get()
+                and is_glm_loop_config(model_config.hf_config)
+                and get_parallel().attn_dcp_size > 1
+                and not kvc.is_draft_worker
+            ):
+                # Only target latent rows are owner-sharded; index-K, SWA
+                # and private draft rows keep their replicated costs.
+                self._full_per_token /= get_parallel().attn_dcp_size
             if is_deepseek_dsa(model_config.hf_config):
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
                 pool_cls = _get_dsa_pool_cls()
