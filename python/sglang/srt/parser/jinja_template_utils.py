@@ -385,6 +385,10 @@ def process_content_for_template_format(
                         )
                         continue
                     if audio_placeholder is None:
+                        if paired_audio:
+                            raise ValueError(
+                                "Paired audio in video_audio_url is only supported for WeMM models"
+                            )
                         _append_video_data(chunk, video_data, modalities)
                     else:
                         video_options = {
