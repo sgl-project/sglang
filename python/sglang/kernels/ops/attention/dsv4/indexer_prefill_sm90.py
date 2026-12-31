@@ -52,7 +52,6 @@ def _module() -> Module:
         cuda_files=["deepseek_v4/indexer_prefill_sm90.cuh"],
         cuda_wrappers=[
             ("plan", f"{_NS}::plan"),
-            ("scratch_bytes", f"{_NS}::scratch_bytes"),
             *((m.value, f"{_NS}::run<{_NS}::{m.name}>") for m in Mode),
         ],
         cuda_arch_policy="specific",
@@ -126,9 +125,10 @@ def plan(
     ratio: int,
     late: bool,
     device: torch.device,
-) -> Plan:
+) -> Optional[Plan]:
     """``rows``: new rows of each request, ``contexts``: its tokens with the cached
-    ones; ``late``: a SOURCE call and its consumers."""
+    ones; ``late``: a SOURCE call and its consumers. None: the block maxima of a source
+    batch (many rows of long contexts, as for prompt logprobs) pass MAX_BLOCK_SCORES."""
     module, sms = _module(), _sm_count(device.index)
     starts = [0]
     for c in contexts:
@@ -144,22 +144,18 @@ def plan(
         args = torch.tensor(
             [[x[i] for i in ids] for x in (rows, contexts, starts)], dtype=torch.int32
         )
-        rc = module.plan(sms, args[0], args[1], args[2], ratio, buf)
+        sizes = torch.empty(3, dtype=torch.int64)
+        rc = module.plan(sms, args[0], args[1], args[2], ratio, late, buf, sizes)
         if rc != 0:
             raise RuntimeError(
                 f"rows {args[0].tolist()} of contexts {args[1].tolist()} "
                 f"cannot be planned ({rc})"
             )
+        tmp, keep, block_scores = sizes.tolist()
+        if late and block_scores > MAX_BLOCK_SCORES:
+            return None
         n = sum(rows[i] for i in ids)
-        todo.append(
-            (
-                buf,
-                row,
-                n,
-                module.scratch_bytes(buf, sms, late, 0),
-                module.scratch_bytes(buf, sms, late, 1),
-            )
-        )
+        todo.append((buf, row, n, tmp, keep))
         row += n
     at = max(t[3] for t in todo)
     batches = []

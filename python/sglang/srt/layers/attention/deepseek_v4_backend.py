@@ -1381,15 +1381,19 @@ class DeepseekV4AttnBackend(
         self.low_ratio_topk_backend = (
             low_ratio_topk_selector.backend if _is_cuda else self.dsa_topk_backend
         )
-        candidate_topk_blocks = getattr(cfg, "candidate_topk_blocks", 0)
-        candidate_block_size = getattr(cfg, "candidate_block_size", 0)
+        use_sm90_fused_prefill = sm90_prefill.enabled(
+            token_to_kv_pool=self.token_to_kv_pool,
+            config=cfg,
+            selector=low_ratio_topk_selector,
+        )
         self.prefill_candidates, self.decode_candidates = make_candidate_indexer(
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             page_size=self.page_size,
-            candidate_topk_blocks=candidate_topk_blocks,
-            candidate_block_size=candidate_block_size,
+            candidate_topk_blocks=getattr(cfg, "candidate_topk_blocks", 0),
+            candidate_block_size=getattr(cfg, "candidate_block_size", 0),
             selector=low_ratio_topk_selector,
+            use_sm90_fused_prefill=use_sm90_fused_prefill,
         )
         self.index_topk = getattr(cfg, "index_topk", DEFAULT_INDEX_TOPK)
         self.full_topk_indexer = make_full_topk_indexer(
@@ -1397,9 +1401,8 @@ class DeepseekV4AttnBackend(
             req_to_token=self.req_to_token,
             index_heads=int(cfg.index_n_heads),
             index_topk=self.index_topk,
-            candidate_topk_blocks=candidate_topk_blocks,
-            candidate_block_size=candidate_block_size,
             selector=low_ratio_topk_selector,
+            use_sm90_fused_prefill=use_sm90_fused_prefill,
         )
         self.max_kv_len = self.req_to_token_pool.row_width
 

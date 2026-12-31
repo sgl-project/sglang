@@ -27,6 +27,7 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -230,13 +231,6 @@ DSV41_PIDX_INL void wgmma_wait() {
   asm volatile("wgmma.wait_group.sync.aligned %0;" ::"n"(N) : "memory");
 }
 
-DSV41_PIDX_INL u32 scan32(u32 s) {  // inclusive, over the lanes of a warp
-  DSV41_PIDX_UNROLL for (int o = 1; o < 32; o <<= 1) {
-    const u32 y = __shfl_up_sync(0xffffffffu, s, o);
-    if ((int)(threadIdx.x & 31) >= o) s += y;
-  }
-  return s;
-}
 DSV41_PIDX_INL u32 sum32(u32 s) {
   DSV41_PIDX_UNROLL for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   return s;
@@ -397,14 +391,18 @@ __global__ __launch_bounds__(NT_PREP) void prep_kernel(const PrepArgs a, const P
       const u32 e = a.q_sf[v], top = max_exp(e);
       widen_block(*(const uint4*)(a.q + v * 16 + 4 * b), e, top, b, n, a.ex, tile + n * DIM);
       x = a.w[v] * ldexpf(1.f, (int)top - 127 - a.ex);
-      y = block_scale(e, top, b, a.ex);
-      y *= y * sum_sq(*(const uint4*)(a.q + v * 16 + 4 * b));
+      if (a.kmax) {
+        y = block_scale(e, top, b, a.ex);
+        y *= y * sum_sq(*(const uint4*)(a.q + v * 16 + 4 * b));
+      }
     }
-    y = quad_sum(y);
-    if (b == 0) {
-      wout[r * HEADS + h] = 0.5f * x;
-      wt[r][h] = x;
-      wq[r][h] = y;
+    if (b == 0) wout[r * HEADS + h] = 0.5f * x;
+    if (a.kmax) {
+      y = quad_sum(y);
+      if (b == 0) {
+        wt[r][h] = x;
+        wq[r][h] = y;
+      }
     }
   }
   // linear part: 2 warps per row, 4 lane groups of 16 take 8 heads each, a lane 8 dims
@@ -428,8 +426,8 @@ __global__ __launch_bounds__(NT_PREP) void prep_kernel(const PrepArgs a, const P
   __syncthreads();
   const int r = tid >> 5;
   if (r >= WR) return;
-  {  // fp16 weights, largest magnitude in [1/8, 1/4): the scale of a row does not matter where only the order of its
-     // scores does
+  if (a.kmax) {  // full: fp16 weights, largest magnitude in [1/8, 1/4): the scale of a row does not matter where only
+                 // the order of its scores does
     float x = wt[r][lane], m = fabsf(x);
     DSV41_PIDX_UNROLL for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     const float f = m > 1e-30f ? ldexpf(1.f, -3 - ilogbf(m)) : 0.f;
@@ -718,14 +716,14 @@ DSV41_PIDX_INL int cut(float* sc, u32* ix, float* thr, const int n, const int ke
     u32 e[MW];
     ge_bits(v, lo + 1, e);
     const u32 eq = bits_in(b) - bits_in(e);
-    int quota = TOPK - above - (int)(scan32(eq) - eq);  // left for this lane
+    int quota = TOPK - above - (int)(device::warp::inclusive_sum(eq, lane) - eq);  // left for this lane
     DSV41_PIDX_UNROLL for (int k = 0; k < MW; ++k)
         DSV41_PIDX_UNROLL for (int j = MB - 1; j >= 0; --j) if ((b[k] & ~e[k]) >> j & 1u) {
       if (quota <= 0) b[k] &= ~(1u << j);
       --quota;
     }
   }
-  const u32 c = bits_in(b), end = scan32(c), total = __shfl_sync(0xffffffffu, end, 31);
+  const u32 c = bits_in(b), end = device::warp::inclusive_sum(c, lane), total = device::warp::broadcast(end, 31);
   __syncwarp();
   u32 at = end - c;
   DSV41_PIDX_UNROLL for (int k = 0; k < MW; ++k) {
@@ -912,6 +910,7 @@ DSV41_PIDX_INL int settle(const ScanArgs& a, ScanSmem& sm, const Seg& sg, const 
     const u32 below = (1u << lane) - 1;
     DSV41_PIDX_UNROLL for (int i = 0; i < M; ++i) {
       const u32 id = i * 32 + lane < n ? ix[i * 32 + lane] : 0;
+      __syncwarp();  // the ballots order no memory: every lane has read its entry before one is overwritten
       const bool s = v[i] > to, g = v[i] >= from && !s;
       const u32 bs = __ballot_sync(0xffffffffu, s), bg = __ballot_sync(0xffffffffu, g);
       if (s) ix[sure + __popc(bs & below)] = id;
@@ -1016,9 +1015,10 @@ DSV41_PIDX_INL void plan_redo(const ScanArgs& a, const Plan& pl) {
   u32 at = 0;
   for (int g0 = 0; g0 < G; g0 += 32) {
     const int g = g0 + lane;
-    const u32 b = g < G ? ((volatile const u32*)a.redo)[g] : 0, u = b ? pl.pre[g + 1] - pl.pre[g] : 0, end = scan32(u);
+    const u32 b = g < G ? ((volatile const u32*)a.redo)[g] : 0, u = b ? pl.pre[g + 1] - pl.pre[g] : 0,
+              end = device::warp::inclusive_sum(u, lane);
     if (g < G) a.next->pre[g] = at + end - u;
-    at += __shfl_sync(0xffffffffu, end, 31);
+    at += device::warp::broadcast(end, 31);
   }
   if (lane == 0) a.next->pre[G] = at;
   for (int i = lane; i < head; i += 32)
@@ -1082,14 +1082,14 @@ DSV41_PIDX_INL void finish(const ScanArgs& a, ScanSmem& sm, const Seg& sg, const
             id[j] = i < m ? *(volatile const u32*)(a.part_i + from * PART + i) : 0;
           }
           DSV41_PIDX_UNROLL for (int j = 0; j < B; ++j) k += x[j] > bound;
-          const u32 end = scan32(k);
+          const u32 end = device::warp::inclusive_sum(k, lane);
           u32 to = n + end - k;
           DSV41_PIDX_UNROLL for (int j = 0; j < B; ++j) if (x[j] > bound) {
             sc[to] = x[j];
             ix[to] = id[j];
             ++to;
           }
-          n += __shfl_sync(0xffffffffu, end, 31);
+          n += device::warp::broadcast(end, 31);
           __syncwarp();
         }
       }
@@ -1249,8 +1249,8 @@ __global__ __launch_bounds__(NT_SCAN, 1) void scan_kernel(const ScanArgs a) {
     }
   }
   __syncthreads();
-  const int wg = __shfl_sync(
-      ~0u, tid >> 7, 0);  // ptxas gives a role its own register budget only when it can see that whole warps take it
+  const int wg = device::warp::broadcast(
+      tid >> 7, 0);  // ptxas gives a role its own register budget only when it can see that whole warps take it
   if (wg == WGS) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 56;");
     if ((tid & 127) < 32) loader<MODE>(a, sm);
@@ -1277,12 +1277,12 @@ struct PubSmem {
 template <int NT>
 DSV41_PIDX_INL u32 exscan(PubSmem& sm, const u32 v, u32& total) {  // sum over the threads before this one
   const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-  const u32 s = scan32(v);
+  const u32 s = device::warp::inclusive_sum(v, lane);
   if (lane == 31) sm.sum[wp] = s;
   __syncthreads();
-  const u32 x = lane < NT / 32 ? sm.sum[lane] : 0, y = scan32(x);
-  total = __shfl_sync(0xffffffffu, y, 31);
-  const u32 before = __shfl_sync(0xffffffffu, y - x, wp);
+  const u32 x = lane < NT / 32 ? sm.sum[lane] : 0, y = device::warp::inclusive_sum(x, lane);
+  total = device::warp::broadcast(y, 31);
+  const u32 before = device::warp::broadcast(y - x, wp);
   __syncthreads();
   return before + s - v;
 }
@@ -1629,15 +1629,18 @@ inline void verify_plan(const tvm::ffi::TensorView plan) {
 }
 
 // Plans one batch of consecutive requests on the host; negative: why it cannot. rows, contexts, col0 [requests] int32
-// CPU: a request's new rows, its tokens with the cached ones, its first entry in the slot list. plan: uint8 CPU,
-// written.
+// CPU: a request's new rows, its tokens with the cached ones, its first entry in the slot list. late: of SOURCE /
+// CONSUME. Written: plan uint8 CPU; sizes [3] int64 CPU, the scratch bytes a call uses, those the source keeps for its
+// consumers, and the source's block maxima.
 inline int64_t plan(
     const int64_t sms,
     const tvm::ffi::TensorView rows,
     const tvm::ffi::TensorView contexts,
     const tvm::ffi::TensorView col0,
     const int64_t ratio,
-    const tvm::ffi::TensorView plan) {
+    const bool late,
+    const tvm::ffi::TensorView plan,
+    const tvm::ffi::TensorView sizes) {
   using namespace host;
   auto n = SymbolicSize{"requests"};
   TensorMatcher({n})  // rows, contexts, col0
@@ -1647,6 +1650,10 @@ inline int64_t plan(
       .verify(contexts)
       .verify(col0);
   verify_plan(plan);
+  TensorMatcher({3})  // sizes
+      .with_dtype<int64_t>()
+      .with_device<kDLCPU>()
+      .verify(sizes);
   const int nreq = static_cast<int>(n.unwrap());
   if (nreq < 1 || nreq > MAXREQ) return -1;
   const int* r_ = static_cast<const int*>(rows.data_ptr());
@@ -1693,15 +1700,12 @@ inline int64_t plan(
   p.rows = row;
   p.tiles = tiles;
   p.ctas = units < sms ? units : static_cast<int>(sms);
+  const Layout l = layout_of(p, static_cast<int>(sms), late);
+  int64_t* out = static_cast<int64_t*>(sizes.data_ptr());
+  out[0] = static_cast<int64_t>(l.tmp_end);
+  out[1] = static_cast<int64_t>(l.late_end);
+  out[2] = bmax;
   return 0;
-}
-
-// Scratch bytes of a batch; late: of SOURCE / CONSUME. which 0: what a call uses, 1: what the source keeps for
-// consumers.
-inline int64_t scratch_bytes(const tvm::ffi::TensorView plan, const int64_t sms, const bool late, const int64_t which) {
-  verify_plan(plan);
-  const Layout l = layout_of(*static_cast<const Plan*>(plan.data_ptr()), static_cast<int>(sms), late);
-  return static_cast<int64_t>(which ? l.late_end : l.tmp_end);
 }
 
 /**

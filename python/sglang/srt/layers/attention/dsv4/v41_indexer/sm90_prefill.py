@@ -1,7 +1,7 @@
 """DeepSeek-V4.1's prefill index layers through ``kernels/ops/attention/dsv4/indexer_prefill_sm90``.
 
-A call takes the kernels when its backend was built with ``enabled`` true and
-``_unsupported`` finds nothing; every other call keeps the DeepGEMM / torch path.
+A call takes the kernels when its backend was built with ``enabled`` true and its step
+has a plan (``_plan``); every other call keeps the DeepGEMM / torch path.
 A consumer follows its source: ``FusedCandidates`` from the kernels, else ``BlockIds``.
 """
 
@@ -56,18 +56,16 @@ def _consumers_share_keys(pool: DeepSeekV4TokenToKVPool) -> bool:
 
 
 def enabled(
-    *,
-    token_to_kv_pool: DeepSeekV4TokenToKVPool,
-    candidate_topk_blocks: int,
-    candidate_block_size: int,
-    selector: TopKSelector,
+    *, token_to_kv_pool: DeepSeekV4TokenToKVPool, config, selector: TopKSelector
 ) -> bool:
     """Whether a backend's index layers take the kernels; compiles them before any
     graph capture."""
     if (
         not get_platform().is_sm90
-        or (candidate_topk_blocks, candidate_block_size)
-        != (kernels.CANDIDATE_BLOCKS, kernels.CANDIDATE_BLOCK_SIZE)
+        or getattr(config, "candidate_topk_blocks", 0) != kernels.CANDIDATE_BLOCKS
+        or config.candidate_block_size != kernels.CANDIDATE_BLOCK_SIZE
+        or (config.index_topk, config.index_n_heads, config.index_head_dim)
+        != (kernels.INDEX_TOPK, kernels.INDEX_HEADS, kernels.INDEX_HEAD_DIM)
         # FlashInfer's selection and the deterministic top-k mode 2 keep the other path.
         or not selector.backend.is_sgl_kernel()
         or envs.SGLANG_TOPK_V2_MODE.get() == 2
@@ -90,70 +88,49 @@ def release() -> None:
         _last.scratch = _last = None
 
 
-def _unsupported(inputs: PrefillInputs, table: torch.Tensor) -> Optional[str]:
-    """Why a call keeps the other path, or None. Host-side values only."""
-    ix, rows, lens = inputs.indexer, inputs.rows_per_request, inputs.seq_lens_cpu
-    if inputs.row_shard is not None:
-        return "row_shard"
-    if not inputs.rows_grouped or rows is None or lens is None:
-        return "cp"
-    if (ix.index_topk, ix.n_heads, ix.n_local_heads, ix.index_head_dim) != (
-        kernels.INDEX_TOPK,
-        kernels.INDEX_HEADS,
-        kernels.INDEX_HEADS,
-        kernels.INDEX_HEAD_DIM,
-    ):
-        return "model_shape"
-    if table.shape[1] != kernels.INDEX_K_PAGE_SIZE * kernels.INDEX_K_SLOT_BYTES:
-        return "index_k_layout"
-    visible = [n // inputs.compress_ratio for n in lens]
-    if (
-        len(rows) != len(lens)
-        or sum(rows) != inputs.positions.shape[0]
-        or sum(visible) != inputs.k_slots.shape[0]
-        or any(r > n for r, n in zip(rows, lens))
-    ):
-        return "rows_mismatch"
-    if sum(rows) == 0 or sum(visible) == 0:
-        return "empty"
-    if max(lens) > kernels.MAX_CONTEXT:
-        return "long_context"
-    # A plan holds the row counts of one step.
-    if inputs.k_slots.is_cuda and _is_stream_capturing(
-        torch.cuda.current_stream(inputs.k_slots.device)
-    ):
-        return "capture"
-    return None
-
-
-def _source_too_wide(rows: List[int], lens: List[int]) -> bool:
-    """Block maxima of many rows of long contexts (prompt logprobs) need gigabytes."""
-    segs = kernels.segments(rows, lens)
-    rows, lens = [r for _, r, _ in segs], [n for _, _, n in segs]
-    # As the .cuh lays them out: each row of a segment, its 64-key tiles of 8 blocks.
-    tiles = [-(-n // kernels.INDEX_K_PAGE_SIZE) for n in lens]
-    per_tile = kernels.INDEX_K_PAGE_SIZE // kernels.CANDIDATE_BLOCK_SIZE
-    return any(
-        sum(rows[i] * tiles[i] * per_tile for i in ids) > kernels.MAX_BLOCK_SCORES
-        for ids in kernels.split(rows, lens)
+def _takes(inputs: PrefillInputs, ratio: int) -> bool:
+    """What can differ between the layers of a step."""
+    return (
+        inputs.compress_ratio == ratio
+        and inputs.row_shard is None
+        # A plan holds the row counts of one step.
+        and not (
+            inputs.k_slots.is_cuda
+            and _is_stream_capturing(torch.cuda.current_stream(inputs.k_slots.device))
+        )
     )
 
 
-def _index_k(
-    mode: kernels.Mode, inputs: PrefillInputs, pool: DeepSeekV4TokenToKVPool
-) -> Optional[torch.Tensor]:
-    """The layer's index-K pages if the kernels take this call, else None."""
-    if inputs.compress_ratio != (2 if mode == kernels.Mode.FULL else 1):
+def _full_is_slower(rows: List[int], lens: List[int]) -> bool:
+    """Where the full top-k loses to the other path (H200, up to 16K rows, contexts of 8K-32K):
+    more than 8192 rows that are more than two thirds of their context."""
+    return any(r > 8192 and 2 * n < 3 * r for r, n in zip(rows, lens))
+
+
+def _plan(mode: kernels.Mode, inputs: PrefillInputs) -> Optional[kernels.Plan]:
+    """The plan of a step's full layers or of its source and consumers; None: the batch
+    keeps the other path. Host-side values only."""
+    rows, lens = inputs.rows_per_request, inputs.seq_lens_cpu
+    if not inputs.rows_grouped or rows is None or lens is None:
         return None
-    # Through the pool: it waits for the layer's KV transfer.
-    table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
-    if _unsupported(inputs, table) is not None:
-        return None
-    if mode == kernels.Mode.SOURCE and _source_too_wide(
-        inputs.rows_per_request, inputs.seq_lens_cpu
+    if (
+        len(rows) != len(lens)
+        or sum(rows) != inputs.positions.shape[0]
+        or sum(n // inputs.compress_ratio for n in lens) != inputs.k_slots.shape[0]
+        or any(r > n for r, n in zip(rows, lens))
+        or inputs.positions.shape[0] == 0
+        or inputs.k_slots.shape[0] == 0
+        or max(lens) > kernels.MAX_CONTEXT
+        or (mode == kernels.Mode.FULL and _full_is_slower(rows, lens))
     ):
         return None
-    return table
+    return kernels.plan(
+        rows=rows,
+        contexts=lens,
+        ratio=inputs.compress_ratio,
+        late=mode == kernels.Mode.SOURCE,
+        device=inputs.k_slots.device,
+    )
 
 
 def _run(
@@ -161,8 +138,10 @@ def _run(
     inputs: PrefillInputs,
     plan: kernels.Plan,
     scratch: torch.Tensor,
-    table: torch.Tensor,
+    pool: DeepSeekV4TokenToKVPool,
 ) -> None:
+    # Through the pool: it waits for the layer's KV transfer.
+    table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     q_fp4, q_sf, weights = index_q_and_weights(
         indexer=inputs.indexer,
         x=inputs.x,
@@ -199,22 +178,17 @@ def _scratch(plan: kernels.Plan, device: torch.device) -> torch.Tensor:
 def full(inputs: PrefillInputs, pool: DeepSeekV4TokenToKVPool) -> bool:
     """Full top-k of a ratio-2 layer. False: the caller runs its own path."""
     release()
-    table = _index_k(kernels.Mode.FULL, inputs, pool)
-    if table is None:
+    if not _takes(inputs, ratio=2):
         return False
-    plans = inputs.index_plans
-    plan = plans.get(_PLAN_KEY) if plans is not None else None
+    # The step's full layers share a plan, or that there is none.
+    plans = inputs.index_plans if inputs.index_plans is not None else {}
+    if _PLAN_KEY not in plans:
+        plans[_PLAN_KEY] = _plan(kernels.Mode.FULL, inputs)
+    plan = plans[_PLAN_KEY]
     if plan is None:
-        plan = kernels.plan(
-            rows=inputs.rows_per_request,
-            contexts=inputs.seq_lens_cpu,
-            ratio=inputs.compress_ratio,
-            late=False,
-            device=table.device,
-        )
-        if plans is not None:
-            plans[_PLAN_KEY] = plan
-    _run(kernels.Mode.FULL, inputs, plan, _scratch(plan, table.device), table)
+        return False
+    scratch = _scratch(plan, inputs.k_slots.device)
+    _run(kernels.Mode.FULL, inputs, plan, scratch, pool)
     return True
 
 
@@ -224,21 +198,11 @@ def source(
     """Top-k and candidates of the source layer. None: the caller runs its own path."""
     global _last
     release()
-    table = _index_k(kernels.Mode.SOURCE, inputs, pool)
-    if table is None:
+    plan = _plan(kernels.Mode.SOURCE, inputs) if _takes(inputs, ratio=1) else None
+    if plan is None:
         return None
-    plan = kernels.plan(
-        rows=inputs.rows_per_request,
-        contexts=inputs.seq_lens_cpu,
-        ratio=inputs.compress_ratio,
-        late=True,
-        device=table.device,
-    )
-    _last = FusedCandidates(
-        plan=plan,
-        scratch=_scratch(plan, table.device),
-    )
-    _run(kernels.Mode.SOURCE, inputs, plan, _last.scratch, table)
+    _last = FusedCandidates(plan=plan, scratch=_scratch(plan, inputs.k_slots.device))
+    _run(kernels.Mode.SOURCE, inputs, plan, _last.scratch, pool)
     return _last
 
 
@@ -253,10 +217,8 @@ def consume(
             f"layer {inputs.layer_id}: its source's candidates were freed by the "
             "source of another forward; the scratch allows one forward at a time"
         )
-    table = _index_k(kernels.Mode.CONSUME, inputs, pool)
-    if table is None:
+    if not _takes(inputs, ratio=1):
         raise RuntimeError(
-            f"layer {inputs.layer_id} cannot read its source's candidates: rows "
-            f"{inputs.rows_per_request} of {inputs.seq_lens_cpu}"
+            f"layer {inputs.layer_id} cannot read its source's candidates"
         )
-    _run(kernels.Mode.CONSUME, inputs, published.plan, published.scratch, table)
+    _run(kernels.Mode.CONSUME, inputs, published.plan, published.scratch, pool)

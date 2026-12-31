@@ -85,19 +85,31 @@ class _Pool:
 
 
 def _backends(
-    pool, selector=TopKSelector(DSATopKBackend.SGL_KERNEL), topk_blocks=2048, cp=1
+    pool,
+    selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
+    topk_blocks=2048,
+    cp=1,
+    topk=512,
 ):
     null = SimpleNamespace(disaggregation_mode="null")
     parallel = SimpleNamespace(attn_cp_size=cp)
+    config = SimpleNamespace(
+        candidate_topk_blocks=topk_blocks, candidate_block_size=8,
+        index_topk=topk, index_n_heads=32, index_head_dim=128,
+    )  # fmt: skip
     with patch.object(sm90_prefill, "get_disagg", return_value=null), \
             patch.object(sm90_prefill, "get_parallel", return_value=parallel):  # fmt: skip
+        on = sm90_prefill.enabled(
+            token_to_kv_pool=pool, config=config, selector=selector
+        )
         dense, _ = make_candidate_indexer(
             token_to_kv_pool=pool, req_to_token=None, page_size=256,
             candidate_topk_blocks=topk_blocks, candidate_block_size=8, selector=selector,
+            use_sm90_fused_prefill=on,
         )  # fmt: skip
         full = make_full_topk_indexer(
             token_to_kv_pool=pool, req_to_token=None, index_heads=32, index_topk=512,
-            candidate_topk_blocks=topk_blocks, candidate_block_size=8, selector=selector,
+            selector=selector, use_sm90_fused_prefill=on,
         )  # fmt: skip
     return dense, full
 
@@ -346,8 +358,11 @@ class TestKernelsOnGPU(CustomTestCase):
             self.assertFalse(
                 dense.use_sm90_fused_prefill or full.use_sm90_fused_prefill
             )
-        dense, full = _backends(_Pool(), cp=2)
-        self.assertFalse(dense.use_sm90_fused_prefill or full.use_sm90_fused_prefill)
+        for kw in (dict(cp=2), dict(topk=1024)):
+            dense, full = _backends(_Pool(), **kw)
+            self.assertFalse(
+                dense.use_sm90_fused_prefill or full.use_sm90_fused_prefill
+            )
         # Past the longest context.
         w = _World((300,), (MILLION + 8,), seed=2, tail=MILLION)
         new, pub = self.step(w)
@@ -357,28 +372,34 @@ class TestKernelsOnGPU(CustomTestCase):
                          (a.out_page_indices, b.out_page_indices)):  # fmt: skip
                 self.assertTrue(torch.equal(x.sort(1).values, y.sort(1).values))
         w, out = _World((5, 128), (900, 3000), seed=1), [None, None]
-        wide = _Indexer()
-        wide.index_topk = 1024
-        table = w.tables[1]
-        for want, kw, t in (
-            (None, {}, table), ("row_shard", dict(row_shard=object()), table),
-            ("cp", dict(req_rows=None, rows_grouped=False), table),
-            ("model_shape", dict(indexer=wide), table),
-            ("rows_mismatch", dict(seq_lens_cpu=[900, 3001]), table),
-            ("index_k_layout", {}, table[:, :1088]),
-        ):  # fmt: skip
-            self.assertEqual(
-                sm90_prefill._unsupported(w.inputs(20, 1, out, **kw), t), want
-            )
+        SOURCE, FULL = kernels.Mode.SOURCE, kernels.Mode.FULL
+        for want, kw in ((True, {}), (False, dict(rows_grouped=False)),
+                         (False, dict(seq_lens_cpu=[900, 3001]))):  # fmt: skip
+            plan = sm90_prefill._plan(SOURCE, w.inputs(20, 1, out, **kw))
+            self.assertEqual(plan is not None, want)
         x, graph = w.inputs(20, 1, out), torch.cuda.CUDAGraph()
+        self.assertTrue(sm90_prefill._takes(x, 1))
+        self.assertFalse(
+            sm90_prefill._takes(w.inputs(20, 1, out, row_shard=object()), 1)
+        )
         with torch.cuda.graph(graph):
-            capturing = sm90_prefill._unsupported(x, table)
-        self.assertEqual(capturing, "capture")
+            capturing = sm90_prefill._takes(x, 1)
+        self.assertFalse(capturing)
+        # Most of a short context in one step: the full layer keeps the other path, the source does not.
+        for rows, lens, want in ((16384, 16384, False), (16384, 20480, False), (12288, 16384, False),
+                                 (8192, 8192, True), (12288, 20480, True), (16384, 24576, True)):  # fmt: skip
+            w = _World((rows,), (lens,), seed=3)
+            full, src = w.inputs(2, 2, out), w.inputs(20, 1, out)
+            self.assertEqual(sm90_prefill._plan(FULL, full) is not None, want)
+            self.assertIsNotNone(sm90_prefill._plan(SOURCE, src))
         # Block maxima are kept per row and block of its own request, in 64-key tiles.
-        for rows, lens, want in (([4096], [300000], True), ([4000], [268432], True),
-                                 ([4096] * 3, [200000] * 3, False),
-                                 ([512] * 8, [65536] * 8, False)):  # fmt: skip
-            self.assertEqual(sm90_prefill._source_too_wide(rows, lens), want)
+        for rows, lens, want in (([4096], [300000], False), ([4000], [268432], False),
+                                 ([4096] * 3, [200000] * 3, True),
+                                 ([512] * 8, [65536] * 8, True)):  # fmt: skip
+            plan = kernels.plan(
+                rows=rows, contexts=lens, ratio=1, late=True, device=w.dev
+            )
+            self.assertEqual(plan is not None, want)
 
     def test_against_exact_scores(self):
         for name, rows, lens, every, kw in (

@@ -18,7 +18,6 @@ from sglang.kernels.ops.attention.dsv4.index_logits import (
 )
 from sglang.srt.environ import envs
 
-from . import sm90_prefill
 from .full_topk import FullTopKIndexer
 from .selector import TopKSelector
 from .types import (
@@ -97,9 +96,8 @@ def make_full_topk_indexer(
     req_to_token: torch.Tensor,
     index_heads: int,
     index_topk: int,
-    candidate_topk_blocks: int,
-    candidate_block_size: int,
     selector: TopKSelector,
+    use_sm90_fused_prefill: bool = False,
 ) -> FullTopKIndexer:
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
     # reproduces the DeepGEMM path: bf16 head weights, 32 or 64 index heads, a supported top-k.
@@ -120,12 +118,7 @@ def make_full_topk_indexer(
         use_deep_gemm_decode=is_sm100_or_newer(),
         selector=selector,
         use_prefill_lite_topk=use_prefill_lite_topk,
-        use_sm90_fused_prefill=sm90_prefill.enabled(
-            token_to_kv_pool=token_to_kv_pool,
-            candidate_topk_blocks=candidate_topk_blocks,
-            candidate_block_size=candidate_block_size,
-            selector=selector,
-        ),
+        use_sm90_fused_prefill=use_sm90_fused_prefill,
     )
 
 
@@ -137,6 +130,7 @@ def make_candidate_indexer(
     candidate_topk_blocks: int,
     candidate_block_size: int,
     selector: TopKSelector,
+    use_sm90_fused_prefill: bool = False,
 ) -> Tuple[PrefillCandidates, DecodeCandidates]:
     from sglang.srt.runtime_context import get_parallel
 
@@ -156,12 +150,7 @@ def make_candidate_indexer(
             and candidate_block_size == CANDIDATE_BLOCK_SIZE
             and envs.SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL.get()
         ),
-        use_sm90_fused_prefill=sm90_prefill.enabled(
-            token_to_kv_pool=token_to_kv_pool,
-            candidate_topk_blocks=candidate_topk_blocks,
-            candidate_block_size=candidate_block_size,
-            selector=selector,
-        ),
+        use_sm90_fused_prefill=use_sm90_fused_prefill,
         selector=selector,
     )
     # Without candidate blocks no layer is a candidate source or consumer.
