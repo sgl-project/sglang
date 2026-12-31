@@ -92,6 +92,9 @@ def test_explicit_seq_positions_preserves_ragged_verify_layout():
             assert draft_input_position_shift(mr, ForwardMode.DECODE) == exp
     finally:
         reset_context()
+    fake_mr = types.SimpleNamespace(spec_algorithm=types.SimpleNamespace(is_standalone=lambda: False))  # fmt: skip
+    assert draft_input_position_shift(fake_mr, ForwardMode.DRAFT_EXTEND_V2) == 0
+    assert draft_input_position_shift(types.SimpleNamespace(is_draft_worker=True, spec_algorithm=SpeculativeAlgorithm.EAGLE), ForwardMode.DRAFT_EXTEND_V2) == 1  # fmt: skip
 
 
 if __name__ == "__main__":

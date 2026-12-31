@@ -2103,7 +2103,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 return topk_result
 
         attn_meta = getattr(metadata, "attn_metadata", None)
-        plan_ok = False
+        plan_ok, aiter_verify_whole = False, False
         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
         if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(
             forward_batch, q_fp8, block_tables, page_size, q_offset, B, next_n, dcp_size
@@ -2112,7 +2112,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 forward_batch, layer_id, q_fp8, kv_cache_fp8, weights, seqlens_32_2d,
                 block_tables, max_seq_len, q_offset, B, next_n, block_kv,
             )  # fmt: skip
-            chunk_units = None
+            chunk_units, aiter_verify_whole = None, True
         elif _is_mlu:
             logits = (
                 torch_mlu_ops.indexer_paged_mqa_logits(
@@ -2140,23 +2140,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
             unit_rows = next_n if request_grouped else 1
             num_units = B if request_grouped else q_offset
-            dcp_sm100_ok = (
-                dcp_size > 1
-                and unit_rows <= 8
-                and num_units <= 1024
-                and get_platform().is_sm100
-            )
-            sm_count = getattr(self, "sm_count", None)
-            max_units_backend = sm_count if (uses_deepgemm and _is_cuda and not dcp_sm100_ok) else None  # fmt: skip
+            dcp_sm100_ok = dcp_size > 1 and unit_rows <= 8 and num_units <= 1024 and get_platform().is_sm100  # fmt: skip
+            max_units_backend = self.sm_count if (uses_deepgemm and _is_cuda and not dcp_sm100_ok) else None  # fmt: skip
             device_index = q_fp8.device.index or 0
 
             def _paged_budget_bytes() -> int:
-                in_cap = (
-                    torch.cuda.is_current_stream_capturing()
-                    if _is_gfx95_supported
-                    else _is_real_capture_mode()
-                )
-                if dcp_size > 1 or in_cap:
+                in_cap = torch.cuda.is_current_stream_capturing() if _is_gfx95_supported else _is_real_capture_mode()  # fmt: skip
+                if get_parallel().attn_dcp_size > 1 or in_cap:
                     b = mqa_logits_static_budget_bytes(device_index=device_index)
                     return min(b, MQA_LOGITS_CAPTURE_MAX_BYTES) if in_cap else b
                 return self._get_mqa_logits_budget_bytes(device_index)
@@ -2221,7 +2211,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     )  # fmt: skip
                 c2d = seqlens_32_2d[u0:u1] if use_dg_native else seqlens_32_2d[r0:r1]
                 cs = (
-                    resolve_paged_mqa_logits_metadata_fn()(c2d, blocksize, sm_count)
+                    resolve_paged_mqa_logits_metadata_fn()(c2d, blocksize, self.sm_count)
                     if (_is_cuda and ps is None)
                     else ps
                 )  # fmt: skip
@@ -2270,7 +2260,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 return metadata.topk_transform(logits_chunk, self.index_topk, ke_offset=lengths_chunk, row_slice=slice(r0, r1), topk_v2_plan=cplan)  # fmt: skip
             return metadata.topk_transform(logits_chunk, self.index_topk)
 
-        if chunk_units is None:
+        reuse_v2_chunks = aiter_verify_whole and getattr(attn_meta, "topk_v2_plan", None) is None and bool(raw_chunk_plans) and sum(p.shape[0] - 1 for p in raw_chunk_plans) == q_offset  # fmt: skip
+        if chunk_units is None and not reuse_v2_chunks:
             topk_result = _select_paged_topk_chunk(logits, 0, q_offset, False)
             del logits
             if q_offset < q_fp8.shape[0]:
@@ -2280,11 +2271,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return topk_result
 
         out_shape = (q_fp8.shape[0], self.index_topk)
-        topk_result = (
-            q_fp8.new_empty(out_shape, dtype=torch.int32)
-            if q_offset == q_fp8.shape[0]
-            else q_fp8.new_full(out_shape, -1, dtype=torch.int32)
-        )
+        topk_result = q_fp8.new_empty(out_shape, dtype=torch.int32) if q_offset == q_fp8.shape[0] else q_fp8.new_full(out_shape, -1, dtype=torch.int32)  # fmt: skip
+        if reuse_v2_chunks:
+            chunk_plans, r0 = raw_chunk_plans, 0
+            for chunk_idx, cplan in enumerate(chunk_plans):
+                r1 = r0 + cplan.shape[0] - 1
+                topk_result[r0:r1] = _select_paged_topk_chunk(logits[r0:r1], r0, r1, True, chunk_idx)  # fmt: skip
+                r0 = r1
+            del logits
+            return topk_result
         for chunk_idx, u0 in enumerate(range(0, num_units, chunk_units)):
             u1 = min(u0 + chunk_units, num_units)
             r0, r1 = u0 * unit_rows, u1 * unit_rows

@@ -782,13 +782,13 @@ def _build_paged_mqa_schedules_and_plans(
         not fi and is_cuda() and tv and nn >= 2 and ctx_2d is not None and ctx_2d.shape == (bs, nn)
     )  # fmt: skip
     u_rows, n_units = (nn, bs) if (dg_nat or (fi and tv and nn >= 2)) else (1, q_off)
-    dcp = DeepseekSparseAttnBackend._effective_index_k_dcp(be)
+    dcp = be._effective_index_k_dcp
     dcp_ok = dcp > 1 and u_rows <= 8 and n_units <= 1024 and get_platform().is_sm100  # fmt: skip
     max_u = resolve_num_sms() if (dg and is_cuda() and not dcp_ok) else None
     dev = exp_lens.device.index or 0
 
     def _budget() -> int:
-        if in_graph or dcp > 1:
+        if in_graph or be.attn_dcp_size > 1:
             b = mqa_logits_static_budget_bytes(device_index=dev)
             return min(b, MQA_LOGITS_CAPTURE_MAX_BYTES) if in_graph else b  # fmt: skip
         c = getattr(be, "_mqa_logits_budget_bytes", None)
@@ -1033,9 +1033,8 @@ class DeepseekSparseAttnBackend(
     draft_decode_len: int = 0
     topk: int = 0
     _uses_paged_mqa_indexer: bool = True
-    _paged_mqa_logits_backend: DSAPagedMQALogitsBackend = (
-        DSAPagedMQALogitsBackend.DEEPGEMM
-    )
+    _effective_index_k_dcp: int = 1
+    _paged_mqa_logits_backend: DSAPagedMQALogitsBackend = DSAPagedMQALogitsBackend.DEEPGEMM  # fmt: skip
     _paged_mqa_num_heads: int | None = None
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
@@ -1136,8 +1135,8 @@ class DeepseekSparseAttnBackend(
             self.attn_dcp_size = get_parallel().attn_dcp_size
             self.attn_dcp_rank = get_parallel().attn_dcp_rank
         self.attn_dp_size = get_parallel().attn_dp_size
-        sharded_dcp_size = self.attn_dcp_size if self.dsa_shards_index_k else 1
-        self.real_page_span = self.physical_page_size * sharded_dcp_size
+        self._effective_index_k_dcp = self.attn_dcp_size if self.dsa_shards_index_k else 1  # fmt: skip
+        self.real_page_span = self.physical_page_size * self._effective_index_k_dcp
         if self.dsa_shards_index_k and self.dsa_index_kpool > 1:
             raise ValueError("DSA index kpool does not support --dcp-size > 1.")
         self._init_kpool_metadata_fusion()
@@ -1148,7 +1147,7 @@ class DeepseekSparseAttnBackend(
         self.local_num_q_heads = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
         )
-        self.num_q_heads = self.local_num_q_heads * sharded_dcp_size
+        self.num_q_heads = self.local_num_q_heads * self._effective_index_k_dcp
         self.num_dcp_q_heads = trtllm_padded_heads(
             self.local_num_q_heads * self.attn_dcp_size
         )
@@ -1769,15 +1768,12 @@ class DeepseekSparseAttnBackend(
             ctx_lens.dtype
         )
 
-    def _effective_index_k_dcp(self) -> int:
-        return self.attn_dcp_size if getattr(self, "dsa_shards_index_k", False) else 1
-
     def _uses_flashinfer_paged_mqa_logits(self, forward_mode: ForwardMode) -> bool:
         return (
             self._uses_paged_mqa_indexer
             and self._paged_mqa_logits_backend.is_flashinfer()
             and not forward_mode.is_draft_extend_v2()
-            and self._effective_index_k_dcp() == 1
+            and self._effective_index_k_dcp == 1
         )
 
     def _compute_flashinfer_paged_mqa_schedule(
@@ -2706,8 +2702,8 @@ class DeepseekSparseAttnBackend(
             and self.hisparse_coordinator is None
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
-            and getattr(self, "use_fused_topk", False)
             and self.dsa_topk_backend.should_use_topk_v2()
+            and self.use_fused_topk
             and self.dsa_index_topk is not None
             and 0 < self.dsa_index_topk <= 2048
         )
@@ -6081,9 +6077,9 @@ class DeepseekSparseAttnBackend(
 
     def _is_sm90_cp_interleave(self, forward_batch: ForwardBatch) -> bool:
         return (
-            get_platform().is_cuda
-            and getattr(self, "device_capability", None) == (9, 0)
-            and can_dsa_prefill_cp_interleave(forward_batch)
+            can_dsa_prefill_cp_interleave(forward_batch)
+            and get_platform().is_cuda
+            and self.device_capability == (9, 0)
         )
 
     def _pad_topk_indices(
