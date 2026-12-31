@@ -472,6 +472,12 @@ class WhisperForConditionalGeneration(torch.nn.Module):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
 
+        # Online updates materialize their bucket and cannot roll back partial copies.
+        if isinstance(weights, (list, tuple)) and not any(
+            name == "model.decoder.embed_tokens.weight" for name, _ in weights
+        ):
+            raise KeyError("model.decoder.embed_tokens.weight")
+
         for name, loaded_weight in weights:
             if name.startswith(cross_attn_k_prefix):
                 if name.endswith(cross_attn_k_weight_suffix):
