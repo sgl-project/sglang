@@ -140,8 +140,9 @@ class TestWoAFp8Gfx950(CustomTestCase):
                 self.skipTest(
                     "aiter lacks batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant"
                 )
-            # 1 to 512 rows: decode, the AgentX verify batches of a DP rank, and M = 48
-            for t in (1, 24, 48, 108, 512):
+            # 1 to 512 rows: decode, the AgentX verify batches of a DP rank, and M = 48;
+            # 16384 is a full prefill chunk
+            for t in (1, 24, 48, 108, 512, 16384):
                 o = (torch.randn(t, g, D, device="cuda") * 1.5).bfloat16()
                 o8, os_ = self.m.quant_wo_a_act_mxfp8(o, 32)
                 q, scale = self.m.wo_a_bmm_fused_quant(o8, wq, os_, e)

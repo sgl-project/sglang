@@ -172,7 +172,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -258,6 +258,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     LazyValue,
     ceil_align,
+    get_hip_version,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
@@ -490,6 +491,11 @@ _hip = None
 # gfx950 V4.1 decode / verify: the attention kernel also does the inverse RoPE and the
 # block32 wo_a mxfp8 quant (aiter fused_norm_rope_attn_rope_cast).
 _FUSED_ATTN_WO_A = False
+# Above 768 rows aiter leaves its decode kernel for one that ROCm 10's clang 23 builds
+# slower than the separate launches: from HIP 7.15 on, only decode / verify up to 768 rows
+# take the fusion. Below it, any row count does, and plain prefill too.
+_FUSED_ATTN_WO_A_ANY_ROWS = False
+_FUSED_ATTN_WO_A_DECODE_ROWS = 768
 if _is_hip:
     from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
@@ -507,6 +513,7 @@ if _is_hip:
     )
 
     _FUSED_ATTN_WO_A = _use_aiter and _is_gfx95_supported
+    _FUSED_ATTN_WO_A_ANY_ROWS = _FUSED_ATTN_WO_A and get_hip_version() < (7, 15)
 
     if is_wo_a_fp8_mxscale_supported():
         _wo_a_fp8_mxscale = apply_wo_a_fp8_mxscale
@@ -3261,7 +3268,16 @@ class MQALayer(MqaAttentionBase):
             q_padded is None
             and self.wo_a_fp8
             and _wo_a_fp8_mxscale_fused_invrope is not None
-            and (mode.is_decode() or mode.is_target_verify())
+            and (
+                (_FUSED_ATTN_WO_A_ANY_ROWS and mode == ForwardMode.EXTEND)
+                or (
+                    (mode.is_decode() or mode.is_target_verify())
+                    and (
+                        _FUSED_ATTN_WO_A_ANY_ROWS
+                        or positions.shape[0] <= _FUSED_ATTN_WO_A_DECODE_ROWS
+                    )
+                )
+            )
             and not is_in_breakable_cuda_graph()
         ):
             return None

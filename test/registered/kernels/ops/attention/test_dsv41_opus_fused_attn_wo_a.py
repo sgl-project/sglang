@@ -132,14 +132,19 @@ class TestOpusFusedAttentionWoA(CustomTestCase):
         self.assertGreater(same_scales.item(), 0.995)
 
     def test_matches_attention_then_wo_a_quant(self):
-        # 24 / 126 / 150 / 512 rows span the AgentX decode and verify batches of a DP rank
-        for n in (24, 126, 150, 512):
+        # 24 / 126 / 150 / 512 rows span the AgentX decode and verify batches of a DP rank;
+        # 16384 is a full prefill chunk
+        for n in (24, 126, 150, 512, 16384):
             for with_compressed in (True, False):
                 with self.subTest(rows=n, compressed=with_compressed):
                     self._check(n, with_compressed, q_is_rotated=True)
 
     def test_query_rope_in_the_kernel(self):
-        self._check(150, True, q_is_rotated=False)
+        # a decode batch, and a full prefill chunk
+        for n in (150, 16384):
+            for with_compressed in (True, False):
+                with self.subTest(rows=n, compressed=with_compressed):
+                    self._check(n, with_compressed, q_is_rotated=False)
 
     def test_gate(self):
         q = torch.zeros(4, HEADS, DIM, dtype=torch.bfloat16, device="cuda")
@@ -198,6 +203,39 @@ class TestFusedAttentionWoAFallback(CustomTestCase):
         with mock.patch.dict(sys.modules, {older.__name__: older}):
             self.assertIsNone(m.aiter_fused_norm_rope_attn_rope_cast())
             self.assertFalse(m.opus_v41_fused_attention_supported(q, cache, None))
+
+    def test_forward_modes(self):
+        """Without the slow large-row build, decode, verify and plain prefill take the
+        fusion at any row count. With it, only decode and verify up to 768 rows do."""
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models import deepseek_v4 as m
+
+        decode = {ForwardMode.DECODE, ForwardMode.TARGET_VERIFY}
+        layer = types.SimpleNamespace(
+            wo_a_fp8=True, _fused_attn_wo_a_ok=True, freqs_cis=None
+        )
+        for any_rows, rows, expected in (
+            (True, 768, decode | {ForwardMode.EXTEND}),
+            (True, 16384, decode | {ForwardMode.EXTEND}),
+            (False, 768, decode),
+            (False, 769, set()),
+        ):
+            positions = torch.zeros(rows, dtype=torch.long)
+            with mock.patch.multiple(
+                m,
+                _FUSED_ATTN_WO_A_ANY_ROWS=any_rows,
+                _wo_a_fp8_mxscale_fused_invrope=object(),
+                _freqs_cis_to_cos_sin=lambda *_: (None, None),
+            ):
+                for mode in ForwardMode:
+                    with self.subTest(mode=mode.name, any_rows=any_rows, rows=rows):
+                        rope = m.MQALayer._fused_attn_wo_a_rope(
+                            layer,
+                            positions,
+                            types.SimpleNamespace(forward_mode=mode),
+                            None,
+                        )
+                        self.assertEqual(rope is not None, mode in expected)
 
     @unittest.skipUnless(is_gfx95_supported(), "gfx950")
     def test_aiter_off_keeps_the_separate_front_end(self):
