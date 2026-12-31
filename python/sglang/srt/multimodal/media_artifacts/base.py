@@ -911,11 +911,14 @@ class _MediaArtifactCacheCore:
             await self._compute_shared_misses(claimed, resolved_by_key, modality)
         return await self._wait_for_claims(joined, resolved_by_key)
 
-    def _can_compute_misses_inline(self, claimed: Sequence[_ClaimedMiss]) -> bool:
+    def _can_compute_misses_inline(
+        self, claimed: Sequence[_ClaimedMiss], modality: Modality
+    ) -> bool:
         """Whether claimed misses have no await points and can finish atomically inline."""
         cls = type(self)
         return (
-            self.mm_processor_executor is None
+            modality != Modality.VIDEO
+            and self.mm_processor_executor is None
             and all(claim.media is not None for claim in claimed)
             and all(
                 getattr(cls, name) is getattr(_MediaArtifactCacheCore, name)
@@ -934,7 +937,7 @@ class _MediaArtifactCacheCore:
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
-        if self._can_compute_misses_inline(claimed):
+        if self._can_compute_misses_inline(claimed, modality):
             self._compute_cache_misses_inline(claimed, resolved_by_key, modality)
             return
         task = self.mm_preprocess_cache.create_background_task(
@@ -1281,11 +1284,11 @@ class _MediaArtifactCacheCore:
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
-        """Complete already-decoded misses synchronously without event-loop yields."""
+        """Complete already-decoded non-video misses synchronously without event-loop yields."""
         failing_key: Optional[str] = claimed[0].miss.key if len(claimed) == 1 else None
-        entries: list[MediaArtifactInput] = []
         max_entry_bytes = self.max_artifact_cache_bytes(modality)
         try:
+            entries = []
             for idx, claim in enumerate(claimed):
                 media = claim.media
                 entries.append(
@@ -1305,8 +1308,6 @@ class _MediaArtifactCacheCore:
                 claimed[idx] = msgspec.structs.replace(claim, media=None)
             with self._inline_base_gpu_context():
                 artifacts = self._prepare_artifacts(entries)
-            for entry in entries:
-                _close_video_decoder(entry.media)
             entries = [dataclasses.replace(e, media=None) for e in entries]
             for claim, entry, artifact in zip(claimed, entries, artifacts):
                 failing_key = claim.miss.key
@@ -1335,11 +1336,6 @@ class _MediaArtifactCacheCore:
                 )
                 resolved_by_key[claim.miss.key] = artifact
         except BaseException as error:
-            for media in (
-                *(entry.media for entry in entries),
-                *(claim.media for claim in claimed),
-            ):
-                _close_video_decoder(media)
             for claim in claimed:
                 if not claim.miss.future.done():
                     if claim.miss.key == failing_key or not isinstance(
