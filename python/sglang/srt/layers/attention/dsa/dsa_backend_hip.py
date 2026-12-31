@@ -107,6 +107,7 @@ def dcp_gather_kv_cache(
     """``DeepseekSparseAttnBackend.dcp_gather_kv_cache``: the send buffer is read
     straight from this rank's cache rows and the output is page-padded in place."""
     from sglang.srt.layers.attention.dsa.dsa_dcp_sharded_hip import (
+        dcp_gather_plans,
         dcp_gather_request_rows,
     )
 
@@ -117,5 +118,6 @@ def dcp_gather_kv_cache(
         forward_batch.seq_lens_cpu,
         row_ids=metadata.dcp_local_kv_rows,
         page_size=backend.physical_page_size,
+        plans=dcp_gather_plans(metadata),
     )
     return gathered.view(kv_cache.dtype)
