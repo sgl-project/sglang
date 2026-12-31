@@ -263,23 +263,36 @@ _use_fp8_prefill_attn = (
 # compute dtype and build K with one Triton kernel instead of cast + contiguous +
 # torch.cat.
 _use_mla_prefix_fused_k = (
-    get_bool_env_var("SGLANG_AITER_MLA_PREFIX_FUSED_K", "False")
+    get_bool_env_var("SGLANG_AITER_MLA_PREFIX_FUSED_K", "True")
     and is_gfx1250_supported()
 )
 
+
 # On top of the fused prefix K path: FP8 q/k/v into the gfx1250 ASM FP8 varlen
 # FMHA (hd192x128) from ROCm/aiter#7375. Older aiter runs a different FP8 kernel
-# for the same call, so the backend checks for it at init.
-_use_gfx1250_fp8_prefill_attn = (
-    get_bool_env_var("SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN", "False")
-    and _use_mla_prefix_fused_k
+# for the same call: by default the path is then off, and the backend raises at
+# init if the variable asks for it.
+def _aiter_has_fp8_varlen_asm() -> bool:
+    import aiter.ops.mha as aiter_mha
+
+    return hasattr(aiter_mha, "fmha_fwd_fp8_varlen_asm")
+
+
+def _resolve_gfx1250_fp8_prefill_attn(fused_k: bool) -> bool:
+    if not fused_k:
+        return False
+    if os.environ.get("SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN"):
+        return get_bool_env_var("SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN")
+    return _aiter_has_fp8_varlen_asm()
+
+
+_use_gfx1250_fp8_prefill_attn = _resolve_gfx1250_fp8_prefill_attn(
+    _use_mla_prefix_fused_k
 )
 
 
 def _check_gfx1250_fp8_prefill_attn_aiter() -> None:
-    import aiter.ops.mha as aiter_mha
-
-    if not hasattr(aiter_mha, "fmha_fwd_fp8_varlen_asm"):
+    if not _aiter_has_fp8_varlen_asm():
         raise RuntimeError(
             "SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN=1 needs an aiter build with "
             "ROCm/aiter#7375 (fmha_fwd_fp8_varlen_asm)."

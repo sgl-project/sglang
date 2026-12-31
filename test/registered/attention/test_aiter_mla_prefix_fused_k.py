@@ -7,6 +7,7 @@ plain matmul. The metadata is a real ForwardMetadata, so a renamed field fails h
 """
 
 import dataclasses
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -62,6 +63,34 @@ class TestDispatch(unittest.TestCase):
             )
         with mock.patch.object(aiter_backend, "_use_gfx1250_fp8_prefill_attn", False):
             self.assertFalse(_backend()._mla_prefix_fp8_fmha_applies(_layer()))
+
+
+class TestFp8Default(unittest.TestCase):
+    NAME = "SGLANG_AITER_GFX1250_FP8_PREFILL_ATTN"
+
+    def _resolve(self, value, has_kernel, fused_k=True):
+        env = {} if value is None else {self.NAME: value}
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(
+                aiter_backend, "_aiter_has_fp8_varlen_asm", lambda: has_kernel
+            ),
+        ):
+            if value is None:
+                os.environ.pop(self.NAME, None)
+            return aiter_backend._resolve_gfx1250_fp8_prefill_attn(fused_k)
+
+    def test_follows_aiter_when_unset(self):
+        self.assertTrue(self._resolve(None, True))
+        self.assertFalse(self._resolve(None, False))
+
+    def test_explicit_value_wins(self):
+        self.assertFalse(self._resolve("0", True))
+        # The backend raises on this one at init.
+        self.assertTrue(self._resolve("1", False))
+
+    def test_needs_the_fused_k_path(self):
+        self.assertFalse(self._resolve("1", True, fused_k=False))
 
 
 class TestAiterCheck(unittest.TestCase):

@@ -1494,15 +1494,15 @@ class Envs:
     SGLANG_AITER_MLA_VERIFY_BACKEND = EnvStr("asm")
     # Let aiter plan the KV splits for the asm persistent MLA decode.
     SGLANG_AITER_MLA_AUTO_KV_SPLITS = EnvBool(False)
-    # KV splits per sequence for the gfx1250 page-64 asm MLA decode; 0 sizes it
-    # from the batch size.
+    # KV splits per sequence for the gfx1250 page-64 asm MLA decode; 0 takes
+    # CUs // batch size, at most 12.
     SGLANG_AITER_MLA_GFX1250_ASM_SPLITS = EnvInt(0)
     # Its fp8 Q scale: 1 casts Q unscaled (as the gfx950 asm path does),
     # 0 takes a dynamic per-tensor scale at the cost of a reduction per layer.
     SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q = EnvBool(True)
     # Under DCP with --dcp-replicate-q-proj, run its RoPE, fp8 Q row and owned
     # KV write as one AITER kernel instead of the pool path's separate launches.
-    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE = EnvBool(False)
+    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE = EnvBool(True)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
