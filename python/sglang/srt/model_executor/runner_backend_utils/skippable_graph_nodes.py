@@ -140,11 +140,17 @@ class SkippableGraphNodes:
         capture_id = self._capture_id.pop(raw, None) if raw else None
         if raw:
             self._nodes.pop(raw, None)
+        graph_exec = 0
         with contextlib.suppress(RuntimeError):
             graph_exec = int(graph.raw_cuda_graph_exec())
-            if graph_exec:
-                for key in [k for k in self._state if k[0] == graph_exec]:
-                    del self._state[key]
+        if graph_exec or capture_id is not None:
+            for key in [
+                k
+                for k in self._state
+                if (graph_exec and k[0] == graph_exec)
+                or (capture_id is not None and k[1] == capture_id)
+            ]:
+                del self._state[key]
 
 
 SKIPPABLE = SkippableGraphNodes()

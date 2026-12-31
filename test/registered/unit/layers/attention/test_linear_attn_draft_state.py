@@ -17,7 +17,7 @@ from sglang.srt.layers.attention.attention_registry import (
     _check_runner_linear_attn_facts,
 )
 from sglang.srt.layers.attention.linear.selection import LinearAttnPlatformFacts
-from sglang.srt.runtime_context import get_context, get_model
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -49,12 +49,13 @@ def _model_config(*, is_draft: bool, ssm_dtype):
     return model_config
 
 
-def _runner(role, model_config, pool_dtype):
+def _runner(role, model_config, pool_dtype, execution_config):
     temporal = SimpleNamespace(dtype=pool_dtype)
     part = SimpleNamespace(mamba_cache=SimpleNamespace(temporal=temporal))
     return SimpleNamespace(
         model_role=role,
         model_config=model_config,
+        execution_config=execution_config,
         token_to_kv_pool=SimpleNamespace(
             layer_router=SimpleNamespace(part_view=lambda _part: part)
         ),
@@ -82,10 +83,7 @@ class TestDraftBindsTargetState(CustomTestCase):
             )
 
     def _check(self, runner):
-        with (
-            get_model().override(execution_configs=self.table),
-            patch("sglang.srt.utils.is_cuda", return_value=True),
-        ):
+        with patch("sglang.srt.utils.is_cuda", return_value=True):
             _check_runner_linear_attn_facts(runner)
 
     def test_draft_facts_take_the_target_state_dtype(self):
@@ -95,8 +93,22 @@ class TestDraftBindsTargetState(CustomTestCase):
         self.assertEqual(draft.state_dtype, torch.bfloat16)
 
     def test_draft_sharing_the_target_state_passes(self):
-        self._check(_runner(ModelRole.DRAFT, self.draft, torch.bfloat16))
-        self._check(_runner(ModelRole.TARGET, self.target, torch.bfloat16))
+        self._check(
+            _runner(
+                ModelRole.DRAFT,
+                self.draft,
+                torch.bfloat16,
+                self.table[ModelRole.DRAFT],
+            )
+        )
+        self._check(
+            _runner(
+                ModelRole.TARGET,
+                self.target,
+                torch.bfloat16,
+                self.table[ModelRole.TARGET],
+            )
+        )
 
     def test_a_pool_other_than_the_resolved_state_is_rejected(self):
         for role, model_config in (
@@ -105,7 +117,9 @@ class TestDraftBindsTargetState(CustomTestCase):
         ):
             with self.subTest(role=role):
                 with self.assertRaisesRegex(RuntimeError, "SSM state pool holds"):
-                    self._check(_runner(role, model_config, torch.float32))
+                    self._check(
+                        _runner(role, model_config, torch.float32, self.table[role])
+                    )
 
 
 if __name__ == "__main__":
