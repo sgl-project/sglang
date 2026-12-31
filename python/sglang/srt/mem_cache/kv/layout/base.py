@@ -106,3 +106,4 @@ class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):
     pin_memory: bool = True
     io_backend: str = "kernel"
     mamba_host_dtype: str = "auto"
+    host_token_capacity: int | None = None

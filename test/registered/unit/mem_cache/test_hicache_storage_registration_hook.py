@@ -25,18 +25,27 @@ sidecars) arrive through v2 alone and do not re-fire the hook.
 import contextlib
 import threading
 import unittest
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, List, Optional
 from unittest import mock
 
+import torch
+
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.cpp_utils.native_hash import _load_native_hash_module
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.storage import StorageBackendFactory
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -130,6 +139,9 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     if cls is HybridCacheController:
         controller.pp_prefetch_command_thread = None
         controller.pp_prefetch_command_group = None
+        controller.pp_prefetch_state_lock = threading.Lock()
+        controller.pp_prefetch_states = {}
+        controller.pp_prefetch_decisions = {}
         controller.extra_host_mem_release_queues = {}
     return controller
 
@@ -193,6 +205,78 @@ def _attach(
 
 
 class TestRegistrationBurstOrder(CustomTestCase):
+    def test_hybrid_host_mode_wires_both_io_paths_and_releases_resident_pools(self):
+        pools = [_fake_pool("kv"), _fake_pool("indexer")]
+        for pool in pools:
+            data = torch.zeros((8, PAGE), dtype=torch.float32)
+            pool.get_data_page = lambda index, flat=True, data=data: data[index // PAGE]
+            pool.set_from_flat_data_page = lambda index, value, data=data: data[
+                index // PAGE
+            ].copy_(value)
+            pool.get_dummy_flat_data_page = lambda: torch.zeros(PAGE)
+        group = HostPoolGroup(
+            [
+                _entry(PoolName.KV, pools[0], is_anchor=True),
+                _entry(PoolName.INDEXER, pools[1]),
+            ]
+        )
+        controller = _controller(HybridCacheController, pools[0], group)
+        controller.host_memory_mode = "hybrid"
+        config = HiCacheStorageConfig(
+            tp_rank=0,
+            tp_size=1,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=True,
+            model_name="test",
+        )
+        with (
+            _native_hash(None),
+            TemporaryDirectory() as directory,
+            get_context().override_server_args(
+                hicache_ratio=0.5, hicache_cache_ratio=1.0
+            ),
+            mock.patch(
+                "sglang.srt.mem_cache.pool_host.base.available_host_memory_bytes",
+                return_value=64 * 1024**3,
+            ),
+            mock.patch.object(
+                controller, "_generate_storage_config", return_value=config
+            ),
+            mock.patch.object(controller, "_start_storage_threads"),
+        ):
+            remote = HiCacheFile(config, file_path=directory)
+            with mock.patch.object(
+                StorageBackendFactory, "create_backend", return_value=remote
+            ):
+                controller.attach_storage_backend("file", host_pools=group.entries)
+            try:
+                store = controller.storage_backend
+                self.assertEqual(store.caches["kv"].capacity, 16)
+                indices = torch.arange(PAGE)
+                pools[0].get_data_page(0).fill_(13)
+                pools[1].get_data_page(0).fill_(17)
+                self.assertTrue(controller.page_set_func(["a"], indices))
+                transfer = PoolTransfer("indexer", keys=["a"], host_indices=indices)
+                store.batch_set_v2([transfer])
+                remote.clear()
+                for pool in pools:
+                    pool.get_data_page(0).zero_()
+                self.assertEqual(
+                    controller.page_get_func(SimpleNamespace(), ["a"], indices), 1
+                )
+                self.assertEqual(store.batch_get_v2([transfer]), {"indexer": [True]})
+                self.assertTrue(torch.all(pools[0].get_data_page(0) == 13))
+                self.assertTrue(torch.all(pools[1].get_data_page(0) == 17))
+            finally:
+                controller.detach_storage_backend()
+            self.assertFalse(controller.enable_storage)
+            self.assertFalse(store.caches)
+
     def test_hybrid_hook_fires_after_its_v2_burst(self):
         # super() completes (threads included, as before), then the hybrid
         # burst continues and the hook fires at its end -- once.
@@ -234,11 +318,9 @@ class TestRegistrationBurstOrder(CustomTestCase):
         self.assertFalse(controller.enable_storage)
         self.assertIsNone(controller.storage_backend)
 
-    def test_hybrid_hook_failure_propagates(self):
-        # On the hybrid path the burst continues after super() has completed;
-        # a backend failure there propagates out of attach_storage_backend,
-        # failing the attach (the post-super section has no rollback of its
-        # own, exactly as for the v2 calls themselves).
+    def test_hybrid_hook_failure_rolls_back_after_workers_start(self):
+        # A sidecar or finalization failure must release the partially
+        # registered backend and make a subsequent attach possible.
         order: List[str] = []
         group = _group()
         controller = _controller(
@@ -250,6 +332,13 @@ class TestRegistrationBurstOrder(CustomTestCase):
             _attach(controller, backend, order, host_pools=group.entries)
 
         self.assertEqual(order, ["v1", "threads", "v2:kv", "v2:mamba", "complete"])
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.enable_storage)
+        self.assertIsNone(controller.storage_backend)
+        retry_backend = RecordingBackend(order)
+        _attach(controller, retry_backend, order, host_pools=group.entries)
+        self.assertTrue(controller.enable_storage)
+        self.assertIs(controller.storage_backend, retry_backend)
 
     def test_dynamic_sidecar_does_not_re_fire_the_hook(self):
         order: List[str] = []

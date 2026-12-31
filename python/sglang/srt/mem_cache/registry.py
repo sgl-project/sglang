@@ -299,13 +299,13 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
 
     if (
         get_memory().enable_hierarchical_cache
-        and get_memory().hicache_host_memory_mode == "buffer_only"
+        and get_memory().hicache_host_memory_mode in ("buffer_only", "hybrid")
     ):
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         if not isinstance(cache, UnifiedRadixCache):
             raise ValueError(
-                "--hicache-host-memory-mode buffer_only is only implemented for "
+                "--hicache-host-memory-mode buffer_only/hybrid is only implemented for "
                 f"the unified radix tree; this model selected {type(cache).__name__}."
             )
 

@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool, hybrid_physical_tokens
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
@@ -244,6 +245,18 @@ def build_kv_host_pool(
         )
         kwargs["dcp_size"] = parallel.attn_dcp_size
         kwargs["dcp_rank"] = parallel.attn_dcp_rank
+    hybrid_buffer_tokens = None
+    if get_memory().hicache_host_memory_mode == "hybrid" and not isinstance(
+        kv_pool, PageInterleaveKVPoolMixin
+    ):
+        hybrid_buffer_tokens = (
+            int(_device_capacity_tokens(kv_pool) * get_memory().hicache_ratio)
+            // page_size
+            + 1
+        ) * page_size
+        kwargs["host_token_capacity"] = hybrid_physical_tokens(
+            hybrid_buffer_tokens, page_size
+        )
     host_pool = kv_host_pool_cls(
         host_input,
         get_memory().hicache_ratio,
@@ -286,6 +299,8 @@ def build_kv_host_pool(
                             type(host_pool).__name__,
                         )
             raise
+    if hybrid_buffer_tokens is not None:
+        return HybridHostPool(host_pool, hybrid_buffer_tokens)
     return host_pool
 
 
@@ -1877,7 +1892,17 @@ def build_unified_host_stack(
     parallel = get_parallel()
 
     def build_host(name, drafts):
+        from sglang.srt.mem_cache.kv.layout.mha import MHAHostLayout
+        from sglang.srt.mem_cache.kv.layout.mla import MLAHostLayout
+
         layout = storage.host_layout(name)
+        buffer_tokens = None
+        if memory.hicache_host_memory_mode == "hybrid" and isinstance(
+            layout, (MHAHostLayout, MLAHostLayout)
+        ):
+            buffer_tokens = (
+                int(layout.capacity * memory.hicache_ratio) // page_size + 1
+            ) * page_size
         options = HostPoolOptions(
             ratio=memory.hicache_ratio,
             size=memory.hicache_size if host_sizes[name] is None else host_sizes[name],
@@ -1889,12 +1914,20 @@ def build_unified_host_stack(
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
             io_backend=memory.hicache_io_backend,
             mamba_host_dtype=memory.hicache_mamba_dtype,
+            host_token_capacity=(
+                hybrid_physical_tokens(buffer_tokens, page_size)
+                if buffer_tokens is not None
+                else None
+            ),
         )
-        return layout.build(
+        host = layout.build(
             options,
             draft_buffer_infos=tuple(
                 draft.get_device_pool_infos()[0].buffer_info for draft in drafts
             ),
+        )
+        return (
+            HybridHostPool(host, buffer_tokens) if buffer_tokens is not None else host
         )
 
     host_pools = {}
@@ -2025,6 +2058,24 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
 
 
 def _build_sidecar_host_pool(
+    *, config: HostPoolConfig, root: Any, root_host_pool: Any
+) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost | HybridHostPool:
+    # Each index needs physical space for both staging and retained pages.
+    # Only its staging IDs follow the anchor's allocation lifetime.
+    hybrid = isinstance(root_host_pool, HybridHostPool)
+    host = _build_physical_sidecar_host_pool(
+        config=config,
+        root=root,
+        root_host_pool=root_host_pool.backing_pool if hybrid else root_host_pool,
+    )
+    if not hybrid:
+        return host
+    sidecar = HybridHostPool(host, root_host_pool.size)
+    sidecar.follow(root_host_pool)
+    return sidecar
+
+
+def _build_physical_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
 ) -> DSAIndexerPoolHost | QSAIndexerPoolHost | SdsaIndexerPoolHost:
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
@@ -2265,6 +2316,11 @@ def build_full_draft_pools(
     else:
         # Note(kpham-sgl): DCP x DSpark draft KV is replicated and spans the
         # virtual loc space, so match the target host's logical_size.
+        target_host = (
+            host_pool_group.anchor_entry.host_pool
+            if get_memory().hicache_host_memory_mode == "hybrid"
+            else None
+        )
         draft_host_pool = _build_mha_mla_host_pool(
             pool=pool,
             buffer_info=buffer_info,
@@ -2273,8 +2329,15 @@ def build_full_draft_pools(
             layout=get_memory().hicache_mem_layout,
             allocator_type=_get_allocator_type(),
             pool_label="draft",
-            host_token_capacity=host_pool_group.logical_size,
+            host_token_capacity=(
+                target_host.backing_pool.logical_size
+                if isinstance(target_host, HybridHostPool)
+                else host_pool_group.logical_size
+            ),
         )
+        if isinstance(target_host, HybridHostPool):
+            draft_host_pool = HybridHostPool(draft_host_pool, target_host.size)
+            draft_host_pool.follow(target_host)
 
     specs = [
         SidecarPoolSpec(

@@ -713,6 +713,13 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        if self.host_memory_mode == "hybrid" and storage_backend not in (
+            "mooncake",
+            "file",
+        ):
+            raise ValueError(
+                "Hybrid host caching currently supports mooncake and file storage"
+            )
         initialize = partial(
             self._attach_storage_backend,
             storage_backend,
@@ -751,10 +758,10 @@ class HiCacheController:
                 f"backends; got {storage_backend!r}."
             )
         if get_parallel().attn_dcp_size > 1:
-            if self.host_memory_mode == "buffer_only":
+            if self.host_memory_mode in ("buffer_only", "hybrid"):
                 # Buffer-mode write staging still budgets physical host rows.
                 raise NotImplementedError(
-                    "HiCache L3 with DCP does not support buffer_only host memory."
+                    "HiCache L3 with DCP does not support buffer_only or hybrid host memory."
                 )
             from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
@@ -833,6 +840,15 @@ class HiCacheController:
             self.storage_backend = StorageBackendFactory.create_backend(
                 storage_backend, self.storage_config, self.storage_host_pool
             )
+            if self.host_memory_mode == "hybrid":
+                from sglang.srt.mem_cache.storage.host_cache import HostCacheStorage
+
+                memory = get_memory()
+                self.storage_backend = HostCacheStorage(
+                    self.storage_backend,
+                    cache_to_buffer_ratio=memory.hicache_cache_ratio
+                    / memory.hicache_ratio,
+                )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
             if finish_registration is not None:
                 finish_registration(self.storage_backend)
@@ -842,7 +858,7 @@ class HiCacheController:
             self.enable_storage = True
             # todo: threshold policy for prefetching
             self.prefetch_threshold = max(prefetch_threshold, self.page_size)
-            if self.host_memory_mode == "buffer_only":
+            if self.host_memory_mode in ("buffer_only", "hybrid"):
                 # The whole pool is transient staging; loads may fill it up
                 # to this fraction, and the tree's write flush gate yields
                 # to live fetch demand (the write fraction is a floor).
@@ -875,7 +891,8 @@ class HiCacheController:
                     self._kv_sharded_page_set, zero_copy=kv_sharded_mooncake
                 )
             elif (
-                self.storage_backend_type
+                self.host_memory_mode == "hybrid"
+                or self.storage_backend_type
                 in [
                     "hf3fs",
                     "mooncake",
@@ -1181,6 +1198,9 @@ class HiCacheController:
         # Reuse detach's queue wakeups and bounded joins, and fail if any
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
+
+        if self.enable_storage and self.host_memory_mode == "hybrid":
+            self.storage_backend.clear_local()
 
         self.write_queue.clear()
         self.load_queue.clear()
@@ -1669,7 +1689,7 @@ class HiCacheController:
         """
         Rate limit the prefetching operations to avoid overwhelming the storage backend.
         """
-        if self.host_memory_mode == "buffer_only":
+        if self.host_memory_mode in ("buffer_only", "hybrid"):
             # Gate on real pool usage: buffer mode allocates hit-sized, so
             # prefetch_tokens_occupied's requested spans overstate it. Pool
             # state mutates only at scheduler-thread lockstep points, so this
