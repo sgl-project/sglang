@@ -371,14 +371,9 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-# gfx1250 keeps its own AITER pin here, separate from the gfx942/gfx950
-# shared pin. Validated by a manual gfx1250 AITER Scout A/B (no automated gfx1250
-# Scout) against the previous pin 58b435276: gpt-oss-120B TP1, Kimi-K2 TP8,
-# Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin closes the remaining
-# sglang#47562 requests: ROCm/aiter#6337 (unified attention restructure) and
-# ROCm/aiter#9200 (FlyDSL gfx1250 SwiGLU epilogue fused into the BF16/FP16 TDM
-# GEMM, which Flux.2 exercises).
-ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
+# Keep the gfx1250 ROCm 10.0 and 10.1 builds on the same AITER revision.
+# This pin is independent of the gfx942 and gfx950 images.
+ENV AITER_COMMIT_DEFAULT="aab15b68a46f01c4996a33e9b0aad7ff30d40fc4"
 # The upstream Triton the gfx1250 bring-up was validated against, carried over
 # from the ROCm 7.14 flavor this image replaced. Built from source below.
 ENV TRITON_COMMIT_DEFAULT="76940ad348795521b3dc9f6c79acd7309ff924e3"
@@ -396,7 +391,7 @@ ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
+ENV AITER_COMMIT_DEFAULT="aab15b68a46f01c4996a33e9b0aad7ff30d40fc4"
 ENV BUILD_RCCL="1"
 # rocm-systems develop. The fix for the hang in the first all-reduce on gfx1250
 # (ROCm/rocm-systems#14254) has landed on the mainline, so pin develop instead
