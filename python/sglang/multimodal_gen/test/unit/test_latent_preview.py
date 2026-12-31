@@ -216,6 +216,7 @@ def test_preview_content_variant():
     assert _preview_output_index("preview_2") == 2
     assert _preview_output_index("1") is None
     assert _preview_output_index(None) is None
+    assert _preview_output_index("preview_²") is None
 
 
 def test_sampling_params_preview_interval():
