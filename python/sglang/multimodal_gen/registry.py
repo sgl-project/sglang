@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    FLUX2_NVFP4_BASE_MODELS,
     FluxPipelineConfig,
     effective_transformer_is_flux1_schnell,
 )
@@ -251,10 +252,12 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     **{pattern: "Flux3ImagePipeline" for pattern in FLUX3_IMAGE_NAME_PATTERNS},
     "hunyuan3d": "Hunyuan3D2Pipeline",
     "hunyuanimage-3": "HunyuanImage3Pipeline",
-    "flux.2-dev-nvfp4": "Flux2NvfpPipeline",
+    **{pattern: "Flux2NvfpPipeline" for pattern in FLUX2_NVFP4_BASE_MODELS},
     "fal/ideogram-v4-fast": "Ideogram4FastPipeline",
     "fal/ideogram-v4-instant": "Ideogram4InstantPipeline",
     "comfy-org/ideogram-4": "Ideogram4Nvfp4Pipeline",
+    "hidream-ai/hidream-o1-image-dev-2604": "HiDreamO1ImagePipeline",
+    "hidream-ai/hidream-o1-image-dev": "HiDreamO1ImagePipeline",
     "hidream-ai/hidream-o1-image": "HiDreamO1ImagePipeline",
 }
 

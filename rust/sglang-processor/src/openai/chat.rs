@@ -1211,7 +1211,7 @@ impl ChatResponder {
             return Ok(Vec::new());
         }
         let mut events = match data {
-            Ok(content) => {
+            Ok(mut content) => {
                 if self.kimi_messages_stream
                     && !self.stream.started
                     && let Some(reply) = client_abort_reply(
@@ -1224,6 +1224,9 @@ impl ChatResponder {
                     return Err(reply);
                 }
                 self.stream.started = true;
+                if let Some(meta) = &mut content.meta_info {
+                    self.report_prompt_tokens(meta);
+                }
                 self.stream_frame(&content)
             }
             Err(error) => self.stream.error(error)?,
@@ -1241,15 +1244,15 @@ impl ChatResponder {
 
     fn stream_frame(&mut self, content: &GenerateResponse) -> Vec<String> {
         let index = u64::from(content.index.unwrap_or(0));
-        let mut meta = content.meta_info.clone().unwrap_or_default();
-        self.report_prompt_tokens(&mut meta);
-        self.stream.record(index, &meta);
+        let default_meta = GenerateMetaInfo::default();
+        let meta = content.meta_info.as_ref().unwrap_or(&default_meta);
+        self.stream.record(index, meta);
         let (finish_type, matched_stop) = finish_fields(meta.finish_reason.as_ref());
 
         let mut logprobs = None;
         if self.logprobs {
             let prev = self.stream.logprob_counts.get(&index).copied().unwrap_or(0);
-            let total = logprobs_length(&meta, prev, self.settings.incremental_streaming_output);
+            let total = logprobs_length(meta, prev, self.settings.incremental_streaming_output);
             if prev < total {
                 let incremental = self.settings.incremental_streaming_output;
                 let output = meta
@@ -1293,7 +1296,7 @@ impl ChatResponder {
         if let OutputParsing::DeepSeek(deepseek) = &mut self.parsing {
             let incremental = self.settings.incremental_streaming_output;
             let (delta, called) =
-                deepseek.stream(index, content, &meta, finish_type.as_deref(), incremental);
+                deepseek.stream(index, content, meta, finish_type.as_deref(), incremental);
             if called {
                 self.has_tool_calls.insert(index);
             }

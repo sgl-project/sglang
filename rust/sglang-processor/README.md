@@ -499,7 +499,11 @@ Pass-through for parsing:
 - Other reasoning parsers go through
   `ReasoningParserType::get_reasoning_parser_from_name` and
   `parse_reasoning_streaming_incremental`.
-- Other tool parsers go through `apply_tool_calling_jail`. Decoded output is
+- Other tool parsers stream through synchronous `dynamo-parsers-v2` scanners
+  (`glm47`, `qwen25`/`hermes`, `deepseekv4`, `kimi_k2`, `minimax-m2`,
+  `minimax-m3`, `gemma4`, and the guided JSON tool arrays that `required`/named
+  choices constrain); the legacy formats (`llama3`, `pythonic`, `mistral`,
+  `harmony`) still go through v1's `apply_tool_calling_jail`. Decoded output is
   wrapped as OpenAI stream chunks only to feed the parser, then unwrapped into
   `ChatEvent`.
 
