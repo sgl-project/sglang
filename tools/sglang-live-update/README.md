@@ -68,6 +68,15 @@ the graph. Check output correctness and restoration separately.
    for unobserved symbols. The [reply](src/transactions.py) carries
    the required action, independent resource flags and diagnostics.
 
+## Model Forward eligibility
+
+The initial [planner](src/plan.py) admits an edit only with a complete rank-zero
+record, a certified graph rebuild and direct `FWD` or `GRAPHS` evidence for
+every changed definition. A stage default can explain an unobserved symbol
+but cannot authorize a swap. Inspect `plan.live_eligible` before applying.
+Reject the entire batch on stale evidence, startup dependencies, changed
+imports or signatures, or a kernel without a matching owner.
+
 ## Scope and checks
 
 Use `diff_source(old, new)` to classify changes without executing a candidate.
