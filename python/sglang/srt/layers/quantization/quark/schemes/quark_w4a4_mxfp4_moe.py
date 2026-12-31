@@ -232,6 +232,60 @@ _GFX942_W4A16_OPT_FLAGS = {
             16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
         },
     },
+    # GLM-5.4 MXFP4 (256 routed experts, hidden 6144, top-8, plain SiLU) at TP4 (512) and
+    # TP8 (256). Down-projection buckets without a tile within tolerance keep the defaults.
+    (256, 6144, 512): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256),
+            512: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            1024: dict(block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_m=128, num_warps=4),
+            16384: dict(block_m=128, block_k=64, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, block_k=128, num_warps=4),
+            8: dict(block_m=16, block_n=64, block_k=128, num_warps=4),
+            32: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            512: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4),
+            8192: {},
+            16384: {},
+        },
+    },
+    (256, 6144, 256): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            1024: dict(block_n=128, block_k=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64),
+            8192: dict(block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_k=64),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, num_warps=4),
+            8: dict(block_m=16, block_n=64, num_warps=4),
+            32: dict(block_m=16, block_n=256),
+            128: dict(block_m=16, block_n=256),
+            512: dict(block_m=16, block_n=256),
+            1024: {},
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+        },
+    },
 }
 # (largest num_tokens in the bucket, bucket key); larger calls use the 16384 entry.
 _GFX942_W4A16_TOKEN_BUCKETS = (
@@ -305,6 +359,17 @@ def _clamped_swiglu_oai(
     gate = gate_up[..., :intermediate_size].clamp(max=limit)
     up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def _clamped_silu_and_mul(
+    gate_up: torch.Tensor, intermediate_size: int, limit: float
+) -> torch.Tensor:
+    """silu(gate) * up over split gate/up halves, both clamped before the SiLU:
+    the swiglu_limit activation of GLM-5.3-Flash."""
+    gate_up = gate_up.view(-1, 2 * intermediate_size)
+    gate = gate_up[..., :intermediate_size].clamp(max=limit)
+    up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
+    return torch.nn.functional.silu(gate) * up
 
 
 def _swizzle_mxfp4(quant_tensor, scale, num_warps):
@@ -1491,17 +1556,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 "Disable --moe-a2a-backend for this path."
             )
         # Resolve the activation once, here, so the eager forward does no per-call
-        # work. The clamped SwiGLU-OAI (up + 1) bias is correct only for the
-        # OpenAI variant, which sets gemm1_alpha; a clamp configured without an
-        # alpha is a different mode and is not supported (it would wrongly apply
-        # the +1 bias, e.g. gate=1, up=0 -> ~0.846 instead of 0).
-        clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
+        # work. With gemm1_alpha a clamp is SwiGLU-OAI. Without it, swiglu_limit
+        # clamps the gate before the SiLU (GLM-5.3-Flash), while gemm1_clamp_limit
+        # alone clamps after it (Ling-3), which this path does not implement.
         alpha = cfg.gemm1_alpha
-        if clamp_limit and alpha is None:
+        if alpha is None and cfg.gemm1_clamp_limit and not cfg.swiglu_limit:
             raise NotImplementedError(
-                "W4A16 clamped MoE supports only the SwiGLU-OAI variant "
-                "(gemm1_alpha set); got a clamp with no alpha."
+                "W4A16 clamped MoE supports gemm1_clamp_limit only with gemm1_alpha "
+                "(SwiGLU-OAI); without it, only swiglu_limit is supported."
             )
+        if alpha is None:
+            clamp_limit = float(cfg.swiglu_limit or 0.0)
+        else:
+            clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
@@ -1550,11 +1617,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
     def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
         cfg = self.moe_runner_config
-        # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
-        # its sums follow the batch's routing, so deterministic inference skips it.
+        # The kernel has only the clamped SwiGLU-OAI and takes top_k routed columns
+        # alone; its sums follow the batch's routing, so deterministic inference
+        # skips it.
         if (
             _arch != "gfx942"
             or not self._w4a16_clamp_limit
+            or self._w4a16_alpha is None
             or cfg.num_fused_shared_experts
             or batch_invariant_or_deterministic()
         ):
@@ -1701,7 +1770,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             gather_indx=gather,
             precision_config=self.w13_precision_config,
         )
-        if self._w4a16_clamp_limit:
+        if self._w4a16_clamp_limit and self._w4a16_alpha is None:
+            act = _clamped_silu_and_mul(
+                gate_up, self.intermediate_size, self._w4a16_clamp_limit
+            ).to(x.dtype)
+        elif self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
                 self.intermediate_size,

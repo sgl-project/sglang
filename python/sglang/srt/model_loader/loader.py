@@ -65,6 +65,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     is_pure_pd_decode,
@@ -407,7 +408,15 @@ def _initialize_model(
     if load_config.draft_model_idx is not None:
         kwargs["draft_model_idx"] = load_config.draft_model_idx
 
-    model = model_class(**kwargs)
+    if get_platform().is_sail and model_config.quantization == "compressed-tensors":
+        from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
+            building_model,
+        )
+
+        with building_model(model_config):
+            model = model_class(**kwargs)
+    else:
+        model = model_class(**kwargs)
     check_stage_producers(model)
     # Mark the model, not its layers: another model, such as a draft, may
     # register some of those layers as its own. Ask the configs the layers were
@@ -1409,11 +1418,18 @@ class DefaultModelLoader(BaseModelLoader):
             and quant_config.get_name() == "modelopt_fp4"
             and not quant_config.is_checkpoint_nvfp4_serialized
         )
-        is_mxfp8 = quant_config is not None and quant_config.get_name() == "mxfp8"
-        if is_mxfp8:
+        quant_name = quant_config.get_name() if quant_config is not None else None
+        if quant_name in ("mxfp8", "modelopt_mixed"):
             weights = (
                 (
-                    f"{name}_inv" if name.endswith(".weight_scale") else name,
+                    (
+                        f"{name}_inv"
+                        if name.endswith(".weight_scale")
+                        and (
+                            quant_name == "mxfp8" or loaded_weight.dtype == torch.uint8
+                        )
+                        else name
+                    ),
                     loaded_weight,
                 )
                 for name, loaded_weight in weights
@@ -1854,6 +1870,16 @@ class DummyModelLoader(BaseModelLoader):
     def download_model(self, model_config: ModelConfig) -> None:
         pass  # Nothing to download
 
+    @staticmethod
+    def _process_dummy_weights(module, quant_method):
+        from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        if isinstance(quant_method, (Mxfp4MoEMethod, KTEPWrapperMethod)):
+            quant_method.process_weights_after_loading(module, dummy_weights=True)
+        else:
+            quant_method.process_weights_after_loading(module)
+
     def load_model(
         self,
         *,
@@ -1885,7 +1911,7 @@ class DummyModelLoader(BaseModelLoader):
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
                 if quant_method is not None:
-                    quant_method.process_weights_after_loading(module)
+                    self._process_dummy_weights(module, quant_method)
 
         return model.eval()
 
@@ -2302,6 +2328,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["modelopt_fp8_moe_layout_version"] = 1
         a2a_backend = get_moe_a2a_backend()
         runner_backend = get_moe_runner_backend()
+        if get_platform().is_sail and a2a_backend.is_megamoe():
+            from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+                presharded_layout,
+            )
+
+            shard_config["sail_megamoe"] = presharded_layout(model_config)
         if runner_backend.is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
         ):
@@ -4109,6 +4141,7 @@ def load_model_with_cpu_quantization(
 ) -> nn.Module:
     target_device = torch.device(device_config.device)
     quant_config = self.model_quant_config(model_config)
+    is_dummy = isinstance(self, DummyModelLoader)
     with set_default_torch_dtype(model_config.dtype):
         model = _initialize_model(
             model_config,
@@ -4116,7 +4149,7 @@ def load_model_with_cpu_quantization(
             quant_config,
         )
 
-        if not isinstance(self, DummyModelLoader):
+        if not is_dummy:
             _load_validated_weights(model, self._get_all_weights(model_config, model))
 
         for _, module in model.named_modules():
@@ -4128,7 +4161,10 @@ def load_model_with_cpu_quantization(
                 # case where cpu offloading is used, where we will move the
                 # parameters onto device for processing and back off after.
                 with device_loading_context(module, target_device):
-                    quant_method.process_weights_after_loading(module)
+                    if is_dummy:
+                        self._process_dummy_weights(module, quant_method)
+                    else:
+                        quant_method.process_weights_after_loading(module)
 
         model.to(target_device)
 
