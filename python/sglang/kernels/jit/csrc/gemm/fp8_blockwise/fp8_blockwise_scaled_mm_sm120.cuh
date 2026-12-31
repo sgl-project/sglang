@@ -22,6 +22,7 @@ limitations under the License.
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -51,14 +52,7 @@ using namespace cute;
 
 #if defined(CUTLASS_ARCH_MMA_SM120_SUPPORTED) || defined(CUTLASS_ARCH_MMA_SM121_SUPPORTED)
 
-template <
-    typename OutType,
-    typename MmaTileShape,
-    typename PerSmTileShape,
-    typename EpilogueTileShape,
-    typename ScalesPerTile,
-    int TileSizeM_ = 128,
-    class ClusterShape = Shape<_1, _1, _1>>
+template <typename OutType, typename MmaTileShape, typename ScalesPerTile, class ClusterShape = Shape<_1, _1, _1>>
 void launch_sm120_fp8_blockwise_scaled_mm(
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView a,
@@ -113,11 +107,10 @@ void launch_sm120_fp8_blockwise_scaled_mm(
   using LayoutSFA = decltype(ScaleConfig::deduce_layoutSFA());  // Layout type for SFA matrix operand
   using LayoutSFB = decltype(ScaleConfig::deduce_layoutSFB());  // Layout type for SFB matrix operand
 
-  constexpr bool kCanUsePingpong = (64 % ScaleGranularityM == 0);
-
   int m = a.size(0);
   int k = a.size(1);
   int n = b.size(1);
+  const auto num_sm = host::runtime::get_sm_count(a.device().device_id);
 
   auto a_ptr = static_cast<ElementA*>(a.data_ptr());
   auto b_ptr = static_cast<ElementB*>(b.data_ptr());
@@ -148,11 +141,16 @@ void launch_sm120_fp8_blockwise_scaled_mm(
     typename GemmKernel::EpilogueArguments epilogue_args{{}, c_ptr, stride_c, c_ptr, stride_c};
     epilogue_args.thread.alpha = 1.0f;
 
+    cutlass::KernelHardwareInfo hw_info{};
+    hw_info.device_id = a.device().device_id;
+    hw_info.sm_count = static_cast<int>(num_sm);
+
     typename Gemm::Arguments args = {
         cutlass::gemm::GemmUniversalMode::kGemm,
         {m, n, k, 1},
         mainloop_args,
         epilogue_args,
+        hw_info,
     };
 
     auto can_implement = gemm_op.can_implement(args);
@@ -175,7 +173,7 @@ void launch_sm120_fp8_blockwise_scaled_mm(
   using CooperativeCollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       ArchTag,
       OperatorClass,
-      PerSmTileShape,
+      MmaTileShape,
       ClusterShape,
       cutlass::epilogue::collective::EpilogueTileAuto,
       ElementAccumulator,
@@ -214,70 +212,13 @@ void launch_sm120_fp8_blockwise_scaled_mm(
   using CooperativeGemmKernelVoid = cutlass::gemm::kernel::
       GemmUniversal<Shape<int, int, int, int>, CooperativeCollectiveMainloop, CooperativeCollectiveEpilogue, void>;
 
-  auto run_cooperative = [&]() -> cutlass::Status {
-    static const uint32_t kNumSM = host::runtime::get_sm_count(a.device().device_id);
-    constexpr int kTileM = size<0>(MmaTileShape{});
-    constexpr int kTileN = size<1>(MmaTileShape{});
-    uint64_t tiles = static_cast<uint64_t>((m + kTileM - 1) / kTileM) * ((n + kTileN - 1) / kTileN);
-    uint32_t last_wave = static_cast<uint32_t>(tiles % kNumSM);
-    if (last_wave == 0) last_wave = kNumSM;
-    float waste = 1.0f - static_cast<float>(last_wave) / static_cast<float>(kNumSM);
-    return (waste > 0.5f) ? run_gemm(CooperativeGemmKernelStreamK{}) : run_gemm(CooperativeGemmKernelVoid{});
-  };
-
-  cutlass::Status status = cutlass::Status::kSuccess;
-  if constexpr (kCanUsePingpong) {
-    using PingpongMmaTileShape_MNK = Shape<_64, _128, _128>;
-    using PingpongCollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
-        ArchTag,
-        OperatorClass,
-        PerSmTileShape,
-        ClusterShape,
-        cutlass::epilogue::collective::EpilogueTileAuto,
-        ElementAccumulator,
-        ElementAccumulator,
-        ElementC,
-        LayoutCTag,
-        AlignmentC,
-        ElementD,
-        LayoutDTag,
-        AlignmentD,
-        cutlass::epilogue::collective::EpilogueScheduleAuto>::CollectiveOp;
-
-    using PingpongStageCount = cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
-        sizeof(typename PingpongCollectiveEpilogue::SharedStorage))>;
-
-    using PingpongCollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
-        ArchTag,
-        OperatorClass,
-        ElementA,
-        cute::tuple<LayoutATag, LayoutSFA>,
-        AlignmentA,
-        ElementB,
-        cute::tuple<LayoutBTag, LayoutSFB>,
-        AlignmentB,
-        ElementAccumulator,
-        PingpongMmaTileShape_MNK,
-        ClusterShape,
-        PingpongStageCount,
-        cutlass::gemm::KernelTmaWarpSpecializedBlockwisePingpongSm120>::CollectiveOp;
-
-    using PingpongGemmKernel = cutlass::gemm::kernel::
-        GemmUniversal<Shape<int, int, int, int>, PingpongCollectiveMainloop, PingpongCollectiveEpilogue, void>;
-
-    if (m <= 64) {
-      status = run_gemm(PingpongGemmKernel{});
-      if (status != cutlass::Status::kSuccess) {
-        status = run_cooperative();
-      }
-    } else {
-      status = run_cooperative();
-    }
-  } else {
-    status = run_cooperative();
-  }
-
-  CUTLASS_CHECK(status);
+  constexpr int kTileM = size<0>(MmaTileShape{});
+  constexpr int kTileN = size<1>(MmaTileShape{});
+  const auto tiles = static_cast<uint64_t>(div_ceil(m, kTileM)) * div_ceil(n, kTileN);
+  auto last_wave = static_cast<uint32_t>(tiles % num_sm);
+  if (last_wave == 0) last_wave = num_sm;
+  const auto waste = 1.0f - static_cast<float>(last_wave) / static_cast<float>(num_sm);
+  CUTLASS_CHECK((waste > 0.5f) ? run_gemm(CooperativeGemmKernelStreamK{}) : run_gemm(CooperativeGemmKernelVoid{}));
 }
 
 // Transposed GEMM D^T = Wgemm(weight, activation): puts tokens on the N axis.
@@ -286,7 +227,6 @@ void launch_sm120_fp8_blockwise_scaled_mm(
 template <
     typename OutType,
     typename MmaTileShape,
-    typename PerSmTileShape,
     typename EpilogueTileShape,
     typename ScalesPerTile,
     class ClusterShape = Shape<_1, _1, _1>>
@@ -337,6 +277,7 @@ void launch_sm120_fp8_blockwise_scaled_mm_swapab(
   int m = a.size(0);  // original tokens  -> swapped N'
   int k = a.size(1);
   int n = b.size(1);  // original weight cols -> swapped M'
+  const auto num_sm = host::runtime::get_sm_count(a.device().device_id);
 
   auto weight_ptr = static_cast<ElementA*>(b.data_ptr());
   auto act_ptr = static_cast<ElementB*>(a.data_ptr());
@@ -367,11 +308,16 @@ void launch_sm120_fp8_blockwise_scaled_mm_swapab(
     typename GemmKernel::EpilogueArguments epilogue_args{{}, c_ptr, stride_c, c_ptr, stride_c};
     epilogue_args.thread.alpha = 1.0f;
 
+    cutlass::KernelHardwareInfo hw_info{};
+    hw_info.device_id = a.device().device_id;
+    hw_info.sm_count = static_cast<int>(num_sm);
+
     typename Gemm::Arguments args = {
         cutlass::gemm::GemmUniversalMode::kGemm,
         {n, m, k, 1},
         mainloop_args,
         epilogue_args,
+        hw_info,
     };
 
     auto can_implement = gemm_op.can_implement(args);
@@ -394,7 +340,7 @@ void launch_sm120_fp8_blockwise_scaled_mm_swapab(
   using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       ArchTag,
       OperatorClass,
-      PerSmTileShape,
+      MmaTileShape,
       ClusterShape,
       EpilogueTileShape,
       ElementAccumulator,
@@ -443,7 +389,6 @@ void sm120_fp8_blockwise_dispatch_shape(
     tvm::ffi::TensorView scales_b,
     cudaStream_t stream) {
   const int m = a.size(0);
-  using EpilogueTileShape = Shape<_128, _64>;
 
   // swapAB keeps the weight on the gemm-M axis and the tokens on gemm-N, so it reads the
   // weight once per token tile and needs only (128+TileN)*128 bytes of smem per stage.
@@ -456,7 +401,6 @@ void sm120_fp8_blockwise_dispatch_shape(
     launch_sm120_fp8_blockwise_scaled_mm_swapab<
         OutType,
         Shape<_128, _32, _128>,
-        Shape<_128, _32, _128>,
         cutlass::epilogue::collective::EpilogueTileAuto,
         Shape<_1, _32, _1>>(out, a, b, scales_a, scales_b, stream);
     return;
@@ -466,19 +410,12 @@ void sm120_fp8_blockwise_dispatch_shape(
   // tokens per pass. 3 stages instead of 4 ((128+64)*128 = 24576 B per stage), which the
   // sweep shows costs nothing.
   if (m <= 256) {
-    launch_sm120_fp8_blockwise_scaled_mm_swapab<
-        OutType,
-        Shape<_128, _64, _128>,
-        Shape<_128, _64, _128>,
-        Shape<_128, _32>,
-        Shape<_1, _64, _1>>(out, a, b, scales_a, scales_b, stream);
+    launch_sm120_fp8_blockwise_scaled_mm_swapab<OutType, Shape<_128, _64, _128>, Shape<_128, _32>, Shape<_1, _64, _1>>(
+        out, a, b, scales_a, scales_b, stream);
     return;
   }
 
-  using MmaTileShape = Shape<_128, _128, _128>;
-  using PerSmTileShape = Shape<_128, _128, _128>;
-  using ScalesPerTile = Shape<_128, _1, _1>;
-  launch_sm120_fp8_blockwise_scaled_mm<OutType, MmaTileShape, PerSmTileShape, EpilogueTileShape, ScalesPerTile>(
+  launch_sm120_fp8_blockwise_scaled_mm<OutType, Shape<_128, _128, _128>, Shape<_128, _1, _1>>(
       out, a, b, scales_a, scales_b, stream);
 }
 
@@ -511,20 +448,22 @@ inline void fp8_blockwise_scaled_mm_sm120(
       .verify(out);
   // ensure_alignment would also require mat_b's unit stride to be aligned, and it skips
   // the row stride of a single-row mat_a / out; the TMA descriptors need all three.
-  CHECK_HOST(std::bit_cast<uintptr_t>(mat_b.data_ptr()) % 16 == 0) << "mat_b data pointer must be 16-byte aligned";
-  CHECK_HOST(K.unwrap() % 16 == 0) << "K must be a multiple of 16, got " << K.unwrap();
-  CHECK_HOST(N.unwrap() * static_cast<int64_t>(dtype_bytes(out.dtype())) % 16 == 0)
-      << "out rows must be a multiple of 16 bytes, got N = " << N.unwrap();
+  CHECK_HOST(std::bit_cast<uintptr_t>(mat_b.data_ptr()) % 16 == 0);
+  const auto k = K.unwrap();
+  const auto n = N.unwrap();
+  CHECK_HOST(k > 0 && k % 128 == 0) << k;
+  CHECK_HOST(n > 0 && n % 128 == 0) << n;
+  if (M.unwrap() == 0) return;
 
   // Scales are packed the way the CUTLASS scale layouts read them: scales_a M-major,
   // scales_b K-major (production passes a transposed [K/128, M] buffer and weight_scale.T).
-  const auto num_k_blocks = K.unwrap() / 128;
+  const auto num_k_blocks = k / 128;
   TensorMatcher({M, num_k_blocks})  //
       .with_strides({1, M})
       .with_dtype<fp32_t>()
       .with_device(device)
       .verify(scales_a);
-  TensorMatcher({num_k_blocks, N.unwrap() / 128})  //
+  TensorMatcher({num_k_blocks, n / 128})  //
       .with_strides({1, num_k_blocks})
       .with_dtype<fp32_t>()
       .with_device(device)

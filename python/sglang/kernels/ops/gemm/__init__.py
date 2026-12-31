@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
+_SM120_OR_SM121 = frozenset(
+    {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
+)
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
 register_op(
@@ -574,7 +577,7 @@ del _name, _backend, _module
 register_op(
     "gemm.fp8_blockwise_scaled_mm",
     KernelBackend.JIT,
-    spec.CUDA_SM12X,
+    _SM120_OR_SM121,
     module="fp8_blockwise_gemm",
 )
 # Mirrors SUPPORTED_CAPABILITIES in ops.gemm.convrot_int8 (pinned by a test).

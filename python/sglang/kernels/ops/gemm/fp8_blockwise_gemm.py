@@ -4,10 +4,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.device import is_sm120_supported
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -29,11 +29,10 @@ def _fp8_blockwise_cuda_flags() -> list[str]:
 
 @cache_once
 def _jit_fp8_blockwise_module() -> Module:
-    """Compile and cache the SM120 fp8 blockwise GEMM module (handles fp16 + bf16)."""
-    if not is_sm120_supported():
-        raise RuntimeError(
-            "fp8_blockwise_scaled_mm JIT kernel requires SM120 (Blackwell)."
-        )
+    """Compile and cache the SM120/SM121 fp8 blockwise GEMM module (fp16 + bf16)."""
+    arch = current_arch()
+    if not (arch.is_sm(12, 0) or arch.is_sm(12, 1)):
+        raise RuntimeError("fp8_blockwise_scaled_mm requires CUDA SM120 or SM121")
     return load_jit(
         "fp8_blockwise_scaled_mm",
         cuda_files=["gemm/fp8_blockwise/fp8_blockwise_scaled_mm_entry.cuh"],
@@ -68,12 +67,7 @@ def fp8_blockwise_scaled_mm(
     scales_b: torch.Tensor,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """FP8 e4m3 block-wise scaled matmul on SM120."""
-    assert out_dtype in (
-        torch.float16,
-        torch.bfloat16,
-    ), f"out_dtype must be Half or BFloat16, got {out_dtype}"
-
+    """FP8 e4m3 block-wise scaled matmul on SM120/SM121."""
     out = torch.empty(
         (mat_a.shape[0], mat_b.shape[1]),
         dtype=out_dtype,
