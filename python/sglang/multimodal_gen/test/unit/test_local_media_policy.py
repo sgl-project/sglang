@@ -21,11 +21,18 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
 from sglang.multimodal_gen.configs.sample.cosmos3_multiview import (
     Cosmos3MultiviewSamplingParams,
     validate_multiview_request,
 )
 from sglang.multimodal_gen.configs.sample.joy_echo import JoyEchoSamplingParams
+from sglang.multimodal_gen.configs.sample.longlive2 import LongLive2SamplingParams
+from sglang.multimodal_gen.configs.sample.ltx_2 import (
+    LTX2SamplingParams,
+    LTX23HQSamplingParams,
+    LTX23SamplingParams,
+)
 from sglang.multimodal_gen.configs.sample.magi2 import Magi2SamplingParams
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
@@ -745,25 +752,17 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
             return JoyEchoSamplingParams(
                 prompt=kwargs.get("prompt", "test"),
                 enable_memory_bank=kwargs.get("enable_memory_bank", True),
-                reset_memory_bank=kwargs.get("reset_memory_bank", True),
             )
 
         with self._video_client(
             sampling_params_cls=JoyEchoSamplingParams, build_params=build_joy_echo
         ) as (client, handoff):
             for request_kwargs in (
-                {
-                    "json": {
-                        "prompt": "test",
-                        "enable_memory_bank": False,
-                        "reset_memory_bank": False,
-                    }
-                },
+                {"json": {"prompt": "test", "enable_memory_bank": False}},
                 {
                     "files": {
                         "prompt": (None, "test"),
                         "enable_memory_bank": (None, "false"),
-                        "reset_memory_bank": (None, "false"),
                     }
                 },
             ):
@@ -771,14 +770,14 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status_code, 200, resp.text)
                 sp = handoff.call_args.args[1].sampling_params
                 self.assertIs(sp.enable_memory_bank, False)
-                self.assertIs(sp.reset_memory_bank, False)
                 await handoff.call_args.kwargs["resources"].aclose()
 
-            typo = client.post(
-                "/v1/videos", json={"prompt": "test", "enable_memory_banks": False}
-            )
-            self.assertEqual(typo.status_code, 400, typo.text)
-            self.assertIn("enable_memory_banks", typo.text)
+            for forbidden in (
+                {"prompt": "test", "reset_memory_bank": False},
+                {"prompt": "test", "enable_memory_banks": False},
+            ):
+                rejected = client.post("/v1/videos", json=forbidden)
+                self.assertEqual(rejected.status_code, 400, rejected.text)
 
             bad_type = client.post(
                 "/v1/videos", json={"prompt": "test", "enable_memory_bank": "nope"}
@@ -788,6 +787,7 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
         def build_magi2(**kwargs):
             return Magi2SamplingParams(
                 prompt=kwargs.get("prompt", "test"),
+                generate_audio=kwargs.get("generate_audio", True),
                 refiner_num_inference_steps=kwargs.get(
                     "refiner_num_inference_steps", 5
                 ),
@@ -798,13 +798,22 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
         ) as (client, handoff):
             resp = client.post(
                 "/v1/videos",
-                json={"prompt": "test", "refiner_num_inference_steps": 1},
+                json={
+                    "prompt": "test",
+                    "generate_audio": False,
+                    "refiner_num_inference_steps": 1,
+                },
             )
             self.assertEqual(resp.status_code, 200, resp.text)
-            self.assertEqual(
-                handoff.call_args.args[1].sampling_params.refiner_num_inference_steps, 1
-            )
+            batch = handoff.call_args.args[1]
+            self.assertEqual(batch.sampling_params.refiner_num_inference_steps, 1)
+            self.assertIs(batch.generate_audio, False)
             await handoff.call_args.kwargs["resources"].aclose()
+
+            bad_audio = client.post(
+                "/v1/videos", json={"prompt": "test", "generate_audio": "nope"}
+            )
+            self.assertEqual(bad_audio.status_code, 400, bad_audio.text)
 
             wrong_model = client.post(
                 "/v1/videos", json={"prompt": "test", "enable_memory_bank": False}
@@ -839,3 +848,111 @@ class TestLocalMediaPolicy(unittest.IsolatedAsyncioTestCase):
         for path in ("/start_profile", "/stop_profile"):
             self.assertIn("get", schema["paths"][path])
             self.assertIn("post", schema["paths"][path])
+
+    async def test_ltx2_admission_and_multipart_typed_list_parsing(self):
+        """LTX-2 must reject unsupported audio/skip-step values, and multipart name[] fields must honor declared element types."""
+        with self.assertRaises(ValueError):
+            LTX2SamplingParams(generate_audio=False)
+        for bad_strength in (float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                LTX23HQSamplingParams(distilled_lora_strength_stage_1=bad_strength)
+            with self.assertRaises(ValueError):
+                LTX23HQSamplingParams(distilled_lora_strength_stage_2=bad_strength)
+
+        def build_ltx23(**kwargs):
+            return LTX23SamplingParams(
+                prompt=kwargs.get("prompt", "test"),
+                video_skip_step=kwargs.get("video_skip_step", 0),
+                audio_skip_step=kwargs.get("audio_skip_step", 0),
+                video_stg_blocks=kwargs.get("video_stg_blocks", [28]),
+                audio_stg_blocks=kwargs.get("audio_stg_blocks", [28]),
+            )
+
+        with self._video_client(
+            sampling_params_cls=LTX23SamplingParams, build_params=build_ltx23
+        ) as (client, handoff):
+            resp = client.post(
+                "/v1/videos",
+                files=[
+                    ("prompt", (None, "test")),
+                    ("video_stg_blocks[]", (None, "28")),
+                    ("video_stg_blocks[]", (None, "30")),
+                    ("video_skip_step", (None, "2")),
+                ],
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            sp = handoff.call_args.args[1].sampling_params
+            self.assertEqual(sp.video_stg_blocks, [28, 30])
+            self.assertEqual(sp.video_skip_step, 2)
+            await handoff.call_args.kwargs["resources"].aclose()
+
+            for payload in (
+                {"prompt": "test", "generate_audio": False},
+                {"prompt": "test", "video_skip_step": -1},
+                {"prompt": "test", "audio_skip_step": -1},
+                {"prompt": "test", "video_skip_step": 1.5},
+                {"prompt": "test", "audio_skip_step": True},
+                {"prompt": "test", "video_stg_blocks": [-1]},
+            ):
+                bad = client.post("/v1/videos", json=payload)
+                self.assertEqual(bad.status_code, 400, bad.text)
+
+            for bad_item in ("abc", "true", "28.5"):
+                bad_mp = client.post(
+                    "/v1/videos",
+                    files=[
+                        ("prompt", (None, "test")),
+                        ("video_stg_blocks[]", (None, bad_item)),
+                    ],
+                )
+                self.assertEqual(bad_mp.status_code, 400, bad_mp.text)
+
+        def build_longlive2(**kwargs):
+            return LongLive2SamplingParams(
+                prompt=kwargs.get("prompt", "test"),
+                shot_prompts=kwargs.get("shot_prompts"),
+                shot_durations=kwargs.get("shot_durations"),
+            )
+
+        with self._video_client(
+            sampling_params_cls=LongLive2SamplingParams, build_params=build_longlive2
+        ) as (client, handoff):
+            resp = client.post(
+                "/v1/videos",
+                files=[
+                    ("prompt", (None, "test")),
+                    ("shot_prompts[]", (None, "1984")),
+                    ("shot_prompts[]", (None, '{"scene": "rain"}')),
+                    ("shot_durations[]", (None, "2")),
+                    ("shot_durations[]", (None, "3")),
+                ],
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            sp = handoff.call_args.args[1].sampling_params
+            self.assertEqual(sp.shot_prompts, ["1984", '{"scene": "rain"}'])
+            self.assertEqual(sp.shot_durations, [2, 3])
+            await handoff.call_args.kwargs["resources"].aclose()
+
+        def build_cosmos3(**kwargs):
+            return Cosmos3SamplingParams(
+                prompt=kwargs.get("prompt", "test"),
+                guidance_interval=kwargs.get("guidance_interval"),
+            )
+
+        with self._video_client(
+            sampling_params_cls=Cosmos3SamplingParams, build_params=build_cosmos3
+        ) as (client, handoff):
+            resp = client.post(
+                "/v1/videos",
+                files=[
+                    ("prompt", (None, "test")),
+                    ("guidance_interval[]", (None, "400")),
+                    ("guidance_interval[]", (None, "1000")),
+                ],
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(
+                handoff.call_args.args[1].sampling_params.guidance_interval,
+                [400.0, 1000.0],
+            )
+            await handoff.call_args.kwargs["resources"].aclose()

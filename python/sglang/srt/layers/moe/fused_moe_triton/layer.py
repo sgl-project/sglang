@@ -62,6 +62,7 @@ from sglang.srt.layers.moe.utils import (
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
     uses_per_rank_fused_shared_slots,
+    uses_striped_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -324,7 +325,9 @@ def create_moe_dispatcher(
             use_fp8_dispatch=output_dtype is DispatcherOutputDtype.FP8,
             activation_scale_block_size=(
                 32
-                if isinstance(quant_method, Fp8MoEMethod) and quant_method.use_mxfp8
+                if isinstance(quant_method, Fp8MoEMethod)
+                and quant_method.use_mxfp8
+                and not quant_method.convert_mxfp8_to_block
                 else 128
             ),
         )
@@ -527,7 +530,14 @@ class FusedMoE(torch.nn.Module):
         # per-rank physical shared slots, while other backends keep fused
         # shared experts as global shared slots. When fusion is disabled,
         # num_fused_shared_experts is 0 and no shared slots are added here.
-        if has_per_rank_fused_shared_slots(num_fused_shared_experts):
+        # Striped slots (GLM-5.x on aiter under EP) are per-rank shared ids as well.
+        self._striped_shared_slots = uses_striped_fused_shared_slots(
+            num_fused_shared_experts
+        )
+        if (
+            has_per_rank_fused_shared_slots(num_fused_shared_experts)
+            or self._striped_shared_slots
+        ):
             num_shared_slots = num_fused_shared_experts * self.moe_ep_size
         else:
             num_shared_slots = num_fused_shared_experts
@@ -596,6 +606,7 @@ class FusedMoE(torch.nn.Module):
             layer_id=layer_id,
             top_k=top_k,
             num_fused_shared_experts=num_fused_shared_experts,
+            striped_shared_slots=self._striped_shared_slots,
             params_dtype=params_dtype,
             activation=activation,
             apply_router_weight_on_input=apply_router_weight_on_input,
@@ -1580,11 +1591,12 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,
             )
-        elif isinstance(method, Fp8MoEMethod) and (self.use_flashinfer_trtllm_moe):
+        if isinstance(method, Fp8MoEMethod) and self.use_flashinfer_trtllm_moe:
             # Drop the GPU mxfp8 shuffle-index cache on every reload for mxfp8 trtllm, trtllm_routed
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 clear_mxfp8_shuffle_index_cache,
@@ -1926,6 +1938,7 @@ class FusedMoE(torch.nn.Module):
                 param=param,
                 weight_name=weight_name,
             )
+        if isinstance(method, FusedMoEMethodBase):
             method.maybe_restore_flashinfer_bi_w13_for_load(
                 layer=self,
                 param=param,

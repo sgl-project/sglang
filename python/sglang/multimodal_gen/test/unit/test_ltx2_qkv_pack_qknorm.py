@@ -29,11 +29,17 @@ requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires NVIDIA CUDA",
 )
-requires_sm100_plus = pytest.mark.skipif(
+requires_sm90_plus = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or torch.cuda.get_device_capability()[0] < 10,
-    reason="requires SM100+ CUDA GPU",
+    or torch.cuda.get_device_capability()[0] < 9,
+    reason="requires SM90+ CUDA GPU",
+)
+requires_sm90 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() != (9, 0),
+    reason="requires Hopper SM90 CUDA GPU",
 )
 
 
@@ -50,7 +56,7 @@ def _fp64_qknorm_split_rope(x, cos, sin, w, eps, num_heads, head_dim):
     return torch.cat([y0, y1], dim=-1).transpose(1, 2).reshape_as(x64)
 
 
-@requires_sm100_plus
+@requires_sm90_plus
 @pytest.mark.parametrize("num_heads,head_dim", [(32, 128), (32, 64)])
 @pytest.mark.parametrize("batch", [1, 2])
 @torch.no_grad()
@@ -88,6 +94,7 @@ def test_strided_qknorm_split_rope_fp64_oracle_and_contiguous_parity(
         kw,
         num_heads=num_heads,
         head_dim=head_dim,
+        allow_sm90=True,
     )
     qs_out, ks_out = ltx2_qknorm_split_rope_cuda(
         q_strided,
@@ -101,6 +108,7 @@ def test_strided_qknorm_split_rope_fp64_oracle_and_contiguous_parity(
         eps=eps,
         num_heads=num_heads,
         head_dim=head_dim,
+        allow_sm90=True,
     )
     qc_out, kc_out = ltx2_qknorm_split_rope_cuda(
         q_contig,
@@ -114,6 +122,7 @@ def test_strided_qknorm_split_rope_fp64_oracle_and_contiguous_parity(
         eps=eps,
         num_heads=num_heads,
         head_dim=head_dim,
+        allow_sm90=True,
     )
     assert qs_out.is_contiguous() and ks_out.is_contiguous()
     assert torch.equal(qs_out, qc_out)
@@ -249,3 +258,64 @@ def test_ltx2_post_load_weights_packs_all_block_attentions():
     assert b0.audio_attn2._kv_packed
     assert b0.audio_to_video_attn._kv_packed
     assert b0.video_to_audio_attn._kv_packed
+
+
+@requires_sm90
+@torch.no_grad()
+@pytest.mark.parametrize("kv_tokens", [128, 80], ids=["self", "cross"])
+def test_sm90_dense_fa3_capture_replays_new_inputs(kv_tokens):
+    from sglang.multimodal_gen.runtime.layers.attention.backends import (
+        flash_attn as _fa_mod,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.layer import (
+        LocalAttention,
+        _can_capture_dense_attention,
+    )
+    from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+    set_global_server_args(ServerArgs(model_path="dummy"))
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        attn = LocalAttention(
+            num_heads=32,
+            head_size=128,
+            num_kv_heads=32,
+            softmax_scale=None,
+            causal=False,
+            required_attention_backend=AttentionBackendEnum.FA,
+            capture_dense_attention=True,
+        )
+    finally:
+        torch.set_default_dtype(prev_dtype)
+    assert attn.backend == AttentionBackendEnum.FA
+    assert isinstance(attn.attn_impl, _fa_mod.FlashAttentionImpl)
+    assert _fa_mod.fa_ver == 3
+
+    q = torch.randn(2, 128, 32, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(2, kv_tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    inputs = (q, k, v)
+
+    with set_forward_context(current_timestep=0, attn_metadata=None):
+        assert _can_capture_dense_attention(attn, inputs, {})
+        mask = torch.ones(2, kv_tokens, device="cuda", dtype=torch.bool)
+        for kwargs in ({"attn_mask": mask}, {"seq_lens": [64, 128]}):
+            assert not _can_capture_dense_attention(attn, inputs, kwargs)
+        attn.capture_dense_attention = False
+        assert not _can_capture_dense_attention(attn, inputs, {})
+        attn.capture_dense_attention = True
+
+        forward = attn.attn_impl.forward
+        before = forward(*inputs)
+        graph = torch.cuda.CUDAGraph()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            output = forward(*inputs)
+        for buf in inputs:
+            buf.normal_()
+        expected = forward(*inputs)
+        assert not torch.equal(before, expected)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(output, expected)

@@ -18,6 +18,9 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
 )
+from sglang.multimodal_gen.runtime.models.dits.magi2_triton_ops import (
+    fused_swiglu7_interleaved,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 # Coordinate columns are (t, h, w, T, H, W, ref_T, ref_H, ref_W).
@@ -186,6 +189,10 @@ def swiglu7_interleaved(x: torch.Tensor) -> torch.Tensor:
         from sgl_kernel_npu.operators.activation import swiglu_oai
 
         return swiglu_oai(x, x.shape[-1], SWIGLU7_ALPHA, SWIGLU7_LIMIT)
+    if request_allows("lossless"):
+        fused = fused_swiglu7_interleaved(x, alpha=SWIGLU7_ALPHA, limit=SWIGLU7_LIMIT)
+        if fused is not None:
+            return fused
     # fp32 in, input dtype out: bf16 spacing is coarse at the +/-7.0 clamp.
     dtype = x.dtype
     x = x.float()
@@ -317,6 +324,25 @@ def modality_runs(modality_ids: torch.Tensor) -> list[tuple[int, int, int]]:
     ]
     _MODALITY_RUNS[modality_ids] = runs
     return runs
+
+
+def slice_modality_ids(
+    modality_ids: torch.Tensor | None, start: int, end: int
+) -> torch.Tensor | None:
+    """Slice ``modality_ids[start:end]`` while propagating cached runs with zero host sync."""
+    if modality_ids is None or modality_ids.numel() <= 1:
+        return modality_ids
+    sliced = modality_ids[start:end]
+    runs = _MODALITY_RUNS.get(modality_ids)
+    if runs is not None:
+        sub_runs: list[tuple[int, int, int]] = []
+        for run_start, run_len, tag in runs:
+            lo = max(run_start, start)
+            hi = min(run_start + run_len, end)
+            if lo < hi:
+                sub_runs.append((lo - start, hi - lo, tag))
+        register_modality_runs(sliced, sub_runs)
+    return sliced
 
 
 class Magi2ModalityRMSNorm(nn.Module):
@@ -1095,6 +1121,8 @@ def quantize_activation_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 # AITER bf16gemm_bf16_tn_256x256.co uses 32-bit MUBUF byte offsets and wraps
 # when M * N * 2 >= 4 GiB (e.g., 30s M~84k or 20s+multi-ref with N=32768).
 _AITER_A16W16_MAX_BYTES = 3 << 30
+# Row trigger for chunking BF16 -> FP32 gate projections on long (30s+) sequences.
+_LONG_SEQ_FP32_GATE_CHUNK_ROWS = 32768
 
 
 def _bf16_safe_linear(
@@ -1117,9 +1145,10 @@ def _bf16_safe_linear(
        ``(N=6144, K=16384, M in [385, 480))`` solution table entry (hit by 10s
        MAGI-2 ``mm_layers`` dense ``down_proj`` with ``audio_len=431``) by
        padding ``M`` up to 480.
-    3. When ``out`` is a contiguous 2D BF16 slice on ROCm (or CUDA SM120 with
-       ``N % 8 == 0``), writes directly via ``torch.mm(..., out=out)`` so
-       multi-modality runs avoid allocating and copying a full temporary output.
+    3. When ``out`` is a contiguous 2D BF16 slice on ROCm or CUDA
+       SM90/SM10x/SM120 with ``N % 8 == 0``, writes directly via
+       ``torch.mm(..., out=out)`` so multi-modality runs avoid allocating and
+       copying a full temporary output (bit-exact ``torch.equal`` parity).
     """
     can_direct_out = (
         out is not None
@@ -1191,14 +1220,16 @@ def _bf16_safe_linear(
                 out.copy_(y)
                 return out
             return y
-    if can_direct_out and (
-        _IS_ROCM
-        or (
-            torch.version.cuda is not None
-            and weight.shape[0] % 8 == 0
-            and torch.cuda.get_device_capability(x.device) == (12, 0)
-        )
+    cuda_direct = False
+    if (
+        can_direct_out
+        and not _IS_ROCM
+        and torch.version.cuda is not None
+        and weight.shape[0] % 8 == 0
     ):
+        cap = torch.cuda.get_device_capability(x.device)
+        cuda_direct = cap[0] in (9, 10) or cap == (12, 0)
+    if can_direct_out and (_IS_ROCM or cuda_direct):
         if x.shape[0] == 0:
             return out
         torch.mm(x, weight.t(), out=out)
@@ -1233,6 +1264,10 @@ class Magi2ModalityLinear(nn.Module):
         self._w_bf16x3: (
             tuple[tuple[int, int, tuple[int, ...], torch.device], torch.Tensor] | None
         ) = None
+        # Optional TP shard layout (tp_size, tp_rank, col_parts) and pre-mutation hook
+        # (e.g. unpermuting QKV subgroup rows before in-place LoRA merge/unmerge).
+        self._tp_shard_spec: tuple[int, int, tuple[int, ...]] | None = None
+        self._pre_weight_mutate = None
         self._register_load_state_dict_pre_hook(self._on_load_state_dict_pre_hook)
 
     def _on_load_state_dict_pre_hook(
@@ -1742,6 +1777,23 @@ class Magi2ModalityLinear(nn.Module):
                     out=out.narrow(0, start, count),
                 )
             return out
+        if (
+            x.is_cuda
+            and x.ndim == 2
+            and m_rows > _LONG_SEQ_FP32_GATE_CHUNK_ROWS
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+        ):
+            out = torch.empty(
+                (m_rows, self.out_features), dtype=torch.float32, device=x.device
+            )
+            for start in range(0, m_rows, _LONG_SEQ_FP32_GATE_CHUNK_ROWS):
+                end = min(start + _LONG_SEQ_FP32_GATE_CHUNK_ROWS, m_rows)
+                out[start:end] = self.forward(
+                    x[start:end].float(), slice_modality_ids(modality_ids, start, end)
+                )
+            return out.sigmoid() if apply_sigmoid else out
         out = self.forward(x.float(), modality_ids)
         return out.sigmoid() if apply_sigmoid else out
 

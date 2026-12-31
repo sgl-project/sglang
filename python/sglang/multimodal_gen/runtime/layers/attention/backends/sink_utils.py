@@ -180,6 +180,134 @@ if _HAS_TRITON:
             mask=s_total[:, None] & dmask[None, :],
         )
 
+    @triton.jit(do_not_specialize=["valid_seqlen", "total_seqlen"])
+    def _merge_two_lse_4d_kernel(
+        oa_ptr,
+        la_ptr,
+        ob_ptr,
+        lb_ptr,
+        out_ptr,
+        lse_out_ptr,
+        sink_ptr,
+        valid_seqlen,
+        total_seqlen,
+        oa_sb,
+        oa_ss,
+        oa_sh,
+        oa_sd,
+        la_sb,
+        la_sh,
+        la_ss,
+        ob_sb,
+        ob_ss,
+        ob_sh,
+        ob_sd,
+        lb_sb,
+        lb_sh,
+        lb_ss,
+        out_sb,
+        out_ss,
+        out_sh,
+        out_sd,
+        lo_sb,
+        lo_sh,
+        lo_ss,
+        D: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        APPLY_SINK: tl.constexpr = False,
+        SWAP_GRID: tl.constexpr = False,
+        CUDA: tl.constexpr = False,
+        USE_HIP_LIBDEV: tl.constexpr = False,
+    ):
+        """Single-pass FP32 online-softmax merge of two ``[B, S, H, D]`` KV partitions.
+
+        Avoids materializing ``[B, S, H, D]`` FP32 temporaries (critical for
+        Ring Attention at 100k+ tokens).
+        """
+        if SWAP_GRID:
+            h = tl.program_id(0).to(tl.int64)
+            s_offs = tl.program_id(1).to(tl.int64) * BLOCK_S + tl.arange(0, BLOCK_S)
+        else:
+            s_offs = tl.program_id(0).to(tl.int64) * BLOCK_S + tl.arange(0, BLOCK_S)
+            h = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(2).to(tl.int64)
+        s_total = s_offs < total_seqlen
+        s_valid = s_offs < valid_seqlen
+        s_i64 = s_offs.to(tl.int64)
+        d = tl.arange(0, BLOCK_D)
+        dmask = d < D
+
+        la = tl.load(
+            la_ptr + b * la_sb + h * la_sh + s_i64 * la_ss,
+            mask=s_valid,
+            other=float("-inf"),
+        ).to(tl.float32)
+        lb = tl.load(
+            lb_ptr + b * lb_sb + h * lb_sh + s_i64 * lb_ss,
+            mask=s_valid,
+            other=float("-inf"),
+        ).to(tl.float32)
+        m = tl.maximum(la, lb)
+        is_neg_inf = m == float("-inf")
+        m_safe = tl.where(is_neg_inf, 0.0, m)
+        wa = tl.where(is_neg_inf, 0.0, tl.exp(la - m_safe))
+        wb = tl.where(is_neg_inf, 0.0, tl.exp(lb - m_safe))
+        denom = wa + wb
+        lse_tot = tl.where(is_neg_inf, float("-inf"), m + tl.log(denom))
+
+        if APPLY_SINK:
+            sink = tl.load(sink_ptr + h).to(tl.float32)
+            diff = tl.where(is_neg_inf, float("-inf"), lse_tot - sink)
+            if CUDA:
+                one = tl.full((BLOCK_S,), 1.0, tl.float32)
+                sig = tl.div_rn(one, one + libdevice.exp(-diff))
+            elif USE_HIP_LIBDEV:
+                sig = tl.fdiv(1.0, 1.0 + hip_libdevice.exp(-diff), ieee_rounding=True)
+            else:
+                sig = tl.fdiv(1.0, 1.0 + tl.exp(-diff), ieee_rounding=True)
+            inv_d = tl.where(s_valid & (denom > 0.0), sig / denom, 0.0)
+        else:
+            inv_d = tl.where(s_valid & (denom > 0.0), 1.0 / denom, 0.0)
+            tl.store(
+                lse_out_ptr + b * lo_sb + h * lo_sh + s_i64 * lo_ss,
+                lse_tot,
+                mask=s_valid,
+            )
+
+        va = tl.load(
+            oa_ptr
+            + b * oa_sb
+            + s_i64[:, None] * oa_ss
+            + h * oa_sh
+            + d[None, :] * oa_sd,
+            mask=s_valid[:, None] & dmask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        vb = tl.load(
+            ob_ptr
+            + b * ob_sb
+            + s_i64[:, None] * ob_ss
+            + h * ob_sh
+            + d[None, :] * ob_sd,
+            mask=s_valid[:, None] & dmask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        res = tl.where(
+            s_valid[:, None],
+            (wa[:, None] * va + wb[:, None] * vb) * inv_d[:, None],
+            0.0,
+        )
+        tl.store(
+            out_ptr
+            + b * out_sb
+            + s_i64[:, None] * out_ss
+            + h * out_sh
+            + d[None, :] * out_sd,
+            res.to(out_ptr.dtype.element_ty),
+            mask=s_total[:, None] & dmask[None, :],
+        )
+
 
 def _sink_fp32(sinks: torch.Tensor, device: torch.device) -> torch.Tensor:
     if (
@@ -417,6 +545,155 @@ def apply_attention_sink_and_pad(
     if total_seqlen == valid:
         return scaled
     return torch.nn.functional.pad(scaled, (0, 0, 0, 0, 0, total_seqlen - valid))
+
+
+def merge_two_lse(
+    o_a: torch.Tensor,
+    lse_a: torch.Tensor,
+    o_b: torch.Tensor,
+    lse_b: torch.Tensor,
+    *,
+    sinks: torch.Tensor | None = None,
+    total_seqlen: int | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Exact FP32 online-softmax merge of two ``[B, valid, H, D]`` KV partitions.
+
+    When ``sinks`` is provided, fuses ``sigmoid(lse_tot - sinks)`` and optional
+    zero-padding up to ``total_seqlen`` in one pass and returns ``out``.
+    When ``sinks is None``, returns ``(out, lse_tot)`` for further accumulation
+    (e.g. Ring Attention).
+    """
+    if o_a.ndim != 4 or o_b.shape != o_a.shape:
+        raise ValueError(
+            f"Expected matching 4D attention outputs, got {tuple(o_a.shape)} and {tuple(o_b.shape)}"
+        )
+    batch, valid, num_heads, head_dim = o_a.shape
+    if lse_a.shape != (batch, num_heads, valid) or lse_b.shape != (
+        batch,
+        num_heads,
+        valid,
+    ):
+        raise ValueError(
+            f"Expected batched lse shape {(batch, num_heads, valid)}, "
+            f"got {tuple(lse_a.shape)} and {tuple(lse_b.shape)}"
+        )
+    dst_len = valid if total_seqlen is None else int(total_seqlen)
+    if dst_len < valid:
+        raise ValueError(f"total_seqlen ({dst_len}) < valid ({valid})")
+    if sinks is None and dst_len != valid:
+        raise ValueError("total_seqlen padding is only supported when sinks is set")
+    dst_dtype = o_a.dtype if out_dtype is None else out_dtype
+    sinks_1d: torch.Tensor | None = None
+    if sinks is not None:
+        sinks_1d = sinks.reshape(-1)
+        if sinks_1d.numel() != num_heads:
+            raise ValueError(
+                f"sinks length ({sinks_1d.numel()}) must match num_heads ({num_heads})"
+            )
+
+    if valid == 0:
+        out_empty = torch.zeros(
+            (batch, dst_len, num_heads, head_dim), dtype=dst_dtype, device=o_a.device
+        )
+        if sinks is not None:
+            return out_empty
+        return out_empty, torch.empty(
+            (batch, num_heads, 0), dtype=torch.float32, device=o_a.device
+        )
+
+    if o_a.is_cuda and o_b.is_cuda and _HAS_TRITON:
+        dst = torch.empty(
+            (batch, dst_len, num_heads, head_dim), dtype=dst_dtype, device=o_a.device
+        )
+        apply_sink = sinks_1d is not None
+        lse_out = (
+            lse_a
+            if apply_sink
+            else torch.empty(
+                (batch, num_heads, valid), dtype=torch.float32, device=o_a.device
+            )
+        )
+        sinks_f = _sink_fp32(sinks_1d, o_a.device) if sinks_1d is not None else lse_a
+        block_d = triton.next_power_of_2(head_dim)
+        block_s = 16 if block_d <= 128 else 8
+        swap_grid = torch.version.hip is not None
+        grid = (
+            (num_heads, triton.cdiv(dst_len, block_s), batch)
+            if swap_grid
+            else (triton.cdiv(dst_len, block_s), num_heads, batch)
+        )
+        _merge_two_lse_4d_kernel[grid](
+            o_a,
+            lse_a,
+            o_b,
+            lse_b,
+            dst,
+            lse_out,
+            sinks_f,
+            valid,
+            dst_len,
+            o_a.stride(0),
+            o_a.stride(1),
+            o_a.stride(2),
+            o_a.stride(3),
+            lse_a.stride(0),
+            lse_a.stride(1),
+            lse_a.stride(2),
+            o_b.stride(0),
+            o_b.stride(1),
+            o_b.stride(2),
+            o_b.stride(3),
+            lse_b.stride(0),
+            lse_b.stride(1),
+            lse_b.stride(2),
+            dst.stride(0),
+            dst.stride(1),
+            dst.stride(2),
+            dst.stride(3),
+            lse_out.stride(0),
+            lse_out.stride(1),
+            lse_out.stride(2),
+            D=head_dim,
+            BLOCK_S=block_s,
+            BLOCK_D=block_d,
+            APPLY_SINK=apply_sink,
+            SWAP_GRID=swap_grid,
+            CUDA=torch.version.hip is None,
+            USE_HIP_LIBDEV=torch.version.hip is not None and hip_libdevice is not None,
+        )
+        return dst if apply_sink else (dst, lse_out)
+
+    la = lse_a.to(device=o_a.device, dtype=torch.float32)
+    lb = lse_b.to(device=o_a.device, dtype=torch.float32)
+    m = torch.maximum(la, lb)
+    m_safe = torch.where(torch.isneginf(m), torch.zeros_like(m), m)
+    wa = torch.where(torch.isneginf(m), torch.zeros_like(m), torch.exp(la - m_safe))
+    wb = torch.where(torch.isneginf(m), torch.zeros_like(m), torch.exp(lb - m_safe))
+    denom = wa + wb
+    lse_tot = torch.where(torch.isneginf(m), m, m + torch.log(denom))
+    if sinks_1d is not None:
+        sink_f = sinks_1d.to(device=o_a.device, dtype=torch.float32).reshape(
+            1, num_heads, 1
+        )
+        s_tot = torch.sigmoid(
+            torch.where(torch.isneginf(lse_tot), lse_tot, lse_tot - sink_f)
+        )
+        inv_d = torch.where(denom > 0, s_tot / denom, torch.zeros_like(denom))
+    else:
+        inv_d = torch.where(denom > 0, 1.0 / denom, torch.zeros_like(denom))
+    merged = (
+        (
+            wa.transpose(1, 2).unsqueeze(-1) * o_a.float()
+            + wb.transpose(1, 2).unsqueeze(-1) * o_b.float()
+        )
+        * inv_d.transpose(1, 2).unsqueeze(-1)
+    ).to(dst_dtype)
+    if sinks_1d is not None:
+        if dst_len == valid:
+            return merged
+        return torch.nn.functional.pad(merged, (0, 0, 0, 0, 0, dst_len - valid))
+    return merged, lse_tot
 
 
 def build_mha_v4_sol_range_force_mask(
