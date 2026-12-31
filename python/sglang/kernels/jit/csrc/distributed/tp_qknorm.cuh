@@ -1,5 +1,7 @@
 // Adapted from https://github.com/NVIDIA/TensorRT-LLM/pull/12163
 // We reuse the custom all reduce push buffer in SGLang
+#pragma once
+
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -13,8 +15,8 @@
 
 #include <sgl_kernel/distributed/communicator.cuh>
 
+#include <algorithm>
 #include <cstdint>
-#include <cstring>
 
 namespace sglang {
 
@@ -208,45 +210,41 @@ struct FusedParallelQKNormAcrossHead {
   static constexpr auto kernel = parallel_qknorm_across_head<Trait>;
   static_assert(kNumGPU <= device::distributed::kMaxWorldSize, "kNumGPU exceeds the maximum supported GPUs");
 
-  static void _run(
-      const CommunicatorObj& comm,
-      const tvm::ffi::Tensor q,
-      const tvm::ffi::Tensor k,
-      const tvm::ffi::Tensor q_weight,
-      const tvm::ffi::Tensor k_weight,
+  static void
+  run(CommunicatorRef comm,
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView k_weight,
       const float eps  // passed in unscaled
   ) {
     using namespace host;
-    const auto& push = comm.get_push_obj();
+    const auto& push = comm->get_push_obj();
+    CHECK_HOST(push.world_size == kNumGPU) << push.world_size << ' ' << kNumGPU;
+    const auto scaled_eps = eps / static_cast<float>(kNumGPU);
+    // The peer poll uses 0.0f as the empty sentinel, so eps / kNumGPU must stay
+    // strictly positive in fp32 to prevent an infinite spin on all-zero tokens.
+    CHECK_HOST(scaled_eps > 0.0f) << eps;
+
     constexpr auto Q = Trait::kLocalQDim;
     constexpr auto K = Trait::kLocalKDim;
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
-    TensorMatcher({N, Q})  // q
-        .with_strides({-1, 1})
-        .with_dtype<DType>()
-        .with_device(device_)
-        .verify(q);
-    TensorMatcher({N, K})  // k
-        .with_strides({-1, 1})
-        .with_dtype<DType>()
-        .with_device(device_)
-        .verify(k);
-    TensorMatcher({Q})  // q_weight
-        .with_dtype<DType>()
-        .with_device(device_)
-        .verify(q_weight);
-    TensorMatcher({K})  // k_weight
-        .with_dtype<DType>()
-        .with_device(device_)
-        .verify(k_weight);
-    const auto device = device_.unwrap();
-    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    TensorMatcher({N, Q}).with_strides({-1, 1}).with_dtype<DType>().with_device(device_).ensure_alignment(16).verify(q);
+    TensorMatcher({N, K}).with_strides({-1, 1}).with_dtype<DType>().with_device(device_).ensure_alignment(16).verify(k);
+    TensorMatcher({Q}).with_dtype<DType>().with_device(device_).ensure_alignment(16).verify(q_weight);
+    TensorMatcher({K}).with_dtype<DType>().with_device(device_).ensure_alignment(16).verify(k_weight);
+
+    const auto num_tokens = N.unwrap();
     if (num_tokens == 0) return;  // nothing pushed, so the epoch need not advance
-    const auto num_blocks = std::min(num_tokens, push.default_blocks);
+    CHECK_HOST(num_tokens * static_cast<int64_t>(sizeof(float2)) <= push.slot_bytes)
+        << num_tokens << ' ' << push.slot_bytes;
+
+    const auto device = device_.unwrap();
+    const auto num_blocks = std::min(static_cast<uint32_t>(num_tokens), push.default_blocks);
     const auto num_threads = Trait::kBlockSize;
-    ParallelQKNormParams params;
+    ParallelQKNormParams params{};
     for (uint32_t i = 0; i < kNumGPU; ++i) {
       params.buffer[i] = push.workspaces[i];
     }
@@ -256,19 +254,11 @@ struct FusedParallelQKNormAcrossHead {
     params.k_weight = k_weight.data_ptr();
     params.q_stride_bytes = q.stride(0) * sizeof(DType);
     params.k_stride_bytes = k.stride(0) * sizeof(DType);
-    params.eps = eps / kNumGPU;  // scale down eps by number of GPUs
+    params.eps = scaled_eps;
     params.rank = push.rank;
-    params.num_tokens = num_tokens;
+    params.num_tokens = static_cast<uint32_t>(num_tokens);
     // a phase owns kNumGPU slots, as in PushEpoch; the other push kernels share the counter
     params.epoch_bytes = static_cast<uint32_t>(push.slot_bytes * kNumGPU);
-
-    const auto needed_buffer_bytes = static_cast<int64_t>(num_tokens) * 2 * sizeof(float);
-    RuntimeCheck(push.world_size == kNumGPU, "Number of GPUs mismatch");
-    RuntimeCheck(std::bit_cast<intptr_t>(params.q_ptr) % 16 == 0, "q pointer is not properly aligned");
-    RuntimeCheck(std::bit_cast<intptr_t>(params.k_ptr) % 16 == 0, "k pointer is not properly aligned");
-    RuntimeCheck(std::bit_cast<intptr_t>(params.q_weight) % 16 == 0, "q_weight pointer is not properly aligned");
-    RuntimeCheck(std::bit_cast<intptr_t>(params.k_weight) % 16 == 0, "k_weight pointer is not properly aligned");
-    RuntimeCheck(needed_buffer_bytes <= push.slot_bytes, "Push buffer is too small");
 
     LaunchKernel(num_blocks, num_threads, device)  //
         .enable_pdl(kUsePDL)(kernel, params, push.counter);
@@ -276,16 +266,6 @@ struct FusedParallelQKNormAcrossHead {
 
   static uint32_t get_max_occupancy() {
     return host::runtime::get_blocks_per_sm(kernel, Trait::kBlockSize);
-  }
-
-  static void
-  run(CommunicatorRef comm,
-      const tvm::ffi::Tensor q,
-      const tvm::ffi::Tensor k,
-      const tvm::ffi::Tensor q_weight,
-      const tvm::ffi::Tensor k_weight,
-      const float eps) {
-    return _run(*comm.get(), q, k, q_weight, k_weight, eps);
   }
 };
 
