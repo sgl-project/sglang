@@ -2478,18 +2478,34 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         restore_tokens: int = 0,
     ) -> DecodeLoad:
         running = self.scheduler.running_batch.reqs
-        transfers = sum(not r.host_staged for r in self.transfer_queue.queue.items())
-        return DecodeLoad(
+        transfers = [
+            decode_req.req
+            for decode_req in self.transfer_queue.queue.items()
+            if not decode_req.host_staged
+        ]
+        prebuilt = self._prebuilt_reqs()
+        load = DecodeLoad(
             active=len(running)
-            + transfers
+            + len(transfers)
             + len(self.scheduler.waiting_queue)
             + extra_reserved_reqs,
-            prebuilt=self._prebuilt_req_count(),
+            prebuilt=len(prebuilt),
             running=running,
             retracted=self.retracted_queue if credit is not None else (),
             credit=credit,
             restore_tokens=restore_tokens,
         )
+        if get_disagg().disaggregation_decode_retraction_backup == "none":
+            load.max_running = self.scheduler.max_running_requests
+            load.unreleased = self.transfer_queue.num_pending_deferred_releases()
+            # The takes of this pass (`extra_reserved_reqs`) are not yet listed.
+            load.held = (
+                *running,
+                *transfers,
+                *self.scheduler.waiting_queue,
+                *prebuilt,
+            )
+        return load
 
     def _admission_budget(
         self,
@@ -2505,12 +2521,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         return self.preallocator.budget(load, clip=CLIP_MAX_NEW_TOKEN)
 
-    def _prebuilt_req_count(self) -> int:
+    def _prebuilt_reqs(self) -> Sequence[Req]:
         # A just-finished prebuilt batch is temporarily absent from every queue.
         last_batch = self.scheduler.last_batch
         if last_batch and last_batch.forward_mode.is_prebuilt():
-            return len(last_batch.reqs)
-        return 0
+            return last_batch.reqs
+        return ()
 
     def _transfer_page_indices(
         self, decode_req: DecodeRequest, kv_indices: torch.Tensor, page_size: int
