@@ -1565,10 +1565,6 @@ class TestInt8MambaLoadBack(UnifiedRadixCacheLoadBackFixtures, CustomTestCase):
                 # Model an in-flight H2D whose payload becomes visible only at
                 # wait_for_part(STATE_PART); missing the fence decodes zeros.
                 ckpt.temporal.qdata[:, restored] = 0
-
-                def complete_transfer(_layer):
-                    ckpt.temporal.qdata[:, restored] = q
-
                 kv_pool = allocator.get_kvcache()
                 kv_pool.layer_router.bind_part(
                     sub_pool="mamba",
@@ -1576,6 +1572,14 @@ class TestInt8MambaLoadBack(UnifiedRadixCacheLoadBackFixtures, CustomTestCase):
                     view=active,
                     indices=allocator.state.layer_map,
                 )
+                last_state_layer = max(allocator.state.layer_map) - kv_pool.start_layer
+                waited_layers = []
+
+                def complete_transfer(layer):
+                    waited_layers.append(layer)
+                    if layer >= last_state_layer:
+                        ckpt.temporal.qdata[:, restored] = q
+
                 previous_counter = kv_pool.layer_transfer_counter
                 self.addCleanup(
                     setattr, kv_pool, "layer_transfer_counter", previous_counter
@@ -1597,6 +1601,7 @@ class TestInt8MambaLoadBack(UnifiedRadixCacheLoadBackFixtures, CustomTestCase):
                     is_draft_worker=False,
                 )
                 ModelRunner._maybe_execute_deferred_mamba_cow_and_clear(runner, batch)
+                self.assertEqual(waited_layers, [last_state_layer])
                 self.assertTrue(
                     torch.equal(active.mamba_cache.temporal[:, src], expected)
                 )

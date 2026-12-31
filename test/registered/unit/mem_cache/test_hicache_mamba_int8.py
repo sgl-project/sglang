@@ -530,9 +530,9 @@ class TestHiCacheMambaInt8(CustomTestCase):
                     orig_q = ckpt_pool.temporal.qdata[:, src_ckpt].clone()
                     orig_s = ckpt_pool.temporal.scale[:, src_ckpt].clone()
                     orig_c = ckpt_pool.conv[0][:, src_ckpt].clone()
-                    ckpt_pool.temporal.qdata[:, dst_ckpt].zero_()
-                    ckpt_pool.temporal.scale[:, dst_ckpt].zero_()
-                    ckpt_pool.conv[0][:, dst_ckpt].zero_()
+                    ckpt_pool.temporal.qdata[:, dst_ckpt] = 0
+                    ckpt_pool.temporal.scale[:, dst_ckpt] = 0
+                    ckpt_pool.conv[0][:, dst_ckpt] = 0
 
                     io_stream.wait_stream(torch.cuda.current_stream())
                     loader = host.make_host_to_device_layer_loader()
@@ -638,9 +638,9 @@ class TestHiCacheMambaInt8(CustomTestCase):
         orig_s = ckpt_pool.temporal.scale[:, [1, 4]].clone()
         orig_c = ckpt_pool.conv[0][:, [1, 4]].clone()
         dst_slots = torch.tensor([2, 3], dtype=torch.int32)
-        ckpt_pool.temporal.qdata[:, [2, 3]].zero_()
-        ckpt_pool.temporal.scale[:, [2, 3]].zero_()
-        ckpt_pool.conv[0][:, [2, 3]].zero_()
+        ckpt_pool.temporal.qdata[:, 2:4].zero_()
+        ckpt_pool.temporal.scale[:, 2:4].zero_()
+        ckpt_pool.conv[0][:, 2:4].zero_()
 
         seen_contig_ptrs: list[int] = []
         orig_arange = torch.arange
