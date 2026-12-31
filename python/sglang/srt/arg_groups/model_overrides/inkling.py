@@ -34,6 +34,20 @@ def _mega_moe_fits(text_config: Any) -> bool:
     return True
 
 
+def _check_moe_tp(cfg: Any) -> None:
+    """Where SGLANG_OPT_INKLING2_MOE_TP=1 can end in MoE tensor parallelism."""
+    if not get_platform().is_hip:
+        raise ValueError(
+            "SGLANG_OPT_INKLING2_MOE_TP=1 is supported only on ROCm, whose expert "
+            "kernels take the per-rank widths; unset it."
+        )
+    if cfg.moe_a2a_backend != "none":
+        raise ValueError(
+            "SGLANG_OPT_INKLING2_MOE_TP=1 needs --moe-a2a-backend none: "
+            f"{cfg.moe_a2a_backend} forces expert parallelism."
+        )
+
+
 @_register_for(
     "InklingForConditionalGeneration",
     *INKLING2_ARCHS,
@@ -90,12 +104,11 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["disable_attn_tp_gather"] = True
         # NVFP4 experts need expert parallelism. ep_size == 1 is the field
         # default; any other value is the user's and wins, as does the MoE TP opt-in.
-        if (
-            cfg.ep_size == 1
-            and moe_ranks > 1
-            and not envs.SGLANG_OPT_INKLING2_MOE_TP.get()
-        ):
-            overrides["ep_size"] = moe_ranks
+        if cfg.ep_size == 1 and moe_ranks > 1:
+            if not envs.SGLANG_OPT_INKLING2_MOE_TP.get():
+                overrides["ep_size"] = moe_ranks
+            elif not cfg.encoder_only:
+                _check_moe_tp(cfg)
         # SM120 hosts may lack PCIe P2P, and the default assumes it works:
         # custom all-reduce would exchange IPC handles before finding out.
         if get_platform().is_sm120:

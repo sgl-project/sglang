@@ -2622,10 +2622,10 @@ class Envs:
     # Run Inkling2's routed experts tensor-parallel across the MoE ranks (each rank
     # holds a slice of every expert) instead of the default expert parallelism;
     # balanced by construction, which shortens small-batch decode. MXFP8 only;
-    # measured on ROCm (gfx942), honoured on every platform. AITER's fused MoE
-    # runs at EP8 only, so with this the experts stay on SGLang's own kernels. An
-    # env var because ep_size 1 is also the field default, which the model override
-    # cannot tell from an explicit --ep 1.
+    # ROCm only (measured on gfx942), with --moe-a2a-backend none. AITER's fused
+    # MoE runs at EP8 only, so with this the experts stay on SGLang's own kernels.
+    # An env var because ep_size 1 is also the field default, which the model
+    # override cannot tell from an explicit --ep 1.
     SGLANG_OPT_INKLING2_MOE_TP = EnvBool(False)
     # With --moe-a2a-backend megamoe, Inkling2 forwards with fewer tokens (all
     # ranks) keep the routed expert kernels instead of DeepGEMM MegaMoE.

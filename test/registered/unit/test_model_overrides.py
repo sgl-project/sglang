@@ -785,6 +785,49 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         ):
             page_size(spec="DSPARK")
 
+    def test_inkling2_moe_tp_opt_in_is_rocm_only(self):
+        """SGLANG_OPT_INKLING2_MOE_TP=1 ends at ep_size 1 on ROCm, and is refused
+        where the launch would end in expert parallelism or CUDA expert kernels."""
+
+        # not _construct: Inkling2MMConfig rejects its top-level text keys
+        config_dir = tempfile.mkdtemp(prefix="inkling2_moe_tp_")
+        self.addCleanup(shutil.rmtree, config_dir, ignore_errors=True)
+        with open(os.path.join(config_dir, "config.json"), "w") as f:
+            config = {
+                "architectures": ["Inkling2ForConditionalGeneration"],
+                "model_type": "inkling2",
+                "quantization_config": {"quant_method": "inkling2"},
+            }
+            json.dump(config, f)
+
+        def resolved_ep(**kwargs):
+            sa = ServerArgs(model_path=config_dir, device="cuda", tp_size=8, **kwargs)
+            sa.resolve_once()
+            return self._resolved(sa, "ep_size")
+
+        rocm = dict(is_cuda=False, is_hip=True, is_gfx95=False, is_gfx942=True)
+        cuda = dict(is_cuda=True, is_hip=False, is_sm120=False)
+        blackwell = dict(cuda, device_sm=100, is_sm100=True, is_sm90=False)
+        hopper = dict(cuda, device_sm=90, is_sm100=False, is_sm90=True)
+        sm120 = dict(cuda, device_sm=120, is_sm100=False, is_sm90=False, is_sm120=True)
+
+        with override_platform(**blackwell):
+            self.assertEqual(resolved_ep(), 8)
+        with override_platform(**rocm):
+            self.assertEqual(resolved_ep(), 8)
+        with envs.SGLANG_OPT_INKLING2_MOE_TP.override(True):
+            with override_platform(**rocm):
+                self.assertEqual(resolved_ep(), 1)
+            for facts, fields, error in (
+                (blackwell, {}, "only on ROCm"),
+                (hopper, {}, "only on ROCm"),
+                (sm120, {}, "only on ROCm"),
+                (rocm, {"moe_a2a_backend": "deepep"}, "moe-a2a-backend none"),
+            ):
+                with self.subTest(**facts, **fields), override_platform(**facts):
+                    with self.assertRaisesRegex(ValueError, error):
+                        resolved_ep(**fields)
+
     def _nemotron_h_args(self, *, quantized_layers):
         hf_config = SimpleNamespace(
             architectures=["NemotronHForCausalLM"],
