@@ -1,6 +1,7 @@
 """Engine lifecycle contract shared by production SGLang and the optional development tool."""
 
 import enum
+from pathlib import Path
 
 API_VERSION = 3
 
@@ -39,7 +40,9 @@ class Stage(str, enum.Enum):
     FWD = "fwd"
 
 
-# Paths are relative to the running SGLang package. A wildcard matches any class.
+_PACKAGE_ROOT = Path(__file__).parents[2]
+
+# Fixed engine boundaries. Modules add their own markers when imported.
 STAGE_MARKERS: dict[tuple[str, str], Stage] = {
     (SCHED, "Scheduler.init_tp_model_worker"): Stage.LOAD_OTHER,
     (LOADER, "_initialize_model"): Stage.CONSTRUCT,
@@ -65,41 +68,10 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
         "BaseRunner._warmup",
     ): Stage.WORKER_STATE,
     ("srt/model_executor/runner/base_runner.py", "BaseRunner._dummy_run"): Stage.GRAPHS,
-    **{
-        (
-            "srt/distributed/device_communicators/triton_symm_mem_ag.py",
-            "MultimemAllGatherer." + name,
-        ): Stage.WORKER_STATE
-        for name in ("_build", "prebuild")
-    },
-    ("srt/layers/cp/base.py", "init_cp_strategy"): Stage.CONSTRUCT,
-    (
-        "srt/layers/moe/token_dispatcher/standard.py",
-        "StandardDispatcher._build_local_expert_mapping",
-    ): Stage.CONSTRUCT,
-    (
-        "srt/layers/moe/flashinfer_megamoe.py",
-        "_ensure_flashinfer_megamoe_layer",
-    ): Stage.CONSTRUCT,
-    ("srt/layers/moe/topk.py", "TopKConfig.correction_bias_for_dtype"): Stage.WEIGHTS,
     (
         "srt/model_executor/model_runner_components/attention_backend_setup.py",
         "build_attention_backends",
     ): Stage.BACKENDS,
-    **{
-        (
-            "srt/model_executor/model_runner_components/weight_updater.py",
-            "WeightUpdater." + method,
-        ): Stage.WEIGHTS
-        for method in (
-            "update_weights_from_disk",
-            "begin_weight_update",
-            "end_weight_update",
-            "load_weights_from_distributed",
-            "update_weights_from_tensor",
-            "update_weights_from_ipc",
-        )
-    },
     **{
         ("srt/model_executor/runner/" + module + ".py", name): Stage.GRAPHS
         for module, name in (
@@ -109,6 +81,24 @@ STAGE_MARKERS: dict[tuple[str, str], Stage] = {
         )
     },
 }
+
+
+def mark_stage(stage: Stage):
+    """Register a synchronous stage entry without wrapping the function.
+
+    Place this closest to the definition, inside any other decorators. The
+    recorder uses the same source key when a live edit replaces the code.
+    """
+
+    def register(fn):
+        code = fn.__code__
+        path = Path(code.co_filename).relative_to(_PACKAGE_ROOT).as_posix()
+        STAGE_MARKERS[path, code.co_qualname] = stage
+        return fn
+
+    return register
+
+
 # A nested marker can also contribute to its enclosing resource.
 RESOURCE_OWNERS = (Stage.WEIGHTS, Stage.POOLS, Stage.BACKENDS, Stage.GRAPHS)
 WORKER_MARKER = (SCHED, "Scheduler.init_model_worker")
