@@ -48,7 +48,16 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_kv_layers
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
+    eager_on_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_full_prefill_graph,
+)
 from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
@@ -538,6 +547,38 @@ class Qwen3Attention(nn.Module):
         return output
 
 
+def _reads_only_last_rows(forward_batch: ForwardBatch) -> bool:
+    """Whether a prefill reads the final hidden states at each request's last token only."""
+    return (
+        not forward_batch.return_logprob
+        and not forward_batch.is_prefill_only
+        and forward_batch.capture_hidden_mode in (None, CaptureHiddenMode.NULL)
+        # Adapters map rows to requests with the untrimmed layout.
+        and not any(forward_batch.lora_ids or ())
+    )
+
+
+@eager_on_graph
+def _prefill_last_mlp(
+    mlp: nn.Module,
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch,
+    out: torch.Tensor,
+) -> None:
+    """The last layer's MLP, on each request's last token when nothing reads the
+    other rows, which are then zero in ``out``."""
+    # A graph replay passes the capture-time batch; the context holds the live one.
+    context = get_tc_piecewise_forward_context()
+    if context is not None:
+        forward_batch = context.forward_batch
+    if not _reads_only_last_rows(forward_batch):
+        out.copy_(mlp(hidden_states, forward_batch=forward_batch))
+        return
+    last_rows = torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
+    out.zero_()
+    out[last_rows] = mlp(hidden_states[last_rows], forward_batch=forward_batch)
+
+
 class Qwen3DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -607,6 +648,8 @@ class Qwen3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, **norm_kwargs
         )
+
+        self.trim_prefill_mlp = False
 
         attn, ffn = self.stage_facts(config, layer_id)
         self.attn_boundary, self.ffn_boundary = append_stages(
@@ -748,7 +791,18 @@ class Qwen3DecoderLayer(nn.Module):
                 else None
             ),
         )
-        hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+        if (
+            self.trim_prefill_mlp
+            # is_extend() also covers TARGET_VERIFY, which reads every row.
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and not ffn_quant
+            and not is_in_full_prefill_graph()
+        ):
+            mlp_output = torch.empty_like(hidden_states)
+            _prefill_last_mlp(self.mlp, hidden_states, forward_batch, mlp_output)
+            hidden_states = mlp_output
+        else:
+            hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         if _is_npu and get_cmo_stream():
             wait_cmo_stream()
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
@@ -860,6 +914,16 @@ class Qwen3ForCausalLM(nn.Module):
         else:
             # ranks other than the last rank will have a placeholder layer
             self.lm_head = PPMissingLayer()
+
+        # With more ranks, a layer's rows can be sharded or gathered across them.
+        parallel = get_parallel()
+        if (
+            _is_cuda
+            and self.pp_group.is_last_rank
+            and parallel.tp_size == 1
+            and parallel.dp_size == 1
+        ):
+            self.model.layers[config.num_hidden_layers - 1].trim_prefill_mlp = True
 
         self.logits_processor = LogitsProcessor(config)
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
