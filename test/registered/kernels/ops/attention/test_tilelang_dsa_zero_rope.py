@@ -19,6 +19,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
@@ -50,7 +51,8 @@ class TestScaledCacheLayouts(CustomTestCase):
                 restored = dequantize_k_cache(packed, dv=dim_nope)
                 torch.testing.assert_close(restored, source, atol=0.08, rtol=0.08)
 
-                pages = torch.tensor([7, 1, 1, 4], device="cuda", dtype=torch.int32)
+                # Five rows: the gather's last program holds one row and three pad lanes.
+                pages = torch.tensor([7, 1, 1, 4, 2], device="cuda", dtype=torch.int32)
                 gathered = dequantize_k_cache_paged_dsa(packed, pages)
                 expected = restored.view(8, 1, -1)[pages]
                 torch.testing.assert_close(gathered, expected, atol=0, rtol=0)
@@ -132,6 +134,35 @@ class TestTileLangDSAZeroRope(CustomTestCase):
     def test_fp8_zero_rope_matches_torch(self):
         """Before the fix the FP8 partial kernel asserted d_v == 512 and read four NoPE tiles."""
         self._assert_matches_torch(use_fp8=True, d_v=256, d_tail=0)
+
+    def test_fp8_masked_rows_ignore_nonfinite_padding_slot(self):
+        from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
+            FP8_DTYPE,
+            tilelang_sparse_fwd,
+        )
+
+        for d_v, d_tail in ((256, 0), (512, 64)):
+            with self.subTest(d_v=d_v, d_tail=d_tail):
+                dim = d_v + d_tail
+                q = torch.zeros((2, 64, dim), device="cuda", dtype=torch.bfloat16)
+                kv = torch.ones((33, 1, dim), device="cuda", dtype=FP8_DTYPE)
+                indices = torch.full((2, 1, 2112), -1, device="cuda", dtype=torch.int32)
+                indices[0, 0, :32] = torch.arange(
+                    1, 33, device="cuda", dtype=torch.int32
+                )
+                scale = 1 / math.sqrt(dim)
+
+                expected = tilelang_sparse_fwd(q, kv, indices, scale, d_v=d_v)
+                kv[0].fill_(float("nan"))
+                actual = tilelang_sparse_fwd(q, kv, indices, scale, d_v=d_v)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                self.assertEqual(torch.count_nonzero(actual[:, 1]).item(), 0)
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    captured = tilelang_sparse_fwd(q, kv, indices, scale, d_v=d_v)
+                graph.replay()
+                torch.testing.assert_close(captured, expected, atol=0, rtol=0)
 
     def test_tail64_layout_unchanged_by_zero_tail_specialization(self):
         """The 512+64 path was rewritten into has_tail/num_main_tiles branches and must still match."""

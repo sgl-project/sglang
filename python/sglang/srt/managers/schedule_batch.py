@@ -63,9 +63,6 @@ from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
-from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
-    NewTokenRatioTracker,
-)
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
@@ -87,7 +84,11 @@ from sglang.srt.mem_cache.kv.track_slots import (
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
-from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
+from sglang.srt.mem_cache.prefill_match import (
+    PendingStateInit,
+    reused_cow_rows,
+    take_pending_state_init,
+)
 from sglang.srt.mem_cache.window_retirement import retire_batch_windows
 from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
@@ -98,13 +99,13 @@ from sglang.srt.multimodal.modality import Modality as Modality
 from sglang.srt.observability.metrics_collector import DPBalanceStats, DPCooperationInfo
 from sglang.srt.sampling.custom_logit_processor import has_first_row_only_processor
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 if TYPE_CHECKING:
     from typing import Any
 
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.kv_canary.prefix import PrefixStep
     from sglang.srt.layers.engram_staging import StagedRows
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
@@ -204,12 +205,13 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if not isinstance(req.to_finish, FINISH_ABORT):
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 
@@ -238,6 +240,8 @@ def retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
+    if isinstance(req.to_finish, FINISH_ABORT):
+        return False
     # No backup or rebuild exists and the device KV is already freed.
     if get_disagg().disaggregation_mode != "decode":
         message = unresumable_abort_message()
@@ -297,7 +301,7 @@ def decode_retraction_order(reqs: List[Req]) -> List[int]:
 @capacity_decision
 def retract_decode(
     *, batch: ScheduleBatch, request_retirer: RequestRetirer
-) -> Tuple[List[Req], float, List[Req]]:
+) -> Tuple[List[Req], List[Req]]:
     """Retract the decoding requests when there is not enough memory."""
     sorted_indices = decode_retraction_order(batch.reqs)
     sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
@@ -345,12 +349,7 @@ def retract_decode(
 
     batch.filter_batch(keep_indices=sorted_indices)
 
-    # Reqs in batch are filtered
-    new_estimate_ratio = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
-        batch.reqs
-    )
-
-    return retracted_reqs, new_estimate_ratio, reqs_to_abort
+    return retracted_reqs, reqs_to_abort
 
 
 def token_id_rows_for_extend(
@@ -448,6 +447,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The requests this batch was launched with; the in-flight counts are kept
     # over these.
     launched_reqs: Optional[Tuple[Req, ...]] = None
+    prefix_step: PrefixStep | None = None
 
     # The last decode step's rows of this running batch, which the next decode
     # step of the same requests in the same slots reuses. Only ever replaced,
@@ -474,6 +474,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The step every attention-DP rank launches together (see DPStepCounter);
     # None when no MLP-sync gather numbered this step.
     dp_step_id: Optional[int] = None
+    # Requests every attention-DP rank runs in this step when each decodes,
+    # idles or runs a prebuilt batch (the gang's batch), from the MLP-sync
+    # gather, on the rank in gather slot 0; None when a rank runs another
+    # mode, with one DP rank or PP, and on every other rank.
+    dp_gang_decode_reqs: Optional[int] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
@@ -647,7 +652,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
         has_bidir_reqs: Optional[bool] = None,
+        *,
+        device: Union[str, torch.device],
     ):
+        """``device`` is the model runner's: a request pool kept on the host does
+        not say where the forward runs."""
         return_logprob = any(req.return_logprob for req in reqs)
 
         return_hidden_states_mode = get_batch_return_hidden_states_mode(reqs)
@@ -665,7 +674,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if has_bidir_reqs is None
                 else has_bidir_reqs
             ),
-            device=req_to_token_pool.device,
+            device=device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
             return_hidden_states_mode=return_hidden_states_mode,
@@ -901,6 +910,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
+        cow_rows = reused_cow_rows(reqs)
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
             self
@@ -1098,16 +1108,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         self._prepare_prefill_tracking()
         self.pending_state_init = take_pending_state_init(
-            reqs, previous=self.pending_state_init
+            reqs,
+            previous=self.pending_state_init,
+            cow_rows=cow_rows,
+            pool=self.req_to_token_pool,
+            allocator=self.token_to_kv_pool_allocator,
         )
 
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
-
-        # Per-request sampling state is built at each launch.
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
 
     def _prepare_prefill_tracking(self) -> None:
         self._clear_tracking()
@@ -1203,9 +1212,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.prefix_lens = self.prefix_lens + running_prefix_lens
         self.extend_lens = self.extend_lens + [1] * running_bs
         self.extend_num_tokens = self.extend_num_tokens + running_bs
-        # TODO (lianmin): Revisit this. It should be seq_len - 1
+        # A decode row's input token is the previous output token, whose logprob was
+        # returned with it: start its logprobs at its extend length (none).
         self.extend_logprob_start_lens = (
-            self.extend_logprob_start_lens + [0] * running_bs
+            self.extend_logprob_start_lens + [1] * running_bs
         )
         self.is_prefill_only = False
 
@@ -1310,12 +1320,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.req_pool_indices_cpu = torch.empty(0, dtype=torch.int64)
         self.seq_lens_sum = 0
         self.extend_num_tokens = 0
-        self.sampling_info = SamplingBatchInfo(
-            vocab_size=self.model_config.vocab_size, device=self.device
-        )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_launch_state(
-            [], SamplingRows.empty(self.device), num_prefill_rows=0
+        self.sampling_info = SamplingBatchInfo.empty(
+            vocab_size=self.model_config.vocab_size, device=self.device
         )
 
     def prepare_for_decode(self):
@@ -1392,6 +1399,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 and not beam_launch_complete(self.reqs[i])
                 and self.reqs[i] not in reqs_to_exclude
             ]
+            unchanged = len(keep_indices) == len(self.reqs)
+        else:
+            unchanged = keep_indices == list(range(len(self.reqs)))
 
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests. Stale tensors are left as-is: is_empty()
@@ -1405,7 +1415,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
 
-        if len(keep_indices) == len(self.reqs):
+        if unchanged:
             # No need to filter
             return
 
@@ -1456,6 +1466,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 new_indices=keep_indices_device,
                 new_indices_cpu=keep_indices,
             )
+
+    def sort_longest_kv_first(self) -> None:
+        """Reorder the rows longest KV first. The stable sort keeps equal
+        lengths in their order, so every rank gets the same rows."""
+        order = sorted(
+            range(len(self.reqs)), key=lambda i: self.reqs[i].seqlen, reverse=True
+        )
+        if order != list(range(len(order))):
+            self.filter_batch(keep_indices=order)
 
     def _clear_tracking(self) -> None:
         self.state_track_metadata = EMPTY_TRACKING
@@ -1533,6 +1552,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             reqs=self.reqs[:],
             dllm_config=self.dllm_config,
             launched_reqs=self.launched_reqs,
+            prefix_step=self.prefix_step,
             chunked_req=self.chunked_req,
             pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,
@@ -1573,6 +1593,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             launch_ts=self.launch_ts,
             after_idle_gap=self.after_idle_gap,
             dp_step_id=self.dp_step_id,
+            dp_gang_decode_reqs=self.dp_gang_decode_reqs,
             extend_num_tokens=self.extend_num_tokens,
         )
 
