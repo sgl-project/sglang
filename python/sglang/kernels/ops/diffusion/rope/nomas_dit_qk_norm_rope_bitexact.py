@@ -49,8 +49,11 @@ def _nomas_qkv_norm_rope_pack_bitexact_kernel(
     OUT_S1,
     EPS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    WIDE: tl.constexpr,
 ):
     tok = tl.program_id(0)
+    if WIDE:
+        tok = tok.to(tl.int64)
     h_base = tl.program_id(1) * BLOCK_H
     hs = h_base + tl.arange(0, BLOCK_H)[:, None]
     cols = tl.arange(0, 128)[None, :]
@@ -148,8 +151,11 @@ def _nomas_img_qk_norm_rope_bitexact_kernel(
     OUT_S1,
     EPS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    WIDE: tl.constexpr,
 ):
     tok = tl.program_id(0)
+    if WIDE:
+        tok = tok.to(tl.int64)
     h_base = tl.program_id(1) * BLOCK_H
     hs = h_base + tl.arange(0, BLOCK_H)[:, None]
     cols = tl.arange(0, 128)[None, :]
@@ -208,8 +214,11 @@ def _nomas_txt_qk_norm_bitexact_kernel(
     OUT_S1,
     EPS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    WIDE: tl.constexpr,
 ):
     tok = tl.program_id(0)
+    if WIDE:
+        tok = tok.to(tl.int64)
     h_base = tl.program_id(1) * BLOCK_H
     hs = h_base + tl.arange(0, BLOCK_H)[:, None]
     cols = tl.arange(0, 128)[None, :]
@@ -236,6 +245,14 @@ def _nomas_txt_qk_norm_bitexact_kernel(
     tl.store(KOUT_PTR + out_off, kn)
 
 
+def _needs_i64(out: torch.Tensor, *inputs: torch.Tensor) -> bool:
+    # Head and channel axes are packed, but token rows can be far apart.
+    width = out.stride(1)
+    return out.numel() >= 2**31 or any(
+        (t.shape[1] - 1) * t.stride(1) + width >= 2**31 for t in inputs
+    )
+
+
 def _block_h_for(heads: int) -> int:
     if heads % 4 == 0:
         return 4
@@ -254,9 +271,11 @@ def _can_fuse_qk(q: torch.Tensor) -> bool:
     )
 
 
-def _valid_heads(t: torch.Tensor, tokens: int, heads: int) -> bool:
+def _valid_heads(
+    t: torch.Tensor, tokens: int, heads: int, device: torch.device
+) -> bool:
     return (
-        t.is_cuda
+        t.device == device
         and t.dtype == torch.bfloat16
         and t.shape == (1, tokens, heads, 128)
         and t.stride(3) == 1
@@ -278,8 +297,8 @@ def _valid_qk_pair(q, k, w_q, w_k) -> bool:
     tokens, heads = q.shape[1:3]
     return (
         tokens * heads >= 16
-        and _valid_heads(q, tokens, heads)
-        and _valid_heads(k, tokens, heads)
+        and _valid_heads(q, tokens, heads, q.device)
+        and _valid_heads(k, tokens, heads, q.device)
         and _valid_norm_weights(q.device, w_q, w_k)
     )
 
@@ -314,8 +333,8 @@ def can_use_nomas_qkv_norm_rope_pack_bitexact(
     t_tok = qt.shape[1]
     return (
         min(v_tok, t_tok) * heads >= 16
-        and all(_valid_heads(t, v_tok, heads) for t in (qi, ki, vi))
-        and all(_valid_heads(t, t_tok, heads) for t in (qt, kt, vt))
+        and all(_valid_heads(t, v_tok, heads, qi.device) for t in (qi, ki, vi))
+        and all(_valid_heads(t, t_tok, heads, qi.device) for t in (qt, kt, vt))
         and _valid_norm_weights(qi.device, w_qi, w_ki, w_qt, w_kt)
         and _valid_rope(qi, cos, sin)
     )
@@ -373,6 +392,7 @@ def nomas_qkv_norm_rope_pack_bitexact(
             q_out.stride(1),
             EPS=eps,
             BLOCK_H=block_h,
+            WIDE=_needs_i64(q_out, qi, ki, vi, qt, kt, vt),
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -425,6 +445,7 @@ def nomas_img_qk_norm_rope_bitexact(
             q_out.stride(1),
             EPS=eps,
             BLOCK_H=block_h,
+            WIDE=_needs_i64(q_out, qi, ki),
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -467,6 +488,7 @@ def nomas_txt_qk_norm_bitexact(
             q_out.stride(1),
             EPS=eps,
             BLOCK_H=block_h,
+            WIDE=_needs_i64(q_out, qt, kt),
             num_warps=4,
             enable_fp_fusion=False,
         )
