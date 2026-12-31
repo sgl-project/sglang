@@ -1,113 +1,132 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bind a forward provider to a loaded model without replacing runner dispatch."""
+"""Bind the ROCm model forward provider to its target and draft."""
 
 from __future__ import annotations
 
-import functools
-from typing import Any, Callable
+import logging
+from typing import Any
 
-import msgspec
+import torch
 
-from sglang.kernels.plugin_kernels.megakernel.spec import PlatformPreparationView
-from sglang.srt.plugins.model_forward import (
-    BuiltModelForward,
-    ForwardBuildContext,
-    ModelForwardSpec,
-    SupportsForwardPlanning,
-    SupportsPoolLayout,
-    SupportsPreparation,
+from sglang.kernels.plugin_kernels.megakernel.spec import BuildContext
+from sglang.srt.kernel_plugins.megakernel.binding import (
+    _InstalledMegakernel,
+    _model_disable_reasons,
+    _offered_entries,
+    _stage_forward,
+    _tokens_per_request,
+)
+from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+    MegakernelBuild,
+    PlatformBinding,
+    _local_phase,
+    load_selected_megakernel,
+)
+from sglang.srt.kernel_plugins.megakernel.validation import (
+    deadline_s,
+    requirement_reasons,
+)
+from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.runtime_context import get_device, get_exec, get_parallel, get_spec
+from sglang.srt.speculative.dspark_components.dspark_config import (
+    get_dspark_sample_from_anchor,
 )
 
-
-class ForwardSelection(msgspec.Struct, frozen=True):
-    name: str
-    architecture: str
-    target: str
-    path: str
-    api_version: int
-    has_request_validator: bool | None = None
+logger = logging.getLogger(__name__)
 
 
-class InstalledForward(msgspec.Struct, frozen=True):
-    built: BuiltModelForward
-    pool_layout: Any
-    mlp_sync_cohort_metadata: bool
+class _ForwardBatchView:
+    """Passes the provider the ``ForwardBatch`` itself instead of step views."""
 
-    def prepare(self, runner) -> None:
-        if isinstance(self.built, SupportsPreparation):
-            self.built.prepare(
-                PlatformPreparationView(
-                    token_to_kv_pool=runner.token_to_kv_pool,
-                    req_to_token_pool=runner.req_to_token_pool,
-                    attn_backend=runner.attn_backend,
+    def prefill_view(self) -> None:
+        return None
+
+    def forward_view(self, forward_batch: Any) -> Any:
+        return forward_batch
+
+    def assert_live(self) -> None:
+        """No captured buffers to check."""
+
+
+class ModelForwardBinding(PlatformBinding):
+    """The target registration builds both roles, including sampler-only drafts."""
+
+    flag = "--model-forward-backend"
+
+    def plan(self, model_runner) -> MegakernelBuild[_InstalledMegakernel]:
+        is_draft = model_runner.is_draft_worker
+        hf_config = model_runner.model_config.hf_config
+
+        def preflight():
+            spec = load_selected_megakernel(model_runner.server_args)
+            if spec is None:
+                raise ValueError("model forward worker has no launch selection")
+            if spec.prepare is not None:
+                raise ValueError(f"{spec.name} has a prepare hook, which would not run")
+            # A provider can opt into a graph body on its own spec subclass.
+            prefill_graph = not is_draft and getattr(spec, "prefill_graph", False)
+            if not is_draft:
+                graph = get_exec().graph.cuda_graph_config
+                reasons = requirement_reasons(
+                    spec=spec,
+                    hf_config=hf_config,
+                    tp_size=get_parallel().tp_size,
+                    graph=graph,
                 )
+                reasons += _model_disable_reasons(
+                    spec=spec, model=model_runner.model, hf_config=hf_config
+                )
+                if (
+                    not prefill_graph
+                    and graph is not None
+                    and graph.prefill.backend in (Backend.BREAKABLE, Backend.FULL)
+                ):
+                    reasons.append(
+                        f"prefill graphs require a prefill body from {spec.name}"
+                    )
+                if reasons:
+                    raise ValueError("; ".join(reasons))
+
+            tokens = _tokens_per_request()
+            if (
+                is_draft
+                and get_spec().speculative_algorithm == "DSPARK"
+                and get_dspark_sample_from_anchor(hf_config)
+            ):
+                tokens -= 1
+            context = BuildContext(
+                widths=tuple(range(tokens, spec.max_rows + 1, tokens)),
+                tokens_per_request=tokens,
+                deadline_s=deadline_s(get_device().watchdog_timeout),
+            )
+            return spec, context, prefill_graph
+
+        spec, context, prefill_graph = _local_phase("model validation", preflight)
+
+        def bind(built):
+            entries_only = (
+                is_draft
+                and spec.max_rows > 0
+                and not built.widths
+                and bool(_offered_entries(built))
+            )
+            return _InstalledMegakernel(
+                built=built,
+                binding=_ForwardBatchView(),
+                prepare=None,
+                entries_only=entries_only,
             )
 
+        def stage_dispatch(installed):
+            logger.info("Binding %s (%s)", spec.name, "draft" if is_draft else "target")
+            return _stage_forward(
+                model_runner,
+                spec=spec,
+                installed=installed,
+                prefill_graph=prefill_graph,
+                is_capturing=torch.cuda.is_current_stream_capturing,
+            )
 
-class ForwardBuild(msgspec.Struct, frozen=True):
-    spec: ModelForwardSpec
-    context: ForwardBuildContext
-    selection: ForwardSelection
-
-    def build(self, runner) -> tuple[InstalledForward, dict[str, Any]]:
-        built = self.spec.build(
-            runner.model, runner.model_config.hf_config, self.context
+        return MegakernelBuild(
+            spec=spec, context=context, bind=bind, stage_dispatch=stage_dispatch
         )
-        if self.spec.selective:
-            if not isinstance(built, SupportsForwardPlanning) or not callable(
-                built.plan
-            ):
-                raise TypeError(
-                    "A selective forward provider must implement plan(batch)"
-                )
-        elif not callable(built.forward):
-            raise TypeError("A complete forward provider must implement forward()")
-
-        layout = built.pool_layout if isinstance(built, SupportsPoolLayout) else None
-        if layout is not None:
-            from sglang.srt.platforms import current_platform
-
-            if self.spec.selective or runner.spec_algorithm.is_speculative():
-                raise ValueError(
-                    "Custom forward pools cannot be shared with fallback or draft forwards"
-                )
-            current_platform.activate_megakernel_pool_layout(layout)
-        installed = InstalledForward(built, layout, self.spec.mlp_sync_cohort_metadata)
-        return installed, {
-            "selection": self.selection,
-            "selective": self.spec.selective,
-            "preparation": isinstance(built, SupportsPreparation),
-            "cohort": installed.mlp_sync_cohort_metadata,
-            "pool layout": (type(layout).__module__, type(layout).__qualname__),
-        }
-
-    def stage_dispatch(self, model, installed: InstalledForward) -> Callable[[], None]:
-        original = model.forward
-        built = installed.built
-        # Graph runners inspect the signature, including pp_proxy_tensors.
-        if self.spec.selective:
-            assert isinstance(built, SupportsForwardPlanning)
-            plan = built.plan
-
-            @functools.wraps(original)
-            def forward(*args, **kwargs):
-                batch = args[2] if len(args) > 2 else kwargs["forward_batch"]
-                selected = plan(batch)
-                run = original if selected is None else selected
-                return run(*args, **kwargs)
-        else:
-            run = built.forward
-
-            @functools.wraps(original)
-            def forward(*args, **kwargs):
-                return run(*args, **kwargs)
-
-        def publish():
-            model.forward = forward
-            model.__dict__["_model_forward"] = installed
-
-        return publish
-
-
-def installed_forward(model) -> InstalledForward | None:
-    return None if model is None else model.__dict__.get("_model_forward")

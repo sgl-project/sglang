@@ -18,6 +18,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
+from sglang.srt.kernel_plugins.megakernel.lifecycle import model_forward_enabled
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
@@ -586,6 +587,13 @@ def capture_prefill_graph(
             # after init_lm_head, bypassing the guard above. The interleave adapter
             # supports only target prefill; draft CP must stay eager on that call too.
             return None
+
+    if model_runner.is_draft_worker and model_forward_enabled():
+        # The graph would run SGLang's layers and the eager steps the provider's.
+        raise ValueError(
+            "--model-forward-backend cannot run a draft prefill graph; "
+            "set --cuda-graph-backend-prefill disabled"
+        )
 
     # Skip prefill CG for EAGLE target on tc_piecewise when the fixed server
     # capture ceiling is below FULL. EAGLE target prefill requests FULL, so a

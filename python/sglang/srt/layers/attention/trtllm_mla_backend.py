@@ -48,6 +48,7 @@ from sglang.kernels.ops.attention.utils import (
     mla_quantize_and_rope_for_fp8,
     mla_quantize_without_rope_for_fp8,
 )
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
@@ -63,6 +64,7 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.dcp.layout import get_dcp_lens, is_mla_dcp_lse_base_on_e
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -238,6 +240,47 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
         pass
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        fm = batch.forward_mode
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        if fm.is_decode_or_idle() or fm.is_target_verify() or fm.is_draft_extend_v2():
+            return PhysicalRows.table(
+                self._decode_metadata(batch).block_kv_indices, self.page_size
+            )
+        prefill = getattr(self, "forward_prefill_metadata", None)
+        if prefill is not None and prefill.fallback_to_flashinfer_impl:
+            return super().physical_rows(batch, sub_pool=sub_pool)
+        return None
+
+    def canary_physical_rows_refusal(
+        self,
+        forward_mode: ForwardMode,
+        *,
+        sub_pool: str = IdSpaceKind.FULL,
+    ) -> Optional[str]:
+        if sub_pool != IdSpaceKind.FULL:
+            return (
+                f"{type(self).__name__} does not expose physical rows for "
+                f"{sub_pool!r} attention"
+            )
+        if (
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or forward_mode.is_draft_extend_v2()
+        ):
+            return None
+        # Regular EXTEND / DRAFT_EXTEND only falls back to FlashInfer's paged
+        # row view when chunked prefix cache is disabled and a prefix exists, or
+        # under a captured prefill graph; uncached eager extend returns None.
+        return (
+            f"{type(self).__name__} cannot guarantee physical rows for all "
+            f"reachable {forward_mode.name} forwards (uncached eager extend "
+            "omits the cached address table). For draft extend, pass "
+            "--speculative-draft-attention-backend flashinfer or select "
+            "--speculative-attention-mode prefill with a supported prefill backend."
+        )
 
     def __init__(
         self,

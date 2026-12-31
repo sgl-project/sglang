@@ -89,7 +89,7 @@ EXPLICIT = {
     "/diffusion/compatibility_matrix": "/cookbook/diffusion/intro",
     "/diffusion/contributing": "/docs/sglang-diffusion/contributing",
     "/diffusion/disaggregation": "/docs/sglang-diffusion/disaggregation",
-    "/diffusion/performance/ring_sp_performance": "/docs/sglang-diffusion/ring_sp_performance",
+    "/diffusion/performance/ring_sp_performance": "/docs/sglang-diffusion/sequence_parallelism",
     "/diffusion/quantization": "/docs/sglang-diffusion/quantization",
     "/diffusion/support_new_models": "/docs/sglang-diffusion/support_new_models",
     # Diffusion pages dropped

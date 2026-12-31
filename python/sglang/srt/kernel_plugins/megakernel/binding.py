@@ -47,6 +47,7 @@ from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     ProviderBinding,
     _gather_tp,
     _local_phase,
+    active_flag,
     apply_provider_hooks,
     get_megakernel_selection,
     installed_megakernel,
@@ -790,7 +791,7 @@ def megakernel_agree(value: Any, *, what: str, group: Any = None) -> None:
     values = _gather_tp(value, group=group)
     if any(v != value for v in values):
         raise RuntimeError(
-            f"{FLAG}: the ranks' {what} differ: "
+            f"{active_flag()}: the ranks' {what} differ: "
             + "; ".join(f"rank {rank}: {v}" for rank, v in enumerate(values))
         )
 
@@ -1274,33 +1275,14 @@ class ForwardBinding(ProviderBinding):
                 used_mib,
                 context.deadline_s,
             )
-            dispatch = _Dispatch(
-                built=built,
-                original=model.forward,
-                binding=binding,
-                tensor_entry=installed.tensor_entry,
+            return _stage_forward(
+                model_runner,
+                spec=spec,
+                installed=installed,
+                prefill_graph=options.prefill_graph,
                 is_capturing=self.is_capturing,
+                log_prefix=self.log_prefix,
             )
-            forward = dispatch.wrapped()
-            prefill = (
-                _stage_prefill_body(model, spec=spec, dispatch=dispatch)
-                if options.prefill_graph
-                else None
-            )
-            capture = (
-                _CaptureCheck(spec=spec, dispatch=dispatch, log_prefix=self.log_prefix)
-                if _decode_graphs_enabled()
-                else None
-            )
-
-            def publish():
-                model.forward = forward
-                if prefill is not None:
-                    prefill()
-                if capture is not None:
-                    model_runner.capture_tail_hooks.append(capture)
-
-            return publish
 
         return MegakernelBuild(
             spec=spec,
@@ -1309,6 +1291,50 @@ class ForwardBinding(ProviderBinding):
             stage_dispatch=stage_dispatch,
             build_override=build_verify if tensor_entry is not None else None,
         )
+
+
+def _stage_forward(
+    model_runner: ModelRunner,
+    *,
+    spec: MegakernelSpec,
+    installed: _InstalledMegakernel,
+    prefill_graph: bool,
+    is_capturing: Callable[[], bool],
+    log_prefix: str = "",
+) -> Callable[[], None]:
+    """Prepare the forward and graph checks before publishing on any TP rank."""
+    dispatch = _Dispatch(
+        built=installed.built,
+        original=model_runner.model.forward,
+        binding=installed.binding,
+        tensor_entry=installed.tensor_entry,
+        is_capturing=is_capturing,
+    )
+    forward = dispatch.wrapped()
+    prefill = (
+        _stage_prefill_body(model_runner.model, spec=spec, dispatch=dispatch)
+        if prefill_graph
+        else None
+    )
+    capture = (
+        _CaptureCheck(
+            spec=spec,
+            dispatch=dispatch,
+            log_prefix=log_prefix,
+            entries_only=installed.entries_only,
+        )
+        if _decode_graphs_enabled()
+        else None
+    )
+
+    def publish():
+        model_runner.model.forward = forward
+        if prefill is not None:
+            prefill()
+        if capture is not None:
+            model_runner.capture_tail_hooks.append(capture)
+
+    return publish
 
 
 def _stage_prefill_body(
@@ -1338,9 +1364,15 @@ class _CaptureCheck:
     refuse a runner none of whose graphs do."""
 
     def __init__(
-        self, *, spec: MegakernelSpec, dispatch: _Dispatch, log_prefix: str = ""
+        self,
+        *,
+        spec: MegakernelSpec,
+        dispatch: _Dispatch,
+        log_prefix: str = "",
+        entries_only: bool = False,
     ):
         self.log_prefix = log_prefix
+        self.entries_only = entries_only
         self.spec, self.dispatch = spec, dispatch
         self.is_done = False
 
@@ -1359,9 +1391,9 @@ class _CaptureCheck:
             self.dispatch.binding.check_capture_aux(runner)
         self.dispatch.binding.assert_live()
         routed = sorted(bs for bs, step in captured.items() if step is not None)
-        if not routed:
+        if not routed and not self.entries_only:
             raise ValueError(
-                f"{FLAG}: none of the {len(captured)} captured decode graphs "
+                f"{active_flag()}: none of the {len(captured)} captured decode graphs "
                 f"(batch sizes {sorted(captured)}) runs {self.spec.name}"
             )
         logger.info(
@@ -1391,7 +1423,7 @@ def _decode_graphs_enabled() -> bool:
 def _refuse(reasons: list[str]) -> None:
     if reasons:
         raise ValueError(
-            f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
+            f"{active_flag()} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
 
 

@@ -13,9 +13,12 @@ from sglang.srt.distributed.device_communicators.vocab_exchange import (
     distributed_argmax,
 )
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
+from sglang.srt.kernel_plugins.megakernel.binding import megakernel_entry
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
+from sglang.srt.layers.attention.dsa.utils import (
+    should_use_eagle_draft_noseed_cuda_graph,
 )
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
@@ -273,6 +276,16 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     load_group=load_group,
                 )
             self._validate_draft_model_config()
+            if _is_mlu:
+                from sglang.srt.hardware_backend.mlu.speculative.config import (
+                    validate_dsa_draft_model,
+                )
+
+                validate_dsa_draft_model(
+                    target_worker.model_runner,
+                    self.draft_runner,
+                    self.speculative_algorithm,
+                )
             self._init_dsa_index_share_state()
             self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
             self._maybe_share_embed_before_pool_sizing()
@@ -587,6 +600,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self.draft_extend_attn_backend is not None:
             self.draft_runner.attn_backend = self.draft_extend_attn_backend
         self._configure_qsa_mtp_index_share()
+        from sglang.srt.kv_canary.gate import check_canary_backends
+
+        check_canary_backends(self.draft_runner)
         self.tree_mask_mode = default_tree_mask_mode()
 
         # Boot guard: every backend a draft forward reaches must carry its
@@ -720,6 +736,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
     def draft(self, batch: ScheduleBatch, *, with_topology: bool = False):
         draft_input: EagleDraftInput = batch.spec_info
+        if (
+            _is_mlu
+            and self.draft_attn_backend is not None
+            and draft_input.dsa_topk_indices is not None
+        ):
+            self.draft_attn_backend.remap_dsa_seed(
+                batch.reqs, draft_input.dsa_topk_indices
+            )
         forward_batch, can_run_decode_cuda_graph, iteration_ids = prepare_for_draft(
             draft_input,
             self.req_to_token_pool,
@@ -739,6 +763,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and self.seed_dsa_topk_from_draft_extend
             and draft_input.dsa_topk_indices is None
             and not get_parallel().attn_dp_enabled
+            and not should_use_eagle_draft_noseed_cuda_graph()
         ):
             can_run_decode_cuda_graph = False
         self.draft_runtime.begin_draft_round(
@@ -1224,6 +1249,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 and not batch.forward_mode.is_idle()
                 and self.speculative_num_steps > 0
             ):
+                # draft_extend may already have published shared_read_done_event on
+                # last_shared_read_runner before this tail draft reads req_to_token.
+                # Invalidate that publication so the scheduler falls back to the
+                # whole-forward barrier unless the tail draft publishes a later one.
+                self.last_shared_read_runner.shared_read_done_event = None
                 # PP tail-draft: draft the NEXT round's chain now -- earlier
                 # stages must have the tokens before running their half of the
                 # next verify forward, so drafting cannot wait for the next
@@ -1308,6 +1338,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
+        if (
+            _is_mlu
+            and self.draft_attn_backend is not None
+            and batch_output.next_draft_input.dsa_topk_indices is not None
+            and batch.tree_cache.supports_prefix_sharing()
+        ):
+            self.draft_attn_backend.save_dsa_prefill_slots(batch)
         if self._async_copy_disagg_draft_to_cpu and any(
             req is not batch.chunked_req for req in batch.reqs
         ):
