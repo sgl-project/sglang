@@ -16,6 +16,13 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
     Magi2BaseDiTLoader,
 )
 from sglang.multimodal_gen.runtime.loader.weights.hub import maybe_download_model
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    SnapshotOffloadStrategy,
+    is_fsdp_managed_module,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -32,6 +39,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.base_references import (
     Magi2BaseReferenceStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 class Magi2BasePipeline(ComposedPipelineBase):
@@ -74,6 +82,19 @@ class Magi2BasePipeline(ComposedPipelineBase):
         return super()._resolve_component_path(server_args, module_name, folder)
 
     def create_pipeline_stages(self, server_args):
+        if current_platform.is_npu() and not server_args.pin_cpu_memory:
+            # Async swap-out can exhaust pinned host memory even with pinning
+            # disabled. Layerwise offload already keeps its own CPU weights.
+            for name in self.component_loaders:
+                if (
+                    name == "tokenizer"
+                    or server_args.residency_mode(name) != COMPONENT_OFFLOAD
+                ):
+                    continue
+                if not is_fsdp_managed_module(self.get_module(name)):
+                    self.component_residency_strategies[name] = (
+                        SnapshotOffloadStrategy()
+                    )
         text_stage = Magi2BaseTextEncodingStage(
             text_encoder=self.get_module("text_encoder"),
             tokenizer=self.get_module("tokenizer"),

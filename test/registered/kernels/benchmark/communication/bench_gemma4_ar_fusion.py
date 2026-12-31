@@ -14,7 +14,6 @@ this sweep.
 
 from __future__ import annotations
 
-import atexit
 import os
 
 import torch
@@ -22,7 +21,6 @@ import torch.distributed as dist
 from sgl_kernel import rmsnorm
 from torch._C._distributed_c10d import _SymmetricMemory
 
-import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.benchmark import marker
 from sglang.kernels.jit.benchmark.marker.timing import _calculate_rotation_count
 from sglang.kernels.jit.benchmark.utils import get_benchmark_range, multigpu_bench_main
@@ -38,8 +36,8 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
 from sglang.srt.layers.communication.gemma4_ar_fusion import GROUP
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.multigpu import init_world_group_once
 
 register_cuda_ci(
     est_time=120,
@@ -68,14 +66,7 @@ PROVIDERS = ["stock", "fused", "fused-nocopy"]
 @cache_once
 def _init():
     local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="gloo")
-    ps._WORLD = coord = ps.init_world_group(
-        ranks=list(range(world_size)), local_rank=local_rank, backend="nccl"
-    )
-    get_parallel().override_permanently(world_group=coord)
-    atexit.register(dist.destroy_process_group)
+    coord = init_world_group_once(non_default_stream=False, silence_logging=False)
     # The production configuration: tuned size bands and workspace sizes. The
     # fused kernel borrows this plane's barriers, as it does in the model.
     comm = CustomAllReduceV2(coord.cpu_group, torch.device(f"cuda:{local_rank}"))

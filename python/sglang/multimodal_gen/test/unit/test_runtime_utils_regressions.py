@@ -12,7 +12,10 @@ import requests
 from PIL import Image, UnidentifiedImageError
 
 from sglang.multimodal_gen.runtime.utils import common, vision
-from sglang.multimodal_gen.runtime.utils.image_io import save_base64_image_to_path
+from sglang.multimodal_gen.runtime.utils.image_io import (
+    save_base64_image_to_path,
+    save_image_bytes_to_path,
+)
 from sglang.srt.multimodal.media_io import get_mm_http_session
 
 # A public literal avoids DNS; the tests mock the HTTP transfer.
@@ -149,6 +152,23 @@ def test_media_type_with_newline_is_rejected(tmp_path):
             "data:image/p\nng;base64,aGVsbG8=", str(tmp_path / "upload")
         )
     assert not any("\n" in p.name for p in tmp_path.rglob("*"))
+
+
+def test_save_base64_image_preserves_budget_error_and_relative_path(
+    tmp_path, monkeypatch
+):
+    """Image uploads must report budget exhaustion and accept bare filenames."""
+    from sglang.srt.multimodal.media_budget import MediaBudgetExceeded, media_budget
+
+    encoded = base64.b64encode(b"1234567890").decode()
+    with media_budget(4):
+        with pytest.raises(MediaBudgetExceeded):
+            save_base64_image_to_path(
+                f"data:image/png;base64,{encoded}", str(tmp_path / "upload")
+            )
+    monkeypatch.chdir(tmp_path)
+    assert save_image_bytes_to_path(b"abc", "upload.png") == "upload.png"
+    assert (tmp_path / "upload.png").read_bytes() == b"abc"
 
 
 def test_bool_env_var_warning_is_deduplicated_per_variable(monkeypatch):
