@@ -16,7 +16,7 @@ from sglang.srt.function_call.utils import safe_ast_parse
 
 logger = logging.getLogger(__name__)
 
-_PYTHONIC_CALL_START_RE = re.compile(r"\[[a-zA-Z]\w*\(")
+_PYTHONIC_CALL_START_RE = re.compile(r"\[[a-zA-Z]\w*\((?:\)|[a-zA-Z]\w*=)")
 
 
 def _skip_python_string(text: str, start: int) -> int:

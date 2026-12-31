@@ -925,7 +925,7 @@ class TestPythonicDetector(unittest.TestCase):
         must reject adversarial inputs quickly while still matching valid calls
         preceded by prose apostrophes or non-call brackets."""
         poc = "[" + "".join(f"get_weather(location={i})" for i in range(16))
-        repeated_openers = "[get_weather(" * 5000
+        repeated_openers = "[get_weather(location=" * 5000
 
         start = time.perf_counter()
         self.assertFalse(self.detector.has_tool_call(poc))
@@ -935,6 +935,22 @@ class TestPythonicDetector(unittest.TestCase):
             self.detector.detect_and_parse(repeated_openers, self.tools).calls, []
         )
         self.assertLess(time.perf_counter() - start, 1.0)
+
+        # Bracketed expressions with positional arguments must remain normal text.
+        for positional in (
+            "The answer is [len(s)] for the list.",
+            '[get_weather("Paris")]',
+        ):
+            self.assertFalse(self.detector.has_tool_call(positional))
+            res = self.detector.detect_and_parse(positional, self.tools)
+            self.assertEqual(res.normal_text, positional)
+            self.assertEqual(res.calls, [])
+
+        # Zero-argument calls still match the opener shape.
+        self.assertTrue(self.detector.has_tool_call("[get_weather()]"))
+        empty_res = self.detector.detect_and_parse("[get_weather()]", self.tools)
+        self.assertEqual([c.name for c in empty_res.calls], ["get_weather"])
+        self.assertEqual(json.loads(empty_res.calls[0].parameters), {})
 
         # Prose apostrophes, non-call brackets, and literal ']' inside strings
         # must still locate the call accurately.
