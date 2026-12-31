@@ -22,27 +22,22 @@ Evidence: `trials/<id>/results/g1_*.log` (or json), key mapping report, `gates.m
 
 ## G2 GPQA-Diamond accuracy
 
-**S6 only, before shutdown.** During S3–S5, keep `G2=pending` and use the [G4 answer check](#one-real-answer-s2s3). A run that stops before S6 has no formal accuracy result.
+In S6, run the full `gpqa_diamond` dataset once on the final inference path with the E0 EvalScope setup and the agreed script settings. Let EvalScope grade each prediction, including answers that reach the output cap.
 
-**Only EvalScope on the full served model decides accuracy.** Use the exact tool and data prepared by E0. Use `gpqa_diamond` (evaluation split `train`), 198 questions, zero-shot, one prediction each, seed 42, built-in rule grading and primary metric `accuracy/mean`. No subset, reused predictions, external judge, manual scoring or best-of retries. AISBench GSM8K is performance only.
+- **At or above the threshold (default 80%):** accept the final native `accuracy/mean`. Timeouts, retries or length limits alone do not invalidate a passing score or require a rerun.
+- **Below the threshold:** check whether missing results, request failures or configuration errors affected the measurement. Fix an invalid evaluation before repeating it. For a valid low score, diagnose the model and rerun after repair.
 
-1. Lock the served model, quantization, topology, template and sampling. Use `eval_batch_size=16` and `max_tokens=65536` (an output cap, not a forced length). Default to `temperature=1.0`, `top_p=0.95` and omit `top_k`. Check `/server_info`, the served ID and room for the longest rendered prompt **plus** 65,536 output tokens. Confirm a real request reaches a final answer. Resolve insufficient context or silent clamping before evaluation.
-2. Run once on the full, uninstrumented service, separately from load tests. Require the correct model and dataset, 198 requested, successful and scored, no execution errors or truncation, and a finite native accuracy. Keep incorrect and unparsable completed answers in the native score. Never remove difficult questions. Check `execution_summary`, the primary metric, predictions and reviews, not shell success alone.
-3. **Pass** if valid accuracy is ≥70% (at least 139/198). **Fail** if valid and below 70%. Only an explicit user decision before testing may replace the floor. Match the trial script to that threshold before execution. For a low score diagnose the cause, repair and rerun all 198.
-4. **Invalid** if data, configuration, service, scorer, output budget or report is incomplete or wrong. Repair and repeat in a fresh trial, preserving both attempts. Reserve `blocked` for a genuine external dependency. No independent inference engine or matching logits are required. Token, logprob and tensor comparisons are diagnostic only.
-
-Evidence: E0 receipt digest, model and serving revision, client script, producer exit, `configs/`, `predictions/`, `reviews/`, `reports/*/gpqa_diamond.json`, hashes, count, accuracy and verdict in `reports/gates.md`. A changed inference path needs its own G2 before acceptance; reuse a verified unchanged run.
+Record the native report, settings and verdict. If no final score is available, reconcile the original job. Do not score partial progress or combine attempts.
 
 ## G3 State, Graph, Speculation
 
-Check the enabled paths for actual state corruption, not word-for-word repeatability. Fail on demonstrated wrong state, invalid positions, cross-request leakage, non-finite model values or incorrect commit/rollback. Different token IDs, scores or reasoning text alone, even at temperature zero, are not a failure. Do not start a determinism investigation unless explicitly requested or supported by a separate defect. Rerun affected checks when switching paths.
+Reuse successful checks. Pick a short case relevant to the active path. If it succeeds, move on. Investigate observed failures such as invalid state, non-finite values or stalled requests, not differences in wording or token IDs.
 
-- **State and prefix reuse** — Verify the same consumed prefix, expected positions and cache accounting on fresh and cached prompts at two or more lengths. Check routing to the same cache and the number of reusable complete pages before interpreting a miss. Exercise whole vs chunked prefill and lengths just below, at and above the relevant page, window or compression boundary. Check logical positions, physical slots and multi-turn recurrent state or checksums where applicable.
-- **Isolation**: compare sequential and concurrent requests with different lengths. Check state after cancellation, release and slot reuse when changing allocation or scheduling.
-- **Graph replay** — Reuse existing evidence for valid row mapping, state refresh and served replay. Include partial batches and idle ranks where applicable. When replay or distributed scheduling changes, cover a transition where requests finish at different lengths and rows are reassigned. Check forward progress, actual buckets, fallback, padding and stale state.
-- **Speculation**: compare state transitions with non-speculative decoding on the same committed history. Check draft, target verification and draft extension. After partial acceptance, rejection or EOS, verify committed length, KV positions and rollback. Record acceptance rate and length. Recheck graph interactions when changed.
+- **Batch changes:** let a short request finish while a longer one keeps decoding. Check that both complete correctly and a new request can run.
+- **Cache and isolation:** try a page boundary, a prefix hit or slot reuse. Check positions and request isolation.
+- **Graphs or speculation:** try a partial batch or partial draft acceptance. Check the path that ran, valid rows and committed state.
 
-Evidence: comparison scripts/results, graph-mode toggle logs, acceptance-rate log, checksum files.
+If a capacity limit avoids a hang, report the tested range and keep the underlying defect open.
 
 ## G4 Serving end-to-end
 

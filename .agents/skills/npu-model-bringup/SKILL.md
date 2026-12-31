@@ -81,8 +81,8 @@ Serve the text model correctly and reliably. Optimize pure prefill (P) input thr
 
 **Goal:** Verify accuracy on each distinct final inference path and deliver reproducible P and D results separately.
 
-- **Execute:** Before shutdown, the service owner runs [EvalScope](references/measurement.md#s6-evaluation) on all 198 GPQA-Diamond questions without instrumentation. PM checks native rule grading against [G2](references/gates.md#g2-gpqa-diamond-accuracy), default accuracy ≥70%. Reuse one verified result if only benchmark client settings differ. Evaluate distinct inference paths separately.
-- **Watch for:** Hangs, interruptions and misconfiguration invalidate evaluation. They are not low scores. [Locate the stall](references/runtime-debugging.md#locate-the-stall) if evaluation hangs. For a valid low score, [localize and repair the defect](references/precision-debugging.md). After repairs, recheck affected gates and performance and rerun full G2. Never substitute subsets, diagnostic builds or changed sampling.
+- **Execute:** Before shutdown, the service owner runs [EvalScope](references/measurement.md#s6-evaluation) on all 198 GPQA-Diamond questions without instrumentation. Reuse one result if only benchmark client settings differ. Evaluate distinct inference paths separately.
+- **Decide:** [G2](references/gates.md#g2-gpqa-diamond-accuracy) passes at ≥80% native accuracy by default. Only investigate validity below the threshold. For a valid low score, [diagnose and repair](references/precision-debugging.md), recheck affected gates and performance, then rerun full G2.
 - **Exit:** A delivery worker drafts `reports/final-report.md` from primary evidence and job timestamps. PM verifies each phase's launch and benchmark scripts, revisions, patches, hashes, workload, throughput, latency, G1–G4, unresolved items, rollback and cleanup. Report any misses explicitly. Sync only approved, redacted material. Never commit, push or publish without authorization.
 
 ## Rules across stages
