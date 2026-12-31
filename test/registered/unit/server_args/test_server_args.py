@@ -2086,6 +2086,42 @@ class TestPlatformKVCacheDtypeCompatibility(CustomTestCase):
                 )
 
 
+class TestFP8KFP4VCompatibility(CustomTestCase):
+    @override_platform(is_cuda=True, device_sm=86)
+    def test_cli_and_incompatible_layouts(self):
+        from sglang.test.pool_configurator_fixtures import make_model_runner
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        args = ServerArgs.from_cli_args(
+            parser.parse_args(
+                [
+                    "--model-path",
+                    "dummy",
+                    "--kv-cache-dtype",
+                    "fp8k_fp4v",
+                    "--attention-backend",
+                    "triton",
+                ]
+            )
+        )
+        args._model_config = make_model_runner(self).model_config
+        handle_kv4_compatibility(args)
+        for target, field, value, message in (
+            (args, "prefill_attention_backend", "fa4", "triton"),
+            (args, "decode_attention_backend", "flashinfer", "triton"),
+            (args, "disaggregation_mode", "decode", "disaggregation"),
+            (args, "enable_unified_memory", True, "unified"),
+            (args._model_config, "attention_arch", AttentionArch.MLA, "MLA"),
+            (args._model_config, "is_hybrid_swa", True, "hybrid"),
+            (args._model_config, "head_dim", 96, "64 or 128"),
+            (args._model_config, "v_head_dim", 128, "equal"),
+        ):
+            with self.subTest(field=field), patch.object(target, field, value):
+                with self.assertRaisesRegex(ValueError, message):
+                    handle_kv4_compatibility(args)
+
+
 class TestMxfp8KVCacheCompatibility(CustomTestCase):
     """MXFP8 KV cache: Blackwell for any model; SM90 only for Inkling 2, whose
     decode kernel is the only SM90 reader of MXFP8 pages."""

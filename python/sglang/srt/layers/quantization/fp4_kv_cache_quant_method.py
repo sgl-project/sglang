@@ -41,7 +41,12 @@ from typing import Iterable, Optional
 import torch
 from torch import Tensor
 
-from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_MAX
+from sglang.srt.layers.quantization.kvfp4_tensor import (
+    E2M1_MAX,
+    E2M1_VALUES,
+    FLOAT8_E4M3_MAX,
+    _nvfp4_quantize_torch,
+)
 from sglang.srt.runtime_context import get_platform
 
 
@@ -58,6 +63,7 @@ class KVCacheAttentionAccessKind(str, Enum):
     DEQUANT_WORKSPACE = "dequant_workspace"
     # Attention backend directly consumes FP4 KV cache storage and scales.
     NATIVE_FP4 = "native_fp4"
+    FUSED = "fused"
 
 
 @dataclass(frozen=True)
@@ -1010,6 +1016,102 @@ class FP4E4M3Block16KVCacheMethod(KVCacheQuantMethodBase):
         return head_num * per_head * num_layers * 2 * kv_size
 
 
+class FP8KFP4VKVCacheMethod(KVCacheQuantMethodBase):
+    """E4M3 keys and [E2M1 pairs | E4M3 block scales] value rows.
+
+    Attention applies layer scales as for plain FP8. Slot moves and CPU
+    copies carry the block scales with the value payload. Keys need no
+    per-token scale.
+    """
+
+    name = "fp8k_fp4v"
+    SCALE_BLOCK_SIZE = 16
+
+    def __init__(self, *, num_layers=None, device=None, page_size=None):
+        pass
+
+    def configure_attention_backends(self, prefill_backend, decode_backend):
+        super().configure_attention_backends(prefill_backend, decode_backend)
+        if len(self.active_attention_accesses()) != 2:
+            raise ValueError("fp8k_fp4v requires triton for both prefill and decode.")
+
+    @classmethod
+    def value_row_bytes(cls, head_dim):
+        if head_dim not in (64, 128):
+            raise ValueError("fp8k_fp4v requires head dimension 64 or 128.")
+        return head_dim // 2 + head_dim // cls.SCALE_BLOCK_SIZE
+
+    def compute_cell_size(self, head_num, head_dim, num_layers, kv_size):
+        return head_num * num_layers * (head_dim + self.value_row_bytes(head_dim))
+
+    def create_buffers(self, size, head_num, head_dim, layer_num, device):
+        def buffers(width):
+            return [
+                torch.zeros((size, head_num, width), dtype=torch.uint8, device=device)
+                for _ in range(layer_num)
+            ]
+
+        return {
+            "k_buffer": buffers(head_dim),
+            "v_buffer": buffers(self.value_row_bytes(head_dim)),
+            "store_dtype": torch.uint8,
+        }
+
+    def quantize_and_store(
+        self,
+        k_buffer,
+        v_buffer,
+        k_scale_buffer,
+        v_scale_buffer,
+        loc,
+        cache_k,
+        cache_v,
+        k_scale=None,
+        v_scale=None,
+        native_k_scale_buffer=None,
+        native_v_scale_buffer=None,
+    ):
+        heads, dim = k_buffer.shape[1:]
+        keys = cache_k.view(-1, heads, dim)
+        values = cache_v.view(-1, heads, dim)
+        if keys.is_cuda:
+            from sglang.kernels.ops.kvcache.fp8k_fp4v import store_fp8k_fp4v
+
+            store_fp8k_fp4v(keys, values, loc, k_buffer, v_buffer, k_scale, v_scale)
+            return
+
+        if k_scale is not None:
+            keys = keys.float() / k_scale
+        packed, scales = _nvfp4_quantize_torch(
+            values.reshape(-1, dim),
+            torch.as_tensor(1.0 if v_scale is None else v_scale),
+        )
+        k_buffer[loc] = (
+            keys.clamp(-FLOAT8_E4M3_MAX, FLOAT8_E4M3_MAX)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        v_buffer[loc] = torch.cat((packed, scales), dim=-1).view(
+            -1, heads, v_buffer.shape[-1]
+        )
+
+    def dequantize_kv_tensor(self, fp4_tensor, scales, layer_id, dtype=None):
+        if scales is None:
+            return fp4_tensor.view(torch.float8_e4m3fn).to(dtype or _BF16)
+        codes = torch.stack((fp4_tensor & 15, fp4_tensor >> 4), dim=-1).flatten(-2)
+        values = fp4_tensor.new_tensor(E2M1_VALUES, dtype=torch.float32)[codes.long()]
+        factors = scales.view(torch.float8_e4m3fn).float()
+        return (values * factors.repeat_interleave(self.SCALE_BLOCK_SIZE, dim=-1)).to(
+            dtype or _BF16
+        )
+
+    def dequantize_prev_kv(self, k_fp4, k_scales, v_fp4, v_scales, layer_id):
+        return (
+            self.dequantize_kv_tensor(k_fp4, k_scales, layer_id),
+            self.dequantize_kv_tensor(v_fp4, v_scales, layer_id),
+        )
+
+
 # Registry: method name -> attention access rules.
 _PREFILL = KVCacheAttentionPhase.PREFILL
 _DECODE = KVCacheAttentionPhase.DECODE
@@ -1031,6 +1133,7 @@ _FP4_MX_MHA_BACKENDS = frozenset(
 )
 _FP4_MX_PREFILL_BACKENDS = _FP4_MX_MHA_BACKENDS | frozenset({"fa4"})
 _CPU_FP8_BACKENDS = frozenset({"intel_amx"})
+_TRITON_BACKENDS = frozenset({"triton"})
 
 
 def _backend_matcher(backends) -> KVCacheBackendMatcher:
@@ -1110,6 +1213,17 @@ KV_CACHE_ATTENTION_ACCESS_REGISTRY: dict[str, tuple[KVCacheAttentionAccess, ...]
         _plain(_PREFILL, _ANY_BACKEND, _FP4_E4M3_SCALE, _BF16),
         _plain(_DECODE, _ANY_BACKEND, _FP4_E4M3_SCALE, _BF16),
     ),
+    FP8KFP4VKVCacheMethod.name: (
+        _plain(_PREFILL, _TRITON_BACKENDS, FP8KFP4VKVCacheMethod.name, _BF16),
+        KVCacheAttentionAccess(
+            _DECODE,
+            KVCacheAttentionAccessKind.FUSED,
+            _backend_matcher(_TRITON_BACKENDS),
+            storage_dtype=torch.uint8,
+            attention_kv_dtype=torch.uint8,
+            scale_recipe=FP8KFP4VKVCacheMethod.name,
+        ),
+    ),
 }
 
 
@@ -1119,6 +1233,7 @@ KV_CACHE_QUANT_REGISTRY: dict[str, type[KVCacheQuantMethodBase]] = {
     "nvfp4": NVFP4KVCacheMethod,
     "fp4_mx_block16": FP4MXBlock16KVCacheMethod,
     "fp4_e4m3_block16": FP4E4M3Block16KVCacheMethod,
+    "fp8k_fp4v": FP8KFP4VKVCacheMethod,
 }
 
 
@@ -1133,7 +1248,7 @@ def resolve_kv_cache_quant(kv_cache_dtype) -> Optional[str]:
             raise ValueError(
                 "FP4 KV cache storage dtype does not identify the recipe. "
                 "Pass the explicit --kv-cache-dtype value: 'nvfp4', 'fp4_mx_block16' "
-                "or 'fp4_e4m3_block16'."
+                "'fp4_e4m3_block16' or 'fp8k_fp4v'."
             )
         return None
 

@@ -129,6 +129,14 @@ def mxfp8_kv_via_bf16(*, platform) -> bool:
     return platform.is_sm90 or platform.is_sm120
 
 
+def validate_fp8k_fp4v_head_dims(head_dim: int, v_head_dim: int) -> None:
+    if head_dim not in (64, 128) or head_dim != v_head_dim:
+        raise ValueError(
+            "--kv-cache-dtype=fp8k_fp4v requires equal K/V head dimensions "
+            f"of 64 or 128, got {head_dim} and {v_head_dim}."
+        )
+
+
 def configure_kv_cache_dtype(
     *,
     server_args_kv_cache_dtype: str,
@@ -186,7 +194,12 @@ def configure_kv_cache_dtype(
         # Startup and backend checks allow int8 KV caching for DSA on Ascend A2
         # and for MHA, GQA and MLA on Cambricon MLU.
         kv_cache_dtype = torch.int8
-    elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
+    elif server_args_kv_cache_dtype in (
+        "nvfp4",
+        "fp4_mx_block16",
+        "fp4_e4m3_block16",
+        "fp8k_fp4v",
+    ):
         if hasattr(torch, "float4_e2m1fn_x2"):
             kv_cache_dtype = torch.float4_e2m1fn_x2
             logger.warning(

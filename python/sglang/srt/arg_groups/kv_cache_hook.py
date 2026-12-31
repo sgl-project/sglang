@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,
     mxfp8_kv_via_bf16,
+    validate_fp8k_fp4v_head_dims,
 )
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
@@ -250,10 +251,48 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
         )
 
 
+def _validate_fp8k_fp4v(server_args: Any) -> None:
+    cfg = resolved_view(server_args)
+    flag = "--kv-cache-dtype=fp8k_fp4v"
+    if cfg.speculative_draft_kv_cache_dtype == "fp8k_fp4v" or cfg.speculative_algorithm:
+        raise ValueError(f"{flag} does not support speculative decoding.")
+    platform = get_platform()
+    if not platform.is_cuda or platform.device_sm < 86:
+        raise ValueError(f"{flag} requires CUDA SM86 or newer.")
+    if attention_backends_of(cfg) != ("triton", "triton"):
+        raise ValueError(
+            f"{flag} requires --attention-backend triton for prefill and decode."
+        )
+    model = model_config_of(server_args)
+    if use_mla_backend(server_args) or model.is_hybrid_swa or mambaish_config(model):
+        raise ValueError(
+            f"{flag} requires dense MHA/GQA/MQA, not MLA or hybrid models."
+        )
+    validate_fp8k_fp4v_head_dims(model.head_dim, model.v_head_dim)
+    for option, enabled in (
+        ("--dcp-size > 1", cfg.dcp_size > 1),
+        ("--disaggregation-mode", cfg.disaggregation_mode != "null"),
+        ("--enable-unified-memory", cfg.enable_unified_memory),
+        ("--enable-page-major-kv-layout", cfg.enable_page_major_kv_layout),
+        ("--enable-kv-cache-sharding", cfg.enable_kv_cache_sharding),
+        ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
+        ("--enable-lmcache", cfg.enable_lmcache),
+        ("--enable-hisparse", cfg.enable_hisparse),
+        ("--prefill-only-disable-kv-cache", cfg.prefill_only_disable_kv_cache),
+        ("HND layout", envs.SGLANG_USE_HND_KVCACHE.get()),
+    ):
+        if enabled:
+            raise ValueError(f"{flag} does not support {option}.")
+
+
 def handle_kv4_compatibility(server_args: Any) -> None:
     """Check FP4 KV cache compatibility with the attention backend"""
 
     cfg = resolving_view(server_args)
+
+    if "fp8k_fp4v" in (cfg.kv_cache_dtype, cfg.speculative_draft_kv_cache_dtype):
+        _validate_fp8k_fp4v(server_args)
+        return
 
     if cfg.kv_cache_dtype == "mxfp4":
         if not get_platform().is_npu:

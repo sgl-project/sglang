@@ -82,6 +82,7 @@ from sglang.srt.mem_cache.kv_cache_dtype import (
     kv_cache_dtype_skip_layers_swa_dtype,
     mxfp8_kv_via_bf16,
     resolve_indexer_quant_mode,
+    validate_fp8k_fp4v_head_dims,
 )
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -771,6 +772,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 )
 
                 quant_name = resolve_kv_cache_quant(kvc.kv_cache_dtype_str)
+                if quant_name == "fp8k_fp4v":
+                    validate_fp8k_fp4v_head_dims(
+                        model_config.head_dim, model_config.v_head_dim
+                    )
                 if quant_name is None:
                     raise ValueError(
                         "FP4 storage dtype requires an explicit KV recipe name."

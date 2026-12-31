@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Row-selective Triton kernels for block-16 FP4-MX KV caches (`fp4_mx_block16`).
+"""Row-selective Triton attention for fp4_mx_block16 and fp8k_fp4v.
 
 Avoids full-pool KV dequantization by:
 1. Fusing on-the-fly FP4 dequantization into the split-KV Triton decode stage-1 kernel
@@ -40,6 +40,10 @@ from sglang.kernels.ops.attention.decode_attention import (
     tanh,
 )
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 
 _TORCH_TO_TL_DTYPE = {
     torch.bfloat16: tl.bfloat16,
@@ -78,31 +82,27 @@ def _ue8m0_to_f32(scale_byte):
 
 
 @triton.jit
-def _dequant_fp4_mx_row_1d(
-    packed_bytes,
-    scale_bytes,
-    BLOCK_D: tl.constexpr,
-):
-    """Dequantize one packed FP4-MX row `[BLOCK_D // 2]` + `[BLOCK_D // 16]` -> `[BLOCK_D]`."""
-    BLOCK_GROUPS: tl.constexpr = BLOCK_D // 16
-    packed_i32 = packed_bytes.to(tl.int32).reshape(BLOCK_GROUPS, 8)
-    scale_f32 = _ue8m0_to_f32(scale_bytes).reshape(BLOCK_GROUPS, 1)
-    lo = _e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
-    hi = _e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
-    return tl.interleave(lo, hi).reshape(BLOCK_D)
+def _e4m3_to_f32(data):
+    if data.dtype == tl.uint8:
+        return e4m3_from_byte(data)
+    return data.to(tl.float32)
 
 
 @triton.jit
-def _dequant_fp4_mx_tile_2d(
+def _dequant_fp4_tile(
     packed_bytes,
     scale_bytes,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    E4M3: tl.constexpr = False,
 ):
-    """Dequantize a 2D FP4-MX tile `[BLOCK_N, BLOCK_D // 2]` + `[BLOCK_N, BLOCK_D // 16]`."""
     BLOCK_GROUPS: tl.constexpr = BLOCK_D // 16
     packed_i32 = packed_bytes.to(tl.int32).reshape(BLOCK_N, BLOCK_GROUPS, 8)
-    scale_f32 = _ue8m0_to_f32(scale_bytes).reshape(BLOCK_N, BLOCK_GROUPS, 1)
+    if E4M3:
+        scales = _e4m3_to_f32(scale_bytes)
+    else:
+        scales = _ue8m0_to_f32(scale_bytes)
+    scale_f32 = scales.reshape(BLOCK_N, BLOCK_GROUPS, 1)
     lo = _e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
     hi = _e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
     return tl.interleave(lo, hi).reshape(BLOCK_N, BLOCK_D)
@@ -147,22 +147,20 @@ def _gather_dequant_fp4_block16_kv_kernel(
             return
     slot = tl.load(kv_indices_ptr + tok_idx * stride_idx).to(tl.int64)
 
-    BLOCK_HALF_DK: tl.constexpr = BLOCK_DK // 2
-    BLOCK_GRP_K: tl.constexpr = BLOCK_DK // 16
-    offs_hdk = tl.arange(0, BLOCK_HALF_DK)
-    offs_gk = tl.arange(0, BLOCK_GRP_K)
-    k_packed = tl.load(
-        k_fp4_ptr + slot * stride_k_bs + head_idx * stride_k_h + offs_hdk,
-        mask=offs_hdk < (Lk // 2),
-        other=0,
-    )
-    k_sb = tl.load(
-        k_scale_ptr + slot * stride_ks_bs + head_idx * stride_ks_h + offs_gk,
-        mask=offs_gk < (Lk // 16),
-        other=0,
-    )
-    k_val = _dequant_fp4_mx_row_1d(k_packed, k_sb, BLOCK_DK)
     offs_dk = tl.arange(0, BLOCK_DK)
+    key_row = k_fp4_ptr + slot * stride_k_bs + head_idx * stride_k_h
+    if k_scale_ptr is None:
+        k_val = _e4m3_to_f32(tl.load(key_row + offs_dk))
+    else:
+        offs_hdk = tl.arange(0, BLOCK_DK // 2)
+        offs_gk = tl.arange(0, BLOCK_DK // 16)
+        k_packed = tl.load(key_row + offs_hdk, mask=offs_hdk < Lk // 2, other=0)
+        k_sb = tl.load(
+            k_scale_ptr + slot * stride_ks_bs + head_idx * stride_ks_h + offs_gk,
+            mask=offs_gk < (Lk // 16),
+            other=0,
+        )
+        k_val = _dequant_fp4_tile(k_packed, k_sb, 1, BLOCK_DK).reshape(BLOCK_DK)
     tl.store(
         out_k_ptr + tok_idx * stride_ok_bs + head_idx * stride_ok_h + offs_dk,
         k_val.to(out_k_ptr.dtype.element_ty),
@@ -181,9 +179,11 @@ def _gather_dequant_fp4_block16_kv_kernel(
     v_sb = tl.load(
         v_scale_ptr + slot * stride_vs_bs + head_idx * stride_vs_h + offs_gv,
         mask=offs_gv < (Lv // 16),
-        other=0,
+        other=0.0,
     )
-    v_val = _dequant_fp4_mx_row_1d(v_packed, v_sb, BLOCK_DV)
+    v_val = _dequant_fp4_tile(v_packed, v_sb, 1, BLOCK_DV, k_scale_ptr is None).reshape(
+        BLOCK_DV
+    )
     offs_dv = tl.arange(0, BLOCK_DV)
     tl.store(
         out_v_ptr + tok_idx * stride_ov_bs + head_idx * stride_ov_h + offs_dv,
@@ -202,10 +202,26 @@ def _reshape_block16_scales_3d(
     return scale_u8.reshape(expected_shape)
 
 
+def _block16_views(keys, k_scale, values, v_scale):
+    rows, heads, width = keys.shape
+    dim = values.shape[2] * 2
+    if k_scale is None:
+        if width not in (64, 128) or width != dim:
+            raise ValueError("fp8k_fp4v requires equal K/V dimensions of 64 or 128.")
+        if v_scale.shape != (rows, heads, dim // 16):
+            raise ValueError("fp8k_fp4v requires one E4M3 scale per 16 values.")
+        dtype = torch.uint8 if fp8_loads_from_bytes() else torch.float8_e4m3fn
+        return keys.view(dtype), None, v_scale.view(dtype), (0, 0)
+    key_scales = _reshape_block16_scales_3d(k_scale, rows, heads, width * 2)
+    value_scales = _reshape_block16_scales_3d(v_scale, rows, heads, dim)
+    assert key_scales.stride(2) == 1
+    return keys, key_scales, value_scales, key_scales.stride()[:2]
+
+
 @torch.compiler.disable
 def gather_dequant_fp4_block16_kv(
     k_fp4: torch.Tensor,
-    k_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
     v_fp4: torch.Tensor,
     v_scale: torch.Tensor,
     kv_indices: torch.Tensor,
@@ -213,15 +229,15 @@ def gather_dequant_fp4_block16_kv(
     kv_indptr: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather and dequantize only the active `kv_indices` rows from packed FP4-MX pools.
+    """Gather active slot rows. No K block scales means E4M3 K and V scales.
 
     When ``kv_indptr`` is supplied, entries at or past ``kv_indptr[-1]`` are skipped on
     device so over-allocated buffers (e.g. deterministic tile-aligned SWA ``kv_indices``)
     never dereference uninitialized tail entries.
     """
-    pool_size, head_num, half_dk = k_fp4.shape
+    _, head_num, key_bytes = k_fp4.shape
     half_dv = v_fp4.shape[2]
-    dk = half_dk * 2
+    dk = key_bytes if k_scale is None else key_bytes * 2
     dv = half_dv * 2
     assert dk % 16 == 0 and dv % 16 == 0
     assert kv_indices.ndim == 1
@@ -236,10 +252,11 @@ def gather_dequant_fp4_block16_kv(
     if num_tokens == 0:
         return out_k, out_v
 
-    k_scale_3d = _reshape_block16_scales_3d(k_scale, pool_size, head_num, dk)
-    v_scale_3d = _reshape_block16_scales_3d(v_scale, pool_size, head_num, dv)
+    k_fp4, k_scale_3d, v_scale_3d, scale_strides = _block16_views(
+        k_fp4, k_scale, v_fp4, v_scale
+    )
     assert k_fp4.stride(2) == 1 and v_fp4.stride(2) == 1
-    assert k_scale_3d.stride(2) == 1 and v_scale_3d.stride(2) == 1
+    assert v_scale_3d.stride(2) == 1
 
     has_live_end = kv_indptr is not None and kv_indptr.numel() > 0
     if has_live_end:
@@ -260,8 +277,7 @@ def gather_dequant_fp4_block16_kv(
         kv_indptr.stride(0) if has_live_end else 1,
         k_fp4.stride(0),
         k_fp4.stride(1),
-        k_scale_3d.stride(0),
-        k_scale_3d.stride(1),
+        *scale_strides,
         v_fp4.stride(0),
         v_fp4.stride(1),
         v_scale_3d.stride(0),
@@ -278,6 +294,43 @@ def gather_dequant_fp4_block16_kv(
         num_warps=2,
     )
     return out_k, out_v
+
+
+@triton.jit
+def _load_key_tile(
+    keys,
+    scales,
+    slots,
+    head,
+    valid,
+    stride_kt,
+    stride_kh,
+    stride_st,
+    stride_sh,
+    DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    base = keys + slots[:, None] * stride_kt + head * stride_kh
+    if scales is None:
+        raw = tl.load(
+            base + tl.arange(0, BLOCK_D)[None, :], mask=valid[:, None], other=0.0
+        )
+        return _e4m3_to_f32(raw)
+    else:
+        cols = tl.arange(0, BLOCK_D // 2)
+        groups = tl.arange(0, BLOCK_D // 16)
+        packed = tl.load(
+            base + cols[None, :],
+            mask=valid[:, None] & (cols[None, :] < DIM // 2),
+            other=0,
+        )
+        factors = tl.load(
+            scales + slots[:, None] * stride_st + head * stride_sh + groups[None, :],
+            mask=valid[:, None] & (groups[None, :] < DIM // 16),
+            other=0,
+        )
+        return _dequant_fp4_tile(packed, factors, BLOCK_N, BLOCK_D)
 
 
 @triton.jit
@@ -332,16 +385,10 @@ def _fwd_kernel_fp4_block16_stage1(
     mask_d = offs_d < Lk
     mask_dv = offs_dv < Lv
 
-    BLOCK_HALF_DK: tl.constexpr = BLOCK_DMODEL // 2
-    BLOCK_GRP_K: tl.constexpr = BLOCK_DMODEL // 16
     BLOCK_HALF_DV: tl.constexpr = BLOCK_DV // 2
     BLOCK_GRP_V: tl.constexpr = BLOCK_DV // 16
-    offs_hdk = tl.arange(0, BLOCK_HALF_DK)
-    offs_gk = tl.arange(0, BLOCK_GRP_K)
     offs_hdv = tl.arange(0, BLOCK_HALF_DV)
     offs_gv = tl.arange(0, BLOCK_GRP_V)
-    mask_hdk = offs_hdk < (Lk // 2)
-    mask_gk = offs_gk < (Lk // 16)
     mask_hdv = offs_hdv < (Lv // 2)
     mask_gv = offs_gv < (Lv // 16)
 
@@ -369,8 +416,6 @@ def _fwd_kernel_fp4_block16_stage1(
 
     if split_kv_end > split_kv_start:
         q = tl.load(Q + off_q, mask=mask_d, other=0.0)
-        base_k = cur_kv_head * stride_k_h + offs_hdk[None, :]
-        base_ks = cur_kv_head * stride_ks_h + offs_gk[None, :]
         base_v = cur_kv_head * stride_v_h + offs_hdv[None, :]
         base_vs = cur_kv_head * stride_vs_h + offs_gv[None, :]
 
@@ -383,19 +428,20 @@ def _fwd_kernel_fp4_block16_stage1(
                 other=0,
             ).to(tl.int64)
 
-            k_packed = tl.load(
-                K_FP4 + kv_loc[:, None] * stride_k_bs + base_k,
-                mask=mask_n[:, None] & mask_hdk[None, :],
-                other=0,
-            )
-            k_sb = tl.load(
-                K_Scale + kv_loc[:, None] * stride_ks_bs + base_ks,
-                mask=mask_n[:, None] & mask_gk[None, :],
-                other=0,
-            )
-            k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL).to(
-                KV_DTYPE
-            )
+            k = _load_key_tile(
+                K_FP4,
+                K_Scale,
+                kv_loc,
+                cur_kv_head,
+                mask_n,
+                stride_k_bs,
+                stride_k_h,
+                stride_ks_bs,
+                stride_ks_h,
+                Lk,
+                BLOCK_N,
+                BLOCK_DMODEL,
+            ).to(KV_DTYPE)
             # Match decode_attention._fwd_kernel_stage1 rounding (product cast to fp32).
             qk = tl.sum((q[None, :] * k).to(tl.float32), 1) * sm_scale_withk
 
@@ -429,9 +475,11 @@ def _fwd_kernel_fp4_block16_stage1(
             v_sb = tl.load(
                 V_Scale + kv_loc[:, None] * stride_vs_bs + base_vs,
                 mask=mask_n[:, None] & mask_gv[None, :],
-                other=0,
+                other=0.0,
             )
-            v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV).to(KV_DTYPE)
+            v = _dequant_fp4_tile(
+                v_packed, v_sb, BLOCK_N, BLOCK_DV, K_Scale is None
+            ).to(KV_DTYPE)
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
             re_scale = tl.exp(e_max - n_e_max)
@@ -527,16 +575,10 @@ def _fwd_grouped_kernel_fp4_block16_stage1(
     mask_d = offs_d < Lk
     mask_dv = offs_dv < Lv
 
-    BLOCK_HALF_DK: tl.constexpr = BLOCK_DMODEL // 2
-    BLOCK_GRP_K: tl.constexpr = BLOCK_DMODEL // 16
     BLOCK_HALF_DV: tl.constexpr = BLOCK_DV // 2
     BLOCK_GRP_V: tl.constexpr = BLOCK_DV // 16
-    offs_hdk = tl.arange(0, BLOCK_HALF_DK)
-    offs_gk = tl.arange(0, BLOCK_GRP_K)
     offs_hdv = tl.arange(0, BLOCK_HALF_DV)
     offs_gv = tl.arange(0, BLOCK_GRP_V)
-    mask_hdk = offs_hdk < (Lk // 2)
-    mask_gk = offs_gk < (Lk // 16)
     mask_hdv = offs_hdv < (Lv // 2)
     mask_gv = offs_gv < (Lv // 16)
 
@@ -556,8 +598,6 @@ def _fwd_grouped_kernel_fp4_block16_stage1(
         tl.cdiv(tl.cdiv(cur_batch_seq_len, kv_splits), MIN_BLOCK_KV) * MIN_BLOCK_KV
     )
 
-    base_k = cur_kv_head * stride_k_h + offs_hdk[None, :]
-    base_ks = cur_kv_head * stride_ks_h + offs_gk[None, :]
     base_v = cur_kv_head * stride_v_h + offs_hdv[None, :]
     base_vs = cur_kv_head * stride_vs_h + offs_gv[None, :]
 
@@ -600,19 +640,20 @@ def _fwd_grouped_kernel_fp4_block16_stage1(
                     other=0,
                 ).to(tl.int64)
 
-                k_packed = tl.load(
-                    K_FP4 + kv_loc[:, None] * stride_k_bs + base_k,
-                    mask=mask_n[:, None] & mask_hdk[None, :],
-                    other=0,
-                )
-                k_sb = tl.load(
-                    K_Scale + kv_loc[:, None] * stride_ks_bs + base_ks,
-                    mask=mask_n[:, None] & mask_gk[None, :],
-                    other=0,
-                )
-                k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL).to(
-                    KV_DTYPE
-                )
+                k = _load_key_tile(
+                    K_FP4,
+                    K_Scale,
+                    kv_loc,
+                    cur_kv_head,
+                    mask_n,
+                    stride_k_bs,
+                    stride_k_h,
+                    stride_ks_bs,
+                    stride_ks_h,
+                    Lk,
+                    BLOCK_N,
+                    BLOCK_DMODEL,
+                ).to(KV_DTYPE)
                 qk = tl.dot(q_k, tl.trans(k)) * sm_scale_withk
 
                 if logit_cap > 0:
@@ -645,11 +686,11 @@ def _fwd_grouped_kernel_fp4_block16_stage1(
                 v_sb = tl.load(
                     V_Scale + kv_loc[:, None] * stride_vs_bs + base_vs,
                     mask=mask_n[:, None] & mask_gv[None, :],
-                    other=0,
+                    other=0.0,
                 )
-                v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV).to(
-                    KV_DTYPE
-                )
+                v = _dequant_fp4_tile(
+                    v_packed, v_sb, BLOCK_N, BLOCK_DV, K_Scale is None
+                ).to(KV_DTYPE)
 
                 n_e_max = tl.maximum(tl.max(qk, 1), e_max)
                 re_scale = tl.exp(e_max - n_e_max)
@@ -687,7 +728,7 @@ def _fwd_grouped_kernel_fp4_block16_stage1(
 def decode_attention_fp4_block16_fwd(
     q: torch.Tensor,
     k_fp4: torch.Tensor,
-    k_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
     v_fp4: torch.Tensor,
     v_scale: torch.Tensor,
     o: torch.Tensor,
@@ -712,7 +753,11 @@ def decode_attention_fp4_block16_fwd(
     lse_out: Optional[torch.Tensor] = None,
     gate_sink=None,
 ) -> None:
-    """Fused split-KV Triton decode attention with on-the-fly FP4 block-16 KV dequantization."""
+    """Split-KV decode over flat paged slot IDs, unpacking only the current tile.
+
+    With no K block scales, CUDA SM86+ reads E4M3 keys and E4M3-scaled
+    E2M1 values (D=64/128). Otherwise both sides are UE8M0-scaled E2M1.
+    """
     assert gate_sink is None or sinks is None, (
         "the gate-sink epilogue replaces the sink path"
     )
@@ -731,17 +776,21 @@ def decode_attention_fp4_block16_fwd(
         num_kv_splits = num_kv_splits.contiguous()
 
     batch, head_num, Lk = q.shape
-    pool_size, kv_head_num, half_dk = k_fp4.shape
+    _, kv_head_num, key_bytes = k_fp4.shape
     Lv = v_fp4.shape[2] * 2
-    assert half_dk * 2 == Lk
+    assert (key_bytes if k_scale is None else key_bytes * 2) == Lk
+    assert head_num % kv_head_num == 0
     assert o.shape[-1] == Lv
     assert Lk % 16 == 0 and Lv % 16 == 0
     kv_group_num = head_num // kv_head_num
 
-    k_scale_3d = _reshape_block16_scales_3d(k_scale, pool_size, kv_head_num, Lk)
-    v_scale_3d = _reshape_block16_scales_3d(v_scale, pool_size, kv_head_num, Lv)
+    k_fp4, k_scale_3d, v_scale_3d, scale_strides = _block16_views(
+        k_fp4, k_scale, v_fp4, v_scale
+    )
+    if k_scale is None and kv_group_num == 1:
+        tl_kv_dtype = tl.float32
     assert k_fp4.stride(2) == 1 and v_fp4.stride(2) == 1
-    assert k_scale_3d.stride(2) == 1 and v_scale_3d.stride(2) == 1
+    assert v_scale_3d.stride(2) == 1
 
     # Match decode_attention.py (BLOCK=32 for GQA, BLOCK=64 for MHA) so online-softmax
     # tile boundaries and BF16 P*V rounding match across all split sizes.
@@ -782,8 +831,7 @@ def decode_attention_fp4_block16_fwd(
             q.stride(1),
             k_fp4.stride(0),
             k_fp4.stride(1),
-            k_scale_3d.stride(0),
-            k_scale_3d.stride(1),
+            *scale_strides,
             v_fp4.stride(0),
             v_fp4.stride(1),
             v_scale_3d.stride(0),
@@ -831,8 +879,7 @@ def decode_attention_fp4_block16_fwd(
             q.stride(1),
             k_fp4.stride(0),
             k_fp4.stride(1),
-            k_scale_3d.stride(0),
-            k_scale_3d.stride(1),
+            *scale_strides,
             v_fp4.stride(0),
             v_fp4.stride(1),
             v_scale_3d.stride(0),

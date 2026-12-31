@@ -50,6 +50,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.ling.csa_pending import LingCSAPendingCache
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP8KFP4VKVCacheMethod,
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
 )
@@ -98,6 +99,7 @@ from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
     KVCache,
     MHATokenToKVPool,
+    MHATokenToKVPoolFP8KFP4V,
     MHATokenToKVPoolMXFP8,
     MiniMaxSparseKVPool,
     MLATokenToKVPool,
@@ -3561,7 +3563,9 @@ class KVCacheConfigurator:
     def _build_mha_kv_pool(
         self, *, max_total_num_tokens: int, mha_pool_class: type, quant_method=None
     ) -> KVCache:
-        if self.kv_cache_dtype_str == "mxfp8":
+        if isinstance(quant_method, FP8KFP4VKVCacheMethod):
+            pool_cls = MHATokenToKVPoolFP8KFP4V
+        elif self.kv_cache_dtype_str == "mxfp8":
             pool_cls = MHATokenToKVPoolMXFP8
         else:
             pool_cls = (

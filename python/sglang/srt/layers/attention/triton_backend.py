@@ -39,6 +39,7 @@ from sglang.srt.layers.dcp import (
 )
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4MXBlock16KVCacheMethod,
+    FP8KFP4VKVCacheMethod,
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -2451,7 +2452,9 @@ class TritonAttnBackend(AttentionBackend):
             return None
         quant_method = getattr(view, "quant_method", None)
         if (
-            not isinstance(quant_method, FP4MXBlock16KVCacheMethod)
+            not isinstance(
+                quant_method, (FP4MXBlock16KVCacheMethod, FP8KFP4VKVCacheMethod)
+            )
             or not quant_method.needs_plain_kv_dequant_read()
             or not hasattr(view, "get_raw_kv_buffer")
         ):
@@ -2521,12 +2524,12 @@ class TritonAttnBackend(AttentionBackend):
         self._fp4_block16_kv_enabled = bool(specs)
 
     def _get_fp4_block16_raw_kv(self, layer_id: int):
-        """Return raw packed FP4-MX block-16 KV buffers when plain reads would
+        """Return raw block-16 KV buffers when plain reads would
         otherwise dequantize the entire KV pool.
 
         Gated on the actual flat 3D CUDA token-row layout (works for both
-        ``page_size == 1`` and ``page_size > 1`` because ``FP4MXBlock16KVCacheMethod``
-        stores flat token rows and ``pack_read_stream`` emits flat token IDs).
+        ``page_size == 1`` and ``page_size > 1`` because both recipes store flat
+        token rows and ``pack_read_stream`` emits flat token IDs).
         """
         if self.token_to_kv_pool is not self._fp4_block16_kv_pool:
             self._refresh_fp4_block16_kv_cache()
@@ -2543,6 +2546,8 @@ class TritonAttnBackend(AttentionBackend):
             if counter is not None:
                 counter.wait_until(kv_layer.view_layer_id - start_layer)
         k_fp4, v_fp4, k_scale, v_scale = view.get_raw_kv_buffer(kv_layer.view_layer_id)
+        if isinstance(view.quant_method, FP8KFP4VKVCacheMethod):
+            return k_fp4, v_fp4, k_scale, v_scale, out_dtype
         if not self._is_flat_fp4_block16_layout(k_fp4, v_fp4, k_scale, v_scale):
             if not self._fp4_block16_fallback_logged:
                 self._fp4_block16_fallback_logged = True

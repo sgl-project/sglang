@@ -4192,6 +4192,25 @@ class NoOpMHATokenToKVPool(MHATokenToKVPool):
         return
 
 
+class MHATokenToKVPoolFP8KFP4V(MHATokenToKVPool):
+    """Flat token rows. None in the block-scale slot denotes E4M3 keys."""
+
+    def get_raw_kv_buffer(self, layer_id: int):
+        local_id = layer_id - self.start_layer
+        row = self.v_buffer[local_id]
+        split = self.head_dim // 2
+        return self.k_buffer[local_id], row[..., :split], None, row[..., split:]
+
+    def _get_key_buffer(self, layer_id: int):
+        return self.quant_method.dequantize_kv_tensor(
+            self.k_buffer[layer_id - self.start_layer], None, layer_id
+        )
+
+    def _get_value_buffer(self, layer_id: int):
+        _, packed, _, scales = self.get_raw_kv_buffer(layer_id)
+        return self.quant_method.dequantize_kv_tensor(packed, scales, layer_id)
+
+
 class MHATokenToKVPoolFP4(MHATokenToKVPool):
     kv_label_view = LabelViewSpec("separate_kv", cpu_copy="kv_chunks", packed_fp4=True)
 

@@ -85,6 +85,26 @@ def _actual_memory_used(mr, config):
 class TestDefaultConfigurator(CustomTestCase):
     """Default (MHA): available_bytes -> tokens, memory invariant holds."""
 
+    def test_fp8k_fp4v_cell_size(self):
+        for recipe, dtype, expected in (
+            ("bf16", torch.bfloat16, 512),
+            ("fp4_mx_block16", torch.float4_e2m1fn_x2, 144),
+            ("fp8k_fp4v", torch.float4_e2m1fn_x2, 200),
+        ):
+            runner = _make_model_runner(
+                self, num_layers=3, num_kv_heads=2, head_dim=128, v_head_dim=128
+            )
+            runner.kv_cache_dtype_str = recipe
+            runner.kv_cache_dtype = dtype
+            _publish_config(self, attention_backend="triton", kv_cache_dtype=recipe)
+            runner.server_args = get_server_args()
+            with (
+                mock_cpu_env(kv_size=dtype.itemsize),
+                patch("sglang.srt.utils.device.is_cuda", return_value=True),
+            ):
+                config = _make_configurator(runner)
+                self.assertEqual(config._cell_size, 3 * 2 * expected)
+
     def _run(self, available_bytes, page_size=1, **kwargs):
         mr = _make_model_runner(self, page_size=page_size, **kwargs)
         with mock_cpu_env():

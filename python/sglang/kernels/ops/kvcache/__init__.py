@@ -49,6 +49,13 @@ def reshape_and_cache_flash(
 
 __all__ = ["reshape_and_cache_flash"]
 
+register_op(
+    "kvcache.store_fp8k_fp4v",
+    KernelBackend.TRITON,
+    frozenset({spec.CapabilityRequirement.cuda(min_sm=(8, 6))}),
+    module="fp8k_fp4v",
+)
+
 
 # Other Triton kernels migrated into this group (from attention/mem_cache
 # triton_ops); registered for inventory. Import them from their modules.

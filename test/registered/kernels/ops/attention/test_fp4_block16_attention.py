@@ -253,6 +253,96 @@ def test_decode_attention_fp4_block16_matches_full_dequant(q_heads, kv_heads, he
     torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("kv_heads,ratio", [(2, 1), (2, 4), (1, 8)])
+def test_fp8k_fp4v_paged_decode(head_dim, kv_heads, ratio):
+    from sglang.kernels.ops.kvcache.fp8k_fp4v import store_fp8k_fp4v
+    from sglang.test.quant_ref_utils import break_fp4_bytes, nvfp4_kv_quantize
+
+    torch.manual_seed(54780)
+    lengths = [17, 128, 1024, 4096]
+    batch, heads = len(lengths), kv_heads * ratio
+    pages = sum((length + 15) // 16 for length in lengths)
+    table = torch.randperm(pages, device="cuda", dtype=torch.int32) + 1
+    slots = []
+    for length in lengths:
+        pos = torch.arange(length, dtype=torch.int32, device="cuda")
+        slots.append(table[pos // 16] * 16 + pos % 16)
+        table = table[(length + 15) // 16 :]
+    indices = torch.cat(slots)
+    indptr = torch.tensor([0, *lengths], device="cuda").cumsum(0, dtype=torch.int32)
+    keys, values = torch.randn(
+        2, sum(lengths), kv_heads, head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    keys[0, 0, :4] = torch.tensor([0, 2**-10, -(2**-10), 1e4], device="cuda")
+    values[0, 0, :16] = 0
+    values[0, 0, 16:32] = 12 * 2**-9
+    key_cache = torch.zeros(
+        (pages + 1) * 16, kv_heads, head_dim, device="cuda", dtype=torch.uint8
+    )
+    value_cache = key_cache.new_zeros(
+        (*key_cache.shape[:2], head_dim // 2 + head_dim // 16)
+    )
+    scales = torch.tensor([0.5, 2.0], device="cuda")
+    store_fp8k_fp4v(keys, values, indices, key_cache, value_cache, scales[0], scales[1])
+    packed = value_cache[..., : head_dim // 2]
+    factors = value_cache[..., head_dim // 2 :]
+    ref_keys = (keys.float() / 0.5).clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    codes, ref_scales = nvfp4_kv_quantize(values.flatten(0, 1), scales[1])
+    ref_values = break_fp4_bytes(codes) * ref_scales.view(
+        torch.float8_e4m3fn
+    ).float().repeat_interleave(16, -1)
+    ref_values = ref_values.view_as(values)
+    gathered = gather_dequant_fp4_block16_kv(
+        key_cache,
+        None,
+        packed,
+        factors,
+        indices,
+        kv_indptr=indptr,
+        out_dtype=torch.float32,
+    )
+    torch.testing.assert_close(gathered, (ref_keys, ref_values), rtol=0, atol=0)
+
+    query = torch.randn(batch, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    output = torch.empty_like(query)
+    partials = torch.empty(
+        batch, heads, 8, head_dim, device="cuda", dtype=torch.float32
+    )
+    decode_attention_fp4_block16_fwd(
+        query,
+        key_cache,
+        None,
+        packed,
+        factors,
+        output,
+        indptr,
+        indices,
+        partials,
+        partials.new_empty((batch, heads, 8)),
+        indptr.new_tensor([1, 2, 4, 8]),
+        8,
+        head_dim**-0.5,
+        0.5,
+        2.0,
+    )
+    reference = []
+    for query_row, key_rows, value_rows in zip(
+        query.float(), ref_keys.split(lengths), ref_values.split(lengths)
+    ):
+        logits = torch.einsum(
+            "hgd,thd->hgt", query_row.view(kv_heads, ratio, head_dim), key_rows
+        )
+        probs = (logits * (0.5 * head_dim**-0.5)).softmax(-1)
+        reference.append(torch.einsum("hgt,thd->hgd", probs, value_rows * 2.0))
+    expected = torch.stack(reference).view_as(output)
+    torch.testing.assert_close(output.float(), expected, atol=0.004, rtol=0.005)
+    assert (
+        torch.nn.functional.cosine_similarity(output.float(), expected, dim=-1).min()
+        > 0.999
+    )
+
+
 def test_page_size_16_decode_and_identity_extend_match_paged_reference():
     """With --page-size 16, FP4-MX still stores flat token rows and pack_read_stream
     emits flat token IDs; both fused decode and identity-indexed compact extend must
