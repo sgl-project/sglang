@@ -98,7 +98,7 @@ def finish_prefill_indexer_topk(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["BATCH"])
 def _finish_paged_indexer_topk_kernel(
     Indices,
     Scores,
@@ -107,7 +107,7 @@ def _finish_paged_indexer_topk_kernel(
     ReqTable,
     Pages,
     Raw,
-    BATCH: tl.constexpr,
+    BATCH,
     K: tl.constexpr,
     WIDTH: tl.constexpr,
     OUT_WIDTH: tl.constexpr,
