@@ -1,3 +1,5 @@
+#pragma once
+
 // Radix top-k core adapted from https://github.com/tile-ai/tilelang/blob/main/examples/deepseek_v32/topk_selector.py.
 // This JIT variant adds pool expansion and page-table/ragged-offset transforms.
 #include <sgl_kernel/tensor.h>
@@ -388,7 +390,7 @@ struct KpoolTopKTransformKernel {
       const tvm::ffi::TensorView score,
       const tvm::ffi::TensorView lengths,
       const tvm::ffi::TensorView dst_token_indices,
-      const int64_t pool_size,
+      const int32_t pool_size,
       const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_opt,
       const tvm::ffi::Optional<tvm::ffi::TensorView> topk_indices_offset_opt,
       const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts_opt,
@@ -396,55 +398,32 @@ struct KpoolTopKTransformKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> page_table_row_index_opt) {
     using namespace host;
 
+    CHECK_HOST(pool_size > 1) << pool_size;
+    CHECK_HOST(!(page_table_opt.has_value() && topk_indices_offset_opt.has_value()));
+    CHECK_HOST(!page_table_row_index_opt.has_value() || page_table_opt.has_value());
+
+    const auto token_topk = static_cast<int64_t>(kGroupTopK) * pool_size;
+    const auto out_cols = token_topk + (seq_lens_opt.has_value() ? pool_size - 1 : 0);
+
     auto B = SymbolicSize{"batch_size"};
-    auto S = SymbolicSize{"score_stride"};
-    auto out_cols_sym = SymbolicSize{"out_cols"};
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
 
-    TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<float>().with_device(device).verify(score);
+    TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<float>().with_device(device).verify(score);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(lengths);
-    TensorMatcher({B, out_cols_sym}).with_dtype<int32_t>().with_device(device).verify(dst_token_indices);
-
-    RuntimeCheck(pool_size > 1, "pool_size must be > 1, got ", pool_size);
-    RuntimeCheck(
-        !(page_table_opt.has_value() && topk_indices_offset_opt.has_value()),
-        "page_table and topk_indices_offset are mutually exclusive");
-    RuntimeCheck(
-        !page_table_row_index_opt.has_value() || page_table_opt.has_value(),
-        "page_table_row_index requires page_table");
-
-    const auto out_cols = static_cast<int32_t>(out_cols_sym.unwrap());
-    const auto tail_cols = seq_lens_opt.has_value() ? static_cast<int32_t>(pool_size) - 1 : 0;
-    RuntimeCheck(out_cols > tail_cols, "dst_token_indices columns ", out_cols, " must exceed tail ", tail_cols);
-    const auto token_topk = out_cols - tail_cols;
-    RuntimeCheck(token_topk % static_cast<int32_t>(pool_size) == 0, "token_topk must be a multiple of pool_size");
-    RuntimeCheck(
-        token_topk / static_cast<int32_t>(pool_size) == kGroupTopK,
-        "this module is built for group_topk=",
-        kGroupTopK,
-        " but got ",
-        token_topk / static_cast<int32_t>(pool_size));
-
-    const auto batch_size = static_cast<uint32_t>(B.unwrap());
+    TensorMatcher({B, out_cols}).with_dtype<int32_t>().with_device(device).verify(dst_token_indices);
 
     int64_t page_table_stride = 0;
     const int32_t* page_table_ptr = nullptr;
     if (page_table_opt.has_value()) {
-      auto P = SymbolicSize{"page_table_stride"};
+      const auto& pt = page_table_opt.value();
       if (page_table_row_index_opt.has_value()) {
-        auto page_table_rows = SymbolicSize{"page_table_rows"};
-        TensorMatcher({page_table_rows, -1})
-            .with_strides({P, 1})
-            .with_dtype<int32_t>()
-            .with_device(device)
-            .verify(page_table_opt.value());
+        TensorMatcher({-1, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device).verify(pt);
       } else {
-        TensorMatcher({B, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device).verify(
-            page_table_opt.value());
+        TensorMatcher({B, -1}).with_strides({-1, 1}).with_dtype<int32_t>().with_device(device).verify(pt);
       }
-      page_table_ptr = static_cast<const int32_t*>(page_table_opt.value().data_ptr());
-      page_table_stride = static_cast<int64_t>(P.unwrap());
+      page_table_ptr = static_cast<const int32_t*>(pt.data_ptr());
+      page_table_stride = pt.stride(0);
     }
 
     if (topk_indices_offset_opt.has_value()) {
@@ -465,18 +444,19 @@ struct KpoolTopKTransformKernel {
         .row_starts = optional_data_ptr<int32_t>(row_starts_opt),
         .indices = nullptr,
         .lengths = static_cast<const int32_t*>(lengths.data_ptr()),
-        .input_stride = static_cast<int64_t>(S.unwrap()),
+        .input_stride = score.stride(0),
     };
 
-    runtime::set_max_dynamic_smem_per_device<kernel>(device.unwrap().device_id, kSmem);
-    LaunchKernel(batch_size, kThreadsPerBlock, device.unwrap(), kSmem)(
+    const auto dev = device.unwrap();
+    runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
+    LaunchKernel(static_cast<uint32_t>(B.unwrap()), kThreadsPerBlock, dev, kSmem)(
         kernel,
         params,
         static_cast<int32_t*>(dst_token_indices.data_ptr()),
-        static_cast<int64_t>(dst_token_indices.strides()[0]),
-        static_cast<int32_t>(pool_size),
-        token_topk,
         out_cols,
+        pool_size,
+        static_cast<int32_t>(token_topk),
+        static_cast<int32_t>(out_cols),
         page_table_ptr,
         page_table_stride,
         optional_data_ptr<int32_t>(page_table_row_index_opt),

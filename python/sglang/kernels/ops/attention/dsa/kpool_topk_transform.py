@@ -14,10 +14,11 @@ SUPPORTED_GROUP_TOPK = (128, 160, 192, 224, 256, 512)
 
 @cache_once
 def _jit_kpool_topk_transform_module(group_topk: int) -> Module:
-    assert group_topk in SUPPORTED_GROUP_TOPK, (
-        "fast_kpool_topk_transform supports pool-level topk "
-        f"{SUPPORTED_GROUP_TOPK}, got {group_topk}"
-    )
+    if group_topk not in SUPPORTED_GROUP_TOPK:
+        raise ValueError(
+            "fast_kpool_topk_transform_fused supports pool-level topk "
+            f"{SUPPORTED_GROUP_TOPK}, got {group_topk}"
+        )
     return load_jit(
         f"kpool_topk_transform_{group_topk}",
         cuda_files=["dsa/kpool_topk_transform.cuh"],
@@ -37,26 +38,16 @@ def fast_kpool_topk_transform_fused(
     seq_lens: Optional[torch.Tensor] = None,
     page_table_row_index: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    assert topk % kpool == 0
+    if kpool <= 1 or topk <= 0 or topk % kpool != 0:
+        raise ValueError(
+            f"topk ({topk}) must be a positive multiple of kpool ({kpool} > 1)"
+        )
     group_topk = topk // kpool
-    assert group_topk in SUPPORTED_GROUP_TOPK, (
-        "fast_kpool_topk_transform supports pool-level topk "
-        f"{SUPPORTED_GROUP_TOPK}, got {group_topk}"
-    )
-    assert score.dim() == 2
-    assert page_table is None or topk_indices_offset is None
-    assert page_table_row_index is None or page_table is not None
-    if seq_lens is not None:
-        assert seq_lens.dim() == 1
-        assert seq_lens.shape[0] == score.shape[0]
-    if page_table_row_index is not None:
-        assert page_table_row_index.dim() == 1
-        assert page_table_row_index.shape[0] == score.shape[0]
+    module = _jit_kpool_topk_transform_module(group_topk)
 
     out_cols = topk + (kpool - 1 if seq_lens is not None else 0)
     dst_token_indices = score.new_empty((score.shape[0], out_cols), dtype=torch.int32)
 
-    module = _jit_kpool_topk_transform_module(group_topk)
     module.kpool_topk_transform(
         score,
         lengths,

@@ -289,9 +289,14 @@ register_op(
     spec.CUDA_SM90_ONLY,
     module="qsa_prefill.tile_union_sm90",
 )
+register_op(
+    "attention.fast_kpool_topk_transform_fused",
+    KernelBackend.JIT,
+    spec.CUDA_OR_HIP,
+    module="dsa.kpool_topk_transform",
+)
 for _mod, _fn in (
     ("minicpm_sala.get_block_table", "get_block_table"),
-    ("dsa.kpool_topk_transform", "fast_kpool_topk_transform_fused"),
     ("dsa.flashmla_token_pack", "flashmla_token_pack_prepare"),
     ("dsv4.topk", "topk_transform_kpool_v2"),
     ("dsv4.topk", "topk_transform_kpool_ragged_v2"),
