@@ -13,6 +13,7 @@ from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
     get_device_name,
     is_cuda,
+    is_gfx115_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
@@ -20,6 +21,7 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
 _is_gfx1250 = is_gfx1250_supported()
+_is_gfx115 = is_gfx115_supported()
 logger = logging.getLogger(__name__)
 
 
@@ -313,7 +315,7 @@ def _w8a8_block_fp8_matmul_gfx1250(
     USE_INT64_OFFSETS: tl.constexpr = False,
 ):
     """
-    gfx1250 (RDNA4) block-fp8 matmul.
+    gfx1250 (RDNA4) and gfx115x (RDNA3.5) block-fp8 matmul.
     The shared ``_w8a8_block_fp8_matmul`` is unusable on gfx1250.
       1. fp8 ``tl.dot`` faults at runtime
       2. software pipelining (``num_stages`` > 1) miscompiles and yields NaN.
@@ -598,6 +600,18 @@ def w8a8_mxfp8_matmul_deepgemm(
     return C
 
 
+def _gfx115_block_fp8_tile(M: int) -> Dict[str, int]:
+    # Slower than the fastest tile timed by at most 4% up to 32 rows and about 7% above
+    # (gfx1151, two Qwen3.8-27B-FP8 weight shapes, 1 to 2,048 rows).
+    if M <= 16:
+        block_m, block_n, group_m = 16, 64, 1
+    elif M <= 32:
+        block_m, block_n, group_m = 32, 64, 1
+    else:
+        block_m, block_n, group_m = 16, 128, 8
+    return {"BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": block_n, "GROUP_SIZE_M": group_m}
+
+
 def w8a8_block_fp8_matmul_triton(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -659,6 +673,8 @@ def w8a8_block_fp8_matmul_triton(
             "num_warps": 4,
             "num_stages": 3,
         }
+        if _is_gfx115:
+            config.update(_gfx115_block_fp8_tile(M))
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
@@ -667,7 +683,9 @@ def w8a8_block_fp8_matmul_triton(
     )
     if hopper_tuned:
         kernel = _w8a8_block_fp8_matmul_hopper
-    elif _is_gfx1250:
+    elif _is_gfx1250 or _is_gfx115:
+        # gfx115x: faster than the shared kernel, but decodes the fp8 NaN codes as +-480.
+        # num_stages > 1 miscompiles on gfx1250 and is not measured on gfx115x.
         config = {**config, "num_stages": 1}
         kernel = _w8a8_block_fp8_matmul_gfx1250
     else:
