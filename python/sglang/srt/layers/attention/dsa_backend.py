@@ -176,6 +176,7 @@ if is_xpu():
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import MlaValueProjection
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
@@ -3164,6 +3165,8 @@ class DeepseekSparseAttnBackend(
         llama_4_scaling: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
         asm_q8: bool = False,
+        # Served only by the single-rank Triton sparse MLA (triton_sparse_mla_fwd).
+        value_projection: Optional[MlaValueProjection] = None,
     ) -> torch.Tensor:
         causal = not layer.is_cross_attention
         metadata = self.forward_metadata
@@ -3402,6 +3405,7 @@ class DeepseekSparseAttnBackend(
                     if self.dsa_index_kpool <= 1
                     else None
                 ),
+                value_projection=value_projection,
             ).squeeze(0)
         elif dsa_impl in (
             "flashmla_sparse",
