@@ -321,7 +321,7 @@ def test_deepgemm_prenorm_dual_matches_two_calls(num_tokens):
 @pytest.mark.parametrize("num_tokens", [32, 33, 256, 257, 2048, 2049, 4095, 4096])
 def test_blackwell_compensated_mhc(num_tokens):
     """Blackwell takes the BF16x3 projection up to 256 rows (2048 on SM103 with
-    SM103 mHC mix enabled; not on SM107) and for 4096-65536 rows, and the
+    packed weights; not on SM107) and for 4096-65536 rows, and the
     DeepGEMM projection in between."""
     from unittest.mock import patch
 
@@ -332,14 +332,9 @@ def test_blackwell_compensated_mhc(num_tokens):
 
     if not is_sm100_supported():
         pytest.skip("Blackwell compensated mHC dispatch")
-    decode_max_m = (
-        2048
-        if get_device_sm() == 103 and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
-        else 256
-    )
-    bf16x3 = num_tokens >= 4096 or (
-        num_tokens <= decode_max_m and get_device_sm() != 107
-    )
+    sm = get_device_sm()
+    decode_max_m = 2048 if sm == 103 else 256
+    bf16x3 = num_tokens >= 4096 or (num_tokens <= decode_max_m and sm != 107)
     unused = (
         "hc_mix_stats_sinkhorn_deepgemm" if bf16x3 else "hc_mix_stats_sinkhorn_bf16x3"
     )
@@ -350,6 +345,8 @@ def test_blackwell_compensated_mhc(num_tokens):
         DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache(layer)
         if layer._hc_attn_bf16_parts is None:
             pytest.skip("DeepGEMM tf32_hc_prenorm_gemm is unavailable")
+        if sm == 103:
+            assert layer.attn_hc.sm103_packed is not None
         with patch.object(mhc, unused, side_effect=AssertionError(unused)):
             actual = model_mhc.mix_stats(layer.attn_hc, x)
     if bf16x3:

@@ -2952,6 +2952,8 @@ class _Attention(nn.Module):
             from sglang.kernels.ops.diffusion import magi2_qkv_norm_rope_perm
 
             qkv = self.linear_qkv(x, ids)
+            if not use_sdma:
+                del x
             send_buf = None
             if pack_qkv:
                 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
@@ -2959,7 +2961,6 @@ class _Attention(nn.Module):
                     _usp_all_to_all_single,
                 )
 
-                del x
                 h_q_local = self.num_heads // self.size
                 h_kv_local = self.num_kv_heads // self.size
                 pack_heads = h_q_local + 2 * h_kv_local
@@ -2996,6 +2997,7 @@ class _Attention(nn.Module):
                 v = recv[:, :, h_q_local + h_kv_local :, :]
             else:
                 q, k, v = projected
+            del projected
         else:
             q, k, v = (
                 t.unflatten(-1, (-1, self.dim))
@@ -3008,6 +3010,37 @@ class _Attention(nn.Module):
                 self.k_norm(k, ids, out_dtype=torch.float32)[inv_perm], *rope
             ).bfloat16()
             q, k, v = q[None], k[None], v[inv_perm][None]
+
+        if (
+            self.size == 1
+            and fuse_gate
+            and not early_sigmoid
+            and request_allows("lossless")
+            and q.is_cuda
+            and not current_platform.is_rocm()
+            and not is_magi2_cuda_sol_selected()
+        ):
+            if self._asym_kv_capture is not None:
+                self._asym_kv_capture(k, v, 0, k.size(2))
+            q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
+            self._ensure_impl(q.dtype, q.size(2), k.size(2))
+            out_valid, lse = self.impl.forward(
+                q_valid, k_valid, v_valid, return_softmax_lse=True
+            )
+            total_seqlen = q.size(1)
+            del q, k, v, q_valid, k_valid, v_valid
+            from sglang.kernels.ops.diffusion import magi2_sink_perm_head_gate
+
+            gated = magi2_sink_perm_head_gate(
+                out_valid,
+                lse,
+                self.sinks,
+                gate,
+                perm,
+                total_seqlen=total_seqlen,
+            )
+            del out_valid, lse, gate
+            return self._project_output(gated, ids)
 
         if pack_qkv or self.size == 1:
             out = self._attend(q, k, v, valid, **attn_kwargs)

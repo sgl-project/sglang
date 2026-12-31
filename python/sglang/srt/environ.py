@@ -596,12 +596,6 @@ class Envs:
     SGLANG_ENABLE_REQUEST_TRACE_LEVEL = EnvBool(False)
     SGLANG_ENABLE_METRICS_DEVICE_TIMER = EnvBool(False)
     SGLANG_ENABLE_METRICS_DP_ATTENTION = EnvBool(False)
-    SGLANG_TRACE_LOGITS_E2E = EnvBool(False)
-    SGLANG_TRACE_LOGITS_E2E_SYNC = EnvBool(False)
-    SGLANG_TRACE_SAMPLER_E2E = EnvBool(False)
-    SGLANG_TRACE_QWEN_MOE_DEEPEP_E2E = EnvBool(False)
-    SGLANG_DEEPEP_V2_TRACE_CONTIG = EnvBool(False)
-    SGLANG_DEEPEP_V2_TRACE_MASKED = EnvBool(False)
 
     # ===================================================================
     # Debugging and invariant checks
@@ -614,7 +608,6 @@ class Envs:
     # NaN-fill the unified memory pool at boot (debug repro switch).
     SGLANG_DEBUG_POISON_POOL = EnvBool(False)
     SGLANG_DEBUG_REVERT_PR = EnvInt(0)
-    SGLANG_PHASE_CHECKER_DEBUG = EnvBool(False)
     SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK = EnvBool(True)
     # Scheduler state checks. BUSY runs the busy pool check (its value also sets
     # the log verbosity). IDLE runs no check of its own: it picks whether a leak
