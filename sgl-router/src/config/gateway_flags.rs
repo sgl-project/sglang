@@ -253,8 +253,6 @@ const GATEWAY_ONLY_FLAGS: &[(&str, Migration)] = &[
     ("--client-cert-path", Unsupported(None)),
     ("--client-key-path", Unsupported(None)),
     ("--ca-cert-paths", Unsupported(None)),
-    ("--enable-trace", Unsupported(None)),
-    ("--otlp-traces-endpoint", Unsupported(None)),
     // Authentication
     (
         "--api-key",

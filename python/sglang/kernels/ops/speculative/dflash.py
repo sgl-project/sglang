@@ -21,13 +21,13 @@ def _prepare_dflash_mamba_commit_kernel(
     track_steps,
     prefix_stride: tl.constexpr,
     commit_stride: tl.constexpr,
-    batch_size: tl.constexpr,
+    batch_size,
     track_interval: tl.constexpr,
     HAS_TRACK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.arange(0, BLOCK)
-    valid = row < batch_size
+    valid = row < (BLOCK if batch_size is None else batch_size)
     commit = tl.load(commit_lens + row * commit_stride, valid, 0).to(tl.int64)
     tl.store(last_steps + row, commit - 1, valid)
     if HAS_TRACK:
@@ -49,6 +49,7 @@ def _prepare_dflash_mamba_commit(
 ) -> None:
     bs = commit_lens.numel()
     if bs:
+        block = triton.next_power_of_2(bs)
         _prepare_dflash_mamba_commit_kernel[(1,)](
             prefix_lens,
             commit_lens,
@@ -56,11 +57,12 @@ def _prepare_dflash_mamba_commit(
             track_steps_out,
             prefix_lens.stride(0),
             commit_lens.stride(0),
-            bs,
+            # Keep full blocks unmasked and share a runtime bound for partial blocks.
+            None if bs == block else bs,
             track_interval,
             has_track,
-            triton.next_power_of_2(bs),
-            num_warps=1,
+            block,
+            num_warps=_pick_num_warps(block),
         )
 
 
