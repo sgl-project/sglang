@@ -15,6 +15,7 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import mm_schedule
+from sglang.srt.managers.io_struct import PauseGenerationReqInput
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -101,6 +102,30 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.invariant_checker = MagicMock()
         scheduler.gc_controller = MagicMock()
         return scheduler
+
+    def test_flush_cache_succeeds_after_a_retract_pause_with_hicache_copies_in_flight(
+        self,
+    ):
+        """A weight update pauses with retract and then flushes. Only the running
+        loop polls HiCache copies, so one still in flight when the pause arrives
+        must not leave the flush refused for the whole pause."""
+        scheduler = self._new_scheduler()
+        scheduler.pause_state = PauseState()
+        scheduler.enable_overlap_mlx = False
+        scheduler.kv_events_publisher = MagicMock()
+        scheduler.running_batch.reqs = []
+        scheduler.enable_hierarchical_cache = True
+        tree_cache = scheduler.tree_cache
+        tree_cache.transfers_in_flight.return_value = True
+
+        def drain():
+            tree_cache.transfers_in_flight.return_value = False
+
+        tree_cache.drain_host_transfers.side_effect = drain
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertTrue(scheduler.flush_cache())
 
     def test_paused_flush_refuses_waiting_req_holding_kv(self):
         """A PD-decode request whose KV has arrived waits holding its request
