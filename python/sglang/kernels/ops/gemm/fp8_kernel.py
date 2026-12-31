@@ -8,6 +8,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
+    _resolve_device_index,
+    _sm_count,
+)
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
@@ -598,11 +602,6 @@ def w8a8_mxfp8_matmul_deepgemm(
     return C
 
 
-@functools.lru_cache(maxsize=None)
-def _get_sm_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 def _select_sm89_triton_config(
     M: int,
     N: int,
@@ -671,6 +670,7 @@ def w8a8_block_fp8_matmul_triton(
 
     block_n, block_k = block_size
 
+    is_sm89: Optional[bool] = None
     configs = get_w8a8_block_fp8_configs(N, K, block_size[0], block_size[1])
     if configs:
         # If an optimal configuration map has been found, look up the
@@ -693,28 +693,21 @@ def w8a8_block_fp8_matmul_triton(
                 if key not in ("SPLIT_K", "SWAP_AB")
             }
     else:
-        platform = get_platform()
-        is_sm89 = platform.is_cuda and platform.device_capability == (8, 9)
-        context = get_context()
-        is_deterministic = context.is_config_namespace_published("exec") and (
-            get_exec().deterministic.enable_deterministic_inference
-        )
-        if (
-            is_sm89
-            and not is_deterministic
-            and block_n == 128
-            and block_k == 128
-            and M <= 64
-        ):
-            dev_idx = (
-                A.device.index
-                if A.device.index is not None
-                else torch.cuda.current_device()
-            )
-            config = _select_sm89_triton_config(
-                M, N, K, block_k, _get_sm_count(dev_idx)
-            )
-        else:
+        config = None
+        if block_n == 128 and block_k == 128 and M <= 64:
+            platform = get_platform()
+            is_sm89 = platform.is_cuda and platform.device_capability == (8, 9)
+            if is_sm89:
+                context = get_context()
+                is_deterministic = context.is_config_namespace_published("exec") and (
+                    get_exec().deterministic.enable_deterministic_inference
+                )
+                if not is_deterministic:
+                    dev_idx = _resolve_device_index(A.device)
+                    config = _select_sm89_triton_config(
+                        M, N, K, block_k, _sm_count(dev_idx)
+                    )
+        if config is None:
             # Default config
             # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
             config = {
@@ -728,13 +721,18 @@ def w8a8_block_fp8_matmul_triton(
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
     # do not match the single-accumulator kernels bit-for-bit.
-    platform = get_platform()
-    is_sm89_or_sm90 = platform.is_sm90 or (
-        platform.is_cuda and platform.device_capability == (8, 9)
-    )
-    hopper_tuned = is_sm89_or_sm90 and (
-        config.get("SWAP_AB", False) or config.get("SPLIT_K", 1) > 1
-    )
+    uses_hopper_features = config.get("SWAP_AB", False) or config.get("SPLIT_K", 1) > 1
+    if uses_hopper_features:
+        if is_sm89 is None:
+            platform = get_platform()
+            is_sm89_or_sm90 = platform.is_sm90 or (
+                platform.is_cuda and platform.device_capability == (8, 9)
+            )
+        else:
+            is_sm89_or_sm90 = is_sm89 or get_platform().is_sm90
+    else:
+        is_sm89_or_sm90 = False
+    hopper_tuned = uses_hopper_features and is_sm89_or_sm90
     if hopper_tuned:
         kernel = _w8a8_block_fp8_matmul_hopper
     elif _is_gfx1250:

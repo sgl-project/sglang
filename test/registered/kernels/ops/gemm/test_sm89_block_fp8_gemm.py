@@ -68,8 +68,7 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             (1, 4096, 4096),
             (4, 6144, 4096),
             (8, 24576, 4096),
-            (16, 4096, 4096),
-            (16, 24576, 4096),
+            (16, 1536, 4096),
             (8, 8192, 6144),
             # Tail rows (N not divisible by 32 or 128)
             (1, 144, 512),
@@ -139,18 +138,13 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             torch.cuda.synchronize()
             torch.testing.assert_close(captured, eager, rtol=1e-2, atol=1e-2)
 
-    def test_predicate_preserves_sm90_default_and_allows_sm89_m16(self):
-        # SM90 default behavior unchanged: M=16 with N>1536 returns False
+    def test_predicate_preserves_shape_and_hip_guards(self):
+        # M=16 stays restricted to N <= 1536; M <= 8 allows all N
         self.assertFalse(use_hopper_fp8_block_gemv(16, 4096, 4096, BLOCK))
         self.assertTrue(use_hopper_fp8_block_gemv(16, 1536, 4096, BLOCK))
-        # SM89 opt-in allows all N up to M=16 when smem fits
-        self.assertTrue(
-            use_hopper_fp8_block_gemv(16, 24576, 4096, BLOCK, allow_all_n_for_m16=True)
-        )
-        # K > 6144 still falls back to Triton Split-K
-        self.assertFalse(
-            use_hopper_fp8_block_gemv(1, 4096, 12288, BLOCK, allow_all_n_for_m16=True)
-        )
+        self.assertTrue(use_hopper_fp8_block_gemv(8, 24576, 4096, BLOCK))
+        # K > 6144 falls back to Triton Split-K
+        self.assertFalse(use_hopper_fp8_block_gemv(1, 4096, 12288, BLOCK))
         # HIP/ROCm must be excluded even when torch.cuda.is_available() is True
         with mock.patch.object(torch.version, "hip", "6.3.0"):
             self.assertFalse(use_hopper_fp8_block_gemv(1, 4096, 4096, BLOCK))
@@ -172,9 +166,15 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
                 shared_memory_per_block_optin=227 * 1024,
             ),
         }
-        gemv_mod._sm_count.cache_clear()
-        gemv_mod._smem_per_sm.cache_clear()
-        gemv_mod._max_smem_per_block_optin.cache_clear()
+        caches = (
+            gemv_mod._sm_count,
+            gemv_mod._smem_per_sm,
+            gemv_mod._max_smem_per_block_optin,
+            gemv_mod._select_config,
+            gemv_mod._fits_smem,
+        )
+        for cache in caches:
+            cache.cache_clear()
         try:
             with (
                 mock.patch("torch.cuda.is_available", return_value=True),
@@ -189,31 +189,28 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
                 self.assertEqual(gemv_mod._smem_per_sm(1), 135 * 1024)
                 self.assertEqual(gemv_mod._max_smem_per_block_optin(0), 64 * 1024)
                 self.assertEqual(gemv_mod._max_smem_per_block_optin(1), 227 * 1024)
-                # M=16, K=4096 needs 76032 B smem (> 64 KB on dev 0, <= 227 KB on dev 1)
+                # M=16, N=1536, K=4096 needs 76032 B (> 64 KB on dev 0, <= 227 KB on dev 1)
                 self.assertFalse(
                     use_hopper_fp8_block_gemv(
                         16,
-                        4096,
+                        1536,
                         4096,
                         BLOCK,
-                        allow_all_n_for_m16=True,
                         device=torch.device("cuda:0"),
                     )
                 )
                 self.assertTrue(
                     use_hopper_fp8_block_gemv(
                         16,
-                        4096,
+                        1536,
                         4096,
                         BLOCK,
-                        allow_all_n_for_m16=True,
                         device=torch.device("cuda:1"),
                     )
                 )
         finally:
-            gemv_mod._sm_count.cache_clear()
-            gemv_mod._smem_per_sm.cache_clear()
-            gemv_mod._max_smem_per_block_optin.cache_clear()
+            for cache in caches:
+                cache.cache_clear()
 
     def test_sm89_split_k_heuristic_avoids_small_k_overhead(self):
         from sglang.kernels.ops.gemm.fp8_kernel import _select_sm89_triton_config
@@ -280,6 +277,17 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             )
             self.assertEqual(spy_gemv.call_count, 1)
             self.assertEqual(out_triton.shape, (4, 4096))
+
+            # Explicit --fp8-gemm-backend triton must bypass the GEMV shortcut.
+            with mock.patch(
+                "sglang.srt.layers.quantization.fp8_utils.get_fp8_gemm_runner_backend",
+                return_value=SimpleNamespace(is_auto=lambda: False),
+            ):
+                out_forced_triton = triton_w8a8_block_fp8_linear(
+                    x_gemv, wq_gemv, BLOCK, ws_gemv
+                )
+            self.assertEqual(spy_gemv.call_count, 1)
+            self.assertEqual(out_forced_triton.shape, (4, 4096))
 
     def test_batch_invariant_mode_skips_block_gemv(self):
         x, _, _, wq, ws = self._make_inputs(4, 4096, 4096, seed=500)

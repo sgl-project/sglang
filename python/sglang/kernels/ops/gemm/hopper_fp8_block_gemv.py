@@ -78,14 +78,13 @@ def _resident_blocks(
     return _sm_count(device_index) * max(1, per_sm)
 
 
-def _config(
-    m: int,
+@functools.lru_cache(maxsize=None)
+def _select_config(
+    max_m: int,
     n: int,
     k: int,
-    device: Optional[torch.device | int] = None,
+    device_index: int,
 ) -> tuple[int, int, int, int]:
-    """(max_m, row_tiles_per_block, k_split_warps, k_unroll)."""
-    max_m = 8 if m <= 8 else 16
     tiles = (n + 15) // 16
     nkb = k // 128
     row_tiles = 2 if tiles >= 256 else 1
@@ -100,13 +99,30 @@ def _config(
     # a tail wave (5120x4096 on H20: 12.80 -> 11.99 us).
     if k_split > 1 and row_tiles * (k_split // 2) >= _MIN_WARPS:
         blocks = (n + 16 * row_tiles - 1) // (16 * row_tiles)
-        device_index = _resolve_device_index(device)
         wide = _resident_blocks(max_m, row_tiles, k_split, k, nkb, device_index)
         narrow = _resident_blocks(max_m, row_tiles, k_split // 2, k, nkb, device_index)
         if nkb // k_split < _MIN_KB_PER_WARP or (blocks > wide and blocks <= narrow):
             k_split //= 2
     unroll = 2 if (nkb // k_split) % 2 == 0 else 1
     return max_m, row_tiles, k_split, unroll
+
+
+@functools.lru_cache(maxsize=None)
+def _fits_smem(max_m: int, n: int, k: int, device_index: int) -> bool:
+    _, row_tiles, k_split, _ = _select_config(max_m, n, k, device_index)
+    return _smem_bytes(
+        max_m, row_tiles, k_split, k, k // 128
+    ) <= _max_smem_per_block_optin(device_index)
+
+
+def _config(
+    m: int,
+    n: int,
+    k: int,
+    device: Optional[torch.device | int] = None,
+) -> tuple[int, int, int, int]:
+    """(max_m, row_tiles_per_block, k_split_warps, k_unroll)."""
+    return _select_config(8 if m <= 8 else 16, n, k, _resolve_device_index(device))
 
 
 @cache_once
@@ -132,7 +148,6 @@ def use_hopper_fp8_block_gemv(
     k: int,
     block_size: Sequence[int],
     *,
-    allow_all_n_for_m16: bool = False,
     device: Optional[torch.device | int] = None,
 ) -> bool:
     if not (
@@ -147,20 +162,14 @@ def use_hopper_fp8_block_gemv(
         return False
     if k == _WIDE_K and not (m <= 8 and n <= _WIDE_K_MAX_N):
         return False
-    # Past M=8 a second column group doubles MMA work; it wins on H20 against
-    # DeepGEMM only for N <= 1536, whereas on SM89 (no DeepGEMM) it beats Triton
-    # across all N up to M=16.
-    if not allow_all_n_for_m16 and m > 8 and n > 1536:
+    # Past M=8 a second column group doubles MMA work; it wins only for small N.
+    if m > 8 and n > 1536:
         return False
     if torch.version.hip is not None:
         return False
     if not torch.cuda.is_available():
         return True
-    device_index = _resolve_device_index(device)
-    max_m, row_tiles, k_split, _ = _config(m, n, k, device=device_index)
-    return _smem_bytes(
-        max_m, row_tiles, k_split, k, k // 128
-    ) <= _max_smem_per_block_optin(device_index)
+    return _fits_smem(8 if m <= 8 else 16, n, k, _resolve_device_index(device))
 
 
 def use_hopper_fp8_block_gemv_side(side_w: torch.Tensor, k: int) -> bool:

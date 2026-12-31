@@ -2789,18 +2789,18 @@ def triton_w8a8_block_fp8_linear(
         )
     elif (
         platform.is_cuda
-        and platform.device_capability == (8, 9)
         and output_dtype == torch.bfloat16
         and not act_scale_ue8m0
+        and get_fp8_gemm_runner_backend().is_auto()
         and not is_batch_invariant_mode_enabled()
         and use_hopper_fp8_block_gemv(
             q_input.shape[0],
             weight.shape[0],
             weight.shape[1],
             block_size,
-            allow_all_n_for_m16=True,
             device=q_input.device,
         )
+        and platform.device_capability == (8, 9)
     ):
         output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)
     else:
