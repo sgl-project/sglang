@@ -744,6 +744,7 @@ def run_multi_detokenizer_router_process(
     enable_metrics: bool,
 ):
     kill_itself_when_parent_died()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     setproctitle.setproctitle("sglang::detokenizer_router")
     configure_logger(server_args)
     publish(server_args, role="detokenizer")

@@ -352,6 +352,19 @@ class Engine(EngineScoreMixin, EngineBase):
         atexit.register(self.shutdown)
 
         # Launch subprocesses
+        existing_children = set(mp.active_children())
+        try:
+            launch_result = self._launch_subprocesses(
+                server_args=server_args,
+                init_tokenizer_manager_func=self.init_tokenizer_manager_func,
+                run_scheduler_process_func=self.run_scheduler_process_func,
+                run_detokenizer_process_func=self.run_detokenizer_process_func,
+                placement_group=self._placement_group,
+            )
+        except KeyboardInterrupt:
+            for proc in set(mp.active_children()) - existing_children:
+                kill_process_tree(proc.pid)
+            raise
         (
             tokenizer_manager,
             template_manager,
@@ -359,13 +372,7 @@ class Engine(EngineScoreMixin, EngineBase):
             scheduler_init_result,
             subprocess_watchdog,
             weight_cache_daemon_procs,
-        ) = self._launch_subprocesses(
-            server_args=server_args,
-            init_tokenizer_manager_func=self.init_tokenizer_manager_func,
-            run_scheduler_process_func=self.run_scheduler_process_func,
-            run_detokenizer_process_func=self.run_detokenizer_process_func,
-            placement_group=self._placement_group,
-        )
+        ) = launch_result
         self.tokenizer_manager = tokenizer_manager
         self.template_manager = template_manager
         self._scheduler_init_result = scheduler_init_result
@@ -443,6 +450,27 @@ class Engine(EngineScoreMixin, EngineBase):
 
         logger.debug(f"routed_dp_rank: {routed_dp_rank}")
         return routed_dp_rank
+
+    # KeyboardInterrupt raised inside handle_loop would end it, and every later call would hang.
+    def _run_interruptible(self, awaitable):
+        default = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        if threading.current_thread() is not threading.main_thread() or not default:
+            return self.loop.run_until_complete(awaitable)
+        task = asyncio.ensure_future(awaitable, loop=self.loop)
+        interrupted = False
+
+        def on_sigint(signum, frame):
+            nonlocal interrupted
+            interrupted = True
+            self.loop.call_soon_threadsafe(task.cancel)
+
+        signal.signal(signal.SIGINT, on_sigint)
+        try:
+            return self.loop.run_until_complete(task)
+        finally:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            if interrupted:
+                raise KeyboardInterrupt from None
 
     def generate(
         self,
@@ -543,16 +571,17 @@ class Engine(EngineScoreMixin, EngineBase):
         if stream:
 
             def generator_wrapper():
-                while True:
-                    try:
-                        chunk = self.loop.run_until_complete(generator.__anext__())
-                        yield chunk
-                    except StopAsyncIteration:
-                        break
+                try:
+                    while True:
+                        yield self._run_interruptible(generator.__anext__())
+                except StopAsyncIteration:
+                    pass
+                finally:
+                    self.loop.run_until_complete(generator.aclose())
 
             return generator_wrapper()
         else:
-            ret = self.loop.run_until_complete(generator.__anext__())
+            ret = self._run_interruptible(generator.__anext__())
             return ret
 
     async def async_generate(
@@ -692,7 +721,7 @@ class Engine(EngineScoreMixin, EngineBase):
             rid=rid,
         )
         generator = self.tokenizer_manager.generate_request(obj, None)
-        ret = self.loop.run_until_complete(generator.__anext__())
+        ret = self._run_interruptible(generator.__anext__())
         return ret
 
     async def async_encode(

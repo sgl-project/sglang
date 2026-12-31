@@ -8965,6 +8965,8 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
+    # Ctrl-C reaches the whole process group; the parent owns shutdown.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.

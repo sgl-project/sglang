@@ -514,6 +514,7 @@ def run_detokenizer_process(
     detokenizer_manager_class=DetokenizerManager,
 ):
     kill_itself_when_parent_died()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     setproctitle.setproctitle("sglang::detokenizer")
     load_plugins()
     configure_logger(server_args)
