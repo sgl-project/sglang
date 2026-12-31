@@ -520,6 +520,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             and (
                 (
                     draft_runner.use_mla_backend
+                    # A dense MLA draft has no DSA indexer even when KV dimensions match.
+                    and not is_deepseek_dsa(target_mc.hf_config)
                     and draft_mc.kv_lora_rank == target_mc.kv_lora_rank
                     and draft_mc.qk_rope_head_dim == target_mc.qk_rope_head_dim
                 )

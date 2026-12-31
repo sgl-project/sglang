@@ -10,7 +10,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import derive_attn_tp_size, get_platform
 from sglang.srt.utils import is_flashinfer_available
 
 logger = logging.getLogger(__name__)
@@ -23,6 +23,19 @@ register_dspark_dp_a2a_backends(
 DSV4_PAGE_SIZE = 256
 # Used when --swa-full-tokens-ratio is at its default and cap mode is unusable.
 DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO = 0.1
+
+
+def deepseek_v4_attention_is_tensor_parallel(cfg: Any) -> bool:
+    """Whether DeepSeek-V4 attention keeps attn_tp_size > 1 after CP resolution."""
+    # validate_deepseek_v4_cp sets attn_cp_size to the whole TP group after overrides run
+    if cfg.enable_prefill_cp or cfg.attn_dp_size <= 0 or cfg.attn_cp_size <= 0:
+        return False
+    attn_tp_size = derive_attn_tp_size(
+        tp_size=cfg.tp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    return attn_tp_size > 1
 
 
 @_register_for("DeepseekV4ForCausalLM", "NexN3ForCausalLM")
@@ -59,6 +72,23 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         logger.info(
             f"Setting swa_full_tokens_ratio to "
             f"{DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO} for {model_arch}."
+        )
+
+    # vision weights are already replicated across TP ranks, so image-sharded DP
+    # adds zero weight VRAM while scaling multi-image batches across attn TP
+    if (
+        cfg.mm_enable_dp_encoder is None
+        and getattr(hf_config, "model_type", None) == "deepseek_v41"
+        and (getattr(hf_config, "vision_n_layers", 0) or 0) > 0
+        and cfg.tp_size > 1
+        and not cfg.language_model_only
+        and not cfg.language_only
+        and deepseek_v4_attention_is_tensor_parallel(cfg)
+    ):
+        overrides["mm_enable_dp_encoder"] = True
+        logger.info(
+            "Enable --mm-enable-dp-encoder by default for DeepSeek-V4.1 "
+            "(vision encoder weights are already replicated across TP ranks)."
         )
 
     page_size = DSV4_PAGE_SIZE

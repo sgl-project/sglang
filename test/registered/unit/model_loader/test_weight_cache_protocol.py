@@ -743,23 +743,42 @@ class TestDaemonProtocolVersion(CustomTestCase):
             model_class="sglang.srt.models.qwen3.Qwen3ForCausalLM",
             dtype="torch.bfloat16",
         )
+        moe = msgspec.structs.replace(
+            spec, model_class="sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM"
+        )
+        ep = msgspec.structs.replace(moe, ep_size=2, ep_num_redundant_experts=2)
         with (
             _runtime_context(),
             mock.patch.object(config.current_platform, "is_cuda", return_value=True),
         ):
-            self.assertTrue(config.supports_vmm_snapshot(spec, "auto"))
+            for layout in (spec, moe, ep):
+                self.assertTrue(config.supports_vmm_snapshot(layout, "auto"))
+                fp16 = msgspec.structs.replace(layout, dtype="torch.float16")
+                self.assertTrue(config.supports_vmm_snapshot(fp16, "auto"))
+            trtllm = msgspec.structs.replace(
+                moe, ep_size=2, moe_runner_backend="flashinfer_trtllm"
+            )
+            self.assertTrue(config.supports_vmm_snapshot(trtllm, "safetensors"))
             self.assertFalse(config.supports_vmm_snapshot(spec, "dummy"))
-            for fields in (
-                dict(dtype="torch.float16"),
-                dict(model_class="other"),
-                dict(quant_method="fp8"),
-                dict(pp_size=2),
-                dict(dp_size=2),
+            for layout, fields in (
+                (spec, dict(ep_size=2)),
+                (spec, dict(model_class="other")),
+                (spec, dict(dtype="torch.float32")),
+                (ep, dict(quant_method="fp8")),
+                (ep, dict(pp_size=2)),
+                (ep, dict(dp_size=2)),
+                (ep, dict(attn_cp_size=2)),
+                (ep, dict(moe_a2a_backend="deepep")),
+                (ep, dict(moe_runner_backend="deep_gemm")),
+                (ep, dict(enable_eplb=True)),
+                (trtllm, dict(dtype="torch.float16")),
+                (trtllm, dict(ep_num_redundant_experts=2)),
+                (trtllm, dict(init_expert_location="placement.json")),
             ):
                 with self.subTest(fields=fields):
                     self.assertFalse(
                         config.supports_vmm_snapshot(
-                            msgspec.structs.replace(spec, **fields), "auto"
+                            msgspec.structs.replace(layout, **fields), "auto"
                         )
                     )
         with (
@@ -767,6 +786,7 @@ class TestDaemonProtocolVersion(CustomTestCase):
             mock.patch.object(config.current_platform, "is_cuda", return_value=False),
         ):
             self.assertFalse(config.supports_vmm_snapshot(spec, "auto"))
+            self.assertFalse(config.supports_vmm_snapshot(ep, "auto"))
 
     def test_snapshot_fetch_requires_both_rank_and_version(self):
         self.daemon.publisher = LocalDaemonPublisher(mock.Mock())
