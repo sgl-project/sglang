@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeRequest,
     DecodeTransferQueue,
+    SchedulerDisaggregationDecodeMixin,
     _AsyncMetadataSender,
     _PendingPublish,
     _resolve_defer_publish,
@@ -848,6 +849,55 @@ class TestDeferredDestinationPublish(CustomTestCase):
             self.assertEqual(list(queue.queue.items()), [retry])
             first.hicache_restore_lock = object()
             self.assertEqual(queue.move_preallocated(dst), ([retry], []))
+
+    def test_refill_a_full_metadata_pool_only_on_a_complete_drain(self):
+        pending = _decode_req(_PollingReceiver())
+        queue = _deferring_queue([pending])
+        scheduler = queue.scheduler
+        scheduler.scheduler_stage_metrics = None
+        scheduler.polling_count = 0
+        scheduler.polling_interval = 1
+        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.disagg_decode_prealloc_queue = queue
+        scheduler.disagg_decode_transfer_queue = transfer = MagicMock()
+        transfer.queue = queue.transfer_queue.queue
+        slots = ReqToMetadataIdxAllocator(2)
+        scheduler.req_to_metadata_buffer_idx_allocator = slots
+        queue.req_to_metadata_buffer_idx_allocator = slots
+
+        def complete(dst):
+            landed = next(iter(transfer.queue.items()))
+            slots.free(landed.metadata_buffer_index)
+            move([landed.req], dst)
+            return [landed.req]
+
+        transfer.move_transferred.side_effect = complete
+        for rid in ("first", "second"):
+            item = _decode_req(_PollingReceiver())
+            item.req.rid = rid
+            item.metadata_buffer_index = slots.alloc()
+            move([item], transfer.queue)
+
+        poll = SchedulerDisaggregationDecodeMixin.process_decode_queue
+        poll(scheduler)
+        queue._update_handshake_waiters.assert_called_once()
+        self.assertEqual(list(queue.queue.items()), [pending])
+        self.assertEqual(slots.available_size(), 1)
+
+        # Start another poll with both slots occupied and land both at once.
+        last = _decode_req(_PollingReceiver())
+        last.req.rid = "last"
+        last.metadata_buffer_index = slots.alloc()
+        move([last], transfer.queue)
+        transfer.move_transferred.side_effect = lambda dst: (
+            complete(dst) + complete(dst)
+        )
+        poll(scheduler)
+        self.assertEqual(
+            [r.rid for r in scheduler.waiting_queue], ["first", "second", "last"]
+        )
+        self.assertEqual(list(transfer.queue.items()), [pending])
+        self.assertEqual(pending.metadata_buffer_index, 1)
 
     def test_deferred_destination_keeps_its_metadata_slot_until_published(self):
         # The transfer queue frees the metadata slot of any request it fails, so

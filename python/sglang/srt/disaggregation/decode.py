@@ -1617,9 +1617,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         dst: ReqList,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
+        *,
+        poll_only: bool = False,
     ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
         """Move the preallocated requests from the pending queue (FIFO) into
-        `dst`, the transfer queue's list; return them and the failed ones."""
+        `dst`, the transfer queue's list. With `poll_only`, process handshake
+        failures without reserving any new destinations."""
         is_pp_mode = self.pp_size > 1
         if is_pp_mode and (pp_good_rids is None or pp_bad_rids is None):
             raise ValueError("PP consensus is required when pp_size > 1")
@@ -1690,7 +1693,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if not decode_req.waiting_for_input:
                 continue
 
-            if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+            if (
+                poll_only
+                or self.req_to_metadata_buffer_idx_allocator.available_size() <= 0
+            ):
                 break
 
             if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
@@ -3991,12 +3997,18 @@ class SchedulerDisaggregationDecodeMixin:
 
         prealloc_deferred = False
         if self.polling_count % self.polling_interval == 0:
-            if (
-                not has_retracted
-                and get_disagg().disaggregation_decode_host_receive_threshold == 1
-            ):
+            host_receive = get_disagg().disaggregation_decode_host_receive_threshold < 1
+            refill_on_drain = False
+            if not has_retracted and not host_receive:
                 if defer_prealloc:
                     prealloc_deferred = True
+                elif (
+                    len(self.disagg_decode_transfer_queue.queue)
+                    == self.req_to_metadata_buffer_idx_allocator.size
+                ):
+                    # Each transfer holds a slot. TP ranks already agree on
+                    # the queue length for the transfer poll collective.
+                    refill_on_drain = True
                 else:
                     self._preallocate_new_requests()
             # The requests whose KV has arrived.
@@ -4007,10 +4019,15 @@ class SchedulerDisaggregationDecodeMixin:
                 for req in transferred_reqs:
                     # Direct-to-host: KV data already in host pool, skip staging
                     self.hisparse_coordinator.admit_request_direct(req)
-            if (
-                not has_retracted
-                and get_disagg().disaggregation_decode_host_receive_threshold < 1
-            ):
+            if refill_on_drain:
+                # Refill only on a complete drain. On a partial drain a fast
+                # new transfer could overtake a slower one still in flight.
+                # Keep polling pending receivers for failures either way.
+                transfers = self.disagg_decode_transfer_queue.queue
+                self.disagg_decode_prealloc_queue.move_preallocated(
+                    transfers, poll_only=bool(transfers)
+                )
+            elif not has_retracted and host_receive:
                 # Give completed host transfers device space before new arrivals.
                 self._preallocate_new_requests()
         return prealloc_deferred
