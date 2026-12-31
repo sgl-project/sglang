@@ -895,6 +895,35 @@ def test_vocab_shards_scale_residual_at_last_accepted_prefix(world):
     assert (bonus[clear & (lengths == 0)] == c).all()
 
 
+def _accept_on_ranks(world, candidates, target, draft, *, key, offset, block):
+    """The sharded accept at temperature 1 over ``world`` vocab shards; the ranks must agree."""
+    batch, _, vocab = target.shape
+    width = vocab // world
+
+    def accept(rank, gather_stacked):
+        cols = slice(rank * width, (rank + 1) * width)
+        return accept_sampling_sharded(
+            candidates=candidates,
+            target_logits=target.flatten(0, 1)[:, cols].contiguous(),
+            draft_logits=draft[:, :, cols].contiguous(),
+            temperatures=torch.ones(batch, device=DEVICE),
+            vocab_start=rank * width,
+            width=width,
+            gather_stacked=gather_stacked,
+            key=key,
+            offset=offset,
+            target_col_offset=0,
+            block_verification=block,
+        )
+
+    outputs = _run_ranks(world, accept)
+    for output in outputs[1:]:
+        for got, first in zip(output, outputs[0]):
+            assert torch.equal(got, first), "the ranks disagree"
+    correct_len, bonus, _ = (x.cpu() for x in outputs[0])
+    return correct_len.long(), bonus
+
+
 @pytest.mark.skipif(DEVICE == "cpu", reason="the bonus race needs libdevice")
 @pytest.mark.parametrize("block", [False, True])
 @pytest.mark.parametrize("temperature", [1e-6, 2e-6, 2e-5])
@@ -933,6 +962,46 @@ def test_vocab_shard_accept_takes_the_target_temperature(temperature, block):
     assert (correct_len == 1).all()
     expected = 1 / (1 + math.exp(-8e-6 / temperature))
     assert abs((bonus == 0).float().mean().item() - expected) < 0.03
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="the bonus race needs libdevice")
+@pytest.mark.parametrize("block", [False, True])
+@pytest.mark.parametrize("rejected", [False, True])
+def test_vocab_shards_bonus_race_stays_in_the_support(rejected, block):
+    """A Philox word >= 0xFFFFFF80 rounds to a uniform of 1 in FP32. The bonus is still the only token with
+    mass: the target's point mass after a full chain, the one token of the residual after a rejection."""
+    batch, vocab, key = 64, 1 << 16, 1234567
+    words = torch.empty(batch, vocab, dtype=torch.int64, device=DEVICE)
+    # Search the block counters for such a word at a nonzero token.
+    for n in range(256):
+        offset = torch.tensor([n], device=DEVICE)
+        _philox_bonus_words[(batch, triton.cdiv(vocab, 1024))](
+            key, offset, words, vocab, 256
+        )
+        hits = (words[:, 1:] >= 0xFFFFFF80).nonzero()
+        if len(hits):
+            break
+    assert len(hits)
+    token = hits[0, 1].item() + 1
+    x, y = (token + 1) % vocab, (token + 2) % vocab
+    target = torch.full((batch, 2, vocab), -1e4, device=DEVICE)
+    draft = torch.full((batch, 1, vocab), -1e4, device=DEVICE)
+    if rejected:
+        # p(y) = 0 rejects y; max(p - q, 0) keeps only ``token``.
+        target[:, 0, [token, x]] = 0
+        draft[:, 0, x] = 0
+        draft[:, 0, y] = math.log(0.01)
+        candidates = torch.tensor([0, y], device=DEVICE).repeat(batch, 1)
+    else:
+        target[:, 0, x] = 0
+        draft[:, 0, x] = 0
+        target[:, 1, token] = 0
+        candidates = torch.tensor([0, x], device=DEVICE).repeat(batch, 1)
+    correct_len, bonus = _accept_on_ranks(
+        2, candidates, target, draft, key=key, offset=offset, block=block
+    )
+    assert (correct_len == int(not rejected)).all()
+    assert (bonus == token).all(), bonus[bonus != token]
 
 
 if __name__ == "__main__":

@@ -137,6 +137,22 @@ def _stats_kernel(
 
 
 @triton.jit
+def _bonus_race(bits, mass, j, valid, START, part):
+    """(max key, its token id) of this block's exponential race over the tokens with mass. A block without one
+    reports 0x7FFFFFFF, the finish kernel's "no candidate"; the first block offers token 0 instead, so that a
+    row without any mass still gets an id."""
+    # Uniform in (0, 1): a zero word would give zero noise and win outright; a word near 2^32 rounds to 1 in
+    # FP32, an infinite noise that would tie every key at -inf.
+    u = tl.minimum((bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10, 1.0 - 2.0**-24)
+    noise = -libdevice.log1p(-u)
+    supported = valid & (mass > 0.0)
+    key = tl.where(supported, tl.log(mass) - tl.log(noise), -float("inf"))
+    top = tl.max(key, 0)
+    idx = tl.min(tl.where(supported & (key == top), j + START, 0x7FFFFFFF), 0)
+    return top, tl.where((idx == 0x7FFFFFFF) & (part == 0) & (START == 0), 0, idx)
+
+
+@triton.jit
 def _accept_kernel(
     STATS,
     TARGET,
@@ -244,12 +260,7 @@ def _accept_kernel(
     quad = (part * BLOCK + START) // 4 + tl.arange(0, BLOCK // 4)
     w0, w1, w2, w3 = _philox(KEY, quad, b, _BONUS_STEP, OFFSET)
     bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
-    # Uniform in (0, 1]: a zero word would give zero noise and win outright.
-    noise = -libdevice.log1p(-(bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10)
-    key = tl.where(valid & (mass > 0.0), tl.log(mass) - tl.log(noise), -float("inf"))
-    top = tl.max(key, 0)
-    # 0x7FFFFFFF is the finish kernel's "no candidate", for an all-padding block.
-    idx = tl.min(tl.where(valid & (key == top), j + START, 0x7FFFFFFF), 0)
+    top, idx = _bonus_race(bits, mass, j, valid, START, part)
     tl.store(PARTIAL + (b * PARTS + part) * 2, top)
     tl.store(PARTIAL + (b * PARTS + part) * 2 + 1, idx.to(tl.float32, bitcast=True))
 
@@ -430,10 +441,7 @@ def _block_accept_kernel(
     quad = (part * BLOCK + START) // 4 + tl.arange(0, BLOCK // 4)
     w0, w1, w2, w3 = _philox(KEY, quad, b, _BONUS_STEP, OFFSET)
     bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
-    noise = -libdevice.log1p(-(bits.to(tl.float32) + 0.5) * 2.3283064365386963e-10)
-    key = tl.where(valid & (mass > 0.0), tl.log(mass) - tl.log(noise), -float("inf"))
-    top = tl.max(key, 0)
-    idx = tl.min(tl.where(valid & (key == top), j + START, 0x7FFFFFFF), 0)
+    top, idx = _bonus_race(bits, mass, j, valid, START, part)
     tl.store(PARTIAL + (b * PARTS + part) * 2, top)
     tl.store(PARTIAL + (b * PARTS + part) * 2 + 1, idx.to(tl.float32, bitcast=True))
 
