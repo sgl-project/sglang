@@ -1927,7 +1927,11 @@ def test_eplb_forward_end_schedule(monkeypatch):
 
     def step(tokens, mode=ForwardMode.EXTEND):
         p.on_forward_end(
-            SimpleNamespace(forward_mode=mode, input_ids=torch.empty(tokens))
+            SimpleNamespace(
+                forward_mode=mode,
+                input_ids=torch.empty(tokens),
+                global_num_token_non_padded_cpu=tokens,
+            )
         )
 
     step(8)
@@ -1959,10 +1963,13 @@ def test_eplb_stops_refitting_after_max_refits(monkeypatch, from_cap):
     monkeypatch.setattr(eplb, "REFIT_TOKENS", 16)
     p = _placement_stub(monkeypatch)
     p.started, p.refits = True, eplb.MAX_REFITS + from_cap
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        input_ids=torch.empty(8),
+        global_num_token_non_padded_cpu=8,
+    )
     for _ in range(2):
-        p.on_forward_end(
-            SimpleNamespace(forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(8))
-        )
+        p.on_forward_end(batch)
     assert p.events == (["plan"] if from_cap < 0 else [])
     assert p.tokens == 0
 
@@ -2121,14 +2128,15 @@ def _forward_with_real_rows(real):
         (512, 108),  # real rows, then padding up to the next bucket
         (512, 0),  # exactly the minimum, padded
         (512, -1),  # one row under it: not counted
+        (0, -1),  # MLP sync pads 8,191 input_ids to 8,192: not counted
         (0, -492),  # a smaller step in the minimum's own bucket: not counted
         (512, None),  # a forward with no row bound counts every row
     ],
 )
 def test_eplb_gate_counts_only_real_rows(monkeypatch, bucket_extra, real_offset):
-    """A captured prefill graph routes its whole bucket, padding rows included. The gate counts only the step's real
-    rows, and only when they reach COUNT_MIN_TOKENS: the router counts exactly what on_forward_end adds to the refit's
-    tokens, near the boundary and away from it."""
+    """A captured prefill graph routes its whole bucket, padding rows included, and MLP sync pads input_ids. The gate
+    counts only the step's real rows, and only when they reach COUNT_MIN_TOKENS: the router counts exactly what
+    on_forward_end adds to the refit's tokens, near the boundary and away from it."""
     from sglang.srt.models.inkling_common import inkling2_eplb as eplb
 
     minimum = eplb.COUNT_MIN_TOKENS
@@ -2143,7 +2151,9 @@ def test_eplb_gate_counts_only_real_rows(monkeypatch, bucket_extra, real_offset)
     p = _placement_stub(monkeypatch)
     p.started = True
     batch = SimpleNamespace(
-        forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(real)
+        forward_mode=ForwardMode.EXTEND,
+        input_ids=torch.empty(bucket),
+        global_num_token_non_padded_cpu=real,
     )
     p.on_forward_end(batch)
     assert p.tokens == counted
