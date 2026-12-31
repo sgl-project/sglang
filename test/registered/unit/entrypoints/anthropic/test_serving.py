@@ -19,7 +19,10 @@ from sglang.srt.entrypoints.anthropic.protocol import (  # noqa: E402
     AnthropicMessage,
     AnthropicMessagesRequest,
 )
-from sglang.srt.entrypoints.anthropic.serving import AnthropicServing  # noqa: E402
+from sglang.srt.entrypoints.anthropic.serving import (  # noqa: E402
+    AnthropicServing,
+    _without_cleared_messages,
+)
 from sglang.srt.entrypoints.openai.protocol import (  # noqa: E402
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -1488,6 +1491,61 @@ class TestAnthropicServing(unittest.TestCase):
         chat_request = serving._convert_to_chat_completion_request(request)
         self.assertEqual([m.role for m in chat_request.messages], ["user", "user"])
         self.assertIn("<system>be terse</system>", chat_request.messages[0].content)
+
+    def test_cleared_turn_scoped_system_message_is_dropped(self):
+        """A turn-scoped system block a later user message already cleared is
+        dropped, not rejected by the validation meant for retained blocks."""
+        request = AnthropicMessagesRequest(
+            model="m",
+            max_tokens=16,
+            messages=[
+                AnthropicMessage(role="user", content="a"),
+                AnthropicMessage(
+                    role="system", content="note", clear_at="next_user_message"
+                ),
+                AnthropicMessage(role="user", content="b"),
+            ],
+        )
+        self.assertEqual(
+            [(m.role, m.content) for m in _without_cleared_messages(request).messages],
+            [("user", "a"), ("user", "b")],
+        )
+        converted = self._serving()._convert_to_chat_completion_request(request)
+        self.assertEqual(
+            [(m.role, m.content) for m in converted.messages],
+            [("user", "a"), ("user", "b")],
+        )
+        response = asyncio.run(
+            AnthropicServing(_FakeNonStreamingErrorOpenAI()).handle_messages(
+                request, object()
+            )
+        )
+        self.assertEqual(
+            json.loads(response.body)["error"]["message"], "context length exceeded"
+        )
+
+        # An active turn-scoped system message is still validated.
+        with self.assertRaisesRegex(ValueError, "cache_control"):
+            _without_cleared_messages(
+                AnthropicMessagesRequest(
+                    model="m",
+                    max_tokens=16,
+                    messages=[
+                        AnthropicMessage(role="user", content="a"),
+                        AnthropicMessage(
+                            role="system",
+                            content=[
+                                {
+                                    "type": "text",
+                                    "text": "note",
+                                    "cache_control": {"type": "ephemeral"},
+                                }
+                            ],
+                            clear_at="next_user_message",
+                        ),
+                    ],
+                )
+            )
 
     def _converted(self, serving, **overrides):
         request = self._anthropic_request(stream=False, **overrides)

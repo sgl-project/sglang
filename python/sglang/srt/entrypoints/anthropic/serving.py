@@ -219,10 +219,10 @@ def _without_cleared_messages(
                 f"messages.{index}.clear_at: clear_at is only permitted on role "
                 "'system' messages"
             )
+        if message.clear_at == "next_user_message" and index < last_user:
+            continue
         if message.clear_at == "next_user_message":
             _check_turn_scoped(index=index, messages=request.messages)
-            if index < last_user:
-                continue
         rendered.append(message)
     return request.model_copy(update={"messages": rendered})
 
