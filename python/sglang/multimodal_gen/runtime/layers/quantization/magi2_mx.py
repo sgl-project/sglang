@@ -10,6 +10,7 @@ dispatch unchanged.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -18,7 +19,6 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.diffusion import npu_combine_routes
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -26,7 +26,6 @@ logger = init_logger(__name__)
 
 _MXFP8 = "mxfp8"
 _MXFP4 = "mxfp4_npu"
-_W4A8 = "w4a8_mxfp"
 
 
 def _npu_device() -> torch.device:
@@ -57,7 +56,7 @@ def _quantize(weight: torch.Tensor, scheme: str) -> tuple[torch.Tensor, torch.Te
         payload, scale = _quant_ops().dynamic_mx_quant(
             weight, dst_type=torch.float8_e4m3fn
         )
-    elif scheme in (_MXFP4, _W4A8):
+    elif scheme == _MXFP4:
         from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
             _get_float4_e2m1fn_x2_dtype,
         )
@@ -68,11 +67,9 @@ def _quantize(weight: torch.Tensor, scheme: str) -> tuple[torch.Tensor, torch.Te
         payload, scale = _quant_ops().dynamic_mx_quant(
             weight,
             dst_type=fp4,
-            **(
-                {"round_mode": "rint", "scale_alg": 2, "dst_type_max": 7.25}
-                if scheme == _W4A8
-                else {"round_mode": "round"}
-            ),
+            round_mode="rint",
+            scale_alg=2,
+            dst_type_max=7.25,
         )
         payload = payload.view(torch.uint8)
     else:
@@ -89,9 +86,9 @@ class Magi2NpuQuantLinear(nn.Module):
         super().__init__()
         self.out_features = weight.shape[0]
         self.scheme = scheme
-        self.dense_tables = tables is not None or scheme == _W4A8
+        self.dense_tables = tables is not None
         if self.dense_tables:
-            payload, scale = _quantize(weight, scheme) if tables is None else tables
+            payload, scale = tables
             self.weight = nn.Parameter(payload, requires_grad=False)
             self.weight_scale = nn.Parameter(scale, requires_grad=False)
             self.quant_method = _linear_method(scheme)
@@ -120,27 +117,8 @@ class Magi2NpuQuantLinear(nn.Module):
                 setattr(self, name, nn.Parameter(table, requires_grad=False))
 
     def _kernel_layer(self, device: torch.device) -> SimpleNamespace:
-        """The object SRT's kernel reads: uploaded tables in kernel layout.
-
-        W4A8 creates a device-local NZ copy. Other schemes use dense views.
-        """
         weight, scale = self.weight.to(device), self.weight_scale.to(device)
-        if self.scheme == _W4A8:
-            from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
-                _get_float4_e2m1fn_x2_dtype,
-            )
-            from sglang.srt.hardware_backend.npu.utils import (
-                NPUACLFormat,
-                npu_format_cast,
-            )
-
-            weight = npu_format_cast(
-                weight,
-                NPUACLFormat.ACL_FORMAT_FRACTAL_NZ,
-                customize_dtype=torch.float8_e4m3fn,
-                input_dtype=_get_float4_e2m1fn_x2_dtype(),
-            )
-        if self.scheme in (_MXFP4, _W4A8):
+        if self.scheme == _MXFP4:
             # [in//2, out] and [in//64, out, 2].
             return SimpleNamespace(
                 weight=weight.transpose(0, 1),
@@ -177,15 +155,12 @@ class Magi2NpuQuantLinear(nn.Module):
 
 def _linear_method(scheme: str):
     from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-        NPUMXFP4W4A8LinearMethod,
         NPUMXFP8LinearMethod,
         NPUSingleLevelMXFP4LinearMethod,
     )
 
     if scheme == _MXFP8:
         return NPUMXFP8LinearMethod()
-    if scheme == _W4A8:
-        return NPUMXFP4W4A8LinearMethod()
     if scheme == _MXFP4:
         return NPUSingleLevelMXFP4LinearMethod()
     raise ValueError(f"Unsupported MAGI-2 NPU linear scheme {scheme!r}")
@@ -212,16 +187,27 @@ class Magi2NpuSrtMoE(nn.Module):
             raise ValueError(
                 "Projection-specific MXFP4 requires online MXFP8 quantization"
             )
+        from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
+            _mh_ops,
+            pack_w13,
+        )
+
         self.activate = activate
         self.scheme = scheme
         self.projection_schemes = projection_schemes or (scheme, scheme)
         self.w13_kernel = _moe_kernel("w13", self.projection_schemes[0])
         self.w2_kernel = _moe_kernel("w2", self.projection_schemes[1])
+        self.mh_w4a4 = (
+            self.projection_schemes == (_MXFP4, _MXFP4)
+            and tuple(w13.shape) == (256, 4096, 512)
+            and tuple(w2.shape) == (256, 512, 2048)
+            and _mh_ops("w4a4") is not None
+        )
         self.dense_tables = (
-            tables is not None or scheme == _W4A8 or projection_schemes is not None
+            tables is not None or projection_schemes is not None or self.mh_w4a4
         )
         self.chunk_rows = 4096
-        self.mx_activation = self.projection_schemes[1] in (_MXFP8, _W4A8)
+        self.mx_activation = self.projection_schemes[1] == _MXFP8
         self.hidden_size = w13.shape[-1]
         self.intermediate_size = w2.shape[-1]
         if self.dense_tables:
@@ -234,6 +220,14 @@ class Magi2NpuSrtMoE(nn.Module):
                     if tables is None
                     else tables[prefix]
                 )
+                if self.mh_w4a4:
+                    # MindIE consumes K-packed bytes and flat E8M0 rows, not NZ.
+                    payload, scale = payload.view(torch.uint8), scale.view(torch.uint8)
+                    if prefix == "w13":
+                        payload, scale = (
+                            t.unflatten(1, (-1, 2)).movedim(2, 0).contiguous()
+                            for t in (payload, scale)
+                        )
                 setattr(
                     self, f"{prefix}_weight", nn.Parameter(payload, requires_grad=False)
                 )
@@ -244,19 +238,14 @@ class Magi2NpuSrtMoE(nn.Module):
                 )
             # Keep packed bytes on the host. A permanently resident head can
             # prepare the SRT layout once, including the FP4 format cast.
-            if projection_schemes is not None and not offload:
-                self._prepare_tables(self, w13.device)
+            if not self.mh_w4a4 and projection_schemes is not None and not offload:
+                self._prepare_tables(self, self.w13_weight.device)
                 self.dense_tables = False
             return
         self.w13_weight = nn.Parameter(w13.detach(), requires_grad=False)
         self.w2_weight = nn.Parameter(w2.detach(), requires_grad=False)
 
         # CPU offload cannot transfer a transposed FRACTAL_NZ view.
-        from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-            _mh_ops,
-            pack_w13,
-        )
-
         self.mh_packed = (
             scheme == "mxfp8"
             and tuple(w13.shape) == (256, 4096, 512)
@@ -291,6 +280,11 @@ class Magi2NpuSrtMoE(nn.Module):
         ):
             weight = getattr(self, f"{prefix}_weight").to(device)
             scale = getattr(self, f"{prefix}_weight_scale").to(device)
+            if self.mh_w4a4 and prefix == "w13":
+                # Restore the interleaved gate/up rows only on grouped fallback.
+                weight, scale = (
+                    t.movedim(0, 2).contiguous().flatten(1, 2) for t in (weight, scale)
+                )
             if scheme == _MXFP8:
                 weight = weight.transpose(1, 2)
                 scale = _pair(scale).transpose(1, 2)
@@ -312,6 +306,21 @@ class Magi2NpuSrtMoE(nn.Module):
     def forward(
         self, tokens: torch.Tensor, ids: torch.Tensor, topk_weights: torch.Tensor
     ) -> torch.Tensor:
+        if self.mh_w4a4 or self.mh_packed:
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import try_mhmoe
+
+            result = try_mhmoe(
+                tokens,
+                ids,
+                topk_weights,
+                self.w13_weight,
+                self.w2_weight,
+                (self.w13_weight_scale, self.w2_weight_scale),
+                kind="w4a4" if self.mh_w4a4 else "w8a8",
+            )
+            if result is not None:
+                return result
+
         from sglang.srt.hardware_backend.npu.moe.routing import npu_moe_init_routing
 
         kernel_layer = self
@@ -332,20 +341,9 @@ class Magi2NpuSrtMoE(nn.Module):
         first = kernel_layer
         if self.mh_packed:
             from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                try_mhmoe,
                 unpack_w13,
             )
 
-            result = try_mhmoe(
-                tokens,
-                ids,
-                topk_weights,
-                self.w13_weight,
-                self.w2_weight,
-                (self.w13_weight_scale, self.w2_weight_scale),
-            )
-            if result is not None:
-                return result
             # A build may expose the wrappers but lack the device kernel.
             # Restore SRT transpose views only for this native invocation.
             first = SimpleNamespace(
@@ -409,13 +407,10 @@ def _moe_kernel(prefix: str, scheme: str):
     from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
         NPUMXFP8MoEMethod,
         NPUW4A4MXFP4MoEMethod,
-        NPUW4A8MXFP4MoEMethod,
     )
 
     if scheme == _MXFP8:
         return NPUMXFP8MoEMethod(prefix)
-    if scheme == _W4A8:
-        return NPUW4A8MXFP4MoEMethod(weight_prefix=prefix)
     if scheme == _MXFP4:
         return NPUW4A4MXFP4MoEMethod(prefix, use_fused_gmm1=False)
     raise ValueError(f"Unsupported MAGI-2 NPU MoE scheme {scheme!r}")
@@ -480,49 +475,83 @@ class Magi2NpuHeadExperts(nn.Module):
 _FP32_NAME_MARKS = ("router", "mhc", "adapter", "sinks", "norm", "expert_bias")
 
 
+def _select_expert_blocks(spec: str, moe_layers: list[int]) -> frozenset[int]:
+    """Select all blocks, a count in MAGI-2 order, or explicit MoE block IDs."""
+    if not spec:
+        return frozenset(moe_layers)
+    if spec.isdecimal():
+        count = int(spec)
+        if not 0 < count <= len(moe_layers):
+            raise ValueError(
+                f"SGLANG_MAGI2_EXPERT_MXFP4 expects 1..{len(moe_layers)} MoE blocks, got {count}"
+            )
+        # Preserve the block order used for partial MAGI-2 quantization.
+        middle = len(moe_layers) / 2
+        ranked = sorted(moe_layers, key=lambda i: abs(i + 0.5 - middle))
+        return frozenset(ranked[:count])
+
+    blocks = set()
+    for part in re.split(r"[,;]", spec):
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part)
+        if not match:
+            raise ValueError(f"Invalid SGLANG_MAGI2_EXPERT_MXFP4 block range {part!r}")
+        first = int(match[1])
+        last = int(match[2] or match[1])
+        selected = {i for i in moe_layers if first <= i <= last}
+        if not selected or len(selected) != last - first + 1:
+            raise ValueError(
+                f"Invalid SGLANG_MAGI2_EXPERT_MXFP4 MoE block range {part!r}"
+            )
+        blocks.update(selected)
+    return frozenset(blocks)
+
+
 def expert_projection_schemes(policy: str) -> tuple[str, str] | None:
-    """FP4 expert weights with FP8 activations and MXFP8 modality linears."""
+    """W4A4 expert projections and MXFP8 modality linears."""
     if policy == "off":
         return None
     if policy == "gate_up":
-        return "w4a8_mxfp", "mxfp8"
+        return "mxfp4_npu", "mxfp8"
     if policy == "gate_up_down":
-        return "w4a8_mxfp", "w4a8_mxfp"
+        return "mxfp4_npu", "mxfp4_npu"
     raise ValueError("SGLANG_MAGI2_EXPERT_MXFP4 expects off, gate_up or gate_up_down")
 
 
 class Magi2NpuQuantizer:
     """Convert one block at a time, independently of its final residency."""
 
-    def __init__(self, scheme: str, model_name: str, destination: torch.device):
+    def __init__(
+        self,
+        scheme: str,
+        model_name: str,
+        destination: torch.device,
+        *,
+        policy: str = "off",
+    ):
         from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
         from sglang.multimodal_gen.runtime.platforms import current_platform
         from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 
-        if scheme not in ("mxfp8", "mxfp4_npu", "w4a8_mxfp"):
+        if scheme not in ("mxfp8", "mxfp4_npu"):
             raise ValueError(f"Unknown MAGI-2 NPU quantization {scheme!r}")
         if not current_platform.is_npu() or not is_ascend_950():
             raise ValueError(f"MAGI-2 --quantization {scheme} requires Ascend 950")
         self.compute_device = get_local_torch_device()
         self.scheme = scheme
-        if envs.SGLANG_MAGI2_W4A8 and scheme == "mxfp4_npu":
-            self.scheme = "w4a8_mxfp"
-        policy = envs.SGLANG_MAGI2_EXPERT_MXFP4
-        self.expert_schemes = expert_projection_schemes(policy)
+        self.expert_policy, sep, self.block_spec = policy.partition(":")
+        if sep and (not self.block_spec or self.expert_policy == "off"):
+            raise ValueError(f"Invalid SGLANG_MAGI2_EXPERT_MXFP4 policy {policy!r}")
+        self.expert_schemes = expert_projection_schemes(self.expert_policy)
         if self.expert_schemes is not None and self.scheme != "mxfp8":
             raise ValueError(
                 "Projection-specific MXFP4 requires --quantization mxfp8 "
                 "and MXFP8 shared/modality linears"
             )
-        if self.expert_schemes is not None:
-            logger.info(
-                "[magi2] expert-only MXFP4 policy=%s w13=%s w2=%s",
-                policy,
-                *self.expert_schemes,
-            )
+        self.w4a4_blocks: frozenset[int] = frozenset()
         self.model_name = model_name
         self.destination = destination
         self.experts = self.linears = 0
+        self.w4a4_experts = 0
         self.before = self.after = 0
         self.stage_in = self.stage_out = 0.0
         logger.info(
@@ -530,6 +559,21 @@ class Magi2NpuQuantizer:
             model_name,
             scheme,
             destination,
+        )
+
+    def configure_w4a4_blocks(self, moe_layers: list[int]) -> None:
+        """Resolve the online expert policy before loading any block."""
+        if self.expert_schemes is None:
+            return
+        self.w4a4_blocks = _select_expert_blocks(self.block_spec, moe_layers)
+        logger.info(
+            "[magi2] %s routed experts in %d/%d MoE blocks: %s",
+            "W4A4"
+            if self.expert_policy == "gate_up_down"
+            else "W4A4 gate/up, W8A8 down",
+            len(self.w4a4_blocks),
+            len(moe_layers),
+            sorted(self.w4a4_blocks),
         )
 
     @torch.no_grad()
@@ -573,6 +617,9 @@ class Magi2NpuQuantizer:
 
             self.before += sum(p.nbytes for p in module.parameters())
             if isinstance(module, Magi2MultiHeadExperts):
+                expert_schemes = (
+                    self.expert_schemes if block.layer_idx in self.w4a4_blocks else None
+                )
                 module._prepare_to_quantize()
                 module._npu_srt_moe = Magi2NpuHeadExperts(
                     module,
@@ -581,10 +628,11 @@ class Magi2NpuQuantizer:
                     destination,
                     activate=swiglu7_interleaved,
                     stage_block=block_staged,
-                    projection_schemes=self.expert_schemes,
+                    projection_schemes=expert_schemes,
                 )
                 module._maybe_release_bf16_weights(True)
                 self.experts += 1
+                self.w4a4_experts += expert_schemes is not None
             else:
                 module.to(self.compute_device)
                 module.quantize_npu(self.scheme, release_bf16=True)
@@ -609,6 +657,14 @@ class Magi2NpuQuantizer:
             raise RuntimeError(
                 f"MAGI-2 {self.model_name} requested {self.scheme} but converted no weights"
             )
+        if self.expert_schemes is not None:
+            logger.info(
+                "[magi2] expert-only MXFP4 applied to %d/%d expert modules "
+                "(w13=%s w2=%s)",
+                self.w4a4_experts,
+                self.experts,
+                *self.expert_schemes,
+            )
         logger.info(
             "[magi2] %s online quantization applied=%s, expert modules=%d, "
             "modality linears=%d, converted weights %.2f -> %.2f GiB/rank, destination=%s",
@@ -625,5 +681,6 @@ class Magi2NpuQuantizer:
             "experts": self.experts,
             "modality_linears": self.linears,
             "expert_projection_schemes": self.expert_schemes,
+            "w4a4_expert_modules": self.w4a4_experts,
             "gib_saved": (self.before - self.after) / (1 << 30),
         }
