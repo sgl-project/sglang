@@ -12,7 +12,7 @@ runtime by inkling2_eplb): the gate's output rows are permuted so it emits
 physical slot ids directly, and each rank loads the experts for its own slots.
 Every downstream consumer already treats routed ids as contiguous rank-owned
 ranges, which physical slot ids are; the static placement changes no kernel
-(the runtime one adds the gate's routed-row counts).
+(the runtime one adds the gate's routed-row counts and logical-id tie order).
 """
 
 from __future__ import annotations

@@ -2,6 +2,7 @@
 determinism (two ROCm Triton miscompilations showed up only as nondeterminism)."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -341,6 +342,93 @@ def test_route_topk_counts_real_rows_under_graph_replay(rank, ranks):
         assert torch.equal(counts.long(), expected), real
 
 
+def test_eplb_move_keeps_a_tied_winner(monkeypatch):
+    """An expert move renumbers the gate's columns. A tie for the eighth place still goes to the same logical expert,
+    with the same weights, in eager calls and in a graph captured before the move."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    config = SimpleNamespace(
+        num_experts_per_tok=8,
+        route_scale=2.5,
+        n_routed_experts=384,
+        hidden_size=4608,
+        use_gate_bias=True,
+    )
+    gate = moe.Inkling2Gate(config).cuda()
+    # x is all ones, so expert e's logit is exactly 4608 / 4096 * level[e]
+    level = torch.full((384,), -4.0)
+    level[1:8] = torch.arange(3.0, 10.0)
+    level[[0, 48]] = 2.0  # tied for the eighth place
+    gate.weight.data = (level[:, None] / 4096).expand(-1, 4608).bfloat16().cuda()
+    gate.bias.data.zero_()
+    experts = SimpleNamespace(
+        w13_weight=torch.empty(48, 1), num_global_experts=384, expert_slots=None
+    )
+    layer = SimpleNamespace(gate=gate, experts=experts)
+    monkeypatch.setattr(
+        eplb.InklingExpertPlacement,
+        "_open_transfers",
+        lambda self: setattr(self, "staging", torch.empty(0)),
+    )
+    eplb.InklingExpertPlacement(
+        moes=[layer], group=SimpleNamespace(rank_in_group=1, world_size=8)
+    )
+    x = torch.ones(2, 4608, device="cuda", dtype=torch.bfloat16)
+
+    def logical(weights, ids):
+        slots = gate.expert_slots
+        ids = ids.cpu().long()
+        return (ids if slots is None else slots[ids]).tolist(), weights.cpu()
+
+    ids_before, weights_before = logical(*gate(x))
+    assert ids_before == [[7, 6, 5, 4, 3, 2, 1, 0]] * 2
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = gate(x)
+    src = list(range(384))
+    src[0], src[300] = 300, 0  # logical 0 moves past the tied logical 48
+    eplb._renumber(moe=layer, src=src, num_experts=384)
+    graph.replay()
+    for ids, weights in (logical(*gate(x)), logical(*captured)):
+        assert ids == ids_before
+        assert torch.equal(weights, weights_before)
+
+
+@pytest.mark.parametrize("tokens", [1, 16, 300, 8192])
+def test_route_topk_slot_map_matches_unplaced(tokens):
+    """With a slot map, route_topk over permuted gate columns picks the unplaced router's experts, returned as
+    columns, with bitwise its weights, ties (small integer logits) and a NaN row included; counts stay per column."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+    from sglang.srt.models.inkling_common.inkling2_eplb import _slot_map
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    partials = torch.randint(
+        -2, 3, (5, tokens, 384), device="cuda", generator=g
+    ).float()
+    bias = torch.randint(0, 2, (384,), device="cuda", generator=g).float() / 4
+    if tokens > 1:
+        partials[0, 1] = float("nan")  # the row picks experts 0-7
+    perm = torch.randperm(384, device="cuda", generator=g)  # column p: expert perm[p]
+    one = torch.ones((), device="cuda")
+    _, ref_ids, ref_weights = route_topk(partials, bias, 8, 2.5, one)
+    for order in (torch.arange(384, device="cuda"), perm):
+        counts = torch.zeros(384, dtype=torch.int32, device="cuda")
+        _, ids, weights = route_topk(
+            partials[:, :, order],
+            bias[order],
+            8,
+            2.5,
+            one,
+            counts=counts,
+            slot_map=_slot_map(order.cpu()).cuda(),
+        )
+        assert torch.equal(order[ids.long()], ref_ids.long())
+        assert torch.equal(weights.view(torch.int32), ref_weights.view(torch.int32))
+        expected = torch.bincount(ids.flatten().long(), minlength=384)
+        assert torch.equal(counts.long(), expected)
+
+
 @pytest.mark.parametrize(
     "quant,out_dtype",
     [("nvfp4", torch.bfloat16), ("nvfp4", torch.float16), ("mxfp8", torch.bfloat16)],
@@ -669,6 +757,34 @@ def test_fused_front_matches_aiter_chain(tokens, start, fp8, case):
             s.view(torch.uint8).flatten()[idx], r_s.view(torch.uint8).flatten()[idx]
         )
         assert (moe_buf == 0).all()
+
+
+@_needs_gfx950_front
+@pytest.mark.parametrize("tokens", [1, 16])
+def test_fused_front_slot_map_matches_unplaced(tokens):
+    """The front's top-8 takes the same slot map: over permuted gate columns, ties included, the experts and weights
+    of the unplaced route_topk."""
+    from sglang.kernels.ops.moe.inkling2_aiter_front import FrontState, fused_front
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+    from sglang.srt.models.inkling_common.inkling2_eplb import _slot_map
+
+    g = torch.Generator(device="cuda").manual_seed(tokens)
+    partials = torch.randint(
+        -2, 3, (5, tokens, EXPERTS), device="cuda", generator=g
+    ).float()
+    bias = torch.randint(0, 2, (EXPERTS,), device="cuda", generator=g).float() / 4
+    x = torch.randn(tokens, HIDDEN, device="cuda", generator=g).bfloat16()
+    perm = torch.randperm(EXPERTS, device="cuda", generator=g)
+    one = torch.ones((), device="cuda")
+    _, ref_ids, ref_weights = route_topk(partials, bias, TOP_K, ROUTE_SCALE, one)
+    out = fused_front(
+        state=FrontState(torch.device("cuda"), LOCAL), partials=partials[:, :, perm], bias=bias[perm],
+        global_scale=one, route_scale=ROUTE_SCALE, x=x, start=LOCAL, num_experts=EXPERTS,
+        slot_map=_slot_map(perm.cpu()).cuda(),
+    )  # fmt: skip
+    weights, ids = out[0], out[1]
+    assert torch.equal(perm[ids.long()], ref_ids.long())
+    assert torch.equal(weights.view(torch.int32), ref_weights.view(torch.int32))
 
 
 @_needs_gfx950_front

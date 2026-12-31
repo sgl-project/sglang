@@ -158,6 +158,8 @@ class Inkling2Gate(nn.Module):
         # Routed rows per physical slot for the dynamic expert placement (inkling2_eplb); None when it is off.
         self.eplb_counts = None
         self.eplb_counting = False
+        # With it, route_topk's slot_map: ties keep going to the lowest logical expert as experts move.
+        self.eplb_slot_map = None
         # Always placed: the expert placement renumbers expert_slots at runtime, and a reload must follow it.
         for param in (self.weight, self.bias):
             if param is not None:
@@ -208,6 +210,7 @@ class Inkling2Gate(nn.Module):
                 count_rows=real_rows,
                 count_min_rows=EPLB_COUNT_MIN_TOKENS,
                 count_first_row=sp_first_row,
+                slot_map=self.eplb_slot_map,
             )
             return weights, ids
         logits, ids = route_topk(
@@ -218,6 +221,7 @@ class Inkling2Gate(nn.Module):
             count_rows=real_rows,
             count_min_rows=EPLB_COUNT_MIN_TOKENS,
             count_first_row=sp_first_row,
+            slot_map=self.eplb_slot_map,
         )
         weights, _ = renorm_topk_logits_scaled(
             logits, ids, 0, self.route_scale, self._one
