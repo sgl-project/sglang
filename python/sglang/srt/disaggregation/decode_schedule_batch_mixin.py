@@ -222,9 +222,7 @@ class ScheduleBatchDisaggregationDecodeMixin:
             last_tokens_tensor,
             future_map,
         )
-        if spec_info is not None:
-            self.spec_info = spec_info
-        else:
+        if spec_info is None:
             # Non-spec: stash last token into the relay so the first DECODE's
             # resolve_forward_inputs gathers it like any other decode iter.
             future_map.stash(

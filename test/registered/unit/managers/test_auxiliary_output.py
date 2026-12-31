@@ -249,6 +249,7 @@ def test_pipeline_parallel_auxiliary_output_round_trip():
         spec_algorithm=SpeculativeAlgorithm.NONE,
         return_logprob=False,
         req_pool_indices=torch.tensor([3]),
+        req_pool_indices_cpu=torch.tensor([3]),
         input_ids=torch.tensor([5]),
     )
 
@@ -295,6 +296,7 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
         spec_algorithm=SpeculativeAlgorithm.EAGLE3,
         return_logprob=False,
         req_pool_indices=torch.tensor([3]),
+        req_pool_indices_cpu=torch.tensor([3]),
         input_ids=torch.tensor([5]),
         spec_info=None,
     )
@@ -310,7 +312,7 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
     receiver = object.__new__(Scheduler)
     receiver.pp_group = SimpleNamespace(is_first_rank=False)
     receiver.future_map = SimpleNamespace(stash=Mock())
-    Scheduler._pp_prep_batch_result(
+    output_result = Scheduler._pp_prep_batch_result(
         receiver,
         batch,
         PPBatchMetadata(can_run_cuda_graph=True),
@@ -318,9 +320,11 @@ def test_pipeline_parallel_dsa_seed_round_trip(dsa_topk_indices):
     )
 
     if dsa_topk_indices is None:
-        assert batch.spec_info.dsa_topk_indices is None
+        assert output_result.next_draft_input.dsa_topk_indices is None
     else:
-        assert torch.equal(batch.spec_info.dsa_topk_indices, dsa_topk_indices)
+        assert torch.equal(
+            output_result.next_draft_input.dsa_topk_indices, dsa_topk_indices
+        )
 
 
 def test_pipeline_parallel_auxiliary_output_stays_packed_before_first_rank():
@@ -336,6 +340,7 @@ def test_pipeline_parallel_auxiliary_output_stays_packed_before_first_rank():
         spec_algorithm=SpeculativeAlgorithm.NONE,
         return_logprob=False,
         req_pool_indices=torch.tensor([3]),
+        req_pool_indices_cpu=torch.tensor([3]),
         input_ids=torch.tensor([5]),
     )
     tensors = Scheduler._pp_prepare_tensor_dict(

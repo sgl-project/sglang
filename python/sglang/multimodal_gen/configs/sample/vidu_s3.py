@@ -162,6 +162,7 @@ class ViduS3SamplingParams(SamplingParams):
         Vidu S3 cannot run without task media. Generate a two-second 720p
         source (or portrait and tone for Avatar) and admit it like a request.
         """
+        import shutil
         import subprocess
         import tempfile
         from pathlib import Path
@@ -172,61 +173,66 @@ class ViduS3SamplingParams(SamplingParams):
 
         root = Path(tempfile.mkdtemp(prefix="vidu_s3_warmup_"))
         ffmpeg = [resolve_ffmpeg_exe(), "-v", "error", "-y"]
-        if self.task_type == ModelTaskType.S2V:
-            portrait, audio = root / "portrait.png", root / "speech.wav"
-            subprocess.run(
-                [
-                    *ffmpeg,
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=size=720x1280",
-                    "-frames:v",
-                    "1",
-                    str(portrait),
-                ],
-                check=True,
-            )
-            subprocess.run(
-                [
-                    *ffmpeg,
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=frequency=220:sample_rate=48000:duration=2",
-                    str(audio),
-                ],
-                check=True,
-            )
-            self.image_path, self.audio_path = str(portrait), str(audio)
-            self.video_path, self.reference_images = None, []
-            self.reference_timeline = None
-            self.num_frames = 49
-            req.prompt = "A person talks to the camera."
-        else:
-            source, reference = root / "source.mp4", root / "reference.png"
-            subprocess.run(
-                [
-                    *ffmpeg,
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=size=1280x720:rate=24:duration=2",
-                    str(source),
-                ],
-                check=True,
-            )
-            subprocess.run(
-                [*ffmpeg, "-i", str(source), "-frames:v", "1", str(reference)],
-                check=True,
-            )
-            self.video_path, self.reference_images = str(source), [str(reference)]
-            self.image_path, self.audio_path = None, None
-            self.num_frames = 48
-            req.prompt = "Change the colors of the moving shapes."
-        self.width = self.height = None
-        req.extra["explicit_fields"] = ["num_frames"]
-        self.prepare_video_request_for_queue(req)
+        try:
+            if self.task_type == ModelTaskType.S2V:
+                portrait, audio = root / "portrait.png", root / "speech.wav"
+                subprocess.run(
+                    [
+                        *ffmpeg,
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=size=720x1280",
+                        "-frames:v",
+                        "1",
+                        str(portrait),
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        *ffmpeg,
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=220:sample_rate=48000:duration=2",
+                        str(audio),
+                    ],
+                    check=True,
+                )
+                self.image_path, self.audio_path = str(portrait), str(audio)
+                self.video_path, self.reference_images = None, []
+                self.reference_timeline = None
+                self.num_frames = 49
+                req.prompt = "A person talks to the camera."
+            else:
+                source, reference = root / "source.mp4", root / "reference.png"
+                subprocess.run(
+                    [
+                        *ffmpeg,
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=size=1280x720:rate=24:duration=2",
+                        str(source),
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [*ffmpeg, "-i", str(source), "-frames:v", "1", str(reference)],
+                    check=True,
+                )
+                self.video_path, self.reference_images = str(source), [str(reference)]
+                self.image_path, self.audio_path = None, None
+                self.num_frames = 48
+                req.prompt = "Change the colors of the moving shapes."
+            self.width = self.height = None
+            req.extra["explicit_fields"] = ["num_frames"]
+            self.prepare_video_request_for_queue(req)
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        req.extra.setdefault("_warmup_temp_dirs", []).append(str(root))
 
     def validate_video_final_outputs(self, output_paths, req):
         import av

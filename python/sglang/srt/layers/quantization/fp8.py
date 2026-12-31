@@ -547,8 +547,11 @@ class Fp8Config(QuantizationConfig):
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
                     NPUMXFP8OnlineMoEMethod,
+                    NPUMXFP8SerializedMoEMethod,
                 )
 
+                if self.is_checkpoint_fp8_serialized:
+                    return NPUMXFP8SerializedMoEMethod(self)
                 return NPUMXFP8OnlineMoEMethod(self)
 
             if (
@@ -586,6 +589,13 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return Mxfp8CuteDslMoEMethod(self)
+
+            if _is_sail and self.is_fp4_experts and get_moe_a2a_backend().is_megamoe():
+                from sglang.srt.hardware_backend.sail.quantization.mixed_fp8 import (
+                    SailFp8MoEMethod,
+                )
+
+                return SailFp8MoEMethod(self)
 
             fp8_method = Fp8MoEMethod(self)
 
