@@ -4208,6 +4208,7 @@ class DeepseekV4Model(nn.Module):
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     lora_bounded_replay = False
     engram_kv_stream = None
+    engram_prefetch = None
 
     def __init__(
         self,
@@ -4323,6 +4324,20 @@ class DeepseekV4Model(nn.Module):
             and envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
             else None
         )
+
+        if (
+            _is_npu
+            and config.model_type == "deepseek_v41"
+            and self.engram_layout is not None
+            and envs.SGLANG_ENABLE_NPU_ENGRAM_PREFETCH.get()
+        ):
+            from sglang.srt.hardware_backend.npu.modules.engram_offload import (
+                NpuEngramPrefetch,
+            )
+
+            self.engram_prefetch = NpuEngramPrefetch.create(
+                self.layers, self.engram_layout.layer_ids
+            )
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
@@ -4450,11 +4465,15 @@ class DeepseekV4Model(nn.Module):
         forward_batch: ForwardBatch,
         *,
         num_tokens: int,
-    ) -> Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]]]:
-        """A decode or verify step's Engram keys and value per layer id, with the
+    ) -> Optional[Dict[int, Tuple[torch.Tensor, torch.Tensor, torch.Event]]]:
+        """Engram keys and value per layer id for this step, with the
         event that marks them ready. They read only the token hashes, so the lookups
         run before the first layer and their projections on a side stream beside the
         first layers. None leaves each Engram to its own layer."""
+        if self.engram_prefetch is not None and not is_in_breakable_cuda_graph():
+            return self.engram_prefetch.prefetch(
+                hash_ids, forward_batch, self.late_layer_start
+            )
         mode = forward_batch.forward_mode
         if (
             self.engram_kv_stream is None
@@ -4742,7 +4761,10 @@ class DeepseekV4Model(nn.Module):
                 gate_basis = getattr(self, "engram_gate_basis", None)
                 if hoisted_engram_kv is not None:
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
-                    torch.cuda.current_stream().wait_event(kv_ready)
+                    if _is_npu:
+                        self.engram_prefetch.wait(kv, kv_ready)
+                    else:
+                        torch.cuda.current_stream().wait_event(kv_ready)
                     hidden_states = engram.gate(
                         state.residual, kv, input_ids=input_ids, gate_basis=gate_basis
                     )

@@ -19,7 +19,7 @@ from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
 from sglang.srt.arg_groups.engram_config import EngramPoolConfig
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
     get_exec,
@@ -581,3 +581,67 @@ class NpuEngramOffloadBackend:
         )
         scales = _e8m0_to_float(self._scale.view(torch.uint8)[indices]).unsqueeze(-1)
         return (rows * scales).flatten(-2).to(torch.bfloat16)
+
+
+class NpuEngramPrefetch:
+    """Overlap node-local MemFabric lookups and WKV with the preceding layers."""
+
+    @classmethod
+    def create(cls, layers, layer_ids):
+        if (
+            not is_npu_arch35()
+            or get_parallel().nnodes != 1
+            or get_parallel().pp_size != 1
+        ):
+            return None
+        # All Engram layers share one pool. Only the offload lookup is local
+        # to this rank and can run independently of TP collectives.
+        entries = [(i, layers[i].engram) for i in layer_ids]
+        if not entries or not isinstance(
+            entries[0][1].embed._offload_backend, NpuEngramOffloadBackend
+        ):
+            return None
+        pool = get_exec().offload.engram_config.pool or EngramPoolConfig()
+        if pool.world_size or pool.executor != "mte":
+            return None
+        return cls(entries)
+
+    def __init__(self, entries):
+        self.entries = entries
+        self.stream = torch.npu.Stream()
+
+    def prefetch(self, hash_ids, forward_batch, late_layer_start):
+        mode = forward_batch.forward_mode
+        extend = mode.is_extend_without_speculative()
+        if (
+            hash_ids is None
+            or not hash_ids.numel()
+            or forward_batch.engram_staged_rows is not None
+            or not (extend or mode.is_decode() or mode.is_target_verify())
+        ):
+            return None
+        # Bounded replay can select a different set of rows for late layers.
+        count = hash_ids.shape[0] * hash_ids.shape[-1]
+        for i, layer in self.entries:
+            if extend and late_layer_start is not None and i >= late_layer_start:
+                return None
+            buffers = layer.embed._offload_backend._buffers
+            if buffers is None or count > buffers.capacity:
+                return None
+
+        pending = {}
+        self.stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(self.stream):
+            for i, layer in self.entries:
+                ids = hash_ids[:, layer.layer_hash_index]
+                emb = layer.embed_rows(ids, forward_batch, False)
+                kv = layer.project(emb)
+                pending[i] = (emb, kv, self.stream.record_event())
+        return pending
+
+    @staticmethod
+    def wait(kv, ready):
+        current = torch.npu.current_stream()
+        current.wait_event(ready)
+        if not is_device_stream_capturing(kv.device):
+            kv.record_stream(current)
