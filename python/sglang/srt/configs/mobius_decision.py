@@ -25,6 +25,8 @@ from typing import Any
 import msgspec
 from transformers.utils.hub import cached_file
 
+from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
+
 logger = logging.getLogger(__name__)
 
 MOBIUS_FORMAT_ID = "d4-code-readout-v1"
@@ -193,6 +195,8 @@ def load_mobius_decision_config(
     """Load and validate a MOBIUS `decision_config.json`, failing closed on unknown formats."""
     if not any(arch in MOBIUS_ARCHITECTURES for arch in architectures):
         return None
+    if is_runai_obj_uri(model_path):
+        model_path = ObjectStorageModel.get_path(model_path)
     path = cached_file(
         model_path,
         "decision_config.json",

@@ -15,6 +15,7 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
+import os
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
@@ -133,6 +134,7 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
     resolve_expert_param_name,
+    runai_safetensors_weights_iterator,
     sharded_weight_loader,
 )
 from sglang.srt.models.qwen2_moe import (
@@ -170,6 +172,7 @@ from sglang.srt.utils import (
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -2747,13 +2750,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     weight_loader(param_lm_head, loaded_weight)
             loaded_params.add(name)
         if self.mobius_config is not None and self.pp_group.is_last_rank:
-            model = get_model()
-            readout = load_file(
-                cached_file(
-                    model.model_path, "readout.safetensors", revision=model.revision
-                )
-            )["readout"]
-            self.logits_processor.load_readout_weight(readout)
+            self._load_mobius_readout()
         if bare_backbone and self.pp_group.is_last_rank:
             self._load_decision_readout()
             loaded_params.add("lm_head.weight")
@@ -2763,6 +2760,35 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 f"pooler.head.{name}" for name, _ in self.pooler.head.named_parameters()
             )
         return loaded_params
+
+    def _load_mobius_readout(self) -> None:
+        """Load the 255-code FP32 readout tensor from readout.safetensors."""
+        model = get_model()
+        if is_runai_obj_uri(model.model_path):
+            local_path = os.path.join(
+                ObjectStorageModel.get_path(model.model_path),
+                "readout.safetensors",
+            )
+            if os.path.isfile(local_path):
+                readout = load_file(local_path)["readout"]
+            else:
+                readout_uri = f"{model.model_path.rstrip('/')}/readout.safetensors"
+                tensors = dict(
+                    runai_safetensors_weights_iterator(
+                        [readout_uri],
+                        is_distributed=False,
+                        device="cpu",
+                        load_group=None,
+                    )
+                )
+                readout = tensors["readout"]
+        else:
+            readout = load_file(
+                cached_file(
+                    model.model_path, "readout.safetensors", revision=model.revision
+                )
+            )["readout"]
+        self.logits_processor.load_readout_weight(readout)
 
     def _load_joint_head(self) -> None:
         """Load joint_head.safetensors, which the checkpoint index leaves out."""
