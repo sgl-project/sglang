@@ -1180,6 +1180,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
         prompt_alignment: int | None = None,
+        window_growth_clip: int | None = None,
+        window_growth_floor: int | None = None,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
         ``input_tokens`` can be admitted with in an empty pool; None when even
@@ -1191,7 +1193,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         ``token_capacity`` is not read: the bands share one memory, so the
         sizing's nominal full-band share does not bound one request.
         Demand also owns prompt rounding, independent of the fixed pool's
-        `prompt_alignment`."""
+        `prompt_alignment`. With ``window_growth_clip`` each window keeps,
+        beside its tail, the decode growth of the budget tried, clipped to it
+        and at least ``window_growth_floor`` (the decode reservation), in place
+        of ``prefill_retire_lag`` (a PD decode binding window tails)."""
         windows = self._ceiling_windows(sliding_window_size)
         state_slots = (
             0 if self.mamba_allocator is None else self.fresh_request_state_slots
@@ -1212,6 +1217,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             decode_retire_lag,
             reprefill_tail_tokens,
             shares_prefixes,
+            window_growth_clip,
+            window_growth_floor,
         )
         memo = self._max_new_tokens_memo
         if key in memo:
@@ -1232,7 +1239,14 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     windows=windows,
                     page_size=page,
                     chunk_limit=chunk,
-                    prefill_retire_lag=prefill_retire_lag,
+                    prefill_retire_lag=(
+                        prefill_retire_lag
+                        if window_growth_clip is None
+                        else max(
+                            window_growth_floor or 0,
+                            min(new_tokens, window_growth_clip),
+                        )
+                    ),
                     eviction_interval=eviction_interval,
                     checkpoint_interval=checkpoint_interval,
                     decode_retire_lag=decode_retire_lag,
