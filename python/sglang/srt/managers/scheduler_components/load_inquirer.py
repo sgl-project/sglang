@@ -57,8 +57,9 @@ class SchedulerLoadInquirer:
     get_running_batch: Callable
     get_waiting_queue: Callable
     waiting_queue_prefix_matched: Callable
-    # Fresh-match head count when waiting_queue_prefix_matched is False.
-    get_num_waiting_queue_prefix_matched: Callable[[], int] | None = None
+    # Rids freshly matched by the latest ranking pass; other requests keep
+    # stale or no match. None falls back to waiting_queue_prefix_matched.
+    get_waiting_queue_fresh_matched_rids: Callable[[], set[str]] | None = None
     get_recent_cache_hit_rate: Callable
     get_stats: Callable
     get_chunked_req: Callable
@@ -111,16 +112,20 @@ class SchedulerLoadInquirer:
         if mode == DisaggregationMode.DECODE:
             return 0
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
-        num_fresh_matched = (
-            0
-            if waiting_queue_prefix_matched
-            or self.get_num_waiting_queue_prefix_matched is None
-            else self.get_num_waiting_queue_prefix_matched()
+        fresh_matched_rids = (
+            self.get_waiting_queue_fresh_matched_rids()
+            if self.get_waiting_queue_fresh_matched_rids is not None
+            else None
         )
         cache_miss_rate = 1.0 - self.get_recent_cache_hit_rate()
         num_tokens = 0
-        for idx, req in enumerate(self.get_waiting_queue()):
-            if waiting_queue_prefix_matched or idx < num_fresh_matched:
+        for req in self.get_waiting_queue():
+            matched = (
+                req.rid in fresh_matched_rids
+                if fresh_matched_rids is not None
+                else waiting_queue_prefix_matched
+            )
+            if matched:
                 span = None
                 if self.get_waiting_storage_span is not None:
                     span = self.get_waiting_storage_span(req.cache_request_handle)
