@@ -683,6 +683,7 @@ def build_test_unified_pools(
     decode_pre_alloc_size=0,
     mamba_full_memory_ratio=None,
     fused_draft=None,
+    has_token_origins=False,
 ):
     """Build a unified pool stack from flat model arguments: the layer ids given
     for each kind (full, sliding-window, state) decide the sub-pools."""
@@ -698,6 +699,7 @@ def build_test_unified_pools(
             head_dim=head_dim,
             v_head_dim=v_head_dim if v_head_dim is not None else head_dim,
             kv_cache_dtype=kv_cache_dtype,
+            has_token_origins=has_token_origins,
         )
     window_geometry = None
     if swa_attention_layer_ids:

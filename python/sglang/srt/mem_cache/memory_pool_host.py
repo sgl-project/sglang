@@ -102,6 +102,10 @@ class LogicalHostPool:
     shared_allocation_domain = None
     stores_page_envelope = False
     storage_format_tag = None
+    token_origins: Optional[torch.Tensor] = None
+
+    def supports_storage_backend(self, backend: str) -> bool:
+        return True
 
     def __init__(self, size: int, page_size: int, layout: str = "layer_first"):
         if size % page_size != 0:

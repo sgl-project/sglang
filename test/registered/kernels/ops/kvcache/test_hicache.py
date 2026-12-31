@@ -72,8 +72,9 @@ MHA_STAGED_WRITE_BACK_PAGE_COUNTS = sorted(
 
 @pytest.mark.parametrize("direction", ["d2h", "h2d"])
 @pytest.mark.parametrize("backend", ["direct", "kernel"])
+@pytest.mark.parametrize("has_token_origins", [False, True])
 @pytest.mark.skipif(not is_cuda(), reason="Uses a delayed CUDA producer stream")
-def test_unified_l2_waits_for_index_producer(direction, backend):
+def test_unified_l2_waits_for_index_producer(direction, backend, has_token_origins):
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     bundle = build_test_unified_pools(
         device=DEVICE,
@@ -93,6 +94,7 @@ def test_unified_l2_waits_for_index_producer(direction, backend):
         enable_memory_saver=False,
         need_sort=False,
         lazy_compaction=True,
+        has_token_origins=has_token_origins,
     )
     device_pool = bundle.token_to_kv_pool.layer_router.view("full")
     host_pool = UnifiedPageEnvelopeHostPool(
@@ -147,9 +149,123 @@ def test_unified_l2_waits_for_index_producer(direction, backend):
         else:
             assert torch.all(device_pages[last_page] == 33)
             assert torch.all(device_pages[first_page] == 0)
+            if has_token_origins:
+                assert torch.all(
+                    device_pool.token_origins[last_page].view(torch.uint8) == 33
+                )
+                assert torch.all(device_pool.token_origins[first_page] == 0)
     finally:
         producer.synchronize()
         host_pool.destroy()
+        reset_context()
+
+
+@pytest.mark.parametrize(
+    "layout,backend",
+    [
+        ("layer_first", "kernel"),
+        ("page_first", "kernel"),
+        pytest.param(
+            "layer_first",
+            "direct",
+            marks=pytest.mark.skipif(
+                not is_cuda(),
+                reason="Direct origin path requires CUDA qualification",
+            ),
+        ),
+    ],
+)
+def test_unified_mha_separate_origin_host_roundtrip(layout, backend):
+    from sglang.srt.mem_cache.kv import HostPoolOptions
+
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    host_pool = None
+    try:
+        head_num, head_dim = 2, 64
+        bundle = build_test_unified_pools(
+            device=DEVICE,
+            kv_cache_dtype=torch.bfloat16,
+            head_num=head_num,
+            head_dim=head_dim,
+            swa_head_num=head_num,
+            swa_head_dim=head_dim,
+            page_size=PAGE_SIZE,
+            start_layer=0,
+            end_layer=NUM_LAYERS + 1,
+            full_attention_layer_ids=list(range(NUM_LAYERS)),
+            swa_attention_layer_ids=[NUM_LAYERS],
+            total_bytes=16 * PAGE_SIZE * 1056,
+            has_token_origins=True,
+        )
+        device_pool = bundle.token_to_kv_pool.layer_router.view("full")
+        assert device_pool.token_origins is not None
+        assert not device_pool.token_origins.is_contiguous()
+        host_pool = device_pool.host_layout(separate_origin_host=True).build(
+            HostPoolOptions(
+                ratio=2.0,
+                size=0,
+                page_size=PAGE_SIZE,
+                layout=layout,
+                allocator_type="default",
+                pool_label="full",
+                io_backend=backend,
+            )
+        )
+        assert isinstance(host_pool, MHATokenToKVPoolHost)
+        assert host_pool.token_origins is not None
+        allocator = bundle.token_to_kv_pool_allocator
+        translate = allocator.storage.host_ids("full")
+        tokens = 2 * PAGE_SIZE
+        src, neighbor, dst = allocator.alloc(3 * tokens).split(tokens)
+        src_phys, neighbor_phys, dst_phys = map(translate, (src, neighbor, dst))
+        base = torch.arange(
+            tokens * head_num * head_dim, device=DEVICE, dtype=torch.int32
+        ).reshape(tokens, head_num, head_dim)
+        k_buf, v_buf = device_pool.k_buffer, device_pool.v_buffer
+        for layer in range(NUM_LAYERS):
+            k_buf[layer][src_phys] = ((base + layer + 1) % 97).bfloat16()
+            v_buf[layer][src_phys] = ((base + layer + 50) % 97).bfloat16()
+            k_buf[layer][neighbor_phys] = ((base + layer + 101) % 89).bfloat16()
+            v_buf[layer][neighbor_phys] = ((base + layer + 150) % 89).bfloat16()
+        expected_origins = torch.arange(
+            1, tokens * 2 + 1, device=DEVICE, dtype=torch.int64
+        ).reshape(-1, 2)
+        device_pool.token_origins[src_phys] = expected_origins
+        device_pool.token_origins[neighbor_phys] = expected_origins + 10_000
+        expected_k = [k_buf[i][src_phys] for i in range(NUM_LAYERS)]
+        expected_v = [v_buf[i][src_phys] for i in range(NUM_LAYERS)]
+        device_pages = device_pool.get_page_envelope_buffer()
+        neighbor_pages = neighbor_phys.reshape(-1, PAGE_SIZE)[:, 0] // PAGE_SIZE
+        neighbor_before = device_pages[neighbor_pages]
+        host_ids = host_pool.alloc(tokens)
+        assert host_ids is not None
+        io_device = "cpu" if backend == "direct" else DEVICE
+        host_io, src_io, dst_io = (t.to(io_device) for t in (host_ids, src, dst))
+        engine = L2TransferEngine(backend)
+        backup = L2Transfer(
+            host_pool, device_pool, host_io, src_io, device_translate=translate
+        )
+        engine.submit_device_to_host([backup]).finish_event.synchronize()
+        assert torch.equal(host_pool.token_origins[host_ids], expected_origins.cpu())
+        for layer in range(NUM_LAYERS):
+            k_buf[layer][dst_phys] = -3
+            v_buf[layer][dst_phys] = -9
+        device_pool.token_origins[dst_phys] = -99
+        load = L2Transfer(
+            host_pool, device_pool, host_io, dst_io, device_translate=translate
+        )
+        engine.submit_host_to_device(
+            [load], transfer_layer_id_max=NUM_LAYERS
+        ).finish_event.synchronize()
+        assert torch.equal(device_pool.token_origins[dst_phys], expected_origins)
+        assert torch.equal(device_pool.token_origins[src_phys], expected_origins)
+        for layer in range(NUM_LAYERS):
+            assert torch.equal(k_buf[layer][dst_phys], expected_k[layer])
+            assert torch.equal(v_buf[layer][dst_phys], expected_v[layer])
+        assert torch.equal(device_pages[neighbor_pages], neighbor_before)
+    finally:
+        if host_pool is not None:
+            host_pool.destroy()
         reset_context()
 
 

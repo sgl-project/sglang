@@ -419,6 +419,7 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
             modelslim_cache_layout=None,
             kv_cache_dtype=torch.float8_e4m3fn,
             kv_cache_dtype_str="fp8_e4m3",
+            token_metadata_bytes=0,
             page_size=page_size,
             attn_dp_size=1,
             sparse_kv_budget_plan=None,
