@@ -52,6 +52,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
     """Unified radix tree with device-direct LMCache MP KV/state I/O."""
 
     supports_media_prefix = False
+    # copied from PR #61353
+    # _submit_store matches at a chunk boundary, which needs a live window behind it.
+    _trims_finished_prefill = False
 
     def __init__(
         self,
