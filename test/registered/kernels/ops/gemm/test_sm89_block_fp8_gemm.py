@@ -246,7 +246,9 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
         fake_sm89 = SimpleNamespace(
             is_cuda=True, is_sm90=False, device_capability=(8, 9)
         )
-        x_gemv, _, _, wq_gemv, ws_gemv = self._make_inputs(4, 4096, 4096, seed=600)
+        x_gemv, xq_gemv, xs_gemv, wq_gemv, ws_gemv = self._make_inputs(
+            4, 4096, 4096, seed=600
+        )
         x_triton, _, _, wq_triton, ws_triton = self._make_inputs(
             4, 4096, 12288, seed=601
         )
@@ -277,6 +279,23 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             )
             self.assertEqual(spy_gemv.call_count, 1)
             self.assertEqual(out_triton.shape, (4, 4096))
+
+            # Non-contiguous weight_scale or input_scale must fall back cleanly to Triton.
+            ws_noncontig = ws_gemv.t().contiguous().t()
+            self.assertFalse(ws_noncontig.is_contiguous())
+            out_ws_fallback = triton_w8a8_block_fp8_linear(
+                x_gemv, wq_gemv, BLOCK, ws_noncontig
+            )
+            self.assertEqual(spy_gemv.call_count, 1)
+            torch.testing.assert_close(out_ws_fallback, out_gemv, rtol=1e-2, atol=1e-2)
+
+            xs_noncontig = xs_gemv.t().contiguous().t()
+            self.assertFalse(xs_noncontig.is_contiguous())
+            out_xs_fallback = triton_w8a8_block_fp8_linear(
+                xq_gemv, wq_gemv, BLOCK, ws_gemv, input_scale=xs_noncontig
+            )
+            self.assertEqual(spy_gemv.call_count, 1)
+            torch.testing.assert_close(out_xs_fallback, out_gemv, rtol=1e-2, atol=1e-2)
 
             # Explicit --fp8-gemm-backend triton must bypass the GEMV shortcut.
             with mock.patch(

@@ -3458,8 +3458,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 continue
             if load_qwen4_exp_ple_shard(name, loaded_weight):
                 continue
-            if ".ple.ple_embedding.ngram_embedding." in name and name.endswith(
-                ".weight"
+            if (
+                ".ple.ple_embedding.ngram_embedding." in name
+                and name.endswith(".weight")
+                and name not in params_dict
             ):
                 raise ValueError(
                     f"unsupported PLE weight layout (expected shard_N shards): {name}"
@@ -3628,12 +3630,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 if not partial_update:
                     w_rows = loaded_ple_rows.get(w_key, 0)
                     s_rows = loaded_ple_rows.get(s_key, 0)
-                    if w_rows != org_vocab_size:
+                    if w_param not in loaded_params and w_rows != org_vocab_size:
                         raise ValueError(
                             f"Incomplete or missing NVFP4 PLE weight shards for {w_param}: "
                             f"loaded {w_rows}/{org_vocab_size} rows"
                         )
-                    if s_rows != org_vocab_size:
+                    if s_param not in loaded_params and s_rows != org_vocab_size:
                         raise ValueError(
                             f"Incomplete or missing NVFP4 PLE scale shards for {s_param}: "
                             f"loaded {s_rows}/{org_vocab_size} rows"

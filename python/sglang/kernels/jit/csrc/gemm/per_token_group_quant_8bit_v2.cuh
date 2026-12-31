@@ -440,8 +440,8 @@ __global__ void __launch_bounds__(kBlockThreads) per_token_group_quant_8bit_v2_s
       for (uint32_t j = 0; j < 8; ++j) {
         const auto inputx2 = cast<fp32x2_t>(primary[j]);
         float2 outputx2 = fmul2_rn(inputx2, y_scale_repeated);
-        outputx2.x = fminf(outputx2.x, dst_dtype_info::MAX);
-        outputx2.y = fminf(outputx2.y, dst_dtype_info::MAX);
+        outputx2.x = fminf(fmaxf(outputx2.x, dst_dtype_info::MIN), dst_dtype_info::MAX);
+        outputx2.y = fminf(fmaxf(outputx2.y, dst_dtype_info::MIN), dst_dtype_info::MAX);
         out_buf[j] = cvt_f32x2_to_fp8x2_e4m3(outputx2);
       }
       out_buf.store(out_q_ptr, static_cast<uint64_t>(group_id) * 8ull + lane_id);
