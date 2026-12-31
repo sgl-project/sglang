@@ -140,8 +140,7 @@ DP_ROWS_MAX = 64
 
 @cache_once
 def _init_dp_rows_state_once():
-    _init_cpu_group_once()
-    coord = ps._WORLD
+    coord = init_world_group_once()
     return create_state(
         group=coord.device_group,
         rank_in_group=coord.rank_in_group,
@@ -156,7 +155,7 @@ def test_dp_rows_gather_matches_all_reduce_gather() -> None:
     SUM_LEN gather by all-reduce bit for bit: one writer per DP group, a group with no
     rows, -0.0 inputs (the sum makes them +0.0), zero rows past the counts, and
     non-writers' rows never landing."""
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_world_group_once().device_group
     state = _init_dp_rows_state_once()
     world_size, rank = state.world_size, state.rank_in_group
     if state.symm_mem_hdl.multicast_ptr == 0:
@@ -219,7 +218,7 @@ def test_dp_rows_gather_writer_start_off_partition(writer_delay_ns: int) -> None
     in eager calls and in CUDA-graph replays, with fresh rows on every call. With the
     writer's block 0 delayed, a copy-out that reads rows another block stored without
     waiting for that block returns the previous call's rows."""
-    nccl_group = _init_nccl_group_once()
+    nccl_group = init_world_group_once().device_group
     state = _init_dp_rows_state_once()
     world_size, rank = state.world_size, state.rank_in_group
     if state.symm_mem_hdl.multicast_ptr == 0:
@@ -282,9 +281,11 @@ def test_dp_row_gatherer_prebuild_serves_capture(monkeypatch) -> None:
     """With CUDA graph persistence no eager forward precedes capture, so the gatherer is
     prebuilt: its first call, made while capturing, must take the multimem gather, and
     the replays must equal the all-reduce gather bit for bit."""
-    nccl_group = _init_nccl_group_once()
-    coord = ps._WORLD
-    monkeypatch.setattr(ps, "get_tp_group", lambda: coord)
+    coord = init_world_group_once()
+    nccl_group = coord.device_group
+    monkeypatch.setattr(
+        "sglang.srt.distributed.parallel_state.get_tp_group", lambda: coord
+    )
     world_size, rank = coord.world_size, coord.rank_in_group
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     gatherer = MultimemDpRowGatherer(DP_ROWS_MAX, enabled=True)
