@@ -6,7 +6,6 @@
 
 #include <sgl_kernel/ptx/barrier.cuh>
 
-#include <cooperative_groups.h>
 #include <cstdint>
 #include <cuda.h>  // CUDA_VERSION
 #include <cuda_bf16.h>
@@ -32,13 +31,17 @@ struct u32x8 {
 constexpr Config select_config(uint32_t n, uint32_t k_blocks, uint32_t tokens) {
   const uint32_t n_tiles = n / kFeatures;
   // Wide N already saturates all SMs with split = 1 (zero cluster DSMEM overhead).
+  // For kTokens == 16 (M in [9, 16]), 4 warps/CTA with min_ctas=4 avoids register pressure
+  // and halves intra-CTA partial reduction overhead (~1.22x-1.31x faster on B200).
   if (n_tiles >= 256) {
-    const uint32_t warps = k_blocks >= 8 ? 8u : k_blocks;
-    const uint32_t min_ctas = warps >= 8 ? 3u : 4u;
+    const uint32_t max_warps = tokens > 8u ? 4u : 8u;
+    const uint32_t warps = k_blocks >= max_warps ? max_warps : k_blocks;
+    const uint32_t min_ctas = warps >= 8u ? 3u : 4u;
     return {warps, 1u, min_ctas};
   }
   // Narrow N (e.g. TP4/TP8 qkv_proj): split K across a portable CUDA CTA cluster (<= 8)
-  // so total CTAs fill at least ~2 waves across SM10x SMs.
+  // so total CTAs fill ~2-4 waves across SM10x SMs without over-splitting (e.g. N=2560
+  // uses split=2 / 320 CTAs instead of split=5 / 800 CTAs).
   if (k_blocks >= 32) {
     // Prefer the largest portable cluster split (<= 8) that evenly divides k_blocks / 4
     // (zero rank imbalance across K-blocks) with 4 warps/CTA for high cluster occupancy.
@@ -46,7 +49,7 @@ constexpr Config select_config(uint32_t n, uint32_t k_blocks, uint32_t tokens) {
     uint32_t best_split = 1u;
     for (uint32_t i = 0; i < 6; ++i) {
       const uint32_t s = kCands[i];
-      if (4u * s <= k_blocks && (k_blocks % (4u * s) == 0u) && n_tiles * s <= 896u) {
+      if (4u * s <= k_blocks && (k_blocks % (4u * s) == 0u) && n_tiles * s <= 600u) {
         best_split = s;
       }
     }
@@ -66,7 +69,8 @@ constexpr Config select_config(uint32_t n, uint32_t k_blocks, uint32_t tokens) {
     if (split < 2u) split = 2u;
     return {4u, split, 4u};
   }
-  const uint32_t warps = k_blocks >= 8u ? 8u : k_blocks;
+  const uint32_t max_warps = tokens > 8u ? 4u : 8u;
+  const uint32_t warps = k_blocks >= max_warps ? max_warps : k_blocks;
   return {warps, 1u, warps >= 8u ? 3u : 4u};
 }
 
@@ -147,6 +151,27 @@ SGL_DEVICE float unpack_ue8m0(uint32_t word, uint32_t kb) {
   return __uint_as_float(((word >> ((kb & 3u) * 8u)) & 0xffu) << 23u);
 }
 
+SGL_DEVICE void st_async_f32x4(uint32_t addr, const float4& v, uint32_t bar) {
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1, %2, %3, %4}, [%5];"
+               ::"r"(addr),
+               "f"(v.x),
+               "f"(v.y),
+               "f"(v.z),
+               "f"(v.w),
+               "r"(bar)
+               : "memory");
+}
+
+SGL_DEVICE void mbar_wait_parity_acquire_cta(uint64_t* bar, uint32_t parity) {
+  asm volatile(
+      "{\n\t.reg .pred p;\n\t"
+      "WAIT_%=: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n\t"
+      "@!p bra WAIT_%=;\n\t}\n"
+      ::"r"(device::ptx::to_shared(bar)),
+      "r"(parity)
+      : "memory");
+}
+
 template <
     uint32_t K,
     uint32_t N,
@@ -175,6 +200,9 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
 
   extern __shared__ __align__(16) char smem[];
   float (*partial)[kOutputs] = reinterpret_cast<float (*)[kOutputs]>(smem);
+  // Placed after partial[kWarps + kSplit - 1] when kSplit > 1 so kSplit == 1 pays zero extra smem.
+  uint64_t* cluster_bar =
+      reinterpret_cast<uint64_t*>(smem + (kWarps + (kSplit - 1u)) * kOutputs * sizeof(float));
 
   const uint32_t warp = threadIdx.x >> 5;
   const uint32_t lane = threadIdx.x & 31;
@@ -184,6 +212,11 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
   const uint32_t n_base = (blockIdx.x / kSplit) * kFeatures;
 
   if constexpr (kSplit > 1u) {
+    if (rank == 0u && threadIdx.x == 0u) {
+      device::ptx::mbar_init(cluster_bar, 1u);
+      device::ptx::mbar_arrive_expect_tx(cluster_bar, (kSplit - 1u) * m * kFeatures * sizeof(float));
+      device::ptx::fence_barrier_init();
+    }
     device::ptx::bar_cluster_arrive_relaxed();
   }
 
@@ -298,19 +331,41 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
     }
   } else {
     device::ptx::bar_cluster_wait_acquire();
-    float* slice = cooperative_groups::this_cluster().map_shared_rank(partial[kWarps + rank], 0);
-    for (uint32_t i = threadIdx.x; i < m * kFeatures; i += kWarps * 32) {
-      slice[i] = sum_warps(i);
-    }
-    device::ptx::bar_cluster_sync();
-    if (rank == 0u) {
-      for (uint32_t i = threadIdx.x; i < m * kFeatures; i += kWarps * 32) {
-        float s = 0.0f;
+    if (rank != 0u) {
+      // Push 16-byte float4 partial sums directly to rank 0 via st.async + mbarrier,
+      // eliminating the trailing barrier.cluster.sync (MEMBAR.GPU) and letting peer CTAs exit early.
+      const uint32_t num_f4 = (m * kFeatures) >> 2;
+      const uint32_t dst_base = device::ptx::mapa_shared(&partial[kWarps + rank - 1u][0], 0u);
+      const uint32_t bar_addr = device::ptx::mapa_shared(cluster_bar, 0u);
+      for (uint32_t q = threadIdx.x; q < num_f4; q += kWarps * 32) {
+        const uint32_t i0 = q << 2;
+        const float4 v{sum_warps(i0), sum_warps(i0 + 1u), sum_warps(i0 + 2u), sum_warps(i0 + 3u)};
+        st_async_f32x4(dst_base + i0 * sizeof(float), v, bar_addr);
+      }
+    } else {
+      // Wait for all peer st.async transactions, then combine rank 0's local warps + peer partials
+      // and emit coalesced bf16x2 stores when out is 4-byte aligned.
+      mbar_wait_parity_acquire_cta(cluster_bar, 0u);
+      const bool aligned4 = (reinterpret_cast<uintptr_t>(out) & 3u) == 0u;
+      const uint32_t pairs = (m * kFeatures) >> 1;
+      for (uint32_t pi = threadIdx.x; pi < pairs; pi += kWarps * 32) {
+        const uint32_t i0 = pi << 1;
+        float s0 = sum_warps(i0);
+        float s1 = sum_warps(i0 + 1u);
 #pragma unroll
-        for (uint32_t r = 0; r < kSplit; ++r) {
-          s += partial[kWarps + r][i];
+        for (uint32_t r = 1u; r < kSplit; ++r) {
+          s0 += partial[kWarps + r - 1u][i0];
+          s1 += partial[kWarps + r - 1u][i0 + 1u];
         }
-        out[static_cast<size_t>(i >> 4) * N + n_base + (i & 15u)] = device::cast<bf16_t>(s);
+        const uint32_t tok = i0 >> 4;
+        const uint32_t feat = i0 & 15u;
+        bf16_t* dst = out + static_cast<size_t>(tok) * N + n_base + feat;
+        if (aligned4) {
+          *reinterpret_cast<bf16x2_t*>(dst) = __floats2bfloat162_rn(s0, s1);
+        } else {
+          dst[0] = device::cast<bf16_t>(s0);
+          dst[1] = device::cast<bf16_t>(s1);
+        }
       }
     }
   }
@@ -374,8 +429,10 @@ struct BlackwellFp8BlockGemvKernel {
 
     const auto launch = [&]<uint32_t kTokens, bool kAligned32>() {
       constexpr auto kCfg = blackwell_fp8_gemv::select_config(N, K / blackwell_fp8_gemv::kBlock, kTokens);
-      constexpr size_t kSmemBytes = (kCfg.split == 1u ? kCfg.warps : kCfg.warps + kCfg.split) * kTokens *
-                                    blackwell_fp8_gemv::kFeatures * sizeof(float);
+      constexpr size_t kSmemBytes =
+          (kCfg.split == 1u ? kCfg.warps * kTokens * blackwell_fp8_gemv::kFeatures * sizeof(float)
+                            : (kCfg.warps + kCfg.split - 1u) * kTokens * blackwell_fp8_gemv::kFeatures * sizeof(float) +
+                                  sizeof(uint64_t));
       static_assert(kSmemBytes <= 48u * 1024u, "dynamic smem fits within static 48 KiB default");
       auto kernel =
           blackwell_fp8_gemv::kernel<K, N, kTokens, kCfg.warps, kCfg.split, kAligned32, kUsePDL, kCfg.min_ctas>;
