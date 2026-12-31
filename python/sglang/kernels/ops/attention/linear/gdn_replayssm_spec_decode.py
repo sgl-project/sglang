@@ -40,16 +40,19 @@ mask, so this kernel is valid only for linear draft chains
 from __future__ import annotations
 
 import functools
+from types import ModuleType
+from typing import NamedTuple
 
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
-from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
-from sglang.srt.utils import is_gfx95_supported
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels, is_tf32_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 _IS_GFX95 = is_gfx95_supported()
+_IS_HIP: tl.constexpr = tl.constexpr(torch.version.hip is not None)
 
 
 # The bit-identical tiled compact commit, for the shapes it supports.
@@ -64,6 +67,77 @@ _TILED_COMMIT_RING = 16
 # built with the track snapshot is heavier, so with track rows the bound is lower.
 _TILED_COMMIT_MIN_PROGRAMS_PER_SM = 16
 _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK = 4
+# gfx1250 splits the tiles over K as well: a program then holds half the registers and more
+# waves stream the state. Triton lowers the fold's dots by tile shape and not every split
+# keeps the stock commit's bits, so another tile needs the bitwise test first.
+_TILED_COMMIT_GFX1250_BV = 64
+_TILED_COMMIT_GFX1250_BK = 64
+_TILED_COMMIT_GFX1250_HEADS_PER_PROGRAM = 8
+_TILED_COMMIT_GFX1250_WARPS = 2
+# With 36 layers x 48 heads, one request (3.4 programs per CU) is slower than the stock
+# commit and two (6.8) are faster.
+_TILED_COMMIT_GFX1250_MIN_PROGRAMS_PER_CU = 6
+
+# Row commit (gfx1250): one wave per [BV, K] tile in the checkpoint's own K-contiguous
+# layout, taken ahead of the tiled commit. Not bitwise-identical to the stock commit: it
+# folds the records in fp32 in another order (same error against an fp32 reference).
+_ROW_COMMIT_BV = 32
+_ROW_COMMIT_WARPS = 1
+# One wave per SIMD above the natural register allocation: more state bytes in flight.
+_ROW_COMMIT_WAVES_PER_EU = 5
+# Rows with 2 .. PAD_TO-1 records run value-zero record steps up to PAD_TO.
+_ROW_COMMIT_PAD_TO = 3
+
+
+@functools.lru_cache(maxsize=1)
+def _row_commit_enabled() -> bool:
+    # Timed and checked on gfx1250 only; waves_per_eu is a ROCm launch option.
+    return torch.version.hip is not None and is_gfx1250_supported()
+
+
+def _use_row_commit(checkpoint_state, d_cache, K) -> bool:
+    # The measured case only: a bf16 state with the 16-record ring. FP32 states keep the
+    # stock commit, as they do with the tiled commit. Every batch size takes it, one
+    # request included: a row's result does not depend on the batch, whereas the tiled
+    # commit's floor only picks between two commits with the same bits.
+    return (
+        _row_commit_enabled()
+        and checkpoint_state.dtype == torch.bfloat16
+        and d_cache.shape[-2] == _TILED_COMMIT_RING
+        and K == triton.next_power_of_2(K)
+    )
+
+
+def _gfx1250_verify() -> ModuleType | None:
+    return gfx1250_kernels("gdn_replayssm_verify_gfx1250", "attention.linear")
+
+
+class _TiledCommitLaunch(NamedTuple):
+    bv: int
+    bk: int
+    heads_per_program: int
+    warps: int
+    min_programs_per_sm: int
+
+
+def _tiled_commit_launch(K: int, has_track: bool) -> _TiledCommitLaunch:
+    if torch.version.hip is not None:
+        return _TiledCommitLaunch(
+            _TILED_COMMIT_GFX1250_BV,
+            _TILED_COMMIT_GFX1250_BK,
+            _TILED_COMMIT_GFX1250_HEADS_PER_PROGRAM,
+            _TILED_COMMIT_GFX1250_WARPS,
+            _TILED_COMMIT_GFX1250_MIN_PROGRAMS_PER_CU,
+        )
+    return _TiledCommitLaunch(
+        _TILED_COMMIT_BV,
+        K,
+        _TILED_COMMIT_HEADS_PER_PROGRAM,
+        _TILED_COMMIT_WARPS,
+        _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK
+        if has_track
+        else _TILED_COMMIT_MIN_PROGRAMS_PER_SM,
+    )
 
 
 @functools.lru_cache(maxsize=8)
@@ -73,23 +147,21 @@ def _sm_count(device_index: int) -> int:
 
 @functools.lru_cache(maxsize=8)
 def _bitwise_checked_arch(device_index: int) -> bool:
-    # Checked bit for bit against the stock commit on SM 10.x only; tl.dot lowers per arch.
+    # Checked bit for bit against the stock commit on SM 10.x and gfx1250 only; tl.dot
+    # lowers per arch.
+    if torch.version.hip is not None:
+        return is_gfx1250_supported()
     return torch.cuda.get_device_capability(device_index)[0] == 10
 
 
 def _use_tiled_commit(
     checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
 ) -> bool:
-    min_programs_per_sm = (
-        _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK
-        if has_track
-        else _TILED_COMMIT_MIN_PROGRAMS_PER_SM
-    )
+    launch = _tiled_commit_launch(K, has_track)
     return (
         # FP32 state keeps the stock commit (the tiled fold differs there by an ULP).
         checkpoint_state.dtype in (torch.bfloat16, torch.float16)
         and d_cache.is_cuda
-        and torch.version.hip is None
         and _bitwise_checked_arch(d_cache.device.index)
         # The stock no-track fold is an FMA only through Triton's FP fusion.
         and triton.knobs.language.default_fp_fusion
@@ -98,14 +170,32 @@ def _use_tiled_commit(
         and k_cache.dtype == d_cache.dtype
         and K >= 16
         and K == triton.next_power_of_2(K)
-        and V % _TILED_COMMIT_BV == 0
+        and V % launch.bv == 0
+        and K % launch.bk == 0
         and HV % H == 0
-        and HV % _TILED_COMMIT_HEADS_PER_PROGRAM == 0
-        and (V // _TILED_COMMIT_BV)
+        and HV % launch.heads_per_program == 0
+        and (V // launch.bv)
+        * (K // launch.bk)
         * B
-        * (checkpoint_state.shape[0] * HV // _TILED_COMMIT_HEADS_PER_PROGRAM)
-        >= min_programs_per_sm * _sm_count(d_cache.device.index)
+        * (checkpoint_state.shape[0] * HV // launch.heads_per_program)
+        >= launch.min_programs_per_sm * _sm_count(d_cache.device.index)
     )
+
+
+@triton.jit
+def _mul_rn(x, y):
+    # mul_rn_f32 is PTX; ROCm's LLVM cannot contract an inline v_mul_f32 either.
+    if _IS_HIP:
+        return tl.inline_asm_elementwise(
+            asm="v_mul_f32 $0, $1, $2",
+            constraints="=v,v,v",
+            args=[x, y],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        return mul_rn_f32(x, y)
 
 
 @triton.jit
@@ -873,6 +963,225 @@ def gdn_replayssm_compact_commit_kernel(
 
 
 @triton.jit
+def _row_commit_fold(
+    p_src,  # [BV, K] pointers of the tile to fold (checkpoint row layout)
+    p_dst,  # [BV, K] destination pointers
+    mask_v,
+    g_base,
+    k_base,
+    k_residual_base,
+    d_base,
+    d_residual_base,
+    base,
+    n_use,
+    o_k,
+    o_v,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    MAX_CACHE_LEN: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    EVEN_V: tl.constexpr = False,
+    PAD_TO: tl.constexpr = 0,
+):
+    """Fold the first ``n_use`` ring records into a tile by fp32 rank-1 updates."""
+    if EVEN_V:
+        old_raw = tl.load(p_src, cache_modifier=".cg")
+    else:
+        old_raw = tl.load(p_src, mask=mask_v[:, None], other=0.0, cache_modifier=".cg")
+    old = old_raw.to(tl.float32)
+    o_t = tl.arange(0, MAX_CACHE_LEN)
+    ring = o_t < n_use
+    phys = (base + o_t) & (MAX_CACHE_LEN - 1)
+    gates = tl.load(g_base + phys, mask=ring, other=0.0).to(tl.float32)
+    prefix = tl.cumsum(gates, axis=0)
+    total = tl.sum(gates, axis=0)
+    decay = tl.where(ring, tl.exp(total - prefix), 0.0)
+    if PAD_TO > 0:
+        n_pad = tl.where((n_use >= 2) & (n_use < PAD_TO), PAD_TO, n_use)
+    else:
+        n_pad = n_use
+    acc = old * tl.exp(total)
+    for t in tl.static_range(MAX_CACHE_LEN):
+        if t < n_pad:
+            pt = (base + t) & (MAX_CACHE_LEN - 1)
+            k_row = tl.load(k_base + pt * K + o_k).to(tl.float32)
+            if HAS_RESIDUAL:
+                k_row += tl.load(k_residual_base + pt * K + o_k).to(tl.float32)
+            if EVEN_V:
+                d_row = tl.load(d_base + pt * V + o_v).to(tl.float32)
+                if HAS_RESIDUAL:
+                    d_row += tl.load(d_residual_base + pt * V + o_v).to(tl.float32)
+            else:
+                d_row = tl.load(d_base + pt * V + o_v, mask=mask_v, other=0.0).to(
+                    tl.float32
+                )
+                if HAS_RESIDUAL:
+                    d_row += tl.load(
+                        d_residual_base + pt * V + o_v, mask=mask_v, other=0.0
+                    ).to(tl.float32)
+            d_t = tl.sum(tl.where(o_t == t, decay, 0.0), axis=0)
+            if t >= 2 and t < PAD_TO:
+                # A padded step adds +0: zero both factors (stale Inf times 0 is NaN).
+                live = t < n_use
+                k_row = tl.where(live, k_row, 0.0)
+                d_row = tl.where(live, d_row, 0.0)
+            acc += (d_row * d_t)[:, None] * k_row[None, :]
+    if EVEN_V:
+        tl.store(p_dst, acc.to(p_dst.dtype.element_ty))
+    else:
+        tl.store(p_dst, acc.to(p_dst.dtype.element_ty), mask=mask_v[:, None])
+
+
+@triton.jit
+def gdn_replayssm_compact_commit_row_kernel(
+    h0,
+    d_cache,
+    k_cache,
+    g_cache,
+    d_residual_cache,
+    k_residual_cache,
+    ssm_state_indices,
+    replay_indices,
+    write_pos,
+    cache_base,
+    is_flush_flags,
+    accept_lens,
+    mamba_track_indices,
+    mamba_steps_to_track,
+    stride_state_slot: tl.constexpr,
+    stride_d_slot: tl.constexpr,
+    stride_k_slot: tl.constexpr,
+    stride_g_slot: tl.constexpr,
+    stride_d_residual_slot: tl.constexpr,
+    stride_k_residual_slot: tl.constexpr,
+    stride_state_layer: tl.constexpr,
+    stride_d_layer: tl.constexpr,
+    stride_k_layer: tl.constexpr,
+    stride_g_layer: tl.constexpr,
+    stride_d_residual_layer: tl.constexpr,
+    stride_k_residual_layer: tl.constexpr,
+    stride_indices: tl.constexpr,
+    stride_replay_indices: tl.constexpr,
+    stride_accept: tl.constexpr,
+    stride_track: tl.constexpr,
+    stride_steps: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    MAX_CACHE_LEN: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    HAS_TRACK: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    STRIDE_WP: tl.constexpr = 1,
+    STRIDE_CB: tl.constexpr = 1,
+    STRIDE_FL: tl.constexpr = 1,
+    EVEN_V: tl.constexpr = False,
+    PAD_TO: tl.constexpr = 0,
+):
+    """Compact commit on [BV, K] tiles, one live at a time (track snapshot first)."""
+    # Grid (rows, V tiles, heads x layers): neighbouring programs fold different slots.
+    i_n = tl.program_id(0)
+    i_v = tl.program_id(1)
+    i_hvl = tl.program_id(2)
+    i_layer = (i_hvl // HV).to(tl.int64)
+    i_hv = i_hvl % HV
+    i_h = i_hv // (HV // H)
+
+    state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
+    replay_idx = tl.load(replay_indices + i_n * stride_replay_indices).to(tl.int64)
+    if state_idx <= NULL_BLOCK_ID:
+        return
+    n_history = tl.load(write_pos + replay_idx * STRIDE_WP).to(tl.int32)
+    fold_active = tl.load(is_flush_flags + replay_idx * STRIDE_FL) != 0
+    if HAS_TRACK:
+        track_idx = tl.load(mamba_track_indices + i_n * stride_track).to(tl.int64)
+        track_step = tl.load(mamba_steps_to_track + i_n * stride_steps).to(tl.int32)
+        has_track = (track_idx > NULL_BLOCK_ID) & (track_step >= 0)
+        n_accepted = tl.load(accept_lens + i_n * stride_accept).to(tl.int32)
+        track_len = tl.minimum(n_history - n_accepted + track_step + 1, n_history)
+    else:
+        track_idx = NULL_BLOCK_ID
+        has_track = False
+        track_len = 0
+    if (not fold_active) and (not has_track):
+        return
+
+    h0 += i_layer * stride_state_layer + i_hv * V * K
+    g_base = g_cache + i_layer * stride_g_layer + replay_idx * stride_g_slot
+    g_base += i_hv * MAX_CACHE_LEN
+    k_base = k_cache + i_layer * stride_k_layer + replay_idx * stride_k_slot
+    k_base += i_h * MAX_CACHE_LEN * K
+    kr_base = (
+        k_residual_cache
+        + i_layer * stride_k_residual_layer
+        + replay_idx * stride_k_residual_slot
+    )
+    kr_base += i_h * MAX_CACHE_LEN * K
+    d_base = d_cache + i_layer * stride_d_layer + replay_idx * stride_d_slot
+    d_base += i_hv * MAX_CACHE_LEN * V
+    dr_base = (
+        d_residual_cache
+        + i_layer * stride_d_residual_layer
+        + replay_idx * stride_d_residual_slot
+    )
+    dr_base += i_hv * MAX_CACHE_LEN * V
+    base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
+    o_k = tl.arange(0, K)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_v = o_v < V
+    o_tile = o_v[:, None] * K + o_k[None, :]
+    p_state = h0 + state_idx * stride_state_slot + o_tile
+
+    if HAS_TRACK:
+        if has_track:
+            _row_commit_fold(
+                p_state,
+                h0 + track_idx * stride_state_slot + o_tile,
+                mask_v,
+                g_base,
+                k_base,
+                kr_base,
+                d_base,
+                dr_base,
+                base,
+                track_len,
+                o_k,
+                o_v,
+                K,
+                V,
+                MAX_CACHE_LEN,
+                HAS_RESIDUAL,
+                EVEN_V,
+            )
+        # The incumbent stores the track snapshot last: keep it when it aliases.
+        track_alias = has_track & (track_idx == state_idx)
+        fold_active = fold_active & (track_alias == 0)
+    if fold_active:
+        _row_commit_fold(
+            p_state,
+            p_state,
+            mask_v,
+            g_base,
+            k_base,
+            kr_base,
+            d_base,
+            dr_base,
+            base,
+            n_history,
+            o_k,
+            o_v,
+            K,
+            V,
+            MAX_CACHE_LEN,
+            HAS_RESIDUAL,
+            EVEN_V,
+            PAD_TO,
+        )
+
+
+@triton.jit
 def _compact_commit_tile(
     old_state,  # [BV, K] checkpoint tile (h0 dtype)
     dst,  # [BV, K] destination pointers
@@ -932,7 +1241,7 @@ def _compact_commit_tile(
     # contracts the fold's product/add.
     if SEPARATE_MUL:
         combined = (
-            mul_rn_f32(
+            _mul_rn(
                 old_state.to(tl.float32),
                 tl.zeros_like(active_delta) + tl.exp(active_total),
             )
@@ -981,6 +1290,7 @@ def gdn_replayssm_compact_commit_tiled_kernel(
     K: tl.constexpr,
     V: tl.constexpr,
     BV: tl.constexpr,
+    BK: tl.constexpr,
     HEADS_PER_PROGRAM: tl.constexpr,
     NUM_STAGES: tl.constexpr,
     MAX_CACHE_LEN: tl.constexpr,
@@ -992,9 +1302,15 @@ def gdn_replayssm_compact_commit_tiled_kernel(
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
 ):
-    """Bit-identical ``gdn_replayssm_compact_commit_kernel``: one program per (V tile,
-    request, layer x HEADS_PER_PROGRAM heads), reading only the active ring prefix."""
-    i_v = tl.program_id(0)
+    """Bit-identical ``gdn_replayssm_compact_commit_kernel``: one program per (V x K tile,
+    request, layer x HEADS_PER_PROGRAM heads), reading only the active ring prefix. The
+    fold sums over ring records, so a K split needs no sum across programs."""
+    if BK == K:
+        i_v = tl.program_id(0)
+        o_k = tl.arange(0, K)
+    else:
+        i_v = tl.program_id(0) // (K // BK)
+        o_k = (tl.program_id(0) % (K // BK)) * BK + tl.arange(0, BK)
     i_n = tl.program_id(1)
     i_g = tl.program_id(2)
     i_layer = (i_g // (HV // HEADS_PER_PROGRAM)).to(tl.int64)
@@ -1033,7 +1349,6 @@ def gdn_replayssm_compact_commit_tiled_kernel(
     base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
     o_t = tl.arange(0, MAX_CACHE_LEN)
     phys = (base + o_t) & (MAX_CACHE_LEN - 1)
-    o_k = tl.arange(0, K)
     o_v = i_v * BV + tl.arange(0, BV)
     mask_v = o_v < V
     tile = o_v[:, None] * K + o_k[None, :]
@@ -1481,6 +1796,8 @@ def gdn_replayssm_spec_decode(
     launch_mode: str = "both",
     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
+    # What gdn_replayssm_verify_conv returned: q / k / v are from before the convolution.
+    conv: NamedTuple | None = None,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1517,6 +1834,48 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         block_v, num_stages = 128, 1
+
+    gluon = _gfx1250_verify() if launch_mode == "verify" else None
+    if gluon is not None and gluon.supports(
+        q=q,
+        v=v,
+        checkpoint_state=checkpoint_state,
+        d_cache=d_cache,
+        k_cache=k_cache,
+        d_low_cache=rawv_cache,
+        k_low_cache=rawk_cache,
+        beta_cache=beta_cache,
+        query_start_loc=query_start_loc,
+        max_spec_len=max_spec_len,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    ):
+        gluon.launch(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            d_low_cache=rawv_cache,
+            k_low_cache=rawk_cache,
+            query_start_loc=query_start_loc,
+            ssm_state_indices=ssm_state_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            scale=scale,
+            null_block_id=null_block_id,
+            conv=conv,
+        )
+        return out
+    assert conv is None, "only the gfx1250 verify convolves"
 
     if launch_mode in ("both", "flush"):
         # Must precede the flush-output launch: it reads the folded checkpoint.
@@ -1612,6 +1971,67 @@ def gdn_replayssm_spec_decode(
     return out
 
 
+def gdn_replayssm_verify_conv(
+    *,
+    mixed_qkv: torch.Tensor,  # [total_tokens, (2 * H + HV) * K]  pre-conv
+    num_k_heads: int,
+    num_v_heads: int,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str,
+    conv_states: torch.Tensor,
+    state_indices: torch.Tensor,
+    window: torch.Tensor,
+    window_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    checkpoint_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    rawv_cache: torch.Tensor | None,
+    rawk_cache: torch.Tensor | None,
+    beta_cache: torch.Tensor | None,
+    max_spec_len: int,
+) -> NamedTuple | None:
+    """The ``conv`` argument with which the verify of a linear chain also runs the causal
+    convolution in front of it, or None where the caller has to convolve.
+
+    Such a verify stores the conv window but leaves ``conv_states`` to the commit, which
+    rolls them to the accepted step either way."""
+    verify = _gfx1250_verify()
+    update = gfx1250_kernels("causal_conv1d_gfx1250", "mamba")
+    if verify is None or update is None:
+        return None
+    tokens, key_width = mixed_qkv.shape[0], num_k_heads * checkpoint_state.shape[-1]
+    if not (
+        verify.supports(
+            q=mixed_qkv[:, :key_width].view(tokens, num_k_heads, -1),
+            v=mixed_qkv[:, 2 * key_width :].view(tokens, num_v_heads, -1),
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            d_low_cache=rawv_cache,
+            k_low_cache=rawk_cache,
+            beta_cache=beta_cache,
+            query_start_loc=query_start_loc,
+            max_spec_len=max_spec_len,
+            use_qk_l2norm_in_kernel=True,
+        )
+        and update.supports(
+            x=mixed_qkv.view(-1, max_spec_len, mixed_qkv.shape[1]).transpose(1, 2),
+            conv_state=conv_states,
+            weight=weight,
+            bias=bias,
+            activation=activation,
+            conv_state_indices=state_indices,
+            num_accept_tokens=None,
+            window=window,
+            window_indices=window_indices,
+        )
+    ):
+        return None
+    return verify.ConvInputs(weight, conv_states, window, window_indices)
+
+
 def commit_gdn_replayssm_spec(
     write_pos: torch.Tensor,
     cache_base: torch.Tensor,
@@ -1693,8 +2113,10 @@ def commit_gdn_replayssm_circular(
     k_residual_buf = k_residual_cache if has_residual else k_cache
     BV = min(triton.next_power_of_2(V), 64)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
+    # On gfx1250 the row commit takes its case ahead of the tiled commit.
+    row_commit = _use_row_commit(checkpoint_state, d_cache, K)
     # The tiled commit takes the shapes it supports, given enough programs per SM.
-    tiled = _use_tiled_commit(
+    tiled = (not row_commit) and _use_tiled_commit(
         checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
     )
     if has_track:
@@ -1708,17 +2130,30 @@ def commit_gdn_replayssm_circular(
         stride_track = 0
         stride_steps = 0
     if tiled:
+        launch = _tiled_commit_launch(K, has_track)
+        BV, num_warps = launch.bv, launch.warps
         grid = (
-            V // _TILED_COMMIT_BV,
+            (V // BV) * (K // launch.bk),
             B,
-            HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
+            HV * num_layers // launch.heads_per_program,
         )
         kernel = gdn_replayssm_compact_commit_tiled_kernel
         extra = dict(
-            HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
+            BK=launch.bk,
+            HEADS_PER_PROGRAM=launch.heads_per_program,
             NUM_STAGES=_TILED_COMMIT_STAGES,
         )
+    elif row_commit:
+        BV, num_warps = _ROW_COMMIT_BV, _ROW_COMMIT_WARPS
+        grid = (B, triton.cdiv(V, BV), HV * num_layers)
+        kernel = gdn_replayssm_compact_commit_row_kernel
+        extra = dict(
+            EVEN_V=V % BV == 0,
+            PAD_TO=_ROW_COMMIT_PAD_TO,
+            waves_per_eu=_ROW_COMMIT_WAVES_PER_EU,
+        )
     else:
+        num_warps = 4
         grid = (triton.cdiv(V, BV), B, HV * num_layers)
         kernel = gdn_replayssm_compact_commit_kernel
         extra = {}
@@ -1758,13 +2193,13 @@ def commit_gdn_replayssm_circular(
         HV=HV,
         K=K,
         V=V,
-        BV=_TILED_COMMIT_BV if tiled else BV,
+        BV=BV,
         MAX_CACHE_LEN=max_cache_len,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
         HAS_RESIDUAL=has_residual,
-        num_warps=_TILED_COMMIT_WARPS if tiled else 4,
-        num_stages=1 if tiled else 2,
+        num_warps=num_warps,
+        num_stages=1 if (tiled or row_commit) else 2,
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
@@ -1852,6 +2287,7 @@ def commit_gdn_replayssm_after_verify(
     """
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
+        fused_conv_window_sets_scatter,
     )
 
     commit_gdn_replayssm_spec(
@@ -1889,6 +2325,17 @@ def commit_gdn_replayssm_after_verify(
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):
+        # verified on gfx1250 only
+        if is_gfx1250_supported() and fused_conv_window_sets_scatter(
+            conv_states,
+            intermediate_conv_window,
+            state_batch_indices,
+            last_correct_step_indices,
+            mamba_track_indices,
+            mamba_steps_to_track,
+            src_indices_raw,
+        ):
+            continue
         fused_conv_window_scatter_with_mask(
             conv_states,
             intermediate_conv_window,
@@ -1906,6 +2353,52 @@ def commit_gdn_replayssm_after_verify(
                 src_indices_raw,
                 raw_indices=conv_raw_indices,
             )
+
+
+def _prewarm_row_counts(max_rows: int) -> list[int]:
+    """Batch sizes that reach every specialization of the cursor kernels: they are built
+    for the next power of two, and once more where the count is a multiple of 16."""
+    counts, size = {1}, 2
+    while size < 2 * max_rows:
+        last = min(size, max_rows)
+        counts |= {size // 2 + 1, max(last - last % 16, size // 2 + 1)}
+        size *= 2
+    return sorted(counts)
+
+
+def prewarm_gdn_replayssm_commit(
+    *,
+    spec_state,  # MambaPool.SpeculativeState (all layers)
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    max_rows: int,
+    max_spec_len: int,
+    has_track: bool,
+    fold_every_commit: bool,
+) -> None:
+    """Build the kernels of the commit before serving. It runs after the verify graph, so
+    no graph capture at init reaches it. Every row is a padding row: no state, no ring
+    and no cursor changes."""
+    device = write_pos.device
+    for rows in _prewarm_row_counts(max_rows):
+        # The dtypes a verify's metadata and its acceptance have.
+        slots = torch.full((rows,), -1, dtype=torch.int32, device=device)
+        steps = torch.zeros((rows,), dtype=torch.int64, device=device)
+        commit_gdn_replayssm_after_verify(
+            spec_state=spec_state,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            state_batch_indices=slots,
+            replay_indices=slots,
+            accept_lens=torch.ones_like(slots),
+            last_correct_step_indices=steps,
+            fold_every_commit=fold_every_commit,
+            max_spec_len=max_spec_len,
+            mamba_track_indices=steps - 1 if has_track else None,
+            mamba_steps_to_track=steps - 1 if has_track else None,
+        )
 
 
 class GDNReplaySSMDispatcher:

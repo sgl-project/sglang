@@ -81,6 +81,10 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
     track_chunk_idx: torch.Tensor  # [max_seqs] the row's own chunk, -1 if none
     track_conv_start: torch.Tensor  # [max_seqs]
     num_logical_tokens: torch.Tensor  # [1]
+    # cu_seqlens of a batch with one sequence and of one with several; the other table
+    # is all zero (empty sequences), so kernels for either case can both be captured.
+    cu_single: torch.Tensor  # [2]
+    cu_several: torch.Tensor  # [max_seqs + 1]
     host: np.ndarray  # int32 staging for `packed`
 
     # Filled on the device from the batch.
@@ -111,6 +115,8 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             max_seqs,  # track_chunk_idx
             max_seqs,  # track_conv_start
             1,  # num_logical_tokens
+            2,  # cu_single
+            max_seqs + 1,  # cu_several
         ]
         packed = torch.zeros(sum(sizes), dtype=torch.int32, device=device)
         views = torch.split(packed, sizes)
@@ -130,6 +136,8 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             track_chunk_idx=views[6],
             track_conv_start=views[7],
             num_logical_tokens=views[8],
+            cu_single=views[9],
+            cu_several=views[10],
             host=np.zeros(sum(sizes), dtype=np.int32),
             cache_indices=torch.full(
                 (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
@@ -227,6 +235,9 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         o = self._write(o=o, values=track_chunk_idx)
         o = self._write(o=o, values=track_conv_start)
         o = self._write(o=o, values=np.array([total]))
+        single = np.count_nonzero(lens) == 1 and lens[0] > 0
+        o = self._write(o=o, values=cu[:2] * single)
+        o = self._write(o=o, values=cu * (not single))
         assert o == self.host.shape[0]
 
     def _write(self, *, o: int, values: np.ndarray) -> int:
