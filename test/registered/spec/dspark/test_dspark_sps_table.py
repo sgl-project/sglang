@@ -2,7 +2,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sglang.benchmark.dspark_sps_profiler import build_table_from_summaries
+from sglang.benchmark.dspark_sps_profiler import (
+    build_table_from_summaries,
+    out_paths,
+    run_profile,
+)
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsCostTable,
     load_sps_table_from_path,
@@ -103,29 +107,52 @@ class TestProfileSpsTable(CustomTestCase):
                 delta=0.001,
             )
 
-    def test_additive_fit_warns_without_a_budget_sweep(self):
-        """One M per batch size leaves the verify and the batch cost tied."""
-        for fracs, expect_warning in (((1,), True), ((0.5, 1), False)):
-            summaries = [
-                dict(
-                    batch_size_per_rank=bs,
-                    batch_tokens=bs + int(frac * bs * 7),
-                    steps_per_sec=100 / bs,
+    def test_additive_fit_rejects_a_sweep_without_two_budgets(self):
+        """One M per batch size leaves the verify and the batch cost tied, so any
+        slope the fit writes would be arbitrary."""
+        summaries = [
+            dict(
+                batch_size_per_rank=bs,
+                batch_tokens=8 * bs,
+                steps_per_sec=1 / (0.01 + 0.001 * bs + 0.0001 * 8 * bs),
+            )
+            for bs in (1, 2, 3, 4)
+        ]
+        with self.assertRaisesRegex(RuntimeError, "one verify length"):
+            build_table_from_summaries(
+                summaries=summaries, max_batch_tokens=None, offdiag=True
+            )
+        # A second budget at a single batch size is enough to set the slope.
+        summaries.append(
+            dict(
+                batch_size_per_rank=4,
+                batch_tokens=16,
+                steps_per_sec=1 / (0.01 + 0.001 * 4 + 0.0001 * 16),
+            )
+        )
+        table = build_table_from_summaries(
+            summaries=summaries, max_batch_tokens=None, offdiag=True
+        )
+        self.assertAlmostEqual(
+            table.step_time(num_reqs=2, budget=14), 0.01 + 0.001 * 2 + 0.0001 * 16
+        )
+
+    def test_one_fraction_is_rejected_before_old_rounds_are_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "table.json")
+            rounds = out_paths(out=out)["rounds"]
+            rounds.write_text("{}\n")
+            with self.assertRaisesRegex(ValueError, "at least two different values"):
+                run_profile(
+                    base_url="http://unused",
+                    batch_sizes=[1, 2, 3, 4],
+                    settings=None,
+                    out=out,
+                    repeats=1,
+                    local_tokenizer_path=None,
+                    fracs=[1.0, 1.0],
                 )
-                for bs in (1, 2, 3, 4)
-                for frac in fracs
-            ]
-            with (
-                self.subTest(fracs=fracs),
-                self.assertLogs(
-                    "sglang.benchmark.dspark_sps_profiler", level="INFO"
-                ) as logs,
-            ):
-                build_table_from_summaries(
-                    summaries=summaries, max_batch_tokens=None, offdiag=True
-                )
-            warned = any(record.levelname == "WARNING" for record in logs.records)
-            self.assertEqual(warned, expect_warning)
+            self.assertTrue(rounds.exists())
 
 
 if __name__ == "__main__":

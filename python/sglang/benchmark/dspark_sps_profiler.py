@@ -206,6 +206,11 @@ def run_profile(
                     "budget pin runs frac * full verify, so frac <= 1.0 keeps M below "
                     "the full uniform tier and inside the captured cuda graphs."
                 )
+        if len(set(fracs)) < 2:
+            raise ValueError(
+                f"--fracs needs at least two different values, got {fracs}: with one, "
+                "the fit cannot separate the verify cost from the batch cost."
+            )
 
     paths = out_paths(out=out)
     paths["table"].parent.mkdir(parents=True, exist_ok=True)
@@ -1195,14 +1200,14 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
         raise RuntimeError(
             f"Off-diagonal fit needs at least 4 cells, got {len(cells)}."
         )
-    bias, alpha, theta, _rel, stats = ols_resid_backfit(cells)
-    bs_probes = sorted(alpha)
-    m_probes = sorted(theta)
-    if len({(c["bs"], c["M"]) for c in cells}) == len(bs_probes):
-        logger.warning(
+    if len({(c["bs"], c["M"]) for c in cells}) == len({c["bs"] for c in cells}):
+        raise RuntimeError(
             "Every batch size was measured at one verify length, so the fit cannot "
             "separate the verify cost from the batch cost; sweep two or more --fracs."
         )
+    bias, alpha, theta, _rel, stats = ols_resid_backfit(cells)
+    bs_probes = sorted(alpha)
+    m_probes = sorted(theta)
     logger.info(
         "Verify cost is linear between %s probes over M=%s..%s; residual %.3f ms RMS.",
         len(m_probes),
@@ -1473,7 +1478,7 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
         help="Off-diagonal K-fraction sweep in (0, 1]. When given, the server "
         "must run SGLANG_RAGGED_VERIFY_MODE=compact and each (bs, frac) cell "
         "pins dspark_force_budget_frac to profile T(bs, M); the fit is a 2D "
-        "SpsAdditiveCostTable. When omitted, the diagonal static sweep runs and "
+        "SpsAdditiveCostTable and needs at least two fractions. When omitted, the diagonal static sweep runs and "
         "the fit is a 1D SpsCostTable.",
     )
     parser.add_argument(
