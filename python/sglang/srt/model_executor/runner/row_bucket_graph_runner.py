@@ -20,6 +20,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.distributed.parallel_state import graph_capture
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_executor.forward_batch_info import (
     compute_local_num_token_non_padded_cpu,
 )
@@ -251,6 +252,7 @@ class RowBucketGraphRunner:
             ]
         return static
 
+    @mark_stage(Stage.GRAPHS)
     def _capture(
         self,
         rows: int,
