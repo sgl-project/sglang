@@ -317,6 +317,28 @@ class TestQwen38GDNPrefillPrologue(unittest.TestCase):
                 resumed = _make_inputs([5], has_initial_state=True)
                 self._assert_matches_unfused(resumed, ref_state, fused_state)
 
+    def test_padded_rows_match_unfused_and_write_no_state(self):
+        """Rows with cache slot -1 (one token, and two token tiles) get the
+        unfused path's zeros and gates although the outputs start as NaN, and
+        no state changes for them."""
+        inputs = _make_inputs([1, 2, 40], has_initial_state=True)
+        inputs["cache_indices"] = torch.tensor(
+            [-1, 1, -1], dtype=torch.int32, device="cuda"
+        )
+        # A guard slot ahead of the pool, where slot -1 would point.
+        pool = torch.cat([inputs["conv_state"][:1], inputs["conv_state"]])
+        fused_pool = pool.clone()
+        # Makes torch.empty, so the producer's output buffers, start as NaN.
+        self.addCleanup(
+            torch.use_deterministic_algorithms,
+            torch.are_deterministic_algorithms_enabled(),
+        )
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        outputs = self._assert_matches_unfused(inputs, pool[1:].clone(), fused_pool[1:])
+        for output in outputs:
+            self.assertTrue(torch.isfinite(output.float()).all())
+        self._assert_exact("guard_slot", fused_pool[0], pool[0])
+
     def test_dense_and_packed_varlen_exact(self):
         cases = (
             [64],

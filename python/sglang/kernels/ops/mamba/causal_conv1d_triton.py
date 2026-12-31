@@ -1144,9 +1144,10 @@ def _qwen38_gdn_prologue_kernel(
     if t0 >= seqlen:
         return
     cache_idx = tl.load(cache_indices_ptr + i_seq).to(tl.int64)
-    if cache_idx == pad_slot_id:
-        return
-    has_init = tl.load(has_initial_state_ptr + i_seq).to(tl.int1)
+    # A padded row reads no input or state and writes no state: q, k and v come
+    # out zero, as causal_conv1d_fn leaves them; its gates still come from a, b.
+    live = cache_idx != pad_slot_id
+    has_init = tl.load(has_initial_state_ptr + i_seq).to(tl.int1) & live
 
     # 64-bit scalar bases per tile; offsets inside the tile stay 32-bit.
     offs_m = tl.arange(0, BLOCK_M)
@@ -1171,7 +1172,9 @@ def _qwen38_gdn_prologue_kernel(
     if HAS_BIAS:
         acc = (
             tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-            + tl.load(bias_ptr + feat0 + offs_n).to(tl.float32)[None, :]
+            + tl.load(
+                bias_ptr + feat0 + offs_n, mask=(offs_n < BLOCK_N) & live, other=0.0
+            ).to(tl.float32)[None, :]
         )
     else:
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -1181,7 +1184,7 @@ def _qwen38_gdn_prologue_kernel(
         src = rows - back
         xj = tl.load(
             x_tile + (offs_m - back)[:, None] * stride_x_token + offs_n[None, :],
-            mask=((src >= 0) & in_seq)[:, None],
+            mask=((src >= 0) & in_seq & live)[:, None],
             other=0.0,
         )
         # Only a first block has rows before the start: the branch (uniform
@@ -1255,7 +1258,7 @@ def _qwen38_gdn_prologue_kernel(
             mask=out_mask,
         )
 
-    if first:
+    if first & live:
         # The new conv state: the sequence's last 3 tokens, preceded by the old
         # state's tail when the sequence is shorter than that. Stored after
         # every lane of this program has read the old state.
