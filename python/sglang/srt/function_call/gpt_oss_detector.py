@@ -11,7 +11,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.parser.harmony_parser import HarmonyParser
+from sglang.srt.parser.harmony_parser import HarmonyParser, prefix_hold
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +193,20 @@ class GptOssDetector(BaseFormatDetector):
         self._buffer = ""
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Release a partial marker held at stream end; it can only be literal text."""
+        strategy = self.harmony_parser.strategy
+        if strategy is None:
+            # parse_streaming_increment already emitted the parser's buffer.
+            return StreamingParseResult()
+        # Anything longer than a partial marker is an incomplete Harmony block.
+        rest, held = prefix_hold(self.harmony_parser._buffer, strategy.guard_tokens)
+        if rest or not held:
+            return StreamingParseResult()
+        self._buffer = ""
+        self.harmony_parser._buffer = ""
+        return StreamingParseResult(normal_text=held)
 
     def _extract_tool_call_from_event(
         self, content: str, tool_indices: dict, tool_index: int

@@ -427,6 +427,7 @@ class TextStrategy:
     """Parses the text-based Harmony fallback format."""
 
     def __init__(self):
+        self.guard_tokens = ["analysis", "commentary", "assistantfinal"]
         self.patterns = {
             "analysis_then_final": re.compile(
                 r"^\s*(?:assistant)?\s*(analysis|commentary)(.*?)\s*assistantfinal\s*(.*)\s*$",
@@ -495,7 +496,7 @@ class TextStrategy:
             # If no emit, just return the held content
             return events, text[: m.start(2)] + hold
 
-        emit, hold = prefix_hold(text, ["analysis", "commentary", "assistantfinal"])
+        emit, hold = prefix_hold(text, self.guard_tokens)
         if emit:
             events.append(Event("normal", emit))
         return events, hold

@@ -2564,6 +2564,28 @@ class TestGptOssDetector(unittest.TestCase):
             self.assertEqual(result.normal_text, "")
             self.assertEqual(result.calls, [])
 
+    def test_stream_end_releases_only_literal_held_text(self):
+        """A partial marker ending the answer is text; hidden or sent text is not."""
+        final = "<|channel|>final<|message|>x "
+        cases = (
+            ((final, "<"), "x <"),
+            ((final, "<", " y"), "x < y"),
+            (("assistantfinal x", "a"), "xa"),
+            (("x ", "<"), "x <"),
+            (("<|channel|>analysis<|message|>x ", "<"), ""),
+            ((final + "<|return|>", "<|start|>"), "x "),
+        )
+        for chunks, expected in cases:
+            with self.subTest(chunks=chunks):
+                detector = GptOssDetector()
+                text = "".join(
+                    detector.parse_streaming_increment(chunk, self.tools).normal_text
+                    for chunk in chunks
+                )
+                text += detector.finish(self.tools).normal_text
+                self.assertEqual(text, expected)
+                self.assertEqual(detector.finish(self.tools).normal_text, "")
+
     def test_has_tool_call_detects_marker(self):
         # Guards the bot_token substring predicate, which detect_and_parse
         # does not exercise in isolation.
