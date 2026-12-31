@@ -36,7 +36,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
     eagle_utils,
-    eagle_worker_v2,
+    eagle_worker_common,
     spec_utils,
 )
 from sglang.srt.speculative.eagle_post_verify_graphs import (
@@ -71,36 +71,48 @@ def _target_worker():
 
 
 def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
-    """An EAGLE worker after init_attention_backends, with
+    """init_eagle_verify_runtime state with
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH set to switch, on a CUDA host with a
     chain draft and no DP attention unless the arguments say otherwise."""
-    worker = eagle_worker_v2.EAGLEWorkerV2.__new__(eagle_worker_v2.EAGLEWorkerV2)
-    worker.__dict__.update(
-        topk=topk,
-        _target_worker=_target_worker(),
-        _draft_worker=SimpleNamespace(init_attention_backends=lambda: None),
-        # the rest of what verify hands run_eagle_verify
+    target_worker = _target_worker()
+    parallel = SimpleNamespace(attn_dp_enabled=dp_attention, pp_size=1)
+    with (
+        envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(switch),
+        patch.object(eagle_worker_common, "_is_cuda", cuda),
+        patch.object(eagle_worker_common, "get_parallel", return_value=parallel),
+    ):
+        hooks, post_verify_graphs, simulated_acc_len_rng = (
+            eagle_worker_common.init_eagle_verify_runtime(
+                target_worker,
+                topk=topk,
+                enable_post_verify_graphs=True,
+            )
+        )
+    return SimpleNamespace(
+        _speculative_runtime_hooks=hooks,
+        _post_verify_graphs=post_verify_graphs,
+        _simulated_acc_len_rng=simulated_acc_len_rng,
+        target_worker=target_worker,
+        # the rest of what run_eagle_worker_verify hands run_eagle_verify
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
         plan_stream=None,
         plan_stream_ctx=None,
+        topk=topk,
         speculative_num_draft_tokens=7,
         device="cpu",
     )
-    parallel = SimpleNamespace(attn_dp_enabled=dp_attention)
-    with (
-        envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(switch),
-        patch.object(eagle_worker_v2, "_is_cuda", cuda),
-        patch.object(eagle_worker_v2, "get_parallel", return_value=parallel),
-    ):
-        worker.init_attention_backends()
-    return worker
 
 
 def _verify_kwargs(worker):
-    """What the worker's verify hands run_eagle_verify."""
-    with patch.object(eagle_worker_v2, "run_eagle_verify") as run_eagle_verify:
-        worker.verify(batch=None)
+    """What run_eagle_worker_verify hands run_eagle_verify."""
+    with patch.object(eagle_worker_common, "run_eagle_verify") as run_eagle_verify:
+        eagle_worker_common.run_eagle_worker_verify(
+            worker,
+            batch=None,
+            post_verify_graphs=worker._post_verify_graphs,
+            simulated_acc_len_rng=worker._simulated_acc_len_rng,
+        )
     return run_eagle_verify.call_args.kwargs
 
 

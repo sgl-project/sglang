@@ -492,7 +492,8 @@ accept the same prefixes; the server warns that the flag has no effect.
 keeps the longest accepted prefix, including when an earlier prefix was rejected.
 It uses a corresponding correction distribution to preserve target sampling.
 Use `--speculative-use-rejection-sampling` alone for token-wise verification, which
-stops at the first rejected token.
+stops at the first rejected token. Neither flag is available on Intel XPU, where
+EAGLE-family verification is greedy.
 Greedy requests keep their existing verification behavior.
 
 Block verification adds vocabulary reductions during verification. Benchmark your
@@ -1531,8 +1532,9 @@ Below is a comprehensive list of all speculative decoding parameters available i
 
 ## OOM Troubleshooting
 
-> [!WARNING]
-> **Out of Memory (OOM)?** Speculative decoding may increase GPU memory usage because the draft tree, CUDA graphs, and verification-related buffers consume additional VRAM. If you encounter OOM errors, try the following adjustments.
+<Warning>
+**Out of Memory (OOM)?** Speculative decoding may increase GPU memory usage because the draft tree, CUDA graphs, and verification-related buffers consume additional VRAM. If you encounter OOM errors, try the following adjustments.
+</Warning>
 
 ### Step 1: Lower static memory fraction (most effective)
 

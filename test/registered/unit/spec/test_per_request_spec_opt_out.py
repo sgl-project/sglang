@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import msgspec
 import torch
 
 from sglang.srt.layers import sampler as sampler_impl
@@ -154,7 +155,9 @@ class TestPerRequestSpecOptOut(CustomTestCase):
 
     def test_rejection_sampling_cannot_retain_an_opt_out_draft_proposal(self):
         batch, verify, output = fixture()
-        batch.sampling_info.facts = SamplingFacts()
+        batch.sampling_info = msgspec.structs.replace(
+            batch.sampling_info, facts=SamplingFacts()
+        )
         verify.draft_probs = torch.full((3, 3, 8), 1 / 8)
         config = SimpleNamespace(
             speculative_use_rejection_sampling=True,
@@ -206,7 +209,9 @@ class TestPerRequestSpecOptOut(CustomTestCase):
             ([0, 2], [1, 4, 1]),
         ):
             with self.subTest(rows=rows):
-                batch.sampling_info.spec_opt_out_rows = torch.tensor(rows)
+                batch.sampling_info = msgspec.structs.replace(
+                    batch.sampling_info, spec_opt_out_rows=torch.tensor(rows)
+                )
                 (predict, lengths, indices), _ = self.sample(batch, verify, output)
                 self.assertEqual(lengths.tolist(), expected)
                 compact = _compact_accept_to_front(
@@ -247,11 +252,8 @@ class TestPerRequestSpecOptOut(CustomTestCase):
         output.next_token_logits.copy_(
             torch.randn(12, 8, generator=torch.Generator().manual_seed(42)).to(device)
         )
-        info = batch.sampling_info
-        info.top_ks.fill_(8)
-        info.sampling_seeds = (
-            torch.tensor([11, 22, 33], device=device) if seeded else None
-        )
+        base = batch.sampling_info
+        seeds = torch.tensor([11, 22, 33], device=device) if seeded else None
         config = SimpleNamespace(
             deterministic=SimpleNamespace(
                 rl_on_policy_target=None, enable_deterministic_inference=True
@@ -287,17 +289,23 @@ class TestPerRequestSpecOptOut(CustomTestCase):
             # The ordinary sampler supports seeded top-k/top-p, but explicitly
             # rejects seeded min-p. Cover min-p only on its unseeded path.
             for filtered in (False, True):
-                info.facts = SamplingFacts(
+                facts = SamplingFacts(
                     all_greedy=greedy,
                     seeded=seeded,
                     need_top_k=filtered,
                     need_top_p=filtered,
                     need_min_p=filtered and not seeded,
                 )
-                if filtered:
-                    info.top_ks.fill_(4)
-                    info.top_ps.fill_(0.9)
-                    info.min_ps.fill_(0.0 if seeded else 0.01)
+                info = msgspec.structs.replace(
+                    base,
+                    facts=facts,
+                    sampling_seeds=seeds,
+                    top_ks=torch.full_like(base.top_ks, 4 if filtered else 8),
+                    top_ps=torch.full_like(base.top_ps, 0.9 if filtered else 1.0),
+                    min_ps=torch.full_like(
+                        base.min_ps, 0.01 if facts.need_min_p else 0.0
+                    ),
+                )
                 torch.manual_seed(1234)
                 actual = _sample_spec_opt_out_roots(
                     output.next_token_logits, verify, batch, sampler, info

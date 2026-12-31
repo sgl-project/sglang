@@ -22,8 +22,18 @@
 import copy
 import logging
 from array import array
-from functools import partial
-from typing import Iterable, List, Optional, Set, Tuple, Type, TypeAlias, Union
+from functools import lru_cache, partial
+from typing import (
+    Callable,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Type,
+    TypeAlias,
+    Union,
+)
 
 import torch
 import torch.nn.functional as F
@@ -43,20 +53,39 @@ from sglang.kernels.ops.elementwise.window_unpartition_add import (
     can_use_window_unpartition_add,
     window_unpartition_add,
 )
-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
+from sglang.srt.configs.deepseek_ocr import (
+    BASE_SIZE,
+    MAX_CROPS,
+    MIN_CROPS,
+    OCR2_IMAGE_SIZE,
+    DeepseekVLV2Config,
+    ImageTransform,
+    is_ocr2_config,
+)
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.pool import (
+    get_or_create_global_graph_capture_stream,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekForCausalLM
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV3ForCausalLM
 from sglang.srt.models.step3_vl import get_abs_pos
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.utils import cdiv, cpu_has_amx_support, get_compiler_backend, is_cpu
+from sglang.srt.utils import (
+    cdiv,
+    cpu_has_amx_support,
+    get_compiler_backend,
+    is_cpu,
+    is_cuda,
+    is_npu,
+)
 
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -545,8 +574,10 @@ class Attention(nn.Module):
         return x
 
     # A batch-8 1024px bias is 3 GiB; past this cap the query axis is chunked.
-    # 64 MiB keeps the peak allocation low on long multi-page batches.
+    # 64 MiB keeps the peak allocation low on long multi-page batches; A3
+    # measurements favor fewer large FIA calls on NPU.
     _REL_POS_BIAS_MAX_BYTES = 64 * 1024 * 1024
+    _NPU_REL_POS_BIAS_MAX_BYTES = 512 * 1024 * 1024
     # Do not go below this many query rows per chunk; launch overhead dominates.
     _REL_POS_MIN_Q_CHUNK = 256
 
@@ -555,6 +586,16 @@ class Attention(nn.Module):
         B, heads, q_len, _ = q.shape
         k_h, k_w = rel_h.size(3), rel_w.size(4)
         bias_bytes = B * heads * q_len * k_h * k_w * rel_h.element_size()
+        scale = 1.0 / (q.shape[-1] ** 0.5)
+        # FIA multiplies qk by ``scale`` and then adds pse, so its bias arrives
+        # pre-divided. Scaling the two decomposed terms (KH and KW wide) costs a
+        # pass over that instead of the materialized [B, H, Q, KH*KW] bias;
+        # head_dim is a power of two, so the rounding is identical.
+        prescaled = is_npu()
+        if prescaled:
+            inv_scale = 1.0 / scale
+            rel_h = rel_h * inv_scale
+            rel_w = rel_w * inv_scale
 
         def bias_for(s: int, e: int) -> torch.Tensor:
             rel_h_chunk = rel_h[:, :, s:e]
@@ -563,20 +604,44 @@ class Attention(nn.Module):
                 return sam_rel_pos_bias(rel_h_chunk, rel_w_chunk)
             return (rel_h_chunk + rel_w_chunk).view(B, heads, e - s, k_h * k_w)
 
-        if bias_bytes <= self._REL_POS_BIAS_MAX_BYTES:
-            return torch.nn.functional.scaled_dot_product_attention(
-                q, k, v, attn_mask=bias_for(0, q_len)
+        max_bias_bytes = (
+            self._NPU_REL_POS_BIAS_MAX_BYTES
+            if is_npu()
+            else self._REL_POS_BIAS_MAX_BYTES
+        )
+        if bias_bytes <= max_bias_bytes:
+            return _attn_with_bias(
+                q, k, v, bias_for(0, q_len), scale=scale, prescaled=prescaled
             )
 
-        n_chunks = cdiv(bias_bytes, self._REL_POS_BIAS_MAX_BYTES)
+        n_chunks = cdiv(bias_bytes, max_bias_bytes)
         q_chunk = max(self._REL_POS_MIN_Q_CHUNK, cdiv(q_len, n_chunks))
         out = torch.empty_like(q)
         for s in range(0, q_len, q_chunk):
             e = min(s + q_chunk, q_len)
-            out[:, :, s:e] = torch.nn.functional.scaled_dot_product_attention(
-                q[:, :, s:e], k, v, attn_mask=bias_for(s, e)
+            out[:, :, s:e] = _attn_with_bias(
+                q[:, :, s:e], k, v, bias_for(s, e), scale=scale, prescaled=prescaled
             )
         return out
+
+
+def _attn_with_bias(q, k, v, bias, *, scale: float, prescaled: bool = False):
+    """SDPA on other devices; npu_fusion_attention with the bias folded into pse."""
+    if not is_npu():
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+
+    import torch_npu
+
+    return torch_npu.npu_fusion_attention(
+        q,
+        k,
+        v,
+        q.shape[1],
+        "BNSD",
+        pse=bias if prescaled else bias / scale,
+        scale=scale,
+        keep_prob=1.0,
+    )[0]
 
 
 def window_partition(
@@ -706,6 +771,16 @@ class Block(nn.Module):
         return x
 
 
+@lru_cache(maxsize=1)
+def _npu_patch_embed():
+    """Return the NPU patch-embed op, or None when the kernel package lacks it."""
+    try:
+        from sgl_kernel_npu.operators.multimodal import patch_embed
+    except ImportError:
+        return None
+    return patch_embed
+
+
 class PatchEmbed(nn.Module):
     """
     Image to Patch Embedding.
@@ -734,6 +809,18 @@ class PatchEmbed(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Ascend's internal-format conv reads the C-to-16 padding: this 3-channel
+        # stem becomes an HBM-bound 68 ms call, while the patch matmul is 0.2 ms.
+        # The operator is an optional optimization: older sgl-kernel-npu builds
+        # fall back to the regular projection below.
+        if (
+            is_npu()
+            and self.proj.kernel_size == self.proj.stride
+            and self.proj.padding == (0, 0)
+        ):
+            patch_embed = _npu_patch_embed()
+            if patch_embed is not None:
+                return patch_embed(x, self.proj.weight, self.proj.bias)
         x = self.proj(x)
         # B C H W -> B H W C
         x = x.permute(0, 2, 3, 1)
@@ -990,20 +1077,47 @@ class NoTPAttention(torch.nn.Module):
         xqkv = self.qkv_proj(x)
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
-        xq, xk, xv = torch.split(xqkv, 1, dim=2)
-        xq = xq.squeeze(2).permute(0, 2, 1, 3)
-        xk = xk.squeeze(2).permute(0, 2, 1, 3)
-        xv = xv.squeeze(2).permute(0, 2, 1, 3)
-        output = torch.nn.functional.scaled_dot_product_attention(
-            xq, xk, xv, attn_mask=None
-        )
-        output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        return self.out_proj(output)
+        if is_npu():
+            # Token-major BSND is the QKV projection's natural layout. FIA also
+            # returns BSND, so the output goes directly to out_proj without a
+            # BNSD round trip. Numerics match SDPA on the OCR CLIP shapes.
+            import torch_npu
+
+            xq, xk, xv = xqkv.unbind(2)
+            output = torch_npu.npu_fusion_attention(
+                xq,
+                xk,
+                xv,
+                self.num_heads,
+                "BSND",
+                scale=self.head_dim**-0.5,
+                keep_prob=1.0,
+            )[0]
+            output = output.reshape(bsz, seqlen, -1)
+        else:
+            xq, xk, xv = torch.split(xqkv, 1, dim=2)
+            xq = xq.squeeze(2).permute(0, 2, 1, 3)
+            xk = xk.squeeze(2).permute(0, 2, 1, 3)
+            xv = xv.squeeze(2).permute(0, 2, 1, 3)
+            output = torch.nn.functional.scaled_dot_product_attention(
+                xq, xk, xv, attn_mask=None
+            )
+            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
+        output = self.out_proj(output)
+        return output
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
-def quick_gelu(x):
+def _quick_gelu(x):
     return x * torch.sigmoid(1.702 * x)
+
+
+# TorchAir captures these on one stream and refuses to replay on another, which
+# the Ascend prefill path does; keep the elementwise op eager there.
+quick_gelu = (
+    _quick_gelu
+    if is_npu()
+    else torch.compile(dynamic=True, backend=get_compiler_backend())(_quick_gelu)
+)
 
 
 class NoTPFeedForward(nn.Module):
@@ -1467,6 +1581,74 @@ def _fused_moe_text_config(hf_config):
     return text_config
 
 
+class _OCR2VisionGraphs:
+    """CUDA graphs of the OCR-2 image encode, one per local-crop count.
+
+    A graph replays the kernels that ``encode_image`` launches for the same shapes,
+    so the embeddings are bit-identical; only the host cost of launching the ~1.5k
+    small kernels of SAM and the Qwen2 encoder goes away. Shapes without a graph run
+    ``encode_image`` itself.
+    """
+
+    def __init__(
+        self,
+        encode_image: Callable[[torch.Tensor, Optional[torch.Tensor]], torch.Tensor],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ):
+        self.encode_image = encode_image
+        self.device = device
+        self.dtype = dtype
+        self.graphs: dict = {}
+
+    @torch.no_grad()
+    def capture(self) -> None:
+        self.graphs = {}
+        image = torch.zeros(
+            (1, 3, BASE_SIZE, BASE_SIZE), device=self.device, dtype=self.dtype
+        )
+        crops = torch.zeros(
+            (MAX_CROPS, 3, OCR2_IMAGE_SIZE, OCR2_IMAGE_SIZE),
+            device=self.device,
+            dtype=self.dtype,
+        )
+        # One stream and largest first: later captures reuse the pool memory.
+        pool = torch.cuda.graph_pool_handle()
+        stream = get_or_create_global_graph_capture_stream()
+        for n_crops in (*range(MAX_CROPS, MIN_CROPS - 1, -1), 0):
+            patches = crops[:n_crops] if n_crops else None
+            graph = torch.cuda.CUDAGraph()
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(stream):
+                # The first run fills the relative-position tables.
+                for _ in range(2):
+                    self.encode_image(image, patches)
+            # On a weight reload other threads may use CUDA meanwhile.
+            with torch.cuda.graph(
+                graph, pool=pool, stream=stream, capture_error_mode="thread_local"
+            ):
+                output = self.encode_image(image, patches)
+            self.graphs[n_crops] = (graph, image, patches, output)
+
+    def encode(
+        self, image: torch.Tensor, patches: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        captured = self.graphs.get(0 if patches is None else patches.shape[0])
+        if captured is None:
+            return self.encode_image(image, patches)
+        graph, graph_image, graph_patches, output = captured
+        if image.shape != graph_image.shape or (
+            patches is not None and patches.shape != graph_patches.shape
+        ):
+            return self.encode_image(image, patches)
+        graph_image.copy_(image)
+        if patches is not None:
+            graph_patches.copy_(patches)
+        graph.replay()
+        return output.clone()
+
+
 class BaseOCRForCausalLM(nn.Module):
     """Shared vision stack and checkpoint layout for DeepSeek and Unlimited OCR."""
 
@@ -1531,6 +1713,7 @@ class BaseOCRForCausalLM(nn.Module):
             mlp_ratio=self.projector_config.mlp_ratio,
             downsample_ratio=self.projector_config.downsample_ratio,
         )
+        self._ocr2_vision_graphs: Optional[_OCR2VisionGraphs] = None
 
     def _build_language_model(self, config, quant_config, prefix):
         raise NotImplementedError
@@ -1540,6 +1723,14 @@ class BaseOCRForCausalLM(nn.Module):
         features = self.qwen2_model(features)
         features = self.projector(features)
         return features.view(-1, features.shape[-1])
+
+    def _encode_ocr2_image(
+        self, image: torch.Tensor, patches: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        """Local views, if any, then the global view and the view separator."""
+        views = [] if patches is None else [self._encode_ocr2_features(patches)]
+        views.extend((self._encode_ocr2_features(image), self.view_seperator[None, :]))
+        return torch.cat(views, dim=0)
 
     def _encode_ocr1_features(self, images: torch.Tensor) -> torch.Tensor:
         features_1 = self.sam_model(images)
@@ -1595,29 +1786,37 @@ class BaseOCRForCausalLM(nn.Module):
     ) -> List[torch.Tensor]:
         # Each image has one global view and optionally a grid of local views.
         # DeepSeek-OCR 2 uses a flat sequence instead of newline-delimited rows.
-        encode = (
-            self._encode_ocr2_features if self.is_ocr2 else self._encode_ocr1_features
+        encode_ocr2_image = (
+            self._encode_ocr2_image
+            if self._ocr2_vision_graphs is None
+            else self._ocr2_vision_graphs.encode
         )
         embeddings = []
         for i in range(images_spatial_crop.size(0)):
-            patches = images_crop[i][0].to(torch.bfloat16)
+            patches = images_crop[i][0]
             use_local_crops = (
                 has_local_crops[i]
                 if has_local_crops is not None
                 else torch.sum(patches).item() != 0
             )
-            global_view = encode(pixel_values[i])
-            if not self.is_ocr2:
-                global_view = self._format_ocr1_global_features(global_view)
+            if self.is_ocr2:
+                embeddings.append(
+                    encode_ocr2_image(
+                        pixel_values[i], patches if use_local_crops else None
+                    )
+                )
+                continue
 
+            global_view = self._format_ocr1_global_features(
+                self._encode_ocr1_features(pixel_values[i])
+            )
             views = []
             if use_local_crops:
-                local_view = encode(patches)
-                if not self.is_ocr2:
-                    local_view = self._format_ocr1_local_features(
-                        local_view, images_spatial_crop[i][0]
+                views.append(
+                    self._format_ocr1_local_features(
+                        self._encode_ocr1_features(patches), images_spatial_crop[i][0]
                     )
-                views.append(local_view)
+                )
             views.extend((global_view, self.view_seperator[None, :]))
             embeddings.append(torch.cat(views, dim=0))
         return embeddings
@@ -1748,6 +1947,36 @@ class DeepseekOCRForCausalLM(BaseOCRForCausalLM):
             is_ocr2=is_ocr2_config(config),
         )
 
+    def precompile_kernels_after_loading(self) -> None:
+        """Capture the OCR-2 vision graphs. The loader calls this before the KV cache
+        is sized, so mem_fraction_static covers their memory."""
+        param = next(self.sam_model.parameters())
+        if (
+            self.is_ocr2
+            and is_cuda()
+            and param.dtype == torch.bfloat16
+            and not cuda_graph_fully_disabled()
+        ):
+            self._ocr2_vision_graphs = _OCR2VisionGraphs(
+                self._encode_ocr2_image, device=param.device, dtype=param.dtype
+            )
+            self._ocr2_vision_graphs.capture()
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        graphs = self._ocr2_vision_graphs
+        if graphs is not None:
+            # They read the relative-position tables that a load drops.
+            graphs.graphs = {}
+        super().load_weights(weights)
+        if graphs is not None:
+            graphs.capture()
+
+    def _refresh_after_direct_weight_update(self) -> None:
+        # A direct update writes the parameters without load_weights.
+        clear_sam_rel_pos_cache()
+        if self._ocr2_vision_graphs is not None:
+            self._ocr2_vision_graphs.capture()
+
     def _build_language_model(self, config, quant_config, prefix):
         # OCR2 uses non-MLA attention (qk_* dims are zero).
         model_cls = DeepseekForCausalLM
@@ -1774,6 +2003,20 @@ class DeepseekOCRForCausalLM(BaseOCRForCausalLM):
             values.append(bool(value))
         return values
 
+    def _pixels_as(self, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Pixels in `dtype`; raw uint8 pixels go through the processor's own
+        transform table first, giving exactly the floats it would have sent."""
+        if x.dtype == torch.uint8:
+            lut = getattr(self, "_uint8_lut", None)
+            if lut is None or lut.device != x.device:
+                lut = ImageTransform(
+                    mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5), normalize=True
+                ).uint8_lut()
+                lut = lut.to(x.device)
+                self._uint8_lut = lut
+            x = lut.index_select(0, x.reshape(-1).to(torch.int32)).view(x.shape)
+        return x.type(dtype)
+
     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
         target_dtype = (
             next(self.sam_model.parameters()).dtype
@@ -1788,11 +2031,19 @@ class DeepseekOCRForCausalLM(BaseOCRForCausalLM):
         # and concatenate the resulting feature sequences.
         vision_feature_lists: List[torch.Tensor] = []
         for idx, item in enumerate(mm_items):
-            pixel_values = item.feature.unsqueeze(0).type(target_dtype)
-            images_crop = (
-                item.images_crop.unsqueeze(0)
-                .type(target_dtype)
-                .to(device=pixel_values.device)
+            # Without the flag, an all-zero placeholder means no crops; look before
+            # the uint8 table maps its zeros to -1.
+            item_has_local_crops = (
+                has_local_crops[idx]
+                if has_local_crops is not None
+                else bool(item.images_crop.any())
+            )
+            pixel_values = self._pixels_as(item.feature.unsqueeze(0), target_dtype)
+            images_crop = self._pixels_as(
+                item.images_crop.unsqueeze(0).to(
+                    device=pixel_values.device, non_blocking=True
+                ),
+                target_dtype,
             )
             images_spatial_crop = item.images_spatial_crop.type(torch.long).to(
                 device=pixel_values.device
@@ -1803,16 +2054,12 @@ class DeepseekOCRForCausalLM(BaseOCRForCausalLM):
             assert images_crop.dim() == 6
             assert images_spatial_crop.dim() == 3
 
-            item_has_local_crops = (
-                [has_local_crops[idx]] if has_local_crops is not None else None
-            )
-
             vision_feature_lists.extend(
                 self._pixel_values_to_embedding(
                     pixel_values=pixel_values,
                     images_crop=images_crop,
                     images_spatial_crop=images_spatial_crop,
-                    has_local_crops=item_has_local_crops,
+                    has_local_crops=[item_has_local_crops],
                 )
             )
 

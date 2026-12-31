@@ -108,10 +108,10 @@ class FakeKVSender(BaseKVSender):
     def get_transfer_metric(self) -> KVTransferMetric:
         return KVTransferMetric()
 
-    def signal_decode_readiness(self) -> None:
+    def signal_decode_readiness(self) -> bool:
         # Warmup and health checks use a fake sender even with a real PD manager.
         # They have no decode peer to admit or notify.
-        pass
+        return False
 
     def init(
         self,
