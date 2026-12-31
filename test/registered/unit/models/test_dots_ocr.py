@@ -87,5 +87,39 @@ class TestDotsOCRLanguageHead(CustomTestCase):
         self.assertIs(model.lm_head.weight, embed)
 
 
+class TestDotsOCRVisionRope(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        # CPU CI does not enable the CPU engine; keep RoPE on the native path.
+        self.enterContext(
+            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True)
+        )
+        publish(ServerArgs(model_path="dummy", device="cpu"), role="test")
+
+    def test_cos_sin_stay_two_dimensional(self):
+        """cos/sin must stay [num_tokens, head_size]. A 4D cos/sin makes the
+        native rope broadcast q to 5D, which the vision attention backend
+        cannot unpack."""
+        model = _build_model(tie_word_embeddings=False)
+        config = model.visual.config
+        head_size = config.embed_dim // config.num_attention_heads
+        rotary_pos_emb = model.visual.rot_pos_emb(torch.tensor([[1, 2, 2]]))
+
+        cos, sin = model.visual.calc_cos_sin(rotary_pos_emb)
+
+        self.assertEqual(cos.dim(), 2)
+        self.assertEqual(sin.dim(), 2)
+        self.assertEqual(cos.shape, (rotary_pos_emb.shape[0], head_size))
+        self.assertEqual(sin.shape, (rotary_pos_emb.shape[0], head_size))
+        self.assertEqual(cos.dtype, torch.float32)
+        self.assertEqual(sin.dtype, torch.float32)
+        # Neox layout: both halves carry the same table, as rotate_half expects.
+        torch.testing.assert_close(cos[:, : head_size // 2], rotary_pos_emb.cos())
+        torch.testing.assert_close(cos[:, head_size // 2 :], rotary_pos_emb.cos())
+        torch.testing.assert_close(sin[:, : head_size // 2], rotary_pos_emb.sin())
+        torch.testing.assert_close(sin[:, head_size // 2 :], rotary_pos_emb.sin())
+
+
 if __name__ == "__main__":
     unittest.main()
