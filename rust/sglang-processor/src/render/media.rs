@@ -34,11 +34,12 @@ impl MediaRef {
             }),
             Value::Object(map) => {
                 let source = map.get("url")?.as_str()?.to_owned();
-                let options = map
+                let mut options = map
                     .iter()
                     .filter(|(key, _)| key.as_str() != "url")
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect();
+                normalize_detail(&mut options);
                 Some(Self {
                     kind: MediaKind::Image,
                     source,
@@ -46,6 +47,29 @@ impl MediaRef {
                 })
             }
             _ => None,
+        }
+    }
+}
+
+/// Python's `_default_detail_is_auto`: neither Dynamo nor deepseek-recipe
+/// accepts the SGLang alias in its typed image request.
+fn normalize_detail(image: &mut Map<String, Value>) {
+    if let Some(detail) = image.get_mut("detail")
+        && detail == "default"
+    {
+        *detail = "auto".into();
+    }
+}
+
+pub(super) fn normalize_image_details(message: &mut Value) {
+    let Some(Value::Array(parts)) = message.get_mut("content") else {
+        return;
+    };
+    for part in parts {
+        if part["type"] == "image_url"
+            && let Some(Value::Object(image)) = part.get_mut("image_url")
+        {
+            normalize_detail(image);
         }
     }
 }
@@ -119,8 +143,7 @@ fn image_url(part: &Value) -> Option<&str> {
     }
 }
 
-/// The media fields in Python's ChatCompletionMessageContentPart. These
-/// checks apply even when supplied token IDs bypass media preprocessing.
+/// These checks apply even when supplied token IDs bypass media preprocessing.
 pub(super) fn valid_content_part(part: &Value, is_assistant: bool) -> bool {
     use crate::chat_protocol::{optional, pydantic_int, text_or_assistant_thinking_part};
 
@@ -138,7 +161,10 @@ pub(super) fn valid_content_part(part: &Value, is_assistant: bool) -> bool {
             || image.as_object().is_some_and(|fields| {
                 image["url"].is_string()
                     && optional(fields, "detail", |detail| {
-                        matches!(detail.as_str(), Some("auto" | "default" | "low" | "high"))
+                        matches!(
+                            detail.as_str(),
+                            Some("auto" | "default" | "low" | "high" | "original")
+                        )
                     })
                     && PATCH_INT_FIELDS
                         .iter()

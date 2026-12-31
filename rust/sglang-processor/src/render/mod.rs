@@ -224,11 +224,14 @@ pub struct ValidatedChat(Value);
 
 impl ValidatedChat {
     pub fn with_tools(
-        body: Value,
+        mut body: Value,
         defaults: &HashMap<String, Value>,
         options: ChatPrepareOptions,
     ) -> Result<(Self, Vec<Value>), TemplateError> {
         let tools = ChatFormatter::validate_chat_input(&body, defaults, options)?;
+        if let Some(Value::Array(messages)) = body.get_mut("messages") {
+            messages.iter_mut().for_each(media::normalize_image_details);
+        }
         Ok((Self(body), tools))
     }
 

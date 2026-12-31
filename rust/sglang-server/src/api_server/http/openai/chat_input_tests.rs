@@ -451,20 +451,28 @@ async fn parallel_choices_encode_once_check_budget_and_preserve_mm() {
     );
     let (vl_app, vl_intake, _) =
         app_with(vl_fmt, tok.clone(), &Value::Null, false, None, true, true);
-    let resp = post_json(
-        vl_app,
-        "/v1/chat/completions",
-        json!({"model": "model", "n": 2, "messages": [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-            {"type": "text", "text": "red"},
-        ]}]}),
-    )
-    .await;
-    assert_eq!(resp.status(), 200);
-    for _ in 0..2 {
-        let obs = vl_intake.try_recv().unwrap();
-        assert!(!obs.pretokenized && obs.has_mm);
+    let mut image_request = json!({"model": "model", "n": 2, "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        {"type": "text", "text": "red"},
+    ]}]});
+    for detail in [None, Some("original"), Some("default")] {
+        if let Some(detail) = detail {
+            image_request["messages"][0]["content"][0]["image_url"]["detail"] = detail.into();
+        }
+        let resp = post_json(
+            vl_app.clone(),
+            "/v1/chat/completions",
+            image_request.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), 200, "{detail:?}: {}", body_json(resp).await);
+        for _ in 0..2 {
+            let obs = vl_intake.try_recv().unwrap();
+            assert!(!obs.pretokenized && obs.has_mm);
+        }
     }
+    image_request["messages"][0]["content"][0]["image_url"]["detail"] = "ultra".into();
+    assert_chat_400(vl_app, image_request, "invalid chat message", &vl_intake).await;
 
     let tiny_fmt = select_chat_formatter(&ChatFormatterOptions {
         tokenizer_path: TINY.into(),

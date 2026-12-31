@@ -335,6 +335,7 @@ pub(crate) fn continued_message(request: &Value) -> Result<Option<Value>, String
 /// A message as `_process_messages` renders it: Pydantic lowercases the role,
 /// and a null content is "".
 fn normalize_message(message: &mut Value) {
+    crate::render::media::normalize_image_details(message);
     if let Some(role) = message["role"].as_str() {
         message["role"] = role.to_lowercase().into();
     }

@@ -886,6 +886,25 @@ mod tests {
             .encode_for_routing(&tokenizer, &image_chat)
             .expect("image chat renders for routing");
         assert!(!ids.is_empty());
+        for detail in ["original", "default"] {
+            let converted = crate::protocol::responses::to_chat(
+                serde_json::json!({"model": "m", "input": [{"role": "user", "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "input_image", "image_url": "https://example.com/a.png", "detail": detail}
+                ]}]}),
+                false,
+            ).unwrap();
+            assert_eq!(
+                formatter
+                    .encode_for_routing(&tokenizer, &converted.chat)
+                    .unwrap(),
+                ids
+            );
+            assert_eq!(
+                converted.chat["messages"][0]["content"][1]["image_url"]["detail"],
+                detail
+            );
+        }
         // Deterministic, so every turn and every router hashes it the same way.
         assert_eq!(
             formatter

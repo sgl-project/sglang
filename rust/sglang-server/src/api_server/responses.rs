@@ -418,6 +418,10 @@ fn chat_content_part(part: &Value) -> Value {
                     .cloned()
                     .unwrap_or_else(|| json!("auto"));
             }
+            // gRPC deserializes the converted messages before Chat validation.
+            if image_url["detail"] == "default" {
+                image_url["detail"] = "auto".into();
+            }
             for key in [
                 "min_dynamic_patch",
                 "max_dynamic_patch",
@@ -2048,6 +2052,9 @@ mod tests {
             messages[1]["content"][1]["image_url"],
             json!({"url": "http://x/i.png", "detail": "auto"})
         );
+        let image =
+            json!({"type": "input_image", "image_url": "http://x/i.png", "detail": "default"});
+        assert_eq!(chat_content_part(&image)["image_url"]["detail"], "auto");
         assert_eq!(messages[2]["role"], "assistant");
         assert_eq!(messages[2]["reasoning_content"], "think");
         assert_eq!(messages[2]["content"][0]["text"], "calling");
