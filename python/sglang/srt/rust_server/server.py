@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import meteorjson
 import msgspec
+import numpy as np
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -44,6 +45,7 @@ from sglang.srt.observability.request_dump import (
     crash_dump_hostname,
     dumping,
     write_crash_dump,
+    write_rust_request_dump,
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.runtime_context import (
@@ -83,6 +85,7 @@ from sglang.srt.utils.flatten import (
     NestedRowColumns,
     OptionalArrayColumn,
     RaggedPairColumns,
+    is_prompt_column_name,
 )
 from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
@@ -106,6 +109,69 @@ _EXTRAS_HEADER_COLS = 12
 DRAIN_DRAINING = 1
 DRAIN_FORCE_REQUESTED = 2
 DRAIN_CLOSED = 4
+
+
+# Preserve the precision of selector-produced values; narrower NumPy types
+# use the next lossless wire type. All scheduler buffers are little-endian.
+_PROMPT_COLUMN_TYPES = {
+    "b": {1: ("bool", "?")},
+    "f": {2: ("f32", "<f4"), 4: ("f32", "<f4"), 8: ("f64", "<f8")},
+    "i": {1: ("i32", "<i4"), 2: ("i32", "<i4"), 4: ("i32", "<i4"), 8: ("i64", "<i8")},
+    "u": {1: ("i32", "<i4"), 2: ("i32", "<i4"), 4: ("i64", "<i8"), 8: ("u64", "<u8")},
+}
+
+
+def _pack_input_logprob_columns(columns, batch_size: int, buffers: list) -> list:
+    """Header per request: (name, dtype, scored rows, width), zero width for a scalar."""
+    if columns is None:
+        return []
+    if len(columns) != batch_size:
+        raise ValueError("input_logprob_columns must have one entry per request")
+    layouts = []
+    for request in columns:
+        fields = []
+        rows = None
+        if request and len(request) > 32:
+            raise ValueError("at most 32 prompt columns per request")
+        for name, values in (request or {}).items():
+            if not isinstance(name, str) or not 1 <= len(name.encode("utf-8")) <= 128:
+                raise ValueError("prompt column names must be 1 to 128 UTF-8 bytes")
+            if not is_prompt_column_name(name):
+                continue
+            array = np.asarray(values)
+            wire_type = _PROMPT_COLUMN_TYPES.get(array.dtype.kind, {}).get(
+                array.dtype.itemsize
+            )
+            if wire_type is None:
+                raise ValueError(f"unsupported prompt column dtype {array.dtype}")
+            if array.ndim not in (1, 2) or (
+                array.ndim == 2 and not 1 <= array.shape[1] <= 1024
+            ):
+                raise ValueError(
+                    "a prompt column must have shape [rows] or [rows, width] (width 1 to 1024)"
+                )
+            if rows is not None and len(array) != rows:
+                raise ValueError(
+                    "prompt columns for a request must score the same positions"
+                )
+            rows = len(array)
+            tag, dtype = wire_type
+            fields.append((name, tag, rows, 0 if array.ndim == 1 else array.shape[1]))
+            buffers.append(array.astype(dtype, copy=False).tobytes())
+        layouts.append(fields)
+    return layouts if any(layouts) else []
+
+
+class AdmissionAbortError(Exception):
+    """Raised by a subclass's ``_admit_ext`` to end the request on an abort
+    frame carrying ``finished_reason`` (a ``FINISH_ABORT`` dict), as the
+    scheduler ends one, instead of on a plain error."""
+
+    finished_reason: dict
+
+    def __init__(self, finished_reason: dict):
+        super().__init__(finished_reason.get("message"))
+        self.finished_reason = finished_reason
 
 
 class EncoderHandoffPart(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -310,6 +376,11 @@ class RustServer:
         return SamplingParams().max_new_tokens
 
     @classmethod
+    def _vlm_warmup_image_base64(cls, scheduler: Scheduler) -> Optional[str]:
+        """Override to skip VLM image startup warmup when the server warms on text."""
+        return vlm_warmup_image_base64(scheduler)
+
+    @classmethod
     def _vlm_warmup_prompt(cls, scheduler: Scheduler) -> Optional[str]:
         """The VLM startup warmup's prompt, for a chat template the Rust
         server cannot render itself; ``None`` lets it render the warmup
@@ -474,6 +545,12 @@ class RustServer:
                 "endpoint": address.to_url(),
                 "peer_token": secrets.token_urlsafe(32),
             }
+            ssl_port = get_serving().ssl_port
+            if ssl_port is not None:
+                # The listener's --ssl-port twin, at the same offset.
+                config["tls_endpoint"] = NetworkAddress(
+                    host, ssl_port + cls._port_offset()
+                ).to_url("https")
             if bind_host == "0.0.0.0" and address.is_ipv6:
                 config["address_error"] = (
                     f"DP rank {config['dp_rank']} listens on IPv4 at {bind_host} "
@@ -520,6 +597,9 @@ class RustServer:
 
         # Force turn off HF tokenizers rayon's unpinned global thread pool.
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        if get_serving().tokenizer_backend == "fastokens":
+            # The frontend already parallelizes across tokenizer workers.
+            os.environ.setdefault("FASTOKENS_BPE_THREADS", "1")
         warmup_names = rust_server_warmup_names(get_serving().warmups)
         check_rust_server_warmups(warmup_names)
 
@@ -565,7 +645,7 @@ class RustServer:
             else None
         )
 
-        warmup_image = vlm_warmup_image_base64(scheduler)
+        warmup_image = cls._vlm_warmup_image_base64(scheduler)
         extension = cls._load_extension()
         server = extension.Server(
             _build_server_args(
@@ -639,6 +719,7 @@ class RustServer:
         )
 
         instance._watch_fatal_failure()
+        instance._write_request_dumps()
         # The base server handle: a package's extension handle may wrap it, and
         # only the base server owns the custom-warmup readiness gate.
         instance.warmup_thread = start_rust_server_warmups(
@@ -690,6 +771,38 @@ class RustServer:
         thread = threading.Thread(
             target=watch, name="rust-server-failure-watch", daemon=True
         )
+        thread.start()
+        return thread
+
+    def _write_request_dumps(self) -> threading.Thread:
+        """Write the request dumps ``/configure_logging`` turns on
+        (``dump_requests_folder``), each as it falls due, until the server shuts
+        down. The thread stays out of the scheduler loop's way: it waits and
+        writes without the GIL, on the server's cores."""
+
+        def write() -> None:
+            if self.server_cores is not None:
+                try:
+                    os.sched_setaffinity(0, self.server_cores)
+                except OSError as e:
+                    logger.warning(
+                        "rust server: cannot confine the request dump thread to "
+                        "server cores: %s",
+                        e,
+                    )
+            while (dump := self.server.wait_request_dump()) is not None:
+                num_requests = dump.num_requests
+                try:
+                    filename = write_rust_request_dump(
+                        dump, self.server_args, self._resolved_config()
+                    )
+                    logger.info(f"Dumped {num_requests} requests to {filename}")
+                except Exception:
+                    logger.exception(
+                        f"rust server: failed to dump {num_requests} requests"
+                    )
+
+        thread = threading.Thread(target=write, name="request-dump", daemon=True)
         thread.start()
         return thread
 
@@ -873,19 +986,12 @@ class RustServer:
         unfinished = [rebuilt.record(r, finished=False) for r in snapshot["unfinished"]]
         if not finished and not unfinished:
             return
-        try:
-            resolved_config = get_context().resolved_server_args_dict(
-                self.server_args.resolved_dict()
-            )
-        except Exception as e:
-            logger.error(f"Failed to snapshot the resolved config for the dump: {e!r}")
-            resolved_config = None
         filename = write_crash_dump(
             folder,
             crash_dump_hostname(),
             finished + unfinished,
             server_args=self.server_args,
-            resolved_config=resolved_config,
+            resolved_config=self._resolved_config(),
             watermark_config=self.server_args.watermark_config,
             # Every process that hosts a listener dumps its own requests.
             filename_suffix=f"_{os.getpid()}",
@@ -894,6 +1000,17 @@ class RustServer:
             f"Dumped {len(finished)} finished and {len(unfinished)} unfinished "
             f"requests before crash to {filename}"
         )
+
+    def _resolved_config(self) -> Optional[Dict[str, Any]]:
+        """The config in effect for a dump, or None when it cannot be
+        serialized: a dump is worth having even without it."""
+        try:
+            return get_context().resolved_server_args_dict(
+                self.server_args.resolved_dict()
+            )
+        except Exception as e:
+            logger.error(f"Failed to snapshot the resolved config for the dump: {e!r}")
+            return None
 
     def mm_transport_stats(self) -> Dict[str, int]:
         """Snapshot of the zero-copy accounting at the multimodal hand-off
@@ -1000,7 +1117,14 @@ class RustServer:
                 type(e).__name__,
                 e,
             )
-            if "epd.handoff" in buffers and isinstance(
+            if isinstance(e, AdmissionAbortError):
+                self._push_abort_frame(
+                    AbortReq(rid=obj.rid, finished_reason=e.finished_reason),
+                    prompt_tokens=len(obj.input_ids),
+                    cached_tokens=0,
+                    reasoning_tokens=0,
+                )
+            elif "epd.handoff" in buffers and isinstance(
                 e, (ValueError, msgspec.DecodeError)
             ):
                 # The descriptor is client input, so its faults are the caller's.
@@ -1043,28 +1167,37 @@ class RustServer:
             obj.token_ids_logprob = token_ids_logprob.tolist()
         if self._multimodal_enabled and "mm.meta" in buffers:
             # Wrapping the worker's buffers into tensors is the only Python
-            # step of the Rust pipeline (the Python fallback unpickles); a
+            # step of the Rust pipeline (the fallback decodes MessagePack); a
             # text-only request on a multimodal model carries no `mm.*` buffers.
-            obj.mm_inputs = self._wrap_mm_result(buffers)
-            if self._mm_cache_namespace is None:
-                raise RuntimeError("Rust multimodal cache namespace is not initialized")
-            for item in obj.mm_inputs.mm_items:
-                if item.identity is None or len(item.identity) != 32:
-                    raise ValueError(
-                        "Rust multimodal workers must return a full 32-byte identity"
-                    )
-                # Bind all wrappers, including external packages. Only the
-                # 32-byte worker digest is hashed on the scheduler thread.
-                # A Python processor (the fallback) has bound its own items.
-                if item.processor_fingerprint is None:
-                    item.bind_processor_fingerprint(self._mm_cache_namespace)
-            if obj.mm_inputs.padded_input_ids is not None:
-                obj.mm_inputs.padded_input_ids = obj.mm_inputs.build_padded_input_ids(
-                    obj.mm_inputs.input_ids, obj.mm_inputs.mm_items
-                )
+            obj.mm_inputs = self._processed_mm_inputs(buffers)
         handoff = buffers.get("epd.handoff")
         if handoff is not None:
             self._attach_encoder_handoff(obj, handoff)
+
+    def _processed_mm_inputs(self, buffers: dict):
+        """One request's ``mm.*`` buffers as the scheduler's ``mm_inputs``:
+        wrapped (``_wrap_mm_result``), each item's identity bound to the
+        serving processor, and the padded ids rebuilt from the bound items. A
+        package's own request type that carries an in-process multimodal
+        processing's buffers takes them here, as a generate request does."""
+        mm_inputs = self._wrap_mm_result(buffers)
+        if self._mm_cache_namespace is None:
+            raise RuntimeError("Rust multimodal cache namespace is not initialized")
+        for item in mm_inputs.mm_items:
+            if item.identity is None or len(item.identity) != 32:
+                raise ValueError(
+                    "Rust multimodal workers must return a full 32-byte identity"
+                )
+            # Bind all wrappers, including external packages. Only the
+            # 32-byte worker digest is hashed on the scheduler thread.
+            # A Python processor (the fallback) has bound its own items.
+            if item.processor_fingerprint is None:
+                item.bind_processor_fingerprint(self._mm_cache_namespace)
+        if mm_inputs.padded_input_ids is not None:
+            mm_inputs.padded_input_ids = mm_inputs.build_padded_input_ids(
+                mm_inputs.input_ids, mm_inputs.mm_items
+            )
+        return mm_inputs
 
     def _attach_encoder_handoff(self, obj, handoff) -> None:
         """Point the scheduler's receiver at the encoder a router already asked
@@ -1182,6 +1315,11 @@ class RustServer:
     def push_health_ack(self) -> None:
         """Acknowledge the health probes skipped while the scheduler was busy."""
         self.server.push_health_ack()
+
+    def push_prefill_started(self, rids: List[str]) -> None:
+        """Notify active gRPC streams that prefill first scheduled `rids`."""
+        if rids:
+            self.server.push_prefill_started(rids)
 
     def push_generation(
         self,
@@ -1401,6 +1539,9 @@ class RustServer:
             stats,
             weights_lens,
             payload.spec_verify_ct or [],
+            _pack_input_logprob_columns(
+                payload.input_logprob_columns, len(rids), data_cols
+            ),
         ]
         while trailing and not trailing[-1]:
             trailing.pop()

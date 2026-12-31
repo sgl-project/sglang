@@ -1,6 +1,8 @@
 //! Cache actions returned to the cache for execution.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::{Deref, DerefMut};
 
 use tch::Tensor;
 
@@ -21,16 +23,45 @@ pub trait CacheAction: Debug + Send {
         py: pyo3::Python<'_>,
     ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>>;
 
-    /// Rust tests inspect emitted payloads without a production downcast API.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "inspection"))]
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
 pub type CacheActions = Vec<Box<dyn CacheAction>>;
 
+#[cfg(feature = "python-extension")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cache_action_python {
+    ($($item:item)*) => { $($item)* };
+}
+
+#[cfg(not(feature = "python-extension"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cache_action_python {
+    ($($item:item)*) => {};
+}
+
+#[cfg(any(test, feature = "inspection"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cache_action_inspect {
+    ($($item:item)*) => { $($item)* };
+}
+
+#[cfg(not(any(test, feature = "inspection")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cache_action_inspect {
+    ($($item:item)*) => {};
+}
+
+/// Implement a tagged cache action with the type's own Python encoder.
+#[macro_export]
 macro_rules! impl_cache_action {
     ($action:ty, $tag:literal $(, insert_barrier = $barrier:expr)? $(,)?) => {
-        impl $crate::cache_action::CacheAction for $action {
+        impl $crate::CacheAction for $action {
             fn tag(&self) -> &'static str {
                 $tag
             }
@@ -39,27 +70,66 @@ macro_rules! impl_cache_action {
                 $barrier
             })?
 
-            #[cfg(feature = "python-extension")]
-            fn into_py_tagged(
-                self: Box<Self>,
-                py: pyo3::Python<'_>,
-            ) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
-                <$action>::into_py_tagged(*self, py)
+            $crate::__cache_action_python! {
+                fn into_py_tagged(
+                    self: ::std::boxed::Box<Self>,
+                    py: $crate::pyo3::Python<'_>,
+                ) -> $crate::pyo3::PyResult<$crate::pyo3::Py<$crate::pyo3::PyAny>> {
+                    <$action>::into_py_tagged(*self, py)
+                }
             }
 
-            #[cfg(test)]
-            fn as_any(&self) -> &dyn std::any::Any {
-                self
+            $crate::__cache_action_inspect! {
+                fn as_any(&self) -> &dyn ::core::any::Any {
+                    self
+                }
             }
         }
     };
 }
 pub(crate) use impl_cache_action;
 
+/// A device value a tree step frees. Under logical-page KV sharding
+/// `rotation_phase` is the chain's rotation base plus the value's first
+/// position-page: page k of the value is owned by class
+/// `(rotation_phase + k) % shard_size`, so the cache frees it without reading
+/// the slots back. None without sharding.
+#[derive(Debug)]
+pub struct DeviceFree {
+    pub value: Tensor,
+    pub rotation_phase: Option<i64>,
+}
+
+impl From<Tensor> for DeviceFree {
+    fn from(value: Tensor) -> Self {
+        Self {
+            value,
+            rotation_phase: None,
+        }
+    }
+}
+
+impl Deref for DeviceFree {
+    type Target = Tensor;
+
+    fn deref(&self) -> &Tensor {
+        &self.value
+    }
+}
+
+impl DerefMut for DeviceFree {
+    fn deref_mut(&mut self) -> &mut Tensor {
+        &mut self.value
+    }
+}
+
+/// Device values a tree step frees, per component.
+pub type DeviceFrees = HashMap<ComponentType, Vec<DeviceFree>>;
+
 /// Duplicate device KV slices the cache frees after the insert.
 #[derive(Debug)]
 pub struct FreeDeviceKV {
-    pub indices: Vec<Tensor>,
+    pub indices: Vec<DeviceFree>,
 }
 
 /// Free the full side only, for a tombstoned node whose SWA peers are gone;

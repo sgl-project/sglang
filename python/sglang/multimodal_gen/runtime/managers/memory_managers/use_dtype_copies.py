@@ -35,37 +35,47 @@ def enter_use_dtype(
     """
     leave_use_dtype(module)
     originals = []
-    with torch.no_grad():
-        for prefix, owner in module.named_modules():
-            for kind, tensors in (
-                ("param", owner._parameters),
-                ("buffer", owner._buffers),
-            ):
-                for name, tensor in list(tensors.items()):
-                    if (
-                        tensor is None
-                        or (f"{prefix}.{name}" if prefix else name) in skip
-                    ):
-                        continue
-                    target_dtype = dtype if tensor.is_floating_point() else tensor.dtype
-                    target_device = tensor.device if device is None else device
-                    # a tied parameter already points at its copy the second time
-                    if tensor.dtype == target_dtype and tensor.device == target_device:
-                        continue
-                    copy = tensor.detach().to(
-                        target_device, dtype=target_dtype, non_blocking=True
-                    )
-                    original = tensor.data if kind == "param" else tensor
-                    if (
-                        originals_device is not None
-                        and original.device != originals_device
-                    ):
-                        original = _move_original(original, originals_device)
-                    originals.append((owner, kind, name, original))
-                    if kind == "param":
-                        tensor.data = copy
-                    else:
-                        owner._buffers[name] = copy
+    try:
+        with torch.no_grad():
+            for prefix, owner in module.named_modules():
+                for kind, tensors in (
+                    ("param", owner._parameters),
+                    ("buffer", owner._buffers),
+                ):
+                    for name, tensor in list(tensors.items()):
+                        if (
+                            tensor is None
+                            or (f"{prefix}.{name}" if prefix else name) in skip
+                        ):
+                            continue
+                        target_dtype = (
+                            dtype if tensor.is_floating_point() else tensor.dtype
+                        )
+                        target_device = tensor.device if device is None else device
+                        # a tied parameter already points at its copy the second time
+                        if (
+                            tensor.dtype == target_dtype
+                            and tensor.device == target_device
+                        ):
+                            continue
+                        copy = tensor.detach().to(
+                            target_device, dtype=target_dtype, non_blocking=True
+                        )
+                        original = tensor.data if kind == "param" else tensor
+                        if (
+                            originals_device is not None
+                            and original.device != originals_device
+                        ):
+                            original = _move_original(original, originals_device)
+                        originals.append((owner, kind, name, original))
+                        if kind == "param":
+                            tensor.data = copy
+                        else:
+                            owner._buffers[name] = copy
+    except BaseException:
+        # tensors already on copies are listed only here, out of leave_use_dtype's reach
+        _point_at(originals)
+        raise
     if originals:
         module.__dict__[_COPIES_ATTR] = (dtype, originals)
 
@@ -86,10 +96,14 @@ def leave_use_dtype(module: nn.Module) -> bool:
     copies = module.__dict__.pop(_COPIES_ATTR, None)
     if copies is None:
         return False
+    _point_at(copies[1])
+    return True
+
+
+def _point_at(originals: list[tuple[nn.Module, str, str, torch.Tensor]]) -> None:
     with torch.no_grad():
-        for owner, kind, name, original in copies[1]:
+        for owner, kind, name, original in originals:
             if kind == "param":
                 owner._parameters[name].data = original
             else:
                 owner._buffers[name] = original
-    return True

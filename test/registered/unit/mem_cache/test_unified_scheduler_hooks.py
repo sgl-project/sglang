@@ -24,6 +24,7 @@ from test_unified_page_writability import _Bands, _chain  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.utils import EmbeddingBatchResult
 from sglang.srt.mem_cache.kv.storage import KVStorage
+from sglang.srt.mem_cache.prefill_match import PendingStateInit
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -147,7 +148,7 @@ class TestEmbeddingForwardRecords(_Bands):
             req_pool_indices=torch.zeros(1, dtype=torch.int64),
             out_cache_loc=self.written,
             mamba_track_indices=None,
-            mamba_cow_dst_indices=None,
+            pending_state_init=PendingStateInit(),
             reqs=[],
         )
 

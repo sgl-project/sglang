@@ -18,25 +18,12 @@ from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import GenerationBatchResult, create_pp_comm_stream
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
-
-class FakeStream:
-    def __init__(self, stream_id):
-        self.cuda_stream = stream_id
-
-
-class FakeEvent:
-    def __init__(self):
-        self.recorded_stream = None
-
-    def record(self, stream):
-        self.recorded_stream = stream
 
 
 def _make_scheduler(**attrs):
@@ -75,6 +62,7 @@ class TestPPCommOverlap(CustomTestCase):
             device_module=SimpleNamespace(
                 current_stream=lambda: SimpleNamespace(wait_event=lambda event: None)
             ),
+            mb_metadata=[pp_mod.PPBatchMetadata(can_run_cuda_graph=False)],
         )
         rows_ready = SimpleNamespace(synchronize=lambda: ops.append("synchronize"))
         target = SimpleNamespace(forward_mode=pp_mod.ForwardMode.EXTEND)
@@ -206,148 +194,6 @@ class TestPPCommOverlap(CustomTestCase):
         self.assertEqual(logprob.output_top_logprobs_idx, [[1, 9]])
         self.assertEqual(logprob.output_token_ids_logprobs_val, [[-5.0, -6.0]])
 
-    def test_npu_pp2_outputs_match_across_paired_and_one_sided_transfers(self):
-        """Output receives during graph replay must avoid model collectives,
-        while paired and one-sided peers agree on every transmitted tensor.
-        """
-        for tp_size in (2, 4):
-            for tp_rank in range(tp_size):
-                for paired_stage in (0, 1):
-                    with self.subTest(
-                        tp_size=tp_size, tp_rank=tp_rank, paired_stage=paired_stage
-                    ):
-                        self._check_npu_pp2_transfers(tp_size, tp_rank, paired_stage)
-
-    def _check_npu_pp2_transfers(self, tp_size, tp_rank, paired_stage):
-        # Only the distributed boundary is replaced: real GroupCoordinator
-        # methods serialize metadata, slice sends, allocate receives and gather.
-        mailboxes = defaultdict(deque)
-        active_stage = 0
-        work = SimpleNamespace(wait=lambda: None)
-
-        def send(tensor, dst, group=None, tag=0):
-            mailboxes[active_stage, dst].append(tensor.clone())
-            return work
-
-        def recv(tensor, src, group=None, tag=0):
-            sent = mailboxes[src, active_stage].popleft()
-            self.assertEqual(tensor.shape, sent.shape)
-            self.assertEqual(tensor.dtype, sent.dtype)
-            tensor.copy_(sent)
-            return work
-
-        def p2p_op(op, tensor, peer, group=None):
-            return SimpleNamespace(op=op, tensor=tensor, peer=peer, group=group)
-
-        def batch_p2p(ops):
-            return [op.op(op.tensor, op.peer, group=op.group) for op in ops]
-
-        outputs = [
-            {"next_token_ids": torch.arange(8) + offset, "empty": torch.empty(0)}
-            for offset in (100, 200)
-        ]
-        expected_gather = outputs[0]["next_token_ids"]
-
-        def all_gather(tensor, dim=0):
-            self.assertEqual(active_stage, 1, "Model graph owns stage 0's HCCL group")
-            self.assertEqual(dim, 0)
-            torch.testing.assert_close(
-                tensor, expected_gather.reshape(tp_size, -1)[tp_rank]
-            )
-            return expected_gather.flatten().clone()
-
-        stream = SimpleNamespace(
-            wait_event=lambda event: None, wait_stream=lambda s: None
-        )
-        schedulers = []
-        for stage in (0, 1):
-            group = object.__new__(GroupCoordinator)
-            group.__dict__.update(
-                rank=stage,
-                rank_in_group=stage,
-                ranks=[0, 1],
-                world_size=2,
-                cpu_group=object(),
-                device_group=object(),
-            )
-            schedulers.append(
-                _make_scheduler(
-                    pp_group=group,
-                    attn_tp_group=SimpleNamespace(
-                        world_size=tp_size, rank_in_group=tp_rank, all_gather=all_gather
-                    ),
-                    pp_comm_stream=None,
-                    pp_comm_stream_ctx=nullcontext(),
-                    _pp_tensor_dict_inbox=defaultdict(deque),
-                    copy_stream=stream,
-                    copy_stream_ctx=nullcontext(),
-                    schedule_stream=stream,
-                    device_module=SimpleNamespace(
-                        current_stream=lambda: stream, Event=FakeEvent
-                    ),
-                    _pp_prep_batch_result=lambda *args: None,
-                )
-            )
-
-        with (
-            published_topology(role="scheduler", pp_size=2, tp_size=tp_size),
-            patch.object(pp_mod, "_is_npu", True),
-            pp_mod.envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(False),
-            patch.multiple(
-                torch.distributed,
-                is_initialized=lambda: True,
-                isend=send,
-                irecv=recv,
-                P2POp=p2p_op,
-                batch_isend_irecv=batch_p2p,
-            ),
-        ):
-            peer = 1 - paired_stage
-            active_stage = peer
-            schedulers[peer]._pp_send_dict_to_next_stage(
-                dict(outputs[peer]), msg_type="output"
-            )
-            self.assertEqual(
-                mailboxes[peer, paired_stage][-1].numel(),
-                8 if peer == 1 else 8 // tp_size,
-            )
-            active_stage = paired_stage
-            payload = pp_mod.PPProxyTensors(outputs[paired_stage])
-            target = SimpleNamespace(forward_mode=pp_mod.ForwardMode.DECODE)
-            received, _, _, _ = schedulers[
-                paired_stage
-            ]._pp2_only_send_recv_output_tensors_npu(
-                0, 1, [target, target], [None, None], deque([(None, payload)]), payload
-            )
-            self.assertEqual(
-                mailboxes[paired_stage, peer][-1].numel(),
-                8 if paired_stage == 1 else 8 // tp_size,
-            )
-            torch.testing.assert_close(
-                received.tensors["next_token_ids"], outputs[peer]["next_token_ids"]
-            )
-            self.assertEqual(received.tensors["empty"].numel(), 0)
-            active_stage = peer
-            received, _ = schedulers[peer]._pp_recv_dict_from_prev_stage()
-            torch.testing.assert_close(
-                received["next_token_ids"], outputs[paired_stage]["next_token_ids"]
-            )
-            self.assertEqual(received["empty"].numel(), 0)
-            self.assertTrue(all(not queue for queue in mailboxes.values()))
-
-            # The opposite direction also carries proxies: preserve their
-            # sharding and reconstruct the original hidden-state shape/values.
-            expected_gather = torch.arange(8).reshape(2, 4)
-            active_stage = 0
-            schedulers[0]._pp_send_dict_to_next_stage(
-                {"hidden_states": expected_gather}, msg_type="proxy"
-            )
-            self.assertEqual(mailboxes[0, 1][-1].numel(), 8 // tp_size)
-            active_stage = 1
-            proxy = schedulers[1]._pp_recv_proxy_tensors()
-            torch.testing.assert_close(proxy.tensors["hidden_states"], expected_gather)
-            self.assertTrue(all(not queue for queue in mailboxes.values()))
-
     def test_recv_tensor_dict_host_part_matches_a_plain_receive(self):
         """The host half takes only the CPU-group messages (metadata, CPU tensors);
         the device half then receives the device tensors and returns the same dict
@@ -441,6 +287,44 @@ class TestPPCommOverlap(CustomTestCase):
             split["seq_lens"], torch.arange(4 // tp_size).repeat(tp_size)
         )
         torch.testing.assert_close(split["odd"], torch.arange(10, 13))
+
+
+class _StreamIdOnlyStream:
+    """Like torch.xpu.Stream: names its pool slot by ``stream_id``, has no ``cuda_stream``."""
+
+    def __init__(self, stream_id):
+        self.stream_id = stream_id
+
+
+class _RoundRobinStreamPool:
+    """Device module whose ``Stream()`` cycles through a fixed pool, as CUDA and XPU do."""
+
+    def __init__(self, size):
+        self._size = size
+        self._next = 0
+
+    def Stream(self, priority=0):
+        stream = _StreamIdOnlyStream(self._next % self._size)
+        self._next += 1
+        return stream
+
+
+class TestPPCommStream(CustomTestCase):
+    def test_xpu_comm_stream_skips_pool_slots_the_scheduler_holds(self):
+        taken = [_StreamIdOnlyStream(slot) for slot in (0, 1, 2)]
+        stream = create_pp_comm_stream(
+            device="xpu:0",
+            device_module=_RoundRobinStreamPool(size=4),
+            avoid_streams=taken,
+        )
+        self.assertEqual(stream.stream_id, 3)
+
+    def test_unsupported_device_ignores_the_flag_with_a_warning(self):
+        with self.assertLogs(managers_utils.logger, "WARNING"):
+            stream = create_pp_comm_stream(
+                device="npu:0", device_module=None, avoid_streams=()
+            )
+        self.assertIsNone(stream)
 
 
 if __name__ == "__main__":

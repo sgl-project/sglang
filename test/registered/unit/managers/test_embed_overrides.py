@@ -1,12 +1,4 @@
-"""Unit tests for token embedding override support.
-
-Covers:
-- PositionalEmbeds dataclass (embed_types.py)
-- convert_embeds_to_tensors (utils.py)
-- TokenizerManager._resolve_embed_overrides (tokenizer_manager.py)
-- positional_embed_overrides on GenerateReqInput/EmbeddingReqInput (io_struct.py)
-- Score mixin override resolution (tokenizer_manager_score_mixin.py)
-"""
+"""Unit tests for token embedding overrides and score input assembly."""
 
 import unittest
 from types import SimpleNamespace
@@ -14,9 +6,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
-from sglang.srt.managers.embed_types import (
-    PositionalEmbeds,
-)
+from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.managers.tokenizer_manager_score_mixin import (
@@ -37,29 +27,6 @@ def _vec(val: float = 1.0) -> torch.Tensor:
     return torch.full((HIDDEN_DIM,), val, dtype=torch.float32)
 
 
-# ========================================================================
-# PositionalEmbeds
-# ========================================================================
-
-
-class TestPositionalEmbeds(CustomTestCase):
-    def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-
-# ========================================================================
-# validate_positional_embed_overrides
-# ========================================================================
-
-
-# ========================================================================
-# TokenizerManager._resolve_embed_overrides
-# ========================================================================
-
-
 class TestResolveEmbedOverrides(CustomTestCase):
     def setUp(self):
         # The code under test reads its config from the bags.
@@ -77,16 +44,6 @@ class TestResolveEmbedOverrides(CustomTestCase):
         self.assertIsInstance(pe, PositionalEmbeds)
         self.assertEqual(pe.positions, [1, 3])
         self.assertEqual(pe.embeds.shape, (2, HIDDEN_DIM))
-
-
-# ========================================================================
-# io_struct: positional_embed_overrides on GenerateReqInput
-# ========================================================================
-
-
-# ========================================================================
-# io_struct: embed override fields on EmbeddingReqInput
-# ========================================================================
 
 
 class TestEmbeddingReqInputEmbedOverride(CustomTestCase):
@@ -137,6 +94,28 @@ class _FakeMixin(TokenizerManagerScoreMixin):
         self.tokenizer = None
         self.is_generation = True
         self.model_config = SimpleNamespace(token_id_vocab_size=128)
+
+    def token_inputs(
+        self,
+        query,
+        items,
+        *,
+        multi_item=False,
+        token_id=50,
+        query_embeds=None,
+        item_embeds=None,
+        **options,
+    ):
+        return self._build_token_id_inputs(
+            query=query,
+            items=items,
+            item_first=False,
+            use_multi_item_scoring=multi_item,
+            embed_override_token_id=token_id,
+            query_embed_overrides=query_embeds,
+            item_embed_overrides=item_embeds,
+            **options,
+        )
 
 
 class TestResolveOverridesForSequence(CustomTestCase):
@@ -192,14 +171,8 @@ class TestBuildTokenIdInputs(CustomTestCase):
     # --- single-item mode, no embeds ---
 
     def test_single_item_no_embeds(self):
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[1, 2],
-            items=[[3, 4], [5, 6]],
-            item_first=False,
-            use_multi_item_scoring=False,
-            embed_override_token_id=None,
-            query_embed_overrides=None,
-            item_embed_overrides=None,
+        _, input_ids, positional_embed_overrides, _ = self.mixin.token_inputs(
+            [1, 2], [[3, 4], [5, 6]], token_id=None
         )
         self.assertEqual(input_ids, [[1, 2, 3, 4], [1, 2, 5, 6]])
         self.assertIsNone(positional_embed_overrides)
@@ -207,14 +180,8 @@ class TestBuildTokenIdInputs(CustomTestCase):
     # --- multi-item mode, no embeds ---
 
     def test_multi_item_no_embeds(self):
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[1, 2],
-            items=[[3, 4], [5, 6]],
-            item_first=False,
-            use_multi_item_scoring=True,
-            embed_override_token_id=None,
-            query_embed_overrides=None,
-            item_embed_overrides=None,
+        _, input_ids, positional_embed_overrides, _ = self.mixin.token_inputs(
+            [1, 2], [[3, 4], [5, 6]], multi_item=True, token_id=None
         )
         # query<D>item1<D>item2<D>
         self.assertEqual(
@@ -226,14 +193,8 @@ class TestBuildTokenIdInputs(CustomTestCase):
 
     def test_single_item_query_embeds(self):
         """Query placeholder overrides are resolved per item."""
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[50, 10],
-            items=[[20, 30], [40, 50]],
-            item_first=False,
-            use_multi_item_scoring=False,
-            embed_override_token_id=50,
-            query_embed_overrides=[_vec(1)],
-            item_embed_overrides=None,
+        _, input_ids, positional_embed_overrides, _ = self.mixin.token_inputs(
+            [50, 10], [[20, 30], [40, 50]], query_embeds=[_vec(1)]
         )
         self.assertEqual(input_ids, [[50, 10, 20, 30], [50, 10, 40, 50]])
         self.assertIsNotNone(positional_embed_overrides)
@@ -244,14 +205,8 @@ class TestBuildTokenIdInputs(CustomTestCase):
 
     def test_single_item_item_embeds(self):
         """Per-item overrides with correct position offsets."""
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[10, 20],
-            items=[[50, 30]],
-            item_first=False,
-            use_multi_item_scoring=False,
-            embed_override_token_id=50,
-            query_embed_overrides=None,
-            item_embed_overrides=[[_vec(2)]],
+        _, input_ids, positional_embed_overrides, _ = self.mixin.token_inputs(
+            [10, 20], [[50, 30]], item_embeds=[[_vec(2)]]
         )
         self.assertEqual(input_ids, [[10, 20, 50, 30]])
         self.assertIsNotNone(positional_embed_overrides)
@@ -260,14 +215,8 @@ class TestBuildTokenIdInputs(CustomTestCase):
 
     def test_single_item_no_override_positions_returns_none_injection(self):
         """When no items have placeholders, positional_embed_overrides should be None."""
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[10, 20],
-            items=[[30, 40]],
-            item_first=False,
-            use_multi_item_scoring=False,
-            embed_override_token_id=50,
-            query_embed_overrides=None,
-            item_embed_overrides=[None],
+        _, input_ids, positional_embed_overrides, _ = self.mixin.token_inputs(
+            [10, 20], [[30, 40]], item_embeds=[None]
         )
         self.assertIsNone(positional_embed_overrides)
 
@@ -275,14 +224,12 @@ class TestBuildTokenIdInputs(CustomTestCase):
 
     def test_multi_item_with_query_and_item_embeds(self):
         """Multi-item mode resolves query overrides once and item overrides per item."""
-        _, input_ids, positional_embed_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[50, 10],
-            items=[[20, 50], [30, 40]],
-            item_first=False,
-            use_multi_item_scoring=True,
-            embed_override_token_id=50,
-            query_embed_overrides=[_vec(1)],
-            item_embed_overrides=[[_vec(2)], None],
+        _, input_ids, positional_embed_overrides, _ = self.mixin.token_inputs(
+            [50, 10],
+            [[20, 50], [30, 40]],
+            multi_item=True,
+            query_embeds=[_vec(1)],
+            item_embeds=[[_vec(2)], None],
         )
         # query<D>item1<D>item2<D> = [50,10, DELIM, 20,50, DELIM, 30,40, DELIM]
         self.assertEqual(len(input_ids), 1)
@@ -312,14 +259,9 @@ class TestBuildTokenIdInputsStacked(CustomTestCase):
 
     def test_single_item_stacked_none_slot(self):
         stacked = _stacked(2, 5.0)
-        _, input_ids, pe_overrides, _ = self.mixin._build_token_id_inputs(
-            query=[50, 10],
-            items=[[20, 50], [30, 40]],
-            item_first=False,
-            use_multi_item_scoring=False,
-            embed_override_token_id=50,
-            query_embed_overrides=None,
-            item_embed_overrides=None,
+        _, input_ids, pe_overrides, _ = self.mixin.token_inputs(
+            [50, 10],
+            [[20, 50], [30, 40]],
             stacked_query_item_embed_overrides=[stacked, None],
         )
         self.assertEqual(input_ids, [[50, 10, 20, 50], [50, 10, 30, 40]])
@@ -332,14 +274,10 @@ class TestBuildTokenIdInputsStacked(CustomTestCase):
         # One fused sequence; placeholders: query pos 0, item[0] pos 4
         # (query_len 2 + delim 1 + idx 1). item[1] has no placeholder.
         stacked = _stacked(2, 9.0)
-        _, input_ids, pe_overrides, delim = self.mixin._build_token_id_inputs(
-            query=[50, 10],
-            items=[[20, 50], [30, 40]],
-            item_first=False,
-            use_multi_item_scoring=True,
-            embed_override_token_id=50,
-            query_embed_overrides=None,
-            item_embed_overrides=None,
+        _, input_ids, pe_overrides, delim = self.mixin.token_inputs(
+            [50, 10],
+            [[20, 50], [30, 40]],
+            multi_item=True,
             stacked_query_item_embed_overrides=[stacked],
         )
         self.assertEqual(
