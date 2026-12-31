@@ -139,6 +139,8 @@ def test_base_sharded_load(tmp_path, rank, parallel, monkeypatch):
         patch.object(
             loader, "_load_cpu_read_plan", wraps=loader._load_cpu_read_plan
         ) as cpu_read,
+        # The simulated EP ranks do not belong to the suite's live process group.
+        patch.object(torch.distributed, "is_initialized", return_value=False),
         patch.object(torch.distributed, "get_world_size", return_value=2),
         patch.object(torch.distributed, "get_rank", return_value=rank),
     ):

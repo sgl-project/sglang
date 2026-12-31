@@ -69,6 +69,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     _deepgemm_block_fp8_supported,
     aiter_mxfp8_gfx1250_block_fp8_linear,
     apply_fp8_linear,
+    block_fp8_mxfp8_k_alignment,
     block_fp8_scale_to_e8m0_128,
     block_fp8_scale_to_mxfp8_e8m0,
     can_auto_enable_marlin_fp8,
@@ -1278,7 +1279,7 @@ class Fp8LinearMethod(LinearMethodBase):
             # The model reads .weight / .weight_scale_inv directly.
             return
         n, k = layer.weight.shape
-        if k % 32 != 0:
+        if k % block_fp8_mxfp8_k_alignment(self.mxfp8_dense_backend) != 0:
             return
         try:
             scale_u8 = block_fp8_scale_to_mxfp8_e8m0(
@@ -2923,6 +2924,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # Only aiter-shuffle when the MoE runner is aiter; the triton runner
             # consumes un-shuffled weights (shuffling the wrong runner corrupts output).
             self._convert_mxfp8_moe_to_block_fp8(layer)
+            layer._derived_weight_cache_error = (
+                "Online weight updates are not supported for MXFP8 experts "
+                "converted to block-FP8 at load. Restart to load new weights."
+            )
             self.use_mxfp8 = False
             self.convert_mxfp8_to_block = False
             self.weight_block_size = [128, 128]
@@ -2961,7 +2966,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.is_shuffled = True
                 layer.w2_weight.is_shuffled = True
                 layer._aiter_gate_up_interleaved = False
-            return
+            if not _is_cuda:
+                return
         elif self.use_mxfp8 and get_moe_a2a_backend().is_megamoe():
             from sglang.srt.layers.moe.mega_moe import build_mega_moe_experts_weights
 
@@ -4208,7 +4214,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         w2_weight = layer.w2_weight
 
         if self.block_quant:
-            block_shape = self.quant_config.weight_block_size
+            block_shape = self.weight_block_size
             w13_scale = layer.w13_weight_scale_inv
             w2_scale = layer.w2_weight_scale_inv
         else:
