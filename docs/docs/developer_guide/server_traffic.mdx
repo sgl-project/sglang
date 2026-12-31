@@ -452,7 +452,7 @@ python3 -m sglang.benchmark.server_traffic \
   --disable-ignore-eos
 ```
 
-9) Evaluating large-scale KVCache sharing with mooncake trace (sglang only):
+9) Replay a Mooncake trace for KV cache sharing (sglang only):
 
 ```bash Command
 python3 -m sglang.benchmark.server_traffic \
@@ -460,12 +460,13 @@ python3 -m sglang.benchmark.server_traffic \
   --host 127.0.0.1 --port 30000 \
   --model model-name \
   --dataset-name mooncake \
+  --num-prompts 100 \
   --mooncake-slowdown-factor 1.0 \
-  --mooncake-num-rounds 1000 \
-  --mooncake-workload conversation|mooncake|toolagent|synthetic \
-  --use-trace-timestamps \
-  --random-output-len 256
+  --mooncake-num-rounds 1 \
+  --mooncake-workload conversation
 ```
+
+Choose one workload: `conversation`, `mooncake`, `toolagent`, or `synthetic`. The replay uses the trace timestamps automatically. Output lengths come from the trace (or default to 256 if absent), not `--random-output-len`. Increase `--num-prompts` for more sessions and `--mooncake-num-rounds` for more rounds per session.
 
 10) Fake decode stress testing (PD disaggregation, decode-only):
 
