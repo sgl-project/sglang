@@ -29,6 +29,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.runtime_context import get_lora, get_parallel
 from sglang.srt.utils.device import get_device, is_hip
 
@@ -171,6 +172,7 @@ class StandardDispatcher(BaseDispatcher):
         if self.prebuild_pending:
             self.local_expert_mapping = self._build_local_expert_mapping()
 
+    @mark_stage(Stage.CONSTRUCT)
     def _build_local_expert_mapping(self) -> torch.Tensor:
         # Global expert id -> local slot, -1 for experts held elsewhere;
         # fused shared experts take the last ids, behind the routed slots.
