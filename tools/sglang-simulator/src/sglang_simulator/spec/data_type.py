@@ -94,11 +94,22 @@ _ALIAS_MAP.update(
 
 _TORCH_DTYPE_TO_DATA_TYPE.update(
     {
+        "fp4": DataType.FP4,
+        "fp4_e2m1": DataType.FP4,
+        "nvfp4": DataType.FP4,
         "fp8": DataType.FP8,
-        "int8": DataType.INT8,
+        "fp8_e4m3": DataType.FP8,
+        "fp8_e5m2": DataType.FP8,
         "float8": DataType.FP8,
+        "float8_e4m3fn": DataType.FP8,
+        "float8_e5m2": DataType.FP8,
+        "int8": DataType.INT8,
+        "fp16": DataType.FP16,
+        "half": DataType.FP16,
         "float16": DataType.FP16,
+        "fp32": DataType.FP32,
         "float32": DataType.FP32,
+        "bf16": DataType.BF16,
         "bfloat16": DataType.BF16,
     }
 )

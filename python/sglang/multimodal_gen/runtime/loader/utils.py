@@ -764,6 +764,42 @@ def checkpoint_component_sizes(
         return None
 
 
+def checkpoint_component_config(
+    model_path: str,
+    component_name: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+) -> dict | None:
+    """Read a locally cached component's config.json without network I/O."""
+    try:
+        model_path = os.path.expanduser(model_path)
+        if os.path.isdir(model_path):
+            config_path = os.path.join(
+                model_path, subfolder or "", component_name, "config.json"
+            )
+        elif os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
+            return None
+        else:
+            rel_path = posixpath.join(subfolder or "", component_name, "config.json")
+            root = snapshot_download(
+                repo_id=model_path,
+                revision=revision,
+                allow_patterns=[rel_path],
+                local_files_only=True,
+            )
+            config_path = os.path.join(
+                root, subfolder or "", component_name, "config.json"
+            )
+        if not os.path.isfile(config_path):
+            return None
+        with open(config_path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (LocalEntryNotFoundError, FileNotFoundError, OSError, ValueError):
+        return None
+
+
 def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     """Whether a component's weights should stay on their file mapping.
 

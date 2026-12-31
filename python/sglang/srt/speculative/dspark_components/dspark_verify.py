@@ -36,6 +36,7 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 )
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.vocab_parallel_embedding import lm_head_vp_group
 from sglang.srt.managers.overlap_utils import (
@@ -68,12 +69,13 @@ from sglang.srt.speculative.spec_utils import (
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_cuda, is_npu
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 from sglang.srt.utils.log_utils import print_info_once, print_warning_once
 
 logger = logging.getLogger(__name__)
 
+_is_cuda = is_cuda()
 _is_npu = is_npu()
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
@@ -111,6 +113,7 @@ def draft_folds_static_commit(
 class TargetVerifyResult(msgspec.Struct, frozen=True):
     logits_output: object
     can_run_cuda_graph: bool
+    expert_distribution_metrics: Optional[ExpertDistributionMetrics]
 
 
 def candidate_request_length_bound(
@@ -339,6 +342,7 @@ class TargetVerifyExecutor:
             draft_input=draft_input,
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
+            prefix_lens=prefix_lens,
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
@@ -429,7 +433,7 @@ class TargetVerifyExecutor:
         greedy_draft: bool = False,
         sharded_accept: bool = False,
         vp_shard: DsparkVpShard | None = None,
-    ) -> None:
+    ) -> Optional[ExpertDistributionMetrics]:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
         device = self.model_runner.device
@@ -475,11 +479,12 @@ class TargetVerifyExecutor:
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
+        metrics = target_out.expert_distribution_metrics
         if vp_shard is None or not vp_shard.spans_replicas:
-            return
+            return metrics
         vp_group = vp_shard.group
         vp_size = vp_group.world_size
-        logits_output = target_out.logits_output if target_out is not None else None
+        logits_output = target_out.logits_output
         shard_meta = logits_output.vocab_slice if logits_output is not None else None
         has_draft_vp = draft_bsg > 0 and draft_sampler is not None and not greedy_draft
         slots = self.verify_num_draft_tokens
@@ -520,6 +525,7 @@ class TargetVerifyExecutor:
                 slots=slots,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             )
+        return metrics
 
     def run_non_compact(
         self,
@@ -593,6 +599,7 @@ class TargetVerifyExecutor:
         return TargetVerifyResult(
             logits_output=target_out.logits_output,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
+            expert_distribution_metrics=target_out.expert_distribution_metrics,
         )
 
     def commit_hidden(
@@ -1040,17 +1047,18 @@ class DsparkVerifyEpilogue:
             self.inject_gate_buf,
         )
         if committed_engram and (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+            or (_is_npu and torch.npu.is_current_stream_capturing())
         ):
             self.folds_engram_commit = True
         if self._post_fold:
             self._scatter_future_relay(forward_batch.req_pool_indices, bs)
         if not self.folds_static_commit:
             return
-        gated_commit_lens = (
-            torch.minimum(accept_lens, self.verify_lens_buf[:bs].to(torch.int32))
-            * self.inject_gate_buf
-        )
+        # Write the minimum directly to int32 to avoid a separate cast on replay.
+        gated_commit_lens = torch.empty_like(accept_lens)
+        torch.minimum(accept_lens, self.verify_lens_buf[:bs], out=gated_commit_lens)
+        gated_commit_lens.mul_(self.inject_gate_buf)
         if self._draft_folds_static_commit:
             with draft_model_scope():
                 self.commit_ctx.draft_model.store_verify_commit(
@@ -1131,7 +1139,8 @@ class DsparkVerifyEpilogue:
             return
         if self.future_relay is None:
             assert not (
-                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+                (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+                or (_is_npu and torch.npu.is_current_stream_capturing())
             ), "the future relay is built at a warmup, before capture"
             self.future_relay = FutureRelayBuffers(
                 req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
@@ -1560,6 +1569,68 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
     return draft_probs
 
 
+def _seeded_target_predictions(
+    target_logits: torch.Tensor,
+    sampling_info,
+    prefix_lens: torch.Tensor,
+    width: int,
+) -> torch.Tensor:
+    """Draw from the ordinary target at each absolute decode position."""
+    from sglang.srt.layers.sampler import (
+        multinomial_with_seed,
+        sampling_from_probs_torch,
+        top_k_top_p_min_p_filter_sorted_probs_torch,
+        top_k_top_p_min_p_sampling_from_probs_torch,
+    )
+
+    vocab = target_logits.shape[-1]
+    target_logits = target_logits.view(-1, vocab)
+    # Bound scratch at 4M entries per group (32 MiB per fp64 buffer).
+    group = max(1, (4 * 1024 * 1024) // vocab)
+    slots = torch.arange(width, dtype=prefix_lens.dtype, device=prefix_lens.device)
+    positions = (prefix_lens[:, None] + slots).flatten()
+    seeds = sampling_info.sampling_seeds.repeat_interleave(width)
+    temperatures = sampling_info.temperatures.repeat_interleave(width, dim=0)
+    facts = sampling_info.facts
+    if facts.truncates:
+        top_ks = sampling_info.top_ks.repeat_interleave(width)
+        top_ps = sampling_info.top_ps.repeat_interleave(width)
+        min_ps = sampling_info.min_ps.repeat_interleave(width)
+
+    draws = []
+    for start in range(0, positions.numel(), group):
+        span = slice(start, start + group)
+        probs = torch.softmax(target_logits[span] / temperatures[span], dim=-1)
+        if not facts.truncates:
+            tokens = sampling_from_probs_torch(probs, seeds[span], positions[span])
+        elif facts.max_top_k is None:
+            tokens = top_k_top_p_min_p_sampling_from_probs_torch(
+                probs,
+                top_ks[span],
+                top_ps[span],
+                min_ps[span],
+                facts.need_min_p,
+                seeds[span],
+                positions[span],
+            )
+        else:
+            # Preserve full-vocabulary tie order and cumulative ranks. Only
+            # the seeded noise after masking can ignore the zero-weight tail.
+            weights, indices = probs.sort(dim=-1, descending=True)
+            top_k_top_p_min_p_filter_sorted_probs_torch(
+                weights, top_ks[span], top_ps[span], min_ps[span], facts.need_min_p
+            )
+            # A tiny first draw can leave the shared compiled sampler with
+            # a small reduction tile for later full-vocabulary draws.
+            support = weights[:, : max(facts.max_top_k, 4096)].to(torch.float64)
+            selected = multinomial_with_seed(
+                support.log_(), seeds[span], positions[span]
+            )
+            tokens = indices.gather(1, selected).view(-1).to(torch.int32)
+        draws.append(tokens)
+    return torch.cat(draws).view(-1, width)
+
+
 def accept_draft_tokens(
     *,
     candidates: torch.Tensor,
@@ -1569,6 +1640,7 @@ def accept_draft_tokens(
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
+    prefix_lens: Optional[torch.Tensor] = None,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
@@ -1594,7 +1666,20 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
         )
-    if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
+    if _is_cuda and sampling_info.facts.seeded:
+        # Seeding acceptance coins alone still ties output to the random draft.
+        # Keep the matching prefix and emit the first differing target draw.
+        assert prefix_lens is not None
+        sampled = AcceptGreedy.execute(
+            candidates=candidates,
+            target_logits=target_logits,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=_seeded_target_predictions(
+                target_logits, sampling_info, prefix_lens, verify_num_draft_tokens
+            ),
+        )
+    elif _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
