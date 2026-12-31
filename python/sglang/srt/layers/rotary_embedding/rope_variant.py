@@ -181,7 +181,7 @@ class Phi3LongRoPEScaledRotaryEmbedding(BaseFusedOp):
 
         k = self.original_max_position_embeddings
         long_prompt_offset = (
-            torch.any(positions > k).float() * torch.full_like(positions, k)
+            torch.any(positions >= k).float() * torch.full_like(positions, k)
         ).long()
         idx = (
             torch.add(positions, long_prompt_offset)
@@ -788,7 +788,9 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
         base: float,
         is_neox_style: bool,
         dtype: torch.dtype,
+        scaling_factor: float = 1.0,
     ) -> None:
+        self.scaling_factor = scaling_factor
         # Store angles before calling super().__init__
         # rotary_dim is already scaled by partial_rotary_factor in get_rope
         # For Gemma4: head_size=512, partial_rotary_factor=0.25 -> rotary_dim=128
@@ -822,11 +824,12 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
                     torch.zeros(self.nope_angles, dtype=torch.float),
                 ]
             )
-        return inv_freq
+        return inv_freq / self.scaling_factor
 
     def extra_repr(self) -> str:
         s = f"head_size={self.head_size}, rotary_dim={self.rotary_dim}"
         s += f", rope_angles={self.rope_angles}, nope_angles={self.nope_angles}"
         s += f", max_position_embeddings={self.max_position_embeddings}"
         s += f", base={self.base}, is_neox_style={self.is_neox_style}"
+        s += f", scaling_factor={self.scaling_factor}"
         return s
