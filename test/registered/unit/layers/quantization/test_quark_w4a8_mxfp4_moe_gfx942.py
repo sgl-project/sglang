@@ -3,9 +3,11 @@
 gfx942 has no FP4 MoE kernel, so QuarkW4A8MXFp4MoE hands its experts, with their
 biases, to the triton_kernels path of QuarkW4A4MXFp4MoE. The reference decodes the
 MXFP4 bytes itself and computes in float64.
+
+A gfx942 image without triton_kernels cannot load these checkpoints, so there the
+tests fail instead of skipping.
 """
 
-import importlib.util
 import unittest
 
 import torch
@@ -38,12 +40,22 @@ def _decode(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     return value * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=-1)
 
 
-@unittest.skipUnless(
-    _is_gfx942() and importlib.util.find_spec("triton_kernels"),
-    "needs gfx942 and triton_kernels",
-)
+@unittest.skipUnless(_is_gfx942(), "needs gfx942")
 class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
-    def _layer(self, intermediate: int):
+    def test_the_image_has_triton_kernels(self):
+        import triton_kernels  # noqa: F401
+
+    def test_loads_and_runs_a_gpt_oss_120b_layer_at_tp2(self):
+        scheme, layer, weights = self._layer(1440, experts=128)
+        x = torch.randn(33, HIDDEN, device="cuda").to(torch.bfloat16)
+        order = torch.rand(33, 128, device="cuda").argsort(dim=-1)
+        topk_ids = order[:, :TOP_K].to(torch.int32)
+        topk_weights = torch.rand(33, TOP_K, device="cuda")
+        out = self._apply(scheme, layer, x, topk_ids, topk_weights)
+        want = self._reference(weights, x, topk_ids, topk_weights)
+        self.assertLess(((out.double() - want).norm() / want.norm()).item(), 5e-3)
+
+    def _layer(self, intermediate: int, experts: int = EXPERTS):
         scheme = QuarkW4A8MXFp4MoE(
             weight_config=dict(
                 dtype="fp4",
@@ -60,7 +72,7 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
         with torch.device("cuda"):
             scheme.create_weights(
                 layer,
-                num_experts=EXPERTS,
+                num_experts=experts,
                 hidden_size=HIDDEN,
                 intermediate_size_per_partition=intermediate,
                 params_dtype=torch.bfloat16,
@@ -95,10 +107,23 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
         return scheme, layer, weights
 
     @staticmethod
+    def _apply(scheme, layer, x, topk_ids, topk_weights):
+        return scheme.apply_weights(
+            layer,
+            StandardDispatchOutput(
+                hidden_states=x,
+                hidden_states_scale=None,
+                topk_output=StandardTopKOutput(
+                    topk_weights=topk_weights, topk_ids=topk_ids, router_logits=None
+                ),
+            ),
+        ).hidden_states
+
+    @staticmethod
     def _reference(weights, x, topk_ids, topk_weights):
         (w13, b13), (w2, b2) = weights["w13"], weights["w2"]
         out = torch.zeros(x.shape, dtype=torch.float64, device=x.device)
-        for e in range(EXPERTS):
+        for e in range(len(w13)):
             rows, slots = torch.where(topk_ids == e)
             if rows.numel() == 0:
                 continue
@@ -123,18 +148,7 @@ class TestQuarkW4A8Mxfp4MoeGfx942(CustomTestCase):
                     order = torch.rand(tokens, EXPERTS, device="cuda", generator=g)
                     topk_ids = order.argsort(dim=-1)[:, :TOP_K].to(torch.int32)
                     topk_weights = torch.rand(tokens, TOP_K, device="cuda", generator=g)
-                    out = scheme.apply_weights(
-                        layer,
-                        StandardDispatchOutput(
-                            hidden_states=x,
-                            hidden_states_scale=None,
-                            topk_output=StandardTopKOutput(
-                                topk_weights=topk_weights,
-                                topk_ids=topk_ids,
-                                router_logits=None,
-                            ),
-                        ),
-                    ).hidden_states
+                    out = self._apply(scheme, layer, x, topk_ids, topk_weights)
                     want = self._reference(weights, x, topk_ids, topk_weights)
                     self.assertEqual(out.dtype, torch.bfloat16)
                     error = (out.double() - want).norm() / want.norm()
