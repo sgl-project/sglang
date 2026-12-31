@@ -2597,8 +2597,6 @@ class Scheduler(
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
         self.enable_skip_finishing_decode = True
-        if envs.SGLANG_OPT_STATS_AFTER_NEXT_LAUNCH.get():
-            self.metrics_reporter.held_reports = []
 
         def pop_and_process():
             # Process the results of the last batch
@@ -2649,8 +2647,6 @@ class Scheduler(
                 self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
                 self._sched_idled = True
-            if self.metrics_reporter.held_reports:
-                self.metrics_reporter.run_held_reports()
 
             # Process the last batch
             if self.last_batch:
@@ -6925,17 +6921,11 @@ class Scheduler(
                     self._confidence_budget_prepare(batch, self.future_map)
 
                 with self.forward_stream_ctx:
-                    # On ROCm a wait on another stream leaves the GPU idle for a while
-                    # even when that stream has no work left; a done stream needs none,
-                    # and neither does the same stream (an event wait on itself).
-                    if self.schedule_stream is not self.forward_stream and not (
-                        _is_hip and self.schedule_stream.query()
-                    ):
-                        _order_stream_after(
-                            self.forward_stream,
-                            self.schedule_stream,
-                            self._sched_to_fwd_event,
-                        )
+                    _order_stream_after(
+                        self.forward_stream,
+                        self.schedule_stream,
+                        self._sched_to_fwd_event,
+                    )
                     if gpu_only_lens:
                         # publish_ready was recorded on forward_stream: stream order
                         # fences the gather, no host sync / event wait needed.
