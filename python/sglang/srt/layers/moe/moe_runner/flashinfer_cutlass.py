@@ -276,17 +276,9 @@ def _prepare_input(
     return x, x_sf, output_dtype, output_col
 
 
-def uses_default_nvfp4_quantization() -> bool:
-    import os
-
-    return (
-        not envs.FLASHINFER_NVFP4_4OVER6.get()
-        and os.environ.get("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
-        and os.environ.get("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH", "0") == "0"
-    )
-
-
 def _sm120_mtp_mma_supported() -> bool:
+    from sglang.srt.layers.quantization.fp4_utils import uses_default_nvfp4_quantization
+
     return (
         is_sm120()
         and envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()

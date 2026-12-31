@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <sgl_kernel/tensor.h>
 
-#include <sgl_kernel/nvfp4_quant.cuh>
+#include <sgl_kernel/quantization/nvfp4.cuh>
 
 namespace sglang {
 
@@ -11,16 +11,22 @@ __global__ void __launch_bounds__(kNumThreads) dense_silu_nvfp4_kernel(
     const float* __restrict__ scale,
     uint64_t* __restrict__ out,
     uint8_t* __restrict__ sf,
-    int32_t blocks) {
+    uint32_t rows,
+    uint32_t blocks,
+    uint32_t data_ctas) {
   using namespace device;
   using namespace nvfp4;
-  const int32_t block = blockIdx.x * kNumThreads + threadIdx.x;
-  if (block >= blocks) return;
-  const int32_t row = blockIdx.y;
-  const int32_t idx = row * blocks + block;
+  if (blockIdx.x >= data_ctas) {
+    zero_scale_tail<kNumThreads>(sf, rows, blocks, blockIdx.x - data_ctas);
+    return;
+  }
+  const uint32_t idx = blockIdx.x * kNumThreads + threadIdx.x;
+  if (idx >= rows * blocks) return;
+  const uint32_t row = idx / blocks;
+  const uint32_t block = idx % blocks;
   BF16Block gate, up;
-  gate.load<true>(x, idx + row * blocks);
-  up.load<true>(x, idx + (row + 1) * blocks);
+  gate.load<SGL_ARCH_BLACKWELL_OR_GREATER>(x, idx + row * blocks);
+  up.load<SGL_ARCH_BLACKWELL_OR_GREATER>(x, idx + (row + 1) * blocks);
   const float g = scale[0];
   const float inv = ptx::rcp_approx_ftz(g);
   bf16x2_t amax = cast<bf16x2_t>(fp32x2_t{0.0f, 0.0f});
@@ -52,13 +58,21 @@ void dense_silu_nvfp4(
   RuntimeCheck(cols.unwrap() % 128 == 0 && k > 0 && m > 0 && m <= 65535 && k <= INT32_MAX / m, "Invalid gate/up shape");
   TensorMatcher({1}).with_dtype<float>().with_device(dev).verify(scale);
   TensorMatcher({m, k / 2}).with_dtype<uint8_t>().with_device(dev).ensure_alignment(8).verify(out);
-  TensorMatcher({div_ceil(m, int64_t{128}) * 128, k / 16}).with_dtype<uint8_t>().with_device(dev).verify(sf);
-  LaunchKernel(dim3(div_ceil(k / 16, int64_t{kNumThreads}), m), kNumThreads, x.device())(
+  TensorMatcher({div_ceil(m, int64_t{128}) * 128, k / 16})
+      .with_dtype<uint8_t>()
+      .with_device(dev)
+      .ensure_alignment(4)
+      .verify(sf);
+  const uint32_t data_ctas = div_ceil(m * (k / 16), kNumThreads);
+  const uint32_t tail_ctas = device::nvfp4::scale_tail_ctas(m, k / 16);
+  LaunchKernel(data_ctas + tail_ctas, kNumThreads, x.device())(
       dense_silu_nvfp4_kernel<kNumThreads>,
       static_cast<const bf16_t*>(x.data_ptr()),
       static_cast<const float*>(scale.data_ptr()),
       static_cast<uint64_t*>(out.data_ptr()),
       static_cast<uint8_t*>(sf.data_ptr()),
-      static_cast<int32_t>(k / 16));
+      static_cast<uint32_t>(m),
+      static_cast<uint32_t>(k / 16),
+      data_ctas);
 }
 }  // namespace sglang

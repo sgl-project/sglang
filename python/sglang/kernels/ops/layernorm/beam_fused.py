@@ -88,7 +88,7 @@ def fused_sandwich_residual_rmsnorm(
     x_scale: float,
     residual_scale: float,
     *,
-    out_eps: Optional[float] = None,
+    out_eps: float | None = None,
     enable_pdl: bool = False,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """Return `(next_norm(combined), combined)`; the first is None without `out_weight`.
@@ -210,7 +210,7 @@ class BeamSandwichResidualRMSNormOp(BaseFusedOp):
         out_weight: Optional[torch.Tensor],
         eps: float,
         scales: tuple[float, float] = (1.0, 1.0),
-        out_eps: Optional[float] = None,
+        out_eps: float | None = None,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
         branch = _rmsnorm_native(branch, sandwich_weight, eps)
         residual = residual.to(branch.dtype)
@@ -233,7 +233,7 @@ class BeamSandwichResidualRMSNormOp(BaseFusedOp):
         out_weight: Optional[torch.Tensor],
         eps: float,
         scales: tuple[float, float] = (1.0, 1.0),
-        out_eps: Optional[float] = None,
+        out_eps: float | None = None,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
         from sglang.kernels.jit.utils import is_arch_support_pdl
 

@@ -5,6 +5,7 @@ import functools
 import pytest
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils.compile.parallel import parallel_compile
 from sglang.kernels.ops.layernorm.beam_fused import BeamSandwichResidualRMSNormOp
 from sglang.kernels.ops.layernorm.sandwich_rmsnorm_nvfp4_quant import (
@@ -13,10 +14,11 @@ from sglang.kernels.ops.layernorm.sandwich_rmsnorm_nvfp4_quant import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    not torch.cuda.is_available() or not current_arch().is_sm_at_least(10),
     reason="NVFP4 cvt.e2m1x2 needs SM100+",
 )
 

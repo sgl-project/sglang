@@ -13,8 +13,6 @@
 # ==============================================================================
 from __future__ import annotations
 
-from typing import Tuple
-
 import torch
 
 from sglang.kernels.arch import current_arch
@@ -33,7 +31,10 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,
     )
-    from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
+    from sglang.srt.layers.quantization.fp4_utils import (
+        get_fp4_gemm_runner_backend,
+        uses_default_nvfp4_quantization,
+    )
     from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4LinearMethod
 
     gate_up, down = mlp.gate_up_proj, mlp.down_proj
@@ -61,9 +62,6 @@ def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
         from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize  # noqa: F401
     except ImportError:
         return
-    from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
-        uses_default_nvfp4_quantization,
-    )
 
     mlp._use_dense_silu_nvfp4 = (
         down.params_dtype == torch.bfloat16
@@ -93,7 +91,7 @@ def can_run_silu_fp4_quant_fusion(
 
 def silu_and_mul_fp4_quant(
     mlp: torch.nn.Module, gate_up: torch.Tensor
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     from flashinfer import silu_and_mul_scaled_nvfp4_experts_quantize
 
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (

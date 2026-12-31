@@ -131,6 +131,7 @@ SGL_DEVICE uint32_t cvt_f32_to_e4m3(float a) {
 }
 
 SGL_DEVICE uint32_t cvt_e2m1x8(const float* v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
   uint32_t r;
   asm("{\n"
       "  .reg .b8 b0, b1, b2, b3;\n"
@@ -143,6 +144,10 @@ SGL_DEVICE uint32_t cvt_e2m1x8(const float* v) {
       : "=r"(r)
       : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]), "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
   return r;
+#else
+  __trap();
+  return 0;
+#endif
 }
 
 }  // namespace ptx
@@ -193,6 +198,30 @@ SGL_DEVICE uint64_t quantize_block_bf16(
 /// Byte address of a block scale in a dense 128 x 4 swizzle tile.
 SGL_DEVICE int64_t scale_offset(int64_t row, int64_t block, int64_t blocks) {
   return ((row >> 7) * (blocks >> 2) + (block >> 2)) * 512 + (row & 31) * 16 + ((row >> 5) & 3) * 4 + (block & 3);
+}
+
+inline constexpr int64_t kTilesPerTailCTA = 8;
+
+inline constexpr int64_t scale_tail_ctas(int64_t rows, int64_t blocks) {
+  return rows % 128 == 0 ? 0 : (blocks / 4 + kTilesPerTailCTA - 1) / kTilesPerTailCTA;
+}
+
+template <int kNumThreads>
+SGL_DEVICE void zero_scale_tail(void* sf, int64_t rows, int64_t blocks, int64_t tail_cta) {
+  static_assert(kNumThreads % 128 == 0);
+  // One word stores four adjacent scales. The swizzle puts row bits 5-6 below bits 0-4.
+  const uint32_t word = threadIdx.x % 128;
+  const uint32_t row_in_tile = (word % 4) * 32 + word / 4;
+  if (row_in_tile < rows % 128) return;
+
+  auto* words = assume_global(static_cast<uint32_t*>(sf));
+  const int64_t tiles = blocks / 4;
+  for (int64_t t = threadIdx.x / 128; t < kTilesPerTailCTA; t += kNumThreads / 128) {
+    const int64_t col = tail_cta * kTilesPerTailCTA + t;
+    if (col < tiles) {
+      words[((rows / 128) * tiles + col) * 128 + word] = 0;
+    }
+  }
 }
 
 }  // namespace sglang::device::nvfp4

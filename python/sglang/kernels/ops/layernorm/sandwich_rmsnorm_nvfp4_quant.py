@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -67,20 +67,11 @@ def sandwich_rmsnorm_nvfp4_quant(
     global_scale: torch.Tensor,
     post_eps: float,
     pre_eps: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fuse post-norm, residual add, pre-norm, and static-scale NVFP4 quantization.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return packed E2M1, zero-padded 128x4 swizzled E4M3 scales, and the BF16 residual.
 
-    Computes ``residual_out = bf16(residual + bf16(rmsnorm(x, post_weight, post_eps)))``
-    and quantizes ``bf16(rmsnorm(residual_out, pre_weight, pre_eps))`` into packed E2M1
-    NVFP4 with CUTLASS 128x4 swizzled E4M3 block scales (padded tail rows zeroed).
-
-    Coverage: CUDA SM100+ (Blackwell), BF16 2-D inputs ``[M, H]`` with ``H > 0`` and
-    ``H % 64 == 0`` (contiguous along dim -1, 16-byte aligned), contiguous BF16
-    weights ``[H]``, and a single-element FP32 CUDA ``global_scale``.
-
-    Returns ``(x_fp4, x_scale, residual_out)`` where ``x_fp4`` is ``[M, H // 2]``
-    uint8, ``x_scale`` is ``[ceil(M / 128) * 128, H // 16]`` uint8 (128x4 swizzled),
-    and ``residual_out`` is ``[M, H]`` bfloat16.
+    Requires SM100+, 16-byte aligned BF16 rows of width divisible by 64,
+    contiguous BF16 weights and a single FP32 global scale.
     """
     m, hidden_size = x.shape
     module = _jit_module(hidden_size)
