@@ -952,6 +952,10 @@ class CudaVmmTensorTransportProxy(CudaIpcTensorTransportProxy):
             device_index=device_index,
         )
 
+    def ensure_pool_imported(self, device_index: int) -> None:
+        """Import and cache the backing VMM pool without copying feature bytes."""
+        self._pool(device_index)
+
     def borrow_on_target_device(self, rebuild_device_idx: int) -> None:
         # VMM copies into consumer-owned storage; the IPC borrow protocol differs
         return None
