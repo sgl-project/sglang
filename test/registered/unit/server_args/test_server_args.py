@@ -696,6 +696,11 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 handle_load_format(args)
 
+    def test_eplb_requires_expert_parallelism(self):
+        args = ServerArgs(model_path="dummy", enable_eplb=True)
+        with self.assertRaisesRegex(ValueError, "--enable-eplb.*--ep-size"):
+            handle_eplb_and_dispatch(args)
+
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
             return ServerArgs(
