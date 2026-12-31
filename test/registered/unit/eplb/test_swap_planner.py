@@ -1,14 +1,13 @@
 """The swap planner Muse Spark and Inkling-2 share: its swaps are pinned to what Muse Spark's planner produced before
 it moved here, so a change to either model's placement shows up as a changed plan."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
 import numpy as np
 import pytest
 
 from sglang.srt.eplb.swap_planner import plan_swaps, plan_swaps_joint, source_slots
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # Computed with sglang.srt.rocm_muse_spark.expert_placement before the planner moved (same seeds and inputs).
 SINGLE = {

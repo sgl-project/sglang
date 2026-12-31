@@ -1701,9 +1701,12 @@ def test_placement_ranks_must_read_the_same_file(
     """Ranks that read different contents at one path would route tokens to slots holding
     other experts without any error, so every rank compares digests and raises."""
     path = _write_identity_placement(tmp_path)
-    load = lambda: placement.expert_slots_for_layer(
-        layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
-    )
+
+    def load():
+        return placement.expert_slots_for_layer(
+            layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+        )
+
     with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
         joined = _peer_digest_group(monkeypatch, _file_digest(path))
         assert load().tolist() == list(range(PLACE_EXPERTS))
@@ -1752,9 +1755,12 @@ def _placement_rank(rank: int, init_file: str, path: str):
         world_size=2,
         timeout=timedelta(seconds=60),
     )
-    load = lambda: placement.expert_slots_for_layer(
-        layer_id=0, num_experts=PLACE_EXPERTS, ep_size=2
-    )
+
+    def load():
+        return placement.expert_slots_for_layer(
+            layer_id=0, num_experts=PLACE_EXPERTS, ep_size=2
+        )
+
     env = envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE
     try:
         with patch.object(
