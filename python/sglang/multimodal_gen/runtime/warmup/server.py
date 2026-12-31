@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.utils.image_io import save_base64_image_to_pa
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.warmup.request_builder import (
     build_warmup_reqs,
+    cleanup_warmup_temp_dirs,
     lighten_warmup_req,
     should_include_warmup_audio,
     should_include_warmup_image,
@@ -447,6 +448,7 @@ async def run_async_client_warmup(
     and allocates on its own GPUs, and each counts the same `warmup_total`.
     `check_backend` must raise if serving is no longer possible.
     """
+    warmup_reqs: list[Req] = []
     try:
         warmup_input_path = None
         if should_include_warmup_image(server_args, server_based_warmup=True):
@@ -485,6 +487,8 @@ async def run_async_client_warmup(
         if check_backend is not None:
             check_backend()
         raise
+    finally:
+        cleanup_warmup_temp_dirs(warmup_reqs)
 
 
 def _warm_replica_sync(
@@ -515,28 +519,34 @@ def run_sync_client_warmup(
     forward: Callable[..., OutputBatch],
 ) -> None:
     """Warm every replica with the full request list; see the async variant."""
-    warmup_input_path = None
-    if should_include_warmup_image(server_args, server_based_warmup=True):
-        warmup_input_path = prepare_warmup_image_path(server_args)
-    warmup_audio_path = None
-    if should_include_warmup_audio(server_args):
-        warmup_audio_path = prepare_warmup_audio_path(server_args)
+    warmup_reqs: list[Req] = []
+    try:
+        warmup_input_path = None
+        if should_include_warmup_image(server_args, server_based_warmup=True):
+            warmup_input_path = prepare_warmup_image_path(server_args)
+        warmup_audio_path = None
+        if should_include_warmup_audio(server_args):
+            warmup_audio_path = prepare_warmup_audio_path(server_args)
 
-    warmup_reqs = build_client_warmup_reqs(
-        server_args,
-        warmup_input_path=warmup_input_path,
-        warmup_audio_path=warmup_audio_path,
-    )
-    replicas = range(len(server_args.scheduler_endpoints))
-    # leaving the pool waits for every replica, so a failed one does not leave
-    # its siblings warming in the background
-    with ThreadPoolExecutor(max_workers=max(len(replicas), 1)) as pool:
-        futures = [
-            pool.submit(_warm_replica_sync, server_args, forward, replica, warmup_reqs)
-            for replica in replicas
-        ]
-    for future in futures:
-        future.result()
+        warmup_reqs = build_client_warmup_reqs(
+            server_args,
+            warmup_input_path=warmup_input_path,
+            warmup_audio_path=warmup_audio_path,
+        )
+        replicas = range(len(server_args.scheduler_endpoints))
+        # leaving the pool waits for every replica, so a failed one does not leave
+        # its siblings warming in the background
+        with ThreadPoolExecutor(max_workers=max(len(replicas), 1)) as pool:
+            futures = [
+                pool.submit(
+                    _warm_replica_sync, server_args, forward, replica, warmup_reqs
+                )
+                for replica in replicas
+            ]
+        for future in futures:
+            future.result()
+    finally:
+        cleanup_warmup_temp_dirs(warmup_reqs)
 
 
 def _warmup_uploads_dir(server_args: ServerArgs) -> str:

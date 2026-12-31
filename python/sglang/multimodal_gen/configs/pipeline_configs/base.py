@@ -269,6 +269,17 @@ class PipelineConfig:
         del server_args
         return ()
 
+    def auto_resident_weight_savings_gb(self, server_args: Any) -> float:
+        """Signed per-GPU, per-resident-DiT GiB saved by runtime rebuilds
+        (for example online AdaLN); negative when rebuild buffers exceed the
+        omitted weight shard."""
+        del server_args
+        return 0.0
+
+    def serves_realtime(self) -> bool:
+        """Whether this configured variant serves realtime sessions."""
+        return True
+
     def checkpoint_subfolder(self, server_args: Any) -> str | None:
         """Repository subfolder holding the model_index.json this deployment
         loads, for sizing the checkpoint before the pipeline resolves it."""

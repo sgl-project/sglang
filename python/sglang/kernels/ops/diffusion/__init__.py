@@ -115,6 +115,8 @@ _EXPORTS: dict[str, str] = {
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
+    "can_use_ltx2_pixel_norm_adaln_silu": "norm.ltx2_pixel_norm_adaln_silu_triton",
+    "ltx2_pixel_norm_adaln_silu": "norm.ltx2_pixel_norm_adaln_silu_triton",
     "can_use_fused_rmsnorm_modulation": "norm.rmsnorm_scale_shift_bitexact",
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
@@ -242,6 +244,7 @@ _EXPORTS: dict[str, str] = {
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
     "magi2_qkv_norm_rope_perm": "rope.magi2_qkv_norm_rope_triton",
+    "magi2_sink_perm_head_gate": "rope.magi2_unmerge_gate_triton",
     "magi2_unmerge_perm_head_gate_from_sdma_fp8": "rope.magi2_unmerge_gate_triton",
     # Tensor layout transformations fused with downstream quantization
     "try_flux2_token_cat_fp8": "sglang.kernels.kda_kernels.flux2_token_cat_fp8_triton",
@@ -486,6 +489,11 @@ for _symbol in (
     "wan_rmsnorm_silu",
 ):
     _register(_symbol, KernelBackend.TRITON)
+_register(
+    "ltx2_pixel_norm_adaln_silu",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY | frozenset({CapabilityRequirement.NPU}),
+)
 _register("wan_norm_silu_post", KernelBackend.JIT)
 _register(
     "fused_rmsnorm_scale_shift_bitexact", KernelBackend.TRITON, op="rmsnorm_scale_shift"
@@ -687,6 +695,7 @@ _register(
     "quantize_magi2_experts_nvfp4", KernelBackend.FLASHINFER, spec.CUDA_SM100_OR_SM103
 )
 _register("magi2_route_tokens", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+_register("magi2_sink_perm_head_gate", KernelBackend.TRITON)
 for _symbol in (
     "magi2_modality_rmsnorm",
     "magi2_mhc_pre_mix",

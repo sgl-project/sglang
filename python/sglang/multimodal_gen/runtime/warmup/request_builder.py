@@ -20,6 +20,7 @@ request transport path as real generation.
 """
 
 import json
+import shutil
 from copy import copy
 from dataclasses import fields, replace
 from typing import Any
@@ -615,6 +616,15 @@ def should_include_warmup_audio(server_args: ServerArgs) -> bool:
     return server_args.pipeline_config.task_type.requires_audio_input()
 
 
+def cleanup_warmup_temp_dirs(warmup_reqs: list[Req]) -> None:
+    """Remove any temporary media directories synthesized for warmup requests."""
+    for req in warmup_reqs:
+        if not isinstance(req, Req):
+            continue
+        for path in req.extra.pop("_warmup_temp_dirs", ()):
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def build_warmup_reqs(
     server_args: ServerArgs,
     *,
@@ -783,9 +793,13 @@ def build_warmup_reqs(
                 req.suppress_logs = True
                 req.metrics.suppress_stage_breakdown = True
                 req.extra["server_internal_prewarm"] = True
-            req.sampling_params.prepare_synthetic_warmup_request_for_queue(
-                req, server_args
-            )
+            try:
+                req.sampling_params.prepare_synthetic_warmup_request_for_queue(
+                    req, server_args
+                )
+            except Exception:
+                cleanup_warmup_temp_dirs(warmup_reqs)
+                raise
             if return_warmup_result:
                 req.extra["return_warmup_result"] = True
             if server_based_warmup:
