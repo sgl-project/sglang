@@ -2257,6 +2257,8 @@ class Envs:
     # still writes. Requires --enable-hierarchical-cache. Off keeps the
     # donated GPU slot and the previous ratio.
     SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT = EnvBool(False)
+    # Refresh recency on host Mamba hits and on reuse of held states.
+    SGLANG_OPT_MAMBA_HOST_LRU_REFRESH = EnvBool(False)
 
     # ===================================================================
     # CUDA graphs and execution buffers

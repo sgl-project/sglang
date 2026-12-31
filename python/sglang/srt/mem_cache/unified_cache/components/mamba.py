@@ -83,6 +83,7 @@ class MambaComponent(TreeComponent):
     # Nothing parked, for the same subclasses (they reach _try_alloc_mamba_slot).
     _parked: Sequence = ()
     _step = 0
+    host_lru_refresh = False
 
     def __init__(
         self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
@@ -124,6 +125,9 @@ class MambaComponent(TreeComponent):
         )
 
         self.host_only_checkpoint = host_only_mamba_checkpoint()
+        from sglang.srt.environ import envs
+
+        self.host_lru_refresh = envs.SGLANG_OPT_MAMBA_HOST_LRU_REFRESH.get()
         # (scheduler step, tracking slot, copy done event) of finished requests'
         # checkpoints still being copied to host; see reap_parked_slots.
         self._parked: list = []
@@ -185,9 +189,17 @@ class MambaComponent(TreeComponent):
             case LRURefreshPhase.WALKDOWN:
                 return
             case LRURefreshPhase.MATCH_END:
-                if node.component_data[ct].value is not None:
+                cd = node.component_data[ct]
+                if cd.value is not None:
                     self.tree_core.lru_lists[ct].reset_node_mru(node)
                     self._cost_mark_used(node)
+                elif self.host_lru_refresh and cd.host_value is not None:
+                    # A hit on a host-only state moves it to the host MRU end, so hot
+                    # prefixes are not evicted in insertion order. A host-locked
+                    # node is off the list; its unlock re-inserts it.
+                    host_lru = self.tree_core.host_lru_lists[ct]
+                    if host_lru.in_list(node):
+                        host_lru.reset_node_mru(node)
             case LRURefreshPhase.INSERT_END:
                 return
             case _:
@@ -462,6 +474,17 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         cd = node.component_data[ct]
         if cd.host_value is not None or cd.value is not None:
+            if self.host_lru_refresh:
+                # Re-inserting a state the node already holds is a use of it;
+                # refresh its LRU entry.
+                if cd.value is not None:
+                    self.tree_core.lru_lists[ct].reset_node_mru(node)
+                    self._cost_mark_used(node)
+                else:
+                    host_lru = self.tree_core.host_lru_lists[ct]
+                    if host_lru.in_list(node):
+                        host_lru.reset_node_mru(node)
+                node.last_access_time = get_and_increase_time_counter()
             result.mamba_exist = True
             return
         cd.host_value = params.mamba_host_value.clone()
