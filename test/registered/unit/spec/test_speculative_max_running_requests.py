@@ -622,6 +622,195 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                     resolution_result(args, "max_running_requests"), expected
                 )
 
+    def _resolve_with_model_dims(
+        self,
+        gpu_mem_mb,
+        *,
+        context_len=262144,
+        num_heads=16,
+        head_dim=256,
+        vocab_size=248320,
+        model_arch="Qwen3_5ForConditionalGeneration",
+        **overrides,
+    ):
+        args = _eagle_args(model_arch=model_arch, **overrides)
+        text_cfg = SimpleNamespace(
+            max_position_embeddings=context_len,
+            num_attention_heads=num_heads,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            vocab_size=vocab_size,
+        )
+        args._model_config = SimpleNamespace(
+            context_len=context_len,
+            num_attention_heads=num_heads,
+            head_dim=head_dim,
+            v_head_dim=head_dim,
+            vocab_size=vocab_size,
+            get_max_num_attention_heads=lambda: num_heads,
+            hf_config=SimpleNamespace(
+                architectures=[model_arch],
+                get_text_config=lambda: text_cfg,
+            ),
+            hf_text_config=text_cfg,
+        )
+        with patch(
+            "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+            return_value=gpu_mem_mb,
+        ):
+            handle_speculative_decoding(args)
+        return resolution_result(args, "max_running_requests")
+
+    def test_vram_headroom_preserves_128_for_non_triton_and_normal_triton(self):
+        # FlashInfer / FA3 / FlashMLA keep 128 on 80 GB GPUs even with
+        # deterministic inference and rejection sampling enabled.
+        for backend in ("flashinfer", "fa3", "flashmla"):
+            with self.subTest(backend=backend):
+                actual = self._resolve_with_model_dims(
+                    81559,
+                    tp_size=2,
+                    attention_backend=backend,
+                    enable_deterministic_inference=True,
+                    speculative_use_rejection_sampling=True,
+                    mem_fraction_static=0.86,
+                )
+                self.assertEqual(actual, 128)
+
+        # Normal non-deterministic Triton (max_kv_splits=8) keeps 128 on 80 GB GPUs.
+        for mem_frac in (0.80, 0.85, 0.88):
+            with self.subTest(backend="triton", mem_frac=mem_frac):
+                actual = self._resolve_with_model_dims(
+                    81559,
+                    tp_size=2,
+                    attention_backend="triton",
+                    mem_fraction_static=mem_frac,
+                )
+                self.assertEqual(actual, 128)
+
+    def test_vram_headroom_bounds_triton_high_split_configs(self):
+        # Exact test_eagle_reject_sampling_deterministic config on 80 GB H100:
+        # Qwen3.5-9B, TP=2, ctx=262144, Triton + deterministic (splits=1024),
+        # mem_fraction_static=0.8, rejection sampling -> bounded to 104.
+        self.assertEqual(
+            self._resolve_with_model_dims(
+                81559,
+                tp_size=2,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                speculative_use_rejection_sampling=True,
+                mem_fraction_static=0.80,
+            ),
+            104,
+        )
+
+        # Tighter configs on 80 GB H100 scale down smoothly with floor 48.
+        cases = (
+            # (tp, context_len, mem_frac, expected)
+            (2, 262144, 0.86, 72),
+            (1, 262144, 0.86, 56),
+            (1, 524288, 0.86, 48),
+            (2, 262144, 0.90, 48),
+        )
+        for tp_size, ctx_len, mem_frac, expected in cases:
+            with self.subTest(tp_size=tp_size, ctx_len=ctx_len, mem_frac=mem_frac):
+                actual = self._resolve_with_model_dims(
+                    81559,
+                    tp_size=tp_size,
+                    context_len=ctx_len,
+                    attention_backend="triton",
+                    enable_deterministic_inference=True,
+                    speculative_use_rejection_sampling=True,
+                    mem_fraction_static=mem_frac,
+                )
+                self.assertEqual(actual, expected)
+
+        # Non-deterministic explicit split_tile_size or high num_kv_splits uses
+        # the exact same budget math (no deterministic-only special case).
+        for extra in (
+            {"triton_attention_split_tile_size": 256},
+            {"triton_attention_num_kv_splits": 1024},
+        ):
+            with self.subTest(extra=extra):
+                actual = self._resolve_with_model_dims(
+                    81559,
+                    tp_size=2,
+                    attention_backend="triton",
+                    speculative_use_rejection_sampling=True,
+                    mem_fraction_static=0.86,
+                    **extra,
+                )
+                self.assertEqual(actual, 72)
+
+        # Larger 141 GB H200 has ample non-static headroom and keeps 128.
+        self.assertEqual(
+            self._resolve_with_model_dims(
+                143771,
+                tp_size=2,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                speculative_use_rejection_sampling=True,
+                mem_fraction_static=0.85,
+            ),
+            128,
+        )
+
+        # Draft-only Triton override is still accounted for even when target is FlashInfer.
+        self.assertEqual(
+            self._resolve_with_model_dims(
+                81559,
+                tp_size=1,
+                attention_backend="flashinfer",
+                speculative_draft_attention_backend="triton",
+                enable_deterministic_inference=True,
+                speculative_use_rejection_sampling=True,
+                mem_fraction_static=0.86,
+            ),
+            56,
+        )
+
+        # Attention DP scales the per-rank cap by attn_dp_size.
+        self.assertEqual(
+            self._resolve_with_model_dims(
+                81559,
+                tp_size=2,
+                attn_dp_size=2,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                speculative_use_rejection_sampling=True,
+                mem_fraction_static=0.86,
+            ),
+            112,
+        )
+
+        # Disabled decode CUDA graphs or active auto_kv_sizing skip the graph-buffer cap.
+        cg_disabled = CudaGraphConfig(decode=PhaseConfig(backend=Backend.DISABLED))
+        self.assertEqual(
+            self._resolve_with_model_dims(
+                81559,
+                tp_size=1,
+                context_len=524288,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                mem_fraction_static=0.86,
+                cuda_graph_config=cg_disabled,
+            ),
+            128,
+        )
+
+        # Explicit --max-running-requests is always preserved.
+        self.assertEqual(
+            self._resolve_with_model_dims(
+                81559,
+                tp_size=1,
+                context_len=524288,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                mem_fraction_static=0.86,
+                max_running_requests=128,
+            ),
+            128,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

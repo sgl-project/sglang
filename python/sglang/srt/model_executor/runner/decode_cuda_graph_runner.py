@@ -280,6 +280,44 @@ def _should_record_nolora_graph(model_runner, explicitly_requested=False) -> boo
     )
 
 
+def _disable_decode_graph_buffers(attn_backend) -> None:
+    """Mark child Triton backends as non-decode before graph buffer allocation.
+
+    TARGET_VERIFY and DLLM_EXTEND graphs only execute forward_extend, so their
+    CUDA-graph state never reads split-KV or lean decode scratch buffers.
+    """
+    from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+
+    seen = set()
+    stack = [attn_backend]
+    while stack:
+        backend = stack.pop()
+        if backend is None or id(backend) in seen:
+            continue
+        seen.add(id(backend))
+        if isinstance(backend, TritonAttnBackend):
+            backend.runs_decode = False
+            continue
+        children = getattr(backend, "window_capacity_children", None)
+        if callable(children):
+            stack.extend(children())
+        for attr in ("attn_backend_list", "children"):
+            seq = getattr(backend, attr, None)
+            if seq is not None:
+                stack.extend(seq)
+        for attr in (
+            "full_attn_backend",
+            "prefill_backend",
+            "decode_backend",
+            "primary",
+            "dense",
+            "swa_backend",
+        ):
+            child = getattr(backend, attr, None)
+            if child is not None:
+                stack.append(child)
+
+
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """Decode-phase CUDA graph runner.
 
@@ -523,6 +561,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.capture_num_tokens is not None
             else self.max_bs * self.captured_req_width
         )
+        if self.capture_forward_mode != ForwardMode.DECODE:
+            _disable_decode_graph_buffers(self.attn_backend)
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
 
         self.seq_len_fill_value = (

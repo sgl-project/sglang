@@ -519,10 +519,10 @@ class DraftBackendFactory:
     def _create_triton_prefill_backend(self):
         from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
-        return (
-            "triton",
-            TritonAttnBackend(self.draft_model_runner, skip_prefill=False),
-        )
+        backend = TritonAttnBackend(self.draft_model_runner, skip_prefill=False)
+        # Draft-extend only runs EXTEND / DRAFT_EXTEND_V2, never forward_decode.
+        backend.runs_decode = False
+        return ("triton", backend)
 
     def _create_intel_amx_prefill_backend(self):
         from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend

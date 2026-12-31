@@ -1464,49 +1464,73 @@ class TritonAttnBackend(AttentionBackend):
         max_num_tokens: int,
         kv_indices_buf: Optional[torch.Tensor] = None,
         cuda_graph_num_kv_splits_buf: Optional[torch.Tensor] = None,
+        attn_logits_buf: Optional[torch.Tensor] = None,
+        extra_attn_logits_buf: Optional[Dict[int, torch.Tensor]] = None,
+        attn_lse_buf: Optional[torch.Tensor] = None,
+        lean_bufs: Optional[
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None,
     ):
         if self.dllm_attention is not None:
             self.dllm_attention.init_graph_state(max_bs, max_num_tokens)
         # forward_decode's split-KV partials; a backend that never decodes keeps none.
         decode_tokens = max_num_tokens if self.runs_decode else 0
-        self.cuda_graph_attn_logits = torch.zeros(
-            (decode_tokens, self.num_head, self.max_kv_splits, self.v_head_dim),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_extra_attn_logits = {
-            width: torch.zeros(
-                (decode_tokens, self.num_head, self.max_kv_splits, width),
+        if attn_logits_buf is None:
+            self.cuda_graph_attn_logits = torch.zeros(
+                (decode_tokens, self.num_head, self.max_kv_splits, self.v_head_dim),
                 dtype=torch.float32,
                 device=self.device,
             )
-            for width in self.extra_v_head_dims
-        }
-        self.cuda_graph_attn_lse = torch.zeros(
-            (decode_tokens, self.num_head, self.max_kv_splits),
-            dtype=torch.float32,
-            device=self.device,
-        )
+        else:
+            self.cuda_graph_attn_logits = attn_logits_buf
+        if extra_attn_logits_buf is None:
+            self.cuda_graph_extra_attn_logits = {
+                width: torch.zeros(
+                    (decode_tokens, self.num_head, self.max_kv_splits, width),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                for width in self.extra_v_head_dims
+            }
+        else:
+            self.cuda_graph_extra_attn_logits = extra_attn_logits_buf
+        if attn_lse_buf is None:
+            self.cuda_graph_attn_lse = torch.zeros(
+                (decode_tokens, self.num_head, self.max_kv_splits),
+                dtype=torch.float32,
+                device=self.device,
+            )
+        else:
+            self.cuda_graph_attn_lse = attn_lse_buf
 
         # Lean decode persistent-grid partial-result buffers (shared across all layers).
-        self.cuda_graph_lean_Mp = torch.zeros(
-            (self.lean_total_programs, self.lean_block_m),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_lean_Lp = torch.zeros(
-            (self.lean_total_programs, self.lean_block_m),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_lean_Op = torch.zeros(
-            (self.lean_total_programs, self.lean_block_m, self.lean_v_head_dim),
-            dtype=torch.float32,
-            device=self.device,
-        )
-        self.cuda_graph_lean_locks = torch.zeros(
-            (self.lean_total_programs,), dtype=torch.int32, device=self.device
-        )
+        if lean_bufs is None:
+            lean_programs = self.lean_total_programs if decode_tokens > 0 else 0
+            self.cuda_graph_lean_Mp = torch.zeros(
+                (lean_programs, self.lean_block_m),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self.cuda_graph_lean_Lp = torch.zeros(
+                (lean_programs, self.lean_block_m),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self.cuda_graph_lean_Op = torch.zeros(
+                (lean_programs, self.lean_block_m, self.lean_v_head_dim),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self.cuda_graph_lean_locks = torch.zeros(
+                (lean_programs,), dtype=torch.int32, device=self.device
+            )
+        else:
+            (
+                self.cuda_graph_lean_Mp,
+                self.cuda_graph_lean_Lp,
+                self.cuda_graph_lean_Op,
+                self.cuda_graph_lean_locks,
+            ) = lean_bufs
 
         if cuda_graph_num_kv_splits_buf is None:
             self.cuda_graph_num_kv_splits = torch.full(
@@ -1523,11 +1547,11 @@ class TritonAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             # The DCP window verify packs no rail (2.25 GiB a rank for K3.1's draft).
-            rail_tokens = (
-                0 if self.mla_dcp_window_verify is not None else max_num_tokens
-            )
+            # Every non-multistep mode packs one prefix per request (<= max_bs),
+            # not one per query token.
+            rail_reqs = 0 if self.mla_dcp_window_verify is not None else max_bs
             self.cuda_graph_kv_indices = torch.zeros(
-                (rail_tokens * self.max_kv_len),
+                (rail_reqs * self.max_kv_len),
                 dtype=torch.int64,
                 device=self.device,
             )
@@ -1551,9 +1575,7 @@ class TritonAttnBackend(AttentionBackend):
         # buffer (refilled at replay from out_cache_loc).
         self.cuda_graph_window_kv_indices = {
             name: (
-                torch.zeros(
-                    (max_num_tokens * window,), dtype=torch.int64, device=self.device
-                )
+                torch.zeros((max_bs * window,), dtype=torch.int64, device=self.device)
                 if kv_indices_buf is None
                 else torch.zeros_like(kv_indices_buf)
             )
@@ -1606,6 +1628,9 @@ class TritonAttnBackend(AttentionBackend):
         pre-allocated write-target buffer views, by sub-pool.
         """
         if forward_mode.is_decode_or_idle():
+            assert self.runs_decode, (
+                "TritonAttnBackend captured a decode CUDA graph after runs_decode was disabled."
+            )
             return ForwardMetadata(
                 attn_logits=self.cuda_graph_attn_logits,
                 attn_lse=self.cuda_graph_attn_lse,
@@ -3516,13 +3541,30 @@ class TritonMultiStepDraftBackend:
                 device=self.device,
             )
 
+        # Draft steps run sequentially on the same CUDA stream inside one graph,
+        # so all step backends can safely reuse step 0's decode partial buffers.
+        shared_kwargs: dict = {}
         for i in range(self.speculative_num_steps - 1):
-            self.attn_backends[i].init_cuda_graph_state(
+            backend = self.attn_backends[i]
+            backend.init_cuda_graph_state(
                 max_bs,
                 max_num_tokens,
                 kv_indices_buf=self.cuda_graph_kv_indices[i],
                 cuda_graph_num_kv_splits_buf=self.cuda_graph_num_kv_splits,
+                **shared_kwargs,
             )
+            if not shared_kwargs:
+                shared_kwargs = {
+                    "attn_logits_buf": backend.cuda_graph_attn_logits,
+                    "extra_attn_logits_buf": backend.cuda_graph_extra_attn_logits,
+                    "attn_lse_buf": backend.cuda_graph_attn_lse,
+                    "lean_bufs": (
+                        backend.cuda_graph_lean_Mp,
+                        backend.cuda_graph_lean_Lp,
+                        backend.cuda_graph_lean_Op,
+                        backend.cuda_graph_lean_locks,
+                    ),
+                }
 
     def init_forward_metadata_out_graph(
         self,

@@ -52,6 +52,10 @@ _LARGE_VRAM_SPECULATIVE_VERIFY_TOKEN_BUDGET = 512
 # matches memory_hook.py's 80 GB+ datacenter GPU tier (H100 reports ~81,559 MiB)
 _LARGE_VRAM_THRESHOLD_MB = 60 * 1024
 _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN = 8
+# Reserve the bulk of non-static headroom (1 - mem_fraction_static) for prefill
+# activations, graph capture pools, and allocator slack; Triton static graph
+# buffers + draft_probs must fit within this fraction.
+_SPECULATIVE_GRAPH_HEADROOM_FRACTION = 0.15
 
 
 _A2A_DISPATCH_TOKEN_ENVS = {
@@ -151,12 +155,272 @@ def _a2a_max_running_requests(
     return tightest
 
 
+def _first_positive_int(*values: Any) -> Optional[int]:
+    for val in values:
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
+def _first_positive_attr(
+    objs: tuple[Any, ...], attrs: tuple[str, ...]
+) -> Optional[int]:
+    for obj in objs:
+        if obj is None:
+            continue
+        for attr in attrs:
+            val = getattr(obj, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+    return None
+
+
+def _extract_model_attention_dims(
+    server_args: ServerArgs, view: Any
+) -> tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+    """Best-effort ``(context_len, num_heads, v_head_dim, vocab_size)`` lookup.
+
+    Tolerates minimal mock ``_model_config`` objects in unit tests and avoids
+    loading HF configs for dummy paths.
+    """
+    model_config = getattr(server_args, "_model_config", None)
+    if model_config is None and (view.model_path or "").lower() not in (
+        "",
+        "none",
+        "dummy",
+    ):
+        try:
+            model_config = model_config_of(server_args)
+        except Exception:
+            model_config = None
+
+    hf_config = getattr(model_config, "hf_config", None) if model_config else None
+    hf_text_config = (
+        getattr(model_config, "hf_text_config", None) if model_config else None
+    )
+    if hf_text_config is None and hf_config is not None:
+        get_text_cfg = getattr(hf_config, "get_text_config", None)
+        hf_text_config = (
+            get_text_cfg()
+            if callable(get_text_cfg)
+            else getattr(hf_config, "text_config", None) or hf_config
+        )
+
+    sources = (model_config, hf_text_config, hf_config)
+    context_len = _first_positive_int(
+        view.context_length,
+        _first_positive_attr(sources, ("context_len", "max_position_embeddings")),
+    )
+
+    max_heads = None
+    get_max_heads = getattr(model_config, "get_max_num_attention_heads", None)
+    if callable(get_max_heads):
+        try:
+            max_heads = get_max_heads()
+        except Exception:
+            max_heads = None
+    num_heads = _first_positive_int(
+        max_heads,
+        _first_positive_attr(sources, ("num_attention_heads",)),
+    )
+
+    v_head_dim = _first_positive_attr(sources, ("v_head_dim", "head_dim"))
+    if v_head_dim is None and num_heads is not None:
+        hidden_size = _first_positive_attr(sources, ("hidden_size",))
+        if hidden_size is not None and hidden_size >= num_heads:
+            v_head_dim = hidden_size // num_heads
+
+    vocab_size = _first_positive_attr(sources, ("vocab_size",))
+    return context_len, num_heads, v_head_dim, vocab_size
+
+
+def _resolve_triton_max_kv_splits(view: Any, context_len: int) -> int:
+    """Mirror ``TritonAttnBackend.__init__``'s ``max_kv_splits`` calculation."""
+    if view.enable_deterministic_inference:
+        split_tile_size = envs.SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE.get()
+    else:
+        split_tile_size = view.triton_attention_split_tile_size
+    if split_tile_size is not None and split_tile_size > 0:
+        return (context_len + int(split_tile_size) - 1) // int(split_tile_size)
+    return max(1, int(view.triton_attention_num_kv_splits or 8))
+
+
+def _resolve_speculative_candidate_steps(view: Any) -> tuple[int, ...]:
+    if not view.speculative_adaptive:
+        return (int(view.speculative_num_steps or 1),)
+    from sglang.srt.speculative.adaptive_spec_params import (
+        resolve_candidate_steps_from_config,
+    )
+
+    try:
+        return tuple(
+            resolve_candidate_steps_from_config(
+                cfg_path=view.speculative_adaptive_config
+            )
+        )
+    except Exception:
+        return (int(view.speculative_num_steps or 1),)
+
+
+def _speculative_graph_buffer_bytes_per_req(
+    server_args: ServerArgs,
+    view: Any,
+    draft_tokens: int,
+    attn_dp_size: int,
+) -> int:
+    """Estimate per-rank static CUDA-graph buffer bytes per request for Triton
+    speculative phases and rejection-sampling draft probabilities."""
+    prefill_backend, decode_backend = attention_backends_of(view)
+    spec_attn_mode = view.speculative_attention_mode
+    target_verify_backend = (
+        decode_backend if spec_attn_mode == "decode" else prefill_backend
+    )
+    draft_override = view.speculative_draft_attention_backend
+    draft_decode_backend = draft_override or decode_backend
+    draft_extend_backend = draft_override or target_verify_backend
+
+    algo = (view.speculative_algorithm or "").upper()
+    is_eagle_family = algo in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE")
+    target_uses_triton = decode_backend == "triton" or (
+        spec_attn_mode == "prefill" and prefill_backend == "triton"
+    )
+    draft_decode_uses_triton = (
+        is_eagle_family
+        and not view.enable_multi_layer_eagle
+        and draft_decode_backend == "triton"
+    )
+    frozen_kv_uses_triton = algo == "FROZEN_KV_MTP" and draft_decode_backend == "triton"
+    draft_extend_uses_triton = (
+        is_eagle_family
+        and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
+        and draft_extend_backend == "triton"
+    )
+    dflash_draft_uses_triton = (
+        algo in ("DFLASH", "DSPARK") and (draft_override or prefill_backend) == "triton"
+    )
+    uses_rejection_sampling = bool(
+        view.speculative_use_rejection_sampling
+    ) and algo in (
+        "EAGLE",
+        "EAGLE3",
+        "NEXTN",
+    )
+
+    if not (
+        target_uses_triton
+        or draft_decode_uses_triton
+        or frozen_kv_uses_triton
+        or draft_extend_uses_triton
+        or dflash_draft_uses_triton
+        or uses_rejection_sampling
+    ):
+        return 0
+
+    context_len, num_heads, v_head_dim, vocab_size = _extract_model_attention_dims(
+        server_args, view
+    )
+    topk = max(1, int(view.speculative_eagle_topk or 1))
+    attn_tp_size = max(1, max(1, int(view.tp_size or 1)) // attn_dp_size)
+    dcp_size = max(1, int(view.dcp_size or 1))
+    draft_window = view.speculative_draft_window_size
+    draft_sink = int(view.speculative_draft_sink_size or 0)
+
+    decode_partials_per_req = 0
+    if context_len is not None and num_heads is not None and v_head_dim is not None:
+        local_heads = max(1, (num_heads // attn_tp_size) * dcp_size)
+        max_kv_splits = _resolve_triton_max_kv_splits(view, context_len)
+        # float32 attn_logits (v_head_dim) + float32 attn_lse (1)
+        decode_partials_per_req = (
+            topk * local_heads * max_kv_splits * (v_head_dim + 1) * 4
+        )
+
+    total_bytes = 0
+    for steps in _resolve_speculative_candidate_steps(view):
+        verify_width = (steps + 1) if view.speculative_adaptive else draft_tokens
+
+        if context_len is not None:
+            # target_verify: kv_indices (int64) + FULL_MASK verify_mask (uint8)
+            if target_uses_triton:
+                total_bytes += context_len * 8 + verify_width * (
+                    context_len + verify_width
+                )
+
+            # draft_extend: kv_indices (int64), once per step in multi-layer EAGLE
+            if draft_extend_uses_triton:
+                extend_copies = steps if view.enable_multi_layer_eagle else 1
+                total_bytes += extend_copies * context_len * 8
+
+            # DFLASH / DSPARK draft verify: kv_indices (int64)
+            if dflash_draft_uses_triton:
+                dflash_kv_len = (
+                    min(context_len, int(draft_window))
+                    if draft_window is not None
+                    else context_len
+                )
+                total_bytes += dflash_kv_len * 8
+
+            # draft_decode: shared attn_logits + attn_lse + per-step kv_indices
+            if (draft_decode_uses_triton and steps > 1) or frozen_kv_uses_triton:
+                if draft_decode_uses_triton:
+                    draft_kv_len = (
+                        min(context_len, int(draft_window) + draft_sink + steps)
+                        if draft_window is not None
+                        else context_len
+                    )
+                    total_bytes += steps * topk * draft_kv_len * 8
+                else:
+                    total_bytes += topk * context_len * 8
+                total_bytes += decode_partials_per_req
+
+        # Rejection sampling draft_probs buffer + per-step outputs in graph pool
+        if uses_rejection_sampling and vocab_size is not None and steps > 0:
+            total_bytes += steps * vocab_size * 4
+
+    return total_bytes
+
+
+def _vram_headroom_max_running_requests(
+    server_args: ServerArgs,
+    view: Any,
+    gpu_mem_mb: int,
+    draft_tokens: int,
+    attn_dp_size: int,
+) -> Optional[int]:
+    """Bound global default ``max_running_requests`` so static speculative CUDA
+    graph buffers fit within non-static VRAM headroom."""
+    cg_config = view.cuda_graph_config
+    if cg_config is not None and cg_config.decode.backend == Backend.DISABLED:
+        return None
+    auto_kv = getattr(server_args, "_auto_kv_sizing_decision", None)
+    if auto_kv is not None and auto_kv.active:
+        return None
+    mem_fraction_static = view.mem_fraction_static
+    if mem_fraction_static is None or not (0.0 < float(mem_fraction_static) < 1.0):
+        return None
+
+    bytes_per_req = _speculative_graph_buffer_bytes_per_req(
+        server_args, view, draft_tokens, attn_dp_size
+    )
+    if bytes_per_req <= 0:
+        return None
+
+    non_static_bytes = (1.0 - float(mem_fraction_static)) * gpu_mem_mb * 1024 * 1024
+    budget_bytes = non_static_bytes * _SPECULATIVE_GRAPH_HEADROOM_FRACTION
+    per_rank_cap = int(budget_bytes // bytes_per_req)
+    return (
+        (per_rank_cap * attn_dp_size)
+        // _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN
+        * _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN
+    )
+
+
 def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
     """Resolve the default speculative max_running_requests without exceeding GPU or A2A budgets.
 
     Small-VRAM (<60 GiB), non-CUDA, and unknown-capacity devices keep the legacy 48 cap.
     On >=80 GiB CUDA/ROCm GPUs, scales up to 128 within a 512-token verify budget while
-    staying within decode CUDA graph max_bs and MoE A2A dispatch token limits.
+    staying within decode CUDA graph max_bs, MoE A2A dispatch token limits, and
+    non-static VRAM headroom for Triton speculative CUDA graph buffers.
     """
     view = resolved_view(server_args)
     if not view.device.startswith("cuda"):
@@ -201,6 +465,13 @@ def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
         a2a_cap = _a2a_max_running_requests(server_args, view, tokens_per_req)
         if a2a_cap is not None:
             cap = min(cap, a2a_cap)
+
+        # 4. stay inside non-static VRAM headroom for static Triton graph buffers
+        vram_cap = _vram_headroom_max_running_requests(
+            server_args, view, gpu_mem, int(draft_tokens), attn_dp_size
+        )
+        if vram_cap is not None:
+            cap = min(cap, vram_cap)
 
     return max(_DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS, cap)
 
