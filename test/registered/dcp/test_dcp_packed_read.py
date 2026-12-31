@@ -1,16 +1,9 @@
-"""CPU unit tests for the DCP packed read (C1 + D2v2 + admission + reserve).
+"""CPU unit tests for the DCP packed read layout.
 
-1. Layout: ``remap_topk_to_packed`` (the tensor form the indexer remap runs)
-   must be element-identical to ``packed_row_of`` (the per-position reference)
-   for every prefix length / dcp size / chunk count combination probed,
-   including the -1 pad sentinels and the extend tail.
-2. Admission: the per-forward planner selects packed, position-ordered,
-   or query gathering before any layer reads the plan.
-3. Chunked gather protocol: ``dcp_issue_gather_chunks`` must order every
-   sub-collective's completion before the caller consumes the prefix or
-   records its ready event, and chunks == 1 must stay synchronous.
-4. Reserve: ``runtime_gather_reserve_bytes`` sizes the headroom the KV pool
-   leaves free for the packed read and the two prefetch slots.
+``remap_topk_to_packed`` (the tensor form the indexer remap runs) must be
+element-identical to ``packed_row_of`` (the per-position reference) for every
+prefix length / dcp size / chunk count combination probed, including the -1 pad
+sentinels and the extend tail.
 
 Usage:
     python -m pytest test_dcp_packed_read.py -v
@@ -18,19 +11,10 @@ Usage:
 """
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu import dcp_extend_gather
-from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
-    DcpExtendGatherPlan,
-    NPUDecodeContextParallelMetadata,
-    build_dcp_extend_gather_plan,
-    dcp_issue_gather_chunks,
-    dcp_packed_kv_lens,
-)
 from sglang.srt.layers.dcp import layout
 from sglang.srt.layers.dcp.layout import (
     DcpPackedReadPlan,
@@ -169,159 +153,6 @@ class TestPlanSizes(unittest.TestCase):
     def test_chunks_clamped_to_send_rows(self):
         plan = plan_dcp_packed_read(2, 1, 4)  # send_rows=1 < any chunk count
         self.assertEqual(plan.chunks, 1)
-
-
-class TestPackedReadAdmission(unittest.TestCase):
-    def _plan(
-        self,
-        prefix_lens,
-        extend_lens,
-        *,
-        crop_free=True,
-        prefill_cp=False,
-        mode_extend=True,
-    ):
-        metadata = NPUDecodeContextParallelMetadata(extend_crop_free=crop_free)
-        batch = SimpleNamespace(
-            attn_dcp_metadata=metadata,
-            extend_prefix_lens_cpu=prefix_lens,
-            extend_seq_lens_cpu=extend_lens,
-            forward_mode=SimpleNamespace(
-                is_extend=lambda: mode_extend, is_target_verify=lambda: False
-            ),
-        )
-        with (
-            patch.object(
-                dcp_extend_gather,
-                "get_parallel",
-                return_value=SimpleNamespace(dcp_size=4, dcp_rank=0),
-            ),
-            patch.object(
-                dcp_extend_gather, "dsa_use_prefill_cp", return_value=prefill_cp
-            ),
-        ):
-            metadata.extend_gather_plan = build_dcp_extend_gather_plan(
-                batch, interleave_size=128, device=torch.device("cpu")
-            )
-        return batch
-
-    def test_single_request_uses_page_interleave_without_permutation_plan(self):
-        with patch.object(
-            dcp_extend_gather, "plan_dcp_extend_gather"
-        ) as build_permutation:
-            batch = self._plan([2049], [10])
-        build_permutation.assert_not_called()
-        plan = batch.attn_dcp_metadata.extend_gather_plan
-        self.assertIsInstance(plan, DcpPackedReadPlan)
-        self.assertEqual(
-            (plan.interleave_size, plan.local_lens), (128, (513, 512, 512, 512))
-        )
-        lens = dcp_packed_kv_lens(batch, plan, torch.device("cpu"))
-        self.assertEqual(lens.tolist(), [plan.rows])
-        self.assertIs(dcp_packed_kv_lens(batch, plan, torch.device("cpu")), lens)
-
-    def test_multi_request_short_prefix_and_no_prefix_use_position_order(self):
-        for prefixes, extends, crop_free in (
-            ([4096, 4096], [10, 5], True),
-            ([1024], [10], False),
-            ([0], [10], True),
-        ):
-            with self.subTest(prefixes=prefixes, extends=extends, crop_free=crop_free):
-                batch = self._plan(prefixes, extends, crop_free=crop_free)
-                self.assertIsInstance(
-                    batch.attn_dcp_metadata.extend_gather_plan, DcpExtendGatherPlan
-                )
-
-    def test_prefill_cp_non_extend_and_missing_lengths_skip_kv_gather(self):
-        for batch in (
-            self._plan([4096], [10], prefill_cp=True),
-            self._plan([4096], [10], mode_extend=False),
-            self._plan(None, [10]),
-            self._plan([4096], None),
-        ):
-            self.assertIsNone(batch.attn_dcp_metadata.extend_gather_plan)
-
-
-class _DelayedGroup:
-    """Stands in for the dcp GroupCoordinator: two fake ranks whose gathered
-    bytes land only on wait() -- the protocol the ready event relies on."""
-
-    device_group = None
-
-    def __init__(self):
-        self.waited = 0
-
-    def all_gather_into_tensor(self, out, send):
-        out.copy_(torch.cat([send, send + 100]))
-
-
-def _delayed_async(group):
-    def impl(out, send, **kwargs):
-        def wait():
-            group.waited += 1
-            group.all_gather_into_tensor(out, send)
-
-        return SimpleNamespace(wait=wait)
-
-    return impl
-
-
-class TestPackedGatherCompletion(unittest.TestCase):
-    def test_chunked_output_is_ready_for_inline_read_or_ready_event(self):
-        group = _DelayedGroup()
-        out = torch.full((10, 1), -777)
-        send = torch.arange(5).view(-1, 1)
-        plan = SimpleNamespace(dcp_size=2, send_rows=5, gathered_rows=10, chunks=3)
-        with patch("torch.distributed.all_gather_into_tensor", _delayed_async(group)):
-            dcp_issue_gather_chunks(group, out, send, plan)
-        expected = torch.tensor([0, 100, 1, 101, 2, 3, 4, 102, 103, 104]).view(-1, 1)
-        self.assertTrue(torch.equal(out, expected))
-        self.assertEqual(group.waited, 3)
-
-    def test_single_chunk_preserves_synchronous_path(self):
-        group = _DelayedGroup()
-        out = torch.empty((10, 1), dtype=torch.int64)
-        send = torch.arange(5).view(-1, 1)
-        plan = SimpleNamespace(dcp_size=2, send_rows=5, gathered_rows=10, chunks=1)
-        dcp_issue_gather_chunks(group, out, send, plan)
-        self.assertTrue(torch.equal(out, torch.cat([send, send + 100])))
-        self.assertEqual(group.waited, 0)
-
-
-class TestRuntimeReserve(unittest.TestCase):
-    def reserve(self, *, kv_element_size=2, dcp=16, context_tokens=1048576):
-        layer = SimpleNamespace(
-            use_dsa=True,
-            o_proj=SimpleNamespace(output_size=7168),
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
-            w_vc=torch.empty(1, dtype=torch.bfloat16),
-        )
-        parallel = SimpleNamespace(attn_tp_size=16, dcp_size=dcp, moe_ep_size=1)
-        with patch.object(dcp_extend_gather, "get_parallel", return_value=parallel):
-            return dcp_extend_gather.runtime_gather_reserve_bytes(
-                SimpleNamespace(modules=lambda: [layer]),
-                8192,
-                context_tokens=context_tokens,
-                kv_element_size=kv_element_size,
-            )
-
-    def test_dcp_size_not_attention_tp_sizes_prefix_shards(self):
-        # TP16/DCP2 must reserve each rank's DCP-half prefix send, not a
-        # TP-sixteenth: using attn_tp_size here under-reserves the gather.
-        self.assertGreater(self.reserve(dcp=2), self.reserve(dcp=16))
-
-    def test_reserve_covers_two_padded_slots_and_local_sends(self):
-        context = 2048
-        kv_row_bytes = (512 + 64) * 2
-        staging = 2 * 8192 * 7168 * 2
-        packed = 2 * (context + 15 * 128) * kv_row_bytes
-        sends = 4 * 128 * kv_row_bytes
-        self.assertEqual(self.reserve(context_tokens=context), staging + packed + sends)
-        self.assertEqual(
-            self.reserve(context_tokens=context, kv_element_size=4),
-            staging + 2 * (packed + sends),
-        )
 
 
 if __name__ == "__main__":

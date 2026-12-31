@@ -26,7 +26,7 @@ class CanaryViolationAssertMixin:
     ) -> None:
         suffix = "" if target_group is None else f"_{target_group.name}"
         self.assert_violation_logged_any(
-            launch_tag_patterns=(f"HEAD_*{suffix}", f"TAIL_*{suffix}"),
+            launch_tag_patterns=(f"HEAD*{suffix}", f"TAIL*{suffix}"),
             fail_reason=fail_reason,
             side=side,
             flush_wait_seconds=flush_wait_seconds,
@@ -42,7 +42,7 @@ class CanaryViolationAssertMixin:
         max_retries: int = 4,
     ) -> None:
         self.assert_violation_logged_any(
-            launch_tag_patterns=(f"SWEEP_*_{target_group.name}",),
+            launch_tag_patterns=(f"SWEEP*_{target_group.name}",),
             fail_reason=fail_reason,
             side=side,
             flush_wait_seconds=flush_wait_seconds,

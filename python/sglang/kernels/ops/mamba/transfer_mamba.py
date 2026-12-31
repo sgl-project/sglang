@@ -15,14 +15,21 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.jit.utils import cache_once, is_hip_runtime, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
+from sglang.kernels.ops.kvcache.hicache import hicache_host_link_block_quota
 
 if TYPE_CHECKING:
     import torch
     from tvm_ffi.module import Module
 
 logger = logging.getLogger(__name__)
+
+
+@cache_once
+def _block_quota() -> int:
+    # ROCm keeps its original two CTAs; more is unmeasured there.
+    return 2 if is_hip_runtime() else hicache_host_link_block_quota()
 
 
 @cache_once
@@ -57,6 +64,7 @@ def transfer_kv_mamba_pf_lf(
         layer_id,
         item_size,
         src_layout_dim,
+        _block_quota(),
     )
 
 
@@ -80,4 +88,5 @@ def transfer_kv_mamba_lf_pf(
         item_size,
         dst_layout_dim,
         num_layers,
+        _block_quota(),
     )

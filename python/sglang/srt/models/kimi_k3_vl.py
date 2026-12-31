@@ -41,15 +41,9 @@ from sglang.srt.layers.attention.vision_auto import VisionAutoAttention
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
 from sglang.srt.runtime_context import get_context, get_exec, get_mm, get_platform
-from sglang.srt.utils import (
-    get_device_capability,
-    is_cuda,
-    is_hip,
-    print_info_once,
-)
+from sglang.srt.utils import get_device_capability, is_cuda, print_info_once
 from sglang.srt.utils.aiter import use_aiter
 
-_is_hip = is_hip()
 _use_aiter = use_aiter()
 
 if _use_aiter:
@@ -349,8 +343,8 @@ class MoonVision3dPatchEmbed(nn.Module):
         grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
         position_embeddings: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # MIOpen can overflow grid_size for some patch shapes. Prefer AITER's
-        # Triton convolution on AMD, with an equivalent linear fallback.
+        # Each input is one patch. Linear projection avoids cuDNN engine-selection
+        # failures and MIOpen grid-size overflow.
         if _use_aiter:
             x = aiter_conv2d(
                 x,
@@ -360,10 +354,8 @@ class MoonVision3dPatchEmbed(nn.Module):
                 padding=(0, 0),
                 dilation=(1, 1),
             ).view(x.size(0), -1)
-        elif _is_hip:
-            x = F.linear(x.flatten(1), self.proj.weight.flatten(1), self.proj.bias)
         else:
-            x = self.proj(x).view(x.size(0), -1)
+            x = F.linear(x.flatten(1), self.proj.weight.flatten(1), self.proj.bias)
         return self.pos_emb(
             x,
             grid_thws,
