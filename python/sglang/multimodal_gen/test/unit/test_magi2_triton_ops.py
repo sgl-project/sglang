@@ -212,3 +212,99 @@ def test_fused_attn_head_gate_and_swiglu7_parity():
     )
     with set_forward_context(0, None, forward_batch=lossless_batch, quality="lossless"):
         assert torch.equal(swiglu7_interleaved(ug), f_sw)
+
+
+@torch.inference_mode()
+def test_single_modality_cuda_graph_capture_and_small_stream_out_pad():
+    torch.manual_seed(53)
+    num_modality = 3
+    mod_id = torch.tensor([2], device="cuda", dtype=torch.int64)
+
+    # Small num_stream=2 gives out_dim=8 < 16, exercising OUT_PAD=max(16, ...).
+    t_bcast, s_small, c = 17, 2, 256
+    streams_small = torch.randn(
+        t_bcast, s_small, c, device="cuda", dtype=torch.bfloat16
+    )
+    norm_small = (
+        Magi2ModalityRMSNorm(s_small * c, num_modality=num_modality).cuda().bfloat16()
+    )
+    norm_small.weight.normal_(1.0, 0.1)
+    mhc_small = Magi2MHC(num_stream=s_small, hidden_size=c).cuda()
+    mhc_small.phi_fused.normal_(0.0, 0.02)
+
+    normed_ref = _modality_rmsnorm_ref(
+        streams_small.flatten(1), norm_small, mod_id.expand(t_bcast)
+    )
+    hp_ref, hpo_ref, hr_ref = mhc_small.project(normed_ref)
+    fused_small = ops.fused_mhc_norm_project(
+        streams_small,
+        norm_small.weight,
+        mhc_small.phi_fused,
+        mod_id,
+        num_modality=num_modality,
+        num_stream=s_small,
+        eps=norm_small.eps,
+    )
+    assert fused_small is not None
+    hp_f, hpo_f, hr_f = fused_small
+    assert (hp_f - hp_ref).abs().max().item() < 1e-4
+    assert (hpo_f - hpo_ref).abs().max().item() < 1e-4
+    assert (hr_f - hr_ref).abs().max().item() < 1e-4
+
+    # Single-token (ids.numel() == 1) calls must capture in a CUDA Graph without D2H sync.
+    x1 = torch.randn(1, 256, device="cuda", dtype=torch.bfloat16)
+    norm1 = Magi2ModalityRMSNorm(256, num_modality=num_modality).cuda().bfloat16()
+    norm1.weight.normal_(1.0, 0.1)
+    streams1 = torch.randn(1, s_small, c, device="cuda", dtype=torch.bfloat16)
+    qkv1 = torch.randn(1, (8 + 2 * 4) * 128, device="cuda", dtype=torch.bfloat16)
+    rope1 = torch.randn(1, 96, device="cuda", dtype=torch.float32)
+    qn = Magi2ModalityRMSNorm(128, num_modality=num_modality).cuda().bfloat16()
+    kn = Magi2ModalityRMSNorm(128, num_modality=num_modality).cuda().bfloat16()
+    qn.weight.normal_(1.0, 0.1)
+    kn.weight.normal_(1.0, 0.1)
+
+    def _run():
+        y_rms = ops.fused_modality_rmsnorm(
+            x1, norm1.weight, mod_id, num_modality=num_modality, eps=norm1.eps
+        )
+        hp, hpo, hr = ops.fused_mhc_norm_project(
+            streams1,
+            norm_small.weight,
+            mhc_small.phi_fused,
+            mod_id,
+            num_modality=num_modality,
+            num_stream=s_small,
+            eps=norm_small.eps,
+        )
+        q, k = ops.fused_qkv_qk_norm_partial_rope(
+            qkv1,
+            rope1,
+            qn.weight,
+            kn.weight,
+            mod_id,
+            num_heads=8,
+            num_kv_heads=4,
+            head_dim=128,
+            num_modality=num_modality,
+            q_eps=qn.eps,
+            k_eps=kn.eps,
+        )
+        return y_rms, hp, hpo, hr, q, k
+
+    eager = _run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = _run()
+    graph.replay()
+    torch.cuda.synchronize()
+    for actual, expected in zip(captured, eager):
+        assert torch.equal(actual, expected)
+
+    # Updating mod_id in-place on device must take effect on graph replay.
+    mod_id.fill_(1)
+    eager_mod1 = _run()
+    graph.replay()
+    torch.cuda.synchronize()
+    for actual, expected in zip(captured, eager_mod1):
+        assert torch.equal(actual, expected)

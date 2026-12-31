@@ -332,6 +332,7 @@ class TestHiDreamO1MaskedGQA(unittest.TestCase):
 
     @unittest.skipUnless(
         torch.cuda.is_available()
+        and torch.version.hip is None
         and torch.cuda.get_device_capability() in ((10, 0), (10, 3)),
         "requires SM100 or SM103",
     )
@@ -694,8 +695,13 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
             ),
             sigmas=[1.0, 0.5, 0.25],
         )
-        for cap, expected in (((10, 0), True), ((10, 3), True), ((9, 0), False)):
-            with self.subTest(capability=cap):
+        for hip, cap, expected in (
+            (None, (10, 0), True),
+            (None, (10, 3), True),
+            (None, (9, 0), False),
+            ("6.3.0", (10, 3), False),
+        ):
+            with self.subTest(hip=hip, capability=cap):
                 ctx = SimpleNamespace(
                     target_dtype=torch.bfloat16,
                     latents=SimpleNamespace(device=torch.device("cuda", 0)),
@@ -703,8 +709,9 @@ class TestHiDreamO1MixedAttention(unittest.TestCase):
                     timesteps=[0, 1, 2],
                     extra={},
                 )
-                with patch.object(
-                    torch.cuda, "get_device_capability", return_value=cap
+                with (
+                    patch.object(torch.version, "hip", hip),
+                    patch.object(torch.cuda, "get_device_capability", return_value=cap),
                 ):
                     _maybe_attach_attention_schedule(batch, ctx)
                 self.assertEqual("attention_schedule" in ctx.extra, expected)

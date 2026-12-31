@@ -1413,6 +1413,7 @@ def _maybe_attach_attention_schedule(batch: Req, ctx: DenoisingContext) -> None:
         and params.skip_softmax_params is None
         and ctx.target_dtype == torch.bfloat16
         and ctx.latents.device.type == "cuda"
+        and torch.version.hip is None
         and torch.cuda.get_device_capability(ctx.latents.device) in ((10, 0), (10, 3))
     ):
         # The final scheduler sigma is the terminal value, without a DiT call.
