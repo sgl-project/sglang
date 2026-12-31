@@ -292,6 +292,9 @@ sglang serve --model-path <model> --anthropic-thread-cache-mb 512
 Without the flag no history is kept, and a request carrying `thread` gets the
 `thread_unsupported_request` error.
 
+Send `anthropic-beta: message-threads-2026-08-12` on every `create` and `continue` request.
+The Anthropic SDK thread helper adds this header automatically.
+
 - Threads live in the server process and expire after 10 idle minutes. After expiry, eviction, a restart,
   or on another replica, a `continue` answers `thread_not_found` and the client sends the whole
   conversation again, which the SDK thread helper does by itself.

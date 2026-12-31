@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 # Anthropic asks clients to plan for 5 minutes and keeps a thread at most 1 hour.
 _IDLE_SECONDS = 600
 _MAX_THREADS = 1024
+_THREAD_BETA = "message-threads-2026-08-12"
 # Anthropic's fixed fields that this server reads: every continue must repeat them.
 _FIXED_FIELDS = {"model", "tool_choice", "thinking", "output_config"}
 
@@ -85,6 +86,12 @@ class AnthropicThreads:
             for header in raw_request.headers.getlist("anthropic-beta")
             for beta in header.split(",")
         )
+        if _THREAD_BETA not in betas:
+            return _error(
+                400,
+                "invalid_request_error",
+                f"Set anthropic-beta: {_THREAD_BETA} to use message threads.",
+            )
         fixed = request.model_dump(include=_FIXED_FIELDS) | {"anthropic-beta": betas}
         size = len(await raw_request.body())
         full = request.model_copy(update={"thread": None})

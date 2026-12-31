@@ -2039,13 +2039,16 @@ class TestMessageThreads(unittest.TestCase):
     }
     LOST = (404, "thread_not_found")
 
-    def _send(self, serving, key="a", **fields):
+    def _send(self, serving, key="a", beta="message-threads-2026-08-12", **fields):
         """The status, and the reply id or the error code."""
         request = AnthropicMessagesRequest.model_validate(
             {"model": "test-model", "max_tokens": 16, **fields}
         )
+        headers = {"x-api-key": key}
+        if beta is not None:
+            headers["anthropic-beta"] = beta
         raw = SimpleNamespace(
-            headers=Headers({"x-api-key": key}), body=AsyncMock(return_value=b"{}")
+            headers=Headers(headers), body=AsyncMock(return_value=b"{}")
         )
 
         async def run():
@@ -2151,6 +2154,21 @@ class TestMessageThreads(unittest.TestCase):
         response = asyncio.run(serving.handle_count_tokens(request, object()))
         self.assertEqual(response.status_code, 400)
         self.assertIn("thread", json.loads(response.body)["error"]["message"])
+
+    def test_thread_requires_beta_on_every_turn(self):
+        """Enabling the cache must not retain conversations without client opt-in."""
+        chat = _ThreadChat()
+        serving = AnthropicServing(chat, thread_cache_mb=1)
+        create = {"messages": [self.FIRST], "thread": {"type": "create"}}
+        for beta in (None, "message-threads-2026-08-12-extra"):
+            self.assertEqual(self._send(serving, beta=beta, **create)[0], 400)
+        self.assertEqual(chat.prompts, [])
+
+        betas = "other-beta, message-threads-2026-08-12"
+        status, created = self._send(serving, beta=betas, **create)
+        self.assertEqual(status, 200)
+        self.assertEqual(self._continue(serving, created, beta=None), (400, None))
+        self.assertEqual(self._continue(serving, created, beta=betas)[0], 200)
 
     def test_no_history_is_kept_unless_enabled(self):
         serving = AnthropicServing(_ThreadChat())
