@@ -126,26 +126,27 @@ sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct --disaggregation-mode
 sgl-router --model-id meta-llama/Llama-3.1-8B-Instruct --no-tokenizer --worker-urls http://127.0.0.1:30000 http://127.0.0.1:30001 --host 0.0.0.0 --port 8000
 
 # send profiling request targeting prefill workers
-python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000
+python -m sglang.benchmark.server_traffic --backend sglang --base-url http://127.0.0.1:8000 --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000
 ```
 
 #### Profile Decode Workers
 
 ```bash Command
 # send profiling request targeting decode workers
-python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001
+python -m sglang.benchmark.server_traffic --backend sglang --base-url http://127.0.0.1:8000 --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --sharegpt-output-len 100 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001
 ```
 
 #### Important Notes
 
+- Send benchmark traffic to the router with `--base-url`. The worker URLs are only used to start and stop profiling.
 - `--profile-prefill-url` and `--profile-decode-url` are **mutually exclusive** - you cannot profile both at the same time
 - Both options support multiple worker URLs for multi-instance setups:
   ```bash Command
   # Profile multiple prefill workers
-  python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000 http://127.0.0.1:30002
+  python -m sglang.benchmark.server_traffic --backend sglang --base-url http://127.0.0.1:8000 --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-prefill-url http://127.0.0.1:30000 http://127.0.0.1:30002
 
   # Profile multiple decode workers
-  python -m sglang.benchmark.server_traffic --backend sglang --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001 http://127.0.0.1:30003
+  python -m sglang.benchmark.server_traffic --backend sglang --base-url http://127.0.0.1:8000 --model meta-llama/Llama-3.1-8B-Instruct --num-prompts 10 --profile --pd-separated --profile-decode-url http://127.0.0.1:30001 http://127.0.0.1:30003
   ```
 - Make sure `SGLANG_TORCH_PROFILER_DIR` is set on all worker nodes before starting the servers
 - For more details on setting up PD disaggregation, see [PD Disaggregation Guide](../advanced_features/pd_disaggregation)
