@@ -398,6 +398,10 @@ def _ascend_conv(kernel, layer, x):
 
 def _ascend_gdn(kernel, normalize, q, k, v, g, beta):
     batch, length, heads, dim = v.shape
+    if q.shape[2] != heads:
+        groups = heads // q.shape[2]
+        q = q.repeat_interleave(groups, dim=2)
+        k = k.repeat_interleave(groups, dim=2)
     # The Ascend prefill kernel takes packed tokens and one state per prompt.
     state_shape = (heads, dim, k.shape[-1])
     chunks = batch * ((length + 63) // 64)
@@ -414,6 +418,43 @@ def _ascend_gdn(kernel, normalize, q, k, v, g, beta):
         ),
         scale=k.shape[-1] ** -0.5,
         chunk_state=state.new_empty((chunks, *state_shape)),
+    )
+    return out.reshape_as(v)
+
+
+def _torch_npu_gdn(kernel, q, k, v, g, beta):
+    batch, length, heads, dim = v.shape
+    dk = k.shape[-1]
+    if q.shape[2] != heads:
+        groups = heads // q.shape[2]
+        q = q.repeat_interleave(groups, dim=2)
+        k = k.repeat_interleave(groups, dim=2)
+    qn = (
+        F.normalize(q.float(), p=2, dim=-1, eps=1e-6)
+        .to(q.dtype)
+        .reshape(-1, heads, dk)
+        .contiguous()
+    )
+    kn = (
+        F.normalize(k.float(), p=2, dim=-1, eps=1e-6)
+        .to(k.dtype)
+        .reshape(-1, heads, dk)
+        .contiguous()
+    )
+    vn = v.reshape(-1, heads, dim).contiguous()
+    bn = beta.reshape(-1, heads).contiguous()
+    gn = g.reshape(-1, heads).float().contiguous()
+    state = v.new_zeros((batch, heads, dim, dk), dtype=torch.float32)
+    seq_lens = torch.full((batch,), length, dtype=torch.int32, device=v.device)
+    out, _ = kernel(
+        qn,
+        kn,
+        vn,
+        beta=bn,
+        initial_state=state,
+        actual_seq_lengths=seq_lens,
+        scale=dk**-0.5,
+        g=gn,
     )
     return out.reshape_as(v)
 
@@ -442,24 +483,33 @@ def _install_npu_prefill(model):
         torch_chunk_gated_delta_rule,
     )
 
-    conv = gdn = legacy = None
+    conv = gdn = native_gdn = legacy = None
+    l2norm_fwd = None
+    try:
+        import torch_npu
+
+        native_gdn = getattr(torch_npu, "npu_chunk_gated_delta_rule", None)
+    except (ImportError, OSError, AttributeError):
+        native_gdn = None
     try:
         from sgl_kernel_npu.operators.mamba import causal_conv1d as conv
-    except (ImportError, OSError) as exc:
+    except (ImportError, OSError, AttributeError) as exc:
         logger.warning("[magi2] Qwen using native convolution: %s", exc)
     try:
         from sgl_kernel_npu.operators.attention.gdn import chunk_gated_delta_rule as gdn
         from sgl_kernel_npu.operators.norm import l2norm_fwd
-    except (ImportError, OSError):
+    except (ImportError, OSError, AttributeError):
         gdn = None
+        l2norm_fwd = None
         try:
             from sgl_kernel_npu.operators.attention.gdn import (
                 chunk_gated_delta_rule_npu as legacy,
             )
-        except (ImportError, OSError) as exc:
-            logger.warning("[magi2] Qwen using reference chunk GDN: %s", exc)
+        except (ImportError, OSError, AttributeError) as exc:
+            if native_gdn is None:
+                logger.warning("[magi2] Qwen using reference chunk GDN: %s", exc)
 
-    if conv is None and gdn is None and legacy is None:
+    if conv is None and gdn is None and native_gdn is None and legacy is None:
         return
 
     def convolve(layer, x):
@@ -467,7 +517,7 @@ def _install_npu_prefill(model):
         if conv is not None:
             try:
                 out = _ascend_conv(conv, layer, x)
-            except (RuntimeError, TypeError) as exc:
+            except (RuntimeError, TypeError, AttributeError) as exc:
                 if "out of memory" in str(exc).lower():
                     raise
                 logger.warning("[magi2] Qwen convolution fallback: %s", exc)
@@ -480,22 +530,39 @@ def _install_npu_prefill(model):
         )
 
     def delta_rule(q, k, v, g, beta):
-        nonlocal gdn, legacy
-        if gdn is not None or (legacy is not None and q.shape[0] == 1):
+        nonlocal gdn, native_gdn, legacy
+        if gdn is not None:
             try:
-                if gdn is not None:
-                    out = _ascend_gdn(gdn, l2norm_fwd, q, k, v, g, beta)
-                else:
-                    out = _legacy_npu_gdn(legacy, q, k, v, g, beta)
-            except (RuntimeError, TypeError) as exc:
+                out = _ascend_gdn(gdn, l2norm_fwd, q, k, v, g, beta)
+            except (RuntimeError, TypeError, AttributeError) as exc:
                 if "out of memory" in str(exc).lower():
                     raise
-                logger.warning("[magi2] Qwen chunk GDN fallback: %s", exc)
-                gdn = legacy = None
+                logger.warning("[magi2] Qwen Ascend GDN fallback: %s", exc)
+                gdn = None
             else:
-                logger.info_once(
-                    "[magi2] Qwen using %s chunk GDN", "Ascend" if gdn else "legacy"
-                )
+                logger.info_once("[magi2] Qwen using Ascend chunk GDN")
+                return out
+        if legacy is not None and q.shape[0] == 1:
+            try:
+                out = _legacy_npu_gdn(legacy, q, k, v, g, beta)
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                if "out of memory" in str(exc).lower():
+                    raise
+                logger.warning("[magi2] Qwen legacy GDN fallback: %s", exc)
+                legacy = None
+            else:
+                logger.info_once("[magi2] Qwen using legacy chunk GDN")
+                return out
+        if native_gdn is not None:
+            try:
+                out = _torch_npu_gdn(native_gdn, q, k, v, g, beta)
+            except (RuntimeError, TypeError, AttributeError) as exc:
+                if "out of memory" in str(exc).lower():
+                    raise
+                logger.warning("[magi2] Qwen torch_npu GDN fallback: %s", exc)
+                native_gdn = None
+            else:
+                logger.info_once("[magi2] Qwen using torch_npu chunk GDN")
                 return out
         return _legacy_npu_gdn(torch_chunk_gated_delta_rule, q, k, v, g, beta)
 
