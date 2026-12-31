@@ -125,6 +125,19 @@ class TestPolicyOrder(_ServerArgsTestCase):
                             priorities, sorted(priorities, reverse=not low_first)
                         )
 
+    def test_priority_fcfs_preserves_relative_order_as_the_queue_grows(self):
+        """Both paths must break priority ties on the same clock, including after requeue."""
+        queue = _mixed_queue(128)
+        for i, req in enumerate(queue):
+            req.time_stats.scheduler_recv_time = float(i)
+            req.time_stats.wait_queue_entry_time = float((127 - i) // 8)
+        first = queue[:16]
+        for low_first in (False, True):
+            planner = _make_planner("fcfs", priority=True, low_first=low_first)
+            expected = planner.calc_priority(first)
+            order = planner.calc_priority(queue)
+            self.assertEqual([r for r in order if r in first], expected)
+
     def test_cache_agnostic_policies_follow_their_defining_order(self):
         queue = _mixed_queue(8)
         with self.subTest("fcfs keeps arrival order"):

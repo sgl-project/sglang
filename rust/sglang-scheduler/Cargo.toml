@@ -1,0 +1,18 @@
+[package]
+name = "sglang-scheduler"
+description = "Stateless queue ordering for the SGLang scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.sglang]
+python-module = "sglang.srt.rust_extensions._scheduler"
+debug = false
+
+[lib]
+name = "sglang_scheduler"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { workspace = true }

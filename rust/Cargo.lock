@@ -4683,6 +4683,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sglang-scheduler"
+version = "0.1.0"
+dependencies = [
+ "pyo3",
+]
+
+[[package]]
 name = "sglang-server"
 version = "0.1.0"
 dependencies = [
