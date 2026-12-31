@@ -7,6 +7,7 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.mamba_checkpoint_pool import Int8CheckpointStore
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
@@ -85,6 +86,9 @@ class MambaPoolHost(HostKVCache):
     slot_state_buffers: tuple = ()
     # Per side state: its device pointer for the Mamba transfer kernel, or None (blocking copy).
     slot_state_device_ptrs: tuple = ()
+    # SGLANG_OPT_MAMBA_SLOT_STATE_TRANSFER_KERNEL, read once in __init__ (off for
+    # stubs that skip it).
+    _slot_state_transfer_kernel: bool = False
     temporal_quant: Optional[str] = None
     _use_int8_temporal: bool = False
     _packed_temporal_layer_bytes: int = 0
@@ -314,6 +318,9 @@ class MambaPoolHost(HostKVCache):
         ]
 
         self.kv_buffer = self.init_kv_buffer()
+        self._slot_state_transfer_kernel = (
+            envs.SGLANG_OPT_MAMBA_SLOT_STATE_TRANSFER_KERNEL.get()
+        )
         self._init_slot_state_device_ptrs()
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
@@ -981,7 +988,14 @@ class MambaPoolHost(HostKVCache):
             # The mamba JIT kernel wants both index tensors on the device;
             # the staged MHA/MLA write path hands us CPU host indices.
             # Convert once here rather than per conv/temporal tensor.
-            host_indices = host_indices.to(device_indices.device, non_blocking=True)
+            if self._slot_state_transfer_kernel and host_indices.device.type == "cpu":
+                # A pageable H2D copy can wait on the host for the stream's
+                # queued work (the producer fence included); pinned does not.
+                host_indices = self._kernel_slot_indices(
+                    host_indices, device_indices.device
+                )
+            else:
+                host_indices = host_indices.to(device_indices.device, non_blocking=True)
         # no ssm state on conv-only models: a 0-size batched memcpy errors
         if self.temporal_state_elem_size > 0:
             if self._use_int8_temporal:
@@ -1025,13 +1039,34 @@ class MambaPoolHost(HostKVCache):
                 torch.tensor(
                     [state.data_ptr()], dtype=torch.uint64, device=state.device
                 )
-                if self._slot_rows_fit_kernel(state, host_buf)
+                if self._slot_rows_fit_kernel(
+                    state, host_buf, allow_hip=self._slot_state_transfer_kernel
+                )
                 else None
             )
             for state, host_buf in zip(
                 self.slot_state_device_tensors, self.slot_state_buffers
             )
         ]
+        if self._slot_state_transfer_kernel and self.slot_state_device_tensors:
+            logger.info(
+                "SGLANG_OPT_MAMBA_SLOT_STATE_TRANSFER_KERNEL: Mamba side states via "
+                "the transfer kernel: %s",
+                [
+                    (
+                        tuple(state.shape),
+                        str(state.dtype),
+                        state.stride(0) * state.element_size(),
+                        host_buf.is_pinned(),
+                        ptr is not None,
+                    )
+                    for state, host_buf, ptr in zip(
+                        self.slot_state_device_tensors,
+                        self.slot_state_buffers,
+                        self.slot_state_device_ptrs,
+                    )
+                ],
+            )
 
     def _transfer_slot_states(
         self, host_indices, device_indices, *, to_device, io_backend="kernel"
@@ -1092,12 +1127,17 @@ class MambaPoolHost(HostKVCache):
                 host_buf.index_copy_(0, host_idx, values.to(host_buf.device))
 
     @staticmethod
-    def _slot_rows_fit_kernel(state: torch.Tensor, host_buf: torch.Tensor) -> bool:
+    def _slot_rows_fit_kernel(
+        state: torch.Tensor, host_buf: torch.Tensor, allow_hip: bool = False
+    ) -> bool:
         # The kernel moves whole 16-byte words between contiguous rows; the host
-        # buffer must be pinned so the device can address it.
+        # buffer must be pinned so the device can address it. ROCm takes it only
+        # under SGLANG_OPT_MAMBA_SLOT_STATE_TRANSFER_KERNEL (allow_hip): the
+        # conv/temporal rows already ride the same kernel there with
+        # --hicache-io-backend kernel.
         row_bytes = state.stride(0) * state.element_size()
         return (
-            _is_cuda
+            (_is_cuda or (_is_hip and allow_hip))
             and state.is_cuda
             and state.is_contiguous()
             and host_buf.is_contiguous()
