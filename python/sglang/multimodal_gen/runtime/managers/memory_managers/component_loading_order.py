@@ -9,7 +9,6 @@ module only ranks already-selected load specs.
 import glob
 import json
 import os
-import sys
 from dataclasses import dataclass
 
 import torch
@@ -178,68 +177,17 @@ def order_component_load_specs(
 def _resolve_world_sync_group() -> tuple[dist.ProcessGroup | None, int] | None:
     if not (dist.is_available() and dist.is_initialized()):
         return None
-    # World group can only be initialized if parallel_state is already loaded;
-    # avoid importing heavy distributed/SRT dependencies in pure-Gloo callers.
-    parallel_state = sys.modules.get(
-        "sglang.multimodal_gen.runtime.distributed.parallel_state"
-    )
-    if parallel_state is not None and parallel_state.world_group_is_initialized():
-        world_group = parallel_state.get_world_group()
-        if world_group.world_size <= 1:
-            return None
-        return world_group.cpu_group, world_group.ranks[0]
     if dist.get_world_size() <= 1:
         return None
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        get_world_group,
+        world_group_is_initialized,
+    )
+
+    if world_group_is_initialized():
+        world_group = get_world_group()
+        return world_group.cpu_group, world_group.ranks[0]
     return None, 0
-
-
-def _broadcast_device_for_group(group: dist.ProcessGroup | None) -> torch.device:
-    if dist.get_backend(group) == "gloo":
-        return torch.device("cpu")
-    accelerator = torch.accelerator.current_accelerator()
-    return accelerator if accelerator is not None else torch.device("cpu")
-
-
-def _broadcast_module_names(
-    local_names: list[str],
-    *,
-    group: dist.ProcessGroup | None,
-    src: int,
-    device: torch.device,
-) -> list[str]:
-    if dist.get_rank() == src:
-        try:
-            if not all(isinstance(name, str) for name in local_names):
-                raise TypeError(
-                    f"Component load order names must be strings: {local_names!r}"
-                )
-            payload = json.dumps(local_names).encode("utf-8")
-        except (TypeError, ValueError):
-            dist.broadcast(
-                torch.tensor([-1], dtype=torch.int64, device=device),
-                src=src,
-                group=group,
-            )
-            raise
-        size = torch.tensor([len(payload)], dtype=torch.int64, device=device)
-        dist.broadcast(size, src=src, group=group)
-        buf = torch.frombuffer(bytearray(payload), dtype=torch.uint8).to(device)
-        dist.broadcast(buf, src=src, group=group)
-        return list(local_names)
-
-    size = torch.tensor([0], dtype=torch.int64, device=device)
-    dist.broadcast(size, src=src, group=group)
-    nbytes = int(size.item())
-    if nbytes < 0:
-        raise RuntimeError(f"Rank {src} failed to serialize component load order")
-    buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
-    dist.broadcast(buf, src=src, group=group)
-    decoded = json.loads(bytes(buf.cpu().tolist()).decode("utf-8"))
-    if not isinstance(decoded, list) or not all(
-        isinstance(name, str) for name in decoded
-    ):
-        raise ValueError(f"Invalid broadcast component load order: {decoded!r}")
-    return decoded
 
 
 def _validate_specs_against_order(
@@ -286,16 +234,21 @@ def sync_component_load_order(
     if sync_target is None:
         return list(component_specs)
 
+    from sglang.multimodal_gen.runtime.distributed.rank_wire import broadcast_values
+
     group, src = sync_target
-    device = _broadcast_device_for_group(group)
     local_names = [spec.module_name for spec in component_specs]
-    canonical_names = _broadcast_module_names(
-        local_names, group=group, src=src, device=device
-    )
+    canonical_names = list(local_names)
+    broadcast_values(canonical_names, src=src, group=group)
 
     rank = dist.get_rank()
     specs_by_name, local_error = _validate_specs_against_order(
         component_specs, canonical_names, rank=rank, src=src
+    )
+    device = (
+        torch.device("cpu")
+        if dist.get_backend(group) == "gloo"
+        else torch.accelerator.current_accelerator()
     )
     error_flag = torch.tensor(
         [1 if local_error is not None else 0], dtype=torch.int64, device=device
