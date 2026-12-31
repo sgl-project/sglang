@@ -10,7 +10,7 @@ from sglang.srt.multimodal.transport.memory_pool import (
     StreamOrderedMmFeaturePool,
     StreamOrderedPoolConsumerMixin,
 )
-from sglang.srt.utils import get_device_module, is_npu, is_pin_memory_available
+from sglang.srt.utils import get_device_module, is_npu
 
 _is_npu = is_npu()
 _DEVICE_TYPE = "npu" if _is_npu else "cuda"
@@ -361,10 +361,7 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
             base_address = storage.data_ptr()
             self._wait_until_ready(base_address, device_id)
             self._acknowledge_on_stream(
-                base_address,
-                device_id,
-                consumer_count,
-                consumer_rank,
+                base_address, device_id, consumer_count, consumer_rank
             )
         self._retain_storage_until_stream_completes(storage, device_id)
 
@@ -463,15 +460,14 @@ class CudaIpcTensorTransportProxy(StreamOrderedPoolConsumerMixin):
             base_address = storage.data_ptr()
             self._wait_until_ready(base_address, rebuild_device_idx)
             if to_host:
-                use_pinned_memory = is_pin_memory_available(accelerator_device)
                 reconstructed_tensor = torch.empty(
                     ipc_extra["recons_shape"],
                     dtype=ipc_extra["recons_dtype"],
                     device="cpu",
-                    pin_memory=use_pinned_memory,
+                    pin_memory=True,
                 )
                 reconstructed_tensor.view(torch.uint8).reshape(-1).copy_(
-                    slice_tensor, non_blocking=use_pinned_memory
+                    slice_tensor, non_blocking=True
                 )
             else:
                 reconstructed_tensor = torch.empty(

@@ -139,7 +139,6 @@ class MultimodalFeatureTransport:
                 )
                 raise error from rollback_errors[0]
             raise
-
         return mm_items
 
     def _wrap_tensor_for_cuda_ipc(self, tensor: torch.Tensor):
