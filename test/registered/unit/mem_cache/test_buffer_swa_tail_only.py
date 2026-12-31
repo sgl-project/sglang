@@ -37,6 +37,7 @@ SIDECAR = PoolName.DEEPSEEK_V4_C4_INDEXER_STATE
 
 def _pipeline(*, tail_only: bool, window: int = 2, swa_page_size: int = 2):
     cache = MagicMock()
+    cache.backup_skips_swa.return_value = False
     cache.page_size = 2
     cache.enable_storage = True
     cache.cache_controller.mem_pool_host.entry_map = {

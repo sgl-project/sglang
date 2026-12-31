@@ -137,7 +137,7 @@ impl ChatModel {
                 .map(|tokenizer| DeepSeekOutput::new(v41, tokenizer))
         };
         let (chat_encoding_spec, deepseek) = match formatter {
-            ChatFormatter::KimiK3 => (Some("kimi_k3"), None),
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => (Some("kimi_k3"), None),
             ChatFormatter::DeepSeekV4(tokenizer) => (Some("dsv4"), deepseek(false, tokenizer)),
             ChatFormatter::DeepSeekV41(tokenizer) => (Some("dsv41"), deepseek(true, tokenizer)),
             _ => (None, None),
@@ -168,10 +168,11 @@ impl ChatModel {
             Some("dsv41") => ("deepseek-v41", "deepseekv41"),
             _ => return Ok(false),
         };
-        if reasoning_parser != Some(reasoning) && tool_call_parser != Some(tool) {
+        let is_reasoning = |name: &str| name.eq_ignore_ascii_case(reasoning);
+        if !reasoning_parser.is_some_and(is_reasoning) && tool_call_parser != Some(tool) {
             return Ok(false);
         }
-        match reasoning_parser.is_none_or(|name| name == reasoning)
+        match reasoning_parser.is_none_or(is_reasoning)
             && tool_call_parser.is_none_or(|name| name == tool)
         {
             true => Ok(true),
@@ -203,11 +204,16 @@ impl ChatModel {
 
     /// Match Python chat's detokenization for models whose parsers need special tokens.
     pub fn keeps_special_tokens(&self, reasoning_parser: Option<&str>) -> bool {
-        matches!(
-            self.model_type.as_deref(),
-            Some("gemma4" | "gemma4_unified")
-        ) || self.is_kimi_k3()
-            || matches!(reasoning_parser, Some("kimi_k3" | "beam"))
+        self.model_type.as_deref().is_some_and(|model_type| {
+            ["gemma4", "gemma4_text", "gemma4_unified"]
+                .iter()
+                .any(|name| model_type.eq_ignore_ascii_case(name))
+        }) || self.is_kimi_k3()
+            || reasoning_parser.is_some_and(|name| {
+                ["kimi_k3", "beam", "qwen4", "muse"]
+                    .iter()
+                    .any(|parser| name.eq_ignore_ascii_case(parser))
+            })
     }
 
     /// `_reported_prompt_tokens`: the prompt tokens left out of `usage`.
@@ -384,9 +390,9 @@ impl ChatRequest {
     }
 }
 
-/// Fields that change behavior this module does not reproduce yet.
+/// Boolean flags whose default `false` needs no extra handling, but any other
+/// value changes behavior this module does not reproduce yet.
 const UNSUPPORTED_FIELDS: &[&str] = &[
-    "input_ids",
     "return_hidden_states",
     "return_routed_experts",
     "return_cached_tokens_details",
@@ -399,11 +405,18 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "return_sampling_mask",
     "return_flat_raw_output_top_logprobs",
     "return_flat_raw_sampling_mask",
+    "use_audio_in_video",
+];
+
+/// Non-boolean fields whose presence (any non-null value, including `false`)
+/// must decline to the full chat handler.
+const UNSUPPORTED_NON_BOOL_FIELDS: &[&str] = &[
+    "input_ids",
     "sampling_logprobs_mode",
     "video_config",
     "max_dynamic_patch",
     "min_dynamic_patch",
-    "use_audio_in_video",
+    "web_search_options",
 ];
 
 const TASKS: &[&str] = &[
@@ -446,6 +459,9 @@ pub fn lower_chat_value(
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
+        || UNSUPPORTED_NON_BOOL_FIELDS
+            .iter()
+            .any(|field| raw.get(*field).is_some_and(|v| !v.is_null()))
         || raw
             .get("messages")
             .and_then(Value::as_array)
@@ -560,6 +576,9 @@ pub fn lower_chat_value(
             if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
                 return Err(Unsupported("invalid_request"));
             }
+            if last["content"].is_array() && parser.is_some() {
+                return Err(Unsupported("continue_final_message"));
+            }
             Some(last["content"].as_str().unwrap_or_default().to_owned())
         }
         _ => None,
@@ -586,7 +605,7 @@ pub fn lower_chat_value(
     else {
         unreachable!("one sampling configuration")
     };
-    if reasoning_parser == Some("beam") {
+    if reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("beam")) {
         if request.continue_final_message {
             return Err(Unsupported("continue_final_message"));
         }
@@ -607,7 +626,7 @@ pub fn lower_chat_value(
     // processor never drops tools or diverges from Python's structural_tag path.
     let kimi_k3_none_tools = model.is_kimi_k3()
         && tool_call_parser == Some("kimi_k3")
-        && reasoning_parser == Some("kimi_k3")
+        && reasoning_parser.is_some_and(|name| name.eq_ignore_ascii_case("kimi_k3"))
         && tools.is_none()
         && tool_definitions.as_ref().is_some_and(|t| !t.is_empty());
     if tool_call_parser.is_some()
@@ -850,7 +869,10 @@ fn validate(
         return invalid;
     }
     if !request.messages.iter().all(|message| {
-        crate::chat_protocol::valid_message(message, crate::chat_protocol::text_part)
+        crate::chat_protocol::valid_message(
+            message,
+            crate::chat_protocol::text_or_assistant_thinking_part,
+        )
     }) {
         return invalid;
     }
@@ -1130,7 +1152,7 @@ impl ChatResponder {
             return Ok(Vec::new());
         }
         let mut events = match data {
-            Ok(content) => {
+            Ok(mut content) => {
                 if self.kimi_messages_stream
                     && !self.stream.started
                     && let Some(reply) = client_abort_reply(
@@ -1143,6 +1165,9 @@ impl ChatResponder {
                     return Err(reply);
                 }
                 self.stream.started = true;
+                if let Some(meta) = &mut content.meta_info {
+                    self.report_prompt_tokens(meta);
+                }
                 self.stream_frame(&content)
             }
             Err(error) => self.stream.error(error)?,
@@ -1160,15 +1185,15 @@ impl ChatResponder {
 
     fn stream_frame(&mut self, content: &GenerateResponse) -> Vec<String> {
         let index = u64::from(content.index.unwrap_or(0));
-        let mut meta = content.meta_info.clone().unwrap_or_default();
-        self.report_prompt_tokens(&mut meta);
-        self.stream.record(index, &meta);
+        let default_meta = GenerateMetaInfo::default();
+        let meta = content.meta_info.as_ref().unwrap_or(&default_meta);
+        self.stream.record(index, meta);
         let (finish_type, matched_stop) = finish_fields(meta.finish_reason.as_ref());
 
         let mut logprobs = None;
         if self.logprobs {
             let prev = self.stream.logprob_counts.get(&index).copied().unwrap_or(0);
-            let total = logprobs_length(&meta, prev, self.settings.incremental_streaming_output);
+            let total = logprobs_length(meta, prev, self.settings.incremental_streaming_output);
             if prev < total {
                 let incremental = self.settings.incremental_streaming_output;
                 let output = meta
@@ -1212,7 +1237,7 @@ impl ChatResponder {
         if let OutputParsing::DeepSeek(deepseek) = &mut self.parsing {
             let incremental = self.settings.incremental_streaming_output;
             let (delta, called) =
-                deepseek.stream(index, content, &meta, finish_type.as_deref(), incremental);
+                deepseek.stream(index, content, meta, finish_type.as_deref(), incremental);
             if called {
                 self.has_tool_calls.insert(index);
             }
@@ -1578,7 +1603,6 @@ mod tests {
             json!([{"role": "USER", "content": "hi"}]),
             json!([{"role": "bot", "content": "hi"}]),
             json!([{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]),
-            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}]}]),
             json!([{"role": "user", "content": [{"type": "tool_reference"}]}]),
             json!([{"role": "user", "content": [{"type": "text"}]}]),
             json!([{"role": "user", "content": 1}]),
@@ -1589,6 +1613,28 @@ mod tests {
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": null}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"type": null, "function": {}}]}]),
             json!([{"role": "assistant", "content": null, "tool_calls": [{"function": {"arguments": 1}}]}]),
+        ] {
+            assert_eq!(
+                unsupported(messages.clone()),
+                Some("invalid_request"),
+                "{messages}"
+            );
+        }
+    }
+
+    #[test]
+    fn assistant_thinking_parts_are_validated_by_role_and_payload() {
+        assert_eq!(
+            unsupported(json!([{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "t"},
+                {"type": "reasoning", "text": "r", "thinking": null},
+                {"type": "text", "text": "a"},
+            ]}])),
+            None
+        );
+        for messages in [
+            json!([{"role": "user", "content": [{"type": "thinking", "thinking": "t"}]}]),
+            json!([{"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "text": "both"}]}]),
         ] {
             assert_eq!(
                 unsupported(messages.clone()),
@@ -1681,10 +1727,6 @@ mod tests {
     /// spellings and the reasoning parser sees the continued content.
     #[test]
     fn prefix_spells_continue_final_message() {
-        let settings = OpenAiSettings {
-            reasoning_parser: Some("beam".into()),
-            ..OpenAiSettings::default()
-        };
         let messages = |prefix: bool| {
             let mut last = json!({"role": "assistant", "content": "Hel"});
             if prefix {
@@ -1692,17 +1734,38 @@ mod tests {
             }
             json!([{"role": "user", "content": "hi"}, last])
         };
-        for body in [
-            json!({"messages": messages(true)}),
-            json!({"messages": messages(false), "continue_final_message": true}),
-        ] {
+        for parser in ["beam", "BEAM"] {
+            let settings = OpenAiSettings {
+                reasoning_parser: Some(parser.into()),
+                ..OpenAiSettings::default()
+            };
+            for body in [
+                json!({"messages": messages(true)}),
+                json!({"messages": messages(false), "continue_final_message": true}),
+            ] {
+                assert_eq!(
+                    lower(body.clone(), &settings).err(),
+                    Some("continue_final_message"),
+                    "{parser}: {body}"
+                );
+            }
             assert_eq!(
-                lower(body.clone(), &settings).err(),
-                Some("continue_final_message"),
-                "{body}"
+                lower(
+                    json!({"response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}}),
+                    &settings
+                )
+                .err(),
+                Some("response_format"),
+                "{parser}"
+            );
+            assert_eq!(
+                lower(json!({"messages": messages(false)}), &settings)
+                    .unwrap()
+                    .require_reasoning,
+                Some(true),
+                "{parser}"
             );
         }
-        assert!(lower(json!({"messages": messages(false)}), &settings).is_ok());
     }
 
     /// An `n` outside Python's `[1, OPENAI_MAX_N]` goes to the engine, whose
@@ -1888,26 +1951,28 @@ mod tests {
                 }
             }
         });
-        let settings = OpenAiSettings {
-            tool_call_parser: Some("kimi_k3".into()),
-            reasoning_parser: Some("kimi_k3".into()),
-            ..OpenAiSettings::default()
-        };
         let model = ChatModel {
             chat_encoding_spec: Some("kimi_k3".into()),
             ..ChatModel::default()
         };
-        let err = lower_chat(
-            &serde_json::to_vec(&body).unwrap(),
-            &OpenAiHeaders::default(),
-            &settings,
-            &model,
-            |_: &Value| Some(vec![1]),
-            None,
-        )
-        .err()
-        .expect("expected fallback to Python for kimi_k3 none tools + json_schema");
-        assert_eq!(err.0, "tools_with_json_schema");
+        for parser in ["kimi_k3", "KIMI_K3"] {
+            let settings = OpenAiSettings {
+                tool_call_parser: Some("kimi_k3".into()),
+                reasoning_parser: Some(parser.into()),
+                ..OpenAiSettings::default()
+            };
+            let err = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .err()
+            .expect("expected fallback to Python for kimi_k3 none tools + json_schema");
+            assert_eq!(err.0, "tools_with_json_schema", "{parser}");
+        }
         // Without --reasoning-parser kimi_k3, Python keeps bare json_schema too.
         let no_rp = OpenAiSettings {
             tool_call_parser: Some("kimi_k3".into()),
