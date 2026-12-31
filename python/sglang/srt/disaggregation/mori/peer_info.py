@@ -41,7 +41,8 @@ class KVArgsRegisterInfo:
     dst_kv_mem_descs: List[Optional[bytes]]
     dst_aux_mem_descs: List[Optional[bytes]]
     dst_state_mem_descs: List[List[Optional[bytes]]]
-    gpu_id: int
+    # Unused by Mori prefill; None under tv1, which omits it from MoriExport.
+    gpu_id: Optional[int]
     decode_tp_size: int
     decode_tp_rank: int
     dst_kv_item_len: int
@@ -53,3 +54,5 @@ class KVArgsRegisterInfo:
     dst_kv_layer_ids: List[int] = dataclasses.field(default_factory=list)
     requires_dcp_relayout: bool = False
     dcp_token_item_lens: Optional[List[int]] = None
+    dst_aux_item_lens: Optional[List[int]] = None
+    aux_layout_error: Optional[str] = None

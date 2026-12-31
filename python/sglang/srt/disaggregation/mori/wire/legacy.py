@@ -1,8 +1,10 @@
 """Mori's legacy (pre-negotiation) REGISTER, TRANSFER and AUX_DATA frames.
 
-Frozen: build and parse them byte for byte as releases before the versioned
-wire format did. Parsers return what the handlers use (KVArgsRegisterInfo,
-TransferInfo, AuxData); encoders take the sender's values.
+Frames 0..16 are frozen byte for byte to match releases before the versioned
+wire format; REGISTER appends optional trailing frame 17 (dst_aux_item_lens),
+which older peers ignore and parse_register treats as optional. Parsers return
+what the handlers use (KVArgsRegisterInfo, TransferInfo, AuxData); encoders
+take the sender's values.
 """
 
 from __future__ import annotations
@@ -16,10 +18,16 @@ import numpy.typing as npt
 from mori.io import EngineDesc
 
 from sglang.srt.disaggregation.common import legacy
-from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG, ABORT_TAG
+from sglang.srt.disaggregation.common.legacy import (
+    ABORT_ACK_TAG,
+    ABORT_TAG,
+    AUX_DATA_TAG,
+)
+from sglang.srt.disaggregation.common.legacy import encode_aux_data as encode_aux_data
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
+    AuxData,
     KvStatus,
     WireError,
 )
@@ -31,18 +39,8 @@ from sglang.srt.disaggregation.mori.peer_info import (
 
 # Frame 0 of every REGISTER, TRANSFER and KV_STATUS.
 GUARD = b"MoriMsgGuard"
-AUX_DATA_TAG = b"AUX_DATA"
 # Where a TRANSFER carries its room, after GUARD.
 _REGISTER_ROOM = b"None"
-
-
-class AuxData(msgspec.Struct, frozen=True):
-    """One metadata buffer row a prefill rank sends a decode rank over TCP."""
-
-    room: int
-    buffer_index: int
-    aux_index: int
-    data: bytes
 
 
 def _ascii(value) -> bytes:
@@ -120,6 +118,11 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         _ascii(info.dst_dcp_rank),
         pack_int_lists(info.dst_state_layer_ids, "I"),
         struct.pack(f"<{len(info.dst_kv_layer_ids)}I", *info.dst_kv_layer_ids),
+        (
+            struct.pack(f"<{len(info.dst_aux_item_lens)}Q", *info.dst_aux_item_lens)
+            if info.dst_aux_item_lens is not None
+            else b""
+        ),
     ]
 
 
@@ -149,6 +152,12 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             list(struct.unpack(f"<{len(msg[16]) // 4}I", msg[16]))
             if _has(msg, 16)
             else []
+        ),
+        # Absent from a decode built before the frame existed.
+        dst_aux_item_lens=(
+            list(struct.unpack(f"<{len(msg[17]) // 8}Q", msg[17]))
+            if _has(msg, 17)
+            else None
         ),
     )
 
@@ -238,17 +247,6 @@ def parse_transfer(msg: List[bytes]) -> TransferInfo:
 
 
 # ======== AUX_DATA ========
-
-
-def encode_aux_data(aux: AuxData) -> List[bytes]:
-    return [
-        AUX_DATA_TAG,
-        _ascii(aux.room),
-        _ascii(aux.buffer_index),
-        _ascii(aux.aux_index),
-        struct.pack(">I", len(aux.data)),
-        aux.data,
-    ]
 
 
 def parse_aux_data(msg: List[bytes]) -> AuxData:

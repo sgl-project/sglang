@@ -154,6 +154,7 @@ class MoeLoraRunner:
         routed_scaling_factor: float | None,
         activation: ActivationFn = ActivationFn.SILU,
         is_gated: bool = True,
+        swiglu_limit: float | None = None,
         workspace: LoraWorkspace | None = None,
     ) -> None:
         if not providers:
@@ -187,6 +188,7 @@ class MoeLoraRunner:
         self.routed_scaling_factor = routed_scaling_factor
         self.activation = activation
         self.is_gated = is_gated
+        self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else None
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
         # The adapter pools' rank; None serves base-only forwards.
@@ -287,6 +289,7 @@ class MoeLoraRunner:
             routed_scaling_factor=config.routed_scaling_factor,
             activation=activation,
             is_gated=bool(config.is_gated),
+            swiglu_limit=config.swiglu_limit,
             workspace=workspace,
         )
         for sel in plans.values():
@@ -333,7 +336,6 @@ class MoeLoraRunner:
             not supported_activation
             or config.gemm1_alpha is not None
             or config.gemm1_clamp_limit is not None
-            or config.swiglu_limit is not None
             or config.apply_router_weight_on_input
             or config.no_combine
             or config.num_fused_shared_experts
@@ -341,6 +343,17 @@ class MoeLoraRunner:
             raise NotImplementedError(
                 "MoE LoRA supports SiLU or ReLU2 (gated or not) without "
                 "fused shared experts, with route weighting owned by finalize"
+            )
+        limit = config.swiglu_limit
+        if limit is not None and (
+            config.activation != ActivationFn.SILU.value
+            or not config.is_gated
+            or not 0 < limit < math.inf
+            or config.gemm1_beta is not None
+        ):
+            raise NotImplementedError(
+                "Clamped SwiGLU requires gated SiLU with a finite positive "
+                "swiglu_limit and no gemm1_beta"
             )
         return family
 
@@ -532,6 +545,7 @@ class MoeLoraRunner:
                 act_out,
                 None,
                 activation=self.activation.value,
+                swiglu_limit=self.swiglu_limit,
             )
             down_out = provider.down_output(row_state, self.workspace)
             provider.down(row_state, act_out, down_out)
@@ -1001,11 +1015,13 @@ class MoeLoraRunner:
                 act_out,
                 act_pairs,
                 activation=self.activation.value,
+                swiglu_limit=self.swiglu_limit,
             )
         else:
             provider.fused_act(
                 base_gemm_state,
                 activation=self.activation.value,
+                swiglu_limit=self.swiglu_limit,
                 base_gateup=gateup_out,
                 act_rows=act_out,
                 act_pairs=act_pairs,

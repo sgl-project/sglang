@@ -133,10 +133,22 @@ def _is_partial_page(pool, indices):
     return hasattr(pool, "slot_page_size") and len(indices) % pool.slot_page_size != 0
 
 
-def get_transfer_size_per_unit(pool, device_pool, indices, *, layer_id=None) -> float:
+def _is_page_row_pool(pool) -> bool:
+    return hasattr(pool, "row_bytes") and hasattr(pool, "page_bytes")
+
+
+def get_transfer_size_per_unit(
+    pool, device_pool, indices, *, layer_id=None, page_indexed: bool = False
+) -> float:
     layers = getattr(pool, "layer_num", 1) if layer_id is None else 1
     if _is_partial_page(pool, indices):
         return device_pool.get_bytes_per_token() * layers
+    if _is_unified_envelope_pool(pool):
+        return float(pool.item_bytes)
+    if _is_page_row_pool(pool):
+        # Packed quantized rows already include scales; avoid KV dtype scaling.
+        unit_bytes = float(pool.page_bytes if layer_id is None else pool.row_bytes)
+        return unit_bytes if page_indexed else unit_bytes / pool.page_size
     if hasattr(pool, "item_bytes") and hasattr(pool, "slot_page_size"):
         return pool.item_bytes * layers
     if hasattr(pool, "state_page_bytes"):
@@ -163,30 +175,129 @@ def _transport_estimator() -> HicacheTransportEstimator:
     )
 
 
-def _normalize_transfer_indices(self, host_indices, device_indices):
+def _normalize_transfer_indices(
+    self,
+    host_indices,
+    device_indices,
+    *,
+    io_backend: str = "kernel",
+    physical: bool = False,
+) -> tuple[object, object, bool]:
     if host_indices is None or device_indices is None:
-        return None, None
+        return None, None, False
+    if _is_page_row_pool(self):
+        if physical:
+            # prepare_transfer_indices already converted token indices to pages.
+            return host_indices, device_indices, True
+        if hasattr(self, "_transfer_page_indices"):
+            host_pages, device_pages = self._transfer_page_indices(
+                host_indices, device_indices, io_backend
+            )
+            return host_pages, device_pages, True
+        return host_indices, device_indices, False
     if _is_partial_page(self, host_indices):
         if self.page_aligned_only:
             raise self._unaligned_transfer_error(host_indices, device_indices)
-    elif hasattr(self, "_to_page_indices"):
+        return host_indices, device_indices, False
+    if hasattr(self, "_to_page_indices"):
         host_indices = self._to_page_indices(host_indices)
         device_indices = self._to_page_indices(device_indices)
-    return host_indices, device_indices
+        return host_indices, device_indices, True
+    return host_indices, device_indices, False
 
 
-def _transfer_segment_lengths(self, host_indices, device_indices) -> np.ndarray:
+def _transfer_segment_lengths(
+    self,
+    host_indices,
+    device_indices,
+    *,
+    io_backend: str = "kernel",
+    physical: bool = False,
+) -> tuple[np.ndarray, bool]:
     if host_indices is None or device_indices is None:
-        return np.empty(0, dtype=np.float64)
-    if hasattr(self, "slot_page_size") and not self._has_transfer_indices(
+        return np.empty(0, dtype=np.float64), False
+    if hasattr(self, "_has_transfer_indices") and not self._has_transfer_indices(
         host_indices, device_indices
     ):
-        return np.empty(0, dtype=np.float64)
+        return np.empty(0, dtype=np.float64), False
 
-    host_indices, device_indices = _normalize_transfer_indices(
-        self, host_indices, device_indices
+    host_indices, device_indices, page_indexed = _normalize_transfer_indices(
+        self,
+        host_indices,
+        device_indices,
+        io_backend=io_backend,
+        physical=physical,
     )
-    return compute_contiguous_index_lengths(host_indices, device_indices)
+    return compute_contiguous_index_lengths(host_indices, device_indices), page_indexed
+
+
+def _effective_transfer_chunks(size_bytes: np.ndarray, io_backend: str) -> np.ndarray:
+    """Collapse contiguous segments into one launch for fused kernel backends.
+
+    Only io_backend == 'direct' issues a separate host-device DMA copy per
+    contiguous segment; kernel backends launch a single gather/scatter kernel
+    per layer regardless of index fragmentation. Multi-tensor state pools
+    (e.g. MambaPoolHost) are approximated as one launch per pool call.
+    """
+    if io_backend == "direct":
+        return size_bytes
+    return np.array([float(np.sum(size_bytes))], dtype=np.float64)
+
+
+def _is_unified_envelope_pool(pool) -> bool:
+    return bool(getattr(pool, "stores_page_envelope", False))
+
+
+def _sim_load_to_device_per_layer_impl(
+    self,
+    device_pool,
+    host_indices,
+    device_indices,
+    layer_id,
+    io_backend,
+    *,
+    is_draft: bool = False,
+    physical: bool = False,
+) -> None:
+    # UnifiedPageEnvelopeHostPool packs all layers into one page envelope and
+    # transfers once when layer_id == 0.
+    if _is_unified_envelope_pool(self):
+        if is_draft:
+            raise NotImplementedError(
+                "Unified page-envelope host pools do not contain draft KV."
+            )
+        if layer_id != 0:
+            return
+    segment_lengths, page_indexed = _transfer_segment_lengths(
+        self,
+        host_indices,
+        device_indices,
+        io_backend=io_backend,
+        physical=physical,
+    )
+    if not len(segment_lengths):
+        return
+
+    size_bytes = segment_lengths * get_transfer_size_per_unit(
+        self,
+        device_pool,
+        host_indices,
+        layer_id=layer_id,
+        page_indexed=page_indexed,
+    )
+    StateManager.inc_hicache_l2_load_stats(
+        call_count=1,
+        segment_count=len(size_bytes),
+        units=int(np.sum(segment_lengths)),
+        bytes_=float(np.sum(size_bytes)),
+    )
+    eff_chunks = _effective_transfer_chunks(size_bytes, io_backend)
+    bandwidth = _transport_estimator().estimate_bandwidth(
+        eff_chunks, TransportDirection.H2D
+    )
+    StateManager.inc_hicache_l2_load_dur(
+        float(np.sum(eff_chunks / bandwidth)), layer_id=layer_id
+    )
 
 
 def _sim_load_to_device_per_layer(
@@ -199,39 +310,96 @@ def _sim_load_to_device_per_layer(
     *,
     is_draft: bool = False,
 ) -> None:
-    segment_lengths = _transfer_segment_lengths(self, host_indices, device_indices)
+    _sim_load_to_device_per_layer_impl(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        is_draft=is_draft,
+        physical=False,
+    )
+
+
+def _sim_load_to_device_per_layer_physical(
+    self,
+    device_pool,
+    host_indices,
+    device_indices,
+    layer_id,
+    io_backend,
+    *,
+    is_draft: bool = False,
+) -> None:
+    _sim_load_to_device_per_layer_impl(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id,
+        io_backend,
+        is_draft=is_draft,
+        physical=True,
+    )
+
+
+def _sim_backup_from_device_all_layer_impl(
+    self,
+    device_pool,
+    host_indices,
+    device_indices,
+    io_backend,
+    *,
+    physical: bool = False,
+) -> None:
+    segment_lengths, page_indexed = _transfer_segment_lengths(
+        self,
+        host_indices,
+        device_indices,
+        io_backend=io_backend,
+        physical=physical,
+    )
     if not len(segment_lengths):
         return
 
     size_bytes = segment_lengths * get_transfer_size_per_unit(
-        self, device_pool, host_indices, layer_id=layer_id
+        self,
+        device_pool,
+        host_indices,
+        page_indexed=page_indexed,
     )
-    StateManager.inc_hicache_l2_load_stats(
-        call_count=1,
-        segment_count=len(size_bytes),
-        units=int(np.sum(segment_lengths)),
-        bytes_=float(np.sum(size_bytes)),
-    )
+    eff_chunks = _effective_transfer_chunks(size_bytes, io_backend)
     bandwidth = _transport_estimator().estimate_bandwidth(
-        size_bytes, TransportDirection.H2D
+        eff_chunks, TransportDirection.D2H
     )
-    StateManager.inc_hicache_l2_load_dur(float(np.sum(size_bytes / bandwidth)))
+    StateManager.inc_hicache_l2_backup_dur(float(np.sum(eff_chunks / bandwidth)))
 
 
 def _sim_backup_from_device_all_layer(
     self, device_pool, host_indices, device_indices, io_backend
 ) -> None:
-    segment_lengths = _transfer_segment_lengths(self, host_indices, device_indices)
-    if not len(segment_lengths):
-        return
+    _sim_backup_from_device_all_layer_impl(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        io_backend,
+        physical=False,
+    )
 
-    size_bytes = segment_lengths * get_transfer_size_per_unit(
-        self, device_pool, host_indices
+
+def _sim_backup_from_device_all_layer_physical(
+    self, device_pool, host_indices, device_indices, io_backend
+) -> None:
+    _sim_backup_from_device_all_layer_impl(
+        self,
+        device_pool,
+        host_indices,
+        device_indices,
+        io_backend,
+        physical=True,
     )
-    bandwidth = _transport_estimator().estimate_bandwidth(
-        size_bytes, TransportDirection.D2H
-    )
-    StateManager.inc_hicache_l2_backup_dur(float(np.sum(size_bytes / bandwidth)))
 
 
 def _sim_get_data_page(self, index, flat: bool = True) -> torch.Tensor:
@@ -254,6 +422,16 @@ def _install_transport_methods(target) -> None:
     target.__init__ = wrapped_init
     target.load_to_device_per_layer = _sim_load_to_device_per_layer
     target.backup_from_device_all_layer = _sim_backup_from_device_all_layer
+    # L2TransferEngine calls *_physical directly; hook subclasses that override
+    # them instead of inheriting HostKVCache's delegating wrappers.
+    if "load_to_device_per_layer_physical" in target.__dict__:
+        target.load_to_device_per_layer_physical = (
+            _sim_load_to_device_per_layer_physical
+        )
+    if "backup_from_device_all_layer_physical" in target.__dict__:
+        target.backup_from_device_all_layer_physical = (
+            _sim_backup_from_device_all_layer_physical
+        )
     target.get_data_page = _sim_get_data_page
     target.set_from_flat_data_page = _sim_set_from_flat_data_page
 
@@ -301,3 +479,44 @@ class C_GenericHostKVCacheSubclassHook(BaseHook):
     def hook(cls, target):
         if any(base.__name__ == "HostKVCache" for base in target.__mro__[1:]):
             _install_transport_methods(target)
+
+
+class C_L2TransferEngineHook(BaseHook):
+    HOOK_CLASS_NAME = "L2TransferEngine"
+    HOOK_MODULE_NAME = "sglang.srt.mem_cache.l2_transfer"
+    REQUIRED = False
+
+    @classmethod
+    def hook(cls, target):
+        original_submit = target.submit_host_to_device
+
+        def wrapped_submit_host_to_device(self, *args, on_layer_done=None, **kwargs):
+            on_current_stream = bool(getattr(self, "_h2d_on_current_stream", False))
+            # Only submissions with an explicit per-layer callback on the
+            # dedicated H2D stream can pipeline layer-by-layer with forward.
+            # Whole-transfer restores (on_layer_done is None) and same-stream
+            # copies serialize before compute and fence behind in-flight work.
+            pipelined = on_layer_done is not None and not on_current_stream
+            if not pipelined:
+                StateManager.mark_hicache_l2_load_fenced()
+                with StateManager.hicache_l2_outer_layer_scope(pipelined=False):
+                    return original_submit(
+                        self,
+                        *args,
+                        on_layer_done=on_layer_done,
+                        **kwargs,
+                    )
+
+            def wrapped_on_layer_done(outer_layer_id: int) -> None:
+                StateManager.commit_hicache_l2_outer_layer(outer_layer_id)
+                on_layer_done(outer_layer_id)
+
+            with StateManager.hicache_l2_outer_layer_scope(pipelined=True):
+                return original_submit(
+                    self,
+                    *args,
+                    on_layer_done=wrapped_on_layer_done,
+                    **kwargs,
+                )
+
+        target.submit_host_to_device = wrapped_submit_host_to_device

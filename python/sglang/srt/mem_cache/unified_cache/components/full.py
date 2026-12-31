@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -22,6 +23,8 @@ from sglang.srt.mem_cache.kv.plan import TREE_TOKEN
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     UpdatePendingBackupOnNodeSplit,
+    device_kv_slots,
+    unpack_device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import (
@@ -162,7 +165,9 @@ class FullComponent(TreeComponent):
 
         # Device layer
         if EvictLayer.DEVICE in target and cd.value is not None:
-            device_frees[self.component_type].append(cd.value)
+            device_frees[self.component_type].append(
+                device_kv_slots(cd.value, self.tree_core.rotation_phase_of(node.id))
+            )
             # Progress toward an eviction request and the ledger move are
             # both in allocator units (see reclaimable_value_len).
             freed = self.reclaimable_value_len(node)
@@ -495,6 +500,10 @@ class FullComponent(TreeComponent):
             storage, sub_pool = self.storage_and_sub_pool()
             num_tokens = len(keys) * self.cache.page_size
             if not storage.units_fit(sub_pool, num_tokens):
+                if not shares_memory(self.cache.token_to_kv_pool_allocator):
+                    shortfall = num_tokens - storage.available_units(sub_pool)
+                    if shortfall > self.cache.evictable_size():
+                        return None
                 self.cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
             slots = storage.take_units(sub_pool, num_tokens)
             if slots is None:
@@ -532,9 +541,9 @@ class FullComponent(TreeComponent):
             pass
         elif isinstance(action, FreeComponentDeviceSlot):
             storage, sub_pool = self.storage_and_sub_pool()
-            for indices in action.indices:
+            for indices, phase in map(unpack_device_kv_slots, action.indices):
                 # tree values are page-aligned copies of a kv row: page-exact segments
-                storage.free_units(sub_pool, indices)
+                storage.free_units(sub_pool, indices, rotation_base=phase)
         else:
             raise AssertionError(
                 f"FullComponent: unhandled ComponentAction {type(action).__name__}"

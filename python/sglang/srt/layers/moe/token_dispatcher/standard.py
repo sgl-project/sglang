@@ -82,6 +82,9 @@ class StandardCombineInput(NamedTuple):
     """Standard combine input."""
 
     hidden_states: torch.Tensor
+    # With no_combine_rows: hidden_states holds the runner's expert-sorted rows and
+    # this [num_tokens, top_k] int32 maps each route to its row (-1: not on this rank).
+    route_index: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> CombineInputFormat:
@@ -111,6 +114,7 @@ def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:
         or backend.is_hpc_ops()
         or backend.is_flashinfer_megamoe()
         or backend.is_flashinfer_mxfp4()
+        or backend.is_mlu()
     )
 
 
@@ -142,6 +146,9 @@ class StandardDispatcher(BaseDispatcher):
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
         self.num_local_shared_experts = moe_runner_config.num_fused_shared_experts
+        self.striped_shared_slots = bool(
+            getattr(moe_runner_config, "striped_shared_slots", False)
+        )
         self.num_local_routed_experts = (
             self.num_local_experts - self.num_local_shared_experts
         )
@@ -173,7 +180,16 @@ class StandardDispatcher(BaseDispatcher):
         mapping[self.moe_ep_rank * routed : (self.moe_ep_rank + 1) * routed] = (
             torch.arange(0, routed, dtype=torch.int32, device=device)
         )
-        if self.num_local_shared_experts > 0:
+        if getattr(self, "striped_shared_slots", False):
+            # rank r's replica of the shared expert(s): ids num_routed + r * shared + i
+            shared = self.num_local_shared_experts
+            first = (
+                self.num_experts - self.moe_ep_size * shared + self.moe_ep_rank * shared
+            )
+            mapping[first : first + shared] = torch.arange(
+                routed, routed + shared, dtype=torch.int32, device=device
+            )
+        elif self.num_local_shared_experts > 0:
             mapping[-self.num_local_shared_experts :] = torch.arange(
                 routed,
                 routed + self.num_local_shared_experts,
@@ -302,7 +318,7 @@ class StandardDispatcher(BaseDispatcher):
         )
 
     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
-        (hidden_states,) = combine_input
+        hidden_states = combine_input.hidden_states
         if self.fp4_allgather:
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),

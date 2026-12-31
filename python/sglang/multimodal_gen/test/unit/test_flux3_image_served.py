@@ -597,6 +597,7 @@ class TestFlux3RequestControls(unittest.TestCase):
         )
         params.prepare_synthetic_warmup_request_for_queue(req, server_args)
         self.assertEqual(req.num_inference_steps, 1)
+        self.assertEqual(req.extra["warmup_target_num_inference_steps"], 28)
         self.assertEqual(req.extra["cache_dit_num_inference_steps"], 28)
 
     def test_image_api_accepts_the_request_mode(self):
@@ -701,7 +702,7 @@ class TestFlux3RequestSizeAlignment(unittest.TestCase):
                 latent_shape(sampling.height, sampling.width)
 
     def test_warmup_resolution_aligns_to_the_latent_grid(self):
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             build_warmup_reqs,
         )
 
@@ -713,7 +714,7 @@ class TestFlux3RequestSizeAlignment(unittest.TestCase):
             )
         )
         with mock.patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=Flux3ImageSamplingParams(),
         ):
             reqs = build_warmup_reqs(
