@@ -109,6 +109,7 @@ from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.admit_cap import maybe_create_decode_admit_cap
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
 from sglang.srt.disaggregation.decode import (
+    CLIP_MAX_NEW_TOKEN,
     DecodePreallocQueue,
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
@@ -3960,6 +3961,21 @@ class Scheduler(
             if self.dllm_config is not None
             else None
         )
+        # A PD decode binding window tails runs no prefill: each window keeps
+        # its tail plus the decode growth its receive admission charges, which
+        # is at least the decode reservation.
+        growth_clip = growth_floor = None
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            prealloc_queue = self.disagg_decode_prealloc_queue
+            if prealloc_queue is not None and (
+                prealloc_queue.preallocator.bind_window_tails
+            ):
+                growth_clip = CLIP_MAX_NEW_TOKEN
+                growth_floor = (
+                    0
+                    if get_memory().disable_radix_cache
+                    else prealloc_queue.preallocator.reserve
+                )
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_tokens=input_len,
             max_new_tokens=blocks.span(requested) if blocks else requested,
@@ -3976,6 +3992,8 @@ class Scheduler(
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
+            window_growth_clip=growth_clip,
+            window_growth_floor=growth_floor,
         )
         if blocks is not None and max_new_tokens is not None:
             max_new_tokens = blocks.clip(requested=requested, available=max_new_tokens)
