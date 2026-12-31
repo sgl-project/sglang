@@ -19,6 +19,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed import get_replica_group
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
@@ -36,6 +37,17 @@ from sglang.multimodal_gen.runtime.utils.device_errors import FatalDistributedFo
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+try:
+    from flashinfer.fused_moe import multi_head_latent_moe as _fi_megamoe
+except ImportError:
+    _fi_megamoe = None
+
+_SM120_MEGAMOE_BACKENDS: dict[str, str] = {
+    "bf16": "sm120_bf16_l2",
+    "fp8": "sm120_fp8",
+    "nvfp4": "sm120_nvfp4",
+}
 
 # Rows any EP rank may receive per MoE exchange. Bounds the HCCL All-to-All
 # amplification at 250 frames (V15 review: 72 -> 504 exchanges per step).
@@ -1679,6 +1691,8 @@ class Magi2MultiHeadMoE(nn.Module):
         # experts are active on ROCm and BF16 expert weights are retained in HBM.
         # Falls back to W4A16 / W8A16 when BF16 weights were released.
         self.bf16_nonvideo_bypass = False
+        self._sm120_megamoe_weights = None
+        self._sm120_megamoe_precision: str | None = None
 
     def _nonvideo_bypass_mode(self) -> str | None:
         """Return ``'bf16'``, ``'w4a16'``, ``'w8a16'``, or ``None`` for non-video bypass."""
@@ -1698,7 +1712,68 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router._gate_bf16x3_per_head.clear()
         if self.experts._fp8_cache is not None:
             self.experts._fp8_cache.clear()
+        self._sm120_megamoe_weights = None
+        self._sm120_megamoe_precision = None
         clear_hip_moe_workspace()
+
+    @torch.no_grad()
+    def quantize_experts_sm120_megamoe(
+        self,
+        precision: str = "bf16",
+        *,
+        release_bf16: bool = True,
+    ) -> None:
+        """Prepare FlashInfer SM120 MegaMoE weights (``sm120_bf16_l2`` / ``sm120_fp8`` / ``sm120_nvfp4``)."""
+        if _fi_megamoe is None:
+            raise ImportError(
+                "SM120 MegaMoE requires flashinfer.fused_moe.multi_head_latent_moe"
+            )
+        fi_backend = _SM120_MEGAMOE_BACKENDS.get(precision)
+        if fi_backend is None:
+            raise ValueError(
+                f"Unsupported SM120 MegaMoE precision {precision!r}; "
+                f"expected one of {sorted(_SM120_MEGAMOE_BACKENDS)}"
+            )
+        if fi_backend not in _fi_megamoe.api.BACKENDS:
+            raise ImportError(
+                f"Installed FlashInfer does not provide backend {fi_backend!r}; "
+                "upgrade to a FlashInfer build with SM120 MegaMoE support"
+            )
+        if not self.experts.fp32_combine:
+            raise ValueError("SM120 MegaMoE requires fp32_combine=True (MAGI-2 Base)")
+        if self.router.score_func != "sigmoid" or not self.router.route_norm:
+            raise ValueError(
+                "SM120 MegaMoE requires sigmoid routing with route_norm=True"
+            )
+        device = self.router.gate.device
+        if torch.version.hip or not (
+            device.type == "cuda" and is_cuda_cap(12, 0, device)
+        ):
+            raise ValueError(
+                f"SM120 MegaMoE requires an NVIDIA SM120 CUDA device, got {device}"
+            )
+        self.experts._prepare_to_quantize()
+        heads, experts = self.local_num_heads, self.num_experts
+        dim = self.head_dim
+        router_w = (
+            self.router.gate.detach().float().view(heads, experts, dim).contiguous()
+        )
+        w13 = self.experts.w13_weight.detach()
+        w2 = self.experts.w2.detach()
+        # Magi2MultiHeadExperts stores w13 interleaved: even rows = gate, odd rows = up.
+        w_gate = w13[:, 0::2, :].transpose(1, 2).contiguous()
+        w_up = w13[:, 1::2, :].transpose(1, 2).contiguous()
+        w_down = w2.transpose(1, 2).contiguous()
+
+        self._sm120_megamoe_weights = _fi_megamoe.prepare_multi_head_latent_moe_weights(
+            w_gate,
+            w_up,
+            w_down,
+            router_w,
+            backend=fi_backend,
+        )
+        self._sm120_megamoe_precision = precision
+        self.experts._maybe_release_bf16_weights(release_bf16)
 
     def use_grouped_base(self, x: torch.Tensor) -> bool:
         """Keep exact requests on the reference per-expert path."""
@@ -1738,6 +1813,26 @@ class Magi2MultiHeadMoE(nn.Module):
         _resolved_tail_start: int | None = None,
         _resolved_tail_ranges: tuple[tuple[int, int], ...] | None = None,
     ) -> torch.Tensor:
+        if self._sm120_megamoe_weights is not None:
+            if not request_allows("high"):
+                if not self.experts.has_bf16_weights():
+                    raise ValueError(
+                        "SM120 MegaMoE requires quality='high' after releasing BF16 weights"
+                    )
+            elif owned.is_cuda and owned.dtype == torch.bfloat16:
+                bias = self.router.expert_bias.detach()
+                if bias.dtype != torch.float32:
+                    bias = bias.float()
+                bias = bias.view(self.local_num_heads, self.num_experts).contiguous()
+                return _fi_megamoe.multi_head_latent_moe(
+                    owned.contiguous(),
+                    self._sm120_megamoe_weights,
+                    bias,
+                    top_k=self.router.top_k,
+                    route_scale=self.router.route_scale,
+                    swiglu_alpha=SWIGLU7_ALPHA,
+                    swiglu_limit=SWIGLU7_LIMIT,
+                )
         flat = owned.reshape(-1, self.head_dim)
         out = self._ranked_moe(
             owned,

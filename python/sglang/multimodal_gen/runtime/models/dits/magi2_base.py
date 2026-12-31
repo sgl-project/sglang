@@ -244,6 +244,35 @@ class Magi2BaseTierSpec:
                     "NVFP4 experts require SM100/103 and FlashInfer CuTe DSL"
                 )
             return
+        if self.expert_fmt in (
+            "sm120_megamoe_bf16",
+            "sm120_megamoe_fp8",
+            "sm120_megamoe_nvfp4",
+        ):
+            from sglang.kernels.ops.diffusion.common.platform import is_cuda_cap
+
+            if torch.version.hip or top_k != 8:
+                raise ValueError(
+                    f"SM120 MegaMoE tier {self.name!r} requires NVIDIA CUDA and top-8 routing"
+                )
+            if device.type != "cuda" or not is_cuda_cap(12, 0, device):
+                raise ValueError(
+                    f"SM120 MegaMoE tier {self.name!r} requires an NVIDIA SM120 GPU, got {device}"
+                )
+            from flashinfer.fused_moe.multi_head_latent_moe import api as _fi_mh_moe
+
+            expected_backend = {
+                "sm120_megamoe_bf16": "sm120_bf16_l2",
+                "sm120_megamoe_fp8": "sm120_fp8",
+                "sm120_megamoe_nvfp4": "sm120_nvfp4",
+            }[self.expert_fmt]
+            if expected_backend not in _fi_mh_moe.BACKENDS:
+                raise ImportError(
+                    f"SM120 MegaMoE tier {self.name!r} requires FlashInfer backend "
+                    f"{expected_backend!r}"
+                )
+
+            return
         if self.expert_fmt != "grouped_fp8":
             return
         from sglang.kernels.ops.diffusion.common.platform import (
@@ -285,6 +314,9 @@ def _base_tiers() -> dict[str, Magi2BaseTierSpec]:
     presets = (
         tier("bf16_lossless", prefer_ranked_in_high=False),
         tier("bf16_high", prefer_ranked_in_high=False),
+        tier("sm120_megamoe_bf16", expert_fmt="sm120_megamoe_bf16"),
+        tier("sm120_megamoe_fp8", expert_fmt="sm120_megamoe_fp8"),
+        tier("sm120_megamoe_nvfp4", expert_fmt="sm120_megamoe_nvfp4"),
         tier("fp8_experts", expert_fmt="grouped_fp8"),
         tier("fp8_experts_sm90", expert_fmt="grouped_fp8"),
         tier("fp8_experts_fast", expert_fmt="grouped_fp8", bf16x3_router=True),
@@ -3625,6 +3657,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         for module in self.modules():
             if isinstance(module, Magi2MultiHeadMoE):
+                megamoe_precision = module._sm120_megamoe_precision
                 module.clear_weight_cache()
                 experts = module.experts
                 if experts.has_bf16_weights():
@@ -3639,6 +3672,11 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     elif experts._w13_q is not None:
                         experts.quantize_experts_fp8(
                             release_bf16=False, grouped=experts.grouped_fp8
+                        )
+                    elif megamoe_precision is not None:
+                        module.quantize_experts_sm120_megamoe(
+                            precision=megamoe_precision,
+                            release_bf16=False,
                         )
         for module in self.modules():
             if not isinstance(module, Magi2ModalityLinear):
@@ -3825,6 +3863,15 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                     )
                 elif fmt == "hip_a8w4":
                     experts.quantize_experts_mxfp4(release_bf16=release)
+                elif fmt in (
+                    "sm120_megamoe_bf16",
+                    "sm120_megamoe_fp8",
+                    "sm120_megamoe_nvfp4",
+                ):
+                    block.mlp.moe_mlp.quantize_experts_sm120_megamoe(
+                        precision=fmt.removeprefix("sm120_megamoe_"),
+                        release_bf16=release,
+                    )
                 else:
                     raise ValueError(f"Unsupported MAGI-2 expert format {fmt!r}")
         return n_lin
