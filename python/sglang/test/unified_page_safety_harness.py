@@ -971,6 +971,7 @@ class Model:
             ),
         )
         self.storage._member = KVStorage._member.__get__(self.storage)
+        self.storage.end_receive_hold = KVStorage.end_receive_hold.__get__(self.storage)
 
     # -- geometry --
 
