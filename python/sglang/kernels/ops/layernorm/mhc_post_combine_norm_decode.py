@@ -44,7 +44,10 @@ _num_sms = cache_once(get_device_core_count)
 @cache_once
 def _has_clusters(device_index: int) -> bool:
     """Whether the row can be split over a thread-block cluster (SM90+)."""
-    return torch.cuda.get_device_capability(device_index)[0] >= 9
+    return (
+        torch.version.cuda is not None
+        and torch.cuda.get_device_capability(device_index)[0] >= 9
+    )
 
 
 @cache_once

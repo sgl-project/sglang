@@ -40,16 +40,40 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
             "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
         )
         defaults["moe_runner_backend"] = moe_runner_backend
+    kv_cache_dtype = cfg.kv_cache_dtype
     if is_mistral_large_5:
         defaults.update(_mistral_large_5_defaults(cfg, text_config))
+    elif kv_cache_dtype == "auto" and _checkpoint_kv_cache_is_nvfp4(
+        model_config.hf_quant_config
+    ):
+        kv_cache_dtype = defaults["kv_cache_dtype"] = "nvfp4"
     if cfg.speculative_algorithm is not None:
         defaults.update(
-            _mtp_defaults(cfg, text_config, is_mistral_large_5=is_mistral_large_5)
+            _mtp_defaults(
+                cfg,
+                text_config,
+                is_mistral_large_5=is_mistral_large_5,
+                moe_runner_backend=moe_runner_backend,
+            )
         )
+        # The checkpoint has no KV-cache scales for the MTP head.
+        if kv_cache_dtype == "nvfp4" and cfg.speculative_draft_kv_cache_dtype is None:
+            defaults["speculative_draft_kv_cache_dtype"] = "bf16"
     if defaults:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
         logger.info("Nemotron Shortcut launch defaults: %s", defaults)
     _default_per_token_activation(moe_runner_backend, quantization)
+
+
+def _checkpoint_kv_cache_is_nvfp4(quant_config: dict) -> bool:
+    """Whether the ModelOpt checkpoint calibrated an NVFP4 KV cache: its
+    `kv_cache_scheme` ("NVFP4", or a 4-bit float scheme) or `kv_cache_quant_algo`."""
+    scheme = quant_config.get("kv_cache_scheme") or quant_config.get(
+        "kv_cache_quant_algo"
+    )
+    if isinstance(scheme, dict):
+        return scheme.get("type") == "float" and scheme.get("num_bits") == 4
+    return isinstance(scheme, str) and scheme.upper() == "NVFP4"
 
 
 def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
@@ -85,7 +109,13 @@ def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     return defaults
 
 
-def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> dict:
+def _mtp_defaults(
+    cfg: Any,
+    text_config: Any,
+    *,
+    is_mistral_large_5: bool,
+    moe_runner_backend: str = "flashinfer_cutedsl",
+) -> dict:
     defaults = {}
     if cfg.speculative_draft_model_path is None:
         defaults["speculative_draft_model_path"] = cfg.model_path
@@ -96,9 +126,12 @@ def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> di
     ):
         defaults["speculative_draft_kv_cache_dtype"] = "bfloat16"
     if cfg.speculative_moe_runner_backend is None:
-        defaults["speculative_moe_runner_backend"] = (
-            "flashinfer_cutedsl" if is_mistral_large_5 else "triton"
-        )
+        if is_mistral_large_5:
+            defaults["speculative_moe_runner_backend"] = (
+                "marlin" if moe_runner_backend == "marlin" else "flashinfer_cutedsl"
+            )
+        else:
+            defaults["speculative_moe_runner_backend"] = "triton"
     if (
         cfg.speculative_num_steps is None
         and cfg.speculative_eagle_topk is None
