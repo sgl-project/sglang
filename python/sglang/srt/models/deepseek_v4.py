@@ -236,7 +236,7 @@ from sglang.srt.models.deepseek_v4_replay_tail import (
     bcg_tail_kv_store,
     in_replay_tail_graph,
 )
-from sglang.srt.models.deepseek_v41_vit import Aligner, ViT, assemble_image_span
+from sglang.srt.models.deepseek_v41_vit import Aligner, ViT
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     PACKED_PATCHES_KEY,
@@ -5278,7 +5278,9 @@ def _encode_dsv41_image_features(
         patches = unpack_patches(pixels, dtype)
     else:
         patches = pixels.to(dtype)
-    return model.aligner(model.vision(patches, h, w), h, w).to(dtype)
+    if model.vit_graph_runner is not None:
+        return model.vit_graph_runner.run(patches, h, w)
+    return model._encode_image(patches, h, w)
 
 
 def _build_dsv41_image_span(
@@ -5534,15 +5536,7 @@ class DeepseekV4ForCausalLM(
         features = self.aligner(
             self.vision(patches, n_vit_h, n_vit_w, inputs=inputs), n_vit_h, n_vit_w
         )
-        r = self.config.vision_downsample_ratio
-        return assemble_image_span(
-            features.to(self.image_start.dtype),
-            (n_vit_h + r - 1) // r,
-            (n_vit_w + r - 1) // r,
-            self.image_start,
-            self.image_newline,
-            self.image_end,
-        )
+        return features.to(self.image_start.dtype)
 
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""

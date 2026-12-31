@@ -12,14 +12,14 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-# (patches, n_vit_h, n_vit_w, inputs=None) -> LLM span of the image.
+# (patches, n_vit_h, n_vit_w, inputs=None) -> aligner features of the image.
 EncodeFn = Callable[..., torch.Tensor]
 # (n_vit_h, n_vit_w, device) -> device tensors the encoder reads for that grid.
 InputsFn = Callable[[int, int, torch.device], Any]
 
 
 class DeepseekV41ViTCudaGraphRunner:
-    """Replays vision tower + aligner + span assembly as one graph per grid.
+    """Replays vision tower + aligner as one graph per grid.
 
     The encoder is replicated on every TP rank and host-bound (hundreds of
     small launches per image), so host jitter on one rank becomes collective
@@ -47,7 +47,7 @@ class DeepseekV41ViTCudaGraphRunner:
         self.inputs = inputs
         self.capacity = capacity
         self.min_hits = min_hits
-        # (n_h, n_w) -> (graph, static_patches, static_span, inputs).
+        # (n_h, n_w) -> (graph, static_patches, static_out, inputs).
         self.graphs: dict[Tuple[int, int], tuple] = {}
         self.seen: OrderedDict[Tuple[int, int], int] = OrderedDict()
         self.failed_keys: set[Tuple[int, int]] = set()
@@ -83,12 +83,12 @@ class DeepseekV41ViTCudaGraphRunner:
             entry = self._capture(key, patches)
             if entry is None:
                 return self.encode(patches, n_h, n_w)
-        graph, static_patches, static_span, _ = entry
+        graph, static_patches, static_out, _ = entry
         static_patches.copy_(patches)
         graph.replay()
-        # Spans live on in the multimodal embedding cache; the next replay
-        # overwrites static_span.
-        return static_span.clone()
+        # Callers may keep the features (the DP encoder gathers them); the next
+        # replay overwrites static_out.
+        return static_out.clone()
 
     def _capture(self, key: Tuple[int, int], patches: torch.Tensor):
         n_h, n_w = key
@@ -110,7 +110,7 @@ class DeepseekV41ViTCudaGraphRunner:
             with torch.cuda.graph(
                 graph, pool=self._pool, capture_error_mode="thread_local"
             ):
-                static_span = self.encode(static_patches, n_h, n_w, inputs)
+                static_out = self.encode(static_patches, n_h, n_w, inputs)
         except RuntimeError:
             # Capture, compile, OOM and device errors; anything else is a bug.
             self.failed_keys.add(key)
@@ -122,7 +122,7 @@ class DeepseekV41ViTCudaGraphRunner:
             return None
         finally:
             torch.cuda.set_stream(caller_stream)
-        entry = (graph, static_patches, static_span, inputs)
+        entry = (graph, static_patches, static_out, inputs)
         self.graphs[key] = entry
         self.seen.pop(key, None)
         logger.info(
