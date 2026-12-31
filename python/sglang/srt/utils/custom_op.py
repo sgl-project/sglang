@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+from operator import attrgetter
 from typing import Any, Callable, List, Optional, TypeVar, Union, overload
 
 import torch
@@ -152,40 +153,67 @@ def register_custom_op(
     return decorator
 
 
-_PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
+_TENSOR = torch.Tensor
+_PLAIN_TENSORS = (_TENSOR, torch.nn.Parameter)
+_EAGER_DIRECT_ATTRS = {"CUDA": "is_cuda", "MLU": "is_mlu"}
 # Bound once: these run on every eager call of every op.
 _is_compiling = torch.compiler.is_compiling
+_is_tracing = torch._C._is_tracing
 _dispatch_modes = torch._C._len_torch_dispatch_stack
 _function_modes = torch._C._is_torch_function_mode_enabled
 _profiling = torch._C._autograd._profiler_enabled
 _grad_enabled = torch.is_grad_enabled
 
 
-def _call_directly_in_eager(op_func: Callable, op: Callable) -> Callable:
+def _call_directly_in_eager(
+    op_func: Callable, op: Callable, dispatch_key: Optional[str]
+) -> Callable:
     """Call ``op_func`` itself in plain eager execution, skipping the dispatcher.
 
     The op is registered for one device key with no autograd formula, so for plain
-    CUDA tensors under no_grad the dispatcher only re-enters ``op_func``, at several
-    microseconds a call. Everything else keeps the registered op: tracing, dispatch
+    CUDA or MLU tensors under no_grad it only re-enters ``op_func``, at several
+    microseconds a call. The registered op handles torch.compile, dispatch
     and function modes, the profiler (which records the op), autograd, tensor
     subclasses, and tensors on other devices (which the op rejects or fakes).
     """
+
+    key = current_platform.device_type.upper() if dispatch_key is None else dispatch_key
+    device_attr = _EAGER_DIRECT_ATTRS.get(key)
+    if device_attr is None or not op.default.has_kernel_for_dispatch_key(key):
+        if dispatch_key is not None:
+            return op
+
+        # Default registrations expose the Python signature and support inspect.unwrap.
+        @functools.wraps(op_func)
+        def dispatch(*args, **kwargs):
+            return op(*args, **kwargs)
+
+        return dispatch
+
+    is_device = attrgetter(device_attr)
 
     @functools.wraps(op_func)
     def call(*args, **kwargs):
         if (
             _is_compiling()
+            or _is_tracing()
             or _dispatch_modes()
             or _function_modes()
             or _profiling()
             or _grad_enabled()
         ):
             return op(*args, **kwargs)
-        for a in (*args, *kwargs.values()):
-            if isinstance(a, torch.Tensor) and (
-                type(a) not in _PLAIN_TENSORS or not a.is_cuda
+        for a in args:
+            if isinstance(a, _TENSOR) and (
+                type(a) not in _PLAIN_TENSORS or not is_device(a)
             ):
                 return op(*args, **kwargs)
+        if kwargs:
+            for a in kwargs.values():
+                if isinstance(a, _TENSOR) and (
+                    type(a) not in _PLAIN_TENSORS or not is_device(a)
+                ):
+                    return op(*args, **kwargs)
         return op_func(*args, **kwargs)
 
     return call
@@ -231,10 +259,8 @@ class CustomOpWrapper:
             # Logging wraps the registered op, and a name registered elsewhere first
             # runs that registration's function; both stay on the dispatcher.
             self._impl = (
-                _call_directly_in_eager(self.op_func, op)
-                if registered_here
-                and dispatch_key in (None, "CUDA")
-                and not _KERNEL_API_LOG_LEVEL
+                _call_directly_in_eager(self.op_func, op, dispatch_key)
+                if registered_here and not _KERNEL_API_LOG_LEVEL
                 else op
             )
             assert self._impl is not None
