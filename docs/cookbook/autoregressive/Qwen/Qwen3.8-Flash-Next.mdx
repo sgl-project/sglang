@@ -108,7 +108,8 @@ python3 -m sglang.launch_server \
   --mamba-radix-cache-strategy extra_buffer_lazy --mamba-ssm-dtype bfloat16 \
   --mamba-track-interval 262144 --mamba-max-states-per-path 2 \
   --max-mamba-cache-size 480 --hybrid-cache-checkpoints-level 3 \
-  --enable-hierarchical-cache --hicache-size 289 --hicache-mem-layout page_first \
+  --enable-hierarchical-cache --hicache-size 218 --hicache-mamba-size 71 \
+  --hicache-mem-layout page_first \
   --hicache-io-backend kernel --hicache-write-policy write_back \
   --mem-fraction-static 0.88 --page-size 64 --chunked-prefill-size 16384 \
   --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-decode 128 \
@@ -119,14 +120,14 @@ python3 -m sglang.launch_server \
 
 Start with one request and check the generated tokens against a reference. Keep natural speculative acceptance enabled. Record actual acceptance, cache hit rates, queue delay, time to first token, inter-token latency and throughput at each load. This profile uses the standard runtime without the optional monokernel plugin.
 
-| Client concurrency | Running request cap and decode graph maximum | Host cache (GB) | Optional Mamba share (GB) | Prefill/decode interval | Minimum batch |
+| Client concurrency | Running request cap and decode graph maximum | KV cache (GB) | Mamba cache (GB) | Prefill/decode interval | Minimum batch |
 |---|---|---|---|---|---|
-| 64 | 128 | 289 | 71 | 30 | 2 |
-| 128 | 128 | 289 | 71 | 30 | 0 |
-| 256 | 128 | 289 | 71 | 15 | 44 |
-| 384 | 192 | 450 | 110 | 10 | 44 |
+| 64 | 128 | 218 | 71 | 30 | 2 |
+| 128 | 128 | 218 | 71 | 30 | 0 |
+| 256 | 128 | 218 | 71 | 15 | 44 |
+| 384 | 192 | 340 | 110 | 10 | 44 |
 
-The server queues requests above the running cap. Change both `--max-running-requests` and `--cuda-graph-max-bs-decode` together. The optional `SGLANG_HICACHE_MAMBA_SIZE_GB` allocation comes from the total host budget. Leave it unset for proportional sizing. Compare host LRU refresh, side-state copy and SPF ranking reuse independently before combining them. Keep ranking reuse disabled for the reference run.
+The server queues requests above the running cap. Change both `--max-running-requests` and `--cuda-graph-max-bs-decode` together. Set `--hicache-size` to the KV column and `--hicache-mamba-size` to the Mamba column. The two sizes add up to 289 GB or 450 GB per rank. For proportional sizing, set `--hicache-size` to the combined budget and omit `--hicache-mamba-size`. Compare host LRU refresh, side-state copy and SPF ranking reuse independently before combining them. Keep ranking reuse disabled for the reference run.
 
 ### MI355X deployment measured with SemiAnalysis InferenceX
 
