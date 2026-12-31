@@ -737,6 +737,7 @@ class TestParallelSafetensorsParity(CustomTestCase):
         for direct_io in ("always", "never"):
             with self.subTest(direct_io=direct_io):
                 gc.collect()
+                torch.accelerator.empty_host_cache()
                 pinned = torch.cuda.host_memory_stats()["allocated_bytes.current"]
                 gc.disable()
                 try:
@@ -882,6 +883,43 @@ class TestParallelSafetensorsParity(CustomTestCase):
         self.assertIsInstance(peer, RuntimeError)
         self.assertIn("rank 1 failed to read", str(peer))
         self.assertIsInstance(local, OSError)
+
+    def test_the_first_group_operation_does_not_hold_up_the_disk(self):
+        """It creates the communicator. Meanwhile the ranks ask for every kept byte
+        once."""
+        ranks = ThreadRanks(world_size=2)
+        kept = self.kept_bytes(self.keep)
+        requests = set()
+        all_requested = threading.Event()
+
+        def advise(fd, offset, length, advice):
+            requests.add((os.readlink(f"/proc/self/fd/{fd}"), offset, length))
+            if sum(length for _, _, length in requests) >= kept:
+                all_requested.set()
+
+        def slow_all_reduce(*args, **kwargs):
+            self.assertTrue(all_requested.wait(timeout=5))
+            ThreadRanks.all_reduce(ranks, *args, **kwargs)
+
+        ranks.all_reduce = slow_all_reduce
+        with (
+            tiny_sizes(),
+            mock.patch.object(os, "posix_fadvise", advise),
+            mock.patch.object(parallel_safetensors, "page_cache_is_hot", lambda _: 0),
+        ):
+            results = ranks.run(
+                lambda: fsdp_load._reason_for_default_reader(
+                    torch.nn.Linear(1, 1),
+                    self.files,
+                    self.keep,
+                    None,
+                    torch.device("cuda"),
+                    ranks,
+                )
+            )
+        for result in results:
+            self.assertIsInstance(result, str, result)
+        self.assertEqual(sum(length for _, _, length in requests), kept)
 
     def test_device_bound_load_reaches_the_reader(self):
         """The environment switch, or the choice of the load, must take effect through

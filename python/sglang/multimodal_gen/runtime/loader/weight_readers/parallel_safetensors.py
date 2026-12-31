@@ -30,7 +30,7 @@ import zlib
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from itertools import pairwise
 from types import SimpleNamespace
 from typing import ClassVar, Literal, NamedTuple
@@ -60,6 +60,8 @@ REQUEST_BYTES = 16 << 20
 # Memory is allocated this far ahead of the tensors already yielded. A loader that merges
 # tensors frees the parts only after it has received them.
 ALLOCATE_AHEAD_BYTES = 128 << 20
+# The kernel may cut a longer request to the read-ahead of the disk, 128 KiB by default.
+READ_AHEAD_BYTES = 128 << 10
 # The staging windows of a load group. One is read while another one is copied.
 WINDOW_BYTES = 64 << 20
 WINDOW_COUNT = 2
@@ -268,6 +270,15 @@ def plan_window(
     begin = window_index * WINDOW_BYTES
     end = min(begin + WINDOW_BYTES, stream_bytes)
     return begin, end, round_up(-(-(end - begin) // world_size), DIRECT_IO_ALIGN)
+
+
+def plan_share(
+    stream_bytes: int, window_index: int, rank: int, world_size: int
+) -> tuple[int, int]:
+    """The [begin, end) that one rank reads of a window."""
+    begin, end, share = plan_window(stream_bytes, window_index, world_size)
+    share_begin = min(begin + rank * share, end)
+    return share_begin, min(share_begin + share, end)
 
 
 @functools.cache
@@ -780,8 +791,9 @@ def read_through_windows(
     def start_window(window_index: int) -> None:
         pending = PendingReads()
         begin, end, share = plan_window(stream_bytes, window_index, world_size)
-        share_begin = min(begin + rank * share, end)
-        share_end = min(share_begin + share, end)
+        share_begin, share_end = plan_share(
+            stream_bytes, window_index, rank, world_size
+        )
         capacity = round_up(-(-share // reader.pool.num_threads), DIRECT_IO_ALIGN)
         capacity = max(capacity, reader.pool.chunk_bytes)
         window = windows[window_index % WINDOW_COUNT]
@@ -923,6 +935,61 @@ def read_safetensors_header(path: str) -> tuple[int, dict[str, dict]]:
         header = json.loads(file.read(header_bytes))
     header.pop("__metadata__", None)
     return 8 + header_bytes, header
+
+
+@contextmanager
+def filling_page_cache(
+    files: list[str],
+    key_filter: Callable[[str], bool] | None,
+    target_dtype: Callable[[str], torch.dtype | None] | None,
+    group: dist.ProcessGroup | None,
+) -> Iterator[None]:
+    """Until the block ends, load what this rank of the group will read into the page
+    cache.
+
+    For the first operation of a group, which creates its communicator. That takes as
+    long as several GB from an NVMe disk.
+    """
+    if group is None:
+        yield
+        return
+    rank, ranks = dist.get_rank(group), dist.get_world_size(group)
+    ended = threading.Event()
+
+    def fill() -> None:
+        paths = sorted(files)
+        # The load itself reports a file that cannot be read.
+        with suppress(Exception), ExitStack() as opened:
+            cold = {
+                index: opened.enter_context(open(path, "rb", 0)).fileno()
+                for index, path in enumerate(paths)
+                if not page_cache_is_hot(path)
+            }
+            if not cold:
+                return
+            headers = [read_safetensors_header(path) for path in paths]
+            _, ranges = plan_stream(headers, key_filter, target_dtype)
+            stream_bytes = ranges[-1].end if ranges else 0
+            for window_index in range(-(-stream_bytes // WINDOW_BYTES)):
+                begin, end = plan_share(stream_bytes, window_index, rank, ranks)
+                for item in plan_reads(ranges, begin, end, READ_AHEAD_BYTES):
+                    if ended.is_set():
+                        return
+                    if item.file_index in cold:
+                        os.posix_fadvise(
+                            cold[item.file_index],
+                            item.file_offset,
+                            item.length,
+                            os.POSIX_FADV_WILLNEED,
+                        )
+
+    thread = threading.Thread(target=fill, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        ended.set()
+        thread.join()
 
 
 def reason_for_default_reader(

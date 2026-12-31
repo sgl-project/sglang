@@ -70,6 +70,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_readers.parallel_safetensors import (
     checkpoint_metadata_check,
+    filling_page_cache,
     reason_for_default_reader,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
@@ -321,7 +322,10 @@ def _reason_for_default_reader(
     group: dist.ProcessGroup | None,
 ) -> str | None:
     ranks = dist.get_world_size(group) if group is not None else 1
-    with checkpoint_metadata_check(device, group):
+    with (
+        filling_page_cache(files, key_filter, target_dtype, group),
+        checkpoint_metadata_check(device, group),
+    ):
         return reason_for_default_reader(
             files,
             key_filter=key_filter,
