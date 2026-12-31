@@ -21,9 +21,11 @@ from sglang.srt.arg_groups.speculative_hook import (
     _handle_dspark,
     _handle_frozen_kv_mtp,
     _handle_ngram,
+    _speculative_graph_buffer_bytes_per_req,
     handle_speculative_decoding,
 )
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -43,6 +45,50 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+def _mock_model_config(
+    *,
+    model_arch="Qwen3_5MoeForConditionalGeneration",
+    context_len=262144,
+    num_heads=16,
+    head_dim=256,
+    v_head_dim=None,
+    swa_v_head_dim=None,
+    sliding_window_size=None,
+    vocab_size=248320,
+    attention_arch=AttentionArch.MHA,
+    kv_lora_rank=None,
+):
+    resolved_v = head_dim if v_head_dim is None else v_head_dim
+    resolved_swa_v = resolved_v if swa_v_head_dim is None else swa_v_head_dim
+    text_cfg = SimpleNamespace(
+        max_position_embeddings=context_len,
+        num_attention_heads=num_heads,
+        head_dim=head_dim,
+        v_head_dim=resolved_v,
+        swa_v_head_dim=resolved_swa_v,
+        sliding_window=sliding_window_size,
+        vocab_size=vocab_size,
+        kv_lora_rank=kv_lora_rank,
+    )
+    return SimpleNamespace(
+        attention_arch=attention_arch,
+        context_len=context_len,
+        num_attention_heads=num_heads,
+        head_dim=head_dim,
+        v_head_dim=resolved_v,
+        swa_v_head_dim=resolved_swa_v,
+        sliding_window_size=sliding_window_size,
+        vocab_size=vocab_size,
+        kv_lora_rank=kv_lora_rank,
+        get_max_num_attention_heads=lambda: num_heads,
+        hf_config=SimpleNamespace(
+            architectures=[model_arch],
+            get_text_config=lambda: text_cfg,
+        ),
+        hf_text_config=text_cfg,
+    )
+
+
 def _eagle_args(model_arch="Qwen3_5MoeForConditionalGeneration", **overrides):
     fields = dict(
         model_path="dummy",
@@ -54,12 +100,7 @@ def _eagle_args(model_arch="Qwen3_5MoeForConditionalGeneration", **overrides):
         speculative_num_draft_tokens=4,
     )
     args = ServerArgs(**(fields | overrides))
-    args._model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(
-            architectures=[model_arch],
-            get_text_config=lambda: SimpleNamespace(),
-        )
-    )
+    args._model_config = _mock_model_config(model_arch=model_arch)
     return args
 
 
@@ -629,34 +670,46 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
         context_len=262144,
         num_heads=16,
         head_dim=256,
+        v_head_dim=None,
+        swa_v_head_dim=None,
+        sliding_window_size=None,
         vocab_size=248320,
+        attention_arch=AttentionArch.MHA,
+        kv_lora_rank=None,
+        draft_model_config=None,
+        sm_count=132,
+        is_gfx942=False,
         model_arch="Qwen3_5ForConditionalGeneration",
         **overrides,
     ):
         args = _eagle_args(model_arch=model_arch, **overrides)
-        text_cfg = SimpleNamespace(
-            max_position_embeddings=context_len,
-            num_attention_heads=num_heads,
-            head_dim=head_dim,
-            v_head_dim=head_dim,
-            vocab_size=vocab_size,
-        )
-        args._model_config = SimpleNamespace(
+        args._model_config = _mock_model_config(
+            model_arch=model_arch,
             context_len=context_len,
-            num_attention_heads=num_heads,
+            num_heads=num_heads,
             head_dim=head_dim,
-            v_head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            swa_v_head_dim=swa_v_head_dim,
+            sliding_window_size=sliding_window_size,
             vocab_size=vocab_size,
-            get_max_num_attention_heads=lambda: num_heads,
-            hf_config=SimpleNamespace(
-                architectures=[model_arch],
-                get_text_config=lambda: text_cfg,
-            ),
-            hf_text_config=text_cfg,
+            attention_arch=attention_arch,
+            kv_lora_rank=kv_lora_rank,
         )
-        with patch(
-            "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
-            return_value=gpu_mem_mb,
+        if draft_model_config is not None:
+            args._draft_model_config = draft_model_config
+        with (
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                return_value=gpu_mem_mb,
+            ),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_core_count",
+                return_value=sm_count,
+            ),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.is_gfx942_supported",
+                return_value=is_gfx942,
+            ),
         ):
             handle_speculative_decoding(args)
         return resolution_result(args, "max_running_requests")
@@ -672,25 +725,26 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                     attention_backend=backend,
                     enable_deterministic_inference=True,
                     speculative_use_rejection_sampling=True,
-                    mem_fraction_static=0.86,
+                    mem_fraction_static=0.88,
                 )
                 self.assertEqual(actual, 128)
 
-        # Normal non-deterministic Triton (max_kv_splits=8) keeps 128 on 80 GB GPUs.
-        for mem_frac in (0.80, 0.85, 0.88):
-            with self.subTest(backend="triton", mem_frac=mem_frac):
-                actual = self._resolve_with_model_dims(
-                    81559,
-                    tp_size=2,
-                    attention_backend="triton",
-                    mem_fraction_static=mem_frac,
-                )
-                self.assertEqual(actual, 128)
+        # Ordinary 8-split Triton keeps 128 on 80 GB GPUs even with rejection
+        # sampling enabled and mem_fraction_static up to 0.90.
+        for mem_frac in (0.80, 0.85, 0.88, 0.90):
+            for rs in (False, True):
+                with self.subTest(backend="triton", mem_frac=mem_frac, rs=rs):
+                    actual = self._resolve_with_model_dims(
+                        81559,
+                        tp_size=2,
+                        attention_backend="triton",
+                        speculative_use_rejection_sampling=rs,
+                        mem_fraction_static=mem_frac,
+                    )
+                    self.assertEqual(actual, 128)
 
-    def test_vram_headroom_bounds_triton_high_split_configs(self):
-        # Exact test_eagle_reject_sampling_deterministic config on 80 GB H100:
-        # Qwen3.5-9B, TP=2, ctx=262144, Triton + deterministic (splits=1024),
-        # mem_fraction_static=0.8, rejection sampling -> bounded to 104.
+        # Reclaiming 10.5 GiB of dead buffers leaves ample headroom at 128 on
+        # 80 GB H100 with mem_fraction_static=0.80 even under deterministic Triton.
         self.assertEqual(
             self._resolve_with_model_dims(
                 81559,
@@ -700,16 +754,19 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                 speculative_use_rejection_sampling=True,
                 mem_fraction_static=0.80,
             ),
-            104,
+            128,
         )
 
-        # Tighter configs on 80 GB H100 scale down smoothly with floor 48.
+    def test_vram_headroom_bounds_triton_high_split_configs(self):
+        # Tighter deterministic Triton configs on 80 GB H100 scale down smoothly
+        # with floor 48.
         cases = (
             # (tp, context_len, mem_frac, expected)
-            (2, 262144, 0.86, 72),
-            (1, 262144, 0.86, 56),
+            (2, 262144, 0.86, 112),
+            (2, 262144, 0.88, 96),
+            (2, 262144, 0.90, 80),
+            (1, 262144, 0.86, 80),
             (1, 524288, 0.86, 48),
-            (2, 262144, 0.90, 48),
         )
         for tp_size, ctx_len, mem_frac, expected in cases:
             with self.subTest(tp_size=tp_size, ctx_len=ctx_len, mem_frac=mem_frac):
@@ -739,7 +796,7 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                     mem_fraction_static=0.86,
                     **extra,
                 )
-                self.assertEqual(actual, 72)
+                self.assertEqual(actual, 112)
 
         # Larger 141 GB H200 has ample non-static headroom and keeps 128.
         self.assertEqual(
@@ -765,7 +822,7 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                 speculative_use_rejection_sampling=True,
                 mem_fraction_static=0.86,
             ),
-            56,
+            88,
         )
 
         # Attention DP scales the per-rank cap by attn_dp_size.
@@ -777,9 +834,9 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                 attention_backend="triton",
                 enable_deterministic_inference=True,
                 speculative_use_rejection_sampling=True,
-                mem_fraction_static=0.86,
+                mem_fraction_static=0.88,
             ),
-            112,
+            128,
         )
 
         # Disabled decode CUDA graphs or active auto_kv_sizing skip the graph-buffer cap.
@@ -797,6 +854,42 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
             128,
         )
 
+        auto_kv_args = _eagle_args(
+            model_arch="Qwen3NextForCausalLM",
+            tp_size=1,
+            attention_backend="triton",
+            enable_deterministic_inference=True,
+            speculative_use_rejection_sampling=True,
+            mem_fraction_static=0.86,
+            chunked_prefill_size=8192,
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=Backend.FULL, max_bs=128),
+                prefill=PhaseConfig(backend=Backend.BREAKABLE, bs=[8192]),
+            ),
+        )
+        auto_kv_args._model_config = _mock_model_config(
+            model_arch="Qwen3NextForCausalLM", context_len=524288
+        )
+        auto_kv_args._raw_input = {"mem_fraction_static": None}
+        with (
+            override_platform(is_cuda=True, is_sm100=True),
+            patch(
+                "sglang.srt.arg_groups.auto_kv_sizing.use_mla_backend",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                return_value=81559,
+            ),
+        ):
+            decision = decide_auto_kv_sizing(auto_kv_args)
+            self.assertTrue(decision.active)
+            record_auto_kv_sizing(auto_kv_args, decision)
+            handle_speculative_decoding(auto_kv_args)
+            self.assertEqual(
+                resolution_result(auto_kv_args, "max_running_requests"), 128
+            )
+
         # Explicit --max-running-requests is always preserved.
         self.assertEqual(
             self._resolve_with_model_dims(
@@ -810,6 +903,164 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
             ),
             128,
         )
+
+    def test_vram_headroom_accounts_for_draft_window_standalone_mla_tbo_and_adaptive(
+        self,
+    ):
+        # F1: --speculative-draft-window-size does not shrink TritonMultiStepDraftBackend's
+        # allocated kv_indices row width, so the cap stays identical to the unwindowed run.
+        unwindowed = self._resolve_with_model_dims(
+            81559,
+            tp_size=2,
+            attention_backend="triton",
+            enable_deterministic_inference=True,
+            speculative_use_rejection_sampling=True,
+            mem_fraction_static=0.86,
+        )
+        windowed = self._resolve_with_model_dims(
+            81559,
+            tp_size=2,
+            attention_backend="triton",
+            enable_deterministic_inference=True,
+            speculative_use_rejection_sampling=True,
+            speculative_draft_window_size=4096,
+            mem_fraction_static=0.86,
+        )
+        self.assertEqual(windowed, unwindowed)
+        self.assertEqual(windowed, 112)
+
+        # F2: STANDALONE uses draft model geometry (not target width) for decode partials.
+        smaller_draft = _mock_model_config(
+            model_arch="LlamaForCausalLM",
+            context_len=262144,
+            num_heads=32,
+            head_dim=64,
+            v_head_dim=64,
+            vocab_size=128256,
+        )
+        wider_draft = _mock_model_config(
+            model_arch="LlamaForCausalLM",
+            context_len=262144,
+            num_heads=32,
+            head_dim=256,
+            v_head_dim=256,
+            vocab_size=128256,
+        )
+        with patch(
+            "sglang.srt.arg_groups.speculative_hook._resolve_speculative_algorithm_alias",
+            return_value="STANDALONE",
+        ):
+            smaller_cap = self._resolve_with_model_dims(
+                81559,
+                model_arch="LlamaForCausalLM",
+                tp_size=1,
+                num_heads=32,
+                head_dim=128,
+                v_head_dim=128,
+                vocab_size=128256,
+                speculative_algorithm="STANDALONE",
+                speculative_draft_model_path="draft_small",
+                draft_model_config=smaller_draft,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                mem_fraction_static=0.86,
+            )
+            wider_cap = self._resolve_with_model_dims(
+                81559,
+                model_arch="LlamaForCausalLM",
+                tp_size=1,
+                num_heads=32,
+                head_dim=128,
+                v_head_dim=128,
+                vocab_size=128256,
+                speculative_algorithm="STANDALONE",
+                speculative_draft_model_path="draft_wide",
+                draft_model_config=wider_draft,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                mem_fraction_static=0.86,
+            )
+        self.assertEqual(smaller_cap, 128)
+        self.assertEqual(wider_cap, 56)
+
+        # F3: MLA uses _mla_decode_kv_splits_cap (132 SMs -> 256 splits) and kv_lora_rank.
+        mla_cap = self._resolve_with_model_dims(
+            81559,
+            model_arch="DeepseekV3ForCausalLM",
+            attention_arch=AttentionArch.MLA,
+            context_len=131072,
+            num_heads=32,
+            head_dim=192,
+            v_head_dim=128,
+            kv_lora_rank=512,
+            vocab_size=129280,
+            tp_size=1,
+            sm_count=132,
+            attention_backend="triton",
+            mem_fraction_static=0.88,
+        )
+        self.assertEqual(mla_cap, 96)
+
+        # gfx942 pins 304 CUs' 512 splits to 256, matching 132-SM sizing.
+        mla_gfx942_cap = self._resolve_with_model_dims(
+            81559,
+            model_arch="DeepseekV3ForCausalLM",
+            attention_arch=AttentionArch.MLA,
+            context_len=131072,
+            num_heads=32,
+            head_dim=192,
+            v_head_dim=128,
+            kv_lora_rank=512,
+            vocab_size=129280,
+            tp_size=1,
+            sm_count=304,
+            is_gfx942=True,
+            attention_backend="triton",
+            mem_fraction_static=0.88,
+        )
+        self.assertEqual(mla_gfx942_cap, 96)
+
+        # F4: TBO initializes primary + 2 children at full max_bs (3x target buffers).
+        tbo_cap = self._resolve_with_model_dims(
+            81559,
+            tp_size=2,
+            attention_backend="triton",
+            enable_deterministic_inference=True,
+            speculative_use_rejection_sampling=True,
+            enable_two_batch_overlap=True,
+            mem_fraction_static=0.86,
+        )
+        self.assertEqual(tbo_cap, 88)
+
+        # F8: Adaptive speculative decoding sums over all validated candidate steps
+        # and does not silently swallow invalid configs.
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump({"1": {"candidate_steps": [1, 3]}}, f)
+            f.flush()
+            adaptive_cap = self._resolve_with_model_dims(
+                81559,
+                tp_size=2,
+                attention_backend="triton",
+                enable_deterministic_inference=True,
+                speculative_use_rejection_sampling=True,
+                speculative_adaptive=True,
+                speculative_adaptive_config=f.name,
+                speculative_num_steps=None,
+                speculative_eagle_topk=None,
+                speculative_num_draft_tokens=None,
+                mem_fraction_static=0.86,
+            )
+            self.assertLess(adaptive_cap, unwindowed)
+
+        bad_args = _eagle_args(
+            tp_size=2,
+            attention_backend="triton",
+            speculative_adaptive=True,
+            speculative_adaptive_config="/nonexistent/adaptive_config.json",
+            mem_fraction_static=0.86,
+        )
+        with self.assertRaises(FileNotFoundError):
+            _speculative_graph_buffer_bytes_per_req(bad_args, bad_args, 4, 1)
 
 
 if __name__ == "__main__":

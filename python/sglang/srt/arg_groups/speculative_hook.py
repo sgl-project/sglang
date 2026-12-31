@@ -31,12 +31,20 @@ from sglang.srt.arg_groups.overrides import (
     record_foreign_defaults,
     run_post_process_pass,
 )
+from sglang.srt.configs.attention_execution import (
+    attention_dcp_size,
+    resolve_triton_max_kv_splits,
+)
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
-from sglang.srt.utils.device import get_device_memory_capacity
+from sglang.srt.utils.device import (
+    get_device_core_count,
+    get_device_memory_capacity,
+    is_gfx942_supported,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -52,10 +60,12 @@ _LARGE_VRAM_SPECULATIVE_VERIFY_TOKEN_BUDGET = 512
 # matches memory_hook.py's 80 GB+ datacenter GPU tier (H100 reports ~81,559 MiB)
 _LARGE_VRAM_THRESHOLD_MB = 60 * 1024
 _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN = 8
-# Reserve the bulk of non-static headroom (1 - mem_fraction_static) for prefill
-# activations, graph capture pools, and allocator slack; Triton static graph
-# buffers + draft_probs must fit within this fraction.
-_SPECULATIVE_GRAPH_HEADROOM_FRACTION = 0.15
+# Measured 5-phase speculative CUDA-graph captures consume ~3.0x the persistent
+# static buffer bytes (fixed prefill graphs, capture buckets, and working pools).
+# Keeping static buffers within 22% of non-static headroom (1 - mem_fraction_static)
+# caps total capture near ~66% of headroom and leaves ~34% for activations and
+# allocator slack while keeping 128 where buffer reclamation already suffices.
+_SPECULATIVE_GRAPH_HEADROOM_FRACTION = 0.22
 
 
 _A2A_DISPATCH_TOKEN_ENVS = {
@@ -155,94 +165,52 @@ def _a2a_max_running_requests(
     return tightest
 
 
-def _first_positive_int(*values: Any) -> Optional[int]:
-    for val in values:
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-            return val
-    return None
-
-
-def _first_positive_attr(
-    objs: tuple[Any, ...], attrs: tuple[str, ...]
-) -> Optional[int]:
-    for obj in objs:
-        if obj is None:
-            continue
-        for attr in attrs:
-            val = getattr(obj, attr, None)
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                return val
-    return None
-
-
-def _extract_model_attention_dims(
-    server_args: ServerArgs, view: Any
-) -> tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
-    """Best-effort ``(context_len, num_heads, v_head_dim, vocab_size)`` lookup.
-
-    Tolerates minimal mock ``_model_config`` objects in unit tests and avoids
-    loading HF configs for dummy paths.
-    """
-    model_config = getattr(server_args, "_model_config", None)
-    if model_config is None and (view.model_path or "").lower() not in (
-        "",
-        "none",
-        "dummy",
-    ):
-        try:
-            model_config = model_config_of(server_args)
-        except Exception:
-            model_config = None
-
-    hf_config = getattr(model_config, "hf_config", None) if model_config else None
-    hf_text_config = (
-        getattr(model_config, "hf_text_config", None) if model_config else None
+def _draft_model_config_of(
+    server_args: ServerArgs,
+    view: Any,
+    target_config: Any,
+) -> Any:
+    """Resolve and memoize the draft ModelConfig when separate from the target."""
+    draft_path = view.speculative_draft_model_path
+    if draft_path is None or draft_path == view.model_path:
+        return target_config
+    memo = getattr(server_args, "_draft_model_config", None)
+    built_from = getattr(server_args, "_draft_model_config_built_from", None)
+    if memo is not None and built_from is None:
+        return memo
+    key = (
+        draft_path,
+        view.speculative_draft_model_revision,
+        target_config.context_len,
     )
-    if hf_text_config is None and hf_config is not None:
-        get_text_cfg = getattr(hf_config, "get_text_config", None)
-        hf_text_config = (
-            get_text_cfg()
-            if callable(get_text_cfg)
-            else getattr(hf_config, "text_config", None) or hf_config
-        )
+    if memo is not None and built_from == key:
+        return memo
+    from sglang.srt.configs.model_config import ModelConfig
 
-    sources = (model_config, hf_text_config, hf_config)
-    context_len = _first_positive_int(
-        view.context_length,
-        _first_positive_attr(sources, ("context_len", "max_position_embeddings")),
+    draft_config = ModelConfig.from_server_args(
+        server_args,
+        model_path=draft_path,
+        model_revision=view.speculative_draft_model_revision,
+        is_draft_model=True,
+        context_length=target_config.context_len,
     )
-
-    max_heads = None
-    get_max_heads = getattr(model_config, "get_max_num_attention_heads", None)
-    if callable(get_max_heads):
-        try:
-            max_heads = get_max_heads()
-        except Exception:
-            max_heads = None
-    num_heads = _first_positive_int(
-        max_heads,
-        _first_positive_attr(sources, ("num_attention_heads",)),
-    )
-
-    v_head_dim = _first_positive_attr(sources, ("v_head_dim", "head_dim"))
-    if v_head_dim is None and num_heads is not None:
-        hidden_size = _first_positive_attr(sources, ("hidden_size",))
-        if hidden_size is not None and hidden_size >= num_heads:
-            v_head_dim = hidden_size // num_heads
-
-    vocab_size = _first_positive_attr(sources, ("vocab_size",))
-    return context_len, num_heads, v_head_dim, vocab_size
+    server_args._draft_model_config = draft_config
+    server_args._draft_model_config_built_from = key
+    return draft_config
 
 
-def _resolve_triton_max_kv_splits(view: Any, context_len: int) -> int:
-    """Mirror ``TritonAttnBackend.__init__``'s ``max_kv_splits`` calculation."""
-    if view.enable_deterministic_inference:
-        split_tile_size = envs.SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE.get()
-    else:
-        split_tile_size = view.triton_attention_split_tile_size
-    if split_tile_size is not None and split_tile_size > 0:
-        return (context_len + int(split_tile_size) - 1) // int(split_tile_size)
-    return max(1, int(view.triton_attention_num_kv_splits or 8))
+def _triton_decode_value_dims(model_config: Any) -> tuple[int, ...]:
+    """Value widths allocated as float32 split-KV partials in TritonAttnBackend."""
+    from sglang.srt.configs.model_config import AttentionArch
+
+    if model_config.attention_arch == AttentionArch.MLA:
+        return (int(model_config.kv_lora_rank),)
+    full_v = int(model_config.v_head_dim)
+    swa_v = int(model_config.swa_v_head_dim)
+    sliding_window = model_config.sliding_window_size
+    if sliding_window is not None and sliding_window > 0 and swa_v != full_v:
+        return (full_v, swa_v)
+    return (full_v,)
 
 
 def _resolve_speculative_candidate_steps(view: Any) -> tuple[int, ...]:
@@ -252,14 +220,9 @@ def _resolve_speculative_candidate_steps(view: Any) -> tuple[int, ...]:
         resolve_candidate_steps_from_config,
     )
 
-    try:
-        return tuple(
-            resolve_candidate_steps_from_config(
-                cfg_path=view.speculative_adaptive_config
-            )
-        )
-    except Exception:
-        return (int(view.speculative_num_steps or 1),)
+    return tuple(
+        resolve_candidate_steps_from_config(cfg_path=view.speculative_adaptive_config)
+    )
 
 
 def _speculative_graph_buffer_bytes_per_req(
@@ -316,64 +279,105 @@ def _speculative_graph_buffer_bytes_per_req(
     ):
         return 0
 
-    context_len, num_heads, v_head_dim, vocab_size = _extract_model_attention_dims(
-        server_args, view
-    )
+    from sglang.srt.configs.model_config import AttentionArch
+
+    target_config = model_config_of(server_args)
+    context_len = int(view.context_length or target_config.context_len)
+    vocab_size = int(target_config.vocab_size)
+    target_window = int(target_config.sliding_window_size or 0)
+    # TboAttnBackend initializes the primary and both children with full max_bs.
+    target_graph_copies = 3 if view.enable_two_batch_overlap else 1
     topk = max(1, int(view.speculative_eagle_topk or 1))
-    attn_tp_size = max(1, max(1, int(view.tp_size or 1)) // attn_dp_size)
-    dcp_size = max(1, int(view.dcp_size or 1))
-    draft_window = view.speculative_draft_window_size
-    draft_sink = int(view.speculative_draft_sink_size or 0)
+
+    uses_draft_triton = (
+        draft_decode_uses_triton or frozen_kv_uses_triton or draft_extend_uses_triton
+    )
+    draft_config = (
+        _draft_model_config_of(server_args, view, target_config)
+        if uses_draft_triton
+        else target_config
+    )
+    draft_window = int(draft_config.sliding_window_size or 0)
 
     decode_partials_per_req = 0
-    if context_len is not None and num_heads is not None and v_head_dim is not None:
-        local_heads = max(1, (num_heads // attn_tp_size) * dcp_size)
-        max_kv_splits = _resolve_triton_max_kv_splits(view, context_len)
-        # float32 attn_logits (v_head_dim) + float32 attn_lse (1)
+    if draft_decode_uses_triton or frozen_kv_uses_triton:
+        platform = get_platform()
+        attn_tp_size = max(1, max(1, int(view.tp_size or 1)) // attn_dp_size)
+        draft_dcp_size = attention_dcp_size(
+            backend="triton",
+            model_config=draft_config,
+            dcp_size=max(1, int(view.dcp_size or 1)),
+            is_draft_worker=True,
+            is_dspark=algo == "DSPARK",
+            is_hip=platform.is_hip,
+        )
+        local_heads = max(
+            1,
+            (draft_config.get_max_num_attention_heads() // attn_tp_size)
+            * draft_dcp_size,
+        )
+        split_tile_size = (
+            envs.SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE.get()
+            if view.enable_deterministic_inference
+            else view.triton_attention_split_tile_size
+        )
+        max_kv_splits = resolve_triton_max_kv_splits(
+            base_max_kv_splits=int(view.triton_attention_num_kv_splits or 8),
+            max_kv_len=context_len,
+            split_tile_size=split_tile_size,
+            use_mla=draft_config.attention_arch == AttentionArch.MLA,
+            sm_count=get_device_core_count(),
+            is_xpu=platform.is_xpu,
+            is_gfx942=is_gfx942_supported(),
+        )
+        value_dims = _triton_decode_value_dims(draft_config)
+        # float32 attn_logits (sum of value widths) + float32 attn_lse (1)
         decode_partials_per_req = (
-            topk * local_heads * max_kv_splits * (v_head_dim + 1) * 4
+            topk * local_heads * max_kv_splits * (sum(value_dims) + 1) * 4
         )
 
     total_bytes = 0
     for steps in _resolve_speculative_candidate_steps(view):
         verify_width = (steps + 1) if view.speculative_adaptive else draft_tokens
 
-        if context_len is not None:
-            # target_verify: kv_indices (int64) + FULL_MASK verify_mask (uint8)
-            if target_uses_triton:
-                total_bytes += context_len * 8 + verify_width * (
-                    context_len + verify_width
-                )
+        # target_verify: kv_indices (int64) + window rail + FULL_MASK verify_mask (uint8)
+        if target_uses_triton:
+            target_bytes = (context_len + target_window) * 8 + verify_width * (
+                context_len + verify_width
+            )
+            total_bytes += target_graph_copies * target_bytes
 
-            # draft_extend: kv_indices (int64), once per step in multi-layer EAGLE
-            if draft_extend_uses_triton:
-                extend_copies = steps if view.enable_multi_layer_eagle else 1
-                total_bytes += extend_copies * context_len * 8
+        # draft_extend: kv_indices (int64) + window rail, once per step in multi-layer EAGLE
+        if draft_extend_uses_triton:
+            extend_copies = steps if view.enable_multi_layer_eagle else 1
+            total_bytes += extend_copies * (context_len + draft_window) * 8
 
-            # DFLASH / DSPARK draft verify: kv_indices (int64)
-            if dflash_draft_uses_triton:
-                dflash_kv_len = (
-                    min(context_len, int(draft_window))
-                    if draft_window is not None
-                    else context_len
-                )
-                total_bytes += dflash_kv_len * 8
+        # DFLASH / DSPARK draft verify: compact table when draft window is set
+        if dflash_draft_uses_triton:
+            dflash_kv_len = (
+                min(context_len, int(view.speculative_draft_window_size))
+                if view.speculative_draft_window_size is not None
+                else context_len
+            )
+            total_bytes += dflash_kv_len * 8
 
-            # draft_decode: shared attn_logits + attn_lse + per-step kv_indices
-            if (draft_decode_uses_triton and steps > 1) or frozen_kv_uses_triton:
-                if draft_decode_uses_triton:
-                    draft_kv_len = (
-                        min(context_len, int(draft_window) + draft_sink + steps)
-                        if draft_window is not None
-                        else context_len
+        # draft_decode: shared attn_logits + attn_lse + per-step full-width kv_indices
+        if (draft_decode_uses_triton and steps > 1) or frozen_kv_uses_triton:
+            if draft_decode_uses_triton:
+                # TritonMultiStepDraftBackend allocates full req_to_token_pool row
+                # width per step regardless of --speculative-draft-window-size.
+                total_bytes += steps * topk * context_len * 8
+                if draft_window > 0:
+                    total_bytes += (
+                        steps * topk * draft_window * 8
+                        + (steps - 1) * topk * context_len * 8
                     )
-                    total_bytes += steps * topk * draft_kv_len * 8
-                else:
-                    total_bytes += topk * context_len * 8
-                total_bytes += decode_partials_per_req
+            else:
+                total_bytes += topk * (context_len + draft_window) * 8
+            total_bytes += decode_partials_per_req
 
         # Rejection sampling draft_probs buffer + per-step outputs in graph pool
-        if uses_rejection_sampling and vocab_size is not None and steps > 0:
+        if uses_rejection_sampling and steps > 0:
             total_bytes += steps * vocab_size * 4
 
     return total_bytes

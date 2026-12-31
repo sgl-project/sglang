@@ -2,10 +2,26 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups.speculative_hook import (
+    _speculative_graph_buffer_bytes_per_req,
+)
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.layers.attention.dots_hybrid_backend import (
+    DotsHybridAttnBackend,
+    DotsSWAMLAAttnBackend,
+)
+from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    HybridLinearAttnBackend,
+)
+from sglang.srt.layers.attention.minimax_sparse.hybrid_backend import (
+    MiniMaxHybridAttnBackend,
+)
+from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.attention.triton_backend import (
     TritonAttnBackend,
     TritonMultiStepDraftBackend,
@@ -35,11 +51,14 @@ def _make_model_runner(
     v_head_dim: int = 32,
     swa_v_head_dim: int = 32,
     sliding_window_size: int | None = None,
+    attention_arch: AttentionArch = AttentionArch.MHA,
+    kv_lora_rank: int | None = None,
     is_draft_worker: bool = False,
     num_draft_tokens: int = 4,
     spec_algorithm: SpeculativeAlgorithm = SpeculativeAlgorithm.EAGLE,
 ):
-    value_buf = torch.zeros((1, num_kv_head, v_head_dim), dtype=torch.bfloat16)
+    buf_v_dim = kv_lora_rank if attention_arch == AttentionArch.MLA else v_head_dim
+    value_buf = torch.zeros((1, num_kv_head, buf_v_dim), dtype=torch.bfloat16)
     return SimpleNamespace(
         server_args=server_args,
         device="cpu",
@@ -70,7 +89,9 @@ def _make_model_runner(
             window_storage="full",
         ),
         model_config=SimpleNamespace(
-            attention_arch=AttentionArch.MHA,
+            attention_arch=attention_arch,
+            context_len=max_kv_len,
+            vocab_size=32000,
             hf_config=SimpleNamespace(
                 architectures=["LlamaForCausalLM"],
                 get_text_config=lambda: SimpleNamespace(),
@@ -80,6 +101,10 @@ def _make_model_runner(
             head_dim=head_dim,
             v_head_dim=v_head_dim,
             swa_v_head_dim=swa_v_head_dim,
+            sliding_window_size=sliding_window_size,
+            kv_lora_rank=kv_lora_rank,
+            qk_nope_head_dim=head_dim,
+            qk_rope_head_dim=0,
             get_max_num_attention_heads=lambda: num_head,
             get_num_kv_heads=lambda tp, dcp=1: max(1, num_kv_head // tp),
         ),
@@ -249,35 +274,257 @@ class TestTritonSpecGraphState(CustomTestCase):
         _disable_decode_graph_buffers(direct)
         self.assertFalse(direct.runs_decode)
 
-        # HybridLinearAttnBackend-shaped wrapper (e.g. Qwen3.5 GDN + Triton)
+        # Real HybridLinearAttnBackend wrapper (e.g. Qwen3.5 GDN + Triton)
         full = TritonAttnBackend(runner)
-        linear = SimpleNamespace()
-        hybrid_linear = SimpleNamespace(
-            full_attn_backend=full,
-            attn_backend_list=[full, linear],
-            window_capacity_children=lambda: [full],
+        linear = SimpleNamespace(
+            needs_cpu_seq_lens=False, supports_retained_recurrent_state=False
         )
+        hybrid_linear = HybridLinearAttnBackend(full, linear, [0])
         _disable_decode_graph_buffers(hybrid_linear)
         self.assertFalse(full.runs_decode)
 
-        # HybridAttnBackend + TboAttnBackend nested wrappers
+        # Real HybridAttnBackend nested inside real TboAttnBackend
         prefill_be = TritonAttnBackend(runner)
         decode_be = TritonAttnBackend(runner)
-        hybrid_attn = SimpleNamespace(
-            prefill_backend=prefill_be,
-            decode_backend=decode_be,
-            window_capacity_children=lambda: [prefill_be, decode_be],
-        )
+        hybrid_attn = HybridAttnBackend(runner, prefill_be, decode_be)
         tbo_child = TritonAttnBackend(runner)
-        tbo = SimpleNamespace(
-            primary=hybrid_attn,
-            children=[tbo_child],
-            window_capacity_children=lambda: [hybrid_attn, tbo_child],
-        )
+        tbo = TboAttnBackend(hybrid_attn, [tbo_child])
         _disable_decode_graph_buffers(tbo)
         self.assertFalse(prefill_be.runs_decode)
         self.assertFalse(decode_be.runs_decode)
         self.assertFalse(tbo_child.runs_decode)
+
+        # Real MiniMaxHybridAttnBackend and DotsHybridAttnBackend wrappers
+        mm_dense = TritonAttnBackend(runner)
+        mm_sparse = SimpleNamespace(skips_unused_dense_metadata=lambda: False)
+        mm_hybrid = MiniMaxHybridAttnBackend(mm_dense, mm_sparse, [0])
+        _disable_decode_graph_buffers(mm_hybrid)
+        self.assertFalse(mm_dense.runs_decode)
+
+        dots_inner = TritonAttnBackend(runner)
+        dots_hybrid = DotsHybridAttnBackend(
+            SimpleNamespace(), DotsSWAMLAAttnBackend(dots_inner)
+        )
+        _disable_decode_graph_buffers(dots_hybrid)
+        self.assertFalse(dots_inner.runs_decode)
+
+    def test_estimator_matches_allocated_triton_graph_bytes(self):
+        """Compare _speculative_graph_buffer_bytes_per_req directly against actual
+        persistent Triton graph tensor bytes for windowed, heterogeneous, MLA, and TBO."""
+
+        def _tensor_bytes(tensors) -> int:
+            seen: set[int] = set()
+            total = 0
+            for t in tensors:
+                if t is None or t.numel() == 0:
+                    continue
+                storage = t.untyped_storage()
+                ptr = storage.data_ptr()
+                if ptr in seen:
+                    continue
+                seen.add(ptr)
+                total += storage.nbytes()
+            return total
+
+        def _triton_static_bytes(be: TritonAttnBackend) -> int:
+            tensors = [
+                be.cuda_graph_kv_indices,
+                be.cuda_graph_attn_logits,
+                be.cuda_graph_attn_lse,
+                *be.cuda_graph_extra_attn_logits.values(),
+                *be.cuda_graph_window_kv_indices.values(),
+                getattr(be._verify_mask, "buffer", None),
+            ]
+            return _tensor_bytes(tensors)
+
+        def _multistep_static_bytes(multi: TritonMultiStepDraftBackend) -> int:
+            tensors = [
+                multi.cuda_graph_kv_indices,
+                getattr(multi, "cuda_graph_window_kv_indices", None),
+            ]
+            for step_be in multi.attn_backends:
+                tensors.extend(
+                    [
+                        step_be.cuda_graph_kv_indices,
+                        step_be.cuda_graph_attn_logits,
+                        step_be.cuda_graph_attn_lse,
+                        *step_be.cuda_graph_extra_attn_logits.values(),
+                        *step_be.cuda_graph_window_kv_indices.values(),
+                    ]
+                )
+            return _tensor_bytes(tensors)
+
+        cases = (
+            # (label, overrides, target_kw, draft_kw, sm_count)
+            (
+                "windowed_eagle",
+                dict(
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_window_size=64,
+                    speculative_num_steps=3,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=4,
+                    triton_attention_num_kv_splits=16,
+                ),
+                dict(max_kv_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
+                None,
+                132,
+            ),
+            (
+                "swa_dual_value_width",
+                dict(
+                    speculative_algorithm="EAGLE",
+                    speculative_num_steps=3,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=4,
+                    triton_attention_num_kv_splits=16,
+                ),
+                dict(
+                    max_kv_len=256,
+                    num_head=4,
+                    v_head_dim=32,
+                    swa_v_head_dim=16,
+                    sliding_window_size=64,
+                ),
+                None,
+                132,
+            ),
+            (
+                "standalone_heterogeneous_draft",
+                dict(
+                    speculative_algorithm="STANDALONE",
+                    speculative_draft_model_path="draft_small",
+                    speculative_num_steps=3,
+                    speculative_eagle_topk=2,
+                    speculative_num_draft_tokens=4,
+                    triton_attention_num_kv_splits=16,
+                ),
+                dict(max_kv_len=256, num_head=8, v_head_dim=64, swa_v_head_dim=64),
+                dict(max_kv_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
+                132,
+            ),
+            (
+                "mla_draft",
+                dict(
+                    speculative_algorithm="EAGLE",
+                    speculative_num_steps=3,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=4,
+                    triton_attention_num_kv_splits=8,
+                ),
+                dict(
+                    max_kv_len=8192,
+                    num_head=4,
+                    head_dim=64,
+                    v_head_dim=32,
+                    swa_v_head_dim=32,
+                    attention_arch=AttentionArch.MLA,
+                    kv_lora_rank=64,
+                ),
+                None,
+                132,
+            ),
+            (
+                "tbo_target",
+                dict(
+                    speculative_algorithm="EAGLE",
+                    enable_two_batch_overlap=True,
+                    speculative_num_steps=3,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=4,
+                    triton_attention_num_kv_splits=16,
+                ),
+                dict(max_kv_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
+                None,
+                132,
+            ),
+        )
+
+        max_bs = 4
+        for label, overrides, target_kw, draft_kw, sm_count in cases:
+            with self.subTest(case=label):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="cpu",
+                    attention_backend="triton",
+                    **overrides,
+                )
+                publish(args, role="test")
+                try:
+                    target_runner = _make_model_runner(
+                        server_args=args,
+                        max_bs=max_bs,
+                        num_draft_tokens=overrides["speculative_num_draft_tokens"],
+                        **target_kw,
+                    )
+                    draft_runner = _make_model_runner(
+                        server_args=args,
+                        max_bs=max_bs,
+                        is_draft_worker=True,
+                        num_draft_tokens=overrides["speculative_num_draft_tokens"],
+                        **(draft_kw or target_kw),
+                    )
+                    args._model_config = target_runner.model_config
+                    if draft_kw is not None:
+                        args._draft_model_config = draft_runner.model_config
+
+                    steps = overrides["speculative_num_steps"]
+                    topk = overrides["speculative_eagle_topk"]
+                    draft_tokens = overrides["speculative_num_draft_tokens"]
+
+                    with (
+                        patch(
+                            "sglang.srt.layers.attention.triton_backend.get_device_core_count",
+                            return_value=sm_count,
+                        ),
+                        patch(
+                            "sglang.srt.arg_groups.speculative_hook.get_device_core_count",
+                            return_value=sm_count,
+                        ),
+                    ):
+                        # Target verify backend (wrapped in TBO when enabled)
+                        if overrides.get("enable_two_batch_overlap"):
+                            target_be = TboAttnBackend.init_new(
+                                lambda: TritonAttnBackend(target_runner)
+                            )
+                        else:
+                            target_be = TritonAttnBackend(target_runner)
+                        _disable_decode_graph_buffers(target_be)
+                        target_be.init_cuda_graph_state(
+                            max_bs=max_bs, max_num_tokens=max_bs * draft_tokens
+                        )
+
+                        # Draft extend + multistep draft decode backends
+                        factory = DraftBackendFactory(
+                            draft_runner, topk=topk, speculative_num_steps=steps
+                        )
+                        _, extend_be = factory._create_triton_prefill_backend()
+                        extend_be.init_cuda_graph_state(
+                            max_bs=max_bs, max_num_tokens=max_bs * draft_tokens
+                        )
+                        multi_be = TritonMultiStepDraftBackend(
+                            draft_runner, topk=topk, speculative_num_steps=steps
+                        )
+                        multi_be.init_cuda_graph_state(
+                            max_bs=max_bs, max_num_tokens=max_bs * topk
+                        )
+
+                        target_leaves = (
+                            [target_be.primary, *target_be.children]
+                            if isinstance(target_be, TboAttnBackend)
+                            else [target_be]
+                        )
+                        actual_total_bytes = (
+                            sum(_triton_static_bytes(b) for b in target_leaves)
+                            + _triton_static_bytes(extend_be)
+                            + _multistep_static_bytes(multi_be)
+                        )
+                        estimated_bytes = _speculative_graph_buffer_bytes_per_req(
+                            args, args, draft_tokens, attn_dp_size=1
+                        )
+                        self.assertEqual(estimated_bytes, actual_total_bytes // max_bs)
+                finally:
+                    reset_context()
 
 
 if __name__ == "__main__":

@@ -17,6 +17,9 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 class MiniMaxHybridAttnBackend(AttentionBackend):
     """Combines a dense backend and a sparse backend, routing by call site."""
 
+    def window_capacity_children(self) -> list:
+        return [self.dense]
+
     def __init__(
         self,
         dense_backend: AttentionBackend,

@@ -287,35 +287,11 @@ def _disable_decode_graph_buffers(attn_backend) -> None:
     CUDA-graph state never reads split-KV or lean decode scratch buffers.
     """
     from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+    from sglang.srt.mem_cache.kv.alloc.runner_ids import _window_metadata_builders
 
-    seen = set()
-    stack = [attn_backend]
-    while stack:
-        backend = stack.pop()
-        if backend is None or id(backend) in seen:
-            continue
-        seen.add(id(backend))
+    for backend, _ in _window_metadata_builders(attn_backend):
         if isinstance(backend, TritonAttnBackend):
             backend.runs_decode = False
-            continue
-        children = getattr(backend, "window_capacity_children", None)
-        if callable(children):
-            stack.extend(children())
-        for attr in ("attn_backend_list", "children"):
-            seq = getattr(backend, attr, None)
-            if seq is not None:
-                stack.extend(seq)
-        for attr in (
-            "full_attn_backend",
-            "prefill_backend",
-            "decode_backend",
-            "primary",
-            "dense",
-            "swa_backend",
-        ):
-            child = getattr(backend, attr, None)
-            if child is not None:
-                stack.append(child)
 
 
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):

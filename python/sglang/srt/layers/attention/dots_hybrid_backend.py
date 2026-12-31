@@ -137,6 +137,9 @@ class DotsSWAMLAPrefillMetadata:
 class DotsSWAMLAAttnBackend(AttentionBackend):
     """Add Dots latent-cache SWA support around a FlashAttention backend."""
 
+    def window_capacity_children(self) -> list:
+        return [self.backend]
+
     def __init__(self, backend: AttentionBackend):
         self.backend = backend
         self._active_backend = backend
@@ -398,6 +401,9 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
 
 
 class DotsHybridAttnBackend(AttentionBackend):
+    def window_capacity_children(self) -> list:
+        return [self.swa_backend]
+
     def __init__(
         self,
         dsa_backend: AttentionBackend,
