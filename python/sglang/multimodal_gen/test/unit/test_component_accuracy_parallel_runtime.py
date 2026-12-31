@@ -181,9 +181,9 @@ def test_srt_attention_tp_group_tracks_diffusion_tp_group():
         assert srt_parallel_state._ATTN_TP is None
         assert srt_parallel_state._PP is None
         with pytest.raises(RuntimeError):
-            get_parallel().tp_group
+            _ = get_parallel().tp_group
         with pytest.raises(RuntimeError):
-            get_parallel().pp_group
+            _ = get_parallel().pp_group
 
 
 def test_srt_owned_groups_are_not_overwritten_or_cleared():
