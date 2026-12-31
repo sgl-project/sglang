@@ -4,15 +4,20 @@ import json
 import logging
 import os
 from functools import cache
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from sglang.srt.arg_groups.choices import (
     DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
+from sglang.srt.arg_groups.mega_moe_hook import (
+    a2a_max_running_requests_for_budget,
+)
 from sglang.srt.arg_groups.model_override_base import (
+    ResolvingConfig,
     attention_backends_of,
     dspark_dp_a2a_backends,
+    intel_xpu_mha_limits,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -20,13 +25,18 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import (
     _speculative_moe_runner_default,
     declare_resolution,
+    flashinfer_a2a_max_dispatch_tokens_per_rank,
+    max_prefill_buffer_tokens,
+    max_speculative_num_draft_tokens,
     record_foreign_defaults,
     run_post_process_pass,
 )
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.device import get_device_memory_capacity
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -35,6 +45,182 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS = 48
+_LARGE_VRAM_SPECULATIVE_MAX_RUNNING_REQUESTS = 128
+_LARGE_VRAM_SPECULATIVE_VERIFY_TOKEN_BUDGET = 512
+# matches memory_hook.py's 80 GB+ datacenter GPU tier (H100 reports ~81,559 MiB)
+_LARGE_VRAM_THRESHOLD_MB = 60 * 1024
+_SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN = 8
+
+
+_A2A_DISPATCH_TOKEN_ENVS = {
+    "deepep": envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "deepep_v2": envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "pplx": envs.SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "mori": envs.SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "mooncake": envs.SGLANG_MOONCAKE_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "nixl": envs.SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+}
+
+
+def _draft_uses_own_a2a_backend(view: Any) -> bool:
+    """Whether the worker builds its draft with ``--speculative-moe-a2a-backend``.
+
+    Mirrors ``eagle_family_draft_moe_backends`` in ``spec_info.py``: single-layer
+    EAGLE/EAGLE3/NEXTN, FROZEN_KV_MTP, and STANDALONE drafts honor the draft flag;
+    multi-layer EAGLE, DSpark, DFlash, DFly, and other modes inherit the target.
+    """
+    algo = (view.speculative_algorithm or "").upper()
+    if algo in ("FROZEN_KV_MTP", "STANDALONE"):
+        return True
+    if algo in ("EAGLE", "EAGLE3", "NEXTN"):
+        return not view.enable_multi_layer_eagle
+    return False
+
+
+def _effective_draft_a2a_backend(view: Any) -> Optional[str]:
+    """Effective MoE A2A backend the speculative draft worker runs, if any."""
+    algo = (view.speculative_algorithm or "").upper()
+    if algo in ("", "NONE", "NGRAM"):
+        return None
+    if _draft_uses_own_a2a_backend(view):
+        if view.speculative_moe_a2a_backend is not None:
+            return view.speculative_moe_a2a_backend
+        if view.moe_a2a_backend == "flashinfer_megamoe":
+            return "none"
+    return view.moe_a2a_backend
+
+
+def _active_a2a_backends(view: Any, draft_backend: Optional[str]) -> tuple[str, ...]:
+    """Distinct active MoE A2A backends across target and speculative draft models."""
+    active: list[str] = []
+    for backend in (view.moe_a2a_backend, draft_backend):
+        if backend not in (None, "none") and backend not in active:
+            active.append(backend)
+    return tuple(active)
+
+
+def _a2a_decode_token_cap_per_rank(
+    server_args: ServerArgs, backend: str
+) -> Optional[int]:
+    """Per-rank verify/decode token cap of an MoE A2A backend, if bounded."""
+    env_var = _A2A_DISPATCH_TOKEN_ENVS.get(backend)
+    if env_var is not None:
+        return env_var.get()
+    if backend == "flashinfer_nvlink_one_sided":
+        return flashinfer_a2a_max_dispatch_tokens_per_rank(
+            max_prefill_buffer_tokens(server_args)
+        )
+    if backend == "megamoe":
+        if get_platform().is_hip:
+            decode_mtpr = envs.SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR.get()
+            if 0 < decode_mtpr < envs.SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.get():
+                return decode_mtpr
+            return None
+        return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    return None
+
+
+def _a2a_max_running_requests(
+    server_args: ServerArgs,
+    view: Any,
+    tokens_per_req: int,
+) -> Optional[int]:
+    """Tightest global request cap across active target and draft MoE A2A backends."""
+    draft_backend = _effective_draft_a2a_backend(view)
+    active_backends = _active_a2a_backends(view, draft_backend)
+    if not active_backends:
+        return None
+    architectures = model_config_of(server_args).hf_config.architectures
+    model_arch = architectures[0] if architectures else None
+    tightest: Optional[int] = None
+    for backend in active_backends:
+        a2a_token_cap = _a2a_decode_token_cap_per_rank(server_args, backend)
+        if a2a_token_cap is None:
+            continue
+        backend_cap = a2a_max_running_requests_for_budget(
+            view,
+            backend,
+            tokens_per_req,
+            a2a_token_cap,
+            model_arch=model_arch,
+            draft_a2a_backend=draft_backend,
+        )
+        tightest = backend_cap if tightest is None else min(tightest, backend_cap)
+    return tightest
+
+
+def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
+    """Resolve the default speculative max_running_requests without exceeding GPU or A2A budgets.
+
+    Small-VRAM (<60 GiB), non-CUDA, and unknown-capacity devices keep the legacy 48 cap.
+    On >=80 GiB CUDA/ROCm GPUs, scales up to 128 within a 512-token verify budget while
+    staying within decode CUDA graph max_bs and MoE A2A dispatch token limits.
+    """
+    view = resolved_view(server_args)
+    if not view.device.startswith("cuda"):
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+    gpu_mem = get_device_memory_capacity(view.device)
+    if gpu_mem is None or gpu_mem < _LARGE_VRAM_THRESHOLD_MB:
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+
+    # 1. keep total verify tokens bounded so wide drafts (DFLASH 16, NGRAM 12,
+    # large tree topk) do not grow logits and scratch allocations past headroom
+    draft_tokens = (
+        max_speculative_num_draft_tokens(server_args)
+        or view.speculative_num_draft_tokens
+    )
+    if draft_tokens is None or draft_tokens <= 0:
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+    tokens_per_req = max(int(draft_tokens), int(view.speculative_eagle_topk or 1))
+    budget_reqs = (
+        _LARGE_VRAM_SPECULATIVE_VERIFY_TOKEN_BUDGET
+        // tokens_per_req
+        // _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN
+        * _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN
+    )
+    cap = min(_LARGE_VRAM_SPECULATIVE_MAX_RUNNING_REQUESTS, budget_reqs)
+    if cap <= _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS:
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+
+    attn_dp_size = max(int(view.attn_dp_size or 1), 1)
+
+    if view.disaggregation_mode != "prefill":
+        # 2. stay inside decode CUDA graph max_bs so default batches never spill
+        # to eager decode or invalidate auto_kv_sizing's recorded graph coverage
+        cg_config = view.cuda_graph_config
+        if (
+            cg_config is not None
+            and cg_config.decode.backend != Backend.DISABLED
+            and cg_config.decode.max_bs
+        ):
+            cap = min(cap, int(cg_config.decode.max_bs) * attn_dp_size)
+
+        # 3. stay inside every active target and draft MoE A2A per-rank token budget
+        a2a_cap = _a2a_max_running_requests(server_args, view, tokens_per_req)
+        if a2a_cap is not None:
+            cap = min(cap, a2a_cap)
+
+    return max(_DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS, cap)
+
+
+def _declare_speculative_max_running_requests(
+    server_args: ServerArgs, source: str
+) -> None:
+    if resolving_view(server_args).max_running_requests is not None:
+        return
+    max_running_requests = _default_speculative_max_running_requests(server_args)
+    declare_resolution(
+        server_args,
+        source,
+        max_running_requests=max_running_requests,
+    )
+    logger.warning(
+        "Max running requests is reset to %d for speculative decoding. "
+        "You can override this by explicitly setting --max-running-requests.",
+        max_running_requests,
+    )
 
 
 def _should_auto_enable_hip_rejection_sampling(
@@ -224,21 +410,39 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     )
 
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 
-    # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
-    # EAGLE/NEXTN to FROZEN_KV_MTP. A registered algorithm opts in itself.
+    # Check the canonical name after alias and draft resolution. Registered
+    # algorithms provide their own validation.
+    algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    if (
+        isinstance(algo, SpeculativeAlgorithm)
+        and not algo.is_none()
+        and not current_platform.supports_speculative_algorithm(algo.name)
+    ):
+        raise ValueError(
+            f"{algo.name} speculative decoding is not supported by "
+            f"{type(current_platform).__name__} on device {cfg.device!r}."
+        )
+
     if (
         cfg.disaggregation_mode == "decode"
         and cfg.disaggregation_decode_enable_radix_cache
-        and cfg.speculative_algorithm is not None
-        and not SpeculativeAlgorithm.from_string(
-            cfg.speculative_algorithm
-        ).supports_decode_radix_cache()
+        and not algo.is_none()
+        and not algo.supports_decode_radix_cache()
     ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache is incompatible "
             "with speculative decoding "
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
+        )
+
+    if cfg.speculative_use_rejection_sampling and cfg.device == "xpu":
+        # Speculative verify on XPU is greedy for every algorithm, so the flag
+        # would otherwise be accepted and silently ignored.
+        raise ValueError(
+            "--speculative-use-rejection-sampling is not supported on XPU; "
+            "speculative verify on XPU is greedy."
         )
 
     if cfg.speculative_use_block_verification:
@@ -247,9 +451,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "--speculative-use-block-verification only supports EAGLE / EAGLE3 / "
                 "NEXTN / DFLASH / DSPARK."
             )
-        if cfg.device != "cuda":
+        if cfg.device not in ("cuda", "npu"):
             raise ValueError(
-                "--speculative-use-block-verification only supports CUDA or ROCm."
+                "--speculative-use-block-verification only supports CUDA, ROCm, or NPU."
             )
         # Block verification needs sampled proposals and their full distributions.
         # The DFLASH family's sampled drafts always carry them.
@@ -279,11 +483,11 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             "handle_speculative_decoding",
             speculative_draft_window_size=window_size,
         )
-        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH"):
+        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "STANDALONE"):
             logger.warning(
                 "--speculative-draft-window-size has no effect with "
                 "speculative_algorithm=%s (honored by DFLASH, Llama EAGLE-3, and the "
-                "EAGLE/MTP/NEXTN draft-decode path on the Triton/FlashInfer draft backends).",
+                "EAGLE/MTP/NEXTN/STANDALONE draft-decode path on the Triton/FlashInfer draft backends).",
                 cfg.speculative_algorithm,
             )
 
@@ -303,12 +507,13 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             speculative_draft_sink_size=sink_size,
         )
 
-    algo = None
-    if cfg.speculative_algorithm is not None:
-        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+    if not algo.is_none():
+        if cfg.device == "mlu" and isinstance(algo, SpeculativeAlgorithm):
+            from sglang.srt.hardware_backend.mlu.speculative.config import (
+                validate_speculative_config,
+            )
 
-        algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+            validate_speculative_config(cfg)
 
         # TODO: move the per-algorithm validation below into spec module hooks.
         if isinstance(algo, CustomSpecAlgo) and algo.validate_server_args is not None:
@@ -332,11 +537,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
         if cfg.speculative_adaptive:
             _init_adaptive_speculative_params(server_args)
 
-    if algo is not None:
-        # Imported here and not above: the name is only bound inside the
-        # `speculative_algorithm is not None` branch, and this runs either way.
-        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
-
+    if not algo.is_none():
         if isinstance(algo, CustomSpecAlgo):
             # A registered algorithm's callback lives outside this tree and
             # assigns fields, so it gets the stand-in and its writes are
@@ -355,19 +556,6 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-
-    algorithm = "DFLASH"
-    if current_platform.is_out_of_tree():
-        is_supported = current_platform.supports_speculative_algorithm(algorithm)
-    else:
-        is_supported = (
-            cfg.device.startswith("cuda") or cfg.device == "npu" or cfg.device == "xpu"
-        )
-    if not is_supported:
-        raise ValueError(
-            f"{algorithm} speculative decoding is not supported by "
-            f"{type(current_platform).__name__} on device {cfg.device!r}."
-        )
 
     if attn_dp_enabled_of(cfg) and cfg.device != "npu":
         if not cfg.device.startswith("cuda"):
@@ -436,32 +624,53 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "DFLASH requires --speculative-dflash-block-size to be positive, "
                 f"got {cfg.speculative_dflash_block_size}."
             )
-        if cfg.speculative_num_draft_tokens is not None and int(
-            cfg.speculative_num_draft_tokens
-        ) != int(cfg.speculative_dflash_block_size):
+        from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
+
+        draft_hf_config = _load_draft_hf_config(cfg)
+        is_dmtp = is_dmtp_draft_config(draft_hf_config)
+        if (
+            not is_dmtp
+            and cfg.speculative_num_draft_tokens is not None
+            and int(cfg.speculative_num_draft_tokens)
+            != int(cfg.speculative_dflash_block_size)
+        ):
             raise ValueError(
                 "Both --speculative-num-draft-tokens and --speculative-dflash-block-size are set "
                 "but they differ. For DFLASH they must match. "
                 f"speculative_num_draft_tokens={cfg.speculative_num_draft_tokens}, "
                 f"speculative_dflash_block_size={cfg.speculative_dflash_block_size}."
             )
-        declare_resolution(
-            server_args,
-            "_handle_dflash",
-            speculative_num_draft_tokens=int(cfg.speculative_dflash_block_size),
-        )
+        if cfg.speculative_num_draft_tokens is None:
+            # DMTP may score the last draft query too: its target verify width
+            # is then one larger than the draft model's input block.
+            verify_width = (
+                draft_hf_config.dflash_config["total_proposal_token_count"]
+                if is_dmtp
+                else cfg.speculative_dflash_block_size
+            )
+            declare_resolution(
+                server_args,
+                "_handle_dflash",
+                speculative_num_draft_tokens=int(verify_width),
+            )
 
     if cfg.speculative_num_draft_tokens is None:
         from sglang.srt.speculative.dflash_utils import (
+            is_dmtp_draft_config,
             parse_dflash_draft_config,
         )
 
         inferred_block_size = None
         try:
             draft_hf_config = _load_draft_hf_config(cfg)
-            inferred_block_size = parse_dflash_draft_config(
-                draft_hf_config=draft_hf_config
-            ).resolve_block_size(default=None)
+            if is_dmtp_draft_config(draft_hf_config):
+                inferred_block_size = int(
+                    draft_hf_config.dflash_config["total_proposal_token_count"]
+                )
+            else:
+                inferred_block_size = parse_dflash_draft_config(
+                    draft_hf_config=draft_hf_config
+                ).resolve_block_size(default=None)
         except Exception as e:
             logger.warning(
                 "Failed to infer DFLASH block_size from draft model config; "
@@ -494,15 +703,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
     _resolve_dflash_mla_draft_window(server_args)
     _resolve_dflash_draft_kv_ring(server_args)
 
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_dflash",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_dflash")
 
 
 DEFAULT_DFLY_BLOCK_SIZE = 6
@@ -533,18 +734,11 @@ def _handle_dfly(server_args: ServerArgs) -> None:
     else:
         _handle_hy4_dfly(server_args)
     # Both drafts size the request state and verify buffers before the KV pool.
-    if resolving_view(server_args).max_running_requests is None:
-        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You "
-            "can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_dfly")
 
 
 def _handle_flash_dfly(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    if not cfg.device.startswith("cuda"):
-        raise ValueError("DFLY speculative decoding requires CUDA.")
     if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
         raise ValueError("DFLY does not support DP attention, PP or CP.")
     if cfg.disaggregation_mode != "null":
@@ -596,8 +790,6 @@ def _handle_flash_dfly(server_args: ServerArgs) -> None:
 def _handle_uno(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
 
-    if not cfg.device.startswith("cuda"):
-        raise ValueError("UNO only supports CUDA.")
     if cfg.speculative_draft_model_path is not None:
         raise ValueError(
             "UNO reuses the target model and does not accept "
@@ -865,6 +1057,23 @@ _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwe
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
     dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
     if dtype is None:
+        from sglang.srt.configs.model_config import is_mistral_large_4
+
+        if get_platform().is_sm100 and is_mistral_large_4(
+            model_config_of(server_args).hf_config
+        ):
+            declare_resolution(
+                server_args,
+                "_resolve_dspark_lm_head_dtype",
+                speculative_dspark_lm_head_dtype="mxfp8",
+            )
+        return
+    if dtype == "none":
+        declare_resolution(
+            server_args,
+            "_resolve_dspark_lm_head_dtype",
+            speculative_dspark_lm_head_dtype=None,
+        )
         return
     probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
     if not getattr(get_platform(), probe):
@@ -877,10 +1086,6 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")
-    if not cfg.device.startswith(("cuda", "npu", "xpu")):
-        raise ValueError(
-            "DSpark speculative decoding only supports CUDA, NPU or XPU device."
-        )
     _resolve_dspark_lm_head_dtype(server_args)
 
     if cfg.attn_dp_size > 1:
@@ -1087,15 +1292,15 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             f"got {cfg.speculative_num_draft_tokens}."
         )
 
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_dspark",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_dspark")
+
+    from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
+        resolve_rocm_dspark_draft_kv_ring,
+    )
+
+    resolve_rocm_dspark_draft_kv_ring(
+        server_args=server_args, load_draft_hf_config=_load_draft_hf_config
+    )
 
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,
@@ -1119,6 +1324,9 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "scheduler, which is off under SGLANG_RAGGED_VERIFY_MODE=static; it "
             "will be a no-op."
         )
+
+    if not cfg.speculative_dflash_draft_kv_ring:
+        _resolve_dspark_draft_kv_ring(server_args)
 
 
 def _load_draft_hf_config(cfg):
@@ -1330,7 +1538,7 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
         window_size=window_size,
         dcp_size=cfg.dcp_size,
         page_size=cfg.page_size,
-        megakernel=bool(cfg.enable_nvidia_megakernel),
+        megakernel=cfg.enable_megakernel and current_platform.is_cuda(),
     )
     if kept is None:
         logger.warning(
@@ -1349,18 +1557,95 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
 
 def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     """Runs after the draft backend is final, which it reads."""
-    from sglang.srt.speculative.dflash_draft_ring import (
-        draft_kv_ring_unsupported_reason,
-    )
-
     switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
     if not switch.get():
         logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
         return
     cfg = resolving_view(server_args)
-    reason = draft_kv_ring_unsupported_reason(
-        lambda: _load_draft_hf_config(cfg),
+    reason = _draft_kv_ring_unsupported_reason(
+        cfg,
         draft_backend=cfg.speculative_draft_attention_backend,
+        load_draft_hf_config=lambda: _load_draft_hf_config(cfg),
+    )
+    if reason is not None:
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DFLASH draft KV ring: off, %s.", reason)
+        return
+    logger.info("DFLASH draft KV ring: on.")
+    declare_resolution(
+        server_args,
+        "_resolve_dflash_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
+    """Mistral Large 4's all-sliding-window DSpark draft keeps its KV in the DFLASH
+    ring on SM100 with a trtllm_mha draft; other DSpark drafts never do."""
+    from sglang.srt.configs.model_config import is_mistral_large_4
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        normalize_dspark_draft_hf_config,
+    )
+
+    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+    if not switch.get() or not is_mistral_large_4(
+        model_config_of(server_args).hf_config
+    ):
+        return
+    cfg = resolving_view(server_args)
+    # PD peers resolve the ring on their own flags, so a pair must ask for it on both.
+    if not switch.is_set() and cfg.disaggregation_mode != "null":
+        logger.info(
+            "DSpark draft KV ring: off; SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 asks "
+            "for it under disaggregation mode %s.",
+            cfg.disaggregation_mode,
+        )
+        return
+    draft_backend = cfg.speculative_draft_attention_backend or "trtllm_mha"
+    reason = (
+        "the DSpark draft KV ring runs only on SM100 with a trtllm_mha draft"
+        if not get_platform().is_sm100 or draft_backend != "trtllm_mha"
+        else _draft_kv_ring_unsupported_reason(
+            cfg,
+            draft_backend=draft_backend,
+            load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
+                _load_draft_hf_config(cfg)
+            ),
+        )
+    )
+    if reason is not None:
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DSpark draft KV ring: off, %s.", reason)
+        return
+    if cfg.speculative_draft_attention_backend is None:
+        declare_resolution(
+            server_args,
+            "_resolve_dspark_draft_kv_ring",
+            speculative_draft_attention_backend=draft_backend,
+        )
+    logger.info("DSpark draft KV ring: on, draft attention backend %s.", draft_backend)
+    declare_resolution(
+        server_args,
+        "_resolve_dspark_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _draft_kv_ring_unsupported_reason(
+    cfg: ResolvingConfig,
+    *,
+    draft_backend: Optional[str],
+    load_draft_hf_config: Callable[[], Any],
+) -> Optional[str]:
+    from sglang.srt.speculative.dflash_draft_ring import (
+        draft_kv_ring_unsupported_reason,
+    )
+
+    return draft_kv_ring_unsupported_reason(
+        load_draft_hf_config,
+        draft_backend=draft_backend,
         page_size=cfg.page_size,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
@@ -1374,17 +1659,6 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
-    )
-    if reason is not None:
-        if switch.is_set():
-            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
-        logger.info("DFLASH draft KV ring: off, %s.", reason)
-        return
-    logger.info("DFLASH draft KV ring: on.")
-    declare_resolution(
-        server_args,
-        "_resolve_dflash_draft_kv_ring",
-        speculative_dflash_draft_kv_ring=True,
     )
 
 
@@ -1400,8 +1674,6 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
     from sglang.srt.model_executor.cuda_graph_config import Phase
 
     cfg = resolving_view(server_args)
-    if not cfg.device.startswith("cuda"):
-        raise ValueError(f"DFLY runs on CUDA only, got device {cfg.device!r}.")
     if cfg.enable_strict_thinking:
         raise ValueError(
             "Hy4 DFLY does not support --enable-strict-thinking because greedy "
@@ -1480,15 +1752,7 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
 
 def _handle_frozen_kv_mtp(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_frozen_kv_mtp",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_frozen_kv_mtp")
 
     if cfg.enable_mixed_chunk:
         declare_resolution(
@@ -1550,21 +1814,6 @@ def _handle_iquest_q1_mtp_draft(server_args: ServerArgs) -> bool:
     return True
 
 
-def _check_oot_speculative_algorithm(algorithm: str, device: str) -> None:
-    if current_platform.is_out_of_tree() and not (
-        current_platform.supports_speculative_algorithm(algorithm)
-    ):
-        raise ValueError(
-            f"{algorithm} speculative decoding is not supported by "
-            f"{type(current_platform).__name__} on device {device!r}."
-        )
-
-
-# Head sizes the paged prefill/decode kernels behind intel_xpu accept (sgl-kernel-xpu
-# src/sycl/flash_attention.cpp); any other head size raises on the first draft forward.
-_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
-
-
 def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> None:
     """Give an EAGLE draft the triton backend when intel_xpu cannot run its head size."""
     cfg = resolving_view(server_args)
@@ -1590,7 +1839,8 @@ def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> Non
     head_dim = getattr(draft_hf_config, "head_dim", None) or (
         draft_hf_config.hidden_size // draft_hf_config.num_attention_heads
     )
-    if head_dim in _INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+    limits = intel_xpu_mha_limits()
+    if limits is not None and head_dim in limits.paged_head_sizes:
         return
     logger.info(
         "intel_xpu attention does not support the draft model's head size %d; "
@@ -1606,26 +1856,12 @@ def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> Non
 
 def _handle_eagle_family(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    _check_oot_speculative_algorithm(
-        algorithm=cfg.speculative_algorithm, device=cfg.device
-    )
-
     if cfg.speculative_algorithm == "STANDALONE" and attn_dp_enabled_of(
         resolved_view(server_args)
     ):
         # TODO: support dp attention for standalone speculative decoding
         raise ValueError(
             "Currently standalone speculative decoding does not support dp attention."
-        )
-
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_eagle_family",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
         )
 
     _disable_overlap_schedule_for_cpu(server_args)
@@ -1844,25 +2080,12 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
         )
 
+    _declare_speculative_max_running_requests(server_args, "_handle_eagle_family")
+
 
 def _handle_ngram(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    if cfg.device not in ("cuda", "cpu", "xpu", "npu"):
-        raise ValueError(
-            "Ngram speculative decoding only supports CUDA, CPU, XPU, or NPU devices."
-        )
-
     _disable_overlap_schedule_for_cpu(server_args)
-
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_ngram",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
 
     declare_resolution(
         server_args,
@@ -1958,6 +2181,8 @@ def _handle_ngram(server_args: ServerArgs) -> None:
         raise ValueError(
             "Currently ngram speculative decoding does not support dp attention."
         )
+
+    _declare_speculative_max_running_requests(server_args, "_handle_ngram")
 
 
 def _maybe_disable_adaptive(server_args: ServerArgs) -> None:

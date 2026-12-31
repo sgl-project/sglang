@@ -1,43 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Kimi-K3's tokenization: `sglang_processor` renders its prompts, and the
-//! checkpoint's `tokenization_kimi.py` encodes them in chunks.
+//! Placement hints for Kimi-K3 image prefixes.
 
 use crate::state::kv_events::CacheNamespace;
-use anyhow::Result;
-use dynamo_tokenizers::{EncodeSegment, Tokenizer};
+use dynamo_tokenizers::EncodeSegment;
 use serde_json::{json, Value};
 use sglang_processor::ChatFormatter;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-
-/// `tokenization_kimi.py` encodes 400k-char windows, each split after 25k
-/// consecutive (non-)whitespace chars, and BPE is not chunk-invariant.
-pub(super) fn encode(tokenizer: &Tokenizer, segments: &[EncodeSegment<'_>]) -> Result<Vec<u32>> {
-    let mut chunks = Vec::new();
-    for segment in segments {
-        let (mut start, mut run, mut was_space) = (0, 0, false);
-        for (count, (offset, ch)) in segment.text.char_indices().enumerate() {
-            // Python's `str.isspace` also covers U+001C..U+001F.
-            let space = ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch);
-            run = if space == was_space { run + 1 } else { 1 };
-            if (count > 0 && count % 400_000 == 0) || run > 25_000 {
-                chunks.push(EncodeSegment::new(
-                    &segment.text[start..offset],
-                    segment.allow_special,
-                ));
-                (start, run) = (offset, 1);
-            }
-            was_space = space;
-        }
-        chunks.push(EncodeSegment::new(
-            &segment.text[start..],
-            segment.allow_special,
-        ));
-    }
-    Ok(tokenizer.encode_segments(&chunks)?.token_ids().to_vec())
-}
 
 /// An exact placement key through the last image, not a cache-block hash.
 /// A continuation with the same image prefix can reuse the hint. New or changed
@@ -65,6 +36,11 @@ pub(super) fn image_key(
     {
         // The worker handles these, but this placement path does not attest
         // to the renderer's parity for tool history or alternate templates.
+        return None;
+    }
+    let effort = &request["reasoning_effort"];
+    let nested = &request["chat_template_kwargs"]["reasoning_effort"];
+    if !effort.is_null() && !nested.is_null() && effort != nested {
         return None;
     }
     let mut images = Vec::new();
