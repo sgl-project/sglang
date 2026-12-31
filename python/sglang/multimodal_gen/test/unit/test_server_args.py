@@ -87,7 +87,7 @@ from sglang.multimodal_gen.registry import (
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.entrypoints.cli import generate as cli_generate
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
@@ -118,6 +118,41 @@ from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
 )
+
+_UNSET = object()
+
+
+def _make_cli_parser(add_args=ServerArgs.add_cli_args):
+    parser = FlexibleArgumentParser()
+    add_args(parser)
+    return parser
+
+
+def _parse_server_args_cli(
+    argv,
+    *,
+    pipeline_config: PipelineConfig | None = None,
+    patch_pipeline_config: bool = True,
+    add_args=ServerArgs.add_cli_args,
+    prog: tuple[str, ...] = ("sglang",),
+    forced_args=None,
+):
+    parser = _make_cli_parser(add_args)
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sys, "argv", [*prog, *argv]))
+        if patch_pipeline_config:
+            stack.enter_context(
+                patch.object(
+                    PipelineConfig,
+                    "from_kwargs",
+                    return_value=pipeline_config or QwenImagePipelineConfig(),
+                )
+            )
+        stack.enter_context(mock_cuda_platform())
+        args, unknown_args = parser.parse_known_args(argv)
+        if forced_args is not None:
+            return ServerArgs.from_cli_args(args, unknown_args, forced_args=forced_args)
+        return ServerArgs.from_cli_args(args, unknown_args)
 
 
 def _from_dict_without_model_resolution(
@@ -184,8 +219,7 @@ class TestExplicitCliArgs(unittest.TestCase):
         )
 
     def test_registered_aliases_use_their_destination(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         for argv, field, value in (
             (["--pipeline", "CustomPipeline"], "pipeline_class_name", "CustomPipeline"),
             (["--mode=manual"], "performance_mode", "manual"),
@@ -206,8 +240,7 @@ class TestExplicitCliArgs(unittest.TestCase):
     def test_abbreviated_flags_keep_their_value(self):
         """argparse accepts an unambiguous prefix of a flag (--tp 2 sets tp_size);
         the value must count as provided instead of being dropped for the default."""
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         for argv, field, value in (
             (["--tp", "2"], "tp_size", 2),
             (["--num-gpu=4"], "num_gpus", 4),
@@ -223,8 +256,7 @@ class TestExplicitCliArgs(unittest.TestCase):
     def test_full_flag_registered_later_is_not_taken_for_an_abbreviation(self):
         """A flag another module adds to the same parser is matched exactly by
         argparse; it must not be resolved to a server flag it happens to prefix."""
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         parser.add_argument("--tp", type=int)
         argv = ["--tp", "2"]
         with patch.object(sys, "argv", ["sglang", *argv]):
@@ -306,41 +338,23 @@ class TestSchedulerEndpoints(unittest.TestCase):
 
 
 class TestServerArgsPathExpansion(_CudaPlatformTestCase):
-    def _from_dict_without_model_resolution(self, kwargs):
-        return _from_dict_without_model_resolution(kwargs)
-
     def test_tilde_model_path_is_expanded(self):
-        args = self._from_dict_without_model_resolution(
-            {"model_path": "~/fake/local/model"}
-        )
+        args = _from_dict_without_model_resolution({"model_path": "~/fake/local/model"})
         expected = os.path.expanduser("~/fake/local/model")
         self.assertEqual(args.model_path, expected)
         self.assertFalse(args.model_path.startswith("~"))
 
     def test_absolute_path_is_unchanged(self):
-        args = self._from_dict_without_model_resolution(
-            {"model_path": "/data/my-model"}
-        )
+        args = _from_dict_without_model_resolution({"model_path": "/data/my-model"})
         self.assertEqual(args.model_path, "/data/my-model")
 
     def test_numa_node_cli_takes_one_node_per_gpu(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = ["--model-path", "/fake", "--numa-node", "0", "1"]
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ),
-            mock_cuda_platform(),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            ["--model-path", "/fake", "--numa-node", "0", "1"]
+        )
         self.assertEqual(server_args.numa_node, [0, 1])
 
     def test_media_url_flags_configure_the_process_policy_at_parse(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
         argv = [
             "--model-path",
             "/fake",
@@ -355,25 +369,17 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             "--media-url-timeout",
             "3",
         ]
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ),
-            mock_cuda_platform(),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            try:
-                ServerArgs.from_cli_args(args, unknown_args)
-                self.assertEqual(
-                    media_url_security_config(),
-                    (["media.example"], 7, 3.0, False, True, ["/synthetic-media"]),
-                )
-            finally:
-                configure_media_url_security()
+        try:
+            _parse_server_args_cli(argv)
+            self.assertEqual(
+                media_url_security_config(),
+                (["media.example"], 7, 3.0, False, True, ["/synthetic-media"]),
+            )
+        finally:
+            configure_media_url_security()
 
     def test_component_paths_are_expanded_before_pipeline_resolution(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_paths": {"vae": "~/fake/local/vae"},
@@ -385,7 +391,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_component_weight_file_keeps_base_component_config(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_paths": {
@@ -406,7 +412,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_any_explicit_component_weight_file_keeps_base_config(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_paths": {
@@ -422,7 +428,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_component_attention_backends_are_normalized(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": "text-encoder=torch_sdpa,transformer=fa3",
@@ -450,7 +456,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         self.assertFalse(args.has_requested_component_attention_backends())
 
     def test_component_attention_backend_lookup(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": {"text_encoder": "torch_sdpa"},
@@ -520,14 +526,14 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
 
     def test_invalid_component_attention_backend_raises(self):
         with self.assertRaises(ValueError):
-            self._from_dict_without_model_resolution(
+            _from_dict_without_model_resolution(
                 {
                     "model_path": "/data/my-model",
                     "component_attention_backends": {"text_encoder": "bad_backend"},
                 }
             )
         with self.assertRaises(ValueError):
-            self._from_dict_without_model_resolution(
+            _from_dict_without_model_resolution(
                 {
                     "model_path": "/data/my-model",
                     "component_attention_backends": "text_encoder",
@@ -535,50 +541,21 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             )
 
     def test_dynamic_component_attention_backend_cli_args(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-            "--component-attention-backends.text-encoder",
-            "torch_sdpa",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_cpu",
-                return_value=False,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_mps",
-                return_value=False,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
-                return_value=True,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
-                return_value=80 * 1024**3,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
-                return_value=80,
-            ),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--component-attention-backends.text-encoder",
+                "torch_sdpa",
+            ]
+        )
 
         self.assertEqual(
             server_args.component_attention_backends, {"text_encoder": "torch_sdpa"}
         )
 
     def test_role_qualified_component_keys_are_normalized(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": (
@@ -596,7 +573,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_role_and_component_wide_keys_are_split(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": (
@@ -615,7 +592,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_role_qualified_component_normalizes_hyphenated_component(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": "text-encoder.cross=torch_sdpa",
@@ -630,7 +607,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
 
     def test_invalid_component_attention_role_raises(self):
         with self.assertRaises(ValueError):
-            self._from_dict_without_model_resolution(
+            _from_dict_without_model_resolution(
                 {
                     "model_path": "/data/my-model",
                     "component_attention_backends": {"transformer.bogus": "fa"},
@@ -638,24 +615,14 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             )
 
     def test_dynamic_component_precision_cli_args(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-            "--component-precisions.text-encoder-2",
-            "fp32",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ),
-            mock_cuda_platform(),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--component-precisions.text-encoder-2",
+                "fp32",
+            ]
+        )
 
         self.assertEqual(server_args.component_precisions, {"text_encoder_2": "fp32"})
 
@@ -664,48 +631,30 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             add_multimodal_gen_serve_args,
         )
 
-        parser = FlexibleArgumentParser()
-        add_multimodal_gen_serve_args(parser)
         with tempfile.NamedTemporaryFile("w", suffix=".yaml") as config:
             config.write("load_diffusion_decoder: false\n")
             config.flush()
             argv = ["--model-path", "/fake", "--config", config.name]
-            with (
-                patch.object(sys, "argv", ["sglang"] + argv),
-                patch.object(
-                    PipelineConfig,
-                    "from_kwargs",
-                    return_value=QwenImagePipelineConfig(),
-                ),
-                mock_cuda_platform(),
-            ):
-                args, unknown_args = parser.parse_known_args(argv)
-                loaded = ServerArgs.from_cli_args(args, unknown_args)
-                forced = ServerArgs.from_cli_args(
-                    args, unknown_args, forced_args={"load_diffusion_decoder": True}
-                )
+            loaded = _parse_server_args_cli(
+                argv, add_args=add_multimodal_gen_serve_args
+            )
+            forced = _parse_server_args_cli(
+                argv,
+                add_args=add_multimodal_gen_serve_args,
+                forced_args={"load_diffusion_decoder": True},
+            )
 
         self.assertFalse(loaded.load_diffusion_decoder)
         self.assertTrue(forced.load_diffusion_decoder)
 
     def test_dynamic_role_qualified_cli_args(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-            "--component-attention-backends.transformer.cross=fa",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ),
-            mock_cuda_platform(),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--component-attention-backends.transformer.cross=fa",
+            ]
+        )
 
         self.assertEqual(server_args.component_attention_backends, {})
         self.assertEqual(
@@ -714,7 +663,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_resolve_component_backend_by_role_returns_overrides(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": {
@@ -735,7 +684,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_resolve_component_backend_by_role_only_returns_configured_roles(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": {"transformer.cross": "fa"},
@@ -749,7 +698,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_resolve_component_backend_by_role_two_stage_fallback(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": {"transformer.cross": "fa"},
@@ -765,7 +714,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_resolve_component_backend_by_role_prefers_two_stage_override(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "component_attention_backends": {
@@ -782,7 +731,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_layerwise_offload_components_imply_layerwise(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "performance_mode": "manual",
@@ -797,7 +746,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_dit_layerwise_offload_selects_dit_group(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "performance_mode": "manual",
@@ -822,7 +771,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         self.assertEqual(args.layerwise_offload_components, ["dit"])
 
     def test_layerwise_offload_components_normalize_commas(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "performance_mode": "manual",
@@ -836,7 +785,7 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_layerwise_offload_components_normalize_default_group(self):
-        args = self._from_dict_without_model_resolution(
+        args = _from_dict_without_model_resolution(
             {
                 "model_path": "/data/my-model",
                 "performance_mode": "manual",
@@ -851,8 +800,6 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         )
 
     def test_served_model_name_cli_arg(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
         cases = [
             (
                 [
@@ -874,86 +821,73 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
 
         for argv, expected in cases:
             with self.subTest(argv=argv):
-                with patch.object(sys, "argv", ["sglang"] + argv):
-                    args, unknown_args = parser.parse_known_args(argv)
-                    with patch.object(
-                        PipelineConfig,
-                        "from_kwargs",
-                        return_value=QwenImagePipelineConfig(),
-                    ):
-                        server_args = ServerArgs.from_cli_args(args, unknown_args)
-
+                server_args = _parse_server_args_cli(argv)
                 self.assertEqual(server_args.served_model_name, expected)
 
     def test_dit_layerwise_offload_cli_arg(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-            "--performance-mode",
-            "manual",
-            "--dit-layerwise-offload",
-            "true",
-        ]
-
-        with patch.object(sys, "argv", ["sglang"] + argv):
-            args, unknown_args = parser.parse_known_args(argv)
-            with patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ):
-                server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--performance-mode",
+                "manual",
+                "--dit-layerwise-offload",
+                "true",
+            ]
+        )
 
         self.assertTrue(server_args.layerwise_offload_components)
         self.assertEqual(server_args.layerwise_offload_components, ["dit"])
 
     def test_layerwise_offload_components_cli_args(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-            "--performance-mode",
-            "manual",
-            "--layerwise-offload-components",
-            "transformer",
-            "text_encoder",
-        ]
-
-        with patch.object(sys, "argv", ["sglang"] + argv):
-            args, unknown_args = parser.parse_known_args(argv)
-            with patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ):
-                server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--performance-mode",
+                "manual",
+                "--layerwise-offload-components",
+                "transformer",
+                "text_encoder",
+            ]
+        )
 
         self.assertEqual(
             server_args.layerwise_offload_components, ["transformer", "text_encoder"]
         )
 
     def test_cpu_offload_components_cli_args(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-            "--performance-mode",
-            "manual",
-            "--cpu-offload-components",
-            "transformer",
-            "vae",
-        ]
-
-        with patch.object(sys, "argv", ["sglang"] + argv):
-            args, unknown_args = parser.parse_known_args(argv)
-            with patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ):
-                server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "/fake",
+                "--performance-mode",
+                "manual",
+                "--cpu-offload-components",
+                "transformer",
+                "vae",
+            ]
+        )
 
         self.assertEqual(server_args.cpu_offload_components, ["transformer", "vae"])
         self.assertEqual(server_args.residency_mode("transformer"), COMPONENT_OFFLOAD)
         self.assertEqual(server_args.residency_mode("vae"), COMPONENT_OFFLOAD)
+
+    def test_removed_sampling_flags_are_not_component_overrides(self):
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+
+        parser = _make_cli_parser(SamplingParams.add_cli_args)
+        for argv in (
+            ["--sr-num-steps", "4"],
+            ["--moba-config-path", "a.json"],
+            ["--moba-config-path=a.json"],
+        ):
+            with (
+                self.subTest(argv=argv),
+                self.assertRaisesRegex(SystemExit, "unrecognized arguments"),
+            ):
+                args, unknown = parser.parse_known_args(argv)
+                ServerArgs.from_cli_args(args, unknown)
 
     def test_serve_cli_preserves_config_and_dynamic_unknown_args(self):
         from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
@@ -972,8 +906,6 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                 config_file,
             )
             config_file.flush()
-            parser = FlexibleArgumentParser()
-            add_multimodal_gen_serve_args(parser)
             argv = [
                 "--config",
                 config_file.name,
@@ -994,28 +926,15 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
                 "fa3",
             ]
 
-            with patch.object(sys, "argv", ["sglang", "serve"] + argv):
-                args, unknown_args = parser.parse_known_args(argv)
-                with (
-                    patch.object(
-                        PipelineConfig,
-                        "from_kwargs",
-                        return_value=QwenImagePipelineConfig(),
-                    ),
-                    patch(
-                        "sglang.multimodal_gen.registry.get_model_info",
-                        return_value=None,
-                    ),
-                    patch(
-                        "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
-                        return_value=80 * 1024**3,
-                    ),
-                    patch(
-                        "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
-                        return_value=80,
-                    ),
-                ):
-                    server_args = ServerArgs.from_cli_args(args, unknown_args)
+            with patch(
+                "sglang.multimodal_gen.registry.get_model_info",
+                return_value=None,
+            ):
+                server_args = _parse_server_args_cli(
+                    argv,
+                    add_args=add_multimodal_gen_serve_args,
+                    prog=("sglang", "serve"),
+                )
 
         self.assertEqual("/from/cli", server_args.model_path)
         self.assertEqual(2, server_args.num_gpus)
@@ -1041,21 +960,16 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
             server_args.component_quantization_ignored_layers,
         )
 
-    def test_serve_cli_defaults_warmup_on(self):
+    @staticmethod
+    def _run_serve_cli(argv):
         from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
             add_multimodal_gen_serve_args,
             execute_serve_cmd,
         )
 
-        parser = FlexibleArgumentParser()
-        add_multimodal_gen_serve_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-        ]
-
+        parser = _make_cli_parser(add_multimodal_gen_serve_args)
         with (
-            patch.object(sys, "argv", ["sglang", "serve"] + argv),
+            patch.object(sys, "argv", ["sglang", "serve", *argv]),
             patch.object(
                 PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
             ),
@@ -1065,74 +979,26 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         ):
             args, unknown_args = parser.parse_known_args(argv)
             execute_serve_cmd(args, unknown_args)
+        return dispatch_launch.call_args.args[0]
 
-        server_args = dispatch_launch.call_args.args[0]
+    def test_serve_cli_defaults_warmup_on(self):
+        server_args = self._run_serve_cli(["--model-path", "/fake"])
         self.assertEqual(server_args.warmup_mode, "server")
         self.assertFalse(server_args.is_arg_explicitly_set("warmup_mode"))
 
     def test_serve_cli_preserves_explicit_warmup_mode_off(self):
-        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
-            add_multimodal_gen_serve_args,
-            execute_serve_cmd,
+        server_args = self._run_serve_cli(
+            ["--model-path", "/fake", "--warmup-mode", "off"]
         )
-
-        parser = FlexibleArgumentParser()
-        add_multimodal_gen_serve_args(parser)
-        argv = [
-            "--model-path",
-            "/fake",
-            "--warmup-mode",
-            "off",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang", "serve"] + argv),
-            patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.entrypoints.cli.serve.dispatch_launch"
-            ) as dispatch_launch,
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            execute_serve_cmd(args, unknown_args)
-
-        server_args = dispatch_launch.call_args.args[0]
         self.assertEqual(server_args.warmup_mode, "off")
         self.assertTrue(server_args.is_arg_explicitly_set("warmup_mode"))
 
     def test_serve_cli_preserves_config_warmup_mode_off(self):
-        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
-            add_multimodal_gen_serve_args,
-            execute_serve_cmd,
-        )
-
         with tempfile.NamedTemporaryFile("w", suffix=".json") as config_file:
             json.dump({"model_path": "/fake", "warmup_mode": "off"}, config_file)
             config_file.flush()
+            server_args = self._run_serve_cli(["--config", config_file.name])
 
-            parser = FlexibleArgumentParser()
-            add_multimodal_gen_serve_args(parser)
-            argv = [
-                "--config",
-                config_file.name,
-            ]
-
-            with (
-                patch.object(sys, "argv", ["sglang", "serve"] + argv),
-                patch.object(
-                    PipelineConfig,
-                    "from_kwargs",
-                    return_value=QwenImagePipelineConfig(),
-                ),
-                patch(
-                    "sglang.multimodal_gen.runtime.entrypoints.cli.serve.dispatch_launch"
-                ) as dispatch_launch,
-            ):
-                args, unknown_args = parser.parse_known_args(argv)
-                execute_serve_cmd(args, unknown_args)
-
-        server_args = dispatch_launch.call_args.args[0]
         self.assertEqual(server_args.warmup_mode, "off")
         self.assertTrue(server_args.is_arg_explicitly_set("warmup_mode"))
 
@@ -1289,7 +1155,7 @@ class TestWarmupModeNormalization(unittest.TestCase):
                 # Resolve native sampling defaults without loading checkpoint
                 # metadata for the synthetic local paths in this unit test.
                 with patch(
-                    "sglang.multimodal_gen.runtime.warmup_request_builder."
+                    "sglang.multimodal_gen.runtime.warmup.request_builder."
                     "get_model_sampling_defaults",
                     return_value=FluxSamplingParams(),
                 ):
@@ -1364,7 +1230,7 @@ class TestWarmupImageIsModelValid(unittest.TestCase):
         import base64
         import struct
 
-        from sglang.multimodal_gen.runtime.server_warmup import (
+        from sglang.multimodal_gen.runtime.warmup.server import (
             MINIMUM_PICTURE_BASE64_FOR_WARMUP,
         )
 
@@ -1568,6 +1434,21 @@ class TestMiniMaxH3Routing(unittest.TestCase):
 
 
 class TestOffloadDefaults(_CudaPlatformTestCase):
+    def _assert_offload(
+        self,
+        args,
+        *,
+        layerwise=_UNSET,
+        residency: dict[str, str] | None = None,
+        **attrs,
+    ):
+        for name, value in attrs.items():
+            self.assertEqual(getattr(args, name), value, name)
+        if layerwise is not _UNSET:
+            self.assertEqual(args.layerwise_offload_components, layerwise)
+        for component, mode in (residency or {}).items():
+            self.assertEqual(args.residency_mode(component), mode, component)
+
     def _from_dict_with_pipeline_config(
         self,
         pipeline_config,
@@ -1580,14 +1461,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         device_name="Test CUDA",
         kwargs=None,
     ):
-        def get_available_gpu_memory(device_id=0, **_kwargs):
-            if isinstance(available_memory_gb, dict):
-                return available_memory_gb[device_id]
-            if available_memory_gb is not None:
-                return available_memory_gb
-            return memory_gb
-
         with (
+            mock_cuda_platform(
+                memory_gb=memory_gb, available_memory_gb=available_memory_gb
+            ),
             patch.object(PipelineConfig, "from_kwargs", return_value=pipeline_config),
             patch(
                 "sglang.multimodal_gen.runtime.server_args.auto_tune.dit_parameter_count",
@@ -1606,36 +1483,19 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 ),
             ),
             patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_cpu",
-                return_value=False,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_mps",
-                return_value=False,
-            ),
-            patch(
                 "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
                 return_value=is_cuda,
             ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.enable_dit_layerwise_offload_by_default",
-                return_value=True,
-            ),
             patch.object(current_platform, "get_device_name", return_value=device_name),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
-                return_value=memory_gb * 1024**3,
-            ),
             patch(
                 "sglang.multimodal_gen.runtime.server_args.auto_tune._device_capacity_gb",
                 return_value=memory_gb,
             ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
-                side_effect=get_available_gpu_memory,
-            ),
         ):
             return ServerArgs.from_dict({"model_path": "/fake", **(kwargs or {})})
+
+    def _qwen_image_args(self, **kwargs):
+        return self._from_dict_with_pipeline_config(QwenImagePipelineConfig(), **kwargs)
 
     def _from_dict_with_task_type(
         self,
@@ -1648,22 +1508,7 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         pipeline_config.task_type = task_type
         with (
             patch.object(PipelineConfig, "from_kwargs", return_value=pipeline_config),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_cpu",
-                return_value=False,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
-                return_value=True,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
-                return_value=memory_gb * 1024**3,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
-                return_value=memory_gb,
-            ),
+            mock_cuda_platform(memory_gb=memory_gb),
         ):
             return ServerArgs.from_dict({"model_path": "/fake", **(kwargs or {})})
 
@@ -1909,22 +1754,17 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
     def test_numa_node_must_cover_every_local_gpu(self):
         with self.assertRaisesRegex(ValueError, "--numa-node needs one node per"):
-            self._from_dict_with_pipeline_config(
-                QwenImagePipelineConfig(),
+            self._qwen_image_args(
                 kwargs={
                     "model_path": "Qwen/Qwen-Image",
                     "num_gpus": 2,
                     "numa_node": [0],
-                },
+                }
             )
 
     def test_explicit_false_layerwise_keeps_dit_resident(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "model_path": "Qwen/Qwen-Image",
-                "dit_layerwise_offload": False,
-            },
+        args = self._qwen_image_args(
+            kwargs={"model_path": "Qwen/Qwen-Image", "dit_layerwise_offload": False}
         )
 
         self.assertEqual(args.residency_mode("transformer"), RESIDENT)
@@ -1947,21 +1787,19 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             ),
         ):
             with self.subTest(expected_mode=expected_mode):
-                args = self._from_dict_with_pipeline_config(
-                    QwenImagePipelineConfig(),
-                    kwargs={"model_path": "Qwen/Qwen-Image", **kwargs},
+                args = self._qwen_image_args(
+                    kwargs={"model_path": "Qwen/Qwen-Image", **kwargs}
                 )
                 self.assertEqual(args.residency_mode("transformer"), expected_mode)
 
     def test_exact_canonical_residency_preserves_unmatched_legacy_dit_scope(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
                 "component_residency": ["transformer=resident"],
                 "dit_layerwise_offload": False,
                 "dit_cpu_offload": True,
-            },
+            }
         )
 
         self.assertEqual(args.residency_mode("transformer"), RESIDENT)
@@ -1969,14 +1807,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("connectors"), COMPONENT_OFFLOAD)
 
     def test_explicit_layerwise_takes_precedence_over_legacy_cpu_offload(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
                 "performance_mode": "manual",
                 "dit_cpu_offload": True,
                 "dit_layerwise_offload": True,
-            },
+            }
         )
 
         self.assertTrue(args.dit_cpu_offload)
@@ -2163,12 +2000,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("connectors"), COMPONENT_OFFLOAD)
 
     def test_explicit_layerwise_false_keeps_independent_auto_residency(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "performance_mode": "auto",
-                "dit_layerwise_offload": False,
-            },
+        args = self._qwen_image_args(
+            kwargs={"performance_mode": "auto", "dit_layerwise_offload": False}
         )
 
         self.assertFalse(args.dit_layerwise_offload)
@@ -2176,13 +2009,12 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("transformer"), RESIDENT)
 
     def test_explicit_dit_cpu_offload_is_preserved_by_auto_residency(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "performance_mode": "auto",
                 "dit_layerwise_offload": False,
                 "dit_cpu_offload": True,
-            },
+            }
         )
 
         self.assertFalse(args.dit_layerwise_offload)
@@ -2190,12 +2022,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("transformer"), COMPONENT_OFFLOAD)
 
     def test_explicit_layerwise_true_wins_over_auto_component_offload(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "performance_mode": "auto",
-                "dit_layerwise_offload": True,
-            },
+        args = self._qwen_image_args(
+            kwargs={"performance_mode": "auto", "dit_layerwise_offload": True}
         )
 
         self.assertTrue(args.dit_layerwise_offload)
@@ -2203,37 +2031,31 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
 
     def test_explicit_vae_cpu_offload_is_preserved_by_auto_residency(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "performance_mode": "auto",
                 "dit_layerwise_offload": False,
                 "vae_cpu_offload": True,
-            },
+            }
         )
 
         self.assertFalse(args.dit_cpu_offload)
         self.assertTrue(args.vae_cpu_offload)
 
     def test_explicit_cpu_offload_components_are_preserved_by_auto_residency(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "performance_mode": "auto",
                 "cpu_offload_components": ["dit", "vae"],
-            },
+            }
         )
 
         self.assertEqual(args.residency_mode("transformer"), COMPONENT_OFFLOAD)
         self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
 
     def test_cpu_offload_component_selector_keeps_unmatched_auto_defaults(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "performance_mode": "auto",
-                "cpu_offload_components": ["vae"],
-            },
+        args = self._qwen_image_args(
+            kwargs={"performance_mode": "auto", "cpu_offload_components": ["vae"]}
         )
 
         self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
@@ -2241,12 +2063,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.residency_mode("text_encoder"), LAYERWISE_OFFLOAD)
 
     def test_explicit_dit_layerwise_component_wins_over_auto_residency(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "performance_mode": "auto",
-                "layerwise_offload_components": ["dit"],
-            },
+        args = self._qwen_image_args(
+            kwargs={"performance_mode": "auto", "layerwise_offload_components": ["dit"]}
         )
 
         self.assertTrue(args.dit_cpu_offload)
@@ -2355,13 +2173,12 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
     def test_cache_dit_allows_explicit_dit_layerwise_offload(self):
         with patch.dict(os.environ, {"SGLANG_CACHE_DIT_ENABLED": "true"}):
-            args = self._from_dict_with_pipeline_config(
-                QwenImagePipelineConfig(),
+            args = self._qwen_image_args(
                 kwargs={
                     "model_path": "/data/my-model",
                     "performance_mode": "manual",
                     "dit_layerwise_offload": True,
-                },
+                }
             )
 
         self.assertTrue(args.is_dit_layerwise_offload_selected)
@@ -2378,26 +2195,24 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         ):
             with self.subTest(selection=selection):
                 with self.assertRaisesRegex(ValueError, "breakable-cuda-graph"):
-                    self._from_dict_with_pipeline_config(
-                        QwenImagePipelineConfig(),
+                    self._qwen_image_args(
                         kwargs={
                             "model_path": "Qwen/Qwen-Image",
                             "enable_breakable_cuda_graph": True,
                             **selection,
-                        },
+                        }
                     )
 
     def test_bcg_ignores_non_dit_layerwise_components(self):
         """Only the DiT enters the captured graph; an encoder or VAE on
         layerwise offload must not trip the guard."""
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
                 "enable_breakable_cuda_graph": True,
                 "performance_mode": "manual",
                 "component_residency": {"text_encoder": "layerwise-offload"},
-            },
+            }
         )
 
         self.assertTrue(args.enable_breakable_cuda_graph)
@@ -2450,47 +2265,44 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 self.assertEqual(args.ring_degree, 1)
 
     def test_manual_mode_preserves_unset_performance_args(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
                 "num_gpus": 2,
                 "performance_mode": "manual",
-            },
+            }
         )
 
-        self.assertEqual(args.performance_mode, "manual")
-        self.assertIsNone(args.use_fsdp_inference)
-        self.assertIsNone(args.dit_cpu_offload)
-        self.assertIsNone(args.dit_layerwise_offload)
-        self.assertIsNone(args.layerwise_offload_components)
-        self.assertIsNone(args.text_encoder_cpu_offload)
-        self.assertIsNone(args.image_encoder_cpu_offload)
-        self.assertFalse(args.enable_cfg_parallel)
+        self._assert_offload(
+            args,
+            performance_mode="manual",
+            use_fsdp_inference=None,
+            dit_cpu_offload=None,
+            dit_layerwise_offload=None,
+            layerwise=None,
+            text_encoder_cpu_offload=None,
+            image_encoder_cpu_offload=None,
+            enable_cfg_parallel=False,
+        )
 
     def test_default_auto_keeps_image_vae_resident_when_memory_allows(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={"model_path": "Qwen/Qwen-Image"},
-        )
+        args = self._qwen_image_args(kwargs={"model_path": "Qwen/Qwen-Image"})
 
-        self.assertEqual(args.performance_mode, "auto")
-        self.assertFalse(args.use_fsdp_inference)
         # 80gb > image threshold (45gb): vae and dit stay resident, while the
         # large encoders use layerwise offload.
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder"],
+        self._assert_offload(
+            args,
+            performance_mode="auto",
+            use_fsdp_inference=False,
+            dit_cpu_offload=False,
+            vae_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder"],
         )
-        self.assertFalse(args.vae_cpu_offload)
 
     def test_auto_image_offloads_aux_below_resident_threshold(self):
         # 40gb < image threshold (45gb): aux incl. vae still offloaded to save vram
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            memory_gb=40,
-            kwargs={"model_path": "Qwen/Qwen-Image"},
+        args = self._qwen_image_args(
+            memory_gb=40, kwargs={"model_path": "Qwen/Qwen-Image"}
         )
 
         self.assertEqual(args.performance_mode, "auto")
@@ -2576,13 +2388,17 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
 
         def sizer_call(pipeline_config, **kwargs):
             sizer = Mock(return_value=None)
-            self._from_dict_with_pipeline_config(
-                pipeline_config,
-                memory_gb=288,
-                available_memory_gb=280,
-                checkpoint_sizes=sizer,
-                kwargs={"performance_mode": "auto", **kwargs},
-            )
+            # Sizing does not depend on which attention kernels this host has.
+            with patch(
+                "sglang.multimodal_gen.runtime.layers.attention.selector.get_attn_backend"
+            ):
+                self._from_dict_with_pipeline_config(
+                    pipeline_config,
+                    memory_gb=288,
+                    available_memory_gb=280,
+                    checkpoint_sizes=sizer,
+                    kwargs={"performance_mode": "auto", **kwargs},
+                )
             return sizer.call_args.kwargs
 
         h3 = "MiniMaxAI/MiniMax-H3"
@@ -2596,12 +2412,20 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             select("audio_vae", ["audio_vae/a.safetensors"]),
             ["audio_vae/a.safetensors"],
         )
-        for pipeline_config, kwargs, subfolder in (
+        cases = [
             (MiniMaxH3PipelineConfig(), {"model_variant": "ref2va"}, "Ref2VA"),
             (MiniMaxH3PipelineConfig(), {"model_subfolder": "Ref2VA"}, "Ref2VA"),
-            # a derivative pipeline keeps its own default, not H3's FL2VA
-            (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None),
-        ):
+        ]
+        if current_platform.is_cuda_static():
+            # A derivative pipeline keeps its own default, not H3's FL2VA. The
+            # VDN config pins hybrid_window_attn_h3, whose backend class only
+            # exists on CUDA, and validation resolves it against the real
+            # platform rather than this test's patched one. The class mocks
+            # is_cuda(), so only the static enum tells the two apart here.
+            cases.append(
+                (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None)
+            )
+        for pipeline_config, kwargs, subfolder in cases:
             with self.subTest(config=type(pipeline_config).__name__, **kwargs):
                 call = sizer_call(pipeline_config, **{"model_path": h3, **kwargs})
                 self.assertEqual(call["subfolder"], subfolder)
@@ -2796,12 +2620,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         )
 
     def test_auto_image_preserves_explicit_dit_cpu_offload(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "model_path": "Qwen/Qwen-Image",
-                "dit_cpu_offload": True,
-            },
+        args = self._qwen_image_args(
+            kwargs={"model_path": "Qwen/Qwen-Image", "dit_cpu_offload": True}
         )
 
         self.assertTrue(args.dit_cpu_offload)
@@ -2823,14 +2643,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 },
             )
 
-        self.assertEqual(args.ltx2_two_stage_device_mode, "original")
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertTrue(args.layerwise_offload_components)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder", "vae"],
+        self._assert_offload(
+            args,
+            ltx2_two_stage_device_mode="original",
+            dit_cpu_offload=False,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder", "vae"],
         )
 
     def test_auto_wan_keeps_single_dit_resident_on_h100(self):
@@ -2839,14 +2658,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             kwargs={"performance_mode": "auto"},
         )
 
-        self.assertTrue(args.layerwise_offload_components)
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder", "vae"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            dit_cpu_offload=False,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder", "vae"],
         )
 
     def test_auto_wan_offloads_single_dit_below_resident_threshold(self):
@@ -2876,16 +2694,15 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                     },
                 )
 
-                self.assertTrue(args.layerwise_offload_components)
-                self.assertFalse(args.use_fsdp_inference)
-                self.assertTrue(args.dit_cpu_offload)
-                self.assertEqual(args.residency_mode("transformer"), LAYERWISE_OFFLOAD)
-                self.assertFalse(args.text_encoder_cpu_offload)
-                self.assertFalse(args.image_encoder_cpu_offload)
-                self.assertEqual(args.dit_offload_prefetch_size, 2)
-                self.assertEqual(
-                    args.layerwise_offload_components,
-                    ["dit", "text_encoder", "image_encoder", "vae"],
+                self._assert_offload(
+                    args,
+                    use_fsdp_inference=False,
+                    dit_cpu_offload=True,
+                    text_encoder_cpu_offload=False,
+                    image_encoder_cpu_offload=False,
+                    dit_offload_prefetch_size=2,
+                    layerwise=["dit", "text_encoder", "image_encoder", "vae"],
+                    residency={"transformer": LAYERWISE_OFFLOAD},
                 )
 
     # bf16 bytes as the loader holds them; the checkpoint stores fp32
@@ -2966,6 +2783,62 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(wan.residency_mode("transformer"), LAYERWISE_OFFLOAD)
         self.assertEqual(wan.residency_mode("transformer_2"), LAYERWISE_OFFLOAD)
         self.assertEqual(h3.residency_mode("transformer"), LAYERWISE_OFFLOAD)
+
+    def test_speed_dual_expert_80gb_uses_snapshot_offload(self):
+        # 80 GiB H100 (79.1 GiB capacity): 2x14B Wan2.2 weights (~59-64 GiB)
+        # leave under 24 GiB of runtime headroom for 720p denoise + FP32 VAE.
+        # Default speed mode swaps the two mutually exclusive experts via
+        # zero-D2H snapshot-offload while keeping the text encoder resident.
+        args = self._wan_args(
+            mode="speed",
+            available_memory_gb=78.5,
+            memory_gb=79.1,
+            num_gpus=2,
+            enable_cfg_parallel=True,
+        )
+        self.assertEqual(args.residency_mode("transformer"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("transformer_2"), SNAPSHOT_OFFLOAD)
+        self.assertEqual(args.residency_mode("text_encoder"), RESIDENT)
+        self.assertEqual(args.residency_mode("vae"), RESIDENT)
+        self.assertIsNone(args.layerwise_offload_components)
+
+    def test_speed_dual_expert_80gb_with_explicit_resident_dit_offloads_idle_text_encoder(
+        self,
+    ):
+        # When the caller explicitly pins DiTs resident (--dit-cpu-offload false)
+        # on an 80 GiB card, honor that placement and snapshot-offload the unset
+        # idle text_encoder to reclaim 5-11 GiB for denoise + VAE activations.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+            args = self._wan_args(
+                mode="speed",
+                available_memory_gb=78.5,
+                memory_gb=79.1,
+                num_gpus=2,
+                enable_cfg_parallel=True,
+                dit_cpu_offload=False,
+            )
+            self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+            self.assertEqual(args.residency_mode("transformer_2"), RESIDENT)
+            self.assertEqual(args.residency_mode("text_encoder"), SNAPSHOT_OFFLOAD)
+            self.assertEqual(args.residency_mode("vae"), RESIDENT)
+            if sys.platform == "linux":
+                self.assertEqual(
+                    os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+                    "expandable_segments:True",
+                )
+
+            # Explicit text_encoder placement still wins over the default.
+            pinned = self._wan_args(
+                mode="speed",
+                available_memory_gb=78.5,
+                memory_gb=79.1,
+                num_gpus=2,
+                enable_cfg_parallel=True,
+                dit_cpu_offload=False,
+                text_encoder_cpu_offload=False,
+            )
+            self.assertEqual(pinned.residency_mode("text_encoder"), RESIDENT)
 
     def test_speed_keeps_the_resident_placement_wherever_the_weights_fit(self):
         # 63.3 GiB of Wan weights on 94.4 GiB; unsized weights keep it too
@@ -3354,14 +3227,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             kwargs={"performance_mode": "memory"},
         )
 
-        self.assertTrue(args.layerwise_offload_components)
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertTrue(args.dit_cpu_offload)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["dit", "text_encoder", "image_encoder", "vae"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            dit_cpu_offload=True,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+            layerwise=["dit", "text_encoder", "image_encoder", "vae"],
         )
 
     def test_auto_wan_layerwise_offload_does_not_disable_explicit_fsdp(self):
@@ -3651,15 +3523,14 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 },
             )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertFalse(args.enable_cfg_parallel)
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertTrue(args.layerwise_offload_components)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder", "vae"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            enable_cfg_parallel=False,
+            dit_cpu_offload=False,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder", "vae"],
         )
 
     def test_explicit_multi_gpu_dit_layerwise_only_selects_dit_group(self):
@@ -3676,12 +3547,14 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 },
             )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertTrue(args.dit_cpu_offload)
-        self.assertTrue(args.layerwise_offload_components)
-        self.assertTrue(args.text_encoder_cpu_offload)
-        self.assertTrue(args.image_encoder_cpu_offload)
-        self.assertEqual(args.layerwise_offload_components, ["dit"])
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            dit_cpu_offload=True,
+            text_encoder_cpu_offload=True,
+            image_encoder_cpu_offload=True,
+            layerwise=["dit"],
+        )
 
     def test_auto_multi_gpu_ltx_replaces_component_cpu_offload_with_resident_dit(self):
         args = self._from_dict_with_pipeline_config(
@@ -3694,14 +3567,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             },
         )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertTrue(args.layerwise_offload_components)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder", "vae"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            dit_cpu_offload=False,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder", "vae"],
         )
 
     def test_auto_high_memory_ltx23_resident_keeps_aux_components_resident(self):
@@ -3716,13 +3588,16 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             },
         )
 
-        self.assertEqual(args.ltx2_two_stage_device_mode, "resident")
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
-        self.assertFalse(args.vae_cpu_offload)
-        self.assertIsNone(args.layerwise_offload_components)
+        self._assert_offload(
+            args,
+            ltx2_two_stage_device_mode="resident",
+            use_fsdp_inference=False,
+            dit_cpu_offload=False,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+            vae_cpu_offload=False,
+            layerwise=None,
+        )
 
     def test_auto_ltx2_two_stage_device_mode_follows_device_memory(self):
         """The default follows total memory only. A 96 GiB GH200 has "H200" in
@@ -3794,25 +3669,24 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertEqual(args.layerwise_offload_components, ["text_encoder"])
 
     def test_auto_multi_gpu_qwen_keeps_vae_resident_with_cfg(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
                 "num_gpus": 2,
                 "performance_mode": "auto",
-            },
+            }
         )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertTrue(args.enable_cfg_parallel)
         # 80gb > image threshold (45gb): vae and dit stay resident, while the
         # large encoders use layerwise offload.
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            enable_cfg_parallel=True,
+            dit_cpu_offload=False,
+            vae_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder"],
         )
-        self.assertFalse(args.vae_cpu_offload)
 
     def test_explicit_kv_gather_degree_limits_auto_cfg_parallel(self):
         # kv_gather_degree must equal the SP group left after CFG parallel.
@@ -3870,32 +3744,29 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertFalse(args.enable_cfg_parallel)
 
     def test_auto_multi_gpu_qwen_preserves_explicit_fsdp_false(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
                 "num_gpus": 2,
                 "performance_mode": "auto",
                 "use_fsdp_inference": False,
-            },
+            }
         )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertTrue(args.enable_cfg_parallel)
         # Explicit FSDP selection must not freeze unrelated, implicit DiT
-        # residency decisions on a high-memory GPU.
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertFalse(args.vae_cpu_offload)
-        # The layerwise filter still drops VAE (kept resident); encoders stay
-        # offloaded.
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder"],
+        # residency decisions on a high-memory GPU; the layerwise filter still
+        # drops VAE (kept resident) while encoders stay offloaded.
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            enable_cfg_parallel=True,
+            dit_cpu_offload=False,
+            vae_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder"],
         )
 
     def test_auto_multi_gpu_qwen_skips_fsdp_when_available_memory_is_low(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             memory_gb=50,
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
@@ -3904,16 +3775,16 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             },
         )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertTrue(args.enable_cfg_parallel)
         # 50gb still > image threshold (45gb): vae and dit stay resident, while
         # the encoders remain offloaded; qwen does not opt into auto fsdp.
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            enable_cfg_parallel=True,
+            dit_cpu_offload=False,
+            vae_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder"],
         )
-        self.assertFalse(args.vae_cpu_offload)
 
     def test_auto_multi_gpu_qwen_uses_selected_gpu_min_available_memory(self):
         # num_gpus counts every node, but each node probes only its own GPUs;
@@ -3926,12 +3797,10 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         }
         for nodes_kwargs in ({"num_gpus": 2}, multi_node):
             with self.subTest(**nodes_kwargs):
-                args = self._from_dict_with_pipeline_config(
-                    QwenImagePipelineConfig(),
-                    available_memory_gb={1: 50, 2: 80},
+                args = self._qwen_image_args(
+                    available_memory_gb={0: 50, 1: 80},
                     kwargs={
                         "model_path": "Qwen/Qwen-Image",
-                        "base_gpu_id": 1,
                         "performance_mode": "auto",
                         **nodes_kwargs,
                     },
@@ -3940,28 +3809,51 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 self.assertFalse(args.use_fsdp_inference)
                 self.assertTrue(args.enable_cfg_parallel)
 
+    def test_free_memory_is_read_on_the_gpus_launch_server_assigns(self):
+        from sglang.multimodal_gen.runtime.server_args.auto_tune import (
+            ServerArgsAutoTuner,
+        )
+
+        cases = (
+            # stage_role, disagg_role, expected device ids
+            (None, RoleType.MONOLITHIC, [0, 1]),
+            ("denoiser", RoleType.MONOLITHIC, [1, 2]),
+            (None, RoleType.DENOISER, [1, 2]),
+        )
+        for stage_role, disagg_role, device_ids in cases:
+            with self.subTest(stage_role=stage_role, disagg_role=disagg_role):
+                server_args = SimpleNamespace(
+                    base_gpu_id=1,
+                    num_gpus=2,
+                    nnodes=1,
+                    stage_role=stage_role,
+                    disagg_role=disagg_role,
+                )
+                tuner = SimpleNamespace(server_args=server_args)
+                self.assertEqual(
+                    list(ServerArgsAutoTuner._local_device_ids(tuner)), device_ids
+                )
+
     def test_auto_multi_gpu_qwen_keeps_vae_resident_with_headroom(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            available_memory_gb={1: 72, 2: 80},
+        args = self._qwen_image_args(
+            available_memory_gb={0: 72, 1: 80},
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
-                "base_gpu_id": 1,
                 "num_gpus": 2,
                 "performance_mode": "auto",
             },
         )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertTrue(args.enable_cfg_parallel)
         # min available across selected gpus is 72gb > image threshold (45gb):
         # vae and dit stay resident, while the encoders remain offloaded.
-        self.assertFalse(args.dit_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            enable_cfg_parallel=True,
+            dit_cpu_offload=False,
+            vae_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder"],
         )
-        self.assertFalse(args.vae_cpu_offload)
 
     def test_auto_minimax_h3_keeps_large_components_resident_with_headroom(self):
         args = self._from_dict_with_pipeline_config(
@@ -4056,29 +3948,27 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             )
 
     def test_speed_mode_single_gpu_disables_offload(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "model_path": "Qwen/Qwen-Image",
-                "performance_mode": "speed",
-            },
+        args = self._qwen_image_args(
+            kwargs={"model_path": "Qwen/Qwen-Image", "performance_mode": "speed"}
         )
 
-        self.assertEqual(args.performance_mode, "speed")
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertFalse(args.dit_cpu_offload)
+        self._assert_offload(
+            args,
+            performance_mode="speed",
+            use_fsdp_inference=False,
+            dit_cpu_offload=False,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+        )
         self.assertFalse(args.layerwise_offload_components)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
 
     def test_speed_mode_preserves_explicit_offload(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
+        args = self._qwen_image_args(
             kwargs={
                 "model_path": "Qwen/Qwen-Image",
                 "performance_mode": "speed",
                 "dit_cpu_offload": True,
-            },
+            }
         )
 
         self.assertEqual(args.performance_mode, "speed")
@@ -4087,12 +3977,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         self.assertFalse(args.image_encoder_cpu_offload)
 
     def test_speed_mode_keeps_torch_compile_off_by_default(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "model_path": "Qwen/Qwen-Image",
-                "performance_mode": "speed",
-            },
+        args = self._qwen_image_args(
+            kwargs={"model_path": "Qwen/Qwen-Image", "performance_mode": "speed"}
         )
 
         self.assertFalse(args.enable_torch_compile)
@@ -4100,13 +3986,12 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
     def test_speed_mode_preserves_explicit_torch_compile_setting(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled):
-                args = self._from_dict_with_pipeline_config(
-                    QwenImagePipelineConfig(),
+                args = self._qwen_image_args(
                     kwargs={
                         "model_path": "Qwen/Qwen-Image",
                         "performance_mode": "speed",
                         "enable_torch_compile": enabled,
-                    },
+                    }
                 )
 
                 self.assertEqual(args.enable_torch_compile, enabled)
@@ -4119,12 +4004,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 speed_mode_enable_torch_compile_by_default=True
             ),
         ):
-            args = self._from_dict_with_pipeline_config(
-                QwenImagePipelineConfig(),
-                kwargs={
-                    "model_path": "Qwen/Qwen-Image",
-                    "performance_mode": "speed",
-                },
+            args = self._qwen_image_args(
+                kwargs={"model_path": "Qwen/Qwen-Image", "performance_mode": "speed"}
             )
 
         self.assertTrue(args.enable_torch_compile)
@@ -4144,12 +4025,8 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 self.assertEqual(args.enable_torch_compile, expected)
 
     def test_auto_mode_leaves_torch_compile_off(self):
-        args = self._from_dict_with_pipeline_config(
-            QwenImagePipelineConfig(),
-            kwargs={
-                "model_path": "Qwen/Qwen-Image",
-                "performance_mode": "auto",
-            },
+        args = self._qwen_image_args(
+            kwargs={"model_path": "Qwen/Qwen-Image", "performance_mode": "auto"}
         )
 
         self.assertFalse(args.enable_torch_compile)
@@ -4163,14 +4040,13 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             },
         )
 
-        self.assertFalse(args.use_fsdp_inference)
-        self.assertTrue(args.layerwise_offload_components)
-        self.assertTrue(args.dit_cpu_offload)
-        self.assertFalse(args.text_encoder_cpu_offload)
-        self.assertFalse(args.image_encoder_cpu_offload)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["dit", "text_encoder", "image_encoder", "vae"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=False,
+            dit_cpu_offload=True,
+            text_encoder_cpu_offload=False,
+            image_encoder_cpu_offload=False,
+            layerwise=["dit", "text_encoder", "image_encoder", "vae"],
         )
 
     def test_memory_mode_preserves_explicit_fsdp(self):
@@ -4184,69 +4060,36 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             },
         )
 
-        self.assertTrue(args.use_fsdp_inference)
-        self.assertEqual(
-            args.layerwise_offload_components,
-            ["text_encoder", "image_encoder", "vae"],
+        self._assert_offload(
+            args,
+            use_fsdp_inference=True,
+            dit_cpu_offload=False,
+            layerwise=["text_encoder", "image_encoder", "vae"],
         )
-        self.assertFalse(args.dit_cpu_offload)
 
     def test_invalid_performance_mode_raises(self):
         with self.assertRaises(ValueError):
-            self._from_dict_with_pipeline_config(
-                QwenImagePipelineConfig(),
-                kwargs={"performance_mode": "turbo"},
-            )
+            self._qwen_image_args(kwargs={"performance_mode": "turbo"})
 
     def test_cfg_parallel_cli_can_be_disabled_explicitly(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "Qwen/Qwen-Image",
-            "--num-gpus",
-            "2",
-            "--performance-mode",
-            "auto",
-            "--enable-cfg-parallel",
-            "false",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            patch.object(
-                PipelineConfig, "from_kwargs", return_value=QwenImagePipelineConfig()
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_cpu",
-                return_value=False,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_mps",
-                return_value=False,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.is_cuda",
-                return_value=True,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_device_total_memory",
-                return_value=80 * 1024**3,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
-                return_value=80,
-            ),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "Qwen/Qwen-Image",
+                "--num-gpus",
+                "2",
+                "--performance-mode",
+                "auto",
+                "--enable-cfg-parallel",
+                "false",
+            ]
+        )
 
         self.assertFalse(server_args.use_fsdp_inference)
         self.assertFalse(server_args.enable_cfg_parallel)
 
     def test_ltx23_snapshot_device_mode_cli_is_rejected(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         argv = [
             "--model-path",
             "Lightricks/LTX-2.3",
@@ -4806,7 +4649,17 @@ class TestPerRoleParallelism(unittest.TestCase):
         self.assertEqual(args.derive_pool_result_endpoint(), "tcp://127.0.0.1:30002")
         self.assertEqual(
             args.derive_pool_work_endpoint(),
-            f"tcp://0.0.0.0:{args.scheduler_port}",
+            f"tcp://10.0.0.7:{args.scheduler_port}",
+        )
+
+    def test_pool_worker_defaults_to_loopback_independently_of_http_host(self):
+        args = self._from_dict({"model_path": "/fake", "host": "0.0.0.0"})
+        self.assertEqual(
+            args.derive_pool_work_endpoint(), f"tcp://127.0.0.1:{args.scheduler_port}"
+        )
+        args.disagg_p2p_hostname = "::1"
+        self.assertEqual(
+            args.derive_pool_work_endpoint(), f"tcp://[::1]:{args.scheduler_port}"
         )
 
     def test_pool_result_endpoint_validates_addr_and_role(self):
@@ -4833,40 +4686,18 @@ class TestPipelineResolutionCliOverride(unittest.TestCase):
         self.addCleanup(_get_config_info.cache_clear)
 
     def test_resolution_flag_overrides_qwen_image_layered_pipeline_config(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "Qwen/Qwen-Image-Layered",
-            "--resolution",
-            "768",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            mock_cuda_platform(),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            ["--model-path", "Qwen/Qwen-Image-Layered", "--resolution", "768"],
+            patch_pipeline_config=False,
+        )
 
         self.assertEqual(server_args.pipeline_config.resolution, 768)
 
     def test_disable_autocast_is_preserved_after_pipeline_config_resolution(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "Qwen/Qwen-Image-Layered",
-            "--disable-autocast",
-            "true",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            mock_cuda_platform(),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            ["--model-path", "Qwen/Qwen-Image-Layered", "--disable-autocast", "true"],
+            patch_pipeline_config=False,
+        )
 
         self.assertTrue(server_args.pipeline_config.disable_autocast)
         self.assertTrue(server_args.disable_autocast)
@@ -4874,21 +4705,15 @@ class TestPipelineResolutionCliOverride(unittest.TestCase):
     def test_enable_torch_compile_reaches_server_args_for_joy_image_edit(self):
         """A pipeline config attribute named like a server flag takes the value
         and removes it from the server args, so the flag does nothing."""
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        argv = [
-            "--model-path",
-            "jdopensource/JoyAI-Image-Edit-Diffusers",
-            "--enable-torch-compile",
-            "true",
-        ]
-
-        with (
-            patch.object(sys, "argv", ["sglang"] + argv),
-            mock_cuda_platform(),
-        ):
-            args, unknown_args = parser.parse_known_args(argv)
-            server_args = ServerArgs.from_cli_args(args, unknown_args)
+        server_args = _parse_server_args_cli(
+            [
+                "--model-path",
+                "jdopensource/JoyAI-Image-Edit-Diffusers",
+                "--enable-torch-compile",
+                "true",
+            ],
+            patch_pipeline_config=False,
+        )
 
         self.assertIsInstance(server_args.pipeline_config, JoyImageEditPipelineConfig)
         self.assertTrue(server_args.enable_torch_compile)
@@ -4896,8 +4721,7 @@ class TestPipelineResolutionCliOverride(unittest.TestCase):
 
 class TestDisaggTimeoutArgs(unittest.TestCase):
     def test_disagg_role_alias_cli_arg_is_accepted(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         args, _unknown = parser.parse_known_args(
             ["--model-path", "/fake", "--disagg-role", "denoising"]
         )
@@ -4954,8 +4778,7 @@ class TestHttpGracefulShutdownTimeoutArgs(unittest.TestCase):
 
 class TestNcclNvlsArgs(unittest.TestCase):
     def test_enable_nccl_nvls_cli_arg(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
 
         default_args, _ = parser.parse_known_args(["--model-path", "/fake"])
         enabled_args, _ = parser.parse_known_args(
@@ -4968,6 +4791,37 @@ class TestNcclNvlsArgs(unittest.TestCase):
         self.assertFalse(default_args.enable_nccl_nvls)
         self.assertTrue(enabled_args.enable_nccl_nvls)
         self.assertFalse(disabled_args.enable_nccl_nvls)
+
+
+class TestAutoResidencyOverlay(_CudaPlatformTestCase):
+    def _args(self) -> ServerArgs:
+        return _from_dict_without_model_resolution(
+            {"model_path": "test/model", "vae_cpu_offload": True}
+        )
+
+    def test_overlay_overrides_and_clears_without_touching_configured_mode(self):
+        args = self._args()
+        self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
+
+        args.set_auto_residency_mode("vae", RESIDENT)
+        self.assertEqual(args.residency_mode("vae"), RESIDENT)
+        self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
+
+        args.clear_auto_residency_mode("vae")
+        self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
+        with self.assertRaises(ValueError):
+            args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+
+    def test_loader_requirement_outranks_overlay_and_keeps_first_owner(self):
+        args = self._args()
+        args.set_auto_residency_mode("transformer", LAYERWISE_OFFLOAD)
+        args.require_component_resident("transformer", feature_name="fp8")
+        args.require_component_resident("transformer", feature_name="lora")
+
+        self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(args.component_residency_requirement("transformer"), "fp8")
+        with self.assertRaisesRegex(ValueError, "fp8 requires it resident"):
+            args.set_auto_residency_mode("transformer", COMPONENT_OFFLOAD)
 
 
 class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
@@ -4986,13 +4840,12 @@ class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
         args.use_fsdp_inference = False
         args.tp_size = 1
         args._explicit_arg_names = set()
-        args._required_resident_components = set()
+        args._required_resident_components = {}
         args._component_layerwise_capabilities = {}
         return args
 
     def test_cli_defaults_off_and_parses_explicit_enable(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
 
         default_args, _ = parser.parse_known_args(["--model-path", "/fake"])
         enabled_args, _ = parser.parse_known_args(
@@ -5043,8 +4896,7 @@ class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
 
 class TestLayerwiseResidencyLifetime(unittest.TestCase):
     def _help_by_option(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         return {
             action.option_strings[0]: (action.help or "")
             for action in parser._actions
@@ -5052,8 +4904,7 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
         }
 
     def test_cli_accepts_the_two_lifetimes_and_rejects_others(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         args = parser.parse_args(
             ["--model-path", "/fake", "--dit-layerwise-residency-lifetime", "permanent"]
         )
@@ -5075,8 +4926,7 @@ class TestLayerwiseResidencyLifetime(unittest.TestCase):
             )
 
     def test_forward_is_accepted_as_the_old_name_of_stage(self):
-        parser = FlexibleArgumentParser()
-        ServerArgs.add_cli_args(parser)
+        parser = _make_cli_parser()
         parser.parse_args(
             ["--model-path", "/fake", "--dit-layerwise-residency-lifetime", "forward"]
         )
@@ -5144,8 +4994,7 @@ def test_resident_layer_help_describes_the_actual_scope():
     Pinned here because a help string is exactly the kind of claim that drifts
     back when someone edits nearby.
     """
-    parser = FlexibleArgumentParser()
-    ServerArgs.add_cli_args(parser)
+    parser = _make_cli_parser()
     help_by_option = {
         action.option_strings[0]: (action.help or "")
         for action in parser._actions

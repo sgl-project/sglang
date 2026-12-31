@@ -8,6 +8,7 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import ceil_div, get_device_sm, is_cuda, is_musa, is_sail
 
 _is_cuda = is_cuda()
+_is_sm90 = _is_cuda and get_device_sm() == 90
 _is_musa = is_musa()
 _is_sail = is_sail()
 
@@ -200,11 +201,15 @@ def deepep_run_moe_deep_preprocess(topk_ids: torch.Tensor, num_experts: int):
     return reorder_topk_ids, src2dst, seg_indptr
 
 
-def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
+def prepare_w4a8_routes(topk_ids: torch.Tensor, num_experts: int):
     src2dst = torch.empty(topk_ids.numel(), device=topk_ids.device, dtype=torch.int32)
-    if topk_ids.numel() == 0:
-        return src2dst
     sorted_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
+
+    bounds = torch.arange(num_experts + 1, device=topk_ids.device, dtype=topk_ids.dtype)
+    boundaries = torch.searchsorted(sorted_topk_ids, bounds, out_int32=True)
+    offsets = boundaries - boundaries[0]
+    if topk_ids.numel() == 0:
+        return src2dst, offsets
 
     BLOCK_SIZE = 512
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
@@ -212,7 +217,7 @@ def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
         sorted_topk_ids, reorder_ids, src2dst, topk_ids.numel(), BLOCK_SIZE
     )
 
-    return src2dst
+    return src2dst, offsets
 
 
 @triton.jit
@@ -562,9 +567,9 @@ def _silu_and_mul_post_quant_kernel_sail(
             inv_s = tl.reshape(1.0 / output_s, (N_GROUPS, 1))
             output_q_2d = tl.clamp(gate_up_2d * inv_s, fp8_min, fp8_max)
             if output_ptr.dtype.element_ty == tl.int8:
-                # float->int8 casts truncate; round to nearest first, as
-                # _per_token_quant_int8 does, to avoid a full biased step.
-                output_q_2d = libdevice.round(output_q_2d)
+                # float->int8 casts truncate; round to nearest even first to
+                # avoid a systematic half-step quantization bias.
+                output_q_2d = libdevice.rint(output_q_2d)
             output_q = tl.reshape(output_q_2d, (BLOCK_N,)).to(
                 output_ptr.dtype.element_ty
             )
@@ -658,10 +663,9 @@ def _silu_and_mul_post_quant_kernel_sail(
                     output_s = tl.exp2(tl.ceil(tl.log2(tl.abs(output_s))))
                 output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max)
                 if output_ptr.dtype.element_ty == tl.int8:
-                    # float->int8 casts truncate; round to nearest first, as
-                    # _per_token_quant_int8 does, to keep the error at half a
-                    # quantization step instead of a full biased step.
-                    output_q = libdevice.round(output_q)
+                    # float->int8 casts truncate; round to nearest even first to
+                    # keep the error unbiased within half a quantization step.
+                    output_q = libdevice.rint(output_q)
                 output_q = output_q.to(output_ptr.dtype.element_ty)
                 tl.store(
                     output_ptr_offs + token_index * stride_output_1,
@@ -1269,6 +1273,69 @@ def relu2_masked_fwd_(input: torch.Tensor, masked_m: torch.Tensor) -> torch.Tens
     return input
 
 
+@triton.jit
+def _relu2_row_masked_kernel(
+    inp_ptr,
+    out_ptr,
+    ids_ptr,
+    N: tl.constexpr,
+    stride_in_m,
+    stride_out_m,
+    HAS_MASK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if HAS_MASK:
+        if tl.load(ids_ptr + row) < 0:
+            return
+    in_base = inp_ptr + row * stride_in_m
+    out_base = out_ptr + row * stride_out_m
+    for start in tl.static_range(0, N, BLOCK_N):
+        cols = start + tl.arange(0, BLOCK_N)
+        mask = cols < N
+        v = tl.load(in_base + cols, mask=mask, other=0.0).to(tl.float32)
+        v = tl.maximum(v, 0.0)
+        tl.store(out_base + cols, (v * v).to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def relu2_row_masked(
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    row_ids: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Compute squared ReLU over 2-D ``[rows, N]`` routed activations with optional row masking.
+
+    Unlike :func:`relu2_masked_fwd_`, which operates in-place on 3-D
+    ``[num_experts, max_m, N]`` slabs bounded by ``masked_m``, this op targets
+    flat ``[M * topk, N]`` Humming GEMM1 outputs. When ``row_ids`` is given
+    (length ``rows``, e.g., flattened EP-local ``topk_ids``), rows with
+    ``row_ids[r] < 0`` (routes belonging to non-local experts) return early
+    without loading ``inp[r]`` or storing ``out[r]``.
+    """
+    assert inp.ndim == 2 and out.shape == inp.shape
+    rows, cols = out.shape
+    if rows == 0 or cols == 0:
+        return out
+    if row_ids is not None:
+        ids_flat = row_ids.contiguous().view(-1)
+        assert ids_flat.numel() == rows
+    else:
+        ids_flat = inp
+    block_n = 1024 if cols >= 1024 else triton.next_power_of_2(cols)
+    _relu2_row_masked_kernel[(rows,)](
+        inp,
+        out,
+        ids_flat,
+        N=cols,
+        stride_in_m=inp.stride(0),
+        stride_out_m=out.stride(0),
+        HAS_MASK=row_ids is not None,
+        BLOCK_N=block_n,
+        num_warps=8,
+    )
+    return out
+
+
 _FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 
 
@@ -1300,8 +1367,15 @@ def _fp8_quant_expert_rows_kernel(
     in_base = inp + eid * tl.cast(s_in0, tl.int64) + offs
     out_base = out + eid * tl.cast(s_out0, tl.int64) + offs
     s_in1, s_out1 = tl.cast(s_in1, tl.int64), tl.cast(s_out1, tl.int64)
+    num_groups = n // GS
+    g_offs = hb * NG + tl.arange(0, NG)
+    g_mask = g_offs < num_groups
     sc_col = hb * (NG // 4 if UE8M0 else NG)
     sc_base = sc_ptr + eid * tl.cast(s_sc0, tl.int64) + sc_col * s_sc2
+    if UE8M0:
+        num_sc_cols = (num_groups + 3) // 4
+        sc_offs = tl.arange(0, NG // 4)
+        sc_mask = (sc_col + sc_offs) < num_sc_cols
     for t in tl.range(tid, ntok, step, num_stages=NS):
         r = tl.load(in_base + t * s_in1, mask=mask, other=0.0).to(tl.float32)
         x = tl.maximum(r, 0.0)
@@ -1311,6 +1385,7 @@ def _fp8_quant_expert_rows_kernel(
             bits = (amax * tl.div_rn(1.0, fp8_max)).to(tl.int32, bitcast=True)
             exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
             mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+            exp = tl.where(g_mask, exp, 0)
         else:
             b = (tl.div_rn(fp8_max, amax).to(tl.int32, bitcast=True) >> 23) << 23
             mul = b.to(tl.float32, bitcast=True)
@@ -1321,9 +1396,11 @@ def _fp8_quant_expert_rows_kernel(
         sc_row = sc_base + t * s_sc1
         if UE8M0:
             w = tl.reshape(exp, (NG // 4, 4)) << (tl.arange(0, 4)[None, :] * 8)
-            tl.store(sc_row + tl.arange(0, NG // 4) * s_sc2, tl.sum(w, axis=1))
+            tl.store(sc_row + sc_offs * s_sc2, tl.sum(w, axis=1), mask=sc_mask)
         else:
-            tl.store(sc_row + tl.arange(0, NG) * s_sc2, tl.div_rn(1.0, mul))
+            tl.store(
+                sc_row + tl.arange(0, NG) * s_sc2, tl.div_rn(1.0, mul), mask=g_mask
+            )
 
 
 def relu2_masked_post_quant(x, *, masked_m, group_size, scale_tma_aligned, scale_ue8m0):
@@ -1339,17 +1416,131 @@ def relu2_masked_post_quant(x, *, masked_m, group_size, scale_tma_aligned, scale
     )
     if m == 0 or ne == 0:
         return out, out_sc
-    gpb = max(1, 512 // group_size)
-    while gpb > 1 and (n // group_size) % gpb:
-        gpb //= 2
-    if scale_ue8m0 and gpb % 4:
-        raise ValueError(f"packed UE8M0 scales need N % {4 * group_size} == 0")
+    if scale_ue8m0:
+        # Packed UE8M0 stores 4 group exponents per int32; keep gpb a multiple
+        # of 4 and zero-pad trailing out-of-range group exponents in the kernel.
+        gpb = max(4, 512 // group_size)
+    else:
+        gpb = max(1, 512 // group_size)
+        while gpb > 1 and (n // group_size) % gpb:
+            gpb //= 2
     bn = group_size * gpb
     bpe = min(triton.cdiv(m, 8), 1024) if ne == 1 else (64 if ne < 4 else 32)
     args = (x, *x.stride()[:2], out, *out.stride()[:2], out_sc, *out_sc.stride())
     kargs = (*args, masked_m, n, _FP8_E4M3_MAX, group_size, bn, 2, scale_ue8m0)
     grid = (triton.cdiv(n, bn), min(bpe, m), ne)
     _fp8_quant_expert_rows_kernel[grid](*kargs, num_warps=4)
+    return out, out_sc
+
+
+@triton.jit
+def _relu2_contig_post_quant_kernel(
+    inp,
+    s_in0,
+    out,
+    s_out0,
+    sc_ptr,
+    s_sc0,
+    s_sc1,
+    m_indices,
+    n,
+    fp8_max,
+    GS: tl.constexpr,
+    BN: tl.constexpr,
+    UE8M0: tl.constexpr,
+    HAS_M_INDICES: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    hb = tl.program_id(1)
+    if HAS_M_INDICES:
+        if tl.load(m_indices + row) < 0:
+            return
+    NG: tl.constexpr = BN // GS
+    offs = hb * BN + tl.arange(0, BN)
+    mask = offs < n
+    r = tl.load(inp + row * tl.cast(s_in0, tl.int64) + offs, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    x = tl.maximum(r, 0.0)
+    x_2d = tl.reshape((x * x).to(tl.bfloat16).to(tl.float32), (NG, GS))
+    amax = tl.maximum(tl.max(tl.abs(x_2d), axis=1), 1e-10)
+    num_groups = n // GS
+    g_offs = hb * NG + tl.arange(0, NG)
+    g_mask = g_offs < num_groups
+    if UE8M0:
+        bits = (amax * tl.div_rn(1.0, fp8_max)).to(tl.int32, bitcast=True)
+        exp = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        mul = ((254 - exp) << 23).to(tl.float32, bitcast=True)
+        exp = tl.where(g_mask, exp, 0)
+    else:
+        scale = tl.div_rn(amax, fp8_max)
+        mul = tl.div_rn(1.0, scale)
+    q = tl.reshape(tl.clamp(x_2d * tl.reshape(mul, (NG, 1)), -fp8_max, fp8_max), (BN,))
+    tl.store(
+        out + row * tl.cast(s_out0, tl.int64) + offs,
+        q.to(out.dtype.element_ty),
+        mask=mask,
+    )
+    sc_col = hb * (NG // 4 if UE8M0 else NG)
+    s_sc1_i64 = tl.cast(s_sc1, tl.int64)
+    sc_row = sc_ptr + row * tl.cast(s_sc0, tl.int64) + sc_col * s_sc1_i64
+    if UE8M0:
+        num_sc_cols = (num_groups + 3) // 4
+        sc_offs = tl.arange(0, NG // 4)
+        sc_mask = (sc_col + sc_offs) < num_sc_cols
+        w = tl.reshape(exp, (NG // 4, 4)) << (tl.arange(0, 4)[None, :] * 8)
+        tl.store(sc_row + sc_offs * s_sc1_i64, tl.sum(w, axis=1), mask=sc_mask)
+    else:
+        tl.store(sc_row + tl.arange(0, NG) * s_sc1_i64, scale, mask=g_mask)
+
+
+def relu2_contig_post_quant(
+    x: torch.Tensor,
+    *,
+    m_indices: Optional[torch.Tensor] = None,
+    group_size: int,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+):
+    from sglang.kernels.ops.quantization import fp8_kernel as _fk
+
+    assert x.ndim == 2 and x.is_contiguous() and x.shape[1] % group_size == 0
+    m, n = x.shape
+    out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    mk_kw = {"group_size": group_size, "column_major_scales": scale_tma_aligned}
+    mk_kw |= {"scale_tma_aligned": scale_tma_aligned, "scale_ue8m0": scale_ue8m0}
+    out_sc = _fk.create_per_token_group_quant_fp8_output_scale(
+        x_shape=x.shape, device=x.device, **mk_kw
+    )
+    if m == 0:
+        return out, out_sc
+    if scale_ue8m0:
+        gpb = max(4, 512 // group_size)
+    else:
+        gpb = max(1, 512 // group_size)
+        while gpb > 1 and (n // group_size) % gpb:
+            gpb //= 2
+    bn = group_size * gpb
+    has_m_indices = m_indices is not None
+    m_idx_arg = m_indices if has_m_indices else out_sc
+    grid = (m, triton.cdiv(n, bn))
+    _relu2_contig_post_quant_kernel[grid](
+        x,
+        x.stride(0),
+        out,
+        out.stride(0),
+        out_sc,
+        out_sc.stride(0),
+        out_sc.stride(1),
+        m_idx_arg,
+        n,
+        _FP8_E4M3_MAX,
+        group_size,
+        bn,
+        scale_ue8m0,
+        has_m_indices,
+        num_warps=4,
+    )
     return out, out_sc
 
 
@@ -1379,6 +1570,41 @@ def _weighted_route_sum_kernel(
         v = tl.load(inp + r * H + cols, mask=cmask, other=0.0).to(tl.float32)
         acc += v * tl.load(weights + r).to(tl.float32)
     tl.store(out + tok * H + cols, acc, mask=cmask)
+
+
+@triton.jit
+def _fused_masked_expert_rmsnorm_weighted_sum_kernel(
+    eo,
+    ids,
+    rw,
+    sc,
+    out,
+    stride_out_m,
+    eps,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    N_EXP: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    tok, cols = tl.program_id(0).to(tl.int64), tl.arange(0, BLOCK_H)
+    cmask, acc = cols < H, tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in tl.static_range(TOPK):
+        r = tok * TOPK + slot
+        exp = tl.load(ids + r)
+        if exp >= 0 and exp < N_EXP:
+            v = tl.load(eo + r * H + cols, mask=cmask, other=0.0).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(v * v, axis=0) / H + eps)
+            s = tl.load(sc + exp.to(tl.int64) * H + cols, mask=cmask, other=0.0).to(
+                tl.float32
+            )
+            # Match two-kernel rounding to eo.dtype before route weighting.
+            normed = (v * rstd * s).to(eo.dtype.element_ty).to(tl.float32)
+            acc += normed * tl.load(rw + r).to(tl.float32)
+    tl.store(
+        out + tok * stride_out_m + cols,
+        acc.to(out.dtype.element_ty),
+        mask=cmask,
+    )
 
 
 @triton.jit
@@ -1474,6 +1700,22 @@ def expert_rmsnorm_weighted_sum(eo, ids, rw, sc, eps: float) -> torch.Tensor:
         return out
     bh = triton.next_power_of_2(h)
     nw, ids, sc = 16 if bh >= 4096 else 8, ids.contiguous(), sc.contiguous()
+    if _is_sm90:
+        _fused_masked_expert_rmsnorm_weighted_sum_kernel[(nt,)](
+            eo,
+            ids,
+            rw.contiguous(),
+            sc,
+            out,
+            out.stride(0),
+            eps,
+            h,
+            topk,
+            sc.shape[0],
+            bh,
+            num_warps=nw,
+        )
+        return out
     a1 = (eo, ids, sc, eps, h, sc.shape[0], bh)
     _expert_rms_norm_inplace_kernel[(nt * topk,)](*a1, num_warps=nw)
     _weighted_route_sum_kernel[(nt,)](
@@ -1527,6 +1769,8 @@ def silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe(
     fp8_max,
     BLOCK_SIZE: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr = 0.0,
+    HAS_SWIGLU_LIMIT: tl.constexpr = False,
 ):
     num_tokens = tl.load(num_tokens_tensor_ptr)
     numel = num_tokens * intermediate_size
@@ -1545,6 +1789,9 @@ def silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe(
         offs = ids + token_ids * intermediate_size
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SWIGLU_LIMIT:
+            gate = tl.minimum(gate, SWIGLU_LIMIT)
+            up = tl.maximum(tl.minimum(up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
         gate_up = gate / (1 + tl.exp(-gate)) * up
         absmax = tl.maximum(absmax, tl.max(tl.abs(gate_up)))
 
@@ -1559,12 +1806,15 @@ def silu_mul_dynamic_tensorwise_quant_for_cutlass_moe(
     num_tokens_tensor: torch.Tensor,
     expected_num_tokens: int,
     intermediate_size: int,
+    swiglu_limit: Optional[float] = None,
 ):
     grid, block_dim = _get_launch_config_1d(
         input.device, expected_num_tokens * intermediate_size
     )
     scale.zero_()
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    has_limit = swiglu_limit is not None
+    limit_val = float(swiglu_limit) if has_limit else 0.0
 
     silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe[grid](
         input_ptr=input,
@@ -1574,9 +1824,17 @@ def silu_mul_dynamic_tensorwise_quant_for_cutlass_moe(
         fp8_max=fp8_max,
         BLOCK_SIZE=block_dim,
         NUM_STAGES=3,
+        SWIGLU_LIMIT=limit_val,
+        HAS_SWIGLU_LIMIT=has_limit,
     )
     silu_mul_static_tensorwise_quant_for_cutlass_moe(
-        input, output, scale, num_tokens_tensor, expected_num_tokens, intermediate_size
+        input,
+        output,
+        scale,
+        num_tokens_tensor,
+        expected_num_tokens,
+        intermediate_size,
+        swiglu_limit=swiglu_limit,
     )
 
 
@@ -1589,6 +1847,8 @@ def silu_mul_static_tensorwise_quant_triton_kernel_for_cutlass_moe(
     intermediate_size,
     BLOCK_SIZE: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr = 0.0,
+    HAS_SWIGLU_LIMIT: tl.constexpr = False,
 ):
     OutDtype = output_ptr.dtype.element_ty
 
@@ -1609,6 +1869,9 @@ def silu_mul_static_tensorwise_quant_triton_kernel_for_cutlass_moe(
         offs = ids + token_ids * intermediate_size
         gate = tl.load(gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_SWIGLU_LIMIT:
+            gate = tl.minimum(gate, SWIGLU_LIMIT)
+            up = tl.maximum(tl.minimum(up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
         output = gate / (1 + tl.exp(-gate)) * up * scale
         tl.store(output_ptr + ids, output.to(OutDtype), mask=mask)
 
@@ -1620,10 +1883,13 @@ def silu_mul_static_tensorwise_quant_for_cutlass_moe(
     num_tokens_tensor: torch.Tensor,
     expected_num_tokens: int,
     intermediate_size: int,
+    swiglu_limit: Optional[float] = None,
 ):
     grid, block_dim = _get_launch_config_1d(
         input.device, expected_num_tokens * intermediate_size
     )
+    has_limit = swiglu_limit is not None
+    limit_val = float(swiglu_limit) if has_limit else 0.0
 
     silu_mul_static_tensorwise_quant_triton_kernel_for_cutlass_moe[grid](
         input_ptr=input,
@@ -1633,6 +1899,8 @@ def silu_mul_static_tensorwise_quant_for_cutlass_moe(
         intermediate_size=intermediate_size,
         BLOCK_SIZE=block_dim,
         NUM_STAGES=3,
+        SWIGLU_LIMIT=limit_val,
+        HAS_SWIGLU_LIMIT=has_limit,
     )
 
 
@@ -1827,8 +2095,18 @@ def _fwd_kernel_ep_scatter_1(
     num_experts: tl.constexpr,
     BLOCK_E: tl.constexpr,
     BLOCK_EXPERT_NUM: tl.constexpr,
+    TAIL_SPLITS: tl.constexpr = 1,
 ):
-    cur_expert = tl.program_id(0)
+    pid = tl.program_id(0)
+    if TAIL_SPLITS == 1:
+        cur_expert = pid
+        first = 0
+        stride = BLOCK_E
+    else:
+        # Compact EP assigns all unused graph capacity to the last expert.
+        cur_expert = tl.minimum(pid, num_experts - 1)
+        first = (pid - cur_expert) * BLOCK_E
+        stride = tl.where(cur_expert == num_experts - 1, TAIL_SPLITS, 1) * BLOCK_E
 
     offset_cumsum = tl.arange(0, BLOCK_EXPERT_NUM)
     tokens_per_expert = tl.load(
@@ -1840,15 +2118,16 @@ def _fwd_kernel_ep_scatter_1(
     cur_expert_start = tl.sum(
         tl.where(offset_cumsum < cur_expert, tokens_per_expert, 0), axis=0
     )
-    # Each program owns one entry, consumed by the subsequent scatter kernel.
-    tl.store(expert_start_loc + cur_expert, cur_expert_start)
+    # Only the first CTA per expert publishes the cursor for stage two.
+    if TAIL_SPLITS == 1 or pid < num_experts:
+        tl.store(expert_start_loc + cur_expert, cur_expert_start)
     cur_expert_padded_token_num = tl.load(num_recv_tokens_per_expert + cur_expert)
     cur_expert_valid_token_num = tl.load(num_valid_tokens_per_expert + cur_expert)
 
     m_indices_start_ptr = m_indices + cur_expert_start
     off_expert = tl.arange(0, BLOCK_E)
 
-    for start_m in tl.range(0, cur_expert_padded_token_num, BLOCK_E, num_stages=4):
+    for start_m in tl.range(first, cur_expert_padded_token_num, stride, num_stages=4):
         offsets = start_m + off_expert
         tl.store(
             m_indices_start_ptr + offsets,
@@ -1926,8 +2205,6 @@ def _fwd_kernel_ep_scatter_2(
     HIDDEN_SIZE_PAD: tl.constexpr,
     SCALE_HIDDEN_SIZE: tl.constexpr,
     SCALE_HIDDEN_SIZE_PAD: tl.constexpr,
-    # Platform-specific semaphore for atomic_add performance tuning
-    ATOMIC_ADD_SEM: tl.constexpr,
     IS_FP8: tl.constexpr,
 ):
     start_token_id = tl.program_id(0)
@@ -1964,8 +2241,10 @@ def _fwd_kernel_ep_scatter_2(
             # Initialize non-local/padding lanes in this same kernel.
             tl.store(output_index_ptr, -1)
             if valid:
+                # The counter only hands out distinct slots and orders no other
+                # memory, so relaxed semantics are enough.
                 dest_token_index_int32 = tl.atomic_add(
-                    expert_start_loc + expert_id, 1, sem=ATOMIC_ADD_SEM
+                    expert_start_loc + expert_id, 1, sem="relaxed"
                 )
                 dest_token_index = dest_token_index_int32.to(tl.int64)
 
@@ -2116,6 +2395,7 @@ def ep_scatter(
     quant_block_size: int = 128,
     expert_alignment: int = 128,
     expert_start: int = 0,
+    tail_splits: int = 1,
 ):
     # tl.arange needs pow2, and the kernel's unmasked stores need BLOCK_E to
     # divide the expert_alignment-padded segments; lowbit satisfies both.
@@ -2124,8 +2404,7 @@ def ep_scatter(
     num_warps = 8
     num_experts = num_recv_tokens_per_expert.shape[0]
     hidden_size = recv_x.shape[1]
-    # grid = (triton.cdiv(hidden_size, BLOCK_D), num_experts)
-    grid = num_experts
+    grid = num_experts - 1 + tail_splits
 
     scale_hidden_size = hidden_size // BLOCK_D
     if scale_ue8m0:
@@ -2153,6 +2432,7 @@ def ep_scatter(
         num_warps=num_warps,
         BLOCK_E=BLOCK_E,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
+        TAIL_SPLITS=tail_splits,
     )
 
     grid = min(recv_topk.shape[0], 1024 * 8)
@@ -2186,8 +2466,6 @@ def ep_scatter(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        # XXX (MUSA): Atomic add with "relaxed" semaphore on musa backend for better performance
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
         IS_FP8=is_fp8,
     )
     return
@@ -2374,7 +2652,6 @@ def ep_scatter_from_psum(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
         IS_FP8=is_fp8,
     )
     return
@@ -2738,7 +3015,7 @@ def fill_gateup_input_triton_kernel(
     topk_ids_ptr,
     topk,
     hidden_size,
-    scale_size,
+    scale_size: tl.constexpr,
     m_max,
     scale_row_stride,
     scale_col_stride,
@@ -2754,6 +3031,11 @@ def fill_gateup_input_triton_kernel(
     src_ptr = input_ptr + src_idx * hidden_size
     if IS_FP8:
         scale_src_ptr = scale_ptr + src_idx * scale_row_stride
+        scale_cols = tl.arange(0, triton.next_power_of_2(scale_size))
+        scale_mask = scale_cols < scale_size
+        in_scale = tl.load(
+            scale_src_ptr + scale_cols * scale_col_stride, mask=scale_mask
+        )
 
     vec = tl.arange(0, BLOCK_SIZE)
     for idx in range(topk):
@@ -2774,22 +3056,12 @@ def fill_gateup_input_triton_kernel(
                     scale_dst_ptr = (
                         gateup_input_scale_ptr + expert * scale_size * m_max + m
                     )
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset * m_max, in_scale, mask=mask)
+                    tl.store(
+                        scale_dst_ptr + scale_cols * m_max, in_scale, mask=scale_mask
+                    )
                 else:
                     scale_dst_ptr = gateup_input_scale_ptr + dst_idx * scale_size
-                    for start_offset in tl.range(0, scale_size, BLOCK_SIZE):
-                        offset = start_offset + vec
-                        mask = offset < scale_size
-                        in_scale = tl.load(
-                            scale_src_ptr + offset * scale_col_stride, mask=mask
-                        )
-                        tl.store(scale_dst_ptr + offset, in_scale, mask=mask)
+                    tl.store(scale_dst_ptr + scale_cols, in_scale, mask=scale_mask)
 
 
 def moe_ep_deepgemm_preprocess(
@@ -2840,7 +3112,7 @@ def moe_ep_deepgemm_preprocess(
     if block_shape is None:
         block_shape = [128, 128]
     assert len(block_shape) == 2
-    block_n, block_k = block_shape[0], block_shape[1]
+    _, block_k = block_shape
     is_fp8 = output_dtype == torch.float8_e4m3fn
     # Quantize FP8 values with the UE8M0 scale directly. Rounding only the
     # scale afterward can change the represented activation by up to 2x.
@@ -2853,7 +3125,7 @@ def moe_ep_deepgemm_preprocess(
 
         num_groups = hidden_states.size(1) // block_k
         gateup_input_scale = torch.empty(
-            (gateup_input.size(0), num_groups // 4, m_max),
+            (gateup_input.size(0), ceil_div(num_groups, 4), m_max),
             device=hidden_states.device,
             dtype=torch.int32,
         )
@@ -2868,33 +3140,22 @@ def moe_ep_deepgemm_preprocess(
             group_size=block_k,
         )
         gateup_input_scale = gateup_input_scale.transpose(1, 2)
-    elif is_fp8:
-        hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
-        gateup_input_scale = torch.empty(
-            (gateup_input.size(0), gateup_input.size(1), scale.size(1)),
-            device=hidden_states.device,
-            dtype=scale.dtype,
-        )
-        fill_gateup_input_triton_kernel[(hidden_states.shape[0],)](
-            hidden_states,
-            scale,
-            gateup_input,
-            gateup_input_scale,
-            src2dst,
-            topk_ids,
-            top_k,
-            hidden_states.size(1),
-            scale.size(1),
-            m_max,
-            scale.stride(0),
-            scale.stride(1),
-            BLOCK_SIZE=1024,
-            IS_FP8=True,
-            SCALE_MN_MAJOR=False,
-        )
     else:
-        scale = None
-        gateup_input_scale = None
+        if is_fp8:
+            hidden_states, scale = per_token_group_quant_fp8(hidden_states, block_k)
+            scale_dim = scale.size(1)
+            gateup_input_scale = torch.empty(
+                (gateup_input.size(0), gateup_input.size(1), scale_dim),
+                device=hidden_states.device,
+                dtype=scale.dtype,
+            )
+            scale_strides = scale.stride()
+        else:
+            scale = None
+            gateup_input_scale = None
+            scale_dim = 0
+            scale_strides = (0, 0)
+
         fill_gateup_input_triton_kernel[(hidden_states.shape[0],)](
             hidden_states,
             scale,
@@ -2904,12 +3165,12 @@ def moe_ep_deepgemm_preprocess(
             topk_ids,
             top_k,
             hidden_states.size(1),
-            0,
+            scale_dim,
             m_max,
-            0,
-            0,
+            scale_strides[0],
+            scale_strides[1],
             BLOCK_SIZE=1024,
-            IS_FP8=False,
+            IS_FP8=is_fp8,
             SCALE_MN_MAJOR=False,
         )
 
@@ -2927,70 +3188,80 @@ def compute_identity_kernel(
     top_k,
     hidden_states_ptr,
     expert_scales_ptr,
-    num_tokens,
     output_ptr,
-    hidden_dim,
+    blocks_per_token,
+    hidden_stride_token,
     scales_stride,
+    output_stride_token,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-
-    batch_id = pid // (hidden_dim // BLOCK_SIZE)
-    dim_offset = pid % (hidden_dim // BLOCK_SIZE) * BLOCK_SIZE
-
-    if batch_id >= num_tokens or dim_offset >= hidden_dim:
-        return
-
-    h = tl.load(
-        hidden_states_ptr
-        + batch_id * hidden_dim
-        + dim_offset
-        + tl.arange(0, BLOCK_SIZE),
-        mask=(dim_offset + tl.arange(0, BLOCK_SIZE)) < hidden_dim,
-    )
+    token = (pid // blocks_per_token).to(tl.int64)
+    block = (pid % blocks_per_token).to(tl.int64)
+    cols = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    h = tl.load(hidden_states_ptr + token * hidden_stride_token + cols)
 
     result = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for i in range(top_k):
-        scale = tl.load(expert_scales_ptr + batch_id * scales_stride + i)
+        scale = tl.load(expert_scales_ptr + token * scales_stride + i)
         result += h * scale
 
-    tl.store(
-        output_ptr + batch_id * hidden_dim + dim_offset + tl.arange(0, BLOCK_SIZE),
-        result,
-        mask=(dim_offset + tl.arange(0, BLOCK_SIZE)) < hidden_dim,
-    )
+    tl.store(output_ptr + token * output_stride_token + cols, result)
 
 
 def zero_experts_compute_triton(
     expert_indices, expert_scales, num_experts, zero_expert_type, hidden_states
 ):
-    top_k = expert_indices.size(-1)
+    if zero_expert_type != "identity":
+        raise ValueError(f"Unsupported zero_expert_type: {zero_expert_type!r}")
+    if hidden_states.ndim != 2 or expert_indices.ndim != 2 or expert_scales.ndim != 2:
+        raise ValueError("hidden_states, expert_indices and expert_scales must be 2D")
+    if not (hidden_states.device == expert_indices.device == expert_scales.device):
+        raise ValueError(
+            "hidden_states, expert_indices and expert_scales must be on the same device"
+        )
+    if expert_indices.shape != expert_scales.shape:
+        raise ValueError("expert_indices and expert_scales must have the same shape")
 
-    if zero_expert_type == "identity":
-        zero_expert_mask = expert_indices < num_experts
-        zero_expert_scales = expert_scales.clone()
-        zero_expert_scales[zero_expert_mask] = 0.0
+    num_tokens, hidden_dim = hidden_states.shape
+    if expert_indices.size(0) != num_tokens:
+        raise ValueError(
+            "hidden_states and routing inputs must have the same token count"
+        )
 
-    normal_expert_mask = expert_indices >= num_experts
+    block_size = 256
+    if hidden_dim % block_size != 0:
+        raise ValueError(
+            f"hidden_dim must be a multiple of {block_size}, got {hidden_dim}"
+        )
+    if hidden_states.stride(-1) != 1:
+        raise ValueError("hidden_states must have stride 1 in the last dimension")
+
+    zero_expert_mask = expert_indices >= num_experts
+    zero_expert_scales = expert_scales.clone(memory_format=torch.contiguous_format)
+    zero_expert_scales[~zero_expert_mask] = 0.0
+
     # Keep a valid routed-expert id for MoE kernels that do not accept negative
     # ids. The zero scale below still removes the routed-expert contribution.
-    expert_indices[normal_expert_mask] = 0
-    expert_scales[normal_expert_mask] = 0.0
+    expert_indices[zero_expert_mask] = 0
+    expert_scales[zero_expert_mask] = 0.0
 
-    output = torch.zeros_like(hidden_states).to(hidden_states.device)
-    hidden_dim = hidden_states.size(-1)
-    num_tokens = hidden_states.size(0)
+    output = torch.empty_like(hidden_states, memory_format=torch.contiguous_format)
+    if output.numel() == 0:
+        return output
 
-    grid = lambda meta: (num_tokens * (hidden_dim // meta["BLOCK_SIZE"]),)
+    blocks_per_token = hidden_dim // block_size
+    grid = (num_tokens * blocks_per_token,)
     compute_identity_kernel[grid](
-        top_k,
+        expert_indices.size(-1),
         hidden_states,
         zero_expert_scales,
-        num_tokens,
         output,
-        hidden_dim,
+        blocks_per_token,
+        hidden_states.stride(0),
         zero_expert_scales.stride(0),
-        BLOCK_SIZE=256,
+        output.stride(0),
+        BLOCK_SIZE=block_size,
     )
 
     return output
@@ -2998,55 +3269,55 @@ def zero_experts_compute_triton(
 
 @triton.jit
 def compute_problem_sizes_w4a8_kernel(
-    masked_m_ptr,
-    problem_sizes1_ptr,
-    problem_sizes2_ptr,
+    counts_or_offsets,
+    sizes1,
+    sizes2,
+    offsets_out,
     n,
     k,
     num_experts,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = pid < num_experts
-    final_occurrences = tl.load(masked_m_ptr + pid, mask=mask, other=0)
+    expert = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    valid = expert < num_experts
+    first = tl.load(counts_or_offsets + expert, mask=valid, other=0)
+    if offsets_out is None:
+        count = first
+    else:
+        end = tl.load(counts_or_offsets + expert + 1, mask=valid, other=0)
+        count = end - first
+        tl.store(offsets_out + expert, first, mask=valid)
+        tl.store(offsets_out + expert + 1, end, mask=expert == num_experts - 1)
 
-    ps1_idx_0 = pid * 3
-    ps1_idx_1 = ps1_idx_0 + 1
-    ps1_idx_2 = ps1_idx_0 + 2
-
-    ps2_idx_0 = pid * 3
-    ps2_idx_1 = ps2_idx_0 + 1
-    ps2_idx_2 = ps2_idx_0 + 2
-
-    ps1_mask_0 = ps1_idx_0 < num_experts * 3
-    ps1_mask_1 = ps1_idx_1 < num_experts * 3
-    ps1_mask_2 = ps1_idx_2 < num_experts * 3
-    ps2_mask_0 = ps2_idx_0 < num_experts * 3
-    ps2_mask_1 = ps2_idx_1 < num_experts * 3
-    ps2_mask_2 = ps2_idx_2 < num_experts * 3
-
-    tl.store(problem_sizes1_ptr + ps1_idx_0, 2 * n, mask=ps1_mask_0)
-    tl.store(problem_sizes1_ptr + ps1_idx_1, final_occurrences, mask=ps1_mask_1)
-    tl.store(problem_sizes1_ptr + ps1_idx_2, k, mask=ps1_mask_2)
-
-    tl.store(problem_sizes2_ptr + ps2_idx_0, k, mask=ps2_mask_0)
-    tl.store(problem_sizes2_ptr + ps2_idx_1, final_occurrences, mask=ps2_mask_1)
-    tl.store(problem_sizes2_ptr + ps2_idx_2, n, mask=ps2_mask_2)
+    tl.store(sizes1 + expert * 3, 2 * n, mask=valid)
+    tl.store(sizes1 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes1 + expert * 3 + 2, k, mask=valid)
+    tl.store(sizes2 + expert * 3, k, mask=valid)
+    tl.store(sizes2 + expert * 3 + 1, count, mask=valid)
+    tl.store(sizes2 + expert * 3 + 2, n, mask=valid)
 
 
 def compute_problem_sizes_w4a8(
-    masked_m, problem_sizes1, problem_sizes2, n, k, num_experts
+    counts_or_offsets,
+    problem_sizes1,
+    problem_sizes2,
+    n,
+    k,
+    num_experts,
+    *,
+    offsets_out=None,
 ):
-    BLOCK_SIZE = 256
-    grid = lambda meta: (triton.cdiv(num_experts, meta["BLOCK_SIZE"]),)
-    compute_problem_sizes_w4a8_kernel[grid](
-        masked_m,
+    """Use per-expert counts, or copy segment offsets and take their differences."""
+    block_size = 256
+    compute_problem_sizes_w4a8_kernel[(triton.cdiv(num_experts, block_size),)](
+        counts_or_offsets,
         problem_sizes1,
         problem_sizes2,
+        offsets_out,
         n,
         k,
         num_experts,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
     )
     return problem_sizes1, problem_sizes2
 

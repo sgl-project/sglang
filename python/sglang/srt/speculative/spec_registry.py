@@ -79,6 +79,9 @@ class CustomSpecAlgo:
     def is_frozen_kv_mtp(self) -> bool:
         return False
 
+    def is_clover(self) -> bool:
+        return False
+
     def is_dflash(self) -> bool:
         return False
 
@@ -115,6 +118,13 @@ class CustomSpecAlgo:
         return False
 
     def supports_ragged_verify(self) -> bool:
+        return False
+
+    def supports_watermark_block_verify(self) -> bool:
+        """Whether block verification samples from VerifyStep.adjust's target
+        distribution and passes the emitted draft prefix and bonus through
+        VerifyStep.commit. A sampled proposal must retain its own probability.
+        """
         return False
 
     def supports_sampling_barrier(self) -> bool:
