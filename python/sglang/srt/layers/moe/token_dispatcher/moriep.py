@@ -1539,7 +1539,7 @@ class _MoriEPv2DispatcherImplNormal(_MoriEPDispatcherImplBase):
         dispatched in slices and gathered by MORI's pair combine. Every rank must agree,
         so it depends only on shared state. The pair must also hold bit-identical rows, so
         that both route them alike: true of the sum of two ranks, not of more."""
-        if not self._attention_rows:
+        if not self._attention_rows or not envs.SGLANG_MORI_PAIR_COMBINE.get():
             return False
         parallel = get_parallel()
         limit = getattr(self.mori_op, "pair_combine_rows", None)

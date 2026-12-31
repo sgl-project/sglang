@@ -1295,6 +1295,11 @@ class Envs:
     # half of the rows and MORI's pair combine returns all of them to both;
     # otherwise every rank dispatches the whole rows.
     SGLANG_A2A_DECODE_ON_ATTENTION_ROWS = EnvBool(True)
+    # Off forces the whole-rows dispatch on those batches, the same path MORI
+    # builds without a pair combine take. It is there to tell the pair combine
+    # apart from the rest of the change on a running server, without giving up
+    # the all-reduce above.
+    SGLANG_MORI_PAIR_COMBINE = EnvBool(True)
     # MAX_LEN DP gather + aiter MoE runner on HIP: route the gathered pad rows (zero-filled
     # before the gather) to an expert this rank masks off, so the MoE sort drops them
     # instead of piling them (bias-only router logits) onto the same few local experts.
