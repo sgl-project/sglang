@@ -914,6 +914,10 @@ def triton_scaled_mm(
             tile_shape = (64, 128, 128)
         else:
             tile_shape = (128, 128, 128)
+            if num_warps is None:
+                # A 128x128 fp32/int32 accumulator needs 128 regs/thread at
+                # triton's default 4 warps and spills (#60314); 8 warps halves it.
+                num_warps = 8
         block_size_m, block_size_n, block_size_k = tile_shape
     # else: use the block_size_{m,n,k} the caller passed (e.g. a tuned config).
 
@@ -923,8 +927,8 @@ def triton_scaled_mm(
     accumulator_dtype = tl.float32 if input.is_floating_point() else tl.int32
 
     # num_warps / num_stages are triton.jit launch kwargs, and triton rejects an
-    # explicit None -- pass them only when the caller set them, so the default
-    # path keeps triton's own defaults.
+    # explicit None -- pass them only when set by the caller or the heuristic,
+    # so the remaining paths keep triton's own defaults.
     launch_kwargs = {}
     if num_warps is not None:
         launch_kwargs["num_warps"] = num_warps

@@ -16,7 +16,7 @@ Request (text + media)
   ▼
 [Layer 1: Preprocess Cache]  Tokenizer process (CPU RAM, keyed by raw media sha256)
   │  hit  ─▶ skip decode + resize/patchify + scheduler BLAKE3 hashing
-  │  miss ─▶ decode + preprocess + hash; admit on reuse (default)
+  │  miss ─▶ decode + preprocess (identity derived from artifact key, no tensor re-hash); admit on reuse (default)
   ▼
 Feature Transport (/dev/shm for CPU transport, or GPU pool for cuda_ipc / cuda_vmm)
   │
@@ -122,7 +122,7 @@ Passing `--mm-attention-backend auto` on CUDA benchmarks the platform default ag
 
 ### Encoder Data Parallelism and ViT CUDA Graphs
 
-- **Encoder DP (`--mm-enable-dp-encoder`):** Because ViTs are much smaller than the LLM decoder, tensor-sharding the ViT adds per-layer all-reduce overhead with little compute gain. `--mm-enable-dp-encoder` replicates the ViT across TP ranks (`dp_size = tp_size`) to lower TTFT and increase throughput on multi-GPU deployments. See [DP for Multi-Modal Encoder](/docs/advanced_features/dp_for_multi_modal_encoder).
+- **Encoder DP (`--mm-enable-dp-encoder`):** Because ViTs are much smaller than the LLM decoder, tensor-sharding the ViT adds per-layer all-reduce overhead with little compute gain. `--mm-enable-dp-encoder` replicates the ViT across TP ranks (`dp_size = tp_size`) to lower TTFT and increase throughput on multi-GPU deployments. **DeepSeek-V4.1** enables `--mm-enable-dp-encoder` automatically when `attn_tp_size > 1` (since its vision tower is already replicated across TP ranks; pass `--no-mm-enable-dp-encoder` to opt out). See [DP for Multi-Modal Encoder](/docs/advanced_features/dp_for_multi_modal_encoder).
 - **ViT CUDA Graphs (`SGLANG_VIT_ENABLE_CUDA_GRAPH=1`):** Captures ViT blocks and mergers per sequence length to reduce kernel-launch overhead on small-batch / low-latency workloads (note extra VRAM for graph pools when input resolutions vary widely). See [Cuda Graph for Multi-Modal Encoder](/docs/advanced_features/cuda_graph_for_multi_modal_encoder).
 
 ### Deferred Preprocessing and Feature Reconstruction
@@ -133,7 +133,7 @@ SGLang also applies two automatic internal optimizations that defer host/GPU wor
   - **Kimi-K3 / K3.1** automatically defers GPU preprocessing on NVIDIA CUDA with `--mm-feature-transport cpu` whenever `raw_bytes <= processed_bytes`, which guarantees staging raw `uint8` pixels does not increase `/dev/shm` or H2D payload size compared to float32 patches. Note that Kimi-K3's custom image path does not follow `--mm-preprocessing-device cpu` (see [Choosing preprocessing settings](/docs/basic_usage/openai_api_vision#choosing-preprocessing-settings)).
   - **DeepSeek-V4.1** defers GPU resize, padding, normalization, and patchification to `get_image_feature` when `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` is set (and `--image-processor-backend` is not `pil`). Unlike Kimi-K3, `prepare_image_gpu` stages the full-resolution source RGB `uint8` pixels without a byte-size guard, so high-resolution images that require heavy downscaling can use **more** `/dev/shm` and H2D bandwidth than the default Rust/PIL path (which transports resized BF16 patches, or packed `uint8` patches unpacked on GPU on ViT miss when the preprocess cache is enabled); size `/dev/shm` for the source resolution when using `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1`.
   - Deferral pairs with `--mm-enable-dp-encoder` to distribute preprocessing off GPU 0 across vision-DP ranks, skips preprocessing entirely whenever Layer 2 (RadixTree KV) or Layer 3 (ViT embedding cache) hits, and reduces `/dev/shm` and H2D bandwidth where the staged payload is smaller (guaranteed by Kimi-K3's size check).
-- **Deferred CUDA IPC / VMM feature reconstruction:** Under `--mm-feature-transport cuda_ipc` or `cuda_vmm`, supported models keep a lightweight transport proxy on scheduler receipt instead of eagerly copying feature tensors onto every rank — enabled automatically for **Qwen3-VL / Qwen3.5 / Qwen3.6** and **Kimi-K2.5** with `--mm-enable-dp-encoder`, for **Qwen3-VL** at `tp_size = 1`, and for **Kimi-K3 / K3.1** whenever GPU feature transport is active. Just before ViT runs, only the rank assigned to encode each item materializes its tensor via `reconstruct()`; non-encoding ranks and items satisfied by KV or embedding caches release their transport pool leases without allocating or copying extra VRAM.
+- **Deferred CUDA IPC / VMM feature reconstruction:** Under `--mm-feature-transport cuda_ipc` or `cuda_vmm`, supported models keep a lightweight transport proxy on scheduler receipt instead of eagerly copying feature tensors onto every rank — enabled automatically for **DeepSeek-V4.1**, **Qwen3-VL / Qwen3.5 / Qwen3.6**, and **Kimi-K2.5** with `--mm-enable-dp-encoder`, for **Qwen3-VL** at `tp_size = 1`, and for **Kimi-K3 / K3.1** whenever GPU feature transport is active. Just before ViT runs, only the rank assigned to encode each item materializes its tensor via `reconstruct()`; non-encoding ranks and items satisfied by KV or embedding caches release their transport pool leases without allocating or copying extra VRAM.
 
 ## Workload Recipes
 
