@@ -154,11 +154,11 @@ from sglang.srt.managers.io_struct import (
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
+    decode_customized_info,
     decode_object_fields,
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
-    unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -193,6 +193,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.multimodal_processor_mixin import gpu_mm_request_slot
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -1929,12 +1930,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                     "Encoder embedding not available, "
                                     "falling back to local mm processing"
                                 )
-                            mm_inputs = await self.mm_processor.process_mm_data_async(
-                                image_data=obj.image_data,
-                                audio_data=obj.audio_data,
-                                input_text=mm_processor_input,
-                                request_obj=obj,
-                            )
+                            async with gpu_mm_request_slot(self.mm_processor):
+                                mm_inputs = (
+                                    await self.mm_processor.process_mm_data_async(
+                                        image_data=obj.image_data,
+                                        audio_data=obj.audio_data,
+                                        input_text=mm_processor_input,
+                                        request_obj=obj,
+                                    )
+                                )
                             published_mm_inputs = mm_inputs
                     elif (
                         get_disagg().language_only
@@ -1947,12 +1951,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         _reject_local_mm_without_encoder(
                             mm_needs_remote_encoder=self.mm_needs_remote_encoder
                         )
-                        mm_inputs = await self.mm_processor.process_mm_data_async(
-                            image_data=obj.image_data,
-                            audio_data=obj.audio_data,
-                            input_text=mm_processor_input,
-                            request_obj=obj,
-                        )
+                        async with gpu_mm_request_slot(self.mm_processor):
+                            mm_inputs = await self.mm_processor.process_mm_data_async(
+                                image_data=obj.image_data,
+                                audio_data=obj.audio_data,
+                                input_text=mm_processor_input,
+                                request_obj=obj,
+                            )
                         published_mm_inputs = mm_inputs
 
                     if mm_inputs and mm_inputs.input_ids is not None:
@@ -2304,19 +2309,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             input_ids[:] = truncated
 
         input_token_num = len(input_ids) if input_ids is not None else 0
-        input_token_num += self.num_reserved_tokens
         max_new_tokens = obj.sampling_params.get("max_new_tokens")
-        context_max_new_tokens = self.max_req_len - input_token_num
+        context_max_new_tokens = (
+            self.max_req_len - input_token_num - self.num_reserved_tokens
+        )
         if (
             self.validate_total_tokens
             and max_new_tokens is not None
             and max_new_tokens > context_max_new_tokens
         ):
+            reservation = (
+                f" With {self.num_reserved_tokens} tokens reserved for speculative "
+                f"decoding, at most {max(0, context_max_new_tokens)} completion tokens fit."
+                if self.num_reserved_tokens
+                else ""
+            )
             if self.allow_auto_truncate:
                 logger.warning(
                     f"Requested token count ({input_token_num} input + {max_new_tokens} new) "
                     f"exceeds the model's context length ({self.max_req_len} tokens "
-                    "on this server). Truncating max_new_tokens."
+                    f"on this server).{reservation} Truncating max_new_tokens."
                 )
                 obj.sampling_params["max_new_tokens"] = max(0, context_max_new_tokens)
             else:
@@ -2326,8 +2338,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"{get_context_length_sentence(self.max_req_len)} "
                     f"You requested a total of {total_tokens} "
                     f"tokens: {input_token_num} tokens from the input messages and "
-                    f"{max_new_tokens} tokens for the completion. Please reduce the number "
-                    f"of tokens in the input messages or the completion to fit within the limit."
+                    f"{max_new_tokens} tokens for the completion.{reservation} "
+                    "Please reduce the number of tokens in the input messages or "
+                    "the completion to fit within the limit."
                 )
                 raise ValueError(error_msg)
 
@@ -3424,7 +3437,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 hook.on_request_dispatched(
                     rid_to_state=self.rid_to_state, tokenized_obj=tokenized_obj
                 )
-            tokenized_obj.wrap_pickle_fields()
+            tokenized_obj.encode_ipc_fields()
             if state is not None:
                 # Counted as sent from here (``_dispatch_to_scheduler``).
                 self._release_unsent(state)
@@ -3726,7 +3739,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
             time_stats = [tokenized_obj.time_stats for tokenized_obj in tokenized_objs]
             for tokenized_obj in tokenized_objs:
-                tokenized_obj.wrap_pickle_fields()
+                tokenized_obj.encode_ipc_fields()
 
             if isinstance(tokenized_objs[0], TokenizedGenerateReqInput):
                 batch_req = self.batch_tokenized_generate_req_type(batch=tokenized_objs)
@@ -4779,7 +4792,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ],
     ):
         if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
-            customized_info = unwrap_from_pickle(recv_obj.customized_info)
+            customized_info = decode_customized_info(recv_obj.customized_info)
         else:
             customized_info = None
         pending_notify: dict[str, ReqState] = {}

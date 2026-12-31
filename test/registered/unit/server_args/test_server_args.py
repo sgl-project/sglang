@@ -1297,6 +1297,52 @@ class TestPrepareServerArgs(CustomTestCase):
                 False,
             )
 
+    def test_flashinfer_cutlass_accepts_fp8_only_with_hybrid_nvfp4_moe(self):
+        def resolve(quantization, nvfp4_moe_meta, device="cuda"):
+            args = ServerArgs(
+                model_path="dummy",
+                device=device,
+                quantization=quantization,
+                moe_runner_backend="flashinfer_cutlass",
+            )
+            args._model_config = SimpleNamespace(nvfp4_moe_meta=nvfp4_moe_meta)
+            handle_missing_default_values(args)
+            handle_moe_kernel_config(args)
+
+        meta = {"group_size": 16}
+        for arch in ("sm90", "sm110", "sm120"):
+            with (
+                self.subTest(arch=arch),
+                override_platform(
+                    is_cuda=True,
+                    is_sm90=arch == "sm90",
+                    is_sm100=False,
+                    is_sm110=arch == "sm110",
+                    is_sm120=arch == "sm120",
+                ),
+            ):
+                resolve("fp8", meta)
+                with self.assertRaisesRegex(
+                    AssertionError, "Invalid quantization 'fp8'"
+                ):
+                    resolve("fp8", None)
+                with self.assertRaisesRegex(
+                    AssertionError, "Invalid quantization 'awq'"
+                ):
+                    resolve("awq", meta)
+
+        for arch in ("sm100", "hip", "cpu"):
+            with (
+                self.subTest(arch=arch),
+                override_platform(
+                    is_cuda=arch != "hip",
+                    is_sm100=arch == "sm100",
+                    is_hip=arch == "hip",
+                ),
+                self.assertRaisesRegex(AssertionError, "Invalid quantization 'fp8'"),
+            ):
+                resolve("fp8", meta, device="cpu" if arch == "cpu" else "cuda")
+
     def test_draft_moe_runner_backend_explicitness(self):
         # The draft's NVFP4 MoE layers take their own answer from the draft's
         # resolved MoE choices: a draft backend the user passed is
@@ -2583,6 +2629,69 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestTrtllmMhaDcpStartupCheck(CustomTestCase):
+    """TRTLLM MHA serves DCP for plain decode only; the rest fails at startup."""
+
+    @staticmethod
+    def _args(prefill="triton", arch="Qwen3_5MoeForCausalLM", kv_heads=8, **overrides):
+        args = ServerArgs(
+            model_path="dummy", **{"tp_size": 4, "dcp_size": 4, **overrides}
+        )
+        args.prefill_attention_backend = prefill
+        args.decode_attention_backend = "trtllm_mha"
+        model_config = MagicMock()
+        model_config.hf_config.architectures = [arch]
+        model_config.get_num_kv_heads = lambda tp, dcp=1: max(
+            1, kv_heads // (tp // dcp)
+        )
+        args._model_config = model_config
+        return args
+
+    def _check(self, **kwargs):
+        handle_attention_backend_compatibility(self._args(**kwargs))
+
+    @override_platform(is_sm100=True)
+    def test_plain_decode_with_a_separate_prefill_backend_starts(self):
+        self._check()
+
+    @override_platform(is_sm100=True)
+    def test_rejects_what_the_decode_kernel_cannot_serve(self):
+        cases = {
+            "trtllm_mha prefill": dict(prefill="trtllm_mha"),
+            "speculative decoding": dict(speculative_algorithm="EAGLE"),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "dcp-size"):
+                self._check(**kwargs)
+
+    def test_rejects_kv_heads_that_differ_across_the_dcp_group(self):
+        # Attention DP2 splits the KV heads of TP16 over 8 ranks, not 16.
+        for overrides in ({}, dict(tp_size=16, attn_dp_size=2, dcp_size=2)):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(ValueError, "KV heads"),
+            ):
+                handle_context_parallelism(
+                    self._args(arch="LlamaForCausalLM", **overrides)
+                )
+
+    def test_kv_heads_shared_by_the_dcp_group_under_attention_dp_start(self):
+        handle_context_parallelism(
+            self._args(
+                arch="LlamaForCausalLM",
+                kv_heads=4,
+                tp_size=16,
+                attn_dp_size=2,
+                dcp_size=2,
+            )
+        )
+
+    @override_platform(is_sm100=False, is_sm90=True)
+    def test_rejects_xqa_platforms(self):
+        with self.assertRaisesRegex(ValueError, "SM100"):
+            self._check()
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
@@ -3380,6 +3489,31 @@ class TestSSLArgs(unittest.TestCase):
 
 
 class TestHiCacheArgs(CustomTestCase):
+    def test_mamba_size_requires_a_separate_host_state_pool(self):
+        for size, enabled, unified, message in (
+            (0, True, False, "positive"),
+            (-1, True, False, "positive"),
+            (30, False, False, "--enable-hierarchical-cache"),
+            (30, True, True, "--enable-unified-memory"),
+        ):
+            with (
+                self.subTest(message=message, size=size),
+                self.assertRaisesRegex(ValueError, f"--hicache-mamba-size.*{message}"),
+            ):
+                self._make_args(
+                    hicache_mamba_size=size,
+                    enable_hierarchical_cache=enabled,
+                    enable_unified_memory=unified,
+                )
+
+        args = self._make_args(enable_hierarchical_cache=True, hicache_mamba_size=30)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=None, get_text_config=lambda: None),
+            linear_attn_registry_result=None,
+        )
+        with self.assertRaisesRegex(ValueError, "--hicache-mamba-size.*Mamba state"):
+            handle_hicache(args)
+
     def test_host_receive_speculative_uses_shared_retraction_pool(self):
         """Speculation must still resolve host receive to the shared host pool."""
         for algorithm, threshold in (
@@ -4500,6 +4634,7 @@ class TestXpuCudaGraphDefaults(CustomTestCase):
             patch("sglang.srt.utils.is_cuda", return_value=False),
             override_platform(
                 is_xpu=True,
+                xpu_arch=None,
                 is_cuda=False,
                 is_hip=False,
                 has_flashinfer=False,
