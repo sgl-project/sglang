@@ -134,8 +134,17 @@ class DotsToolDetector(BaseFormatDetector):
                 if isinstance(alternative, dict) and alternative.get("type") == "null":
                     continue
                 resolved = self._resolve_param_type(alternative, defs, depth + 1)
-                if resolved is not None:
-                    return resolved
+                # A $ref to a null type resolves to "null" rather than
+                # matching the literal check above; skip it like one.
+                # Alternatives with no type information (e.g. a
+                # description-only allOf entry) resolve to None.
+                if resolved is None or resolved == "null":
+                    continue
+                if isinstance(resolved, list) and all(
+                    item == "null" for item in resolved
+                ):
+                    continue
+                return resolved
         return None
 
     @staticmethod

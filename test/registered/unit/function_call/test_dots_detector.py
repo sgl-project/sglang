@@ -8,13 +8,16 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-def _tool(name: str, properties: dict) -> Tool:
+def _tool(name: str, properties: dict, defs: dict | None = None) -> Tool:
+    parameters = {"type": "object", "properties": properties}
+    if defs is not None:
+        parameters["$defs"] = defs
     return Tool(
         type="function",
         function=Function(
             name=name,
             description="test tool",
-            parameters={"type": "object", "properties": properties},
+            parameters=parameters,
         ),
     )
 
@@ -126,6 +129,31 @@ class TestDotsToolDetector(unittest.TestCase):
                 json.loads(result.calls[0].parameters),
                 {"old_str": old_str, "count": 42},
             )
+
+    def test_string_union_null_ref_first_keeps_whitespace(self):
+        # A $ref to a null type listed before the string member (and a
+        # description-only allOf entry) must not mask the string type.
+        old_str = "    if x:\n        return 1\n"
+        text = (
+            "<dots_function_call>\n"
+            '<invoke name="edit">\n'
+            f'<parameter name="old_str">\n{old_str}\n</parameter>'
+            "</invoke>\n</dots_function_call>"
+        )
+        schemas = [
+            (
+                {"anyOf": [{"$ref": "#/$defs/Null"}, {"type": "string"}]},
+                {"Null": {"type": "null"}},
+            ),
+            ({"allOf": [{"description": "old text"}, {"type": "string"}]}, None),
+        ]
+        for schema, defs in schemas:
+            with self.subTest(schema=schema):
+                tools = [_tool("edit", {"old_str": schema}, defs)]
+                result = DotsToolDetector().detect_and_parse(text, tools)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"old_str": old_str}
+                )
 
 
 if __name__ == "__main__":

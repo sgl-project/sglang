@@ -203,6 +203,38 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
                 "    Paris\n",
                 "    Paris\n",
             ),
+            # A $ref to a null type listed before the string member, and
+            # a description-only allOf entry, must not mask the string
+            # type (whitespace stripped) either.
+            (
+                {"anyOf": [{"$ref": "#/$defs/Null"}, {"type": "string"}]},
+                {"Null": {"type": "null"}},
+                "    Paris\n",
+                "    Paris\n",
+            ),
+            (
+                {"anyOf": [{"$ref": "#/$defs/Null"}, {"type": "string"}]},
+                {"Null": {"type": "null"}},
+                "null",
+                None,
+            ),
+            (
+                {"allOf": [{"description": "city name"}, {"type": "string"}]},
+                None,
+                "    Paris\n",
+                "    Paris\n",
+            ),
+            (
+                {
+                    "allOf": [
+                        {"description": "city name"},
+                        {"$ref": "#/$defs/MaybeStr"},
+                    ]
+                },
+                {"MaybeStr": maybe_str},
+                "null",
+                None,
+            ),
         ]
         for schema, defs, raw, expected in cases:
             with self.subTest(schema=schema, raw=raw):

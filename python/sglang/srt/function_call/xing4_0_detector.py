@@ -57,29 +57,40 @@ def _iter_tool_names(tools: Sequence[Tool]) -> List[str]:
     return sorted(names, key=len, reverse=True)
 
 
-def _schema_is_string(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> bool:
+def _schema_string_state(
+    schema: Any, defs: Mapping[str, Any], depth: int = 0
+) -> bool | None:
     # Optional[str] arrives as anyOf [{type: string}, {type: null}] (the
     # shape Pydantic generates), so resolve through schema compositions
-    # and local refs, skipping the null alternative.
+    # and local refs, skipping the null alternative. Returns None when
+    # the schema carries no type information (e.g. a description-only
+    # allOf entry), so the caller can look at the next alternative
+    # instead of treating it as a non-string type.
     if not isinstance(schema, Mapping) or depth > 10:
-        return False
+        return None
     arg_type = schema.get("type")
     if isinstance(arg_type, str):
         return arg_type == "string"
-    if isinstance(arg_type, Sequence):
-        return "string" in arg_type
+    if isinstance(arg_type, (list, tuple)):
+        return "string" in arg_type if arg_type else None
     ref = schema.get("$ref")
     if isinstance(ref, str) and ref.startswith("#/$defs/"):
-        return _schema_is_string(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
+        return _schema_string_state(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
     for keyword in ("anyOf", "oneOf", "allOf"):
         alternatives = schema.get(keyword)
         if not isinstance(alternatives, (list, tuple)):
             continue
         for alternative in alternatives:
-            if isinstance(alternative, Mapping) and alternative.get("type") == "null":
+            if _schema_is_null(alternative, defs, depth + 1):
                 continue
-            return _schema_is_string(alternative, defs, depth + 1)
-    return False
+            state = _schema_string_state(alternative, defs, depth + 1)
+            if state is not None:
+                return state
+    return None
+
+
+def _schema_is_string(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> bool:
+    return _schema_string_state(schema, defs, depth) is True
 
 
 def _resolve_union_schema(
@@ -112,8 +123,11 @@ def _resolve_union_schema(
 def _schema_is_null(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> bool:
     if not isinstance(schema, Mapping) or depth > 10:
         return False
-    if schema.get("type") == "null":
+    arg_type = schema.get("type")
+    if arg_type == "null":
         return True
+    if isinstance(arg_type, (list, tuple)) and arg_type:
+        return all(item == "null" for item in arg_type)
     ref = schema.get("$ref")
     if isinstance(ref, str) and ref.startswith("#/$defs/"):
         return _schema_is_null(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
