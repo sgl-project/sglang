@@ -48,9 +48,13 @@ class _AttnTpPushComm:
     one per-CTA system-scope release/acquire signal and no exit barrier across
     arbitrary layer parities and back-to-back CUDA graph replays. Aligned
     inputs take the 16-byte vectorized path and unaligned or non-multiple-of-8
-    inputs take the scalar bf16 path inside the same kernel/protocol so ranks
-    never diverge. If JIT compilation is unavailable, both ranks fall back to
-    the two-barrier PyTorch implementation.
+    inputs take the scalar bf16 path, so differences in pointer alignment do
+    not change the synchronization protocol. If JIT compilation is unavailable,
+    both ranks fall back to the two-barrier PyTorch implementation.
+
+    Calls on the same communicator must be serialized on each rank, with
+    explicit synchronization when switching streams. Both ranks must issue
+    matching collectives in the same order and agree on push-path eligibility.
     """
 
     def __init__(self, *, group, max_rows: int, hidden: int, device):
