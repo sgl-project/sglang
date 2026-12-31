@@ -457,7 +457,7 @@ class TestPLAKDADispatch(CustomTestCase):
                             patch.object(sail_kda, "decode_mtp") as pla,
                         ):
                             actual = override(**kwargs)
-                        if not enabled or is_ragged or ring is not None:
+                        if not enabled or ring is not None:
                             self.assertIs(actual, native.return_value)
                             native.assert_called_once_with(**kwargs)
                             pla.assert_not_called()

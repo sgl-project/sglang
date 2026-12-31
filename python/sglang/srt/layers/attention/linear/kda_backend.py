@@ -2314,6 +2314,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             return False
         if retrieve_parent_token is not None:
             return False
+        # Eager ragged verify without CUDA graphs can vary packed T every step,
+        # which would hit cute.compile on each new total since T is in the static
+        # CuTe cache key. Keep uncaptured eager ragged verify on Triton.
+        if ragged_layout is not None and not get_is_capture_mode():
+            return False
         # draft_token_num = 1 bonus + dspark block size; the CuTe kernel is
         # specialized per block size and capped at 8 by shared-memory growth.
         if not 2 <= draft_token_num <= 8:

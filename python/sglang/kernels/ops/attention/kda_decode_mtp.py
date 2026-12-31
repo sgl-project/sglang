@@ -201,6 +201,7 @@ def kda_decode_mtp_kernel(
     warp_idx = cute.arch.warp_idx()
     warp_idx = cute.arch.make_warp_uniform(warp_idx)
     i_hv, i_n, _ = cute.arch.block_idx()
+    _, n_grid, _ = cute.arch.grid_dim()
     head_off = i_hv * HEAD_DIM
     T_LOOP = 1 + NUM_SPEC
     # Conv-precompute warp budget: q/k/g each get P1_JOB_WARPS warps and split
@@ -302,6 +303,12 @@ def kda_decode_mtp_kernel(
         for i_t in cutlass.range_constexpr(T_LOOP):
             if tidx < HEAD_DIM and i_t < pad_n:
                 o[0, pad_bos + i_t, i_hv, tidx] = cutlass.BFloat16(0.0)
+        # Cooperatively zero any uncovered tail in [cu_seqlens[N], T).
+        t_tail = cu_seqlens[n_grid] + i_n
+        while t_tail < o.shape[1]:
+            if tidx < HEAD_DIM:
+                o[0, t_tail, i_hv, tidx] = cutlass.BFloat16(0.0)
+            t_tail = t_tail + n_grid
         cute.arch.griddepcontrol_launch_dependents()
         # nvvm.exit, not `return`: the DSL rejects an early return out of a
         # staged if (UNSUP_EARLY_EXIT).
@@ -359,6 +366,14 @@ def kda_decode_mtp_kernel(
         )
 
     cute.arch.griddepcontrol_wait()
+
+    # Cooperatively zero any uncovered tail in [cu_seqlens[N], T).
+    # Full dense batches have cu_seqlens[N] == T and skip in 0 iterations.
+    t_tail = cu_seqlens[n_grid] + i_n
+    while t_tail < o.shape[1]:
+        if tidx < HEAD_DIM:
+            o[0, t_tail, i_hv, tidx] = cutlass.BFloat16(0.0)
+        t_tail = t_tail + n_grid
 
     bos = cu_seqlens[i_n]
     eos = cu_seqlens[i_n + 1]
@@ -1324,10 +1339,9 @@ def fused_kda_decode_mtp_dspark(
                 replayssm_ring_indices=replayssm_ring_indices,
             )
     block_threads = _block_threads(H=H, N=N, num_spec=num_spec, cache_ring=cache_ring)
-    # Zero-initialize `out` unconditionally: dense CUDA-graph replays with
-    # padded requests repeat the final query offset (pad_n == 0), and compact
-    # ragged replays can leave uncovered tail rows in [cu_seqlens[N], T).
-    out = torch.zeros_like(x_v)
+    # Uncovered tail rows [cu_seqlens[N], T) and pad rows (slot < 0) are zeroed
+    # inside the kernel so full dense batches pay zero memset overhead.
+    out = torch.empty_like(x_v)
     args = (
         recurrent_state,
         x_q,

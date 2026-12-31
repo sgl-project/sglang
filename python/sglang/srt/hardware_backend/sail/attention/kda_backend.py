@@ -315,11 +315,7 @@ class SailKDAAttnBackend(KDAAttnBackend):
         replayssm_beta: Optional[torch.Tensor] = None,
         replayssm_ring_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if (
-            not sail_kda.pla_enabled()
-            or is_ragged
-            or replayssm_ring_indices is not None
-        ):
+        if not sail_kda.pla_enabled() or replayssm_ring_indices is not None:
             return KDAAttnBackend._run_dspark_cutedsl_mtp(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
