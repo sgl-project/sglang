@@ -21,14 +21,15 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
     VerifyWorkspace,
+    finish_paged_indexer_topk,
     flat_selection_slots,
 )
-
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel, get_platform
 
 from .scoring import (
+    CandidateRows,
     DeepGEMMPrefillData,
     PagedDecodeScores,
     decode_scores,
@@ -62,14 +63,14 @@ _MAX_COMPACT_PREFILL_KEYS = 1 << 16
 
 
 class BlockIds(CandidateMetadata, msgspec.Struct):
-    # [rows, n] int32 block ids of each query row, unordered, -1 padded; n is the
-    # largest kept count of the batch, at most topk_blocks. Hopper FP8 prefill
-    # sorts valid IDs once at publish time, ahead of the padding.
+    # [rows, n] int32 block ids of each query row, unordered, -1 padded; n is at
+    # most topk_blocks. Hopper FP8 prefill sorts valid IDs once at publish time,
+    # ahead of the padding.
     blocks: torch.Tensor
     # prefill: query rows of each request in row order, for the late-layer tail
     rows_per_request: Optional[List[int]] = None
-    # Hopper decode materializes this once at the source and reuses it in consumers.
-    decode_mask: Optional[torch.Tensor] = None
+    # Paged decode: a mask over all positions, or only the candidates' slots.
+    decode_candidates: Optional[torch.Tensor | CandidateRows] = None
     verify_workspace: Optional[VerifyWorkspace] = None
     row_shard: Optional[RowShard] = None
 
@@ -137,6 +138,11 @@ class DenseBlocksBackend:
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
         self.selector = selector
+        platform = get_platform()
+        self.can_pack_decode_candidates = platform.is_sm90
+        if candidate_topk_blocks > 0 and (platform.is_sm90 or platform.is_sm120):
+            # Paged decode selects, masks and maps blocks of this size only.
+            assert candidate_block_size == CANDIDATE_BLOCK_SIZE
 
     def publish_prefill(self, inputs: PrefillInputs):
         if self.use_deep_gemm_publish:
@@ -180,14 +186,28 @@ class DenseBlocksBackend:
         if d is None:
             return None
         if isinstance(d, PagedDecodeScores):
-            assert self.block_size == 8
-            blocks = self.selector.amax_blocks(
-                d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
+            topk_blocks = min(self.topk_blocks, -(-d.lmax // self.block_size))
+            nblocks, valid_lens = candidate_row_lens(
+                seq_lens=d.lens, topk_blocks=topk_blocks, block_size=self.block_size
             )
-            # Paged consumers read the blocks only through decode_mask, so order is free.
+            blocks = self.selector.amax_blocks(
+                logits=d.scores,
+                seq_lens=d.lens,
+                nblocks=nblocks,
+                topk_blocks=topk_blocks,
+            )
+            if self.can_pack_decode_candidates and not inputs.is_verify:
+                candidates = _candidate_rows(
+                    blocks=blocks, nblocks=nblocks, valid_lens=valid_lens, d=d
+                )
+            else:
+                candidates = candidate_block_mask(
+                    blocks=blocks, width=d.lmax, block_size=self.block_size
+                )
+            # Paged consumers read only decode_candidates, so the blocks' order is free.
             published = BlockIds(
                 blocks=blocks,
-                decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
+                decode_candidates=candidates,
                 verify_workspace=VerifyWorkspace() if inputs.is_verify else None,
                 row_shard=d.row_shard,
             )
@@ -212,7 +232,7 @@ class DenseBlocksBackend:
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            candidate_mask=published.decode_mask if published is not None else None,
+            candidates=published.decode_candidates if published is not None else None,
             workspace=published.verify_workspace if published is not None else None,
             row_shard=published.row_shard if published is not None else None,
             compute_topk_plan=self.selector.needs_topk_plan,
@@ -221,7 +241,7 @@ class DenseBlocksBackend:
             return
         assert published is not None and published.blocks.shape[0] == d.bs
         if isinstance(d, PagedDecodeScores):
-            assert published.decode_mask is not None
+            assert published.decode_candidates is not None
             select_decode(inputs, d, inputs.indexer.index_topk, selector=self.selector)
             return
         k = min(inputs.indexer.index_topk, d.lmax)
@@ -547,6 +567,33 @@ def _publish_prefill_blocks(
         # Ascending above is already the order FlashInfer's consumers need.
         blocks = selector.order_candidates(blocks)
     return selected, blocks
+
+
+def _candidate_rows(
+    *,
+    blocks: torch.Tensor,
+    nblocks: torch.Tensor,
+    valid_lens: torch.Tensor,
+    d: PagedDecodeScores,
+) -> CandidateRows:
+    # Pages are multiples of 8 * ratio tokens, so a block never crosses one and maps as
+    # one position. The newest block sorts last; valid_lens cuts its unseen positions.
+    phys_blocks = torch.empty_like(blocks)
+    finish_paged_indexer_topk(
+        indices=blocks,
+        scores=d.scores,
+        lengths=nblocks,
+        req=d.req,
+        req_table=d.req_to_token,
+        page_indices=phys_blocks,
+        raw_indices=None,
+        ratio=d.ratio * CANDIDATE_BLOCK_SIZE,
+        mask_scores=False,
+    )
+    lanes = torch.arange(CANDIDATE_BLOCK_SIZE, device=blocks.device, dtype=blocks.dtype)
+    slots = (phys_blocks[:, :, None] * CANDIDATE_BLOCK_SIZE + lanes).flatten(1)
+    req = torch.arange(d.bs, device=blocks.device)
+    return CandidateRows(req=req, slots=slots, valid_lens=valid_lens)
 
 
 def _pack_candidate_positions(
