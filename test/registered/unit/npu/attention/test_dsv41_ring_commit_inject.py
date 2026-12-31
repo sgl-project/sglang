@@ -10,7 +10,9 @@ import torch
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_npu_ci
 
+register_npu_ci(est_time=10, suite="extra-a-test-npu")
 register_npu_ci(est_time=10, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=10, suite="nightly-acc-test-4-npu-a5", nightly=True)
 
 try:  # pragma: no cover - import guard for CPU-only hosts
     import torch_npu  # noqa: F401
