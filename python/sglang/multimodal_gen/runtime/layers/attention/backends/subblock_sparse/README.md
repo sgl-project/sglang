@@ -334,8 +334,8 @@ block count. Sparse and mixed rows retain the general-index path. The full
 index tensor is still supplied; this does not change its allocation policy.
 The default dense backend selection is unchanged.
 
-The synthetic GPU acceptance script compares fused and unfused pre/post-processing
-for dense CAKE (including non-aligned live lengths); it needs no model checkpoint:
+The synthetic GPU acceptance script checks dense CAKE transport output and buffer
+reuse (including non-aligned live lengths); it needs no model checkpoint:
 
 ```bash
 torchrun --standalone --nproc-per-node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py \
@@ -378,10 +378,8 @@ no output equivalence or end-to-end speedup is claimed for the current main.
 
 Triton pre/post fusion packs the CAKE layouts and scales, pools the quantized
 operands without full BF16 Q/K materialization, expands mixed dense/sparse
-query rows, and writes the output while zeroing padding. Set
-`SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST=0` to compare with the unfused reference
-using the **same quantized-operand estimator**. Fusion equivalence does not
-establish equivalence to BF16 routing.
+query rows, and writes the output while zeroing padding. CUDA inputs use the
+fused path.
 
 Validation entry points:
 
@@ -389,18 +387,9 @@ Validation entry points:
 python -m pytest python/sglang/multimodal_gen/test/unit/test_minimax_h3_prepared_sage.py python/sglang/multimodal_gen/test/unit/test_cake_prepost_kernels.py python/sglang/multimodal_gen/test/unit/test_prepared_dense_sage.py -q
 torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py
 torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_dense_sage_ulysses.py
-H3_BENCH_RESULT=result.json torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/bench_h3_prepared_sage_ulysses.py
 ```
 
 The distributed check exercises strided QKV views, nonaligned shards, live
 tails, mixed query masks, persistent receive buffers and the output gather. It
-compares fused and unfused glue exactly; full H3 generation still needs a
-separate validation run.
-
-The benchmark uses H3's 56 heads, D=128 and a 37,765-token live sequence with
-strided QKV views and mixed dense/sparse query rows. It checks exact output
-agreement, warms both arms, then alternates fused/unfused measurements over
-six trials of ten calls. Reported latency is the median of the maximum-rank
-CUDA event time per trial. It measures prepared attention with the same
-quantized-operand estimator; it does not compare BF16 routing or establish an
-end-to-end model speedup. Run on otherwise idle GPUs.
+compares the selected transport with NCCL using the same CAKE consumer; full
+H3 generation still needs a separate validation run.

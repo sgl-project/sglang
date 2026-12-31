@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-GPU acceptance for prepared Sage QKV and CAKE pre/post fusion.
+"""Multi-GPU acceptance for prepared Sage QKV and CAKE transports.
 
 Run with FlashInfer containing #4924, #4951 and the SM120 tail/count fixes:
   torchrun --standalone --nproc_per_node=4 python/sglang/multimodal_gen/test/single_test_file/test_h3_prepared_sage_ulysses.py
 
-This compares fused and unfused glue with the same quantized-operand router;
+This compares the selected transport with NCCL using the same CAKE consumer;
 it does not establish quality equivalence to BF16 routing or full H3 inference.
 """
 
@@ -97,32 +97,26 @@ def main():
                     ring_active=False,
                     query_block_mask=mask,
                 )
-                with patch.dict(
-                    os.environ, {"SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST": "0"}
-                ):
-                    impl.schedule = replace(schedule, prepared_backend="nccl")
-                    reference = adapter.prepared_subblock_sage_attention_forward(
-                        q, k, v, **kwargs
-                    ).clone()
+                impl.schedule = replace(schedule, prepared_backend="nccl")
+                reference = adapter.prepared_subblock_sage_attention_forward(
+                    q, k, v, **kwargs
+                ).clone()
                 impl.schedule = schedule
                 transport = sage_ulysses._get_transport(
                     dist.group.WORLD, q, used, args.backend
                 )
-                with patch.dict(
-                    os.environ, {"SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST": "1"}
-                ):
-                    actual = adapter.prepared_subblock_sage_attention_forward(
-                        q, k, v, **kwargs
-                    )
-                    assert actual is not None and actual.shape == q.shape
-                    snapshot = actual.clone()
-                    received = transport.encoded
-                    assert received.used_sequence == used
-                    # Exercise reuse through the real attention entrypoint,
-                    # rather than issuing an extra standalone QKV exchange.
-                    repeated = adapter.prepared_subblock_sage_attention_forward(
-                        q, k, v, **kwargs
-                    )
+                actual = adapter.prepared_subblock_sage_attention_forward(
+                    q, k, v, **kwargs
+                )
+                assert actual is not None and actual.shape == q.shape
+                snapshot = actual.clone()
+                received = transport.encoded
+                assert received.used_sequence == used
+                # Exercise reuse through the real attention entrypoint,
+                # rather than issuing an extra standalone QKV exchange.
+                repeated = adapter.prepared_subblock_sage_attention_forward(
+                    q, k, v, **kwargs
+                )
                 assert (
                     sage_ulysses._get_transport(dist.group.WORLD, q, used, args.backend)
                     is transport
@@ -159,7 +153,7 @@ def main():
             dist.barrier()
             if rank == 0:
                 print(
-                    f"PASS world={world} used={used}: fused/unfused output exact; repeated attention buffers reused",
+                    f"PASS world={world} used={used}: NCCL output match; repeated attention buffers reused",
                     flush=True,
                 )
         # Only caller-owned snapshots may outlive buffer reuse or replacement.

@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
     SubBlockRouter,
 )
@@ -175,7 +174,6 @@ class PreparedSubBlockSageAttention:
         self.query_block_mask = query_block_mask
         self._dense = dense
         self.router = SubBlockRouter(n_k=schedule.n_k, n_q=schedule.n_q)
-        self._fused_prepost = envs.SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST
 
     def _route_fused(self, operands: UlyssesQKV) -> _BlockSelection:
         from .cake_prepost_kernels import mixed_row_indices, route_prequantized
@@ -254,7 +252,7 @@ class PreparedSubBlockSageAttention:
         q_int8 = operands.q
         output_dtype = operands.input_dtype
         out = torch.empty_like(q_int8, dtype=output_dtype)
-        fused = self._fused_prepost and q_int8.is_cuda
+        fused = q_int8.is_cuda
         packed = _pack_fused(operands) if fused else _pack_unfused(operands)
         if self._dense:
             selection = _route_dense(packed.q_bhsd)

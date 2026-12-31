@@ -424,9 +424,7 @@ def test_h3_dispatches_prepared_dense_sage_before_the_native_exchange(
     assert result is output and calls == (["prepared"] if enabled else ["native"])
 
 
-@pytest.mark.parametrize("disable_fused", ["0", "false"])
-def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch, disable_fused):
-    monkeypatch.setenv("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", disable_fused)
+def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch):
 
     def unexpected(*args, **kwargs):
         pytest.fail("Dense CAKE must not perform sparse routing")
@@ -465,7 +463,6 @@ def test_dense_cake_uses_all_blocks_without_sparse_routing(monkeypatch, disable_
         softmax_scale=0.125,
         dense=True,
     )
-    assert consumer._fused_prepost is False
     output = consumer(operands)
     assert torch.all(output[:, :117] == 3) and not output[:, 117:].count_nonzero()
     torch.testing.assert_close(
