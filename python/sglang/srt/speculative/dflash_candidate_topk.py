@@ -215,8 +215,9 @@ def candidate_topk(
         tp
         and not use_quant_head
         and not with_partition
-        # Large K makes the streaming selection expensive. Small heads and
-        # vocabularies do not amortize the second (merge) kernel.
+        # Small projections do not amortize the merge, and large K makes
+        # streaming selection more expensive than a separate radix top-k.
+        and hidden.shape[0] >= 16
         and k <= 16
         and num_org >= 131072
         and lm_head.weight.shape[1] >= 4096

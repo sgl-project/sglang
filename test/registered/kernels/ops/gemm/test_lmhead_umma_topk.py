@@ -101,7 +101,7 @@ def test_candidate_topk_uses_fused_path_and_preserves_partition_fallback():
     head.quant_method = None
     head.tp_size = 1
     head.org_vocab_size = num_org
-    x = torch.randn((14, hidden), dtype=torch.bfloat16, device="cuda") * 0.1
+    x = torch.randn((28, hidden), dtype=torch.bfloat16, device="cuda") * 0.1
 
     with mock.patch(
         "sglang.srt.speculative.dflash_candidate_topk.lmhead_umma_topk",
@@ -110,11 +110,12 @@ def test_candidate_topk_uses_fused_path_and_preserves_partition_fallback():
         ids, vals, lse = candidate_topk(x, head, k, with_partition=False)
         fused.assert_called_once()
         assert lse is None
-        assert ids.shape == (14, k) and ids.dtype == torch.int64
+        assert ids.shape == (28, k) and ids.dtype == torch.int64
         assert (ids < num_org).all()
-        assert vals.shape == (14, k) and vals.dtype == torch.bfloat16
+        assert vals.shape == (28, k) and vals.dtype == torch.bfloat16
 
         fused.reset_mock()
+        candidate_topk(x[:8], head, k)
         candidate_topk(x, head, 64)
         ids_p, vals_p, lse_p = candidate_topk(x, head, k, with_partition=True)
         fused.assert_not_called()
