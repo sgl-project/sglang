@@ -277,7 +277,10 @@ PDL_CONFIGS = [
 
 
 @pytest.mark.skipif(
-    is_hip(), reason="the producer uses CUDA PDL and the PTX %globaltimer register"
+    is_hip()
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 9,
+    reason="the producer uses CUDA SM90+ PDL and the PTX %globaltimer register",
 )
 @pytest.mark.parametrize("entry", [False, True])
 @pytest.mark.parametrize("name,lengths", PDL_CONFIGS)

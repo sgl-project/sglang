@@ -293,11 +293,14 @@ for _mod, _fn in (
     ("minicpm_sala.get_block_table", "get_block_table"),
     ("dsa.kpool_topk_transform", "fast_kpool_topk_transform_fused"),
     ("dsa.flashmla_token_pack", "flashmla_token_pack_prepare"),
-    ("dsv4.topk", "topk_transform_kpool_v2"),
-    ("dsv4.topk", "topk_transform_kpool_ragged_v2"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
+for _fn in ("topk_transform_kpool_v2", "topk_transform_kpool_ragged_v2"):
+    register_op(
+        f"attention.{_fn}", KernelBackend.JIT, spec.CUDA_OR_HIP, module="dsv4.topk"
+    )
+del _fn
 register_op(
     "attention.step5_dsa_sparse_attention", KernelBackend.TRITON, spec.CUDA_ONLY
 )

@@ -13,10 +13,14 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
+
+
+@cache_once
+def _is_xpu() -> bool:
+    return hasattr(torch, "xpu") and torch.xpu.is_available()
 
 
 @cache_once
@@ -25,11 +29,6 @@ def _jit_topk_v2_module(
     bf16_scores: bool = False,
     trigger_at_entry: bool = False,
 ):
-    from sglang.kernels.jit.utils.occupancy import (
-        NoSchedulableClustersError,
-        get_max_active_clusters,
-    )
-
     # The DSA decode context-parallel merge needs index-ordered ties on its own
     # calls, whatever the process-wide mode.
     mode = 2 if deterministic else envs.SGLANG_TOPK_V2_MODE.get()
@@ -43,8 +42,14 @@ def _jit_topk_v2_module(
     # on CUDA, ptxas schedules kernels in parallel to speed up compilation
     if arch.cuda is not None:
         extra_cuda_cflags.append("-Xptxas=--split-compile=0")
-    # Enable each cluster path only when its occupancy probe reports capacity.
-    if arch.cuda is not None and arch.cuda.supports_cluster:
+    # Enable each cluster path only when SUPPORT_CLUSTER is built (SM9x/SM10x) and
+    # its occupancy probe reports capacity.
+    if arch.is_sm(9) or arch.is_sm(10):
+        from sglang.kernels.jit.utils.occupancy import (
+            NoSchedulableClustersError,
+            get_max_active_clusters,
+        )
+
         for cluster_size, occupancy in ((8, 2), (16, 1)):
             try:
                 max_active_clusters = get_max_active_clusters(
@@ -56,7 +61,7 @@ def _jit_topk_v2_module(
             extra_cuda_cflags.append(
                 f"-DSGL_TOPK_V2_MAX_C{cluster_size}_OCC{occupancy}={max_active_clusters}"
             )
-    args = make_cpp_args(arch.cuda is not None and arch.supports_pdl)
+    args = make_cpp_args(is_arch_support_pdl())
     kernel = f"TopKKernel<{args}>"
     wrappers = [
         ("topk_transform_paged", f"{kernel}::transform_paged"),
@@ -82,6 +87,8 @@ def _jit_topk_v2_module(
 
 @cache_once
 def _jit_topk_bf16_small_module():
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("topk_transform_bf16_small requires CUDA SM80+")
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         make_name("topk_bf16_small"),
@@ -129,7 +136,7 @@ def topk_transform_paged_aot(
         torch.ops.sgl_kernel.deepseek_v4_topk_transform_512(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
         )
-    elif is_xpu():
+    elif _is_xpu():
         torch.ops.sgl_kernel.topk_transform(
             scores, seq_lens, page_tables, out_page_indices, page_size, out_raw_indices
         )
@@ -201,11 +208,11 @@ def topk_transform_ragged_v2(
     (the cluster path only pays off for very few rows, and prefill has many).
 
     NOTE: ``scores`` is written in place -- the <= 3 columns ahead of each
-    row's window that the 16-byte-aligned read base pulls in are masked out.
+    row's window that the vector-aligned read base pulls in are masked out.
     They are invalid for that row and the buffer must have no other consumer.
     ``seq_lens`` entries must be NON-NEGATIVE, as for the paged entry point.
     """
-    if is_xpu():
+    if _is_xpu():
         torch.ops.sgl_kernel.topk_transform_ragged(
             scores,
             seq_lens,
@@ -314,10 +321,10 @@ def topk_transform_paged_candidates_v2(
         out_candidates,
         world,
         rank,
-        -1 if cluster_floor is None else int(cluster_floor),
-        int(page_bits),
+        -1 if cluster_floor is None else cluster_floor,
+        page_bits,
         overflow_rows,
-        int(coarse_bits),
+        coarse_bits,
     )
 
 
@@ -365,7 +372,7 @@ def topk_transform_paged_v2(
     that reads nothing this call writes before its own PDL wait (the Kimi K3.1
     megakernel's MLA query, which co-runs with the selection).
     """
-    if is_xpu():
+    if _is_xpu():
         if out_raw_indices is not None:
             topk_transform_paged_aot(
                 scores,
