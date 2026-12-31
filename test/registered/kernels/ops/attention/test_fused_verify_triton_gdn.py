@@ -273,7 +273,15 @@ def test_sm120_verify_launch_config_is_narrow(monkeypatch):
     assert recurrent_module._is_sm120 == (
         torch.version.hip is None and get_device_sm() == 120
     )
-    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm103", "_is_sm107"):
+    for flag in (
+        "_is_hip",
+        "_is_gfx95",
+        "_is_gfx942",
+        "_is_sm80",
+        "_is_sm90",
+        "_is_sm103",
+        "_is_sm107",
+    ):
         monkeypatch.setattr(recurrent_module, flag, False)
     monkeypatch.setattr(recurrent_module, "_is_sm120", True)
     # Lossless tuple verify (dense_verify=False): narrow tiles through N<=64.
@@ -420,7 +428,15 @@ def test_sm103_verify_launch_config_is_narrow(monkeypatch):
     assert recurrent_module._is_sm103 == (
         torch.version.hip is None and get_device_sm() == 103
     )
-    for flag in ("_is_hip", "_is_gfx95", "_is_sm90", "_is_sm107", "_is_sm120"):
+    for flag in (
+        "_is_hip",
+        "_is_gfx95",
+        "_is_gfx942",
+        "_is_sm80",
+        "_is_sm90",
+        "_is_sm107",
+        "_is_sm120",
+    ):
         monkeypatch.setattr(recurrent_module, flag, False)
     monkeypatch.setattr(recurrent_module, "_is_sm103", True)
 
@@ -449,6 +465,141 @@ def test_sm103_verify_launch_config_is_narrow(monkeypatch):
 @pytest.mark.parametrize("H,HV", [(16, 32), (16, 48)])
 def test_sm103_verify_launch_is_bit_exact(N: int, T: int, H: int, HV: int):
     _check_verify_launch(N, T, H, HV, dense_bv=4, tuple_bv=4 if N <= 8 else 32)
+
+
+_requires_sm80 = pytest.mark.skipif(
+    torch.version.hip is not None or get_device_sm() != 80,
+    reason="requires SM80",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm80_launch_config_is_narrow(monkeypatch):
+    assert recurrent_module._is_sm80 == (
+        torch.version.hip is None and get_device_sm() == 80
+    )
+    for flag in (
+        "_is_hip",
+        "_is_gfx95",
+        "_is_gfx942",
+        "_is_sm90",
+        "_is_sm103",
+        "_is_sm107",
+        "_is_sm120",
+    ):
+        monkeypatch.setattr(recurrent_module, flag, False)
+    monkeypatch.setattr(recurrent_module, "_is_sm80", True)
+
+    # Dense snapshot verify: n * hv <= 64 -> BV=4, <= 256 -> BV=8, > 256 -> BV=32
+    assert _select_recurrent_launch_config(
+        1, 2, 6, 128, 128, False, True, dense_verify=True
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        4, 4, 16, 128, 128, False, True, dense_verify=True
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        8, 4, 16, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        8, 8, 32, 128, 128, False, True, dense_verify=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        16, 8, 32, 128, 128, False, True, dense_verify=True
+    ) == (32, 1)
+
+    # Lossless tuple verify (dense_verify=False): fp32 state vs bf16 state
+    assert _select_recurrent_launch_config(
+        2, 4, 16, 128, 128, False, True, dense_verify=False, bf16_io_fp32_state=True
+    ) == (4, 1)
+    assert _select_recurrent_launch_config(
+        4, 4, 16, 128, 128, False, True, dense_verify=False, bf16_io_fp32_state=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        16, 8, 32, 128, 128, False, True, dense_verify=False, bf16_io_fp32_state=True
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        32, 8, 32, 128, 128, False, True, dense_verify=False, bf16_io_fp32_state=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        1, 2, 6, 128, 128, False, True, dense_verify=False, bf16_io_fp32_state=False
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        8, 4, 16, 128, 128, False, True, dense_verify=False, bf16_io_fp32_state=False
+    ) == (8, 1)
+    assert _select_recurrent_launch_config(
+        16, 4, 16, 128, 128, False, True, dense_verify=False, bf16_io_fp32_state=False
+    ) == (32, 1)
+
+    # Single-step decode (target_verify=False): n * hv <= 256 -> BV=8, else BV=32
+    assert _select_recurrent_launch_config(1, 2, 6, 128, 128, False, False) == (8, 1)
+    assert _select_recurrent_launch_config(8, 8, 32, 128, 128, False, False) == (8, 1)
+    assert _select_recurrent_launch_config(16, 8, 32, 128, 128, False, False) == (
+        32,
+        1,
+    )
+
+    # KDA and non-128 shapes stay on default BV=32
+    assert _select_recurrent_launch_config(
+        1, 2, 6, 128, 128, True, True, dense_verify=True
+    ) == (32, 1)
+    assert _select_recurrent_launch_config(
+        1, 2, 6, 64, 64, False, True, dense_verify=True
+    ) == (32, 1)
+
+
+@_requires_sm80
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N,H,HV", [(1, 2, 6), (4, 4, 16), (4, 8, 32)])
+@pytest.mark.parametrize("tree", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_sm80_verify_launch_is_bit_exact(
+    N: int, H: int, HV: int, tree: bool, state_dtype: torch.dtype
+):
+    head_chains = N * HV
+    dense_bv = 4 if head_chains <= 64 else (8 if head_chains <= 256 else 32)
+    if state_dtype == torch.float32:
+        tuple_bv = 4 if head_chains <= 32 else (8 if head_chains <= 512 else 32)
+    else:
+        tuple_bv = 8 if head_chains <= 128 else 32
+    _check_verify_launch(
+        N,
+        8,
+        H,
+        HV,
+        dense_bv=dense_bv,
+        tuple_bv=tuple_bv,
+        state_dtype=state_dtype,
+        tree=tree,
+    )
+
+
+@_requires_sm80
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N,H,HV", [(1, 2, 6), (4, 4, 16), (4, 8, 32)])
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_sm80_decode_launch_is_bit_exact(
+    N: int, H: int, HV: int, state_dtype: torch.dtype, monkeypatch
+):
+    """The tuned SM80 decode launch matches BV=32 bit for bit."""
+    K = V = 128
+    inputs, state, indices, cu_seqlens = _make_tensors(N, 1, H, HV, K, V)
+    state = state.to(state_dtype)
+
+    def run(launch_config):
+        monkeypatch.setattr(
+            recurrent_module, "_select_recurrent_launch_config", launch_config
+        )
+        st = state.clone()
+        out = run_fused_mtp(
+            *inputs, st, indices, cu_seqlens, disable_state_update=False
+        )
+        return out, st
+
+    out_tuned, state_tuned = run(_select_recurrent_launch_config)
+    out_default, state_default = run(lambda *args, **kwargs: (32, 1))
+
+    assert torch.equal(out_tuned, out_default)
+    assert torch.equal(state_tuned, state_default)
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")

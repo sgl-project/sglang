@@ -22,6 +22,7 @@ _is_gfx942 = is_gfx942_supported()
 # The narrow-tile PTX add below has no AMDGCN form and is CUDA-only;
 # other backends (e.g. Ascend NPU) must keep the generic add.
 _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
+_is_sm80 = is_cuda() and get_device_sm() == 80
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
@@ -123,6 +124,34 @@ def _select_recurrent_launch_config(
         # with narrow tiles but not bit-identical to BV=32. Only the dense
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
         return 4, 1
+    if (
+        _is_sm80
+        and not _is_hip
+        and not is_kda
+        and n > 0
+        and hv > 0
+        and k == 128
+        and v == 128
+    ):
+        # Measured on A800 (SM80, 108 SMs) across HV in {6, 16, 32} and bf16/fp32
+        # states. Default BV=32 hits 255 regs/thread and underfills SMs at small
+        # n * hv. One warp is bit-identical to BV=32 across BV in {4, 8, 16}.
+        head_chains = n * hv
+        if target_verify:
+            if dense_verify:
+                if head_chains <= 64:
+                    return 4, 1
+                if head_chains <= 256:
+                    return 8, 1
+            elif bf16_io_fp32_state:
+                if head_chains <= 32:
+                    return 4, 1
+                if head_chains <= 512:
+                    return 8, 1
+            elif head_chains <= 128:
+                return 8, 1
+        elif head_chains <= 256:
+            return 8, 1
     if (
         target_verify
         and not _is_hip
