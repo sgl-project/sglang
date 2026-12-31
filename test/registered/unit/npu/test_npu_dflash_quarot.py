@@ -1045,6 +1045,25 @@ class TestNpuDFlashQuaRot(CustomTestCase):
             plain_model = _make_real_dflash_model(hidden_size=h)
             self.assertIsNone(_direct_weight_update_error(plain_model))
 
+            class _GuardedDraft(DFlashDraftModel):
+                _direct_weight_update_error = "subclass direct update guard"
+
+            cfg_sub = Qwen3Config(
+                hidden_size=h,
+                num_hidden_layers=1,
+                vocab_size=64,
+                dflash_config={"target_layer_ids": [0, 1]},
+            )
+            with patch.object(DFlashDraftModel, "decoder_layer_cls") as layer_cls:
+                layer = nn.Module()
+                layer.self_attn = nn.Identity()
+                layer_cls.return_value = layer
+                guarded_sub = _GuardedDraft(cfg_sub)
+            self.assertEqual(
+                _direct_weight_update_error(guarded_sub),
+                "subclass direct update guard",
+            )
+
             model = _make_real_dflash_model(hidden_size=h, quarot_config=cfg)
             model.post_load_weights()
             first_q = model._quarot_q
