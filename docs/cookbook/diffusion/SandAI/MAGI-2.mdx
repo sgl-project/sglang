@@ -283,6 +283,24 @@ In the picker, select **FP8 + Sol**, **10s · 720p** and **W8-S5**. Alternativel
 
 Set `"quality":"high"` and `"enable_cache_dit":true` on the request. Check for `MAGI-2 Sol attention active` in the worker log on a fresh server. Short inputs (under 65,536 valid tokens), video references and missing mask or LSE support can trigger dense fallback. A 10-second text-to-video clip at 540p and 12.5 fps is below that limit, so use Balanced for it. A two-second smoke test alone cannot confirm sparse execution.
 
+#### Experimental Sol-Attn2 on Blackwell
+
+Use a separate environment with the [Sol-Attn2 prerequisites](https://github.com/NVlabs/Sana/tree/03bd0029455e1295cd9055352c7ea67bc2adfb9d/techniques/sparse_backends/sol_attn2). The package includes both Sol versions. Skip the Sol 0.5.0 patch above. The first request compiles the CUDA extension.
+
+```bash Install Sol-Attn2
+python -m pip install "git+https://github.com/NVlabs/Sana.git@03bd0029455e1295cd9055352c7ea67bc2adfb9d#subdirectory=techniques/sparse_backends"
+```
+
+In the **4 × B300** FP8 command below, replace `--attention-backend fa` with these flags. Set `"quality":"high"` on the request and check the worker log for `MAGI-2 Sol-Attn2 active`.
+
+```bash 4 × B300 · experimental 4-bit video attention
+--attention-backend sol_attn --attention-backend-config '{"version":2,"beta":1.35,"dense_steps":3}'
+```
+
+Only SM103 and SM120 support this kernel. Other CUDA devices, short requests and video references use dense attention by default. Omit `version` to keep the original Sol path. Higher `beta` increases sparsity. Use `"gqa_head_chunk":1` to minimize temporary KV memory.
+
+Sol-Attn2 approximates video attention and its normalization for learned sinks. Audio, text and image anchor blocks use BF16 FlashAttention in both directions. Compare visual details and speech with dense attention before deploying.
+
 <a id="sol-mi355x" />
 
 ### Try Sol on 8× MI355X

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Iterable
 
 import msgspec
@@ -88,12 +89,17 @@ def get_magi2_sol_config(server_args=None) -> dict:
     if server_args is None:
         server_args = get_global_server_args()
     cfg = server_args.attention_backend_config or {}
+    version = int(cfg.get("version", 1))
+    if version not in (1, 2):
+        raise ValueError("MAGI-2 Sol attention version must be 1 or 2")
     raw_tau = cfg.get("tau", 1.0)
     if isinstance(raw_tau, (list, tuple)):
         tau: float | tuple[float, ...] = tuple(float(x) for x in raw_tau)
     else:
         tau = float(raw_tau)
     return {
+        "version": version,
+        "beta": float(cfg.get("beta", 1.35)),
         "tau": tau,
         "thresh_type": str(cfg.get("thresh_type", "diag")),
         "dense_steps": int(cfg.get("dense_steps", 2)),
@@ -202,6 +208,93 @@ def _log_fallback_once(reason: str, detail: str) -> None:
         logger.warning("MAGI-2 CUDA Sol-Attn fallback (%s): %s", reason, detail)
 
 
+def _sol2_video(q, k, v, beta, chunk_spec="auto"):
+    """Preserve native Q/K positions for Sol-Attn2's diagonal routing."""
+    from sol_attn2 import attention
+
+    _, length, heads, dim = q.shape
+    kv_heads = k.size(2)
+    groups = heads // kv_heads
+    chunk = resolve_gqa_head_chunk(heads, kv_heads, chunk_spec)
+    if chunk > 1:
+        k = k.repeat_interleave(chunk, dim=2)
+        v = v.repeat_interleave(chunk, dim=2)
+    k, v = k.contiguous(), v.contiguous()
+    q = q.view(1, length, kv_heads, groups, dim)
+    out = torch.empty_like(q)
+    lse = torch.empty(
+        (1, kv_heads, groups, length), device=q.device, dtype=torch.float32
+    )
+    for start in range(0, groups, chunk):
+        part = slice(start, start + chunk)
+        query = q[:, :, :, part].reshape(1, length, -1, dim).contiguous()
+        result, state = attention(query, k, v, beta=beta, return_state=True)
+        out[:, :, :, part] = result.view(1, length, kv_heads, chunk, dim)
+        # Sol-Exp stores a scaled sum, not a FlashAttention LSE. At zero relative
+        # score the T16 peak code is 6 with E4M3 scale 0.046875 (grid index 52).
+        # Undo that common factor; rounding and subnormal clipping remain lossy.
+        log_mass = state.denominator.log() - math.log(6 * 0.046875)
+        log_mass.add_(state.basis, alpha=math.log(2))
+        lse[:, :, part] = log_mass.view(1, kv_heads, chunk, length)
+        del result, state
+    return out.view(1, length, heads, dim), lse.view(1, heads, length)
+
+
+def _sol2_mixed(q, k, v, cfg, exact_mask, cache):
+    """Use BF16 FA for both directions involving protected blocks."""
+    from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
+        FlashAttentionImpl,
+    )
+
+    beta, chunk = cfg["beta"], cfg["gqa_head_chunk"]
+    if exact_mask is None:
+        return _sol2_video(q, k, v, beta, chunk)
+    key = ("sol2_indices", exact_mask.data_ptr(), q.size(1))
+    if cache is not None and key in cache:
+        video, protected = cache[key]
+    else:
+        mask = exact_mask.repeat_interleave(_SOL_BLOCK_SIZE)[: q.size(1)]
+        video = torch.where(~mask)[0]
+        protected = torch.where(mask)[0]
+        if cache is not None:
+            cache[key] = video, protected
+    if not protected.numel():
+        return _sol2_video(q, k, v, beta, chunk)
+
+    dense = FlashAttentionImpl(
+        num_heads=q.size(2),
+        num_kv_heads=k.size(2),
+        head_size=_SOL_HEAD_DIM,
+        causal=False,
+        softmax_scale=_SOL_HEAD_DIM**-0.5,
+        is_cross_attention=True,
+    )
+    qv = q.index_select(1, video)
+    vv, lv = _sol2_video(
+        qv, k.index_select(1, video), v.index_select(1, video), beta, chunk
+    )
+    vp, lp = dense.forward(
+        qv,
+        k.index_select(1, protected),
+        v.index_select(1, protected),
+        return_softmax_lse=True,
+    )
+    # Merge disjoint KV softmaxes before applying the learned sink once.
+    weight = (lp - lv).sigmoid().transpose(1, 2).unsqueeze(-1)
+    vv.lerp_(vp, weight.to(vv.dtype))
+    out = torch.empty_like(q)
+    lse = torch.empty((1, q.size(2), q.size(1)), device=q.device, dtype=torch.float32)
+    out.index_copy_(1, video, vv)
+    lse.index_copy_(2, video, torch.logaddexp(lv, lp))
+    del vv, vp, qv
+    full, lf = dense.forward(
+        q.index_select(1, protected), k, v, return_softmax_lse=True
+    )
+    out.index_copy_(1, protected, full)
+    lse.index_copy_(2, protected, lf)
+    return out, lse
+
+
 def try_magi2_cuda_sol_attend(
     q_valid: torch.Tensor,
     k_valid: torch.Tensor,
@@ -271,38 +364,12 @@ def try_magi2_cuda_sol_attend(
             "video reference present; keeping exact dense FlashAttention",
         )
 
-    try:
-        from sol_attn import get_sol_attn_backend, sol_attn
-    except ImportError as exc:
-        return _fallback("sol_attn_not_installed", str(exc))
-
-    global _SOL_PARAMS_CACHE
-    if _SOL_PARAMS_CACHE is None:
-        _SOL_PARAMS_CACHE = frozenset(inspect.signature(sol_attn).parameters)
-
-    kv_splits = _resolve_kv_splits(q_valid, cfg["kv_splits"])
-    arch = tuple(torch.cuda.get_device_capability(q_valid.device))
-    if arch != (9, 0) and kv_splits != 1:
-        _log_fallback_once(
-            "kv_splits_clamped_non_sm90",
-            f"kv_splits={kv_splits} unsupported on SM{arch[0]}{arch[1]}; using kv_splits=1",
-        )
-        kv_splits = 1
-    route_size = _SOL_BLOCK_SIZE**2
-    if kv_splits > (valid + route_size - 1) // route_size:
-        kv_splits = 1
-
     # Build/fetch cached 1D exact_block_mask (union of non-video + anchor ranges).
     exact_mask = None
     want_mask = (cfg["protect_nonvideo"] and sol_modality_valid is not None) or (
         cfg["protect_anchors"] and bool(force_dense_video_ranges)
     )
     if want_mask:
-        if "exact_block_mask" not in _SOL_PARAMS_CACHE:
-            return _fallback(
-                "missing_exact_block_mask",
-                "installed sol_attn lacks exact_block_mask; refusing unprotected sparse attention",
-            )
         mask_key = (
             "cuda_sol_mask",
             sol_modality_valid.data_ptr() if sol_modality_valid is not None else 0,
@@ -329,7 +396,7 @@ def try_magi2_cuda_sol_attend(
             )
             if sol_force_mask_cache is not None:
                 sol_force_mask_cache[mask_key] = (exact_mask, exact_ratio)
-        if exact_ratio >= cfg["max_exact_ratio"]:
+        if exact_ratio >= cfg["max_exact_ratio"] or exact_ratio == 1.0:
             return _fallback(
                 "high_exact_ratio",
                 f"exact_block_ratio={exact_ratio:.3f} >= {cfg['max_exact_ratio']}",
@@ -339,6 +406,61 @@ def try_magi2_cuda_sol_attend(
     h_kv = int(k_valid.shape[2])
     if h_kv <= 0 or h_q % h_kv != 0:
         return _fallback("unsupported_gqa", f"h_q={h_q}, h_kv={h_kv}")
+    if cfg["version"] == 2:
+        arch = torch.cuda.get_device_capability(q_valid.device)
+        if arch not in ((10, 3), (12, 0)):
+            return _fallback(
+                "unsupported_sol2_arch",
+                f"Sol-Attn2 requires SM103 or SM120, got {arch}",
+            )
+        if not math.isclose(softmax_scale, _SOL_HEAD_DIM**-0.5, rel_tol=1e-6):
+            return _fallback("unsupported_sol2_scale")
+        if cfg["protect_nonvideo"] and sol_modality_valid is None:
+            return _fallback("missing_sol2_modality")
+        try:
+            out, lse = _sol2_mixed(
+                q_valid, k_valid, v_valid, cfg, exact_mask, sol_force_mask_cache
+            )
+        except ImportError as exc:
+            return _fallback("sol_attn2_not_installed", str(exc))
+        except NotImplementedError as exc:
+            return _fallback("unsupported_kernel", str(exc))
+        if stats is not None:
+            if not stats.sparse_calls:
+                logger.info(
+                    "MAGI-2 Sol-Attn2 active on SM%d%d, beta=%s", *arch, cfg["beta"]
+                )
+            stats.record_sparse(f"sol_attn2:sm{arch[0]}{arch[1]}")
+        return apply_attention_sink_and_pad(out, lse, sink, total_len)
+
+    try:
+        from sol_attn import get_sol_attn_backend, sol_attn
+    except ImportError as exc:
+        return _fallback("sol_attn_not_installed", str(exc))
+
+    global _SOL_PARAMS_CACHE
+    if _SOL_PARAMS_CACHE is None:
+        _SOL_PARAMS_CACHE = frozenset(inspect.signature(sol_attn).parameters)
+
+    kv_splits = _resolve_kv_splits(q_valid, cfg["kv_splits"])
+    arch = tuple(torch.cuda.get_device_capability(q_valid.device))
+    if arch != (9, 0) and kv_splits != 1:
+        _log_fallback_once(
+            "kv_splits_clamped_non_sm90",
+            f"kv_splits={kv_splits} unsupported on SM{arch[0]}{arch[1]}; using kv_splits=1",
+        )
+        kv_splits = 1
+    route_size = _SOL_BLOCK_SIZE**2
+    if kv_splits > (valid + route_size - 1) // route_size:
+        kv_splits = 1
+
+    if want_mask:
+        if "exact_block_mask" not in _SOL_PARAMS_CACHE:
+            return _fallback(
+                "missing_exact_block_mask",
+                "installed sol_attn lacks exact_block_mask; refusing unprotected sparse attention",
+            )
+
     gqa = h_q // h_kv
     chunk = resolve_gqa_head_chunk(h_q, h_kv, cfg["gqa_head_chunk"])
     step_tau = resolve_step_tau(cfg["tau"], step)
