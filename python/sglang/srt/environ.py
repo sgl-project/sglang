@@ -1736,6 +1736,10 @@ class Envs:
     # Triton and Torch compilation
     # ===================================================================
     SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS = EnvBool(False)
+    # Decode batches of >= MIN_SEQS sequences use at most CAP KV splits, so a high
+    # --triton-attention-num-kv-splits does not over-split large batches. 0 disables.
+    SGLANG_TRITON_DECODE_KV_SPLITS_LARGE_BATCH_MIN_SEQS = EnvInt(0)
+    SGLANG_TRITON_DECODE_KV_SPLITS_LARGE_BATCH_CAP = EnvInt(8)
     SGLANG_USE_CUSTOM_TRITON_KERNEL_CACHE = EnvBool(False)
     # Persistent-grid size multiplier for the Lean decode kernel:
     # total_programs = round(device_CU_count * this). Default 1.0 (one CTA per CU), which
