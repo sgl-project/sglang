@@ -4503,14 +4503,7 @@ class DeepseekV4AscendAttnBackend(
                     if ragged_layout is not None:
                         final_seq_lens_cpu = raw_seq_lens_cpu.clone()
                         final_seq_lens_cpu[raw_bs:].zero_()
-                        if (
-                            self._dsv4_has_low_ratio
-                            and explicit_live_cpu is not None
-                            and raw_ragged_layout.verify_lens_cpu is None
-                        ):
-                            verify_lens = _unpadded_device_verify_lens()
-                            effective_verify_lens_cpu = None
-                        elif explicit_live_cpu is not None:
+                        if explicit_live_cpu is not None:
                             effective_verify_lens_cpu = (
                                 final_seq_lens_cpu - live_seq_lens_cpu
                             ).clamp(min=0)
@@ -4629,32 +4622,15 @@ class DeepseekV4AscendAttnBackend(
         mirrorless = getattr(ctx, "mirrorless", False)
         if ctx.graph_mode.is_target_verify():
             valid_verify_rows = ctx.live_seq_lens > 0
-            verify_lens = getattr(ctx, "verify_lens", None)
-            if ctx.ragged_layout is not None and verify_lens is not None:
-                # Derive exact per-request final KV lengths on device so DSV4.1
-                # ragged replay does not depend on a D2H sync of verify_lens.
-                final_seq_lens = ctx.live_seq_lens + verify_lens
-            else:
-                final_seq_lens = ctx.final_seq_lens_cpu.to(
-                    device=ctx.device, dtype=torch.int32
-                )
+            final_seq_lens = ctx.final_seq_lens_cpu.to(
+                device=ctx.device, dtype=torch.int32
+            )
             attn_seq_lens = torch.where(
                 valid_verify_rows, final_seq_lens, ctx.live_seq_lens
             )
-        skip_cpu_mirror = (
-            self._dsv41_device_seq_lens
-            or mirrorless
-            or (
-                ctx.graph_mode.is_target_verify()
-                and self._dsv4_has_low_ratio
-                and ctx.ragged_layout is not None
-                and hasattr(ctx, "effective_verify_lens_cpu")
-                and ctx.effective_verify_lens_cpu is None
-            )
-        )
-        if skip_cpu_mirror:
-            # Clear any stale CPU mirror so callers fall back to device
-            # actual_seq_lengths_kv instead of an upper bound or old step.
+        if self._dsv41_device_seq_lens or mirrorless:
+            # Mirrorless / device-length replay keeps lengths on device; skip
+            # copying into the host buffer to avoid an implicit D2H sync.
             fm.seq_lens_cpu_int = None
         elif ctx.graph_mode.is_target_verify():
             fm.seq_lens_cpu_int = self._seq_lens_cpu_int_view(

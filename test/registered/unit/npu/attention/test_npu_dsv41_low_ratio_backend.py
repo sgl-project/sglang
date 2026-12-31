@@ -3207,7 +3207,19 @@ class TestVerifyGraphRefresh(CustomTestCase):
                 ctx = backend._build_dsv4_graph_replay_ctx(forward_batch)
                 # Bucket padding widens the last real row to fill the 6-token tier.
                 self.assertEqual(ctx.ragged_layout.verify_lens.tolist(), [2, 4])
-                backend._refresh_graph_seq_metadata(ctx)
+                if mirrorless:
+                    metadata.seq_lens_cpu_int = torch.tensor(
+                        [99, 99], dtype=torch.int32
+                    )
+                    with patch.object(
+                        backend,
+                        "_seq_lens_cpu_int_view",
+                        side_effect=AssertionError("mirrorless must not copy to CPU"),
+                    ):
+                        backend._refresh_graph_seq_metadata(ctx)
+                    self.assertIsNone(metadata.seq_lens_cpu_int)
+                else:
+                    backend._refresh_graph_seq_metadata(ctx)
                 backend._refresh_graph_verify_rows(ctx)
 
                 # Graph Q geometry uses the bucket-padded layout, while final KV
@@ -3227,10 +3239,12 @@ class TestVerifyGraphRefresh(CustomTestCase):
     ):
         backend = _low_ratio_backend()
         backend._is_dspark_algorithm = True
+        backend._dsv41_device_seq_lens = True
         backend._dsv4_has_c4 = False
         backend._dsv4_has_c128 = False
         backend._dsv4_graph_tokens_per_req = 4
         metadata = self._graph_metadata(backend, bs=2, tokens_per_req=4, num_tokens=6)
+        metadata.seq_lens_cpu_int = torch.tensor([99, 99], dtype=torch.int32)
         backend.graph_metadata["block_tables"] = metadata.block_tables
         raw_verify_lens = torch.tensor([2, 1], dtype=torch.int32)
         raw_indptr = torch.tensor([0, 2, 3], dtype=torch.int32)
@@ -3258,12 +3272,17 @@ class TestVerifyGraphRefresh(CustomTestCase):
         )
 
         ctx = backend._build_dsv4_graph_replay_ctx(forward_batch)
-        self.assertIsNone(ctx.effective_verify_lens_cpu)
-        backend._refresh_graph_seq_metadata(ctx)
+        self.assertTrue(ctx.mirrorless)
+        with patch.object(
+            backend,
+            "_seq_lens_cpu_int_view",
+            side_effect=AssertionError("V4.1 replay must not copy to CPU"),
+        ):
+            backend._refresh_graph_seq_metadata(ctx)
         backend._refresh_graph_verify_rows(ctx)
 
         # Device-side lengths stay exact ([6+2, 9+1]), not the [10, 13] upper bound,
-        # and the CPU mirror is cleared so arch35 falls back to actual_seq_lengths_kv.
+        # and any stale CPU mirror is cleared.
         self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [8, 10])
         self.assertEqual(metadata.seqused.tolist(), [2, 1])
         self.assertIsNone(metadata.seq_lens_cpu_int)
