@@ -350,6 +350,15 @@ class Inkling2Experts(nn.Module):
                 or all(w.shape[2] % 128 == 0 for w in (self.w13_weight, self.w2_weight))
             )
         )
+        self._sm120_lowm = self.native_sm120 and moe_lowm_sm120.can_use_lowm_moe(
+            num_experts,
+            self.top_k,
+            config.hidden_size,
+            intermediate,
+        )
+        self._sm120_lowm_mxfp8_max_tokens = (
+            moe_lowm_sm120.lowm_mxfp8_max_tokens() if self._sm120_lowm else 0
+        )
         # SM90 lacks block-scaled MMA, and the SM100 kernels need tcgen05: other
         # SM90 and SM120 experts run through Marlin.
         self.use_marlin = platform.is_sm90 or (
@@ -1288,7 +1297,7 @@ class Inkling2Experts(nn.Module):
                 self.w2_amax,
                 self.w2_outer_scale_denominator,
             )
-        elif not moe_lowm_sm120.can_use_lowm_mxfp8(x.shape[0]):
+        elif x.shape[0] > self._sm120_lowm_mxfp8_max_tokens:
             down = self._sm120_mxfp8(x_c, dst2src, gammas, offsets, 8)
         else:
             values, scales = experts_sm120.mxfp8_routed_quantize(
@@ -1316,14 +1325,7 @@ class Inkling2Experts(nn.Module):
         routed quantization into the SM120 grouped GEMMs, then the per-token sum of
         the (scaled) rows."""
         tokens, top_k = ids.shape
-        if moe_lowm_sm120.can_use_lowm_moe(
-            tokens,
-            self.num_global_experts,
-            top_k,
-            x.shape[1],
-            self.output_sizes["w13"] // 2,
-            x.device,
-        ):
+        if self._sm120_lowm and 0 < tokens <= moe_lowm_sm120.LOWM_MAX_TOKENS:
             src2dst, dst2src, gammas, offsets = moe_lowm_sm120.route_metadata_lowm(
                 ids, weights, self.num_global_experts
             )
@@ -1712,18 +1714,10 @@ class Inkling2MoE(nn.Module):
 
             return moe_forward(self, x, combine)
         if (
-            self.experts.native_sm120
+            self.experts._sm120_lowm
+            and self.experts.tp_size == 1
             and total_tokens is None
-            and get_parallel().moe_tp_size == 1
             and x.shape[0] <= moe_lowm_sm120.LOWM_FUSED_ROUTE_MAX_TOKENS
-            and moe_lowm_sm120.can_use_lowm_moe(
-                x.shape[0],
-                self.experts.num_global_experts,
-                self.gate.topk,
-                x.shape[1],
-                self.experts.output_sizes["w13"] // 2,
-                x.device,
-            )
             # The fused route calls neither module: keep their --forward-hooks.
             and not _has_forward_hooks(self.gate, self.experts)
         ):

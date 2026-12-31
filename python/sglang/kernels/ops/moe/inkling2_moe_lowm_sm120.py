@@ -7,16 +7,13 @@ LOWM_MAX_TOKENS = 64
 LOWM_FUSED_ROUTE_MAX_TOKENS = 16
 _NUM_EXPERTS = 128
 _TOP_K = 8
-
-
-def _require_sm12x() -> None:
-    if not current_arch().is_sm(12):
-        raise RuntimeError("inkling2_moe_lowm_sm120 requires NVIDIA SM12x")
+_MAX_WIDTH = 4096
 
 
 @cache_once
 def _combine_module():
-    _require_sm12x()
+    if not current_arch().is_sm(12):
+        raise RuntimeError("inkling2_moe_lowm_sm120 requires NVIDIA SM12x")
     return load_jit(
         "inkling2_moe_combine_lowm_sm120",
         cuda_files=["inkling2/moe_lowm_sm120.cuh"],
@@ -28,7 +25,8 @@ def _combine_module():
 
 @cache_once
 def _route_module():
-    _require_sm12x()
+    if not current_arch().is_sm(12):
+        raise RuntimeError("inkling2_moe_lowm_sm120 requires NVIDIA SM12x")
     return load_jit(
         "inkling2_moe_route_lowm_sm120",
         cuda_files=["inkling2/moe_route_lowm_sm120.cuh"],
@@ -47,7 +45,8 @@ def _route_module():
 
 @cache_once
 def _quant_module(hidden_size: int):
-    _require_sm12x()
+    if not current_arch().is_sm(12):
+        raise RuntimeError("inkling2_moe_lowm_sm120 requires NVIDIA SM12x")
     return load_jit(
         "inkling2_moe_quant_lowm_sm120",
         str(hidden_size),
@@ -61,30 +60,40 @@ def _quant_module(hidden_size: int):
     )
 
 
-def can_use_lowm_moe(tokens, experts, top_k, hidden_size, intermediate_size, device):
+def can_use_lowm_moe(
+    experts: int,
+    top_k: int,
+    hidden_size: int,
+    intermediate_size: int,
+    *,
+    tokens: int | None = None,
+    device: torch.device | None = None,
+) -> bool:
+    """SM12x low-M MoE eligibility; checks tokens and device when provided."""
     return (
-        0 < tokens <= LOWM_MAX_TOKENS
+        (tokens is None or 0 < tokens <= LOWM_MAX_TOKENS)
         and experts == _NUM_EXPERTS
         and top_k == _TOP_K
+        and 0 < hidden_size <= _MAX_WIDTH
+        and 0 < intermediate_size <= _MAX_WIDTH
         and hidden_size % 128 == 0
         and intermediate_size % 128 == 0
-        and hidden_size <= 4096
-        and intermediate_size <= 4096
-        and device.type == "cuda"
+        and (device is None or device.type == "cuda")
         and current_arch().is_sm(12)
     )
 
 
-def can_use_lowm_mxfp8(tokens):
-    return current_arch().is_sm(12, 0) or tokens == 1
+def lowm_mxfp8_max_tokens() -> int:
+    """Max token count for the low-M MXFP8 grouped GEMM on the current SM12x GPU."""
+    if current_arch().is_sm(12, 0):
+        return LOWM_MAX_TOKENS
+    if current_arch().is_sm(12):
+        return 1
+    return 0
 
 
 def route_topk_meta_lowm(partials, bias, route_scale, global_scale=None):
-    _, tokens, num_experts = partials.shape
-    if num_experts != _NUM_EXPERTS:
-        raise ValueError(
-            f"route_topk_meta_lowm requires {_NUM_EXPERTS} experts, got {num_experts}"
-        )
+    _, tokens, _ = partials.shape
     n = tokens * _TOP_K
     dev = partials.device
     ids = torch.empty((tokens, _TOP_K), dtype=torch.int32, device=dev)
@@ -93,14 +102,14 @@ def route_topk_meta_lowm(partials, bias, route_scale, global_scale=None):
     dst2src = torch.empty(n, dtype=torch.int32, device=dev)
     gammas = torch.empty(n, dtype=torch.float32, device=dev)
     offsets = (
-        torch.zeros(num_experts + 1, dtype=torch.int32, device=dev)
+        torch.zeros(_NUM_EXPERTS + 1, dtype=torch.int32, device=dev)
         if tokens == 0
-        else torch.empty(num_experts + 1, dtype=torch.int32, device=dev)
+        else torch.empty(_NUM_EXPERTS + 1, dtype=torch.int32, device=dev)
     )
     if tokens:
         _route_module().route_topk_meta_lowm(
-            partials.contiguous(),
-            bias.contiguous() if bias is not None else None,
+            partials,
+            bias,
             global_scale,
             ids,
             weights,
@@ -108,7 +117,7 @@ def route_topk_meta_lowm(partials, bias, route_scale, global_scale=None):
             dst2src,
             gammas,
             offsets,
-            float(route_scale),
+            route_scale,
         )
     return ids, weights, src2dst, dst2src, gammas, offsets
 
@@ -119,11 +128,8 @@ def route_metadata_lowm(ids, weights, num_experts=_NUM_EXPERTS):
         raise ValueError(
             f"route_metadata_lowm requires {_NUM_EXPERTS} experts, got {num_experts}"
         )
-    flat_ids = ids.reshape(-1).contiguous()
-    flat_w = weights.reshape(-1)
-    if flat_w.dtype != torch.float32:
-        flat_w = flat_w.float()
-    flat_w = flat_w.contiguous()
+    flat_ids = ids.view(-1)
+    flat_w = weights.view(-1)
     n = flat_ids.numel()
     dev = flat_ids.device
     src2dst = torch.empty(n, dtype=torch.int32, device=dev)
@@ -143,42 +149,23 @@ def route_metadata_lowm(ids, weights, num_experts=_NUM_EXPERTS):
 
 def nvfp4_quant_dedup_lowm(x, ids, src2dst, offsets):
     """Quantize each token once and scatter to valid expert slots (skipping -1 sentinels)."""
-    tokens, width = x.shape
-    rows = ids.numel()
-    experts = offsets.numel() - 1
-    if experts != _NUM_EXPERTS:
-        raise ValueError(
-            f"nvfp4_quant_dedup_lowm requires {_NUM_EXPERTS} experts, got {experts}"
-        )
-    scale_rows = ((rows + 127 * experts + 127) // 128) * 128
+    _, width = x.shape
+    mod = _quant_module(width)
+    flat_ids = ids.view(-1)
+    rows = flat_ids.numel()
+    scale_rows = ((rows + 127 * _NUM_EXPERTS + 127) // 128) * 128
     values = torch.empty((rows, width // 2), dtype=torch.uint8, device=x.device)
     scales = torch.empty((scale_rows, width // 16), dtype=torch.uint8, device=x.device)
     amax = torch.empty(rows, dtype=torch.float32, device=x.device)
-    if tokens:
-        _quant_module(width).nvfp4_quant_dedup_lowm(
-            x, ids.reshape(-1).contiguous(), src2dst, offsets, values, scales, amax
-        )
+    mod.nvfp4_quant_dedup_lowm(x, flat_ids, src2dst, offsets, values, scales, amax)
     return values, scales, amax
 
 
 def moe_combine_bf16(down_bf16, src2dst, top_k=_TOP_K):
     """Sum routed BF16 rows per token in FP32, skipping -1 or out-of-range src2dst slots."""
-    if top_k != _TOP_K:
-        raise ValueError(f"moe_combine_bf16 requires top_k == {_TOP_K}, got {top_k}")
-    map_len = src2dst.numel()
-    if map_len % top_k != 0:
-        raise ValueError(
-            f"moe_combine_bf16 src2dst length {map_len} must be divisible by {top_k}"
-        )
-    if down_bf16.ndim != 2 or down_bf16.shape[0] != map_len:
-        raise ValueError(
-            f"moe_combine_bf16 down_bf16 must have shape ({map_len}, H), "
-            f"got {tuple(down_bf16.shape)}"
-        )
-    tokens = map_len // top_k
-    out = torch.empty(
-        (tokens, down_bf16.shape[1]), dtype=torch.bfloat16, device=down_bf16.device
-    )
-    if tokens:
-        _combine_module().moe_combine_bf16(down_bf16, src2dst, out, top_k)
+    mod = _combine_module()
+    tokens = src2dst.numel() // _TOP_K
+    _, hidden = down_bf16.shape
+    out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=down_bf16.device)
+    mod.moe_combine_bf16(down_bf16, src2dst, out, top_k)
     return out

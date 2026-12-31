@@ -88,6 +88,7 @@ def _mlp(monkeypatch, precision, hidden, intermediate):
             torch.randn(mlp.gate.bias.shape, generator=generator) * 0.01
         )
     assert mlp.experts.native_sm120
+    assert mlp.experts._sm120_lowm
     return mlp
 
 
@@ -144,7 +145,7 @@ def test_low_m_forward_matches_general_path(
                 actual = _combined(mlp(rows, combine=combine), hidden)
                 forwards += 1
                 with monkeypatch.context() as general:
-                    general.setattr(lowm, "can_use_lowm_moe", lambda *a, **k: False)
+                    general.setattr(mlp.experts, "_sm120_lowm", False)
                     expected = _combined(mlp(rows, combine=combine), hidden)
                 assert torch.isfinite(expected.float()).all()
                 assert _bitwise(actual, expected), (tokens, combine)
