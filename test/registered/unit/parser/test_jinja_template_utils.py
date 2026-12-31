@@ -309,6 +309,21 @@ class TestTemplateContentFormatDetection(CustomTestCase):
         self.assertEqual(video_data[0], "http://example.com/v.mp4")
         self.assertEqual(result["content"][1], {"type": "video"})
 
+    def test_process_content_rejects_paired_audio_without_audio_placeholder(self):
+        """Paired audio must not be silently dropped when no audio placeholder exists."""
+        msg_dict = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "video_audio_url",
+                    "video_url": {"url": "http://example.com/v.mp4"},
+                    "audio_url": {"url": "http://example.com/a.wav"},
+                }
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "only supported for WeMM"):
+            process_content_for_template_format(msg_dict, "openai", [], [], [], [])
+
     def test_process_content_video_structured_fields_become_video_data(self):
         """video_url with mdp/fps-style fields lands in VideoData.preprocess_kwargs."""
         msg_dict = {

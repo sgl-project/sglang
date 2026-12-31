@@ -2618,7 +2618,6 @@ class OpenAIServingChat(OpenAIServingBase):
         request: ChatCompletionRequest,
         raw_request: Request = None,
     ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
-
         # Header-based opt-in (same rationale as request_headers.py).
         if raw_request is not None and not request.return_input_ids_in_sglext:
             if raw_request.headers.get("x-sglext-return-input-ids") == "1":
@@ -3826,6 +3825,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 if msg_dict.get("content") is None:
                     msg_dict["content"] = ""
 
+                # The release WeMM template accepts image/video parts. Its audio
+                # marker is a text placeholder expanded by the WeMM processor.
+                audio_placeholder = None
+                if any(
+                    name in self.tokenizer_manager.model_config.hf_config.architectures
+                    for name in (
+                        "WeMMVideoForConditionalGeneration",
+                        "WeMMVideoMoeForConditionalGeneration",
+                    )
+                ):
+                    audio_placeholder = "<|audio_start|><|audio_pad|><|audio_end|>"
                 # Process content based on detected template format
                 processed_msg = process_content_for_template_format(
                     msg_dict,
@@ -3835,6 +3845,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     audio_data,
                     modalities,
                     media_placeholders=media_placeholders,
+                    audio_placeholder=audio_placeholder,
                 )
 
                 if not self.is_gigachat4:

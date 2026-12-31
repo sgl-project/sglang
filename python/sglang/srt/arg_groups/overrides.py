@@ -428,6 +428,8 @@ _MAMBA_RADIX_CACHE_ARCHS = frozenset(
         "InternS2PreviewForConditionalGeneration",
         "InternS2MobiusForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
+        "WeMMVideoForConditionalGeneration",
+        "WeMMVideoMoeForConditionalGeneration",
         # Text-only entries of the same hybrid stack (models/qwen3_5_text.py);
         # Qwen3.8-2.4T-A95B ships as Qwen3_5MoeForCausalLM.
         "Qwen3_5MoeForCausalLM",
@@ -458,6 +460,8 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
     {
         "KimiLinearForCausalLM",
         "Qwen3_5ForConditionalGeneration",
+        "WeMMVideoForConditionalGeneration",
+        "WeMMVideoMoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         # Text-only entries of the same hybrid stack (models/qwen3_5_text.py);
         # Qwen3.8-2.4T-A95B ships as Qwen3_5MoeForCausalLM.
@@ -1263,7 +1267,6 @@ def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
 
 @register_post_process
 def _sparse_head_overlap_disable(view: Any) -> dict:
-
     if envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set():
         logger.warning(
             "Overlap scheduler is disabled when using sparse head for embedding model."
@@ -1293,6 +1296,8 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
         "InternS2PreviewForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
+        "WeMMVideoForConditionalGeneration",
+        "WeMMVideoMoeForConditionalGeneration",
         "NemotronHForCausalLM",
         "NemotronHPuzzleForCausalLM",
         "NemotronH_Nano_Omni_Reasoning_V3",
@@ -2523,7 +2528,6 @@ _A2A_EP_SPANNING_BACKENDS = frozenset(
 
 @register_post_process
 def _a2a_backend_overrides(view: Any) -> dict:
-
     moe_a2a_backend = view.moe_a2a_backend
     if view.enable_waterfill and moe_a2a_backend not in ("deepep", "megamoe"):
         logger.warning(

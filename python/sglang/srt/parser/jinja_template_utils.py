@@ -202,6 +202,8 @@ def _append_image_data(chunk: dict, image_data: list, modalities: list) -> None:
 
 def _append_video_data(chunk: dict, video_data: list, modalities: list) -> None:
     video_obj = chunk.get("video_url") or {}
+    if isinstance(video_obj, str):
+        video_obj = {"url": video_obj}
     mdp = video_obj.get("max_dynamic_patch", None)
     preprocess_kwargs = {
         key: video_obj[key]
@@ -212,7 +214,7 @@ def _append_video_data(chunk: dict, video_data: list, modalities: list) -> None:
         preprocess_kwargs["max_dynamic_patch"] = mdp
     max_long_side_pixel = video_obj.get("max_long_side_pixel")
     if not preprocess_kwargs and max_long_side_pixel is None:
-        video_data.append(chunk["video_url"]["url"])
+        video_data.append(video_obj["url"])
     else:
         # VideoData survives load_video on every processor; a
         # plain dict only the GLM consumer understands.
@@ -337,6 +339,7 @@ def process_content_for_template_format(
     modalities: list,
     use_dpsk_v32_encoding: bool = False,
     media_placeholders: Optional[dict[str, str]] = None,
+    audio_placeholder: str | None = None,
 ) -> dict:
     """
     Process message content based on detected template format.
@@ -374,14 +377,83 @@ def process_content_for_template_format(
                     _append_image_data(chunk, image_data, modalities)
                     # Normalize to simple 'image' type for template compatibility
                     processed_content_parts.append({"type": "image"})
-                elif chunk_type == "video_url":
-                    _append_video_data(chunk, video_data, modalities)
+                elif chunk_type in ("video_url", "video_audio_url"):
+                    video_obj = chunk.get("video_url") or {}
+                    if isinstance(video_obj, str):
+                        video_obj = {"url": video_obj}
+                    paired_audio = chunk.get("audio_url")
+                    if isinstance(paired_audio, dict):
+                        paired_audio = paired_audio.get("url")
+                    if not video_obj.get("url"):
+                        if chunk_type != "video_audio_url" or not paired_audio:
+                            raise ValueError("Video part requires a video URL")
+                        audio_data.append(paired_audio)
+                        processed_content_parts.append(
+                            {"type": "text", "text": audio_placeholder}
+                            if audio_placeholder is not None
+                            else {"type": "audio"}
+                        )
+                        continue
+                    if audio_placeholder is None:
+                        if paired_audio:
+                            raise ValueError(
+                                "Paired audio in video_audio_url is only supported for WeMM models"
+                            )
+                        _append_video_data(chunk, video_data, modalities)
+                    else:
+                        video_options = {
+                            key: video_obj[key]
+                            for key in (
+                                "max_dynamic_patch",
+                                "min_dynamic_patch",
+                                "fps",
+                                "num_frames",
+                                "nframes",
+                                "min_frames",
+                                "max_frames",
+                                "total_pixels",
+                                "min_pixels",
+                                "max_pixels",
+                                "use_audio",
+                                "audio",
+                            )
+                            if video_obj.get(key) is not None
+                        }
+                        if paired_audio:
+                            # Same-part audio rides the video modality, preserving
+                            # the interleaved WeMM video/audio token layout.
+                            video_options["audio"] = paired_audio
+                        if chunk.get("uuid") is not None:
+                            video_options["uuid"] = str(chunk["uuid"])
+                        video_data.append(
+                            {"url": video_obj["url"], **video_options}
+                            if video_options
+                            else video_obj["url"]
+                        )
+                        if chunk.get("modalities"):
+                            modalities.append(chunk.get("modalities"))
                     # Normalize to simple 'video' type for template compatibility
                     processed_content_parts.append({"type": "video"})
                 elif chunk_type == "audio_url":
-                    audio_data.append(chunk["audio_url"]["url"])
+                    audio_options = chunk["audio_url"]
+                    options = {}
+                    if audio_placeholder is not None:
+                        value = chunk.get("timestamp_interval_sec")
+                        if value is None:
+                            value = audio_options.get("timestamp_interval_sec")
+                        if value is not None:
+                            options["timestamp_interval_sec"] = value
+                    audio_data.append(
+                        {"url": audio_options["url"], **options}
+                        if options
+                        else audio_options["url"]
+                    )
                     # Normalize to simple 'audio' type
-                    processed_content_parts.append({"type": "audio"})
+                    processed_content_parts.append(
+                        {"type": "text", "text": audio_placeholder}
+                        if audio_placeholder is not None
+                        else {"type": "audio"}
+                    )
                 elif chunk_type in ("text", "input_text"):
                     # For v32 encoding, collect text parts separately
                     if use_dpsk_v32_encoding:

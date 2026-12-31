@@ -1,0 +1,186 @@
+---
+title: WeMM-Video
+description: "Deploy Tencent WeMM-Video with SGLang — native text, image, audio, and video-with-sound requests using a verified single-H20 BF16 recipe."
+tag: NEW
+modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+Use a Python environment built from an SGLang source tree that contains native WeMM-Video support. The smoke run below used the `feat/wemm-video-native` branch; this page does not assert support in a tagged release.
+
+```bash Command
+cd /path/to/sglang
+python -m pip install -e "python"
+python -m pip install openai
+```
+
+</Accordion>
+
+Set **WeMM-Video checkpoint path** in the command panel to your local release checkpoint. The verified recipe uses one NVIDIA H20 GPU and does not set a tensor-parallelism flag. The API model name is `wemm-video`, independently of the checkpoint directory.
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/tencent/wemm-video.jsx";
+
+<Deployment config={config} />
+
+## Playground
+
+The Playground can override tensor parallelism for experimentation. Only the single-H20 recipe without an explicit TP flag was smoke-tested; other TP values are not verified by this page.
+
+import { Playground } from "/src/snippets/_playground.jsx";
+
+<Playground config={config} />
+
+## 1. Model introduction
+
+**WeMM-Video 1.5** is a Tencent multimodal model that accepts text, images, audio, and video, including a video's soundtrack, and generates text responses. SGLang's native integration reuses its Qwen3.5 language and vision paths and loads the audio encoder from the same checkpoint.
+
+The release checkpoint's `WeMMProcessor` performs media decoding, sampling, feature extraction, and token expansion. Keep its processor and configuration files together with the weights, and pass `--trust-remote-code` so SGLang can load them.
+
+## 2. Configuration tips
+
+- **Precision and attention** — The verified H20 recipe uses `--dtype bfloat16`, `--attention-backend triton`, `--linear-attn-backend triton`, and `--mm-attention-backend triton_attn`.
+- **CPU preprocessing** — `--mm-preprocessing-device cpu` matches the release processor's CPU media decoding and extraction path.
+- **Per-request media limits** — The launch command sets `--limit-mm-data-per-request` to one image, one video, and one audio clip per request. A video's extracted soundtrack does not require a separate `audio_url` part.
+- **Video soundtracks** — Set `use_audio: True` inside the `video_url` object. Without it, the video request follows the visual-only path.
+
+## 3. Advanced usage
+
+Start the server on port `30000`, replace the example URLs with HTTP(S) URLs accessible to the server, and run the following requests with the OpenAI Python client.
+
+<Accordion title="Text, image, audio, and video-with-sound examples (Python)">
+
+```python Example
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+
+def chat(content):
+    response = client.chat.completions.create(
+        model="wemm-video",
+        messages=[{"role": "user", "content": content}],
+    )
+    return response.choices[0].message.content
+
+
+print("Text:", chat("Introduce yourself in one sentence."))
+
+print(
+    "Image:",
+    chat(
+        [
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.com/earth.jpg"},
+            },
+            {"type": "text", "text": "Which planet is shown? Answer with one word."},
+        ]
+    ),
+)
+
+print(
+    "Audio:",
+    chat(
+        [
+            {
+                "type": "audio_url",
+                "audio_url": {"url": "https://example.com/speech.mp3"},
+            },
+            {"type": "text", "text": "Transcribe this audio."},
+        ]
+    ),
+)
+
+print(
+    "Video with sound:",
+    chat(
+        [
+            {
+                "type": "video_url",
+                "video_url": {
+                    "url": "https://example.com/clip-with-sound.mp4",
+                    "use_audio": True,
+                },
+            },
+            {
+                "type": "text",
+                "text": "Summarize the video and describe what is said.",
+            },
+        ]
+    ),
+)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+The image response from the H20 smoke run was:
+
+```text Output
+Earth
+```
+
+</Accordion>
+
+### 3.1 H20 smoke coverage
+
+The following results come from one H20 smoke run of the recipe above. They establish request coverage only. Prompt-token counts include text and media tokens; they are not latency or throughput measurements.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "24%"}} />
+    <col style={{width: "30%"}} />
+    <col style={{width: "20%"}} />
+    <col style={{width: "26%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Request</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Observed result</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Prompt tokens</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Media tokens</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Text</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Completed</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>—</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>—</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Image</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Returned <code>Earth</code></td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>424</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>400 image</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Audio</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Transcription completed</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>404</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>300 audio</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Video only</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Completed</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>3,145</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2,640 video</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Video with audio</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Completed</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>3,746</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>600 audio + 2,640 video</td>
+    </tr>
+  </tbody>
+</table>
