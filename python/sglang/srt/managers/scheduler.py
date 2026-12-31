@@ -2226,7 +2226,11 @@ class Scheduler(
 
     def init_deterministic_inference_config(self):
         """Initialize deterministic inference configuration for different attention backends."""
-        if not get_exec().deterministic.enable_deterministic_inference:
+        # dLLM admission cuts at block boundaries and cannot apply a second alignment.
+        if (
+            self.dllm_config is not None
+            or not get_exec().deterministic.enable_deterministic_inference
+        ):
             self.truncation_align_size = None
             return
 

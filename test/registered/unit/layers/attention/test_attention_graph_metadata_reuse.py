@@ -2,17 +2,21 @@
 
 import unittest
 from functools import partial
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention import flashinfer_backend as fi
 from sglang.srt.layers.attention import flashinfer_mla_backend as mla
 from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -67,17 +71,67 @@ class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
                 self.assertIsNot(getattr(backend.forward_metadata, field), first)
 
     def test_dllm_graph_metadata_matches_paged_prefill_mode(self):
-        for use_paged in (False, True):
-            with self.subTest(use_paged=use_paged):
-                backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
-                backend.prefill_cuda_graph_metadata = {}
-                backend.dllm_graph_ragged_wrappers = []
-                backend.use_paged = use_paged
-                backend._create_prefill_wrappers = lambda bs, use_custom_mask=False: [
-                    object()
-                ]
-                backend._prepare_cuda_graph_metadata(
-                    2, 8, ForwardMode.DLLM_EXTEND, None
+        """Deterministic replay must not introduce a KV merge as the prefix grows."""
+        runner = Mock(device="cpu", sliding_window_size=None, is_draft_worker=False)
+        # Short contexts disable split-KV for decode even without determinism.
+        runner.req_to_token_pool = SimpleNamespace(size=1, row_width=128)
+        runner.token_to_kv_pool.layer_router.sub_pool.return_value = None
+        runner.token_to_kv_pool_allocator.get_kvcache.return_value = (
+            runner.token_to_kv_pool
+        )
+        runner.model_config.hf_config.architectures = []
+        runner.model_config.is_encoder_decoder = False
+        runner.model_config.num_attention_heads = 8
+        runner.model_config.get_max_num_attention_heads.return_value = 8
+        runner.model_config.get_num_kv_heads.return_value = 2
+
+        def plan(
+            qo, kv, *args, fixed_split_size=None, disable_split_kv=False, **kwargs
+        ):
+            plans.append((qo.tolist(), kv.tolist(), fixed_split_size, disable_split_kv))
+
+        wrapper = SimpleNamespace(begin_forward=plan)
+        for deterministic, use_paged in product((False, True), repeat=2):
+            with (
+                self.subTest(deterministic=deterministic, use_paged=use_paged),
+                published_topology(enable_deterministic_inference=deterministic),
+                envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.override(64),
+                envs.SGLANG_FLASHINFER_USE_PAGED.override(use_paged),
+                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.override(1),
+                patch.object(
+                    fi.DllmConfig,
+                    "from_server_args",
+                    return_value=SimpleNamespace(block_size=4),
+                ),
+                patch.multiple(
+                    fi,
+                    create=True,
+                    get_buffer=Mock(),
+                    should_use_tensor_core=Mock(return_value=True),
+                    BatchDecodeWithPagedKVCacheWrapper=Mock(),
+                    BatchPrefillWithPagedKVCacheWrapper=Mock(),
+                    BatchPrefillWithRaggedKVCacheWrapper=Mock(return_value=wrapper),
+                ),
+            ):
+                plans = []
+                backend = FlashInferAttnBackend(runner)
+                backend.prefill_cuda_graph_metadata[1] = [wrapper]
+                for capture, length in ((True, 4), (False, 100)):
+                    batch = ForwardBatch(
+                        forward_mode=ForwardMode.DLLM_EXTEND,
+                        batch_size=1,
+                        input_ids=torch.arange(4),
+                        req_pool_indices=torch.tensor([0]),
+                        seq_lens=torch.tensor([length]),
+                        seq_lens_sum=length,
+                        positions=torch.arange(4),
+                        out_cache_loc=None,
+                    )
+                    backend.init_forward_metadata_out_graph(batch, in_capture=capture)
+                # Ragged mode plans the current block and the paged prefix separately.
+                kv_lens = (4, 100) if use_paged else (4, 0, 4, 96)
+                self.assertEqual(
+                    plans, [([0, 4], [0, n], None, deterministic) for n in kv_lens]
                 )
                 self.assertEqual(backend.forward_metadata.use_ragged, not use_paged)
 
