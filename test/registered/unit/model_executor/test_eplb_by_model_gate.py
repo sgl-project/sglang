@@ -1,17 +1,16 @@
 """A model that places its own experts under --enable-eplb (eplb_by_model) gets no generic EPLBManager:
 its rebalance would read model.routed_experts_weights_of_layer, which such a model does not have."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.model_executor import model_runner
 from sglang.srt.runtime_context import get_context
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestEplbByModelGate(CustomTestCase):
