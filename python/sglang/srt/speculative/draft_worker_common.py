@@ -91,20 +91,35 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     )
 
 
-def _build_draft_model_config(
-    *,
+def build_draft_model_config(
     server_args: ServerArgs,
+    *,
     target_model_config: ModelConfig,
+    draft_model_path: Optional[str] = None,
+    draft_model_revision: Optional[str] = None,
 ) -> ModelConfig:
     from sglang.srt.configs.model_config import ModelConfig
 
     return ModelConfig.from_server_args(
         server_args,
-        model_path=get_spec().speculative_draft_model_path,
-        model_revision=get_spec().speculative_draft_model_revision,
+        model_path=draft_model_path,
+        model_revision=draft_model_revision,
         is_draft_model=True,
         # The draft runs at absolute target positions.
         context_length=target_model_config.context_len,
+    )
+
+
+def _build_draft_model_config(
+    *,
+    server_args: ServerArgs,
+    target_model_config: ModelConfig,
+) -> ModelConfig:
+    return build_draft_model_config(
+        server_args,
+        target_model_config=target_model_config,
+        draft_model_path=get_spec().speculative_draft_model_path,
+        draft_model_revision=get_spec().speculative_draft_model_revision,
     )
 
 

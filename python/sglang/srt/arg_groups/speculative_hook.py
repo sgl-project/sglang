@@ -18,6 +18,7 @@ from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     dspark_dp_a2a_backends,
     intel_xpu_mha_limits,
+    local_worker_gpu_ids,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -37,9 +38,11 @@ from sglang.srt.configs.attention_execution import (
 )
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.allocation_sizing import req_to_token_row_width
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.speculative.draft_worker_common import build_draft_model_config
 from sglang.srt.utils.device import (
     get_device_core_count,
     get_device_memory_capacity,
@@ -165,41 +168,22 @@ def _a2a_max_running_requests(
     return tightest
 
 
-def _draft_model_config_of(
-    server_args: ServerArgs,
-    view: Any,
-    target_config: Any,
-) -> Any:
-    """Resolve and memoize the draft ModelConfig when separate from the target."""
-    draft_path = view.speculative_draft_model_path
-    if draft_path is None or draft_path == view.model_path:
-        return target_config
-    memo = getattr(server_args, "_draft_model_config", None)
-    built_from = getattr(server_args, "_draft_model_config_built_from", None)
-    if memo is not None and built_from is None:
-        return memo
-    key = (
-        draft_path,
-        view.speculative_draft_model_revision,
-        target_config.context_len,
+def _effective_sliding_window(model_config: Any, view: Any, *, is_draft: bool) -> int:
+    """Resolve the runner's effective sliding window size from model config and server args."""
+    if is_draft and view.speculative_draft_window_size is not None:
+        architectures = getattr(model_config.hf_config, "architectures", None) or ()
+        if "LlamaForCausalLMEagle3" in architectures:
+            return int(view.speculative_draft_window_size)
+    return int(
+        model_config.sliding_window_size
+        or getattr(model_config, "attention_chunk_size", None)
+        or 0
     )
-    if memo is not None and built_from == key:
-        return memo
-    from sglang.srt.configs.model_config import ModelConfig
-
-    draft_config = ModelConfig.from_server_args(
-        server_args,
-        model_path=draft_path,
-        model_revision=view.speculative_draft_model_revision,
-        is_draft_model=True,
-        context_length=target_config.context_len,
-    )
-    server_args._draft_model_config = draft_config
-    server_args._draft_model_config_built_from = key
-    return draft_config
 
 
-def _triton_decode_value_dims(model_config: Any) -> tuple[int, ...]:
+def _triton_decode_value_dims(
+    model_config: Any, *, sliding_window: int
+) -> tuple[int, ...]:
     """Value widths allocated as float32 split-KV partials in TritonAttnBackend."""
     from sglang.srt.configs.model_config import AttentionArch
 
@@ -207,8 +191,7 @@ def _triton_decode_value_dims(model_config: Any) -> tuple[int, ...]:
         return (int(model_config.kv_lora_rank),)
     full_v = int(model_config.v_head_dim)
     swa_v = int(model_config.swa_v_head_dim)
-    sliding_window = model_config.sliding_window_size
-    if sliding_window is not None and sliding_window > 0 and swa_v != full_v:
+    if sliding_window > 0 and swa_v != full_v:
         return (full_v, swa_v)
     return (full_v,)
 
@@ -284,20 +267,41 @@ def _speculative_graph_buffer_bytes_per_req(
     target_config = model_config_of(server_args)
     context_len = int(view.context_length or target_config.context_len)
     vocab_size = int(target_config.vocab_size)
-    target_window = int(target_config.sliding_window_size or 0)
+    topk = max(1, int(view.speculative_eagle_topk or 1))
+    dcp_size = max(1, int(view.dcp_size or 1))
+    row_width = req_to_token_row_width(
+        context_len,
+        page_size=max(1, int(view.page_size or 1)),
+        attn_dcp_size=dcp_size,
+        speculative_algorithm=algo,
+        speculative_num_steps=int(view.speculative_num_steps or 1),
+        speculative_eagle_topk=topk,
+        max_draft_tokens=draft_tokens,
+    )
+    target_window = _effective_sliding_window(target_config, view, is_draft=False)
     # TboAttnBackend initializes the primary and both children with full max_bs.
     target_graph_copies = 3 if view.enable_two_batch_overlap else 1
-    topk = max(1, int(view.speculative_eagle_topk or 1))
 
     uses_draft_triton = (
         draft_decode_uses_triton or frozen_kv_uses_triton or draft_extend_uses_triton
     )
-    draft_config = (
-        _draft_model_config_of(server_args, view, target_config)
-        if uses_draft_triton
-        else target_config
-    )
-    draft_window = int(draft_config.sliding_window_size or 0)
+    if uses_draft_triton:
+        draft_path = view.speculative_draft_model_path or view.model_path
+        draft_revision = (
+            view.speculative_draft_model_revision
+            if view.speculative_draft_model_path
+            else view.revision
+        )
+        draft_config = build_draft_model_config(
+            server_args,
+            target_model_config=target_config,
+            draft_model_path=draft_path,
+            draft_model_revision=draft_revision,
+        )
+        draft_window = _effective_sliding_window(draft_config, view, is_draft=True)
+    else:
+        draft_config = target_config
+        draft_window = 0
 
     decode_partials_per_req = 0
     if draft_decode_uses_triton or frozen_kv_uses_triton:
@@ -306,7 +310,7 @@ def _speculative_graph_buffer_bytes_per_req(
         draft_dcp_size = attention_dcp_size(
             backend="triton",
             model_config=draft_config,
-            dcp_size=max(1, int(view.dcp_size or 1)),
+            dcp_size=dcp_size,
             is_draft_worker=True,
             is_dspark=algo == "DSPARK",
             is_hip=platform.is_hip,
@@ -321,16 +325,27 @@ def _speculative_graph_buffer_bytes_per_req(
             if view.enable_deterministic_inference
             else view.triton_attention_split_tile_size
         )
+        draft_use_mla = draft_config.attention_arch == AttentionArch.MLA
+        sm_count = 0
+        if (
+            draft_use_mla
+            and not platform.is_xpu
+            and not (split_tile_size is not None and split_tile_size > 0)
+        ):
+            gpu_ids = local_worker_gpu_ids(view) or [int(view.base_gpu_id)]
+            sm_count = max(get_device_core_count(gpu_id) for gpu_id in gpu_ids)
         max_kv_splits = resolve_triton_max_kv_splits(
             base_max_kv_splits=int(view.triton_attention_num_kv_splits or 8),
-            max_kv_len=context_len,
+            max_kv_len=row_width,
             split_tile_size=split_tile_size,
-            use_mla=draft_config.attention_arch == AttentionArch.MLA,
-            sm_count=get_device_core_count(),
+            use_mla=draft_use_mla,
+            sm_count=sm_count,
             is_xpu=platform.is_xpu,
             is_gfx942=is_gfx942_supported(),
         )
-        value_dims = _triton_decode_value_dims(draft_config)
+        value_dims = _triton_decode_value_dims(
+            draft_config, sliding_window=draft_window
+        )
         # float32 attn_logits (sum of value widths) + float32 attn_lse (1)
         decode_partials_per_req = (
             topk * local_heads * max_kv_splits * (sum(value_dims) + 1) * 4
@@ -342,22 +357,22 @@ def _speculative_graph_buffer_bytes_per_req(
 
         # target_verify: kv_indices (int64) + window rail + FULL_MASK verify_mask (uint8)
         if target_uses_triton:
-            target_bytes = (context_len + target_window) * 8 + verify_width * (
-                context_len + verify_width
+            target_bytes = (row_width + target_window) * 8 + verify_width * (
+                row_width + verify_width
             )
             total_bytes += target_graph_copies * target_bytes
 
         # draft_extend: kv_indices (int64) + window rail, once per step in multi-layer EAGLE
         if draft_extend_uses_triton:
             extend_copies = steps if view.enable_multi_layer_eagle else 1
-            total_bytes += extend_copies * (context_len + draft_window) * 8
+            total_bytes += extend_copies * (row_width + draft_window) * 8
 
         # DFLASH / DSPARK draft verify: compact table when draft window is set
         if dflash_draft_uses_triton:
             dflash_kv_len = (
-                min(context_len, int(view.speculative_draft_window_size))
+                min(row_width, int(view.speculative_draft_window_size))
                 if view.speculative_draft_window_size is not None
-                else context_len
+                else row_width
             )
             total_bytes += dflash_kv_len * 8
 
@@ -366,14 +381,14 @@ def _speculative_graph_buffer_bytes_per_req(
             if draft_decode_uses_triton:
                 # TritonMultiStepDraftBackend allocates full req_to_token_pool row
                 # width per step regardless of --speculative-draft-window-size.
-                total_bytes += steps * topk * context_len * 8
+                total_bytes += steps * topk * row_width * 8
                 if draft_window > 0:
                     total_bytes += (
                         steps * topk * draft_window * 8
-                        + (steps - 1) * topk * context_len * 8
+                        + (steps - 1) * topk * row_width * 8
                     )
             else:
-                total_bytes += topk * (context_len + draft_window) * 8
+                total_bytes += topk * (row_width + draft_window) * 8
             total_bytes += decode_partials_per_req
 
         # Rejection sampling draft_probs buffer + per-step outputs in graph pool

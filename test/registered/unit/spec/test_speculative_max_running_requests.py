@@ -695,20 +695,33 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
             attention_arch=attention_arch,
             kv_lora_rank=kv_lora_rank,
         )
-        if draft_model_config is not None:
-            args._draft_model_config = draft_model_config
+        effective_draft = (
+            args._model_config if draft_model_config is None else draft_model_config
+        )
+        core_count_patch = (
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_core_count",
+                side_effect=sm_count,
+            )
+            if callable(sm_count)
+            else patch(
+                "sglang.srt.arg_groups.speculative_hook.get_device_core_count",
+                return_value=sm_count,
+            )
+        )
         with (
             patch(
                 "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
                 return_value=gpu_mem_mb,
             ),
-            patch(
-                "sglang.srt.arg_groups.speculative_hook.get_device_core_count",
-                return_value=sm_count,
-            ),
+            core_count_patch,
             patch(
                 "sglang.srt.arg_groups.speculative_hook.is_gfx942_supported",
                 return_value=is_gfx942,
+            ),
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.build_draft_model_config",
+                return_value=effective_draft,
             ),
         ):
             handle_speculative_decoding(args)
@@ -1059,8 +1072,159 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
             speculative_adaptive_config="/nonexistent/adaptive_config.json",
             mem_fraction_static=0.86,
         )
-        with self.assertRaises(FileNotFoundError):
+        with (
+            patch(
+                "sglang.srt.arg_groups.speculative_hook.build_draft_model_config",
+                return_value=bad_args._model_config,
+            ),
+            self.assertRaises(FileNotFoundError),
+        ):
             _speculative_graph_buffer_bytes_per_req(bad_args, bad_args, 4, 1)
+
+    def test_vram_headroom_row_width_eagle3_window_bundled_draft_and_gpu_ids(self):
+        # F1: Decode-ahead row width at context_len=4096 (row_width=4104) crosses
+        # the 128 -> 256 MLA split boundary on 132 SMs.
+        mla_4096_cap = self._resolve_with_model_dims(
+            81559,
+            model_arch="DeepseekV3ForCausalLM",
+            attention_arch=AttentionArch.MLA,
+            context_len=4096,
+            num_heads=64,
+            head_dim=192,
+            v_head_dim=128,
+            kv_lora_rank=512,
+            vocab_size=129280,
+            tp_size=1,
+            sm_count=132,
+            attention_backend="triton",
+            mem_fraction_static=0.90,
+        )
+        # 256 splits * 64 heads * 513 * 4 B = 32.06 MiB/req -> 1794 / 32.27 = 55 -> 48
+        # (raw ctx=4096 with 128 splits would only charge 16.03 MiB/req -> 104).
+        self.assertEqual(mla_4096_cap, 48)
+
+        # F2: LlamaForCausalLMEagle3 gets its runner sliding window from
+        # --speculative-draft-window-size even when the checkpoint has none.
+        eagle3_draft = _mock_model_config(
+            model_arch="LlamaForCausalLMEagle3",
+            context_len=262144,
+            num_heads=16,
+            head_dim=256,
+            v_head_dim=256,
+            sliding_window_size=None,
+            vocab_size=248320,
+        )
+        eagle3_windowed = self._resolve_with_model_dims(
+            81559,
+            tp_size=2,
+            speculative_algorithm="EAGLE3",
+            speculative_draft_window_size=4096,
+            draft_model_config=eagle3_draft,
+            attention_backend="triton",
+            enable_deterministic_inference=True,
+            speculative_use_rejection_sampling=True,
+            mem_fraction_static=0.86,
+        )
+        # Adds 2 full-width window rows + 3*4096 clipped rows -> tighter than 112.
+        self.assertEqual(eagle3_windowed, 96)
+
+        # F3: Bundled drafts (same checkpoint path) still run configure_draft_model()
+        # so Dots3 NEXTN uses its SWA head count (32) rather than target heads (64).
+        from sglang.srt.configs.dots3 import Dots3Config
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            Dots3Config(
+                architectures=["Dots3NoteForCausalLM"],
+                num_hidden_layers=2,
+                layer_types=["full_attention", "sliding_attention"],
+                max_position_embeddings=131072,
+                num_attention_heads=64,
+                num_key_value_heads=64,
+                swa_num_attention_heads=32,
+                swa_num_key_value_heads=32,
+                kv_lora_rank=512,
+                swa_kv_lora_rank=512,
+                sliding_window_size=512,
+                vocab_size=152064,
+            ).save_pretrained(tmp_dir)
+            dots_args = ServerArgs(
+                model_path=tmp_dir,
+                device="cuda",
+                page_size=1,
+                tp_size=2,
+                attention_backend="triton",
+                speculative_algorithm="NEXTN",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+                mem_fraction_static=0.88,
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                    return_value=81559,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.get_device_core_count",
+                    return_value=132,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.is_gfx942_supported",
+                    return_value=False,
+                ),
+            ):
+                handle_speculative_decoding(dots_args)
+            # With 32 SWA heads (16 local at TP2), 256 splits costs ~8.0 MiB/req
+            # (total ~16.5 MiB/req -> 128), whereas 64 target heads would cap at 80.
+            self.assertEqual(resolution_result(dots_args, "max_running_requests"), 128)
+
+        # F4: Assigned worker GPU IDs (base_gpu_id, gpu_id_step) drive SM probing
+        # instead of hardcoded GPU 0.
+        probed_gpu_ids: list[int] = []
+
+        def _sm_by_gpu(gpu_id: int = 0) -> int:
+            probed_gpu_ids.append(gpu_id)
+            return {0: 114, 1: 132, 3: 132}[gpu_id]
+
+        cap_gpu1 = self._resolve_with_model_dims(
+            81559,
+            model_arch="DeepseekV3ForCausalLM",
+            attention_arch=AttentionArch.MLA,
+            context_len=131072,
+            num_heads=32,
+            head_dim=192,
+            v_head_dim=128,
+            kv_lora_rank=512,
+            vocab_size=129280,
+            tp_size=1,
+            base_gpu_id=1,
+            sm_count=_sm_by_gpu,
+            attention_backend="triton",
+            mem_fraction_static=0.88,
+        )
+        self.assertEqual(probed_gpu_ids, [1])
+        # GPU 1 has 132 SMs -> 256 splits -> 96 (GPU 0's 114 SMs would give 128).
+        self.assertEqual(cap_gpu1, 96)
+
+        probed_gpu_ids.clear()
+        self._resolve_with_model_dims(
+            81559,
+            model_arch="DeepseekV3ForCausalLM",
+            attention_arch=AttentionArch.MLA,
+            context_len=131072,
+            num_heads=64,
+            head_dim=192,
+            v_head_dim=128,
+            kv_lora_rank=512,
+            vocab_size=129280,
+            tp_size=2,
+            base_gpu_id=1,
+            gpu_id_step=2,
+            sm_count=_sm_by_gpu,
+            attention_backend="triton",
+            mem_fraction_static=0.88,
+        )
+        self.assertEqual(probed_gpu_ids, [1, 3])
 
 
 if __name__ == "__main__":

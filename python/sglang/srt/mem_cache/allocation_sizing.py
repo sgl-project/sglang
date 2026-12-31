@@ -35,6 +35,44 @@ def get_alloc_page_size() -> int:
     return get_schedule().page_size * get_parallel().attn_dcp_size
 
 
+def decode_ahead_for_config(
+    *,
+    alloc_page_size: int,
+    speculative_algorithm: str | None,
+    speculative_num_steps: int | None = None,
+    speculative_eagle_topk: int | None = None,
+    max_draft_tokens: int | None = None,
+) -> int:
+    """Pure decode-ahead calculation shared by runtime pools and pre-publish sizing."""
+    if speculative_algorithm is None:
+        return 1
+    spec_steps = speculative_num_steps or 1
+    spec_topk = speculative_eagle_topk or 1
+
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    spec_algo = SpeculativeAlgorithm.from_string(speculative_algorithm)
+    if spec_algo.is_uno():
+        if max_draft_tokens is None:
+            raise RuntimeError("UNO requires speculative_num_draft_tokens")
+        # UNO retains an additional clean-root position beside Q/F draft slots.
+        write_len = max_draft_tokens + 1
+    elif alloc_page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
+        # A decode step writes max(topk * num_steps, num_draft_tokens).
+        write_len = max(spec_steps * spec_topk, max_draft_tokens)
+    else:
+        # spec v2 tree (page>1, topk>1): worst-case page-aligned footprint per
+        # topk branch is ceil((page_size-1 + num_steps) / page) pages, each branch
+        # duplicated -- reserve for all topk branches.
+        num_new_pages_per_topk = (
+            (alloc_page_size - 1) + spec_steps + alloc_page_size - 1
+        ) // alloc_page_size
+        write_len = max(
+            num_new_pages_per_topk * alloc_page_size * spec_topk, max_draft_tokens
+        )
+    return 2 * write_len
+
+
 def get_decode_ahead() -> int:
     """Tokens a decode allocation runs ahead of kv_committed_len, before page
     rounding: one for a non-speculative step, twice one step's write for a
@@ -46,31 +84,13 @@ def get_decode_ahead() -> int:
     spec = get_spec()
     if spec.speculative_algorithm is None:
         return 1
-    spec_steps = spec.speculative_num_steps or 1
-    spec_topk = spec.speculative_eagle_topk or 1
-    spec_tokens = max_speculative_num_draft_tokens()
-    page_size = get_alloc_page_size()
-
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-    spec_algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
-    if spec_algo.is_uno():
-        if spec_tokens is None:
-            raise RuntimeError("UNO requires speculative_num_draft_tokens")
-        # UNO retains an additional clean-root position beside Q/F draft slots.
-        write_len = spec_tokens + 1
-    elif page_size == 1 or spec_topk == 1 or not spec_algo.has_draft_kv():
-        # A decode step writes max(topk * num_steps, num_draft_tokens).
-        write_len = max(spec_steps * spec_topk, spec_tokens)
-    else:
-        # spec v2 tree (page>1, topk>1): worst-case page-aligned footprint per
-        # topk branch is ceil((page_size-1 + num_steps) / page) pages, each branch
-        # duplicated -- reserve for all topk branches.
-        num_new_pages_per_topk = (
-            (page_size - 1) + spec_steps + page_size - 1
-        ) // page_size
-        write_len = max(num_new_pages_per_topk * page_size * spec_topk, spec_tokens)
-    return 2 * write_len
+    return decode_ahead_for_config(
+        alloc_page_size=get_alloc_page_size(),
+        speculative_algorithm=spec.speculative_algorithm,
+        speculative_num_steps=spec.speculative_num_steps,
+        speculative_eagle_topk=spec.speculative_eagle_topk,
+        max_draft_tokens=max_speculative_num_draft_tokens(),
+    )
 
 
 def decode_alloc_targets(reqs, *, page_size: int):
@@ -120,6 +140,28 @@ def get_spec_decode_headroom(page_size: int) -> int:
     if not algorithm.is_dflash_family():
         return 0
     return spec_decode_headroom_pages() * page_size
+
+
+def req_to_token_row_width(
+    context_len: int,
+    *,
+    page_size: int,
+    attn_dcp_size: int = 1,
+    speculative_algorithm: str | None = None,
+    speculative_num_steps: int | None = None,
+    speculative_eagle_topk: int | None = None,
+    max_draft_tokens: int | None = None,
+) -> int:
+    """Pre-publish counterpart of :func:`get_req_to_token_row_width`."""
+    alloc_page_size = page_size * attn_dcp_size
+    ahead = decode_ahead_for_config(
+        alloc_page_size=alloc_page_size,
+        speculative_algorithm=speculative_algorithm,
+        speculative_num_steps=speculative_num_steps,
+        speculative_eagle_topk=speculative_eagle_topk,
+        max_draft_tokens=max_draft_tokens,
+    )
+    return context_len + ahead + alloc_page_size - 1
 
 
 def get_req_to_token_row_width(context_len: int) -> int:

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.arg_groups.speculative_hook import (
     _speculative_graph_buffer_bytes_per_req,
 )
@@ -26,6 +27,7 @@ from sglang.srt.layers.attention.triton_backend import (
     TritonAttnBackend,
     TritonMultiStepDraftBackend,
 )
+from sglang.srt.mem_cache.allocation_sizing import req_to_token_row_width
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     _disable_decode_graph_buffers,
@@ -45,12 +47,15 @@ def _make_model_runner(
     server_args: ServerArgs,
     max_bs: int = 8,
     max_kv_len: int = 64,
+    context_len: int | None = None,
+    model_arch: str = "LlamaForCausalLM",
     num_head: int = 4,
     num_kv_head: int = 2,
     head_dim: int = 32,
     v_head_dim: int = 32,
     swa_v_head_dim: int = 32,
     sliding_window_size: int | None = None,
+    config_sliding_window_size: int | None = None,
     attention_arch: AttentionArch = AttentionArch.MHA,
     kv_lora_rank: int | None = None,
     is_draft_worker: bool = False,
@@ -59,6 +64,11 @@ def _make_model_runner(
 ):
     buf_v_dim = kv_lora_rank if attention_arch == AttentionArch.MLA else v_head_dim
     value_buf = torch.zeros((1, num_kv_head, buf_v_dim), dtype=torch.bfloat16)
+    cfg_window = (
+        sliding_window_size
+        if config_sliding_window_size is None
+        else config_sliding_window_size
+    )
     return SimpleNamespace(
         server_args=server_args,
         device="cpu",
@@ -90,10 +100,10 @@ def _make_model_runner(
         ),
         model_config=SimpleNamespace(
             attention_arch=attention_arch,
-            context_len=max_kv_len,
+            context_len=max_kv_len if context_len is None else context_len,
             vocab_size=32000,
             hf_config=SimpleNamespace(
-                architectures=["LlamaForCausalLM"],
+                architectures=[model_arch],
                 get_text_config=lambda: SimpleNamespace(),
             ),
             linear_attn_registry_result=None,
@@ -101,7 +111,8 @@ def _make_model_runner(
             head_dim=head_dim,
             v_head_dim=v_head_dim,
             swa_v_head_dim=swa_v_head_dim,
-            sliding_window_size=sliding_window_size,
+            sliding_window_size=cfg_window,
+            attention_chunk_size=None,
             kv_lora_rank=kv_lora_rank,
             qk_nope_head_dim=head_dim,
             qk_rope_head_dim=0,
@@ -366,8 +377,32 @@ class TestTritonSpecGraphState(CustomTestCase):
                     speculative_num_draft_tokens=4,
                     triton_attention_num_kv_splits=16,
                 ),
-                dict(max_kv_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
+                dict(context_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
                 None,
+                132,
+            ),
+            (
+                # LlamaForCausalLMEagle3 gets its runner window from
+                # --speculative-draft-window-size even with no checkpoint window.
+                "llama_eagle3_server_window",
+                dict(
+                    speculative_algorithm="EAGLE3",
+                    speculative_draft_window_size=64,
+                    speculative_num_steps=3,
+                    speculative_eagle_topk=1,
+                    speculative_num_draft_tokens=4,
+                    triton_attention_num_kv_splits=16,
+                ),
+                dict(context_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
+                dict(
+                    context_len=256,
+                    model_arch="LlamaForCausalLMEagle3",
+                    num_head=4,
+                    v_head_dim=32,
+                    swa_v_head_dim=32,
+                    sliding_window_size=64,
+                    config_sliding_window_size=0,
+                ),
                 132,
             ),
             (
@@ -380,7 +415,7 @@ class TestTritonSpecGraphState(CustomTestCase):
                     triton_attention_num_kv_splits=16,
                 ),
                 dict(
-                    max_kv_len=256,
+                    context_len=256,
                     num_head=4,
                     v_head_dim=32,
                     swa_v_head_dim=16,
@@ -399,12 +434,14 @@ class TestTritonSpecGraphState(CustomTestCase):
                     speculative_num_draft_tokens=4,
                     triton_attention_num_kv_splits=16,
                 ),
-                dict(max_kv_len=256, num_head=8, v_head_dim=64, swa_v_head_dim=64),
-                dict(max_kv_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
+                dict(context_len=256, num_head=8, v_head_dim=64, swa_v_head_dim=64),
+                dict(context_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
                 132,
             ),
             (
-                "mla_draft",
+                # Power-of-two boundary: context_len=4096 has row_width=4104,
+                # pushing MLA on 132 SMs from 128 splits up to 256 splits.
+                "mla_draft_row_width_boundary",
                 dict(
                     speculative_algorithm="EAGLE",
                     speculative_num_steps=3,
@@ -413,7 +450,7 @@ class TestTritonSpecGraphState(CustomTestCase):
                     triton_attention_num_kv_splits=8,
                 ),
                 dict(
-                    max_kv_len=8192,
+                    context_len=4096,
                     num_head=4,
                     head_dim=64,
                     v_head_dim=32,
@@ -434,7 +471,7 @@ class TestTritonSpecGraphState(CustomTestCase):
                     speculative_num_draft_tokens=4,
                     triton_attention_num_kv_splits=16,
                 ),
-                dict(max_kv_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
+                dict(context_len=256, num_head=4, v_head_dim=32, swa_v_head_dim=32),
                 None,
                 132,
             ),
@@ -443,9 +480,22 @@ class TestTritonSpecGraphState(CustomTestCase):
         max_bs = 4
         for label, overrides, target_kw, draft_kw, sm_count in cases:
             with self.subTest(case=label):
+                steps = overrides["speculative_num_steps"]
+                topk = overrides["speculative_eagle_topk"]
+                draft_tokens = overrides["speculative_num_draft_tokens"]
+                ctx_len = target_kw["context_len"]
+                row_width = req_to_token_row_width(
+                    ctx_len,
+                    page_size=1,
+                    speculative_algorithm=overrides["speculative_algorithm"],
+                    speculative_num_steps=steps,
+                    speculative_eagle_topk=topk,
+                    max_draft_tokens=draft_tokens,
+                )
                 args = ServerArgs(
                     model_path="dummy",
                     device="cpu",
+                    page_size=1,
                     attention_backend="triton",
                     **overrides,
                 )
@@ -454,25 +504,25 @@ class TestTritonSpecGraphState(CustomTestCase):
                     target_runner = _make_model_runner(
                         server_args=args,
                         max_bs=max_bs,
-                        num_draft_tokens=overrides["speculative_num_draft_tokens"],
+                        max_kv_len=row_width,
+                        num_draft_tokens=draft_tokens,
                         **target_kw,
                     )
                     draft_runner = _make_model_runner(
                         server_args=args,
                         max_bs=max_bs,
+                        max_kv_len=row_width,
                         is_draft_worker=True,
-                        num_draft_tokens=overrides["speculative_num_draft_tokens"],
+                        num_draft_tokens=draft_tokens,
                         **(draft_kw or target_kw),
                     )
                     args._model_config = target_runner.model_config
-                    if draft_kw is not None:
-                        args._draft_model_config = draft_runner.model_config
-
-                    steps = overrides["speculative_num_steps"]
-                    topk = overrides["speculative_eagle_topk"]
-                    draft_tokens = overrides["speculative_num_draft_tokens"]
 
                     with (
+                        patch(
+                            "sglang.srt.layers.attention.verify_mask.default_tree_mask_mode",
+                            return_value=TreeMaskMode.FULL_MASK,
+                        ),
                         patch(
                             "sglang.srt.layers.attention.triton_backend.get_device_core_count",
                             return_value=sm_count,
@@ -480,6 +530,10 @@ class TestTritonSpecGraphState(CustomTestCase):
                         patch(
                             "sglang.srt.arg_groups.speculative_hook.get_device_core_count",
                             return_value=sm_count,
+                        ),
+                        patch(
+                            "sglang.srt.arg_groups.speculative_hook.build_draft_model_config",
+                            return_value=draft_runner.model_config,
                         ),
                     ):
                         # Target verify backend (wrapped in TBO when enabled)
@@ -508,6 +562,11 @@ class TestTritonSpecGraphState(CustomTestCase):
                         multi_be.init_cuda_graph_state(
                             max_bs=max_bs, max_num_tokens=max_bs * topk
                         )
+
+                        if label == "mla_draft_row_width_boundary":
+                            self.assertEqual(
+                                multi_be.attn_backends[0].max_kv_splits, 256
+                            )
 
                         target_leaves = (
                             [target_be.primary, *target_be.children]

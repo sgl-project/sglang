@@ -31,17 +31,15 @@ def attention_dcp_size(
 _MLA_DECODE_MIN_BLOCK_KV = 32
 
 
-def _next_power_of_2(n: int) -> int:
-    return 1 if n <= 1 else 1 << (n - 1).bit_length()
-
-
 def _mla_decode_kv_splits_cap(
     base_max_kv_splits: int, sm_count: int, max_kv_len: int
 ) -> int:
     if sm_count <= 0:
         return base_max_kv_splits
-    sm_cap = _next_power_of_2(sm_count)
-    ctx_cap = _next_power_of_2(
+    from sglang.srt.utils.triton_utils import next_power_of_2
+
+    sm_cap = next_power_of_2(sm_count)
+    ctx_cap = next_power_of_2(
         (max_kv_len + _MLA_DECODE_MIN_BLOCK_KV - 1) // _MLA_DECODE_MIN_BLOCK_KV
     )
     return max(base_max_kv_splits, min(sm_cap, ctx_cap))
