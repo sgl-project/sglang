@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
@@ -48,6 +48,8 @@ class MinimaxM3Detector(BaseFormatDetector):
         self._current_param_is_complex = False
         self._current_string_started = False
         self._is_first_param = True
+        self._emitted_params: Set[str] = set()
+        self._skipping_param: Optional[str] = None
 
     @classmethod
     def _normalize_tag_spacing(cls, text: str) -> str:
@@ -192,6 +194,11 @@ class MinimaxM3Detector(BaseFormatDetector):
                     break
                 continue
 
+            if self._skipping_param is not None:
+                if not self._consume_skipped_param():
+                    break
+                continue
+
             if self._current_param_name is None:
                 if self._consume_invoke_end(calls):
                     continue
@@ -244,6 +251,7 @@ class MinimaxM3Detector(BaseFormatDetector):
             function_name, tools
         )
         self._is_first_param = True
+        self._emitted_params = set()
 
         if self.current_tool_id == -1:
             self.current_tool_id = 0
@@ -274,6 +282,13 @@ class MinimaxM3Detector(BaseFormatDetector):
             return False
 
         tag = self._buffer[start + len(self.PARAM_START_PREFIX) : gt].strip()
+        if tag in self._emitted_params:
+            # Streaming cannot retract the first value; skip the whole tag so
+            # the arguments keep a single JSON member per parameter name.
+            self._buffer = self._buffer[gt + 1 :]
+            self._skipping_param = tag
+            return True
+
         param_schema = self._get_child_schema(self._current_function_schema, tag)
         rest = self._buffer[gt + 1 :]
         if self._is_untyped_schema(param_schema):
@@ -296,6 +311,7 @@ class MinimaxM3Detector(BaseFormatDetector):
             self._current_param_schema, ("object", "array")
         ) or self._buffer.startswith(self.PARAM_START_PREFIX)
         self._current_string_started = False
+        self._emitted_params.add(tag)
 
         prefix = "{}{}: ".format(
             "" if self._is_first_param else ", ",
@@ -303,6 +319,18 @@ class MinimaxM3Detector(BaseFormatDetector):
         )
         self._append_stream_call(calls, prefix)
         self._is_first_param = False
+        return True
+
+    def _consume_skipped_param(self) -> bool:
+        end_token = self._parameter_end_token(self._skipping_param)
+        end = self._buffer.find(end_token)
+        if end == -1:
+            flush_length = self._flushable_prefix_length(self._buffer, end_token)
+            self._buffer = self._buffer[flush_length:]
+            return False
+
+        self._buffer = self._buffer[end + len(end_token) :]
+        self._skipping_param = None
         return True
 
     def _consume_complex_param(self, calls: List[ToolCallItem]) -> bool:
@@ -519,15 +547,10 @@ class MinimaxM3Detector(BaseFormatDetector):
             parent_value.append(child_value)
             return
 
-        if child_tag in parent_value:
-            existing_value = parent_value[child_tag]
-            if isinstance(existing_value, list):
-                existing_value.append(child_value)
-            else:
-                parent_value[child_tag] = [existing_value, child_value]
-            return
-
-        parent_value[child_tag] = child_value
+        # Streaming cannot retract an earlier value. Keep the first one here
+        # too, so a repeated dict member resolves the same in both modes.
+        if child_tag not in parent_value:
+            parent_value[child_tag] = child_value
 
     def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> dict:
         if self._schema_has_type(
