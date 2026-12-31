@@ -20,15 +20,15 @@ use sglang_processor::dynamo_parsers::{ToolChoice as DynamoToolChoice, ToolDefin
 use sglang_processor::dynamo_protocols::types::{
     ChatChoice, ChatChoiceLogprobs, ChatChoiceStream, ChatCompletionMessageContent,
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCallChunk,
-    ChatCompletionResponseMessage, ChatCompletionTokenLogprob, ChatCompletionToolChoiceOption,
-    CreateChatCompletionRequest, CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
+    ChatCompletionResponseMessage, ChatCompletionTokenLogprob, CreateChatCompletionRequest,
+    CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionCallStream, FunctionType,
     ResponseFormat, Role, ServiceTier as ChatServiceTier, Stop, TopLogprobs,
 };
 use sglang_processor::openai::ChatModel;
 use sglang_processor::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
-    ReasoningOptions, ReasoningStreamSplitter, ValidatedChat, dynamo_tool_choice,
+    ReasoningOptions, ReasoningStreamSplitter, ToolCallOptions, ValidatedChat, dynamo_tool_choice,
     parse_chat_input_ids, prompt_starts_in_reasoning, split_reasoning, tool_call_id,
     tool_call_stream,
 };
@@ -749,7 +749,6 @@ async fn chat_completions(
     let bootstrap_room = routing.bootstrap.bootstrap_rooms[0];
     let want_logprobs = request.logprobs.unwrap_or(false);
     let parallel_tool_calls = request.parallel_tool_calls.unwrap_or(true);
-    let stream_tool_choice = request.tool_choice.clone();
     let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
     let service_tier = request.service_tier;
     let response_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
@@ -868,6 +867,10 @@ async fn chat_completions(
             reasoning_options,
             tool_parser: parser,
             tools,
+            tool_options: ToolCallOptions {
+                choice: request.tool_choice,
+                uses_structural_tag: uses_tool_call_structural_tag,
+            },
         },
     };
     if stream {
@@ -880,8 +883,6 @@ async fn chat_completions(
             include_usage,
             parsing,
             prompt_stub_tokens,
-            stream_tool_choice,
-            uses_tool_call_structural_tag,
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
@@ -1103,6 +1104,7 @@ pub(crate) enum OutputParsing {
         reasoning_options: ReasoningOptions,
         tool_parser: Option<String>,
         tools: Option<Vec<ToolDefinition>>,
+        tool_options: ToolCallOptions,
     },
     /// recipe over the output token ids, in place of both parsers.
     DeepSeek(DeepSeekOutputOptions),
@@ -1207,12 +1209,17 @@ pub(crate) async fn unary_chat_response(
                 reasoning_options,
                 tool_parser,
                 tools,
+                tool_options,
             } => {
                 // Split reasoning markers out of the content first (Python splits
                 // before tool-call parsing too), then parse tool calls on the clean
                 // normal text.
                 let (reasoning_text, text) = split_reasoning(
-                    reasoning_parser.as_deref(),
+                    tool_options.reasoning_parser(
+                        reasoning_parser.as_deref(),
+                        tool_parser.as_deref(),
+                        reasoning_options.force_reasoning,
+                    ),
                     reasoning_options,
                     &output.text,
                     output.stop_trimmed_token_ids(),
@@ -1221,12 +1228,14 @@ pub(crate) async fn unary_chat_response(
                     text,
                     tool_parser.as_deref(),
                     tools.as_deref(),
+                    tool_options,
                     parallel_tool_calls,
                 )
                 .await;
-                let finish_reason = match tool_calls {
-                    Some(_) => Some(OpenAIFinishReason::ToolCalls),
-                    None => finish_reason,
+                let finish_reason = if tool_calls.is_some() && stopped(&output) {
+                    Some(OpenAIFinishReason::ToolCalls)
+                } else {
+                    finish_reason
                 };
                 (reasoning_text, content, tool_calls, finish_reason)
             }
@@ -1278,31 +1287,42 @@ pub(crate) fn chat_event_stream(
     include_usage: bool,
     parsing: OutputParsing,
     prompt_stub_tokens: u32,
-    tool_choice: Option<ChatCompletionToolChoiceOption>,
-    uses_tool_call_structural_tag: bool,
     parallel_tool_calls: bool,
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
 ) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
-    let (reasoning_parser, reasoning_options, parser, tools, deepseek) = match parsing {
+    let (reasoning_parser, reasoning_options, parser, tools, tool_options, deepseek) = match parsing
+    {
         OutputParsing::Text {
             reasoning_parser,
             reasoning_options,
             tool_parser,
             tools,
+            tool_options,
         } => (
             reasoning_parser,
             reasoning_options,
             tool_parser,
             tools,
+            tool_options,
             None,
         ),
-        OutputParsing::DeepSeek(options) => {
-            (None, ReasoningOptions::default(), None, None, Some(options))
-        }
+        OutputParsing::DeepSeek(options) => (
+            None,
+            ReasoningOptions::default(),
+            None,
+            None,
+            ToolCallOptions::default(),
+            Some(options),
+        ),
     };
     let recipe_parses = deepseek.is_some();
+    let reasoning_parser = tool_options.reasoning_parser(
+        reasoning_parser,
+        parser.as_deref(),
+        reasoning_options.force_reasoning,
+    );
     let raw = async_stream::stream! {
         let count = submitted.len();
         let mut streams = Vec::with_capacity(count);
@@ -1519,9 +1539,9 @@ pub(crate) fn chat_event_stream(
     > = if let Some(parser) = parser.filter(|_| !recipe_parses) {
         tool_call_stream(
             &parser,
-            tool_choice,
+            tool_options.choice,
             tools,
-            uses_tool_call_structural_tag,
+            tool_options.uses_structural_tag,
             raw,
         )
     } else {
@@ -2161,6 +2181,7 @@ mod tests {
             reasoning_options: ReasoningOptions::default(),
             tool_parser: None,
             tools: None,
+            tool_options: Default::default(),
         }
     }
 
@@ -2475,8 +2496,6 @@ mod tests {
             false,
             parsing,
             0,
-            None,
-            false,
             false,
             None,
             false,
@@ -2578,8 +2597,6 @@ mod tests {
             true,
             text_parsing(Some("deepseek-r1")),
             0,
-            None,
-            false,
             true,
             None,
             false,
@@ -2719,8 +2736,6 @@ mod tests {
                 true,
                 text_parsing(None),
                 0,
-                None,
-                false,
                 true,
                 None,
                 cache_report,

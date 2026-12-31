@@ -1189,7 +1189,7 @@ class ServerArgs(DisaggServerArgsMixin):
         mode = self.ltx2_two_stage_device_mode
         env_mode = None
         if mode is None:
-            env_mode = os.getenv("SGLANG_LTX2_TWO_STAGE_DEVICE_MODE")
+            env_mode = envs.SGLANG_LTX2_TWO_STAGE_DEVICE_MODE
             mode = (
                 _normalize_ltx2_two_stage_device_mode(env_mode)
                 if env_mode
