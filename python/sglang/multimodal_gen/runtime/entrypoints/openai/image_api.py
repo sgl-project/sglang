@@ -4,7 +4,7 @@ import contextlib
 import io
 import os
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import pybase64
 from fastapi import (
@@ -52,7 +52,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     process_generation_batch,
     reject_unknown_form_fields,
     reject_unknown_request_fields,
-    request_extra_value,
+    request_extra_values,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
@@ -69,6 +69,24 @@ from sglang.srt.observability.trace import extract_trace_headers
 from sglang.srt.utils.json_response import orjson_response
 
 router = APIRouter(prefix="/v1/images", tags=["images"])
+
+
+_IMAGE_EXTRA_FIELDS = (
+    "enable_cache_dit",
+    "vae_decoder",
+    "cache_dit_params",
+    "cfg_gate_step",
+    "attention_backend_override",
+    "skip_softmax_params",
+    "step_precision",
+    "ulysses_comm_quantization",
+)
+
+
+def _image_extra_values(request: Any) -> dict[str, Any]:
+    values = {field: None for field in _IMAGE_EXTRA_FIELDS}
+    values.update(request_extra_values(request, _IMAGE_EXTRA_FIELDS))
+    return values
 
 
 def _runtime_sampling_quality(quality: str | None) -> str | None:
@@ -345,19 +363,8 @@ async def generations(
             max_sequence_length=request_field_value(request, "max_sequence_length"),
             flow_shift=request_field_value(request, "flow_shift"),
             enable_teacache=request.enable_teacache,
-            enable_cache_dit=request_extra_value(request, "enable_cache_dit"),
-            vae_decoder=request_extra_value(request, "vae_decoder"),
-            cache_dit_params=request_extra_value(request, "cache_dit_params"),
-            cfg_gate_step=request_extra_value(request, "cfg_gate_step"),
-            attention_backend_override=request_extra_value(
-                request, "attention_backend_override"
-            ),
-            skip_softmax_params=request_extra_value(request, "skip_softmax_params"),
+            **_image_extra_values(request),
             lora=request_field_value(request, "lora"),
-            step_precision=request_extra_value(request, "step_precision"),
-            ulysses_comm_quantization=request_extra_value(
-                request, "ulysses_comm_quantization"
-            ),
             quality=_runtime_sampling_quality(request.quality),
             output_compression=request.output_compression,
             output_quality=request.output_quality,
