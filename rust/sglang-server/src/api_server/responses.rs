@@ -418,10 +418,6 @@ fn chat_content_part(part: &Value) -> Value {
                     .cloned()
                     .unwrap_or_else(|| json!("auto"));
             }
-            // gRPC deserializes the converted messages before Chat validation.
-            if image_url["detail"] == "default" {
-                image_url["detail"] = "auto".into();
-            }
             for key in [
                 "min_dynamic_patch",
                 "max_dynamic_patch",
@@ -1120,6 +1116,12 @@ impl Responses<'_> {
             ));
         };
         let plan = self.plan(request, stream)?;
+        // Only HTTP sends the plan through Chat, which attaches media to generation.
+        if sglang_processor::has_media_parts(&plan.chat_body["messages"]) {
+            return Err(ResponsesFailure::invalid(
+                "gRPC Responses does not support media input",
+            ));
+        }
         let entries = CHAT_REQUEST_KEYS.iter().filter_map(|&key| {
             plan.chat_body
                 .get(key)
@@ -2052,9 +2054,6 @@ mod tests {
             messages[1]["content"][1]["image_url"],
             json!({"url": "http://x/i.png", "detail": "auto"})
         );
-        let image =
-            json!({"type": "input_image", "image_url": "http://x/i.png", "detail": "default"});
-        assert_eq!(chat_content_part(&image)["image_url"]["detail"], "auto");
         assert_eq!(messages[2]["role"], "assistant");
         assert_eq!(messages[2]["reasoning_content"], "think");
         assert_eq!(messages[2]["content"][0]["text"], "calling");
@@ -2148,6 +2147,44 @@ mod tests {
             panic!("expected generate request");
         };
         (reasoning_options.force_reasoning, generate)
+    }
+
+    #[tokio::test]
+    async fn grpc_responses_rejects_images_before_generation() {
+        use crate::api_server::http::openai::test_utils::intake_core_handle;
+
+        let server_args = ServerArgs::default();
+        let (core, rx) = intake_core_handle(&server_args);
+        let formatter = ChatFormatter::from_tokenizer_config(&json!({
+            "chat_template": "{% for m in messages %}{% for p in m.content %}{% if p.type == 'image_url' %}<image>{% endif %}{% endfor %}{% endfor %}"
+        })).unwrap();
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        let req = serde_json::from_value(json!({
+            "store": false, "input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "original"}
+            ]}]
+        })).unwrap();
+        let plan = responses.plan(&req, false).unwrap();
+        assert_eq!(
+            plan.chat_body["messages"][0]["content"][0]["image_url"]["detail"],
+            "original"
+        );
+        let error = responses
+            .submit(&req, false)
+            .await
+            .err()
+            .expect("image was silently dropped");
+        assert_eq!(
+            error.grpc_status().code(),
+            Code::InvalidArgument,
+            "{error:?}"
+        );
+        assert!(error.message.contains("media"), "{error:?}");
+        assert!(rx.is_empty());
     }
 
     #[tokio::test]

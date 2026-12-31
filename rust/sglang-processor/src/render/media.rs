@@ -143,7 +143,8 @@ fn image_url(part: &Value) -> Option<&str> {
     }
 }
 
-/// These checks apply even when supplied token IDs bypass media preprocessing.
+/// Validate media parts even when supplied token IDs bypass preprocessing.
+/// Rust also accepts `original`, which Python's image schema rejects.
 pub(super) fn valid_content_part(part: &Value, is_assistant: bool) -> bool {
     use crate::chat_protocol::{optional, pydantic_int, text_or_assistant_thinking_part};
 

@@ -224,15 +224,19 @@ pub struct ValidatedChat(Value);
 
 impl ValidatedChat {
     pub fn with_tools(
-        mut body: Value,
+        body: Value,
         defaults: &HashMap<String, Value>,
         options: ChatPrepareOptions,
     ) -> Result<(Self, Vec<Value>), TemplateError> {
         let tools = ChatFormatter::validate_chat_input(&body, defaults, options)?;
-        if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        Ok((Self(body), tools))
+    }
+
+    /// Resolve image aliases before Dynamo deserializes a multimodal chat.
+    pub fn normalize_image_details(&mut self) {
+        if let Some(Value::Array(messages)) = self.0.get_mut("messages") {
             messages.iter_mut().for_each(media::normalize_image_details);
         }
-        Ok((Self(body), tools))
     }
 
     pub fn body(&self) -> &Value {

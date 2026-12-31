@@ -491,7 +491,7 @@ async fn chat_completions(
         Ok(body) => body,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
     };
-    let Some(history) = history else {
+    let Some(mut history) = history else {
         if let Some(message) = model_error(&request.model, &state.core.served_model_name().await) {
             return openai_error(StatusCode::BAD_REQUEST, message, false);
         }
@@ -543,6 +543,10 @@ async fn chat_completions(
         Ok(media) => media,
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, message, false),
     };
+    if !images.is_empty() {
+        history.normalize_image_details();
+    }
+    let raw = history.body();
     let batch_cap = max_batch_reqs_per_http_req();
     let batch_n = u64::from(request.n.unwrap_or(1));
     if let Some(message) = batch_n_error(batch_n, batch_cap) {
