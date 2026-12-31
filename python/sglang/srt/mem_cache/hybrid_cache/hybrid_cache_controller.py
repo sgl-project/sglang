@@ -363,6 +363,14 @@ def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
     return fields or None
 
 
+def _can_compact_on_alloc(entry: PoolEntry) -> bool:
+    # A single pool reuses its own holes without moving live pages.
+    pool = entry.host_pool
+    return (
+        uses_shared_host_layout(pool) and len(pool.shared_allocation_domain.sides) > 1
+    )
+
+
 class HybridCacheController(BaseHiCacheController):
     is_kv_sharded: bool = False
     # Logical-page KV sharding: pools on their own slots that are not page-interleaved
@@ -496,8 +504,7 @@ class HybridCacheController(BaseHiCacheController):
         # The layout lease is reentrant only on the IO thread. During compaction
         # a worker acquiring its own lease would wait on the thread joining it.
         if io_threads > 1 and any(
-            uses_shared_host_layout(entry.host_pool)
-            for entry in self.mem_pool_host.entries
+            _can_compact_on_alloc(entry) for entry in self.mem_pool_host.entries
         ):
             logger.warning("Shared HiCache host layout requires prefetch_io_threads=1.")
             return
@@ -639,7 +646,7 @@ class HybridCacheController(BaseHiCacheController):
         if self.io_backend == "direct_kernel":
             entry.host_pool.prepare_io_backend(self.io_backend)
         self.mem_pool_host.add_entry(entry)
-        if self.prefetch_io_threads > 1 and uses_shared_host_layout(entry.host_pool):
+        if self.prefetch_io_threads > 1 and _can_compact_on_alloc(entry):
             self._shutdown_prefetch_executors()
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())

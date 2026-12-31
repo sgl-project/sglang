@@ -1598,8 +1598,13 @@ class HiCacheController:
                 if prefix_keys is not None:
                     prefix_keys = prefix_keys + hashes
 
+        executor = self.prefetch_batch_executor
+
         def read_batch(batch) -> int:
-            if operation.is_terminated() or self.storage_stop_event.is_set():
+            # A queued batch can be cancelled between submission and execution.
+            if executor is not None and (
+                operation.is_terminated() or self.storage_stop_event.is_set()
+            ):
                 return 0
             try:
                 return self._page_transfer_kv_batch(
@@ -1612,7 +1617,6 @@ class HiCacheController:
                 )
                 return 0
 
-        executor = self.prefetch_batch_executor
         pending: deque[Future[int]] = deque()
         remaining = batches()
         completed_pages = 0
