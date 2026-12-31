@@ -2212,6 +2212,19 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
     success: bool
 
 
+class ReloadSIDTrieReqInput(BaseReq, kw_only=True):
+    path: str
+    version: str
+
+
+class ReloadSIDTrieReqOutput(BaseReq, kw_only=True):
+    success: bool
+    previous_version: Optional[str]
+    active_version: Optional[str]
+    reload_ms: float
+    message: str = ""
+
+
 class FlushCacheReqInput(BaseReq, kw_only=True):
     timeout_s: Optional[float] = None
     # Internal PP relay: PP0 asks the stages of this DP replica to vote.

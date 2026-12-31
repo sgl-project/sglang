@@ -226,6 +226,8 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ReleaseUocrDocReqInput,
+    ReloadSIDTrieReqInput,
+    ReloadSIDTrieReqOutput,
     RemoveExternalCorpusReqInput,
     RemoveExternalCorpusReqOutput,
     ResumeMemoryOccupationReqInput,
@@ -2356,6 +2358,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                (ReloadSIDTrieReqInput, self.reload_sid_trie),
                 (CheckpointReqInput, self.checkpoint_manager.handle),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (UpdateCacheLinkerReqInput, self.update_cache_linker_wrapped),
@@ -2961,6 +2964,9 @@ class Scheduler(
         finally:
             self._linker_ingress_pending = None
 
+        completed = self.beam_coordinator.poll_trie_reload()
+        if completed is not None:
+            self.send_control_output(*completed)
         self.flush_wrapper.check_pending()
         self.checkpoint_manager.check_pending()
         if self.external_corpus_manager is not None:
@@ -7989,6 +7995,25 @@ class Scheduler(
             return UpdateCacheLinkerReqOutput(success=success, message=message)
         return UpdateCacheLinkerReqOutput(success=False, message=message)
 
+    def reload_sid_trie(
+        self, req: ReloadSIDTrieReqInput
+    ) -> Optional[ReloadSIDTrieReqOutput]:
+        catalog = self.beam_coordinator.trie_catalog
+        if (
+            catalog is None
+            or self.tp_size != 1
+            or get_parallel().pp_size != 1
+            or get_parallel().dp_size != 1
+        ):
+            return ReloadSIDTrieReqOutput(
+                success=False,
+                previous_version=None,
+                active_version=None,
+                reload_ms=0,
+                message="SID trie reload requires a model-bundled trie and TP=PP=DP=1",
+            )
+        return catalog.start(req)
+
     def flush_cache(
         self, empty_cache: bool = True, *, pp_all_idle: bool = False
     ) -> bool:
@@ -8779,6 +8804,10 @@ class Scheduler(
         if self.idle_sleeper is not None:
             if self.input_blocker is not None and self.input_blocker.has_pending():
                 time.sleep(0 if self.input_blocker.needs_polling() else 0.001)
+                return
+            catalog = self.beam_coordinator.trie_catalog
+            if catalog is not None and catalog.pending is not None:
+                time.sleep(0.001)
                 return
             self.idle_sleeper.maybe_sleep()
 

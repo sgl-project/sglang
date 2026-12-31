@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig
+from sglang.srt.beam_search.trie_config import TrieOutputHeadConfig, parse_trie_config
 
 _MAX_DENSE_LEVEL2_MASK_BYTES = 512 * 1024**2
 _GROUP_VALIDATION_CHUNK = 250_000
@@ -116,9 +116,30 @@ class BeamTrieConstraint:
 
     @classmethod
     def load(
-        cls, config: TrieOutputHeadConfig, device: torch.device | str
+        cls,
+        config: TrieOutputHeadConfig,
+        device: torch.device | str,
+        *,
+        catalog_path: Optional[str] = None,
     ) -> BeamTrieConstraint:
-        with safe_open(config.tensor_path, framework="pt", device="cpu") as data:
+        async_h2d = catalog_path is not None and torch.device(device).type == "cuda"
+
+        def transfer(array: np.ndarray) -> torch.Tensor:
+            tensor = torch.from_numpy(array)
+            if async_h2d:
+                return tensor.pin_memory().to(device, non_blocking=True)
+            return tensor.to(device)
+
+        path = config.tensor_path if catalog_path is None else catalog_path
+        with safe_open(path, framework="pt", device="cpu") as data:
+            if catalog_path is not None:
+                # Validate the same mapping we read, even when a path is reused.
+                incoming = parse_trie_config(path, data.metadata() or {})
+                if incoming != msgspec.structs.replace(config, tensor_path=path):
+                    raise ValueError(
+                        "SID layout must match the model's vocabulary and compact projection"
+                    )
+                config = incoming
             required = {
                 "root_token_ids",
                 "level1_token_ids",
@@ -213,27 +234,17 @@ class BeamTrieConstraint:
                 np.int32 if int(c_offsets[-1]) <= np.iinfo(np.int32).max else np.int64
             )
             level2_sparse = _SparseLevel2(
-                keys=torch.from_numpy(_compact_signed_array(ab_rows, size**2 - 1)).to(
-                    device
-                ),
-                offsets=torch.from_numpy(c_offsets.astype(offset_dtype, copy=False)).to(
-                    device
-                ),
-                values=torch.from_numpy(_compact_signed_array(c_values, size - 1)).to(
-                    device
-                ),
+                keys=transfer(_compact_signed_array(ab_rows, size**2 - 1)),
+                offsets=transfer(c_offsets.astype(offset_dtype, copy=False)),
+                values=transfer(_compact_signed_array(c_values, size - 1)),
                 max_children=int(np.diff(c_offsets).max()),
             )
 
         return cls(
             config=config,
-            root_mask=torch.from_numpy(root_mask).to(device),
-            level1_masks=torch.from_numpy(level1_masks).to(device),
-            level2_masks=(
-                torch.from_numpy(level2_masks).to(device)
-                if level2_masks is not None
-                else None
-            ),
+            root_mask=transfer(root_mask),
+            level1_masks=transfer(level1_masks),
+            level2_masks=(transfer(level2_masks) if level2_masks is not None else None),
             level2_sparse=level2_sparse,
             level_cardinalities=(
                 int(root_mask.sum()),

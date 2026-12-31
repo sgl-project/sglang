@@ -56,6 +56,7 @@ from sglang.srt.beam_search.fork import (
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
+from sglang.srt.beam_search.trie_hotreload import TrieCatalog
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logprob_processor import compute_row_log_normalizer
@@ -133,6 +134,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     trie_constraint: Optional[BeamTrieConstraint] = None
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
+    trie_catalog: Optional[TrieCatalog] = None
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
     # Read from SGLANG_USE_BEAM_FAST_VOCAB_SELECTION in __post_init__.
     _use_fast_vocab_selection: bool = False
@@ -144,12 +146,26 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             self.trie_constraint = BeamTrieConstraint.load(
                 config, self.req_to_token_pool.device
             )
+            self.trie_catalog = TrieCatalog(self.trie_constraint)
             if envs.SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH.get():
                 from sglang.srt.beam_search.selection_cuda_graph import (
                     TrieSelectionGraphCache,
                 )
 
                 self._trie_selection_graph_cache = TrieSelectionGraphCache()
+
+    def poll_trie_reload(self):
+        catalog = self.trie_catalog
+        if catalog is None or catalog.pending is None:
+            return None
+        reply = catalog.poll()
+        if reply is None:
+            return None
+        if reply.success:
+            self.trie_constraint = catalog.active.constraint
+            if self._trie_selection_graph_cache is not None:
+                self._trie_selection_graph_cache.graphs.clear()
+        return reply, catalog.request
 
     def _storage(self):
         """Where member rows and their token ids are taken and given back."""
@@ -314,6 +330,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         # The leader's decode suffix is a beam path, never a tree entry; this
         # also skips the prefill-time unfinished insert.
         req.skip_radix_cache_insert = True
+        if self.trie_catalog is not None:
+            group.trie_epoch = self.trie_catalog.active
+            group.trie_epoch.readers += 1
         self._num_live_groups += 1
         return None
 
@@ -486,7 +505,11 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
                 tail_slice=slice(entry.start, entry.end),
             )
             selected = None
-            if self._trie_selection_graph_cache is not None:
+            # Captures embed mask pointers. Retired epochs use eager selection.
+            if self._trie_selection_graph_cache is not None and (
+                group.trie_epoch is None
+                or group.trie_epoch.constraint is self.trie_constraint
+            ):
                 selected = self._trie_selection_graph_cache.select(
                     self, group, pieces, normalizers, batch.forward_iter
                 )
@@ -585,7 +608,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.
         assert group.num_generated < self.trie_constraint.config.num_codebooks
-        return self.trie_constraint.topk_logprobs(
+        constraint = (
+            group.trie_epoch.constraint
+            if group.trie_epoch is not None
+            else self.trie_constraint
+        )
+        return constraint.topk_logprobs(
             pieces,
             group.trie_prefix_codes,
             group.num_generated,
@@ -700,6 +728,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             group.retired = True
             # Drops overshoot selections staged after the terminal commit.
             group.clear_staged()
+            if self.trie_catalog is not None:
+                assert group.trie_epoch is not None
+                group.trie_epoch.readers -= 1
+                group.trie_epoch = None
             self._num_live_groups -= 1
 
     def _stash_next_tokens(self, rows: torch.Tensor, tokens: torch.Tensor) -> None:

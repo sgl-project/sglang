@@ -73,7 +73,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, SkipValidation, ValidationError
+from pydantic import BaseModel, Field, SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import (
@@ -187,6 +187,7 @@ from sglang.srt.managers.io_struct import (
     PluginWeightUpdateReqInput,
     ProfileReq,
     ReleaseMemoryOccupationReqInput,
+    ReloadSIDTrieReqInput,
     ResumeMemoryOccupationReqInput,
     SendWeightsToRemoteInstanceReqInput,
     SeparateReasoningReqInput,
@@ -1119,6 +1120,25 @@ def _refuse_decision_layout(obj: EmbeddingReqInput) -> None:
     # Only /v1/systemone builds a decision layout, from the prompt it compiles.
     if obj.decision_layout is not None:
         raise ValueError("decision_layout is set only by /v1/systemone")
+
+
+class ReloadSIDTrieRequest(BaseModel, extra="forbid", str_strip_whitespace=True):
+    path: str = Field(min_length=1)
+    version: str = Field(min_length=1)
+
+
+@app.post("/reload_sid_trie")
+async def reload_sid_trie(obj: Annotated[ReloadSIDTrieRequest, Body()]):
+    """Publish a local safetensors SID catalog for newly admitted beam groups."""
+    try:
+        result = await _global_state.tokenizer_manager.reload_sid_trie(
+            ReloadSIDTrieReqInput(path=obj.path, version=obj.version)
+        )
+    except ValueError as exc:
+        return _create_error_response(exc)
+    return ORJSONResponse(
+        msgspec_to_builtins(result), status_code=200 if result.success else 400
+    )
 
 
 @app.api_route("/flush_cache", methods=["GET", "POST"])

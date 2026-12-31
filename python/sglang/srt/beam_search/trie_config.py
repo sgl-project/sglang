@@ -81,8 +81,10 @@ def load_trie_output_head_config(tensor_path: str) -> TrieOutputHeadConfig:
     path = path.absolute()
 
     with safe_open(path, framework="pt", device="cpu") as tensors:
-        metadata = tensors.metadata() or {}
+        return parse_trie_config(str(path), tensors.metadata() or {})
 
+
+def parse_trie_config(path: str, metadata: dict[str, str]) -> TrieOutputHeadConfig:
     format_version = _metadata_int(metadata, "format_version")
     if format_version != TRIE_OUTPUT_HEAD_FORMAT_VERSION:
         raise ValueError(
