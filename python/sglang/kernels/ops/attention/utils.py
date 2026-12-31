@@ -1,12 +1,8 @@
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.srt.utils import is_cuda
-
-_is_cuda = is_cuda()
-
-if _is_cuda:
-    from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
+from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
 
 
 # When num_kv_heads=1, we have tensors with degenerate strides,
@@ -142,7 +138,7 @@ def mla_quantize_for_fp8_no_rope(
     qk_rope_head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     attn_dtype = torch.float8_e4m3fn
-    if _is_cuda:
+    if current_arch().cuda is not None:
         from sglang.kernels.ops.attention.mla_fp8_cast import (
             mla_cast_fp8,
             mla_cast_fp8_supported,
@@ -179,11 +175,16 @@ def mla_quantize_without_rope_for_fp8(
 
 
 def concat_mla_absorb_q_general(q_nope, q_rope, out=None):
-    if _is_cuda and q_nope.shape[-1] == 512 and q_rope.shape[-1] == 64:
+    if (
+        current_arch().cuda is not None
+        and q_nope.dtype == torch.bfloat16
+        and q_nope.shape[-1] == 512
+        and q_rope.shape[-1] == 64
+    ):
         return concat_mla_absorb_q(q_nope, q_rope, out=out)
     if out is None:
         return torch.cat([q_nope, q_rope], dim=-1)
-    return out.copy_(torch.cat([q_nope, q_rope], dim=-1))
+    return torch.cat([q_nope, q_rope], dim=-1, out=out)
 
 
 def assert_buffer_fits(used: int, capacity: int, what: str, **context) -> None:
