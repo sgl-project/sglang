@@ -1,15 +1,3 @@
-from sglang.test.ci.ci_register import (
-    register_amd_ci,
-    register_cuda_ci,
-    register_ppu_ci,
-    register_xpu_ci,
-)
-
-register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
-register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
-register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
-
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -49,7 +37,18 @@ from sglang.srt.mem_cache.layout.token_major import (
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.utils import get_device
 from sglang.srt.utils.device import get_device_module
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_ppu_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
+
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 # Backends the multi-type scatter is verified against; extend as others gain Triton.
 TRITON_DEVICES = ("cuda", "xpu")
