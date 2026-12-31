@@ -22,22 +22,27 @@ def _aligned(t: torch.Tensor) -> bool:
 
 def _blackwell_or_newer(device: torch.device) -> bool:
     return (
-        torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] >= 10
+        torch.version.cuda is not None
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device)[0] >= 10
     )
 
 
 def _sm103(device: torch.device) -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability(device) == (
-        10,
-        3,
+    return (
+        torch.version.cuda is not None
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device) == (10, 3)
     )
 
 
 def _supports_nvfp4_resnorm(device: torch.device, has_input_bias: bool) -> bool:
+    if torch.version.cuda is None:
+        return False
     capability = torch.cuda.get_device_capability(device)
     if has_input_bias:
         return capability[0] == 10
-    return torch.version.cuda is not None and capability == (12, 0)
+    return capability == (12, 0)
 
 
 def _nss_activation(t, like=None) -> bool:
