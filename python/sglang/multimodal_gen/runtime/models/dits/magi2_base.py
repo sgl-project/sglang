@@ -1614,6 +1614,37 @@ class _Attention(nn.Module):
                 softmax_scale=self.dim**-0.5,
             )
 
+    def _forward_lse(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            q.is_cuda
+            and torch.version.cuda is not None
+            and q.dtype == torch.bfloat16
+            and self.dim == 128
+            and q.numel() > 0
+            and k.numel() > 0
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and request_allows("lossless")
+            and torch.cuda.get_device_capability(q.device) in ((12, 0), (12, 1))
+        ):
+            # Bypasses global enable_cudnn_sdp(False) and preserves BSHD strides.
+            out_bh, lse, *_ = torch._scaled_dot_product_cudnn_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_bias=None,
+                compute_log_sumexp=True,
+                scale=self.dim**-0.5,
+            )
+            return out_bh.transpose(1, 2), lse.squeeze(-1)
+        self._ensure_impl(q.dtype, q.size(2), k.size(2))
+        return self.impl.forward(q, k, v, return_softmax_lse=True)
+
     def _resolved_attn_format(self) -> str:
         return resolve_magi2_attn_format(
             self.attn_quant_format
@@ -2049,9 +2080,8 @@ class _Attention(nn.Module):
             if sol_out is not None:
                 return sol_out
 
-        self._ensure_impl(q.dtype, q.size(2), k.size(2))
-        # Exclude the entire padded tail. FA and AITer fixed-length LSE is [1, H, S].
-        out, lse = self.impl.forward(q_valid, k_valid, v_valid, return_softmax_lse=True)
+        # Exclude the entire padded tail. Fixed-length LSE is [1, H, S].
+        out, lse = self._forward_lse(q_valid, k_valid, v_valid)
         if (
             out.is_cuda
             and not torch.is_grad_enabled()
@@ -2084,8 +2114,7 @@ class _Attention(nn.Module):
             if mha_v4_gqa_lse_supported(q_sub, k_sub, v_sub, fmt="bf16"):
                 return mha_v4_forward_with_lse(q_sub, k_sub, v_sub, scale, fmt="bf16")
         if q_sub.is_cuda:
-            self._ensure_impl(q_sub.dtype, q_sub.size(2), k_sub.size(2))
-            return self.impl.forward(q_sub, k_sub, v_sub, return_softmax_lse=True)
+            return self._forward_lse(q_sub, k_sub, v_sub)
         if q_sub.device.type != "cpu":
             raise RuntimeError(
                 "MAGI-2 Ring Attention requires an LSE-capable GPU attention "
@@ -2640,9 +2669,8 @@ class _Attention(nn.Module):
                 return _merge_two_lse_with_sink(o_v, lse_v, o_n, lse_n, sink)
 
         if q_nv.is_cuda:
-            self._ensure_impl(q_nv.dtype, q_nv.size(2), k_vid.size(2))
-            o_v, lse_v = self.impl.forward(q_nv, k_vid, v_vid, return_softmax_lse=True)
-            o_n, lse_n = self.impl.forward(q_nv, k_nv, v_nv, return_softmax_lse=True)
+            o_v, lse_v = self._forward_lse(q_nv, k_vid, v_vid)
+            o_n, lse_n = self._forward_lse(q_nv, k_nv, v_nv)
             return _merge_two_lse_with_sink(o_v, lse_v, o_n, lse_n, sink)
 
         # Portable CPU exact FP32 attention with sink (for CPU unit tests).
@@ -3946,10 +3974,7 @@ class _Attention(nn.Module):
             if self._asym_kv_capture is not None:
                 self._asym_kv_capture(k, v, 0, k.size(2))
             q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
-            self._ensure_impl(q.dtype, q.size(2), k.size(2))
-            out_valid, lse = self.impl.forward(
-                q_valid, k_valid, v_valid, return_softmax_lse=True
-            )
+            out_valid, lse = self._forward_lse(q_valid, k_valid, v_valid)
             total_seqlen = q.size(1)
             del q, k, v, q_valid, k_valid, v_valid
             from sglang.kernels.ops.diffusion import magi2_sink_perm_head_gate
