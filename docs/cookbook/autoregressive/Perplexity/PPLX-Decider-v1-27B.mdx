@@ -32,7 +32,7 @@ Then run the **Python** output of the command panel below in that environment.
 <Tab title="Docker">
 
 ```bash Command
-docker pull lmsysorg/sglang:dev
+docker pull lmsysorg/sglang-nightly:dev
 ```
 
 The image is multi-arch, so the same tag runs on x86 H200 hosts and Arm GB300 hosts. For how to launch it, see [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker). Substitute the inner `sglang serve ...` with what the command generator below produces.
@@ -321,32 +321,32 @@ Against the reference implementation, the recipe picks the same option on 2,161 
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Only for traffic that repeats identical requests</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--linear-attn-prefill-backend flashinfer</code></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--linear-attn-prefill-backend flashinfer"}</code></td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Text 4-8% faster (8K-token state 300 ms, 3.56 requests/s), images slower (101 ms alone, 9% less throughput)</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Text-only traffic</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><code>--dp-size 2</code> (2 GPUs)</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--dp-size 2"}</code> (2 GPUs)</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>139 short questions/s and 6.5 8K-token states/s, four questions on a 1K-token state in 104 ms, a lone short question 15 ms slower</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Scale-out</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--tp 2</code> (2 GPUs)</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--tp 2"}</code> (2 GPUs)</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>8K-token state 208 ms alone, 124 short questions/s saturated, a lone short question in 68 ms</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Long states with a latency target</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><code>--quantization fp8</code></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--quantization fp8"}</code></td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>About 20% more throughput, same accuracy, probabilities shifted by 0.010 on average and up to 0.20</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Only when you use the top choice alone</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--chunked-prefill-size 32768 --max-prefill-tokens 32768</code></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--chunked-prefill-size 32768 --max-prefill-tokens 32768"}</code></td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>No gain (within 4%)</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep the default</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><code>--mamba-ssm-dtype bfloat16</code></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--mamba-ssm-dtype bfloat16"}</code></td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>No gain, though it halves the state pool</td>
       <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Keep the default</td>
     </tr>

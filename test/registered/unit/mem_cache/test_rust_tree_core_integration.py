@@ -2020,6 +2020,7 @@ def test_hybrid_backup_pool_pressure_preserves_host_victim(backend):
         pool = Mock(can_use_write_back_jit=False)
         pool.alloc.side_effect = lambda count, ct=ct: allocate(count, ct)
         pool.free.side_effect = lambda indices, ct=ct: release(indices, ct)
+        pool.available_size.side_effect = lambda ct=ct: len(free_slots[ct])
         entries.append(
             PoolEntry(
                 name=name,
@@ -2095,6 +2096,70 @@ def test_swa_host_pressure_retains_device_resident_backups(backend, guard):
     host_frees = {}
     _accumulate_step(core.drive_host_eviction(ComponentType.SWA, 3), {}, {}, host_frees)
     assert sum(t.numel() for t in host_frees[ComponentType.SWA]) == 3
+    core.sanity_check([], [])
+
+
+def _host_backed_leaf_with_device_only_row(backend):
+    """A write-back leaf with host Full KV and a device-only SWA row, being evicted."""
+    core, allocator = _swa_transfer_core(backend, window=1)
+    allocator.translate_swa_indices_for_transfer.side_effect = lambda values: (
+        values + 100
+    )
+    core.is_write_back = True
+    result = _insert(core, [1], [10])
+    for action in result.cache_actions:
+        if isinstance(action, SWARebuild):
+            core.set_component_device_value(
+                action.node_id,
+                ComponentType.SWA,
+                allocator.translate_swa_indices_for_transfer(action.source_value),
+            )
+    leaf = result.last_device_node
+    full, _ = core.build_backup_spec(leaf)
+    core.commit_backup(leaf, full + 1000, {})
+    core.mark_write_through_pending([leaf], leaf)
+    core.finish_write_through([leaf], leaf)
+    assert core.needs_incremental_component_backup(leaf)
+    core.evict_device_start(ComponentType.FULL, 1)
+    assert core.evict_device_leaf(leaf, is_write_back=True).backup_kv == BackupKV(
+        [leaf]
+    )
+    return core, leaf
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_write_back_component_backup_keeps_its_leafs_host_kv(backend):
+    core, leaf = _host_backed_leaf_with_device_only_row(backend)
+    full, transfers = core.build_backup_spec(leaf)
+    assert full.numel() == 0
+    # The SWA row's host allocation asks Full host eviction for room first.
+    tracker, host_frees = {}, {}
+    _accumulate_step(
+        core.drive_host_eviction(ComponentType.FULL, 1), tracker, {}, host_frees
+    )
+    assert tracker.get(ComponentType.FULL, 0) == 0 and not host_frees
+    for component_transfers in transfers.values():
+        for transfer in component_transfers:
+            transfer.host_indices = transfer.device_indices + 1000
+    core.commit_backup(leaf, full, transfers)
+    published = core.mark_write_through_pending([leaf], leaf)
+    core.finish_write_through(published, leaf)
+    _accumulate_step(core.demote(leaf), {}, {}, {})
+    core.evict_device_end(ComponentType.FULL)
+
+    assert core.is_backuped(leaf)
+    assert core.match_prefix(MatchPrefixParams(key=_key([1]))).host_hit_length == 1
+    core.sanity_check([], [])
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_write_back_component_backup_guard_ends_with_the_walk(backend):
+    core, leaf = _host_backed_leaf_with_device_only_row(backend)
+    core.evict_device_end(ComponentType.FULL)
+    tracker = {}
+    _accumulate_step(core.drive_host_eviction(ComponentType.FULL, 1), tracker, {}, {})
+    assert tracker[ComponentType.FULL] == 1
+    assert not core.is_backuped(leaf)
     core.sanity_check([], [])
 
 
@@ -3061,10 +3126,18 @@ def test_internal_eviction_cleanup_discards_the_pending_request(
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
-@pytest.mark.parametrize("pin_ancestor", [False, True])
+@pytest.mark.parametrize(
+    "component, pin_ancestor, restore_parent",
+    [
+        (ComponentType.MAMBA, False, False),
+        (ComponentType.MAMBA, True, False),
+        (ComponentType.MAMBA, False, True),
+        (ComponentType.SWA, False, False),
+        (ComponentType.SWA, True, False),
+    ],
+)
 def test_aux_host_reclaim_uses_its_own_load_back_sources(
-    backend, component, pin_ancestor
+    backend, component, pin_ancestor, restore_parent
 ):
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -3112,7 +3185,7 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     core.is_write_back = True
     _, parent_aux = _complete_backup(core, parent)
     expected_free = parent_aux[component][0].host_indices.tolist()
-    _complete_backup(core, child)
+    _, child_aux = _complete_backup(core, child)
     for node in (child, parent):
         _accumulate_step(core.demote(node), {}, {}, {})
     assert core.component_has_host_value_only(parent, component)
@@ -3133,6 +3206,9 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     extra_lock = (
         core.inc_host_lock_ref(parent).to_dec_params() if pin_ancestor else None
     )
+    if restore_parent:
+        # Another request restores the checkpoint while Full is still in flight.
+        _mamba_insert(core, [1, 2], [301, 302], 203)
     core.sanity_check([], [(child, child)])
 
     tracker, host_frees = {}, {}
@@ -3143,6 +3219,9 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     assert [value.tolist() for value in host_frees.get(component, [])] == (
         [] if pin_ancestor else [expected_free]
     )
+    if restore_parent:
+        assert core.get_component_device_value(parent, component).tolist() == [203]
+        assert core.write_back_duplicate_reclaim_digest == (parent + 1) * 3 + component
     assert core.is_backuped(parent) and core.is_backuped(child)
     core.sanity_check([], [(child, child)])
 
@@ -3151,6 +3230,23 @@ def test_aux_host_reclaim_uses_its_own_load_back_sources(
     core.finish_load_back(child)
     if extra_lock is not None:
         core.dec_host_lock_ref(parent, extra_lock)
+    if component == ComponentType.MAMBA:
+        # The child now owns a device copy. Only its redundant slot should
+        # be returned, even when the ancestor's sole host copy is available.
+        tracker, device_frees, host_frees = {}, {}, {}
+        _accumulate_step(
+            core.drive_host_eviction(component, amount),
+            tracker,
+            device_frees,
+            host_frees,
+        )
+        assert tracker[component] == amount
+        assert not device_frees
+        assert [value.tolist() for value in host_frees[component]] == [
+            child_aux[component][0].host_indices.tolist()
+        ]
+        core.sanity_check([], [])
+
     tracker, host_frees = {}, {}
     _accumulate_step(
         core.drive_host_eviction(component, amount), tracker, {}, host_frees

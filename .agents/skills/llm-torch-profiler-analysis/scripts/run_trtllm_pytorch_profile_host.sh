@@ -6,14 +6,14 @@ usage() {
 Usage:
   run_trtllm_pytorch_profile_host.sh \
     --model Qwen/Qwen3-8B \
-    --run-dir /data/bbuf/validate/unified_llm_profiler_skill/runs/example \
+    --run-dir /path/to/runs/example \
     --stage prefill \
     --port 32188 \
     --gpus 0
 
   run_trtllm_pytorch_profile_host.sh \
     --model openai/gpt-oss-20b \
-    --run-dir /data/bbuf/validate/unified_llm_profiler_skill/runs/example_4gpu \
+    --run-dir /path/to/runs/example_4gpu \
     --stage prefill \
     --port 32188 \
     --gpus 2,3,4,5 \
@@ -21,7 +21,7 @@ Usage:
 
 Options:
   --model TEXT                     Hugging Face model id.
-  --run-dir PATH                  Shared /data run directory for logs and traces.
+  --run-dir PATH                  Shared run directory for logs and traces.
   --stage prefill|decode          Capture window. Prefill profiles 4090->1 by
                                   default; decode profiles 1->2048 by default.
   --port INT                      Host port for trtllm-serve.
@@ -50,9 +50,10 @@ Options:
 
 Environment:
   HF_TOKEN or HUGGINGFACE_HUB_TOKEN must be set.
+  Optional: SHARED_ROOT (defaults to dirname of --run-dir), HF_CACHE (defaults to ~/.cache/huggingface).
 
 Notes:
-  - Run this on the H100 host, not inside `sglang_bbuf`.
+  - Run this on the GPU host, outside any container.
   - It always pins TensorRT-LLM to `--backend pytorch`.
   - The default image tag is floating; record the resolved TensorRT-LLM version
     in the run manifest and pass --image for reproducible validation.
@@ -63,8 +64,8 @@ EOF
 }
 
 IMAGE="nvcr.io/nvidia/tensorrt-llm/release:latest"
-SHARED_ROOT="/data/bbuf/validate/unified_llm_profiler_skill"
-HF_CACHE="/data/.cache/huggingface"
+SHARED_ROOT="${SHARED_ROOT:-}"
+HF_CACHE="${HF_CACHE:-$HOME/.cache/huggingface}"
 OVERRIDE_PY_EXECUTOR=""
 DISABLE_CUDAGRAPH=0
 REQUEST_MAX_TOKENS=""
@@ -272,14 +273,19 @@ if [[ -z "$CONTAINER_NAME" ]]; then
   CONTAINER_NAME="trtllm-${model_slug}-${STAGE}-g${gpu_slug}-p${PORT}"
 fi
 
+if [[ -z "$SHARED_ROOT" ]]; then
+  SHARED_ROOT="$(dirname "$RUN_DIR")"
+fi
+
 EXTRA_LLM_OPTIONS=""
 if [[ "$DISABLE_CUDAGRAPH" -eq 1 ]]; then
   EXTRA_CFG_PATH="$SHARED_ROOT/tmp/trt_no_cudagraph.yaml"
-  docker exec sglang_bbuf bash -lc "mkdir -p '$(dirname "$EXTRA_CFG_PATH")' && printf 'cuda_graph_config: null\n' > '$EXTRA_CFG_PATH'"
+  mkdir -p "$(dirname "$EXTRA_CFG_PATH")"
+  printf 'cuda_graph_config: null\n' > "$EXTRA_CFG_PATH"
   EXTRA_LLM_OPTIONS="--extra_llm_api_options $EXTRA_CFG_PATH"
 fi
 
-docker exec sglang_bbuf bash -lc "mkdir -p '$RUN_DIR'"
+mkdir -p "$RUN_DIR"
 docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
 docker_args=(
@@ -400,7 +406,7 @@ python3 "$SCRIPT_DIR/probe_llm_server.py" \
   --framework trtllm \
   --url "http://127.0.0.1:${PORT}" \
   --model "$MODEL" \
-  | docker exec -i sglang_bbuf bash -lc "cat > '$BENCHMARK_PATH'" >/dev/null
+  > "$BENCHMARK_PATH"
 
 echo "TRACE_PATH=$TRACE_PATH"
 echo "LOG_PATH=$LOG_PATH"
