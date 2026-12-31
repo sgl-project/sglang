@@ -35,10 +35,14 @@ def _mx_e8m0_from_amax(amax):
     e = e0 + (amax > thr).to(tl.int32)
     e = tl.maximum(e, -127)
     sbyte = e + 127
+    # Match the CUDA JIT kernel / flashinfer on non-finite group maxima: NaN
+    # stores scale byte 255 and +-inf stores 254, both with a zero multiplier
+    # (so finite values flush to signed zero while non-finite values stay NaN).
+    sbyte = tl.where(amax != amax, 255, tl.where(amax == float("inf"), 254, sbyte))
     # A zero scale byte quantizes the group to signed zeros, matching the
     # CUDA JIT kernel and flashinfer (E8M0 scale 0 underflows the payload).
     inv = tl.where(
-        sbyte == 0,
+        (sbyte == 0) | (sbyte >= 255),
         0.0,
         ((254 - sbyte) << 23).to(tl.float32, bitcast=True),
     )

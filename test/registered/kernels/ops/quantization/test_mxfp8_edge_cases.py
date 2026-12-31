@@ -57,6 +57,54 @@ def test_triton_quantizer_underflow_only_affects_its_group() -> None:
     assert (q.view(torch.uint8)[0, 32:] != 0).any()
 
 
+@pytest.mark.parametrize(
+    "values,expected_scale,expected_head",
+    [
+        pytest.param(
+            [1.0, -1.0, float("inf"), 2.0], 254, [0, 128, 127, 0], id="inf-mix"
+        ),
+        pytest.param(
+            [1.0, -1.0, float("-inf"), 2.0], 254, [0, 128, 127, 0], id="ninf-mix"
+        ),
+        pytest.param(
+            [1.0, -1.0, float("nan"), 2.0],
+            120,
+            [112, 240, 127, 120],
+            id="nan-mix",
+        ),
+    ],
+)
+def test_triton_quantizer_nonfinite_matches_cuda_contract(
+    values: list[float], expected_scale: int, expected_head: list[int]
+) -> None:
+    x = torch.zeros((1, 128), dtype=torch.bfloat16, device=DEVICE)
+    for i, value in enumerate(values):
+        x[0, i] = value
+    q, scales = mxfp8_quantize_swizzled(x)
+    assert int(scales[0]) == expected_scale
+    assert q.view(torch.uint8)[0, :4].tolist() == expected_head
+    assert (q.view(torch.uint8)[0, 4:] == 0).all()
+
+
+@pytest.mark.parametrize(
+    "value,expected_scale",
+    [
+        pytest.param(float("nan"), 255, id="all-nan"),
+        pytest.param(float("inf"), 254, id="all-inf"),
+        pytest.param(float("-inf"), 254, id="all-n-inf"),
+    ],
+)
+def test_triton_quantizer_whole_group_nonfinite(
+    value: float, expected_scale: int
+) -> None:
+    x = torch.zeros((1, 128), dtype=torch.bfloat16, device=DEVICE)
+    x[0, :32] = value
+    q, scales = mxfp8_quantize_swizzled(x)
+    assert int(scales[0]) == expected_scale
+    assert (q.view(torch.uint8)[0, :32] == 0x7F).all()
+    assert (q.view(torch.uint8)[0, 32:] == 0).all()
+
+
 def test_silu_mul_mxfp8_underflow_is_signed_zero() -> None:
     rows, hidden = 4, 128
     gate = 2.0**-60
