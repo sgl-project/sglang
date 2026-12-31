@@ -420,13 +420,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         self.model_type = hf_config.model_type
         # image-only requests expand placeholders directly in token-id space instead of
         # re-tokenizing repeated <|image_pad|> substrings through HF AutoProcessor
-        self.uses_media_artifacts_without_cache = self.model_type in (
-            "qwen2_vl",
-            "qwen2_5_vl",
-            "qwen3_vl",
-            "qwen3_vl_moe",
-            "qwen3_5",
-            "qwen3_5_moe",
+        self.uses_media_artifacts_without_cache = self.model_type not in (
+            "qwen3_omni_moe",
         )
         if self.model_type in (
             "qwen2_vl",
@@ -1781,6 +1776,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             isinstance(input_text, list)
             and not envs.SGLANG_MM_AVOID_RETOKENIZE.get()
             and not self.mm_preprocess_cache.enabled
+            and not self._hf_processor_takes_input_ids
             and self.model_type not in ("qwen3_vl", "qwen3_vl_moe")
         ):
             # preserve legacy decode+retokenize drift for newly migrated uncached

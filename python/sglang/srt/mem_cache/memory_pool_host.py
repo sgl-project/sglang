@@ -100,6 +100,8 @@ class LogicalHostPool:
     compressed side pools use these logical FULL indices as stable page anchors.
     """
 
+    dcp_size = 1
+    page_unified_layout = None
     shared_allocation_domain = None
     stores_page_envelope = False
     storage_format_tag = None
