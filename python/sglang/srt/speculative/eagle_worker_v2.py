@@ -931,7 +931,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     input_ids = topk_index.flatten()
                 elif i == self.speculative_num_steps - 1:
                     # The last step has no children to consume a parent selection.
-                    if i == 0:
+                    if topk1_chain_fits:
+                        token_list.append(topk_index)
+                    elif i == 0:
                         score_list.append(topk_p.unsqueeze(1))
                         token_list.append(topk_index)
                     else:
