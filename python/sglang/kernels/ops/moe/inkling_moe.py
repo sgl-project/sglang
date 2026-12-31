@@ -593,7 +593,7 @@ def _fused_moe_preprocess_kernel(
     e_mask = e_offs < E + 1
     low = tl.zeros([BLOCK_E1], dtype=tl.int32)
     high = tl.full([BLOCK_E1], n, dtype=tl.int32)
-    for _ in tl.static_range(13):  # n <= 8192
+    for _ in tl.static_range(14):  # n <= 8192: 8193 possible offsets
         mid = (low + high) // 2
         v = tl.load(reorder_topk_ids_ptr + mid, mask=e_mask & (mid < n), other=E + 1)
         go_right = v < e_offs

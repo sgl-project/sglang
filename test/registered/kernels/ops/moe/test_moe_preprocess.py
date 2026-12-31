@@ -88,7 +88,7 @@ def test_matches_sort_path(tokens: int, skew: bool):
     _assert_same_metadata(got, ref)
 
 
-# top-8 rows: both sides of GROUPED_GEMM_SMALL_M_MAX, then just under the fused limit
+# top-8 rows: both sides of GROUPED_GEMM_SMALL_M_MAX, then up to the fused limit
 @requires_triton
 @pytest.mark.parametrize(
     "tokens",
@@ -96,13 +96,14 @@ def test_matches_sort_path(tokens: int, skew: bool):
         GROUPED_GEMM_SMALL_M_MAX // 8,
         GROUPED_GEMM_SMALL_M_MAX // 8 + 1,
         FUSED_PREPROCESS_MAX_TOKENS // 8 - 1,
+        FUSED_PREPROCESS_MAX_TOKENS // 8,
     ],
 )
 def test_run_moe_preprocess_matches_sort_path(tokens: int):
-    """The block schedule is built for the returned GEMM block width."""
+    """Offsets are exact and the schedule is built for the returned block width."""
     ids = torch.tensor([1, 2, 3, 4, 5, 6, 7, 383], dtype=torch.int32, device=DEVICE)
     ids = ids.repeat(tokens, 1)
-    ids[0, 0] = 0  # exactly one row on the first expert
+    ids[0, 0] = 0  # one row on the first expert: the offset search's worst case
     *got, block_size_m = run_moe_preprocess(ids, 384)
     assert block_size_m == select_grouped_gemm_block_m(ids.numel())
     ref = _reference(ids.view(-1), num_experts=384, block_size_m=block_size_m)
