@@ -1024,7 +1024,7 @@ def _preview_output_index(variant: str | None) -> int | None:
     """Output index of a ``preview`` / ``preview_<n>`` content variant."""
     if variant == "preview":
         return 0
-    if variant and variant.startswith("preview_") and variant[8:].isdigit():
+    if variant and variant.startswith("preview_") and variant[8:].isdecimal():
         return int(variant[8:])
     return None
 
