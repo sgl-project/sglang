@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -150,9 +151,83 @@ def _usp_all_to_all_single(x: torch.Tensor, role: str | None = None) -> torch.Te
     ):
         torch.ops.sgl_kernel.shm_alltoall(output, x, sp_group.ulysses_shm_handle)
     else:
-        torch.distributed.all_to_all_single(output, x, group=ulysses_pg)
+        npu_safe_all_to_all_single(output, x, group=ulysses_pg)
 
     return output.reshape(x_shape)
+
+
+_NPU_A2A_CHUNK_BYTES = 64 * 1024 * 1024
+
+
+class _DoneWork:
+    def wait(self) -> None:
+        return None
+
+
+def npu_safe_all_to_all_single(
+    output: torch.Tensor,
+    x: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+    async_op: bool = False,
+):
+    """Chunk large equal-split NPU ``all_to_all_single`` transfers.
+
+    Ascend PCIe HCCL can deadlock on single ``all_to_all_single`` transfers
+    above 128 MiB (observed on 12s multi-reference MAGI-2 sequences). Transfers
+    at or below 64 MiB and all non-NPU calls pass straight to
+    ``dist.all_to_all_single``.
+    """
+    if (
+        x.device.type == "npu"
+        and x.numel() * x.element_size() > _NPU_A2A_CHUNK_BYTES
+        and x.numel() > 0
+    ):
+        world_size = dist.get_world_size(group=group)
+        if x.numel() % world_size == 0 and output.is_contiguous():
+            per_peer = x.numel() // world_size
+            col_bytes = world_size * x.element_size()
+            max_cols = max(1, _NPU_A2A_CHUNK_BYTES // col_bytes)
+            x2 = x.contiguous().view(world_size, per_peer)
+            o2 = output.view(world_size, per_peer)
+            for start in range(0, per_peer, max_cols):
+                stop = min(start + max_cols, per_peer)
+                s_chunk = x2[:, start:stop].contiguous()
+                r_chunk = torch.empty_like(s_chunk)
+                dist.all_to_all_single(r_chunk, s_chunk, group=group)
+                o2[:, start:stop].copy_(r_chunk)
+            return _DoneWork() if async_op else None
+    return dist.all_to_all_single(output, x, group=group, async_op=async_op)
+
+
+def npu_safe_all_gather_into_tensor(
+    output: torch.Tensor,
+    inp: torch.Tensor,
+    group: dist.ProcessGroup | None = None,
+    async_op: bool = False,
+):
+    """Optionally route NPU ``all_gather_into_tensor`` via chunked AllToAll.
+
+    On asymmetric cross-NUMA Ascend PCIe topologies, ``HcclAllgather`` can fail
+    hierarchy planning (``hcclRet=5``). Setting
+    ``SGLANG_MAGI2_NPU_SAFE_ALLGATHER=1`` performs the bit-exact gather through
+    chunked ``all_to_all_single``.
+    """
+    if inp.device.type == "npu" and envs.SGLANG_MAGI2_NPU_SAFE_ALLGATHER:
+        if output.numel() == 0:
+            return _DoneWork() if async_op else None
+        world = dist.get_world_size(group=group)
+        flat = inp.contiguous().reshape(1, -1)
+        per_peer = flat.shape[1]
+        out2 = output.view(world, per_peer)
+        max_cols = max(1, _NPU_A2A_CHUNK_BYTES // (world * flat.element_size()))
+        for start in range(0, per_peer, max_cols):
+            stop = min(start + max_cols, per_peer)
+            sc = flat[:, start:stop].expand(world, stop - start).contiguous()
+            rc = torch.empty_like(sc)
+            dist.all_to_all_single(rc, sc, group=group)
+            out2[:, start:stop].copy_(rc)
+        return _DoneWork() if async_op else None
+    return dist.all_gather_into_tensor(output, inp, group=group, async_op=async_op)
 
 
 def _usp_all_gather(x: torch.Tensor) -> torch.Tensor:
@@ -165,7 +240,7 @@ def _usp_all_gather(x: torch.Tensor) -> torch.Tensor:
         dtype=x.dtype,
         device=x.device,
     )
-    dist.all_gather_into_tensor(output, x, group=ulysses_pg)
+    npu_safe_all_gather_into_tensor(output, x, group=ulysses_pg)
     return output
 
 

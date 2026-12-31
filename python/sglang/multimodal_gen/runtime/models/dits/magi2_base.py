@@ -42,6 +42,7 @@ from sglang.multimodal_gen.runtime.layers.attention.parallel.ulysses_fp8_exchang
     request_wants_fp8_exchange,
 )
 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    npu_safe_all_gather_into_tensor,
     uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
@@ -2715,7 +2716,7 @@ class _Attention(nn.Module):
         )[0]
         if self.size > 1:
             gathered = out_local.new_empty((self.size * tokens, h_q_local, self.dim))
-            dist.all_gather_into_tensor(gathered, out_local.contiguous(), group=group)
+            npu_safe_all_gather_into_tensor(gathered, out_local.contiguous(), group=group)
             out_full = (
                 gathered.view(self.size, tokens, h_q_local, self.dim)
                 .transpose(0, 1)
@@ -4304,7 +4305,7 @@ class _MoE(nn.Module):
             gathered = out_local.new_empty(
                 (moe.ep_size * n_tok, moe.local_num_heads, moe.head_dim)
             )
-            work = dist.all_gather_into_tensor(
+            work = npu_safe_all_gather_into_tensor(
                 gathered, out_local.contiguous(), group=moe.ep_group, async_op=True
             )
             try:
@@ -5648,7 +5649,7 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         if self.sp_size == 1:
             return out
         full = out.new_empty(total, channels)
-        dist.all_gather_into_tensor(full, out, group=self.sp_group)
+        npu_safe_all_gather_into_tensor(full, out, group=self.sp_group)
         return full
 
 

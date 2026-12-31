@@ -2691,9 +2691,13 @@ class Magi2MultiHeadMoE(nn.Module):
     def _gather_owned_heads(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.ep_size == 1:
             return self._unpack_gather(hidden_states)
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            npu_safe_all_to_all_single,
+        )
+
         send = self._pack_gather(hidden_states)
         recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send, group=self.ep_group)
+        npu_safe_all_to_all_single(recv, send, group=self.ep_group)
         return self._unpack_gather(recv)
 
     def _scatter_owned_heads(
@@ -2701,7 +2705,11 @@ class Magi2MultiHeadMoE(nn.Module):
     ) -> torch.Tensor:
         if self.ep_size == 1:
             return out.reshape(num_tokens, self.hidden_size)
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            npu_safe_all_to_all_single,
+        )
+
         send = self._pack_scatter(out)
         recv = torch.empty_like(send)
-        dist.all_to_all_single(recv, send, group=self.ep_group)
+        npu_safe_all_to_all_single(recv, send, group=self.ep_group)
         return self._unpack_scatter(recv, num_tokens)
