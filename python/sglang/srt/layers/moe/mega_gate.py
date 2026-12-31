@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.ops.moe.mega_gate import bf16_mega_gate
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.moe.topk import (
     TopKConfig,
     _post_process_topk_ids,
@@ -85,7 +86,7 @@ def mega_gate_config_supported(moe) -> bool:
 
 
 def should_use_mega_gate(
-    moe, hidden_states: torch.Tensor, forward_batch, *, max_rows=None
+    moe, hidden_states: torch.Tensor, forward_batch, *, max_rows: int | None = None
 ) -> bool:
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get() or forward_batch is None:
         return False
@@ -180,16 +181,35 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
     return valid, image
 
 
+def resolve_routing_inputs(moe, input_ids: torch.Tensor | None):
+    """Return the row bound and placement, or None to use the regular router."""
+    if moe.is_hash and input_ids is None:
+        return None
+    bound, dispatch_info = moe.topk.routing_inputs()
+    if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
+        "lp",
+        "fake",
+    ):
+        return None
+    return bound, dispatch_info
+
+
 def compute_mega_gate(
-    moe, hidden_states, input_ids, routing_inputs, masks, *, out=None, fuse_scale=False
-):
-    """Compute routes. Output storage and weight scaling are independent."""
+    moe,
+    hidden_states: torch.Tensor,
+    input_ids: torch.Tensor | None,
+    routing_inputs: tuple[torch.Tensor | None, ExpertLocationDispatchInfo | None],
+    masks: tuple[torch.Tensor | None, torch.Tensor | None],
+    *,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    fuse_scale: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (weights, ids). Writing to (ids, weights) slots does not imply scaling."""
     bound, dispatch_info = routing_inputs
     valid, image = masks
-    num_tokens = hidden_states.shape[0]
     hash_ids = None
     if moe.is_hash:
-        token_ids = input_ids[:num_tokens]
+        token_ids = input_ids[: hidden_states.shape[0]]
         if valid is not None:
             token_ids = torch.where(valid, token_ids, 0)
         hash_ids = moe.topk.tid2eid[token_ids].to(torch.int64)
@@ -240,15 +260,10 @@ def compute_mega_gate(
 def run_mega_gate(
     moe, hidden_states, input_ids, buf=None, forward_batch=None
 ) -> Optional[MegaGateRouting]:
-    routing_inputs = moe.topk.routing_inputs()
+    routing_inputs = resolve_routing_inputs(moe, input_ids)
+    if routing_inputs is None:
+        return None
     bound, dispatch_info = routing_inputs
-    if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
-        "lp",
-        "fake",
-    ):
-        return None
-    if moe.is_hash and input_ids is None:
-        return None
     num_tokens = hidden_states.shape[0]
     use_image = (
         not moe.is_hash
@@ -263,12 +278,9 @@ def run_mega_gate(
         hidden_states.device,
         forward_batch,
     )
-    in_buffer = buf is not None and not captures_routed_experts(moe)
-    out = (
-        (buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens])
-        if in_buffer
-        else None
-    )
+    out = None
+    if buf is not None and not captures_routed_experts(moe):
+        out = buf.topk_idx[:num_tokens], buf.topk_weights[:num_tokens]
     weights, ids = compute_mega_gate(
         moe,
         hidden_states,
@@ -276,12 +288,10 @@ def run_mega_gate(
         routing_inputs,
         masks,
         out=out,
-        fuse_scale=in_buffer,
+        fuse_scale=out is not None,
     )
-    if in_buffer:
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=buf.topk_idx[:num_tokens]
-        )
+    if out is not None:
+        get_global_expert_distribution_recorder().on_select_experts(topk_ids=out[0])
         return MegaGateRouting(None, None, 1.0, True)
 
     if moe.is_hash:

@@ -49,16 +49,16 @@ def mega_gate_supported(moe) -> bool:
 
 
 def _route_slots(moe, provider, rows, dispatch_info):
-    if (
-        provider is None
-        or (
-            dispatch_info is not None
-            and dispatch_info.ep_dispatch_algorithm != "static"
-        )
-        or (not moe.is_hash and routing_simulation_enabled())
-        or mega_gate.captures_routed_experts(moe)
-        or get_exec().moe.expert_distribution_recorder_mode is not None
-    ):
+    if provider is None:
+        return None
+    if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm != "static":
+        return None
+    # Capture, simulation and recording need the staged routes.
+    if not moe.is_hash and routing_simulation_enabled():
+        return None
+    if mega_gate.captures_routed_experts(moe):
+        return None
+    if get_exec().moe.expert_distribution_recorder_mode is not None:
         return None
     return provider.route_slots(moe.experts.is_draft, rows)
 
@@ -97,7 +97,9 @@ def _finalize_ids(moe, ids, valid, dispatch_info):
     return ids
 
 
-def run_mega_gate(moe, hidden_states, input_ids, forward_batch):
+def run_mega_gate(
+    moe, hidden_states, input_ids, forward_batch
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return selected weights and IDs, or None for the regular AscendOps router."""
     if not mega_gate.should_use_mega_gate(
         moe, hidden_states, forward_batch, max_rows=_MEGA_GATE_MAX_TOKENS
@@ -112,15 +114,11 @@ def run_mega_gate(moe, hidden_states, input_ids, forward_batch):
     ):
         return None
 
-    routing_inputs = moe.topk.routing_inputs()
+    routing_inputs = mega_gate.resolve_routing_inputs(moe, input_ids)
+    if routing_inputs is None:
+        return None
     bound, dispatch_info = routing_inputs
-    if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
-        "lp",
-        "fake",
-    ):
-        return None
-    if moe.is_hash and input_ids is None:
-        return None
+
     image = None
     if (
         not moe.is_hash
@@ -131,6 +129,7 @@ def run_mega_gate(moe, hidden_states, input_ids, forward_batch):
             return None
         if input_ids is not None:
             image = get_image_mask(rows, input_ids, moe.config.image_token_id)
+
     valid = None
     if bound is not None:
         valid = _get_active_mask(rows, bound.flatten(), dtype=torch.bool)
