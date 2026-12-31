@@ -21,6 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Hashable, TypeAlias
 
+from sglang._stage_markers import Stage, mark_stage
 from sglang.kernels.arch import current_arch
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,9 @@ class JITCache:
     def __contains__(self, key: CompileKeyType) -> bool:
         return key in self.cache
 
+    def get(self, key: CompileKeyType) -> CallableFunction | None:
+        return self[key] if key in self else None
+
     def clear(self) -> None:
         """
         Clear in-memory cache of compiled functions
@@ -262,7 +266,11 @@ class JITPersistentCache(JITCache):
         self._try_export_to_storage(key, fn)
 
     def __getitem__(self, key: CompileKeyType) -> CallableFunction:
-        # Use __contains__ to try populating in-memory cache with persistent storage
+        # Every call of a compiled kernel looks it up here: serve the in-memory hit
+        # with one dict lookup, and only otherwise try persistent storage.
+        fn = self.cache.get(key)
+        if fn is not None:
+            return fn
         self.__contains__(key)
         return JITCache.__getitem__(self, key)
 
@@ -359,10 +367,8 @@ class JITPersistentCache(JITCache):
                         function_name=self.EXPORT_FUNCTION_PREFIX,
                     )
                 else:
-                    fn.export_to_c(
-                        str(self.cache_path),
-                        temp_key,
-                        function_prefix=self.EXPORT_FUNCTION_PREFIX,
+                    temp_obj_path.write_bytes(
+                        fn.dump_to_object(self.EXPORT_FUNCTION_PREFIX)
                     )
                 os.replace(temp_obj_path, obj_path)
             finally:
@@ -388,6 +394,7 @@ class JITPersistentCache(JITCache):
             child.unlink()
 
 
+@mark_stage(Stage.WORKER_STATE)
 def get_jit_cache(
     name: str | None = None,
     *,

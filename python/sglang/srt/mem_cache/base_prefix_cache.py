@@ -118,8 +118,20 @@ class InsertParams:
     # waits until the insert key is known, so a leaf that already has mamba
     # never pays the D2H.
     mamba_host_src: Optional[torch.Tensor] = None
+    # The request frees mamba_host_src right after the insert (finished), so
+    # the host waits for the copy; otherwise later forwards and loads wait on it.
+    mamba_host_src_freed: bool = False
+    # Finished request's tracking-slot index for mamba_host_src: the slot is parked
+    # (kept out of the free list) until its copy lands, instead of a host wait.
+    mamba_host_src_keep_idx: Optional[int] = None
+    mamba_host_parked: bool = False
+    # The D2H copy into mamba_host_value; freeing an unused host value waits on it.
+    mamba_host_copy_done: Optional[torch.cuda.Event] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
+    mamba_reuse_value: Optional[torch.Tensor] = dataclasses.field(
+        default=None, kw_only=True
+    )
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
     # Prepare held the running request's state back from the tree; the request
@@ -603,6 +615,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             return
         kv.mamba_cow_src_index = None
         kv.mamba_needs_clear = False
+        kv.mamba_linker_prefix_len = 0
         if kv.holds_mamba and not scope.had_state_slot:
             kv_storage_of(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
@@ -911,6 +924,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Pop L3-loaded tokens and their absolute prefix start, if known."""
         return self.pop_prefetch_loaded_tokens(handle), None
 
+    def pop_prefetch_rejected_tokens(self, handle: CacheRequestHandle) -> int:
+        """Pop HBM-rejected prefetch tokens, 0 when the cache never tracks them."""
+        return 0
+
     def staged_storage_prefix_end(self, handle: CacheRequestHandle) -> int:
         """Absolute end of a completed storage prefetch held outside the tree
         until admission, or 0 when nothing is staged."""
@@ -1012,6 +1029,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
     def release_session(self, session_id: str) -> None:
         pass
+
+    def streaming_session_reusable_prefix_len(self, session_id: str) -> Optional[int]:
+        """Reusable prefix length parked for a streaming session, or None if
+        this cache does not track streaming slots."""
+        return None
 
     def release_radix_session(self, session_id: str) -> None:
         pass

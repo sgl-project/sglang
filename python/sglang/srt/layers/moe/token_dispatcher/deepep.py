@@ -400,9 +400,20 @@ class DeepEPBuffer:
 # Measured on 8x B200 (4096-token prefill, hidden 6144, top-8 of 256 experts): DeepEP's
 # 20-SM default leaves NVLink dispatch + combine SM-bound at ~2.5 ms per MoE layer;
 # 64 SMs keep the same NVL buffer (32 channels * 80 == 10 * 256 slots) and take ~0.85 ms.
+# Measured on 8x B300 (SM10.3, 148 SMs, hidden 4096/5120, top-6 of 256/384 experts):
+# 80 SMs with 64-slot NVL buffers keep the exact same NVL buffer size
+# (40 channels * 64 == 10 * 256 slots) and cut 4096-token BF16/FP8 dispatch+combine
+# by ~3.0-3.4x (and beat 64 SMs across all M=64..8192).
 _SM100_INTRANODE_NORMAL_NUM_SMS = 64
+_SM103_INTRANODE_NORMAL_NUM_SMS = 80
+_BLACKWELL_INTRANODE_MIN_SMS = 2 * _SM100_INTRANODE_NORMAL_NUM_SMS
+# (major, minor) -> (num_sms, nvl_buffer_size), both keeping 2560 NVL slots per rank.
+_BLACKWELL_INTRANODE_NORMAL_SPECS: dict[Tuple[int, int], Tuple[int, int]] = {
+    (10, 0): (_SM100_INTRANODE_NORMAL_NUM_SMS, 80),
+    (10, 3): (_SM103_INTRANODE_NORMAL_NUM_SMS, 64),
+}
 
-# Per TP group: whether every rank shares one B200 (SM10.0) host. Resolved once, at buffer build.
+# Per TP group: uniform Blackwell (major, minor) when every rank shares one host, else None.
 _SINGLE_HOST_B200_TP_GROUPS: dict = {}
 
 
@@ -421,22 +432,27 @@ def _group_sm100_intranode_normal_eligible(
     """Group-wide guards safe to check before entering dist.all_gather_object."""
     if _is_npu or is_hip() or not enable_normal or num_ranks != 8:
         return False
-    # TBO subtracts DeepEPConfig.num_sms from the prefill DeepGEMM budget; 20 -> 64
+    # TBO subtracts DeepEPConfig.num_sms from the prefill DeepGEMM budget; 20 -> 64/80
     # would cut it on a configuration we have not measured.
     return not is_tbo_enabled()
 
 
-def _local_sm100_intranode_normal_eligible() -> bool:
-    """Per-rank CUDA capability check gathered alongside host identity."""
+def _local_blackwell_intranode_normal_arch() -> Optional[Tuple[int, int]]:
+    """Per-rank CUDA capability tag gathered alongside host identity."""
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    return (props.major, props.minor) == (
-        10,
-        0,
-    ) and props.multi_processor_count >= 2 * _SM100_INTRANODE_NORMAL_NUM_SMS
+    arch = (props.major, props.minor)
+    if (
+        arch in _BLACKWELL_INTRANODE_NORMAL_SPECS
+        and props.multi_processor_count >= _BLACKWELL_INTRANODE_MIN_SMS
+    ):
+        return arch
+    return None
 
 
-def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
-    """Whether every rank of the TP group runs on the same B200 (SM10.0) host.
+def _tp_ranks_single_host_blackwell_arch(
+    group: dist.ProcessGroup,
+) -> Optional[Tuple[int, int]]:
+    """Uniform Blackwell (major, minor) if every TP rank shares one eligible host.
 
     Eight ranks do not imply one node and `nnodes` does not settle it: with a Ray
     custom placement group the bundle-to-rank mapping never consults it, so TP8 can
@@ -445,48 +461,59 @@ def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
     collective together before short-circuiting per-device mismatches.
     """
     key = id(group)
-    cached = _SINGLE_HOST_B200_TP_GROUPS.get(key)
-    if cached is not None:
-        return cached
-    local_entry = (_host_identity(), _local_sm100_intranode_normal_eligible())
+    if key in _SINGLE_HOST_B200_TP_GROUPS:
+        return _SINGLE_HOST_B200_TP_GROUPS[key]
+    local_entry = (_host_identity(), _local_blackwell_intranode_normal_arch())
     gathered: List[object] = [None] * group.size()
     dist.all_gather_object(gathered, local_entry, group=group)
     # An unreadable boot id is not evidence of anything, and two containers on different
     # hosts can share a hostname, so eight empty boot ids would compare equal and select
-    # the single-host config across two nodes. Also require every rank to be an eligible
-    # B200 before using 64 SMs and 64 queue pairs per rank.
+    # the single-host config across two nodes. Also require every rank to share the same
+    # eligible Blackwell arch before raising the normal-mode SM count.
     host_ids: List[Tuple[str, str]] = []
+    arches: List[Tuple[int, int]] = []
     for entry in gathered:
         if not isinstance(entry, tuple) or len(entry) != 2:
-            _SINGLE_HOST_B200_TP_GROUPS[key] = False
-            return False
-        ident, eligible = entry
+            _SINGLE_HOST_B200_TP_GROUPS[key] = None
+            return None
+        ident, arch = entry
         if (
             not isinstance(ident, tuple)
             or len(ident) != 2
             or not isinstance(ident[0], str)
             or not isinstance(ident[1], str)
             or not ident[1]
-            or eligible is not True
+            or arch not in _BLACKWELL_INTRANODE_NORMAL_SPECS
         ):
-            _SINGLE_HOST_B200_TP_GROUPS[key] = False
-            return False
+            _SINGLE_HOST_B200_TP_GROUPS[key] = None
+            return None
         host_ids.append(ident)
-    same = len(set(host_ids)) == 1
-    _SINGLE_HOST_B200_TP_GROUPS[key] = same
-    return same
+        arches.append(arch)
+    resolved = arches[0] if len(set(host_ids)) == 1 and len(set(arches)) == 1 else None
+    _SINGLE_HOST_B200_TP_GROUPS[key] = resolved
+    return resolved
 
 
-def _sm100_intranode_normal_configs(
-    num_ranks: int, single_host_b200: bool, *, enable_normal: bool = True
-) -> Optional[Tuple[Config, Config]]:
-    """(dispatch, combine) normal-mode configs for one 8-GPU B200 (SM10.0) NVLink node."""
-    if not single_host_b200 or not _group_sm100_intranode_normal_eligible(
-        num_ranks, enable_normal=enable_normal
+def _blackwell_intranode_normal_configs(
+    num_ranks: int,
+    arch: Optional[Tuple[int, int]],
+    *,
+    enable_normal: bool = True,
+) -> Optional[Tuple[Config, Config, int]]:
+    """(dispatch, combine, num_sms) normal-mode configs for one 8-GPU Blackwell node."""
+    if (
+        arch not in _BLACKWELL_INTRANODE_NORMAL_SPECS
+        or not _group_sm100_intranode_normal_eligible(
+            num_ranks, enable_normal=enable_normal
+        )
     ):
         return None
-    num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
-    return Config(num_sms, 12, 80, 6, 128), Config(num_sms, 6, 80, 6, 128)
+    num_sms, nvl_buffer_size = _BLACKWELL_INTRANODE_NORMAL_SPECS[arch]
+    return (
+        Config(num_sms, 12, nvl_buffer_size, 6, 128),
+        Config(num_sms, 6, nvl_buffer_size, 6, 128),
+        num_sms,
+    )
 
 
 class DeepEPConfig(BaseDispatcherConfig):
@@ -536,20 +563,23 @@ class DeepEPConfig(BaseDispatcherConfig):
             group.size(), enable_normal=enable_normal
         ):
             return
-        tuned = _sm100_intranode_normal_configs(
+        arch = _tp_ranks_single_host_blackwell_arch(group)
+        tuned = _blackwell_intranode_normal_configs(
             group.size(),
-            _tp_ranks_share_one_b200_host(group),
+            arch,
             enable_normal=enable_normal,
         )
         if tuned is None:
             return
-        self.normal_dispatch_config, self.normal_combine_config = tuned
-        self.num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
+        self.normal_dispatch_config, self.normal_combine_config, self.num_sms = tuned
         if dist.get_rank() == 0:
+            assert arch is not None
             logger.info(
-                "Single-host SM100 TP%d: DeepEP normal dispatch/combine at %d SMs.",
+                "Single-host SM%d%d TP%d: DeepEP normal dispatch/combine at %d SMs.",
+                arch[0],
+                arch[1],
                 group.size(),
-                _SM100_INTRANODE_NORMAL_NUM_SMS,
+                self.num_sms,
             )
 
     @classmethod

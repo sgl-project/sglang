@@ -18,6 +18,7 @@ kernels/plugin_kernels/      # provider contracts and registration
   amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
+  model_forward.py           #   ROCm model forwards (experimental)
   nvidia/settings.py         #   NVIDIA provider launch settings
   <hardware>/binding.py      #   startup checks, weight observation, TP agreement,
                              #   CUDA graph coverage, forward dispatch and fallback,
@@ -26,8 +27,9 @@ srt/kernel_plugins/          # SGLang's integration
 
 | Hardware | Server flag | Library |
 | --- | --- | --- |
-| `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
+| `nvidia/` | `--enable-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
+| `amd/` | `--model-forward-backend mono` ([experimental](#model-forwards-on-rocm)) | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 | `xpu/` | `--enable-xpu-monokernel` | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
 
 ## How a plugin runs
@@ -59,6 +61,52 @@ checks.
 API v5 uses `Requirements.device_targets` for device targeting and replaces
 `MegakernelSpec.features` with these argument-level requirements. Use `Requirements.ragged_verify_modes` to declare supported
 speculative verify modes.
+
+### Model forwards on ROCm
+
+`--model-forward-backend mono` is experimental and temporary. It will be replaced
+by `--enable-megakernel` once ROCm can bind a provider there
+([#53207](https://github.com/sgl-project/sglang/pull/53207)). Until then it runs the
+target and draft forwards of `sgl-amd-mono`, and cannot be combined with
+`--enable-megakernel` or `--enable-amd-monokernel`.
+
+The plugin registers one `MegakernelSpec` per target architecture with
+`target="rocm"`:
+- `build` runs for the target and again for its draft. It must validate the draft
+  itself: the spec's other checks cover only the target, and a spec registered for
+  the draft's architecture is never loaded;
+- `register_hooks` runs before the weights load and can change SGLang's KV pool or
+  attention backend;
+- breakable prefill graphs need `prefill_graph=True`, `SupportsPrefillBody` and an
+  outer forward that calls the transformer module;
+- a target can name a DSpark runtime for its graph runners, and a draft can supply
+  `draft_sampler`. SGLang verifies and commits the drafts while the runtime's
+  `decode_round` returns `None`.
+
+Startup logs the decode graph batch sizes that run the provider. It fails if:
+- the ranks build different widths or entries;
+- no decode graph runs the provider, unless a draft with `max_rows` above 0 builds no
+  width and offers only entries such as `draft_sampler`;
+- a prefill graph would run SGLang's layers, as an EAGLE or DMTP draft's would;
+- the spec has a `prepare` hook, or `--use-ray` is set.
+
+### Out-of-tree platform selection
+
+An out-of-tree platform can opt in with `PlatformCapabilities.supports_megakernel`
+and return its device target from `get_megakernel_target()`. The method must
+return the same target in the launcher, tokenizer, and workers without
+initializing the device runtime. A general plugin registers an exact entry
+with `register(architecture=..., target=..., path=...)`. Platform defaults
+can use `find_target_registration()` to consult registration metadata before
+loading a provider.
+
+Pass `--enable-megakernel` to select an exact match and validate it against the
+resolved launch settings. Without the flag, SGLang uses the ordinary model
+path. An explicit request fails at startup if there is no exact match. The
+launcher records the selection so a model worker can verify it against the
+registrations loaded at startup.
+Installation in an out-of-tree model worker requires the platform execution
+lifecycle.
 
 ## Operators
 

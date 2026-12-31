@@ -59,6 +59,8 @@ def update_trtllm_mha_graph_metadata_kernel(
     swa_page_table_stride,
     # constexpr
     PAGE_SIZE: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
     HAS_SWA: tl.constexpr,
     HAS_SWA_OUT: tl.constexpr,
     Q_MODE: tl.constexpr,
@@ -76,7 +78,10 @@ def update_trtllm_mha_graph_metadata_kernel(
     pid = pid // ROW_TILES
 
     if pid < bs:
-        seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
+        global_seqlen = (tl.load(seq_lens_ptr + pid) + seqlen_offset).to(tl.int32)
+        seqlen = (global_seqlen // DCP_SIZE + (DCP_RANK < global_seqlen % DCP_SIZE)).to(
+            tl.int32
+        )
         if tile == 0:
             tl.store(cache_seqlens_ptr + pid, seqlen)
 
@@ -95,9 +100,12 @@ def update_trtllm_mha_graph_metadata_kernel(
                 page_idx = i * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
                 mask = page_idx < num_live_pages
                 token = tl.load(
-                    row_in + page_idx.to(tl.int64) * PAGE_SIZE, mask=mask, other=0
+                    row_in + page_idx.to(tl.int64) * PAGE_SIZE * DCP_SIZE + DCP_RANK,
+                    mask=mask,
+                    other=0,
                 )
-                page = token // PAGE_SIZE
+                local_token = token // DCP_SIZE
+                page = local_token // PAGE_SIZE
                 if full_v2p is not None:
                     # Row zero and unbound virtual pages read the sink.
                     virtual = tl.maximum(page, 0)
@@ -119,8 +127,13 @@ def update_trtllm_mha_graph_metadata_kernel(
         # Single program: cu_seqlens_k (+ optional cu_seqlens_q) cumsum.
         offs = tl.arange(0, BS_BLOCK)
         mask = offs < bs
-        seqlens = (tl.load(seq_lens_ptr + offs, mask=mask, other=0)).to(tl.int32)
-        seqlens = tl.where(mask, seqlens + seqlen_offset, 0)
+        global_seqlens = (
+            tl.load(seq_lens_ptr + offs, mask=mask, other=0) + seqlen_offset
+        ).to(tl.int32)
+        seqlens = (
+            global_seqlens // DCP_SIZE + (DCP_RANK < global_seqlens % DCP_SIZE)
+        ).to(tl.int32)
+        seqlens = tl.where(mask, seqlens, 0)
         tl.store(cu_seqlens_k_ptr + 1 + offs, tl.cumsum(seqlens, axis=0), mask=mask)
         if Q_MODE == 1:  # Q_MODE_CUMSUM
             qlens = tl.load(qlens_ptr + offs, mask=mask, other=0).to(tl.int32)
@@ -166,6 +179,8 @@ def update_trtllm_mha_graph_metadata(
     qlens=None,
     q_stride: int = 0,
     q_mode: int = Q_MODE_NONE,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
     skip_page_table: bool = False,
     full_v2p=None,
     swa_v2p=None,
@@ -240,6 +255,8 @@ def update_trtllm_mha_graph_metadata(
         page_table.stride(0),
         swa_page_table.stride(0) if has_swa else 0,
         PAGE_SIZE=page_size,
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
         HAS_SWA=has_swa,
         HAS_SWA_OUT=has_swa_out,
         Q_MODE=q_mode,

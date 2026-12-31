@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     model_execution_configs_installed,
@@ -53,6 +54,7 @@ class MoeA2ABackend(Enum):
     MORI = "mori"
     ASCEND_FUSEEP = "ascend_fuseep"
     ASCEND_OPS = "ascend_ops"
+    MLU = "mlu"
     FLASHINFER = "flashinfer_nvlink_one_sided"
     MEGAMOE = "megamoe"
     DEEPEP_V2 = "deepep_v2"
@@ -90,6 +92,9 @@ class MoeA2ABackend(Enum):
 
     def is_ascend_ops(self):
         return self == MoeA2ABackend.ASCEND_OPS
+
+    def is_mlu(self):
+        return self == MoeA2ABackend.MLU
 
     def is_mori(self):
         return self == MoeA2ABackend.MORI
@@ -246,6 +251,9 @@ class _MoeRunnerBackendPredicates:
     def is_ascend(self):
         return self.value == MoeRunnerBackend.ASCEND.value
 
+    def is_mlu(self):
+        return self.value == MoeRunnerBackend.MLU.value
+
     def is_flashinfer_trtllm(self):
         # experimental_sgl_trtllm shares the TRT-LLM FP8 kernels + layout, so it inherits
         # trtllm weight-prep here; divergent sites check is_experimental_sgl_trtllm() first.
@@ -321,6 +329,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     DEEP_GEMM = "deep_gemm"
     TRITON = "triton"
     ASCEND = "ascend"
+    MLU = "mlu"
     FLASHINFER_TRTLLM = "flashinfer_trtllm"
     EXPERIMENTAL_SGL_TRTLLM = "experimental_sgl_trtllm"
     FLASHINFER_TRTLLM_ROUTED = "flashinfer_trtllm_routed"
@@ -920,6 +929,12 @@ def resolve_shared_experts_config(
     Class hooks decide fusion, layer-appended columns and per-layer exceptions;
     ``quant_config`` is read only by a fusion gate that needs it."""
     disabled = get_exec().moe.disable_shared_experts_fusion
+    if get_platform().is_sail and not disabled:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_sm80 import (
+            requires_separate_shared_experts,
+        )
+
+        disabled = requires_separate_shared_experts(quant_config)
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
         reason = gate(hf_config, quant_config) if gate is not None else None
@@ -942,9 +957,17 @@ def resolve_shared_experts_config(
         if num_fused > 0 and unfused_layers_of is not None
         else frozenset()
     )
+    striped_of = getattr(model_class, "shared_experts_striped_ep_slots", None)
+    striped = bool(
+        num_fused > 0
+        and get_parallel().moe_ep_size > 1
+        and striped_of is not None
+        and striped_of(hf_config)
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
+        striped_ep_slots=striped,
         use_waterfill=(
             num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
         ),
@@ -1029,6 +1052,16 @@ def uses_per_rank_fused_shared_slots() -> bool:
     """
     b = get_moe_a2a_backend()
     return is_deepep_class_backend() or b.is_megamoe() or b.is_ascend_ops()
+
+
+def uses_striped_fused_shared_slots(num_shared: int) -> bool:
+    """Whether the fused shared experts are striped over the EP ranks (see
+    SharedExpertsConfig.striped_ep_slots): ids num_routed + ep_rank, one replica per rank."""
+    return (
+        num_shared > 0
+        and current_shared_experts().striped_ep_slots
+        and get_parallel().moe_ep_size > 1
+    )
 
 
 def has_per_rank_fused_shared_slots(num_shared: int) -> bool:
@@ -1152,11 +1185,13 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
     a2a = get_moe_a2a_backend()
     # The flashinfer, pplx and MSCCL++ combines, and the megamoe kernel's
     # internal combine, sum each token's expert outputs back to its source rank.
+    # MLU All-to-All also completes the weighted sum on the source rank.
     return (
         a2a.is_flashinfer()
         or a2a.is_pplx()
         or a2a.is_flashinfer_megamoe()
         or a2a.is_mscclpp()
+        or a2a is MoeA2ABackend.MLU
     )
 
 

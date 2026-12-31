@@ -289,6 +289,7 @@ def maybe_optimize_wan_vae(vae: nn.Module) -> nn.Module:
     from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
         AutoencoderKLWan,
         WanAttentionBlock,
+        WanCausalConv3d,
         WanDecoder3d,
         WanDistAttentionBlock,
         WanDistResample,
@@ -318,6 +319,7 @@ def maybe_optimize_wan_vae(vae: nn.Module) -> nn.Module:
         rms_norm_cls=WanRMS_norm,
         upsample_cls=WanUpsample,
         gated_module_classes=(
+            WanCausalConv3d,
             WanResample,
             WanDistResample,
             WanAttentionBlock,
