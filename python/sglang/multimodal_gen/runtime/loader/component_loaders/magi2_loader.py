@@ -1645,6 +1645,31 @@ class _ExpertRead(msgspec.Struct, frozen=True):
     def head_bytes(self) -> int:
         return self.spec.byte_length // self.experts.num_heads
 
+    def submit(self, pool, fd, direct, head, host, *, fallback_path, head_count=1):
+        start = self.spec.byte_offset + head * self.head_bytes
+        length = head_count * self.head_bytes
+        align = DIRECT_IO_ALIGN if direct else 1
+        lead = start % align
+        chunk = round_up(_BASE_READ_CHUNK_BYTES, align)
+        view = memoryview(host.numpy())
+        futures = []
+        for pos in range(0, lead + length, chunk):
+            need = min(chunk, lead + length - pos)
+            req = round_up(need, align)
+            futures.append(
+                pool.submit(
+                    _pread_exact,
+                    fd,
+                    view[pos : pos + req],
+                    start - lead + pos,
+                    req,
+                    need,
+                    path=fallback_path,
+                    is_direct=direct,
+                )
+            )
+        return futures, host[lead : lead + length]
+
 
 def _packed_parts(size: int, experts: int, *, pinned=False):
     return (
@@ -1652,32 +1677,6 @@ def _packed_parts(size: int, experts: int, *, pinned=False):
         torch.empty(size // 2, dtype=torch.uint8, pin_memory=pinned),
         torch.empty(experts, dtype=torch.int32, pin_memory=pinned),
     )
-
-
-def _submit_head_read(pool, fd, direct, item, head, host):
-    length = item.head_bytes
-    start = item.spec.byte_offset + head * length
-    align = DIRECT_IO_ALIGN if direct else 1
-    lead = start % align
-    chunk = round_up(_BASE_READ_CHUNK_BYTES, align)
-    view = memoryview(host.numpy())
-    futures = []
-    for pos in range(0, lead + length, chunk):
-        need = min(chunk, lead + length - pos)
-        req = round_up(need, align)
-        futures.append(
-            pool.submit(
-                _pread_exact,
-                fd,
-                view[pos : pos + req],
-                start - lead + pos,
-                req,
-                need,
-                path=item.path,
-                is_direct=direct,
-            )
-        )
-    return futures, host[lead : lead + length]
 
 
 def _drain_packed_head(parts, buffers, head, pinned, copy_pool):
@@ -1717,6 +1716,22 @@ def _install_packed(item, buffers, packed):
     setattr(item.experts, item.name + "_packed", mod)
 
 
+def _split_expert_plan(model, plan, state):
+    other = defaultdict(list)
+    items = []
+    for path, specs in sorted(plan.items()):
+        for spec in specs:
+            if ".moe_mlp.W_" not in spec.source:
+                other[path].append(spec)
+                continue
+            module, name = spec.target.rsplit(".", 1)
+            experts = model.get_submodule(module)
+            shape = state.pop(spec.target).shape
+            head_shape = torch.Size((shape[0] // experts.num_heads, *shape[1:]))
+            items.append(_ExpertRead(path, spec, experts, name, head_shape))
+    return other, items
+
+
 def _load_cpu_packed_plan(
     model: Magi2BaseDiT,
     plan: dict[str, list[_BaseTensorReadSpec]],
@@ -1734,19 +1749,7 @@ def _load_cpu_packed_plan(
     if direct_io not in ("never", "auto", "always"):
         raise ValueError(f"Unsupported SGLANG_MAGI2_LOAD_DIRECT_IO={direct_io!r}")
 
-    other = defaultdict(list)
-    items = []
-    for path, specs in sorted(plan.items()):
-        for spec in specs:
-            if ".moe_mlp.W_" not in spec.source:
-                other[path].append(spec)
-                continue
-            module, name = spec.target.rsplit(".", 1)
-            experts = model.get_submodule(module)
-            shape = state.pop(spec.target).shape
-            head_shape = torch.Size((shape[0] // experts.num_heads, *shape[1:]))
-            items.append(_ExpertRead(path, spec, experts, name, head_shape))
-
+    other, items = _split_expert_plan(model, plan, state)
     bytes_read = 0
     direct_files = set()
     if other and target_device.type == "cuda":
@@ -1794,7 +1797,9 @@ def _load_cpu_packed_plan(
                 direct_files.add(item.path)
         slot = idx % 2
         h2d[slot].synchronize()
-        return _submit_head_read(io_pool, *fds[item.path], item, head, staging[slot])
+        return item.submit(
+            io_pool, *fds[item.path], head, staging[slot], fallback_path=item.path
+        )
 
     try:
         with (
