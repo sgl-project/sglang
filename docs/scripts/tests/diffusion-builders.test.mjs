@@ -1060,11 +1060,25 @@ test("diffusion benchmark & quality card stays config-driven and validates MAGI-
     assert.ok(entry.match.checkpoint, `${entry.label} must declare checkpoint`);
   }
 
-  // Exact quality, TP > 1, and derivative checkpoints must NOT falsely match lossless TP=1 official rows.
-  const b300Base = { hw: "b300", gpus_per_node: 4, checkpoint: "official", tp_size: 1, profile: "dense", mode: "text", clip: "full", cache: "off", quality: "lossless" };
+  // Exact quality, TP > 1, multi-node / Ring > 1, and derivative checkpoints must NOT falsely match single-node lossless TP=1 official rows.
+  const b300Base = {
+    hw: "b300",
+    nodes: 1,
+    gpus_per_node: 4,
+    checkpoint: "official",
+    tp_size: 1,
+    ring_degree: 1,
+    profile: "dense",
+    mode: "text",
+    clip: "full",
+    cache: "off",
+    quality: "lossless",
+  };
   assert.ok(findEntry(b300Base));
   assert.equal(findEntry({ ...b300Base, quality: "exact" }), null);
   assert.equal(findEntry({ ...b300Base, tp_size: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, nodes: 2, ring_degree: 2 }), null);
+  assert.equal(findEntry({ ...b300Base, ring_degree: 2 }), null);
   assert.equal(findEntry({ ...b300Base, checkpoint: "gptq_int4" }), null);
 
   for (const qs of benchmarks.qualitySamples) {
