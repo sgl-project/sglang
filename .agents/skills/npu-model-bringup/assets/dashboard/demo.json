@@ -4,11 +4,6 @@
     "status": "in_progress",
     "gates": {"G1": "pass", "G2": "pending", "G3": "pass", "G4": "pass"}
   },
-  "agents": [
-    {"agent":"PM","role":"pm","stage":null,"status":"waiting","at":"2026-01-01T04:58:00Z","context":{"input":121400,"window":500000},"compactions":0},
-    {"agent":"River","role":"service","stage":"S5","status":"running","at":"2026-01-01T04:58:00Z","context":{"input":231600,"window":500000},"compactions":1},
-    {"agent":"Morgan","role":"analysis","stage":"S5","status":"returned","at":"2026-01-01T04:37:00Z","context":{"input":152000,"window":500000},"compactions":0}
-  ],
   "events": [
     {"at":"2026-01-01T01:00:00Z","stage":"E0","role":"environment","title":"Environment ready","result":"verified"},
     {"at":"2026-01-01T01:12:00Z","stage":"S1","role":"architecture","title":"Verified model architecture and quantization","result":"verified"},
@@ -25,6 +20,9 @@
     {"at":"2026-01-01T03:53:00Z","stage":"S5","phase":"D","role":"operator","title":"Fused index reads in decode","result":"retained","formal":{"group":1,"c":16,"n":64,"tps":810,"avg_ms":19.8}},
     {"at":"2026-01-01T04:15:00Z","stage":"S5","phase":"P","role":"operator","title":"Combined prefill operations","result":"retained","formal":{"group":1,"c":16,"n":64,"tps":15070,"avg_ms":4950}},
     {"at":"2026-01-01T04:37:00Z","stage":"S5","phase":"D","role":"analysis","title":"Retested stream overlap","result":"retained","formal":{"group":1,"c":16,"n":64,"tps":902,"avg_ms":17.4}},
-    {"at":"2026-01-01T04:58:00Z","stage":"S5","phase":"P","role":"service","title":"Tuned attention tiling","note":"Kept concurrency and input order fixed. The new tile size reduced scheduling overhead and time to first token. Next, restore the control to verify the gain.","result":"retained","formal":{"group":1,"c":16,"n":64,"tps":16840,"avg_ms":4462.2}}
+    {"at":"2026-01-01T04:38:00Z","stage":"S5","role":"analysis","agent":"Morgan","title":"Submitted the overlap analysis","result":"completed","context":{"input":152000,"window":500000,"compactions":0}},
+    {"at":"2026-01-01T04:39:00Z","stage":"S5","role":"service","agent":"River","title":"Testing a new attention tile size","result":"started","context":{"input":231600,"window":500000,"compactions":1}},
+    {"at":"2026-01-01T04:40:00Z","stage":"S5","role":"pm","title":"Waiting for the control comparison","result":"waiting","context":{"input":121400,"window":500000,"compactions":0}},
+    {"at":"2026-01-01T04:58:00Z","stage":"S5","phase":"P","role":"service","agent":"River","title":"Tuned attention tiling","note":"Kept concurrency and input order fixed. The new tile size reduced scheduling overhead and time to first token. Next, restore the control to verify the gain.","result":"retained","formal":{"group":1,"c":16,"n":64,"tps":16840,"avg_ms":4462.2}}
   ]
 }

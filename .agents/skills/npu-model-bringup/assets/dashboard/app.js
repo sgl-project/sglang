@@ -21,7 +21,7 @@ const labels = {
   started: ["▷", "Started"], progress: ["◉", "Update"], verified: ["✓", "Verified"],
   retained: ["✓", "Retained"], reverted: ["↶", "Reverted"], invalid: ["×", "Invalid"],
   unknown: ["—", "No record"], running: ["●", "Running"], waiting: ["Ⅱ", "Waiting"],
-  completed: ["✓", "Completed"], returned: ["↩", "Reported"], stopped: ["■", "Stopped"],
+  completed: ["✓", "Completed"],
 };
 const gateNames = ["Load", "Accuracy", "State", "Serving"];
 const number = value => value.toLocaleString("en-US", { maximumFractionDigits: 2 });
@@ -58,7 +58,6 @@ function connection() {
   if (!connected) warnings.push("Refresh unavailable. Keeping the last snapshot and retrying.");
   if (snapshot.skipped) warnings.push(`Skipped ${snapshot.skipped} malformed records.`);
   if (snapshot.partial) warnings.push("Waiting for the last complete line.");
-  if (snapshot.activity_unavailable) warnings.push("Some agent signals are unavailable. Showing reported updates where available.");
   $("notice").hidden = !warnings.length;
   $("notice").textContent = warnings.join(" ");
   $("refresh").textContent = snapshot.demo ? "Demo replay · Synthetic" : "Refresh every 3s";
@@ -101,7 +100,6 @@ function overview() {
   }));
 }
 
-const reported = status => ["completed", "returned"].includes(status);
 const openWork = status => ["running", "waiting", "blocked"].includes(status);
 
 function teamMembers(stage) {
@@ -118,20 +116,6 @@ function teamMembers(stage) {
     const context = e.context || (e.result !== "started" ? members.get(key)?.context : null);
     members.set(key, { ...e, agent: name, status, context });
   }
-  for (const signal of snapshot.agents || []) {
-    if (signal.stage && signal.stage !== stage && !openWork(signal.status)) continue;
-    const key = signal.role + "/" + signal.agent;
-    const placeholder = signal.role + "/" + roles[signal.role];
-    const entry = members.get(key) || members.get(placeholder);
-    members.delete(placeholder);
-    const merged = { ...entry, ...signal, stage: signal.stage || stage };
-    if (entry?.context && entry.at > signal.at) merged.context = entry.context;
-    if (entry && (entry.at > signal.at || (signal.status === "returned" && ["blocked", "completed"].includes(entry.status)))) {
-      merged.status = entry.status;
-      merged.at = entry.at;
-    }
-    members.set(key, merged);
-  }
   const rank = m => m.role === "pm" ? 0 : openWork(m.status) ? 1 : 2;
   return [...members.values()].sort((a, b) => rank(a) - rank(b) || b.at.localeCompare(a.at));
 }
@@ -140,22 +124,22 @@ function taskProgress(stage, members) {
   const steps = $("tasks"), heading = $("taskSummary");
   steps.replaceChildren();
   if (stage !== "S1") {
-    const current = members.filter(m => m.stage === stage && m.role !== "pm");
+    const current = members.filter(m => m.role !== "pm");
     heading.textContent = current.length
-      ? stage + " · " + current.filter(m => reported(m.status)).length + " reported · " + current.length + " known assignments"
+      ? stage + " · " + current.filter(m => m.status === "completed").length + " reported · " + current.length + " known assignments"
       : "Waiting for assignment updates";
     return;
   }
   const tasks = ["scan", "architecture", "knowledge", "operator"];
   let done = 0;
   for (const role of tasks) {
-    const assigned = members.filter(m => m.stage === stage && m.role === role);
+    const assigned = members.filter(m => m.role === role);
     const member = assigned.find(m => openWork(m.status)) || assigned[0];
     let status = member?.status || "pending";
     if (role === "scan" && snapshot.state.scan_imported && (!member || member.at < snapshot.state.updated_at)) {
       status = "completed";
     }
-    if (reported(status)) done++;
+    if (status === "completed") done++;
     const card = element("div", null, "task " + status);
     card.append(element("strong", role === "scan" ? "Scan import" : roles[role]), label(status));
     steps.append(card);
@@ -182,7 +166,7 @@ function agentRow(member) {
     summary.append(element("strong", percent));
     context.append(summary, meter);
   } else context.append("No context data");
-  const count = member.compactions ?? usage?.compactions;
+  const count = usage?.compactions;
   const meta = element("div", null, "signal");
   meta.append(element("time", time(member.at)), element("small", count == null ? "" : count + (count === 1 ? " compaction" : " compactions")));
   meta.title = stamp(member.at);
@@ -198,7 +182,7 @@ function teamView() {
   $("activeCount").textContent = active + " open";
   $("teamTab").title = active + " open assignments including waiting and blocked roles";
   const newest = members.map(m => m.at).sort().at(-1);
-  $("teamTime").textContent = newest ? "Last signal " + time(newest) : "";
+  $("teamTime").textContent = newest ? "Last report " + time(newest) : "";
   taskProgress(stage, members);
   $("roster").replaceChildren(...members.map(agentRow));
   $("usageNote").textContent = "Latest input / effective window · A handoff does not confirm acceptance.";

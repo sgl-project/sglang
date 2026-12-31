@@ -25,9 +25,7 @@ For a headless container, host networking can make the port reachable but does n
 
 ## Team activity
 
-Use the Team tab for current work. It opens by default before the first formal measurement. During replay, the team, workflow stage and gates stay current. S1 counts four handoffs (import, architecture, knowledge and operator inventory). A returned worker has sent a reply. PM must still verify its evidence. Later stages show known assignments only.
-
-When authorized to show local Codex activity, start the viewer from the dedicated PM thread with `--codex`. Keep the inherited `CODEX_THREAD_ID` and `CODEX_HOME`. Use scoped task names such as `s1_architecture`, `s1_knowledge`, `s1_operator`, `s3_5_analysis` and `s5_service_decode`. This optional adapter reads the local Codex `state_5.sqlite` index and the bound PM and direct worker event streams. It projects only public aliases, roles, stages, lifecycle, last signal times, last input/window and compaction counts. No text from the sessions is displayed. Unsupported formats or unavailable data fall back to explicit reports. Never search another session or use cumulative token counts. Without this flag the viewer does not open Codex files.
+The Team tab shows the latest reported assignments for the current stage, even during replay. It uses only `STATE.md` and `dashboard.jsonl` in this run, never client sessions, databases or process metadata. S1 counts four handoffs (scan import, architecture, knowledge and operator inventory). A handoff does not replace PM verification. Later stages show known assignments only.
 
 ## Record milestones
 
@@ -59,8 +57,8 @@ Write public titles and notes in English regardless of the request language. Des
 | Field | Meaning |
 | --- | --- |
 | `stage`, `role` | Assigned stage `E0` through `S6`, including `S3.5`. Role is `pm`, `environment`, `scan`, `architecture`, `knowledge`, `operator`, `service`, `analysis` or `delivery`. |
-| `agent` | Stable public worker alias, up to 24 ASCII letters, digits, underscores or hyphens, starting with a letter. Use the native nickname when available. Never include session IDs. |
-| `context` | Optional object with `input` (latest input tokens), `window` (effective window) and optional `compactions`. Omit when unavailable or provided by `--codex`. |
+| `agent` | Stable public worker alias, up to 24 ASCII letters, digits, underscores or hyphens, starting with a letter. Use the same alias throughout an assignment. Never include session IDs. |
+| `context` | Optional object with `input` (latest input tokens), `window` (effective window) and optional `compactions`. Omit when unavailable. Never use cumulative token counts. |
 | `title`, optional `note` | One public action (up to 90 characters) and evidence or next step (up to 240). |
 | `result` | Worker lifecycle values above, or PM verdicts `verified`, `retained`, `reverted` and `invalid`. A lifecycle update cannot set a gate. |
 | `phase` | `P` or `D` for phase-specific events. Required with `formal` or `completed`. |

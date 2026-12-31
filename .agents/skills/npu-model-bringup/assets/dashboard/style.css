@@ -132,8 +132,8 @@ h1 { font-size: clamp(31px, 3vw, 43px); letter-spacing: -.04em; line-height: 1.1
 .task { display: grid; padding: 10px 12px; gap: 5px; background: var(--subtle); border-radius: 8px; }
 .task strong { font-weight: 600; font-size: 13px; }
 .task .badge { background: none; padding: 0; }
-.badge:is(.completed,.returned) { color: var(--ok); background: var(--positive); }
-.badge:is(.stopped,.waiting) { color: var(--warn); background: var(--warning); }
+.badge.completed { color: var(--ok); background: var(--positive); }
+.badge.waiting { color: var(--warn); background: var(--warning); }
 #roster { flex: 1; max-height: 354px; overflow-y: auto; margin: 10px 0; }
 .member { display: grid; align-items: center; grid-template-columns: minmax(95px,1fr) minmax(90px,.85fr) minmax(170px,1.7fr) minmax(94px,1fr); gap: 12px; min-height: 59px; padding: 9px 0; }
 .member + .member { border-top: 1px solid var(--rule); }

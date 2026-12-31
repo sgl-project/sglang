@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import re
-import runpy
 import socket
 import stat
 import sys
@@ -243,7 +242,6 @@ def snapshot(run: Path | None) -> dict:
         return {
             "demo": True,
             "state": demo["state"],
-            "agents": demo["agents"],
             "events": [public_event(e) for e in demo["events"]],
         }
     state = checkpoint(read_input(run / "STATE.md", 128 * 1024).decode("utf-8-sig"))
@@ -319,12 +317,7 @@ def serve(
     title: str,
     *,
     launch_browser: bool = True,
-    codex: bool = False,
 ) -> None:
-    activity = None
-    if codex:
-        adapter = Path(__file__).resolve().with_name("dashboard_codex.py")
-        activity = runpy.run_path(str(adapter))["CodexActivity"]()
     files = {
         "/": ("text/html", (ASSETS / "index.html").read_bytes()),
         "/style.css": ("text/css", (ASSETS / "style.css").read_bytes()),
@@ -353,13 +346,8 @@ def serve(
                 return
             if self.path == "/snapshot":
                 try:
-                    result = snapshot(run)
-                    if activity is not None:
-                        result.update(
-                            activity.read(STAGES, ROLES, valid_context, timestamp)
-                        )
                     data = json.dumps(
-                        {**result, "title": title}, allow_nan=False
+                        {**snapshot(run), "title": title}, allow_nan=False
                     ).encode()
                 except (OSError, ValueError, RuntimeError, OverflowError):
                     self.send_error(503)
@@ -419,11 +407,6 @@ def main() -> None:
         help="Open an existing loopback dashboard on this desktop and exit",
     )
     parser.add_argument(
-        "--codex",
-        action="store_true",
-        help="Include local activity for this Codex PM and its direct workers",
-    )
-    parser.add_argument(
         "--no-browser",
         action="store_true",
         help="Print the URL without opening a browser",
@@ -455,8 +438,6 @@ def main() -> None:
         or PRIVATE_TEXT.search(args.title)
     ):
         parser.error("Use a short public model alias without paths or private values")
-    if args.codex and (not args.run or args.record is not None):
-        parser.error("Use --codex only when serving a run")
     if args.record is not None and (not args.run or args.port or args.title):
         parser.error("Use --record only with --run")
     if args.open_port is not None:
@@ -479,7 +460,6 @@ def main() -> None:
                 args.port,
                 args.title,
                 launch_browser=not args.no_browser,
-                codex=args.codex,
             )
     except json.JSONDecodeError:
         parser.error("Invalid JSON. Supply one complete milestone object")
