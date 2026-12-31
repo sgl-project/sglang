@@ -29,9 +29,8 @@ from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import settle_pending_for_recovery
 from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -491,12 +490,12 @@ def _two_windows(*, state=True):
     setup_allocator_context()
     placement = FusedDraftPlacement.from_counts(
         counts={"draft_swa": [1]},
-        regions={
-            "draft_swa": DenseDraftRegion(
-                lane_num=1, head_num=1, head_dim=24, store_dtype=torch.bfloat16
+        geometries={
+            "draft_swa": MHAGeometry(
+                head_num=1, head_dim=24, v_head_dim=24, kv_cache_dtype=torch.bfloat16
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=12)},
+        lifetimes={"draft_swa": WindowLifetime(window=12)},
     )
     return build_unified_bundle(
         UnifiedGeometry(
@@ -850,6 +849,7 @@ class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
         return stream, (
             mock.patch.object(torch.cuda, "current_stream", return_value=stream),
             mock.patch.object(owner, "device", "cuda"),
+            mock.patch.object(owner, "device_module", torch.cuda),
         )
 
     def test_a_take_queues_one_wait_per_event_and_reads_only_before(self):
@@ -863,6 +863,7 @@ class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
         with (
             patches[0],
             patches[1],
+            patches[2],
             mock.patch.object(
                 torch.Tensor, "tolist", lambda t: order.append("read") or real_tolist(t)
             ),

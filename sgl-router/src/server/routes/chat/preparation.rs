@@ -12,10 +12,14 @@ pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
+use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
-use crate::tokenizer::prompt::{has_caller_input_ids, request_tokens_for, RequestTokens};
-use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
+use crate::tokenizer::prompt::{
+    has_caller_input_ids, request_tokens_for, request_tokens_outcome_for_worker, RequestTokens,
+};
+use crate::tokenizer::{ChatTokenOutcome, ForwardingScope, TokenizerRegistry};
+use crate::workers::{MediaUrlPolicy, Worker};
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
@@ -25,7 +29,6 @@ use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Startup-owned rendering and tokenization resources. Engine settings and routing
@@ -58,24 +61,60 @@ impl Preprocessor {
         &self.tokenizers
     }
 
-    fn forwarding_scope(&self, model: &ModelId) -> ForwardingScope {
-        if self.disable_input_ids_forwarding {
-            return ForwardingScope::Never;
+    fn forwarding_scope(
+        &self,
+        model: &ModelId,
+        settings: Result<&OpenAiSettings, &'static str>,
+    ) -> Result<ForwardingScope, &'static str> {
+        let settings = settings?;
+        if !self.tokenizers.has_chat_formatter(&model.0) {
+            return Ok(ForwardingScope::Never);
         }
-        self.tokenizers.forwarding_scope(&model.0)
+        if !self.tokenizers.compatible(&model.0, settings) {
+            return Err("worker_chat_encoder_differs");
+        }
+        if settings
+            .chat_template
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || settings
+                .hf_chat_template_name
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err("worker_chat_template_override");
+        }
+        let defaults_match = match &settings.default_chat_template_kwargs {
+            None => self.default_chat_template_kwargs.is_empty(),
+            Some(kwargs) => {
+                kwargs.len() == self.default_chat_template_kwargs.len()
+                    && kwargs
+                        .iter()
+                        .all(|(key, val)| self.default_chat_template_kwargs.get(key) == Some(val))
+            }
+        };
+        if !defaults_match {
+            return Err("default_chat_template_kwargs_differ");
+        }
+        if self.disable_input_ids_forwarding {
+            return Ok(ForwardingScope::Never);
+        }
+        Ok(self.tokenizers.forwarding_scope(&model.0))
     }
 
     /// The `/generate` body and response builder SGLang's OpenAI layer would use,
     /// or why the request goes to the engine's own route.
     fn lower_openai(
         &self,
-        settings: Option<&OpenAiSettings>,
+        settings: Result<&OpenAiSettings, &'static str>,
+        scope: Result<ForwardingScope, &'static str>,
         path: &str,
-        model: &ModelId,
+        render: impl FnOnce(&Value) -> Option<Vec<u32>>,
         headers: &HeaderMap,
         body: &[u8],
     ) -> Result<(GenerateRequest, Responder), &'static str> {
-        let settings = settings.ok_or("engine_settings_unknown")?;
+        let settings = settings?;
+        let messages_stream = header_str(headers, super::MESSAGES_STREAM_HEADER) == Some("1");
         let headers = OpenAiHeaders {
             // The router owns DP ranks; a client's header is never forwarded.
             routing_key: header_str(headers, ROUTING_KEY_HEADER),
@@ -94,21 +133,17 @@ impl Preprocessor {
                 .map_err(|unsupported| unsupported.0);
         }
         // Only renderers verified against SGLang render every chat.
-        if self.forwarding_scope(model) != ForwardingScope::AllText {
+        if scope? != ForwardingScope::AllText {
             return Err("chat_rendering_unverified");
         }
-        let engine_kwargs = settings
-            .default_chat_template_kwargs
-            .clone()
-            .unwrap_or_default();
-        if engine_kwargs.into_iter().collect::<HashMap<_, _>>() != self.default_chat_template_kwargs
-        {
-            return Err("default_chat_template_kwargs_differ");
-        }
-        let render = |request: &Value| self.tokenizers.encode_chat(&model.0, request);
         let chat_model = self.tokenizers.chat_model();
         lower_chat(body, &headers, settings, chat_model, render, tokenizer)
-            .map(|(body, responder)| (body, Responder::Chat(Box::new(responder))))
+            .map(|(body, mut responder)| {
+                if messages_stream && chat_model.chat_encoding_spec.as_deref() == Some("kimi_k3") {
+                    responder.use_kimi_messages_stream();
+                }
+                (body, Responder::Chat(Box::new(responder)))
+            })
             .map_err(|unsupported| unsupported.0)
     }
 
@@ -281,10 +316,16 @@ pub(super) struct PreparedRequest {
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
     parsed_body: Option<Value>,
+    engine_body: Option<EngineBody>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
     pub(super) prefill_metadata: PrefillMetadata,
+}
+
+struct EngineBody {
+    bytes: Bytes,
+    policy: MediaUrlPolicy,
 }
 
 impl Preprocessor {
@@ -293,7 +334,7 @@ impl Preprocessor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn openai(
         &self,
-        openai_settings: Option<&OpenAiSettings>,
+        openai_settings: Result<Option<&OpenAiSettings>, ()>,
         path: &'static str,
         model: ModelId,
         fields: RoutingFields,
@@ -319,8 +360,27 @@ impl Preprocessor {
             .map(|(field, value)| (field.wire_name(), value.to_string()))
             .collect();
         let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
+        let settings = openai_settings
+            .map_err(|_| "engine_settings_differ")
+            .and_then(|s| s.ok_or("engine_settings_unknown"));
+        let scope = self.forwarding_scope(&model, settings);
+        let mistral_common = settings.is_ok_and(|s| s.supports_mistral_common_thinking);
+        let mut lowered_fallback = false;
+        let render = |request: &Value| match self.tokenizers.chat_tokens_outcome(
+            &model.0,
+            request,
+            false,
+            mistral_common,
+        ) {
+            ChatTokenOutcome::Encoded(tokens) => Some(tokens.ids),
+            ChatTokenOutcome::Fallback => {
+                lowered_fallback = true;
+                None
+            }
+            ChatTokenOutcome::Failed => None,
+        };
         let lowered = self
-            .lower_openai(openai_settings, path, &model, headers, &with_defaults)
+            .lower_openai(settings, scope, path, render, headers, &with_defaults)
             .and_then(|(generate, responder)| {
                 let generate =
                     serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
@@ -331,6 +391,7 @@ impl Preprocessor {
         if let (true, Err(reason)) = (strict_lowering, &lowered) {
             return Err(ApiError::OpenAiLowering(reason));
         }
+        let render_declined = path == CHAT_PATH && matches!(lowered, Err("render"));
         if let Ok((mut generate, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
@@ -347,8 +408,13 @@ impl Preprocessor {
                 ..self.generate_value(model, generate, None)?
             });
         }
-        // Router-rendered `input_ids` go only into chat; completions are forwarded as sent.
-        let forwarding_scope = (path == CHAT_PATH).then(|| self.forwarding_scope(&model));
+        // Router-rendered `input_ids` and local cache-aware routing tokens both
+        // require compatible worker settings: when settings are unknown,
+        // conflicting, or incompatible, keep caller-supplied `input_ids` only.
+        // `--disable-input-ids-forwarding` returns `Ok(ForwardingScope::Never)`,
+        // so cache-aware routing still scores locally while forwarding is off.
+        let forwarding_scope =
+            (path == CHAT_PATH).then_some(scope.unwrap_or(ForwardingScope::Never));
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
@@ -357,12 +423,27 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body
-            .as_ref()
-            .and_then(|parsed_body| request_tokens_for(&self.tokenizers, &model, parsed_body));
-        // Routing tokens can replace engine tokenization only for supported chat templates.
-        let forwarding = forwarding_scope
-            .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
+        let (tokens, render_fallback) = match parsed_body.as_ref() {
+            Some(body)
+                if path == CHAT_PATH
+                    && (render_declined || scope.is_err())
+                    && !has_caller_input_ids(body) =>
+            {
+                (None, render_declined && lowered_fallback)
+            }
+            Some(body) => {
+                request_tokens_outcome_for_worker(&self.tokenizers, &model, body, mistral_common)
+            }
+            None => (None, false),
+        };
+        let forwarding = forwarding_scope.map(|scope| {
+            input_ids_forwarding(
+                scope,
+                parsed_body.as_ref(),
+                tokens.as_ref(),
+                render_fallback,
+            )
+        });
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
@@ -393,6 +474,7 @@ impl Preprocessor {
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body,
             sampling_defaults,
             responder: None,
@@ -509,6 +591,7 @@ impl Preprocessor {
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
@@ -548,9 +631,13 @@ impl Preprocessor {
         let tokens = prompts
             .filter(|_| !batch)
             .and_then(|prompts| prompts.into_iter().next())
-            .map(|ids| RequestTokens {
-                ids,
-                rendered_from_chat: false,
+            .map(|ids| {
+                let untagged_len = ids.len();
+                RequestTokens {
+                    ids,
+                    untagged_len,
+                    rendered_from_chat: false,
+                }
             });
         Ok(PreparedRequest {
             tokens,
@@ -608,9 +695,13 @@ impl Preprocessor {
         };
         let estimate = || estimate_prefill_tokens(view.text.map_or(0, str::len));
         let input = tokens.as_ref().map_or_else(estimate, Vec::len).max(1);
-        let tokens = tokens.map(|ids| RequestTokens {
-            ids,
-            rendered_from_chat: false,
+        let tokens = tokens.map(|ids| {
+            let untagged_len = ids.len();
+            RequestTokens {
+                ids,
+                untagged_len,
+                rendered_from_chat: false,
+            }
         });
         let caller_set_rid = view.rid.is_some();
         let fields = RoutingFields::typed(view);
@@ -638,6 +729,7 @@ impl Preprocessor {
             media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
@@ -693,6 +785,7 @@ impl PreparedRequest {
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
@@ -715,6 +808,60 @@ impl PreparedRequest {
         Some(uuid::Uuid::new_v4().simple().to_string())
     }
 
+    pub(super) async fn prefetch_media(
+        &mut self,
+        ctx: &crate::server::app_context::AppContext,
+    ) -> Result<(), ApiError> {
+        let Some(prefetcher) = ctx.mm_prefetch.as_deref() else {
+            return Ok(());
+        };
+        if self.path != CHAT_PATH || self.body.is_empty() {
+            return Ok(());
+        }
+        let workers = ctx.registry.workers_for(&self.model);
+        let Some(policy) = shared_media_url_policy(&workers) else {
+            return Ok(());
+        };
+        let value = match self.parsed_body.take() {
+            Some(value) => value,
+            None if !may_carry_http_image(&self.body) => return Ok(()),
+            None => match crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)) {
+                Ok(value) => value,
+                // `parse_routing_fields` already accepted this body (for example
+                // an out-of-range float literal such as `1e400` that serde_json
+                // rejects). Skip prefetch and let the engine apply its own
+                // media URL policy.
+                Err(_) => return Ok(()),
+            },
+        };
+        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
+            self.parsed_body = Some(value);
+            return Ok(());
+        };
+        let (bytes, value) = crate::off_worker::run(|| {
+            let mut value = value;
+            media.apply(&mut value);
+            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
+        })
+        .map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
+        })?;
+        self.engine_body = Some(EngineBody { bytes, policy });
+        self.parsed_body = Some(value);
+        Ok(())
+    }
+
+    pub(super) fn keep_prefetch_for<'w>(&mut self, mut workers: impl Iterator<Item = &'w Worker>) {
+        let Some(engine_body) = &self.engine_body else {
+            return;
+        };
+        if workers.all(|worker| worker.media_url_policy() == Some(&engine_body.policy)) {
+            return;
+        }
+        self.engine_body = None;
+        self.parsed_body = None;
+    }
+
     /// The engine body for one dispatch attempt; each attempt brings its own
     /// bootstrap fields and rid.
     pub(super) fn outgoing_body(
@@ -733,7 +880,9 @@ impl PreparedRequest {
             .map(|tokens| tokens.ids.as_slice());
         // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
-            &self.body,
+            self.engine_body
+                .as_ref()
+                .map_or(&self.body, |engine_body| &engine_body.bytes),
             self.parsed_body.take(),
             input_ids,
             bootstrap,
@@ -1205,7 +1354,7 @@ fn sample_count(fields: &RoutingFields, sampling_defaults: &[(SamplingField, Num
 /// Keep load accounting available even when tokenization is unavailable.
 fn input_token_count(tokens: Option<&RequestTokens>, body: &Bytes) -> usize {
     tokens
-        .map(|tokens| tokens.ids.len().max(1))
+        .map(|tokens| tokens.untagged_len.max(1))
         .unwrap_or_else(|| estimate_prefill_tokens(body.len()))
 }
 
@@ -1277,42 +1426,44 @@ fn build_outgoing_body(
             return Ok(spliced);
         }
     }
-    let parsed = match parsed_body {
-        Some(cached_body) => cached_body,
-        None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
-    };
-    let mut body_fields = match parsed {
-        Value::Object(map) => map,
-        _ => {
-            return Err(invalid_request());
+    crate::off_worker::run_for_body(body.len(), || {
+        let parsed = match parsed_body {
+            Some(cached_body) => cached_body,
+            None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
+        };
+        let mut body_fields = match parsed {
+            Value::Object(map) => map,
+            _ => {
+                return Err(invalid_request());
+            }
+        };
+        if let Some(rid) = rid {
+            body_fields.insert("rid".into(), Value::String(rid.to_owned()));
         }
-    };
-    if let Some(rid) = rid {
-        body_fields.insert("rid".into(), Value::String(rid.to_owned()));
-    }
-    for (field, default) in sampling_defaults {
-        body_fields.insert(field.wire_name().into(), default.clone().into());
-    }
-    if let Some(token_ids) = input_ids {
-        body_fields.insert("input_ids".into(), json!(token_ids));
-    }
-    if let Some(bootstrap) = bootstrap {
-        body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
-        // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
-        body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
-        body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
-    }
-    let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
-        ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
-    })?;
-    Ok(Bytes::from(bytes))
+        for (field, default) in sampling_defaults {
+            body_fields.insert(field.wire_name().into(), default.clone().into());
+        }
+        if let Some(token_ids) = input_ids {
+            body_fields.insert("input_ids".into(), json!(token_ids));
+        }
+        if let Some(bootstrap) = bootstrap {
+            body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
+            // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
+            body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
+            body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
+        }
+        let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
+        })?;
+        Ok(Bytes::from(bytes))
+    })
 }
 
 /// Forward generated IDs only for request shapes verified against the engine.
 /// The engine uses `input_ids` verbatim, bypassing its chat-template processing.
 ///
 /// Preserve caller-provided IDs. Exclude requests that may render differently
-/// with dynamo-render:
+/// with generic Jinja rendering:
 /// - Non-leading system turns or consecutive users, which strict templates rewrite.
 /// - Historical `reasoning_content` or its `reasoning` alias, which may be
 ///   injected into message content.
@@ -1322,9 +1473,9 @@ fn build_outgoing_body(
 /// - Template overrides, kwargs, reasoning controls, or task selection.
 /// - Assistant continuations, whose final turn the engine handles separately.
 ///
-/// Matching model files and engine defaults are still required. Worker template
-/// overrides and default kwargs cannot be inferred from the request.
-/// `--disable-input-ids-forwarding` gates forwarding separately for such fleets.
+/// Matching model files and engine defaults are still required; worker
+/// `/server_info` settings gate fleet compatibility, and
+/// `--disable-input-ids-forwarding` disables forwarding separately.
 fn can_forward_chat_tokens(value: &Value) -> bool {
     if has_caller_input_ids(value)
         || request_has_tools(value)
@@ -1334,23 +1485,23 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
     {
         return false;
     }
-    // Request controls whose rendering has not been verified against the engine.
+    // Request controls whose rendering has not been verified against the engine,
+    // or that workers explicitly forbid combining with `input_ids`.
     for key in [
         "chat_template",
         "chat_template_kwargs",
         "reasoning",
         "reasoning_effort",
+        "response_format",
         "task",
+        "thinking",
+        "web_search_options",
     ] {
         if value.get(key).is_some_and(|v| !v.is_null()) {
             return false;
         }
     }
-    if value
-        .get("continue_final_message")
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
+    if sglang_processor::continues_final_message(value).unwrap_or(true) {
         return false;
     }
     !last_message_is_assistant(value)
@@ -1359,7 +1510,8 @@ fn can_forward_chat_tokens(value: &Value) -> bool {
 /// Whether router-rendered `input_ids` replace engine tokenization.
 ///
 /// Only chats with forwarding enabled that pass the forwarding guard are
-/// eligible; an eligible chat without chat-rendered tokens is a failed offload.
+/// eligible; an eligible chat without chat-rendered tokens is a failed offload
+/// unless the renderer intentionally declined to the engine fallback.
 /// Multimodal chats are reported apart from other guard exclusions;
 /// `AllText` models skip the guard except for reasoning the engine folds
 /// into `reasoning_content`.
@@ -1367,6 +1519,7 @@ fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
     request_tokens: Option<&RequestTokens>,
+    render_fallback: bool,
 ) -> InputIdsForwarding {
     if scope == ForwardingScope::Never {
         return InputIdsForwarding::Disabled;
@@ -1376,6 +1529,7 @@ fn input_ids_forwarding(
     }
     let eligible = request_value.is_some_and(|v| {
         v.get("messages").is_some_and(|m| m.is_array())
+            && v.get("web_search_options").is_none_or(Value::is_null)
             && match scope {
                 ForwardingScope::AllText => {
                     !has_caller_input_ids(v) && !request_has_reasoning_alias_or_thinking_parts(v)
@@ -1383,13 +1537,20 @@ fn input_ids_forwarding(
                 _ => can_forward_chat_tokens(v),
             }
     });
-    if !eligible {
+    if !eligible || render_fallback {
         InputIdsForwarding::Ineligible
     } else if request_tokens.is_some_and(|t| t.rendered_from_chat) {
         InputIdsForwarding::Forwarded
     } else {
         InputIdsForwarding::TokenizeFailed
     }
+}
+
+fn role_eq_ascii_ignore_case(message: &Value, expected: &str) -> bool {
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| role.eq_ignore_ascii_case(expected))
 }
 
 /// Whether the final chat message has `role: "assistant"` (a prefix /
@@ -1399,14 +1560,12 @@ fn last_message_is_assistant(value: &Value) -> bool {
         .get("messages")
         .and_then(|m| m.as_array())
         .and_then(|msgs| msgs.last())
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str())
-        == Some("assistant")
+        .is_some_and(|m| role_eq_ascii_ignore_case(m, "assistant"))
 }
 
-/// Tool schemas and tool-call history require engine normalization before
-/// rendering: the engine merges message-level `tools` into the template's tools
-/// and parses `tool_calls` arguments; dynamo-render does neither the same way.
+/// Tool schemas and tool-call history require guarded exclusion on unverified
+/// generic Jinja templates until per-template tool normalization parity is
+/// established.
 fn request_has_tools(value: &Value) -> bool {
     let nonempty = |v: &Value| match v {
         Value::Array(a) => !a.is_empty(),
@@ -1424,7 +1583,7 @@ fn request_has_tools(value: &Value) -> bool {
         .and_then(|m| m.as_array())
         .is_some_and(|messages| {
             messages.iter().any(|message| {
-                message["role"] == "tool"
+                role_eq_ascii_ignore_case(message, "tool")
                     || ["tools", "tool_calls", "function_call"]
                         .iter()
                         .any(|key| message.get(key).is_some_and(nonempty))
@@ -1432,7 +1591,7 @@ fn request_has_tools(value: &Value) -> bool {
         })
 }
 
-/// dynamo-render may inject historical reasoning into content the engine leaves unchanged.
+/// Guarded generic Jinja templates exclude historical `reasoning_content` / `reasoning`.
 fn request_has_reasoning_content(value: &Value) -> bool {
     value
         .get("messages")
@@ -1464,19 +1623,23 @@ fn request_has_reasoning_alias_or_thinking_parts(value: &Value) -> bool {
         })
 }
 
-/// Message orders dynamo-render may rewrite for strict templates.
+/// Message orders that unverified generic Jinja templates may rewrite or reject differently.
 fn request_has_role_rewrites(value: &Value) -> bool {
     let Some(messages) = value.get("messages").and_then(|v| v.as_array()) else {
         return false;
     };
-    messages.iter().skip(1).any(|m| m["role"] == "system")
-        || messages
-            .windows(2)
-            .any(|pair| pair[0]["role"] == "user" && pair[1]["role"] == "user")
+    messages
+        .iter()
+        .skip(1)
+        .any(|m| role_eq_ascii_ignore_case(m, "system"))
+        || messages.windows(2).any(|pair| {
+            role_eq_ascii_ignore_case(&pair[0], "user")
+                && role_eq_ascii_ignore_case(&pair[1], "user")
+        })
 }
 
-/// Detect non-string or missing content, which requires engine tokenization:
-/// the engine normalizes arrays and nulls differently from dynamo-render.
+/// Detect non-string or missing content, which guarded generic Jinja templates
+/// leave to the engine.
 fn request_has_non_text_content(value: &Value) -> bool {
     value
         .get("messages")
@@ -1487,27 +1650,11 @@ fn request_has_non_text_content(value: &Value) -> bool {
         })
 }
 
-/// Image, video, and audio content parts need the engine's multimodal
+/// Image, video, audio, and file content parts need the engine's multimodal
 /// processor, so such chats can never carry `input_ids`. Other non-string
 /// parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
 fn request_has_multimodal_content(value: &Value) -> bool {
-    value
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .is_some_and(|msgs| {
-            msgs.iter().any(|m| {
-                m.get("content")
-                    .and_then(|c| c.as_array())
-                    .is_some_and(|parts| {
-                        parts.iter().any(|p| {
-                            matches!(
-                                p.get("type").and_then(|t| t.as_str()),
-                                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-                            )
-                        })
-                    })
-            })
-        })
+    sglang_processor::has_media_parts(&value["messages"])
 }
 
 /// Media items of `/generate`'s `image_data`, `video_data` and `audio_data`:
@@ -1955,7 +2102,9 @@ mod tests {
     fn tokenizer_ctx() -> Preprocessor {
         let tokenizer = std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap();
         let mut tokenizer: Value = serde_json::from_str(&tokenizer).unwrap();
-        tokenizer["post_processor"] = json!({"type": "TemplateProcessing", "pair": [], "single": [
+        tokenizer["post_processor"] = json!({"type": "TemplateProcessing",
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "single": [
             {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
             {"Sequence": {"id": "A", "type_id": 0}}],
             "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});
@@ -2309,6 +2458,7 @@ mod tests {
     fn request_has_multimodal_content_detects_media_parts() {
         for part in [
             json!({"type":"image_url","image_url":{"url":"x"}}),
+            json!({"type":"input_image","image_url":"x"}),
             json!({"type":"video_url","video_url":{"url":"x"}}),
             json!({"type":"audio_url","audio_url":{"url":"x"}}),
             json!({"type":"input_audio","input_audio":{"data":"x"}}),
@@ -2347,7 +2497,7 @@ mod tests {
         ]});
         assert!(!can_forward_chat_tokens(&value));
         assert_eq!(
-            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
             InputIdsForwarding::Ineligible
         );
         value["messages"][1]["reasoning_content"] = Value::Null;
@@ -2375,7 +2525,7 @@ mod tests {
             let value = json!({"messages": messages});
             assert!(!can_forward_chat_tokens(&value), "{roles:?}");
             assert_eq!(
-                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
                 InputIdsForwarding::Ineligible
             );
         }
@@ -2439,9 +2589,14 @@ mod tests {
             {"type":"text","text":"what is this?"},
             {"type":"image_url","image_url":{"url":"x"}}
         ]}]});
+        let input_image = json!({"messages":[{"role":"user","content":[
+            {"type":"input_image","image_url":"x"}
+        ]}]});
         let text_parts =
             json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]});
         let caller_ids = json!({"messages":[{"role":"user","content":"hi"}], "input_ids":[7]});
+        let web_search =
+            json!({"messages":[{"role":"user","content":"hi"}], "web_search_options":{}});
         let history = |assistant: Value| json!({"messages":[{"role":"user","content":"hi"}, assistant, {"role":"user","content":"next"}]});
         let reasoning_content =
             history(json!({"role":"assistant","content":"a","reasoning_content":"r"}));
@@ -2469,20 +2624,122 @@ mod tests {
             (all, Some(&tools), Some(true), Forwarded),
             (all, Some(&text_parts), Some(true), Forwarded),
             (all, Some(&image), None, IneligibleMultimodal),
+            (all, Some(&image), Some(true), IneligibleMultimodal),
+            (
+                guarded,
+                Some(&input_image),
+                Some(true),
+                IneligibleMultimodal,
+            ),
+            (all, Some(&input_image), Some(true), IneligibleMultimodal),
             (all, Some(&caller_ids), Some(false), Ineligible),
+            (all, Some(&web_search), Some(true), Ineligible),
+            (guarded, Some(&web_search), Some(true), Ineligible),
             (all, Some(&reasoning_content), Some(true), Forwarded),
             (all, Some(&reasoning_alias), Some(true), Ineligible),
             (all, Some(&thinking_part), Some(true), Ineligible),
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],
+                untagged_len: 3,
                 rendered_from_chat,
             });
             assert_eq!(
-                input_ids_forwarding(scope, value, tokens.as_ref()),
+                input_ids_forwarding(scope, value, tokens.as_ref(), false),
                 expected,
                 "scope={scope:?}, request={value:?}, rendered={rendered:?}"
             );
+        }
+        assert_eq!(
+            input_ids_forwarding(guarded, Some(&chat), None, true),
+            Ineligible
+        );
+        for blocked in [
+            json!({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": "true"}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "continue_final_message": 1}),
+            json!({"messages": [{"role": "user", "content": "hi"}, {"role": "Assistant", "content": "ok"}]}),
+            json!({"messages": [{"role": "user", "content": "hi"}, {"role": "System", "content": "late"}]}),
+            json!({"messages": [{"role": "User", "content": "a"}, {"role": "user", "content": "b"}]}),
+            json!({"messages": [{"role": "Tool", "content": "res"}]}),
+        ] {
+            assert!(!can_forward_chat_tokens(&blocked), "{blocked}");
+        }
+    }
+
+    #[test]
+    fn forwarding_scope_checks_worker_encoder_template_and_default_kwargs() {
+        let tokenizers = Arc::new(TokenizerRegistry::default());
+        let affixes = crate::tokenizer::adapter::PromptAffixes::default();
+        let formatter = crate::tokenizer::chat_formatter::ChatFormatter::from_tokenizer_config(
+            json!({"chat_template": "{{ messages[0].content }}"}),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .with_prompt_affixes(Some(&affixes));
+        tokenizers.attach_chat_formatter_for_test("m", formatter);
+        let prep = Preprocessor {
+            tokenizers,
+            sampling_overrides: SamplingOverrides::default(),
+            default_chat_template_kwargs: ChatTemplateKwargs::new(),
+            disable_input_ids_forwarding: false,
+            metrics: Arc::new(MetricsRegistry::default()),
+        };
+        let model = ModelId("m".into());
+        let thinking_false: serde_json::Map<String, Value> =
+            serde_json::from_value(json!({"thinking": false})).unwrap();
+        assert_eq!(
+            prep.forwarding_scope(&model, Err("engine_settings_differ")),
+            Err("engine_settings_differ")
+        );
+        for (settings, expected) in [
+            (
+                OpenAiSettings {
+                    tool_call_parser: Some("deepseekv4".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_encoder_differs"),
+            ),
+            (
+                OpenAiSettings {
+                    chat_template: Some("llama-2".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_template_override"),
+            ),
+            (
+                OpenAiSettings {
+                    hf_chat_template_name: Some("tool_use".into()),
+                    ..Default::default()
+                },
+                Err("worker_chat_template_override"),
+            ),
+            (
+                OpenAiSettings {
+                    chat_template: Some(String::new()),
+                    hf_chat_template_name: Some(String::new()),
+                    ..Default::default()
+                },
+                Ok(ForwardingScope::Guarded),
+            ),
+            (
+                OpenAiSettings {
+                    default_chat_template_kwargs: Some(thinking_false),
+                    ..Default::default()
+                },
+                Err("default_chat_template_kwargs_differ"),
+            ),
+            (
+                OpenAiSettings {
+                    default_chat_template_kwargs: Some(serde_json::Map::new()),
+                    ..Default::default()
+                },
+                Ok(ForwardingScope::Guarded),
+            ),
+        ] {
+            assert_eq!(prep.forwarding_scope(&model, Ok(&settings)), expected);
         }
     }
 
@@ -3172,5 +3429,96 @@ mod tests {
         assert_eq!(ns(GENERATE_PATH, uniform), (some("t"), some("a"), false));
         let mixed = json!({"lora_path": ["a", "b"]});
         assert_eq!(ns(GENERATE_PATH, mixed), (None, None, true));
+    }
+
+    #[test]
+    fn glm_image_tags_do_not_inflate_prepared_token_counts_or_bucket_admission() {
+        use crate::buckets_reorg::{Bucket, BucketGroups, BucketResolver, EngineGroup};
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+        use crate::tokenizer::{MEDIA_TAG_LEN, MEDIA_TAG_MARK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok_json: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/tiny_tokenizer.json"
+        ))
+        .unwrap();
+        tok_json["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": 257, "content": "<|image|>", "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        std::fs::write(&tok_path, tok_json.to_string()).unwrap();
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
+            {% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}\
+            {% for item in m.content %}{% if item.type == 'text' %}{{ item.text }}\
+            {% elif item.type == 'image_url' %}<|image|>{% endif %}{% endfor %}{% endif %}{% endfor %}";
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"chat_template": template}).to_string(),
+        )
+        .unwrap();
+
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(tok_path.to_str().unwrap().into());
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap());
+        let prep = Preprocessor::new(&ctx.config.model, Arc::clone(&tokenizers), ctx.metrics);
+
+        let base_req = json!({"model": "stub-model", "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": ""}
+        ]}]});
+        let base_len = tokenizers
+            .encode_chat("stub-model", &base_req)
+            .unwrap()
+            .len();
+        let pad = "a".repeat(1_022usize.checked_sub(base_len).unwrap());
+        let raw = json!({"model": "stub-model", "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "text", "text": pad}
+        ]}]})
+        .to_string();
+        let settings = OpenAiSettings::default();
+        let prepared = prep
+            .openai(
+                Ok(Some(&settings)),
+                CHAT_PATH,
+                ModelId("stub-model".into()),
+                fields_of(&raw),
+                &HeaderMap::new(),
+                Bytes::from(raw),
+                true,
+                false,
+            )
+            .unwrap();
+
+        let tokens = prepared.tokens.as_ref().unwrap();
+        assert!(tokens.ids.contains(&MEDIA_TAG_MARK));
+        assert_eq!(tokens.ids.len(), 1_022 + MEDIA_TAG_LEN);
+        assert_eq!(prepared.input_token_count, 1_022);
+        assert_eq!(prepared.sequence_token_count, 1_022);
+
+        let mut bucket = Bucket::new(
+            "cap1024",
+            BucketGroups::Plain(EngineGroup::new(Arc::new(PowerOfTwoPolicy::new(
+                EngineReportedLoadTable::new(),
+            )))),
+        );
+        bucket.limits.max = Some(1_024);
+        let resolver = BucketResolver::new(vec![bucket]).unwrap();
+        assert_eq!(
+            resolver
+                .resolve(prepared.sequence_token_count as u64, None, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(resolver
+            .resolve(tokens.ids.len() as u64, None, None, None)
+            .unwrap()
+            .is_empty());
     }
 }

@@ -1,22 +1,14 @@
 """Explicit input layout for a linear consuming prequantized MXFP8 activations."""
 
-from typing import NamedTuple, Tuple, Union
+from typing import Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput as Mxfp8SwizzledInput,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.runtime_context import get_exec
-
-
-class Mxfp8SwizzledInput(NamedTuple):
-    """E4M3 activations and UE8M0 scales in FlashInfer's 128x4 layout.
-
-    A plain FP8 tuple may contain block-FP8 scales with a different layout.
-    This marker lets a converted block-FP8 linear distinguish the two.
-    """
-
-    data: torch.Tensor
-    scales: torch.Tensor
+from sglang.srt.runtime_context import get_context, get_exec
 
 
 def accepts_mxfp8_swizzled_input(linear, qm=None) -> bool:
@@ -59,10 +51,13 @@ def accepts_mxfp8_deepgemm_input(linear, qm=None) -> bool:
 
 
 def batch_invariant_or_deterministic() -> bool:
-    return (
-        is_batch_invariant_mode_enabled()
-        or get_exec().deterministic.enable_deterministic_inference
-    )
+    """The batch-invariant mode or ``--enable-deterministic-inference``."""
+    if is_batch_invariant_mode_enabled():
+        return True
+    # Kernel tests and offline tools run without a published exec config.
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    return get_exec().deterministic.enable_deterministic_inference
 
 
 def deepgemm_pair_takes_flashinfer() -> bool:

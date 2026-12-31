@@ -169,16 +169,16 @@ class SizeRecordingVAE(torch.nn.Module):
         return [torch.zeros(24, 1, height // 16, width // 16).half()]
 
 
-def _bound(server, monkeypatch, consumer, low, high):
+def _bound(server_args, monkeypatch, consumer, low, high):
     for name, value in (("min", low), ("max", high)):
         monkeypatch.setattr(
-            server.pipeline_config,
+            server_args.pipeline_config,
             f"edit_reference_{consumer}_{name}_short_edge",
             value,
         )
 
 
-def test_the_vae_input_follows_the_vae_bounds(server, monkeypatch):
+def test_the_vae_input_follows_the_vae_bounds(server, monkeypatch):  # noqa: F811
     _bound(server, monkeypatch, "vae", 1024, 1536)
     prepared = {
         "images": [
@@ -221,7 +221,7 @@ class Encoder(torch.nn.Module):
         return torch.zeros(ids.shape[0], 5120, dtype=torch.bfloat16)
 
 
-def test_the_qwen_input_follows_the_qwen_bounds(server, monkeypatch):
+def test_the_qwen_input_follows_the_qwen_bounds(server, monkeypatch):  # noqa: F811
     _bound(server, monkeypatch, "qwen", 512, 512)
     sizes = []
 
@@ -271,7 +271,8 @@ def test_the_qwen_input_follows_the_qwen_bounds(server, monkeypatch):
 
 @torch.no_grad()
 def test_image_conditioning_reuses_preprocessing_with_content_invalidation(
-    server, monkeypatch
+    server,  # noqa: F811
+    monkeypatch,
 ):
     class CountingEncoder(Encoder):
         def __init__(self):

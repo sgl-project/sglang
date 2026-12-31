@@ -125,9 +125,9 @@ image = Image.fromarray(
 processor = SimpleNamespace(image_processor=Qwen2VLImageProcessor())
 exact = with_exact_gpu_image_preprocess(processor).image_processor
 options = dict(return_tensors="pt", resample=Image.Resampling.BILINEAR)
-expected = Qwen2VLImageProcessor()([image], device="cpu", **options)
+expected = Qwen2VLImageProcessor()([image], device="cuda", **options)
 actual = exact([image], device="cuda", **options)
-assert torch.equal(expected["pixel_values"], actual["pixel_values"].cpu())
+assert torch.equal(expected["pixel_values"], actual["pixel_values"])
 """
 
 
@@ -162,7 +162,7 @@ class TestExactGpuImagePreprocess(CustomTestCase):
                         exact(batch, device="cuda", **options),
                     )
 
-    def test_resample_without_exact_kernel_runs_hf_cpu_path(self):
+    def test_resample_without_exact_kernel_keeps_hf_cuda_path(self):
         image = Image.fromarray(_natural_image(301, 457))
         for name in ("qwen3.6", "glm-5.3-flash"):
             hf_class, config = _CONFIGS[name]
@@ -172,12 +172,12 @@ class TestExactGpuImagePreprocess(CustomTestCase):
                 with self.subTest(config=name, resample=resample):
                     options = dict(return_tensors="pt", resample=resample)
                     actual = exact([image], device="cuda", **options)
-                    self.assertFalse(actual["pixel_values"].is_cuda)
+                    self.assertTrue(actual["pixel_values"].is_cuda)
                     self._assert_same_features(
-                        reference([image], device="cpu", **options), actual
+                        reference([image], device="cuda", **options).to("cpu"), actual
                     )
 
-    def test_bilinear_matches_a_cpu_that_resizes_it_in_float(self):
+    def test_bilinear_keeps_hf_cuda_path_where_cpu_resizes_it_in_float(self):
         """With ATEN_CPU_CAPABILITY=default, torchvision's CPU bilinear runs in float32."""
         result = subprocess.run(
             [sys.executable, "-c", _FLOAT_BILINEAR_CHECK],
