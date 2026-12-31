@@ -14,6 +14,10 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.quant_ref_utils import (
+    make_mxfp4_trtllm_weights,
+    mxfp4_moe_reference_rows,
+)
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
@@ -43,109 +47,16 @@ def _op():
     return mxfp4_prefill_moe
 
 
-_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-_E2M1 = torch.tensor(_E2M1 + [-v for v in _E2M1], dtype=torch.float64)
-
-
-def _dequant_fp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    lut = _E2M1.to(packed.device)
-    v = torch.stack([lut[(packed & 0xF).long()], lut[(packed >> 4).long()]], dim=-1)
-    s = torch.pow(2.0, scales.double() - 127.0)
-    return (v.flatten(-2).unflatten(-1, (-1, 32)) * s.unsqueeze(-1)).flatten(-2)
-
-
-def _dequant_mxfp8(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    sc = torch.pow(2.0, s.double() - 127.0)
-    return (q.double().unflatten(-1, (-1, 32)) * sc.unsqueeze(-1)).flatten(-2)
-
-
-def _quant_dequant_mxfp8(a: torch.Tensor) -> torch.Tensor:
-    blk = a.unflatten(-1, (-1, 32))
-    amax = blk.abs().amax(-1, keepdim=True).clamp_min(1e-30)
-    e = torch.ceil(torch.log2(amax / 448.0)).clamp(-127, 127)
-    q = (blk / torch.pow(2.0, e)).clamp(-448, 448).to(torch.float8_e4m3fn)
-    return (q.double() * torch.pow(2.0, e)).flatten(-2)
-
-
-def _situ(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    return (
-        4.0
-        * torch.tanh(gate / 4.0)
-        * torch.sigmoid(gate)
-        * (25.0 * torch.tanh(up / 25.0))
-    )
-
-
 @functools.cache
 def _weights():
-    """Random checkpoint-layout MXFP4 weights (w13 rows: [gate; up]) and their
-    flashinfer_mxfp4 layout (Mxfp4MoEMethod: paired (up_i, gate_i) + permute)."""
-    from flashinfer import nvfp4_block_scale_interleave
-    from flashinfer.fused_moe.core import get_w2_permute_indices_with_cache
-
-    g = torch.Generator(device="cuda").manual_seed(HIDDEN + INTER + NUM_EXPERTS)
-    w13 = torch.randint(
-        0,
-        256,
-        (NUM_EXPERTS, 2 * INTER, HIDDEN // 2),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
+    return make_mxfp4_trtllm_weights(
+        NUM_EXPERTS,
+        HIDDEN,
+        INTER,
+        swiglu=False,
+        s13_range=(117, 122),
+        s2_range=(118, 123),
     )
-    w2 = torch.randint(
-        0,
-        256,
-        (NUM_EXPERTS, HIDDEN, INTER // 2),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-    s13 = torch.randint(
-        117,
-        122,
-        (NUM_EXPERTS, 2 * INTER, HIDDEN // 32),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-    s2 = torch.randint(
-        118,
-        123,
-        (NUM_EXPERTS, HIDDEN, INTER // 32),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-
-    pair = torch.empty(2 * INTER, dtype=torch.long, device="cuda")
-    pair[0::2] = torch.arange(INTER, device="cuda") + INTER
-    pair[1::2] = torch.arange(INTER, device="cuda")
-
-    cache = {}
-    p13 = get_w2_permute_indices_with_cache(cache, w13[0], 128).cuda()
-    q13 = get_w2_permute_indices_with_cache(
-        cache, s13[0], 128, num_elts_per_sf=16
-    ).cuda()
-    p2 = get_w2_permute_indices_with_cache(cache, w2[0], 128).cuda()
-    q2 = get_w2_permute_indices_with_cache(cache, s2[0], 128, num_elts_per_sf=16).cuda()
-
-    # Compose pair and p13 once so we never allocate a second 10 GB intermediate.
-    p13_paired = pair[p13]
-    q13_paired = pair[q13]
-    fw13 = torch.empty_like(w13)
-    fw2 = torch.empty_like(w2)
-    fs13 = torch.empty_like(s13)
-    fs2 = torch.empty_like(s2)
-    for e in range(NUM_EXPERTS):
-        fw13[e] = w13[e][p13_paired]
-        fw2[e] = w2[e][p2]
-        fs13[e] = nvfp4_block_scale_interleave(s13[e][q13_paired].contiguous()).reshape(
-            2 * INTER, HIDDEN // 32
-        )
-        fs2[e] = nvfp4_block_scale_interleave(s2[e][q2].contiguous()).reshape(
-            HIDDEN, INTER // 32
-        )
-    return (w13, s13, w2, s2), (fw13, fs13, fw2, fs2)
 
 
 def _inputs(
@@ -184,22 +95,7 @@ def _pack(ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 def _reference_rows(xq, xs, ids) -> torch.Tensor:
     (w13, s13, w2, s2), _ = _weights()
-    x = _dequant_mxfp8(xq, xs)
-    flat = ids.flatten().long()
-    valid = (flat >= 0) & (flat < NUM_EXPERTS)
-    act = torch.zeros(flat.numel(), INTER, dtype=torch.float64, device="cuda")
-    y = torch.full(
-        (flat.numel(), HIDDEN), float("nan"), dtype=torch.float64, device="cuda"
-    )
-    for e in torch.unique(flat[valid]).tolist():
-        rows = (flat == e).nonzero().flatten()
-        h = x[rows // TOP_K] @ _dequant_fp4(w13[e], s13[e]).T
-        act[rows] = _situ(h[:, :INTER], h[:, INTER:])
-    act = _quant_dequant_mxfp8(act)
-    for e in torch.unique(flat[valid]).tolist():
-        rows = (flat == e).nonzero().flatten()
-        y[rows] = act[rows] @ _dequant_fp4(w2[e], s2[e]).T
-    return y
+    return mxfp4_moe_reference_rows(w13, s13, w2, s2, xq, xs, ids, top_k=TOP_K)
 
 
 def _mean_rel(a: torch.Tensor, ref: torch.Tensor) -> float:
@@ -403,83 +299,17 @@ def test_run_cuda_mxfp4_moe_dispatch(num_tokens: int) -> None:
     assert torch.equal(out_final, out_from_deferred)
 
 
-def _swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float = 10.0) -> torch.Tensor:
-    g = gate.clamp(max=limit)
-    return g * torch.sigmoid(g) * up.clamp(-limit, limit)
-
-
 @functools.cache
 def _gen_weights(num_experts: int, hidden: int, inter: int, swiglu: bool):
-    from flashinfer import nvfp4_block_scale_interleave
-    from flashinfer.fused_moe.core import (
-        _maybe_get_cached_w3_w1_permute_indices,
-        get_w2_permute_indices_with_cache,
+    return make_mxfp4_trtllm_weights(
+        num_experts,
+        hidden,
+        inter,
+        swiglu=swiglu,
+        s13_range=(119, 124) if swiglu else (117, 122),
+        s2_range=(113, 118) if swiglu else (118, 123),
+        seed=hidden + inter + num_experts + (17 if swiglu else 0),
     )
-
-    g = torch.Generator(device="cuda").manual_seed(
-        hidden + inter + num_experts + (17 if swiglu else 0)
-    )
-    w13 = torch.randint(
-        0,
-        256,
-        (num_experts, 2 * inter, hidden // 2),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-    w2 = torch.randint(
-        0,
-        256,
-        (num_experts, hidden, inter // 2),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-    s13 = torch.randint(
-        119 if swiglu else 117,
-        124 if swiglu else 122,
-        (num_experts, 2 * inter, hidden // 32),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-    s2 = torch.randint(
-        113 if swiglu else 118,
-        118 if swiglu else 123,
-        (num_experts, hidden, inter // 32),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-    cache = {}
-    if swiglu:
-        pw13 = torch.cat([w13[:, inter:], w13[:, :inter]], dim=1)
-        ps13 = torch.cat([s13[:, inter:], s13[:, :inter]], dim=1)
-        p13 = _maybe_get_cached_w3_w1_permute_indices(cache, pw13[0], 128).cuda()
-        q13 = _maybe_get_cached_w3_w1_permute_indices(
-            cache, ps13[0], 128, num_elts_per_sf=16
-        ).cuda()
-    else:
-        pair = torch.empty(2 * inter, dtype=torch.long)
-        pair[0::2] = torch.arange(inter) + inter
-        pair[1::2] = torch.arange(inter)
-        pw13, ps13 = w13[:, pair.cuda()], s13[:, pair.cuda()]
-        p13 = get_w2_permute_indices_with_cache(cache, pw13[0], 128).cuda()
-        q13 = get_w2_permute_indices_with_cache(
-            cache, ps13[0], 128, num_elts_per_sf=16
-        ).cuda()
-    p2 = get_w2_permute_indices_with_cache(cache, w2[0], 128).cuda()
-    q2 = get_w2_permute_indices_with_cache(cache, s2[0], 128, num_elts_per_sf=16).cuda()
-    fw13, fw2 = pw13[:, p13].contiguous(), w2[:, p2].contiguous()
-    fs13, fs2 = torch.empty_like(ps13), torch.empty_like(s2)
-    for e in range(num_experts):
-        fs13[e] = nvfp4_block_scale_interleave(ps13[e][q13].contiguous()).reshape(
-            2 * inter, hidden // 32
-        )
-        fs2[e] = nvfp4_block_scale_interleave(s2[e][q2].contiguous()).reshape(
-            hidden, inter // 32
-        )
-    return (w13, s13, w2, s2), (fw13, fs13, fw2, fs2)
 
 
 @pytest.mark.parametrize(
@@ -490,6 +320,7 @@ def _gen_weights(num_experts: int, hidden: int, inter: int, swiglu: bool):
         (256, 256, 0, 6, 4096, 512, "swiglu", (10.0,), 3),
         (256, 256, 0, 6, 4096, 512, "swiglu", (10.0,), 257),
         (256, 256, 0, 6, 4096, 512, "swiglu", (10.0,), 513),
+        (256, 256, 0, 6, 4096, 512, "swiglu", (10.0,), 8065),
         (16, 256, 32, 6, 4096, 512, "swiglu", (10.0,), 32),
     ],
     ids=[
@@ -498,6 +329,7 @@ def _gen_weights(num_experts: int, hidden: int, inter: int, swiglu: bool):
         "dsv4_swiglu_k6_t3_odd",
         "dsv4_swiglu_k6_t257_odd",
         "dsv4_swiglu_k6_t513_odd",
+        "dsv4_swiglu_k6_t8065_empty_cta_tail",
         "dsv4_ep16_e16_off32_t32",
     ],
 )
@@ -549,26 +381,21 @@ def test_mxfp4_prefill_moe_generalized_shapes(
     torch.cuda.synchronize()
     assert torch.equal(weights, w.to(torch.bfloat16))
 
-    xf = _dequant_mxfp8(xq, xs)
-    flat = ids.flatten().long() - offset
-    valid = (flat >= 0) & (flat < local_e)
-    act = torch.zeros(flat.numel(), inter, dtype=torch.float64, device="cuda")
-    ref_rows = torch.full(
-        (flat.numel(), hidden), float("nan"), dtype=torch.float64, device="cuda"
+    ref_rows = mxfp4_moe_reference_rows(
+        w13,
+        s13,
+        w2,
+        s2,
+        xq,
+        xs,
+        ids,
+        top_k=top_k,
+        offset=offset,
+        swiglu=swiglu,
+        swiglu_limit=constants[0] if swiglu else 10.0,
+        situ_constants=constants if not swiglu else (4.0, 25.0),
     )
-    for e in torch.unique(flat[valid]).tolist():
-        rows = (flat == e).nonzero().flatten()
-        h = xf[rows // top_k] @ _dequant_fp4(w13[e], s13[e]).T
-        act[rows] = (
-            _swiglu(h[:, :inter], h[:, inter:], constants[0])
-            if swiglu
-            else _situ(h[:, :inter], h[:, inter:])
-        )
-    act = _quant_dequant_mxfp8(act)
-    for e in torch.unique(flat[valid]).tolist():
-        rows = (flat == e).nonzero().flatten()
-        ref_rows[rows] = act[rows] @ _dequant_fp4(w2[e], s2[e]).T
-
+    valid = ~ref_rows[:, 0].isnan()
     idx = expanded_idx.long()
     assert torch.all(idx[~valid] == -1)
     valid_idx = idx[valid]

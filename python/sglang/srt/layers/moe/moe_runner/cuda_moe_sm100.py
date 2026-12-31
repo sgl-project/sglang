@@ -24,16 +24,12 @@ if TYPE_CHECKING:
     )
 
 
-def _cuda_mxfp4_decode_moe_mismatch(
+def _cuda_mxfp4_common_moe_mismatch(
     layer: torch.nn.Module,
     activation: str,
-    intermediate_size: int,
-    hidden_size: int,
     with_bias: bool,
     precision: str,
 ) -> Optional[str]:
-    """The first requirement of the CUDA MXFP4 decode MoE kernels that the layer
-    misses, or None. `activation` is the one the caller's flashinfer call applies."""
     cfg = layer.moe_runner_config
     if activation == "situ":
         # beta = gemm1_alpha, linear_beta = gemm1_clamp_limit (flashinfer's SiTU)
@@ -57,14 +53,37 @@ def _cuda_mxfp4_decode_moe_mismatch(
         return "expert bias"
     if precision != "default":
         return f"{precision} activations, not MXFP8"
-    if not mxfp4_decode_moe.is_supported_shape(
-        layer.num_local_experts, cfg.top_k, hidden_size, intermediate_size
-    ):
-        return "shape not supported"
+    return None
+
+
+def _cuda_mxfp4_arch_mismatch() -> Optional[str]:
     arch = current_arch()
     if not (arch.is_sm(10, 0) or arch.is_sm(10, 3)):
         return "not SM100 / SM103"
     return None
+
+
+def _cuda_mxfp4_decode_moe_mismatch(
+    layer: torch.nn.Module,
+    activation: str,
+    intermediate_size: int,
+    hidden_size: int,
+    with_bias: bool,
+    precision: str,
+) -> Optional[str]:
+    """The first requirement of the CUDA MXFP4 decode MoE kernels that the layer
+    misses, or None. `activation` is the one the caller's flashinfer call applies."""
+    mismatch = _cuda_mxfp4_common_moe_mismatch(layer, activation, with_bias, precision)
+    if mismatch is not None:
+        return mismatch
+    if not mxfp4_decode_moe.is_supported_shape(
+        layer.num_local_experts,
+        layer.moe_runner_config.top_k,
+        hidden_size,
+        intermediate_size,
+    ):
+        return "shape not supported"
+    return _cuda_mxfp4_arch_mismatch()
 
 
 def cuda_mxfp4_decode_moe_supported(
@@ -98,44 +117,23 @@ def _cuda_mxfp4_prefill_moe_mismatch(
 ) -> Optional[str]:
     """The first requirement of the CUDA MXFP4 prefill MoE kernels that the layer
     misses, or None. Covers TP/EP sharded experts, TP=1/EP=1, and DWDP."""
-    cfg = layer.moe_runner_config
-    if activation == "situ":
-        if (
-            cfg.activation != "situ"
-            or cfg.gemm1_alpha is None
-            or cfg.gemm1_clamp_limit is None
-        ):
-            return (
-                f"activation {cfg.activation}, SiTU constants "
-                f"({cfg.gemm1_alpha}, {cfg.gemm1_clamp_limit})"
-            )
-    elif (
-        cfg.activation != "silu"
-        or cfg.swiglu_limit is None
-        or cfg.gemm1_alpha is not None
-        or cfg.gemm1_beta is not None
-    ):
-        return f"activation {cfg.activation}, swiglu_limit {cfg.swiglu_limit}"
-    if with_bias:
-        return "expert bias"
-    if precision != "default":
-        return f"{precision} activations, not MXFP8"
+    mismatch = _cuda_mxfp4_common_moe_mismatch(layer, activation, with_bias, precision)
+    if mismatch is not None:
+        return mismatch
     is_dwdp = (
         get_context().is_config_namespace_published("parallel")
         and get_parallel().dwdp_size > 1
     )
     effective_experts = layer.num_experts if is_dwdp else layer.num_local_experts
+    top_k = layer.moe_runner_config.top_k
     if not mxfp4_prefill_moe.is_supported_shape(
-        effective_experts, cfg.top_k, hidden_size, intermediate_size
+        effective_experts, top_k, hidden_size, intermediate_size
     ):
         return (
-            f"shape ({effective_experts}, {cfg.top_k}, {hidden_size}, "
+            f"shape ({effective_experts}, {top_k}, {hidden_size}, "
             f"{intermediate_size}) not supported"
         )
-    arch = current_arch()
-    if not (arch.is_sm(10, 0) or arch.is_sm(10, 3)):
-        return "not SM100 / SM103"
-    return None
+    return _cuda_mxfp4_arch_mismatch()
 
 
 def cuda_mxfp4_prefill_moe_supported(

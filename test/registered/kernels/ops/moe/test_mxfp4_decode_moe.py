@@ -12,6 +12,10 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.quant_ref_utils import (
+    make_mxfp4_trtllm_weights,
+    mxfp4_moe_reference_rows,
+)
 
 register_cuda_ci(est_time=300, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
@@ -98,123 +102,21 @@ def _prebuild():
     )
 
 
-_E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-_E2M1 = torch.tensor(_E2M1 + [-v for v in _E2M1], dtype=torch.float64)
-
-
-def _dequant_fp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """uint8 [..., K/2] (element 2j in the low nibble), E8M0 [..., K/32] -> f64 [..., K]."""
-    lut = _E2M1.to(packed.device)
-    v = torch.stack([lut[(packed & 0xF).long()], lut[(packed >> 4).long()]], dim=-1)
-    s = torch.pow(2.0, scales.double() - 127.0)
-    return (v.flatten(-2).unflatten(-1, (-1, 32)) * s.unsqueeze(-1)).flatten(-2)
-
-
-def _dequant_mxfp8(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    sc = torch.pow(2.0, s.double() - 127.0)
-    return (q.double().unflatten(-1, (-1, 32)) * sc.unsqueeze(-1)).flatten(-2)
-
-
-def _quant_dequant_mxfp8(a: torch.Tensor) -> torch.Tensor:
-    """Blocks of 32: UE8M0 scale 2^ceil(log2(amax / 448)), E4M3 round to nearest."""
-    blk = a.unflatten(-1, (-1, 32))
-    amax = blk.abs().amax(-1, keepdim=True).clamp_min(1e-30)
-    e = torch.ceil(torch.log2(amax / 448.0)).clamp(-127, 127)
-    q = (blk / torch.pow(2.0, e)).clamp(-448, 448).to(torch.float8_e4m3fn)
-    return (q.double() * torch.pow(2.0, e)).flatten(-2)
-
-
-def _situ(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    return (
-        4.0
-        * torch.tanh(gate / 4.0)
-        * torch.sigmoid(gate)
-        * (25.0 * torch.tanh(up / 25.0))
-    )
-
-
-def _swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    g = gate.clamp(max=SWIGLU_LIMIT)
-    return g * torch.sigmoid(g) * up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
-
-
 @functools.cache
 def _weights(shape: Shape):
-    """Random checkpoint-layout MXFP4 weights (w13 rows: [gate; up]) and the
-    flashinfer_mxfp4 layout the engine prepares from them: the K3.1 path
-    (Mxfp4MoEMethod: explicit (up_i, gate_i) pairs + the w2 permute) or the
-    DeepSeek-V4 path (Mxfp4FlashinferTrtllmMoEMethod: [w3; w1] halves + the
-    w3_w1 permute), so the test also checks that both preps agree."""
-    from flashinfer import nvfp4_block_scale_interleave
-    from flashinfer.fused_moe.core import (
-        _maybe_get_cached_w3_w1_permute_indices,
-        get_w2_permute_indices_with_cache,
-    )
-
-    E, H, I = shape.num_experts, shape.hidden, shape.inter
-    g = torch.Generator(device="cuda").manual_seed(shape.hidden + shape.inter + E)
-    w13 = torch.randint(
-        0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, device="cuda", generator=g
-    )
-    w2 = torch.randint(
-        0, 256, (E, H, I // 2), dtype=torch.uint8, device="cuda", generator=g
-    )
     # SiTU: FC1 outputs O(1). SwiGLU: FC1 outputs O(10), so the limit clamps a share of them.
-    lo13 = (118 if shape.swiglu else 117) - (H // 3584 > 1)
-    s13 = torch.randint(
-        lo13 + (2 if shape.swiglu else 0),
-        lo13 + (7 if shape.swiglu else 5),
-        (E, 2 * I, H // 32),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
+    lo13 = (118 if shape.swiglu else 117) - (shape.hidden // 3584 > 1)
+    s13_lo = lo13 + (2 if shape.swiglu else 0)
+    s2_lo = 113 if shape.swiglu else 118
+    return make_mxfp4_trtllm_weights(
+        shape.num_experts,
+        shape.hidden,
+        shape.inter,
+        swiglu=shape.swiglu,
+        s13_range=(s13_lo, s13_lo + 5),
+        s2_range=(s2_lo, s2_lo + 5),
+        inter_real=shape.inter_real,
     )
-    s2 = torch.randint(
-        113 if shape.swiglu else 118,
-        118 if shape.swiglu else 123,
-        (E, H, I // 32),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=g,
-    )
-    if shape.inter_real and shape.inter_real < I:
-        # as _pad_intermediate_size: gate and up halves each get a zero tail (scale 1.0)
-        r = shape.inter_real
-        for half in (0, I):
-            w13[:, half + r : half + I] = 0
-            s13[:, half + r : half + I] = 127
-        w2[:, :, r // 2 :] = 0
-        s2[:, :, r // 32 :] = 127
-
-    cache = {}
-    if shape.swiglu:
-        pw13 = torch.cat([w13[:, I:], w13[:, :I]], dim=1)  # reorder_w1w3_to_w3w1
-        ps13 = torch.cat([s13[:, I:], s13[:, :I]], dim=1)
-        p13 = _maybe_get_cached_w3_w1_permute_indices(cache, pw13[0], 128).cuda()
-        q13 = _maybe_get_cached_w3_w1_permute_indices(
-            cache, ps13[0], 128, num_elts_per_sf=16
-        ).cuda()
-    else:
-        pair = torch.empty(2 * I, dtype=torch.long)
-        pair[0::2] = torch.arange(I) + I
-        pair[1::2] = torch.arange(I)
-        pw13, ps13 = w13[:, pair.cuda()], s13[:, pair.cuda()]
-        p13 = get_w2_permute_indices_with_cache(cache, pw13[0], 128).cuda()
-        q13 = get_w2_permute_indices_with_cache(
-            cache, ps13[0], 128, num_elts_per_sf=16
-        ).cuda()
-    p2 = get_w2_permute_indices_with_cache(cache, w2[0], 128).cuda()
-    q2 = get_w2_permute_indices_with_cache(cache, s2[0], 128, num_elts_per_sf=16).cuda()
-    fw13, fw2 = pw13[:, p13].contiguous(), w2[:, p2].contiguous()
-    fs13, fs2 = torch.empty_like(ps13), torch.empty_like(s2)
-    for e in range(E):
-        fs13[e] = nvfp4_block_scale_interleave(ps13[e][q13].contiguous()).reshape(
-            2 * I, H // 32
-        )
-        fs2[e] = nvfp4_block_scale_interleave(s2[e][q2].contiguous()).reshape(
-            H, I // 32
-        )
-    return (w13, s13, w2, s2), (fw13, fs13, fw2, fs2)
 
 
 def _inputs(shape: Shape, num_tokens: int, seed: int, invalid: float = 0.0):
@@ -236,28 +138,20 @@ def _inputs(shape: Shape, num_tokens: int, seed: int, invalid: float = 0.0):
 
 
 def _reference_rows(shape: Shape, xq, xs, ids, offset: int) -> torch.Tensor:
-    """FC2 output of every (token, k) slot, unweighted, [T * top-k, H] f64; NaN
-    rows for slots whose id is not a local expert."""
     (w13, s13, w2, s2), _ = _weights(shape)
-    I, K = shape.inter, shape.top_k
-    act_fn = _swiglu if shape.swiglu else _situ
-    x = _dequant_mxfp8(xq, xs)
-    flat = ids.flatten().long() - offset
-    valid = (flat >= 0) & (flat < shape.num_experts)
-    act = torch.zeros(flat.numel(), I, dtype=torch.float64, device="cuda")
-    y = torch.full(
-        (flat.numel(), shape.hidden), float("nan"), dtype=torch.float64, device="cuda"
+    return mxfp4_moe_reference_rows(
+        w13,
+        s13,
+        w2,
+        s2,
+        xq,
+        xs,
+        ids,
+        top_k=shape.top_k,
+        offset=offset,
+        swiglu=shape.swiglu,
+        swiglu_limit=SWIGLU_LIMIT,
     )
-    experts = torch.unique(flat[valid]).tolist()
-    for e in experts:
-        rows = (flat == e).nonzero().flatten()
-        h = x[rows // K] @ _dequant_fp4(w13[e], s13[e]).T
-        act[rows] = act_fn(h[:, :I], h[:, I:])
-    act = _quant_dequant_mxfp8(act)
-    for e in experts:
-        rows = (flat == e).nonzero().flatten()
-        y[rows] = act[rows] @ _dequant_fp4(w2[e], s2[e]).T
-    return y
 
 
 def _pack(ids: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -431,6 +325,29 @@ def test_mxfp4_decode_moe_graph_replays(shape: Shape) -> None:
                 w,
                 _reference_rows(shape, xq, xs, ids, offset),
             )
+
+
+def test_mxfp4_decode_moe_route_smem_boundary_and_vinfo_width() -> None:
+    """E=512, T=320 hits kRouteSmem == 48 KiB (+ 128 B static s_scan), requiring
+    dynamic SMEM opt-in on both packed and unpacked route_kernel launches; also
+    verifies the kMaxM=256 tier keeps 32-bit VInfo workspace sizing."""
+    boundary_shape = Shape("e512_route_smem_48k", 512, 512, 8, 2048, 256, True)
+    xq, xs, ids, w = _inputs(boundary_shape, 320, seed=512320, invalid=0.05)
+    ref = _reference_rows(boundary_shape, xq, xs, ids, offset=0)
+    for packed in (False, True):
+        gemm2_out, expanded_idx, weights = _run(
+            boundary_shape, xq, xs, ids, w, packed=packed, offset=0, block_n=32
+        )
+        torch.cuda.synchronize()
+        if packed:
+            assert torch.equal(weights, w.to(torch.bfloat16))
+        _check(boundary_shape, gemm2_out, expanded_idx, w, ref)
+
+    # E=448, K=16, H=3584, I=768, block_n=32: kMaxV=576, 32-bit VInfo saves 2304 B vs 64-bit.
+    _, ws_256 = _op()._jit_module(448, 16, 3584, 768, 32, "situ", (4.0, 25.0), 256)
+    _, ws_512 = _op()._jit_module(448, 16, 3584, 768, 32, "situ", (4.0, 25.0), 512)
+    assert ws_256 == 4963328
+    assert ws_512 > ws_256
 
 
 if __name__ == "__main__":

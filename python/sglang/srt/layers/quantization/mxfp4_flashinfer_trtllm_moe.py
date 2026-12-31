@@ -111,6 +111,7 @@ class Mxfp8RoutedInputPreQuant(NamedTuple):
 
 class Mxfp4FlashinferTrtllmMoEMethod:
     fuse_routed_scaling_factor_in_topk = True
+    _bypassed_routing_method: Optional[RoutingMethodType] = None
 
     def configure_bypassed_topk(self, config: TopKConfig) -> bool:
         """Select the FlashInfer routing contract before Top-K can be bypassed."""

@@ -251,12 +251,6 @@ SGL_DEVICE void st_async_16b_cluster(uint32_t dst_cluster, const V& value, uint3
                : "memory");
 }
 
-SGL_DEVICE uint64_t make_evict_first_policy() {
-  uint64_t policy;
-  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-  return policy;
-}
-
 SGL_DEVICE void tma_load_2d_2cta(uint32_t dst, const CUtensorMap* tmap, int32_t x, int32_t y, uint32_t bar_cluster) {
   asm volatile(
       "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
@@ -461,15 +455,17 @@ __global__ __launch_bounds__(kRouteThreads) void route_hist_kernel(
     }
   }
   if constexpr (Sh::kTopK % 4u != 0u) {
-    const uint32_t tail_idx = (vec_end << 2) + tid;
-    if (tail_idx < end) {
-      const uint32_t raw = static_cast<uint32_t>(ids_g[tail_idx]);
-      if constexpr (kPacked) {
-        w_g[tail_idx] = static_cast<uint16_t>(raw & 0xFFFFu);
-      }
-      const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
-      if (e < Sh::kNumExperts) {
-        atomicAdd(&s_cnt[e], 1u);
+    if (start < end) {
+      const uint32_t tail_idx = (vec_end << 2) + tid;
+      if (tail_idx < end) {
+        const uint32_t raw = static_cast<uint32_t>(ids_g[tail_idx]);
+        if constexpr (kPacked) {
+          w_g[tail_idx] = static_cast<uint16_t>(raw & 0xFFFFu);
+        }
+        const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
+        if (e < Sh::kNumExperts) {
+          atomicAdd(&s_cnt[e], 1u);
+        }
       }
     }
   }
@@ -671,12 +667,14 @@ __global__ __launch_bounds__(kRouteThreads) void route_scatter_kernel(
     }
   }
   if constexpr (Sh::kTopK % 4u != 0u) {
-    const uint32_t tail_idx = (vec_end << 2) + tid;
-    if (tail_idx < end) {
-      const uint32_t raw = static_cast<uint32_t>(ids_g[tail_idx]);
-      const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
-      if (e < Sh::kNumExperts) {
-        atomicAdd(&s_cnt[e], 1u);
+    if (start < end) {
+      const uint32_t tail_idx = (vec_end << 2) + tid;
+      if (tail_idx < end) {
+        const uint32_t raw = static_cast<uint32_t>(ids_g[tail_idx]);
+        const uint32_t e = (kPacked ? (raw >> 16) : raw) - expert_offset;
+        if (e < Sh::kNumExperts) {
+          atomicAdd(&s_cnt[e], 1u);
+        }
       }
     }
   }
@@ -846,13 +844,11 @@ struct Fc1Smem : Fc1SlotStorage<kCacheXsf, kFc1Stages, kFc1KStages> {
 
 template <uint32_t kFc1KStages>
 constexpr uint32_t fc1_cache_xsf_stages() {
-  for (uint32_t s = kStages; s >= 2u; --s) {
+  for (uint32_t s = kStages; s >= 4u; --s) {
     if (s <= kFc1KStages && (s == 7u   ? (sizeof(Fc1Smem<true, 7u, kFc1KStages>) + 1024u <= kSmemBudget)
                              : s == 6u ? (sizeof(Fc1Smem<true, 6u, kFc1KStages>) + 1024u <= kSmemBudget)
                              : s == 5u ? (sizeof(Fc1Smem<true, 5u, kFc1KStages>) + 1024u <= kSmemBudget)
-                             : s == 4u ? (sizeof(Fc1Smem<true, 4u, kFc1KStages>) + 1024u <= kSmemBudget)
-                             : s == 3u ? (sizeof(Fc1Smem<true, 3u, kFc1KStages>) + 1024u <= kSmemBudget)
-                                       : (sizeof(Fc1Smem<true, 2u, kFc1KStages>) + 1024u <= kSmemBudget))) {
+                                       : (sizeof(Fc1Smem<true, 4u, kFc1KStages>) + 1024u <= kSmemBudget))) {
       return s;
     }
   }
@@ -920,7 +916,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_act(
   const uint32_t total_work = num_tasks * kChunksPerTask;
 
   if (warp_id == FC1_WARP_TMA) {
-    const uint64_t evict_first = ptx::make_evict_first_policy();
+    const uint64_t evict_first = device::ptx::createpolicy_evict_first();
     Ring<kFc1Stages> ring;
     Ring<kInfoDepth> iring;
     while (true) {
@@ -1561,7 +1557,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
   const uint32_t total_work = num_tasks * kFc2MTiles;
 
   if (warp_id == FC2_WARP_TMA) {
-    const uint64_t evict_first = ptx::make_evict_first_policy();
+    const uint64_t evict_first = device::ptx::createpolicy_evict_first();
     Ring<kFc2Stages> ring;
     Ring<kInfoDepth> iring;
     while (true) {
