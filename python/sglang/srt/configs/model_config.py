@@ -811,23 +811,25 @@ def get_dsa_index_kpool_compress(config: PretrainedConfig) -> bool:
 
 REQUANTIZATION_METHODS = ["quark_mxfp4"]
 
-# Every linear of an MTP draft layer beside its experts. Online MXFP4 unquantizes
-# all of them, so each has to be BF16 in the checkpoint before the draft can take
-# it; a block that does not carry one of these keeps its quark schemes.
-_MTP_DRAFT_LINEARS = (
-    ".eh_proj",
-    ".mlp.gate",
-    ".mlp.shared_experts.gate_proj",
-    ".mlp.shared_experts.up_proj",
-    ".mlp.shared_experts.down_proj",
-    ".self_attn.q_a_proj",
-    ".self_attn.q_b_proj",
-    ".self_attn.kv_a_proj_with_mqa",
-    ".self_attn.kv_b_proj",
-    ".self_attn.o_proj",
-    ".self_attn.indexer.wq_b",
-    ".self_attn.indexer.wk",
-    ".self_attn.indexer.weights_proj",
+# The linears a NextN draft layer may own. Online MXFP4 unquantizes all of them,
+# so each one has to be BF16 in the checkpoint before the draft can take it.
+_MLA_DRAFT_LINEARS = (
+    "eh_proj",
+    "self_attn.q_a_proj",
+    "self_attn.q_b_proj",
+    "self_attn.kv_a_proj_with_mqa",
+    "self_attn.kv_b_proj",
+    "self_attn.o_proj",
+)
+_DSA_DRAFT_LINEARS = (
+    "self_attn.indexer.wq_b",
+    "self_attn.indexer.wk",
+    "self_attn.indexer.weights_proj",
+)
+_SHARED_EXPERT_DRAFT_LINEARS = (
+    "mlp.shared_experts.gate_proj",
+    "mlp.shared_experts.up_proj",
+    "mlp.shared_experts.down_proj",
 )
 
 
@@ -2382,61 +2384,49 @@ class ModelConfig:
             and checkpoint_quant_method == "quark"
         ):
             return False
-        # The draft shares the target's checkpoint config, so exclude covers
-        # every layer; only the MTP depths, appended after the trunk as
-        # model.layers.<num_hidden_layers + i>, describe the draft itself.
-        draft_prefixes = tuple(
-            f"{root}layers.{self.hf_text_config.num_hidden_layers + i}."
-            for i in range(
-                getattr(self.hf_text_config, "num_nextn_predict_layers", None) or 1
-            )
-            # Both spellings the NextN loader takes for the same checkpoint layer.
-            for root in ("model.", "model.language_model.")
-        )
-        draft_excluded = [
-            name
-            for name in (quant_cfg or {}).get("exclude") or ()
-            if name.startswith(draft_prefixes)
-        ]
-        bf16_experts = [name for name in draft_excluded if ".mlp.experts." in name]
-        # mxfp4 unquantizes every draft linear, and one exclude does not name
-        # keeps the layer-type or global quark scheme, so it would reach the BF16
-        # loader without its scale. Require the whole block, experts aside.
-        bf16_dense = all(
-            any(name.endswith(suffix) for name in draft_excluded)
-            for suffix in _MTP_DRAFT_LINEARS
-        )
+        # Deferred with the rest of the quark package's imports.
+        from sglang.srt.layers.quantization.quark.utils import should_ignore_layer
 
-        def names_a_draft_layer(pattern: str) -> bool:
-            # Keys may be fnmatch patterns: the text before the first wildcard
-            # reaches a draft layer only if it and a prefix share one.
-            literal = pattern
-            for wildcard in "*?[":
-                literal = literal.split(wildcard, 1)[0]
+        exclude = (quant_cfg or {}).get("exclude") or ()
+        config = self.hf_text_config
+        linears = _MLA_DRAFT_LINEARS
+        if is_deepseek_dsa(self.hf_config):
+            linears += _DSA_DRAFT_LINEARS
+        if getattr(config, "n_shared_experts", None):
+            linears += _SHARED_EXPERT_DRAFT_LINEARS
+
+        def is_bf16(depth: int, module: str) -> bool:
+            # The MTP depths are appended after the trunk, under either of the two
+            # spellings the NextN loader takes. Quark tries exclude before any
+            # layer, layer-type or global scheme, so its own match settles this.
             return any(
-                literal.startswith(prefix) or prefix.startswith(literal)
-                for prefix in draft_prefixes
+                should_ignore_layer(
+                    f"{root}.layers.{config.num_hidden_layers + depth}.{module}",
+                    ignore=exclude,
+                )
+                for root in ("model", "model.language_model")
             )
 
-        # A module can also carry a quark scheme through layer_quant_config
-        # instead of being absent from exclude.
-        quark_draft_module = any(
-            names_a_draft_layer(name)
-            for name in (quant_cfg or {}).get("layer_quant_config") or ()
-        )
-        if bf16_experts and bf16_dense and not quark_draft_module:
+        quantized = []
+        for depth in range(getattr(config, "num_nextn_predict_layers", None) or 1):
+            quantized += [name for name in linears if not is_bf16(depth, name)]
+            # A pattern may cover the experts one by one and not the bank.
+            if not (
+                is_bf16(depth, "mlp.experts")
+                or is_bf16(depth, "mlp.experts.0.gate_proj")
+            ):
+                quantized.append("mlp.experts")
+        if quantized:
             logger.info_once(
-                "Draft mxfp4 over quark: the checkpoint excludes the draft's MoE "
-                f"experts from quantization ({bf16_experts[:3]}), so they are "
-                "quantized to MXFP4 online."
+                "Draft mxfp4 over quark: the checkpoint quantizes "
+                f"{quantized} of the draft layer; keeping its quark schemes."
             )
         else:
             logger.info_once(
-                f"Draft mxfp4 over quark: {draft_prefixes} is not wholly BF16 "
-                f"(experts {bool(bf16_experts)}, dense {bf16_dense}, quark "
-                f"layer_quant_config {quark_draft_module}); keeping its quark schemes."
+                "Draft mxfp4 over quark: the draft layer is BF16 in the "
+                "checkpoint, so its MoE experts are quantized to MXFP4 online."
             )
-        return bool(bf16_experts and bf16_dense and not quark_draft_module)
+        return not quantized
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:

@@ -212,10 +212,13 @@ def _replicate(monkeypatch):
         q_b_proj_qrep_weight=None,
     )
     group = _DcpGroup()
-    monkeypatch.setattr(
-        model_runner, "get_parallel", lambda: SimpleNamespace(dcp_group=group)
+    parallel = SimpleNamespace(
+        dcp_group=group, pp_group=SimpleNamespace(all_gather_object=lambda n: [n])
     )
-    runner = SimpleNamespace(model=SimpleNamespace(modules=lambda: [layer]))
+    monkeypatch.setattr(model_runner, "get_parallel", lambda: parallel)
+    runner = SimpleNamespace(
+        model=SimpleNamespace(modules=lambda: [layer]), is_draft_worker=False
+    )
     model_runner.ModelRunner._prepare_replicated_q_proj(runner)
     return layer, group
 

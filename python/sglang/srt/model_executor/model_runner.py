@@ -1502,15 +1502,6 @@ class ModelRunner:
                 w.transpose(1, 2).contiguous(), dim=0
             ).transpose(1, 2)
 
-        # Decode and the captured graphs read the replicas gathered below, which
-        # an in-place loader write would not refresh. Set before the loop: a PP
-        # stage that replicates nothing has to refuse the same update.
-        self.model._derived_weight_cache_error = (
-            "Online weight updates are not supported with --dcp-replicate-q-proj: "
-            "the replicated Q and absorb weights are gathered once at startup. "
-            "Restart with --no-dcp-replicate-q-proj to update weights; the a2a "
-            "DCP backends turn it on by default."
-        )
         n_prepared = 0
         for m in self.model.modules():
             if (
@@ -1561,6 +1552,21 @@ class ModelRunner:
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
             n_prepared,
         )
+
+        # Decode and the captured graphs read these replicas, which an in-place
+        # loader write would not refresh. Every PP stage has to give the same
+        # answer, including one that replicated nothing itself; a draft has no
+        # peers to ask, since only the last stage builds it.
+        n_per_stage = [n_prepared]
+        if not self.is_draft_worker:
+            n_per_stage = get_parallel().pp_group.all_gather_object(n_prepared)
+        if any(n_per_stage):
+            self.model._derived_weight_cache_error = (
+                "Online weight updates are not supported with --dcp-replicate-q-proj: "
+                "the replicated Q and absorb weights are gathered once at startup. "
+                "Restart with --no-dcp-replicate-q-proj to update weights; the a2a "
+                "DCP backends turn it on by default."
+            )
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Warm the sampling path after graph initialization."""

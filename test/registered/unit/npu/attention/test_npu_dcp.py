@@ -273,7 +273,10 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
             model_config=SimpleNamespace(hf_config=self.hf_config),
             is_draft_worker=draft,
         )
-        parallel = SimpleNamespace(dcp_group=self.group)
+        parallel = SimpleNamespace(
+            dcp_group=self.group,
+            pp_group=SimpleNamespace(all_gather_object=lambda n: [n]),
+        )
         with (
             patch.object(mr, "_is_npu", True),
             patch.object(mr, "get_parallel", return_value=parallel),
