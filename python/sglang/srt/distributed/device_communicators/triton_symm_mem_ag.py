@@ -576,14 +576,22 @@ class MultimemAllGatherer:
             # so the multicast_ptr check below is never reached.
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 _device_has_multicast,
+                _on_all_ranks,
             )
 
-            if not _device_has_multicast(
-                torch.device("cuda", torch.cuda.current_device())
-            ):
+            try:
+                has_multicast = _device_has_multicast(
+                    torch.device("cuda", torch.cuda.current_device())
+                )
+            except Exception as e:
+                logger.warning("multimem all-gather: multicast probe failed (%s)", e)
+                has_multicast = False
+            # Vote, so every rank takes the same branch: a rank that skipped
+            # the rendezvous on its own would leave its peers hanging in it.
+            if not _on_all_ranks(tp_group.cpu_group, has_multicast):
                 logger.warning(
                     "multimem all-gather disabled (CUDA multicast not supported "
-                    "on this device)"
+                    "on every rank)"
                 )
                 return None
             state = create_state(
