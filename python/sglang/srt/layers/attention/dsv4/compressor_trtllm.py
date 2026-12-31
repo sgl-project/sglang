@@ -76,10 +76,13 @@ def forward_compress_uniform_fp8(
         -1, compress_ratio, 2 * head_dim * coff
     )
 
+    ape_view = compressor.ape.view(-1, head_dim)
+    if ape_view.dtype != kv_score_input.dtype:
+        ape_view = ape_view.to(dtype=kv_score_input.dtype)
     kv_compressed = compress_forward(
         kv_score_buffer=kv_score_buffer,
         kv_score_input=kv_score_input,
-        ape=compressor.ape.view(-1, head_dim),
+        ape=ape_view,
         plan=plan,
         compress_ratio=compress_ratio,
         head_dim=head_dim,

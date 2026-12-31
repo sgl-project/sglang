@@ -254,7 +254,7 @@ register_op(
 register_op(
     "attention.dsv4_compress_forward_bf16in",
     KernelBackend.JIT,
-    spec.HIP_ONLY,
+    spec.CUDA_OR_HIP,
     target="sglang.kernels.ops.attention.dsv4.compress:compress_forward_bf16in",
 )
 # Gluon kernel for decode rows over an FP8 KV cache (gate: srt qwen_sparse_attn_backend).

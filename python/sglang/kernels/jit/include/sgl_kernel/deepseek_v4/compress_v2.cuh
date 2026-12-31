@@ -78,6 +78,7 @@ inline auto verify_plan_d(tvm::ffi::TensorView t, SymbolicSize& N, SymbolicDevic
   TensorMatcher({N, sizeof(DecodePlan)})  //
       .with_dtype<uint8_t>()
       .with_device(device)
+      .ensure_alignment(alignof(DecodePlan))
       .verify(t);
   return static_cast<const DecodePlan*>(t.data_ptr());
 }
@@ -86,6 +87,7 @@ inline auto verify_plan_c(tvm::ffi::TensorView t, SymbolicSize& N, SymbolicDevic
   TensorMatcher({N, sizeof(CompressPlan)})  //
       .with_dtype<uint8_t>()
       .with_device(device)
+      .ensure_alignment(alignof(CompressPlan))
       .verify(t);
   return static_cast<const CompressPlan*>(t.data_ptr());
 }
@@ -94,6 +96,7 @@ inline auto verify_plan_w(tvm::ffi::TensorView t, SymbolicSize& N, SymbolicDevic
   TensorMatcher({N, sizeof(WritePlan)})  //
       .with_dtype<uint8_t>()
       .with_device(device)
+      .ensure_alignment(alignof(WritePlan))
       .verify(t);
   return static_cast<const WritePlan*>(t.data_ptr());
 }

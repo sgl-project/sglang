@@ -6,22 +6,18 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, Optional, Union, cast
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.layers.attention.dsa.utils import (
-    INDEXER_K_CACHE_PRESHUFFLE_TILE,
-    aiter_can_use_preshuffle_paged_mqa,
-)
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_xpu
 
 from .kv_layout import KVLayout
 from .utils import make_name
 
-_is_xpu = is_xpu()
+_is_xpu = hasattr(torch, "xpu") and torch.xpu.is_available()
 if _is_xpu:
     from sgl_kernel import compress_norm_rope_store as compress_norm_rope_store_xpu
     from sgl_kernel import (
@@ -52,13 +48,14 @@ def _jit_compress_norm_rope_module(
     bf16_store: bool,
     layout: KVLayout,
     fp8_2buff: bool = False,
+    preshuffle_tile: int = 0,
 ) -> Module:
     args = make_cpp_args(
         dtype,
         head_dim,
         rope_dim,
         page_size,
-        INDEXER_K_CACHE_PRESHUFFLE_TILE if aiter_can_use_preshuffle_paged_mqa() else 0,
+        preshuffle_tile,
         bf16_store,
         layout.cpp_name,
         is_arch_support_pdl(),
@@ -78,9 +75,9 @@ def _jit_compress_norm_rope_module(
             ("forward_fp8_2buff", f"FusedNormRopeKernel<{args}>::forward_fp8_2buff")
         )
     return load_jit(
-        make_name(f"fused_norm_rope_v2"),
+        make_name("fused_norm_rope_v2"),
         *args,
-        cuda_files=[f"deepseek_v4/fused_norm_rope_v2.cuh"],
+        cuda_files=["deepseek_v4/fused_norm_rope_v2.cuh"],
         cuda_wrappers=cuda_wrappers,
     )
 
@@ -113,6 +110,7 @@ def _jit_compress_module(
 def _jit_compress_bf16in_module(
     head_dim: int, dtype_out: torch.dtype, ratio: Literal[4, 128]
 ) -> Module:
+    assert dtype_out in (torch.float32, torch.bfloat16)
     # fp32 state buffer, bf16 kv_score input, fp32 ape (see c{4,128}_v2_bf16in.cuh)
     args = make_cpp_args(
         head_dim, torch.float32, torch.bfloat16, dtype_out, is_arch_support_pdl()
@@ -138,7 +136,7 @@ def _jit_compress_128_online_module(
     args = make_cpp_args(head_dim, dtype_buffer, is_arch_support_pdl())
     kernel_class = f"FlashCompress128OnlineKernel<{args}>"
     return load_jit(
-        make_name(f"compress_128_online_v2"),
+        make_name("compress_128_online_v2"),
         *args,
         cuda_files=["deepseek_v4/c128_online_v2.cuh"],
         cuda_wrappers=[
@@ -154,8 +152,8 @@ def _jit_compress_128_online_module(
 @cache_once
 def _jit_compress_plan_module() -> Module:
     return load_jit(
-        make_name(f"compress_plan"),
-        cuda_files=[f"deepseek_v4/c_plan.cuh"],
+        make_name("compress_plan"),
+        cuda_files=["deepseek_v4/c_plan.cuh"],
         cuda_wrappers=[
             ("plan_prefill", "plan_compress_prefill"),
             ("plan_decode", "plan_compress_decode"),
@@ -252,14 +250,14 @@ class CompressorDecodePlan(NamedTuple):
             req_to_token,
             full_to_state,
             seq_lens,
-            int(compress_ratio),
-            int(swa_page_size),
-            int(ring_size),
+            compress_ratio,
+            swa_page_size,
+            ring_size,
         )
         assert not (_is_xpu and use_req_ring), (
             "use_req_ring is not supported by the XPU compress plan builder"
         )
-        plan_d = fn(*args) if _is_xpu else fn(*args, bool(use_req_ring))
+        plan_d = fn(*args) if _is_xpu else fn(*args, use_req_ring)
         return CompressorDecodePlan(compress_ratio, torch.from_dlpack(plan_d))
 
     @staticmethod
@@ -317,25 +315,25 @@ class CompressorPrefillPlan(NamedTuple):
         use_req_ring: bool = False,
     ) -> CompressorPrefillPlan:
         is_gpu_input = seq_lens.device.type in ["cuda", "xpu"]
-        pin_buffer = torch.empty(
-            0 if is_gpu_input else num_q_tokens * _PREFILL_PLAN_BYTES,
-            dtype=torch.uint8,
-            pin_memory=not is_gpu_input,
-        )
         # DP-safe empty-batch guard: a TBO ubatch (or tail batch) can have 0
         # query tokens (num_q_tokens==0) on THIS rank while other DP ranks are
         # non-empty. The global TBO decision must stay uniform across ranks, so
         # return an empty plan here (downstream compressor then processes 0
         # tokens = no-op) instead of skipping TBO per-rank. Avoids the
-        # c_plan.cuh RuntimeCheck(batch_size <= num_q_tokens) failure at B>=1.
-        if int(num_q_tokens) == 0 and is_hip():
+        # c_plan.cuh batch_size <= num_q_tokens failure at B>=1.
+        if int(num_q_tokens) == 0 and current_arch().hip is not None:
             _dev = req_to_token.device
             return CompressorPrefillPlan(
                 compress_ratio,
                 torch.empty((0, 16), dtype=torch.uint8, device=_dev),
                 torch.empty((0, 8), dtype=torch.uint8, device=_dev),
-                pin_buffer,
+                torch.empty(0, dtype=torch.uint8),
             )
+        pin_buffer = torch.empty(
+            0 if is_gpu_input else num_q_tokens * _PREFILL_PLAN_BYTES,
+            dtype=torch.uint8,
+            pin_memory=not is_gpu_input,
+        )
         if _is_xpu:
             fn = plan_compress_prefill
         else:
@@ -349,18 +347,18 @@ class CompressorPrefillPlan(NamedTuple):
             seq_lens,
             extend_lens,
             pin_buffer,
-            int(num_q_tokens),
-            int(compress_ratio),
-            int(swa_page_size),
-            int(ring_size),
+            num_q_tokens,
+            compress_ratio,
+            swa_page_size,
+            ring_size,
         )
         assert not (_is_xpu and use_req_ring), (
             "use_req_ring is not supported by the XPU compress plan builder"
         )
         plan_c, plan_w = (
-            fn(*args, bool(use_cuda_graph))
+            fn(*args, use_cuda_graph)
             if _is_xpu
-            else fn(*args, bool(use_req_ring), bool(use_cuda_graph))
+            else fn(*args, use_req_ring, use_cuda_graph)
         )
         _retain_pin_buffer(pin_buffer, req_pool_indices.device)
         return CompressorPrefillPlan(
@@ -449,11 +447,6 @@ def compress_forward(
     else:
         fn = module.decode if plan.is_decode else module.prefill
 
-    # C4/C128 kernels use the same InputFloat type for APE and kv_score_input.
-    # Keep the model parameter in FP32 but convert it to the kernel input dtype
-    # at the fused-kernel boundary.
-    if ape.dtype != kv_score_input.dtype:
-        ape = ape.to(dtype=kv_score_input.dtype)
     fn(kv_score_buffer, kv_score_input, out, ape, *plan[1:3])
     return out
 
@@ -476,12 +469,9 @@ def compress_forward_bf16in(
     the dtype the fp32-input call returns.
     """
     assert plan.compress_ratio == compress_ratio
-    assert kv_score_input.dtype == torch.bfloat16
-    assert kv_score_buffer.dtype == torch.float32 and ape.dtype == torch.float32
     if out is None:
         num_q_tokens = plan[1].shape[0]  # NOTE: decode = bs, prefill = dynamic
         out = kv_score_input.new_empty((num_q_tokens, head_dim), dtype=torch.float32)
-    assert out.dtype in (torch.float32, torch.bfloat16)
     module = _jit_compress_bf16in_module(head_dim, out.dtype, compress_ratio)
     fn = module.decode if plan.is_decode else module.prefill
     fn(kv_score_buffer, kv_score_input, out, ape, *plan[1:3])
@@ -507,20 +497,22 @@ def compress_norm_rope_store(
     layout: Union[KVLayout, str] = KVLayout.V4,
     fp8_2buff: bool = False,
     kvcache_rope: Optional[torch.Tensor] = None,
+    preshuffle_tile: int = 0,
 ) -> None:
     layout = KVLayout.parse(layout)
+    hip = current_arch().hip
     if layout is not KVLayout.V4:
         assert kv.shape[-1] == 512 and not use_fp4 and not bf16_store, (
             "the V4.1 layouts are paged FlashMLA main-KV caches"
         )
         assert not _is_xpu, "the V4.1 KV layouts are not supported on XPU"
-        assert not is_hip() or is_gfx95_supported(), (
+        assert hip is None or "gfx95" in hip.gcn_arch, (
             "V4.1 KV stores on HIP require gfx950"
         )
     if use_fp4:
         assert kv.shape[-1] == 128
         assert not bf16_store, "the FP4 and BF16 index-K rows are separate layouts"
-    if is_hip() and use_fp4:
+    if hip is not None and use_fp4:
         from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
             aiter_k_indexer_fp4_cache_write,
         )
@@ -570,6 +562,7 @@ def compress_norm_rope_store(
             bf16_store,
             layout,
             fp8_2buff,
+            preshuffle_tile,
         )
         if use_fp4:
             fn, extra = module.forward_fp4, ()
@@ -577,8 +570,6 @@ def compress_norm_rope_store(
             fn, extra = module.forward_fp8_2buff, (kvcache_rope,)
         else:
             fn, extra = module.forward, ()
-        if norm_weight.dtype != kv.dtype:
-            norm_weight = norm_weight.to(dtype=kv.dtype)
         fn(
             kv,
             plan[1],

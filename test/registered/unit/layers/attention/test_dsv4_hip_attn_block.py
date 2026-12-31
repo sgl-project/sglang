@@ -334,7 +334,7 @@ class TestCompressorBf16KvScore(_Gfx950):
                 kv_score_input=torch.zeros(3, 1024, dtype=kv_dtype),
                 ape=torch.zeros(128, 512),
                 head_dim=512,
-                norm=SimpleNamespace(weight=None, variance_epsilon=1e-6),
+                norm=SimpleNamespace(weight=torch.zeros(512), variance_epsilon=1e-6),
                 freqs_cis_cache=None,
                 kv_cache=None,
                 is_indexer=False,

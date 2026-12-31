@@ -14,6 +14,10 @@ from sglang.kernels.ops.attention.dsv4 import (
 from sglang.kernels.ops.attention.dsv4.compress import compress_forward_bf16in
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.utils import (
+    INDEXER_K_CACHE_PRESHUFFLE_TILE,
+    aiter_can_use_preshuffle_paged_mqa,
+)
 from sglang.srt.layers.attention.dsv4.hip_attn_block import keeps_bf16_kv_score
 
 if TYPE_CHECKING:
@@ -134,10 +138,13 @@ class CompressorBackendMixin:
                 out=compress_out,
             )
         else:
+            ape_view = ape.view(-1, head_dim)
+            if ape_view.dtype != kv_score_input.dtype:
+                ape_view = ape_view.to(dtype=kv_score_input.dtype)
             kv_compressed = compress_forward(
                 kv_score_buffer=kv_score_buffer,
                 kv_score_input=kv_score_input,
-                ape=ape.view(-1, head_dim),
+                ape=ape_view,
                 plan=plan,
                 compress_ratio=compress_ratio,
                 head_dim=head_dim,
@@ -150,6 +157,16 @@ class CompressorBackendMixin:
         norm_weight = norm.weight
         if _is_hip and use_fp4_indexer:
             norm_weight = getattr(norm, "fp4_weight_bf16", norm_weight)
+        elif norm_weight.dtype != kv_compressed.dtype:
+            norm_weight = norm_weight.to(dtype=kv_compressed.dtype)
+
+        preshuffle_tile = (
+            INDEXER_K_CACHE_PRESHUFFLE_TILE
+            if is_indexer
+            and not use_fp4_indexer
+            and aiter_can_use_preshuffle_paged_mqa()
+            else 0
+        )
 
         # Step 2: norm + rope + store
         compress_norm_rope_store(
@@ -175,6 +192,7 @@ class CompressorBackendMixin:
             ),
             fp8_2buff=fp8_2buff,
             kvcache_rope=kv_cache_rope,
+            preshuffle_tile=preshuffle_tile,
         )
 
     def forward_unified(

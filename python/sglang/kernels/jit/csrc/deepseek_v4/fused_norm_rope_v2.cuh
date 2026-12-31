@@ -1,3 +1,5 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -611,6 +613,20 @@ struct FusedNormRopeKernel {
   /// TODO: Let's fix the config for now.
   static_assert(kRopeDim == 64 && (kHeadDim == 128 || kHeadDim == 512));
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
+  static_assert(
+      !kIsIndexer || kPreshuffleSize == 0 ||
+          (kPreshuffleSize > 0 && kPageSize % kPreshuffleSize == 0 && kHeadDim % kPreshuffleSize == 0 &&
+           kPreshuffleSize % 4 == 0),
+      "kPreshuffleSize must divide kPageSize and kHeadDim and be a multiple of 4");
+  static constexpr int64_t kVecSize = kIsIndexer ? 4 : 2;
+  static constexpr int64_t kInputAlign = alignof(device::AlignedVector<DType, kVecSize>);
+  static constexpr int64_t kFreqsAlign = alignof(device::AlignedVector<float, kVecSize>);
+  static constexpr int64_t kCacheAlign = kIsIndexer                                             ? alignof(float)
+                                         : (kBf16Store || kLayout == deepseek_v4::KVLayout::V4) ? alignof(bf16x2_t)
+                                         : (deepseek_v4::kv_encoding(kLayout) == deepseek_v4::KVLayout::V41 ||
+                                            kLayout == deepseek_v4::KVLayout::UNIFORM_FP8)
+                                             ? alignof(fp8x2_e4m3_t)
+                                             : 1;
 
   template <ForwardMode kMode>
   static constexpr auto select_kernel() {
@@ -646,10 +662,25 @@ struct FusedNormRopeKernel {
       host::SymbolicSize& N,
       host::SymbolicDevice& device_) {
     using namespace host;
-    TensorMatcher({N, kHeadDim}).with_dtype<DType>().with_device(device_).verify(input);
-    TensorMatcher({kHeadDim}).with_dtype<DType>().with_device(device_).verify(weight);
-    TensorMatcher({-1, kRopeDim}).with_dtype<float>().with_device(device_).verify(freqs_cis);
-    TensorMatcher({-1}).with_dtype<int64_t>().with_device(device_).verify(out_loc);
+    TensorMatcher({N, kHeadDim})  // input
+        .with_dtype<DType>()
+        .with_device(device_)
+        .ensure_alignment(kInputAlign)
+        .verify(input);
+    TensorMatcher({kHeadDim})  // weight
+        .with_dtype<DType>()
+        .with_device(device_)
+        .ensure_alignment(kInputAlign)
+        .verify(weight);
+    TensorMatcher({-1, kRopeDim})  // freqs_cis
+        .with_dtype<float>()
+        .with_device(device_)
+        .ensure_alignment(kFreqsAlign)
+        .verify(freqs_cis);
+    TensorMatcher({-1})  // out_loc
+        .with_dtype<int64_t>()
+        .with_device(device_)
+        .verify(out_loc);
   }
 
   // Careful with the extend bound: that arm addresses out_loc by the plan's ragged_id,
@@ -668,11 +699,11 @@ struct FusedNormRopeKernel {
     switch (mode) {
       case CompressExtend:
         compress::verify_plan_c(plan, N, device_);
-        RuntimeCheck(out_loc.size(0) >= N.unwrap());
+        CHECK_HOST(out_loc.size(0) >= N.unwrap()) << out_loc.size(0) << ' ' << N.unwrap();
         break;
       case CompressDecode:
         compress::verify_plan_d(plan, N, device_);
-        RuntimeCheck(out_loc.size(0) == N.unwrap());
+        CHECK_HOST(out_loc.size(0) == N.unwrap()) << out_loc.size(0) << ' ' << N.unwrap();
         break;
     }
   }
@@ -686,7 +717,7 @@ struct FusedNormRopeKernel {
       const tvm::ffi::TensorView out_loc,
       const tvm::ffi::TensorView kvcache,
       const bool is_decode,
-      const uint32_t compress_ratio) {
+      const int32_t compress_ratio) {
     using namespace host;
     using enum ForwardMode;
 
@@ -697,15 +728,19 @@ struct FusedNormRopeKernel {
     device_.set_options<kDLGPU>();
 
     verify_operands(input, weight, freqs_cis, out_loc, N, device_);
-    TensorMatcher({-1, -1})  // cache
-        .with_strides({kPageBytes, 1})
+    TensorMatcher({-1, kPageBytes})  // cache
         .with_dtype<uint8_t>()
         .with_device(device_)
+        .ensure_alignment(kCacheAlign)
         .verify(kvcache);
     verify_plan_for_mode(mode, plan, out_loc, N, device_);
+    CHECK_HOST(compress_ratio > 0) << compress_ratio;
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
+    CHECK_HOST(freqs_cis.size(0) > 0);
+    CHECK_HOST(kvcache.size(0) > 0);
+
     const auto params = FusedNormRopeStoreParams{
         .input = input.data_ptr(),
         .handle = plan.data_ptr(),
@@ -714,7 +749,7 @@ struct FusedNormRopeKernel {
         .out_loc = static_cast<const int64_t*>(out_loc.data_ptr()),
         .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
         .eps = eps,
-        .compress_ratio = compress_ratio,
+        .compress_ratio = static_cast<uint32_t>(compress_ratio),
         .num_tokens = num_tokens,
     };
     // Indexer packs `kNumWarps` tokens per block (warp-major); FlashMLA uses
@@ -738,7 +773,7 @@ struct FusedNormRopeKernel {
       const tvm::ffi::TensorView kvcache,
       const tvm::ffi::TensorView kvcache_rope,
       const bool is_decode,
-      const uint32_t compress_ratio) {
+      const int32_t compress_ratio) {
     using namespace host;
     using enum ForwardMode;
 
@@ -752,19 +787,28 @@ struct FusedNormRopeKernel {
     device_.set_options<kDLGPU>();
 
     verify_operands(input, weight, freqs_cis, out_loc, N, device_);
-    TensorMatcher({-1, -1}).with_strides({kFp8PageBytes, 1}).with_dtype<uint8_t>().with_device(device_).verify(kvcache);
-    TensorMatcher({-1, kRopeRowBytes})
-        .with_strides({kRopeRowBytes, 1})
+    TensorMatcher({-1, kFp8PageBytes})  // cache
         .with_dtype<uint8_t>()
         .with_device(device_)
+        .ensure_alignment(alignof(fp8x2_e4m3_t))
+        .verify(kvcache);
+    TensorMatcher({-1, kRopeRowBytes})  // rope cache
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(alignof(bf16x2_t))
         .verify(kvcache_rope);
     // one row index addresses both pools, so a short rope pool would let the rope
     // warp write past its end
-    RuntimeCheck(kvcache_rope.size(0) == kvcache.size(0) * static_cast<int64_t>(kPageSize));
+    CHECK_HOST(kvcache_rope.size(0) == kvcache.size(0) * static_cast<int64_t>(kPageSize))
+        << kvcache_rope.size(0) << ' ' << kvcache.size(0);
     verify_plan_for_mode(mode, plan, out_loc, N, device_);
+    CHECK_HOST(compress_ratio > 0) << compress_ratio;
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
+    CHECK_HOST(freqs_cis.size(0) > 0);
+    CHECK_HOST(kvcache.size(0) > 0);
+
     const auto params = FusedNormRopeStoreParams{
         .input = input.data_ptr(),
         .handle = plan.data_ptr(),
@@ -774,7 +818,7 @@ struct FusedNormRopeKernel {
         .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
         .kvcache_rope = static_cast<uint8_t*>(kvcache_rope.data_ptr()),
         .eps = eps,
-        .compress_ratio = compress_ratio,
+        .compress_ratio = static_cast<uint32_t>(compress_ratio),
         .num_tokens = num_tokens,
     };
     const auto device = device_.unwrap();
@@ -792,7 +836,7 @@ struct FusedNormRopeKernel {
       const tvm::ffi::TensorView out_loc,
       const tvm::ffi::TensorView kvcache,
       const bool is_decode,
-      const uint32_t compress_ratio) {
+      const int32_t compress_ratio) {
     using namespace host;
     using enum ForwardMode;
 
@@ -804,25 +848,20 @@ struct FusedNormRopeKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, kHeadDim}).with_dtype<DType>().with_device(device_).verify(input);
-    TensorMatcher({kHeadDim}).with_dtype<DType>().with_device(device_).verify(weight);
-    TensorMatcher({-1, kRopeDim}).with_dtype<float>().with_device(device_).verify(freqs_cis);
-    TensorMatcher({-1}).with_dtype<int64_t>().with_device(device_).verify(out_loc);
-    TensorMatcher({-1, -1}).with_strides({kFp4PageBytes, 1}).with_dtype<uint8_t>().with_device(device_).verify(kvcache);
-
-    switch (mode) {
-      case CompressExtend:
-        compress::verify_plan_c(plan, N, device_);
-        RuntimeCheck(out_loc.size(0) >= N.unwrap());
-        break;
-      case CompressDecode:
-        compress::verify_plan_d(plan, N, device_);
-        RuntimeCheck(out_loc.size(0) == N.unwrap());
-        break;
-    }
+    verify_operands(input, weight, freqs_cis, out_loc, N, device_);
+    TensorMatcher({-1, kFp4PageBytes})  // cache
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(alignof(uint16_t))
+        .verify(kvcache);
+    verify_plan_for_mode(mode, plan, out_loc, N, device_);
+    CHECK_HOST(compress_ratio > 0) << compress_ratio;
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
+    CHECK_HOST(freqs_cis.size(0) > 0);
+    CHECK_HOST(kvcache.size(0) > 0);
+
     const auto params = FusedNormRopeStoreParams{
         .input = input.data_ptr(),
         .handle = plan.data_ptr(),
@@ -831,7 +870,7 @@ struct FusedNormRopeKernel {
         .out_loc = static_cast<const int64_t*>(out_loc.data_ptr()),
         .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
         .eps = eps,
-        .compress_ratio = compress_ratio,
+        .compress_ratio = static_cast<uint32_t>(compress_ratio),
         .num_tokens = num_tokens,
     };
     const uint32_t num_blocks = div_ceil(num_tokens, kNumWarps);
