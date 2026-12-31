@@ -30,6 +30,13 @@ def handle_hicache(server_args: Any):
         parse_linker_load_options,
     )
 
+    if cfg.hicache_mamba_size is not None:
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+        from sglang.srt.configs.hybrid_arch import uses_ssm_state
+
+        if not uses_ssm_state(model_config_of(server_args)):
+            raise ValueError("--hicache-mamba-size requires a model with Mamba state.")
+
     config = cfg.unified_cache_external_linker_config
     _, _, _, backend_config = parse_linker_load_options(config)
     if cfg.unified_cache_external_linker_backend == "dynamic" and (
@@ -134,6 +141,20 @@ def handle_hicache(server_args: Any):
     resolve_storage_layout_compatibility(server_args)
     resolve_unified_memory_layout_io(server_args)
     if (
+        cfg.hicache_io_backend == "direct_kernel"
+        and cfg.hicache_mem_layout != "page_first_direct"
+    ):
+        forced_by = (
+            " (forced by --disaggregation-decode-host-receive-threshold < 1)"
+            if cfg.disaggregation_decode_host_receive_threshold < 1
+            else ""
+        )
+        raise ValueError(
+            "--hicache-io-backend direct_kernel requires the page_first_direct "
+            f"host layout, got --hicache-mem-layout {cfg.hicache_mem_layout}"
+            + forced_by
+        )
+    if (
         cfg.disaggregation_decode_host_receive_threshold < 1
         and cfg.hicache_mem_layout != "layer_first"
     ):
@@ -165,6 +186,17 @@ def handle_hicache_ratio_default(server_args: Any):
     """
     resolve_hicache_host_memory_mode(server_args)
     cfg = resolving_view(server_args)
+    if cfg.hicache_mamba_size is not None:
+        if cfg.hicache_mamba_size <= 0:
+            raise ValueError("--hicache-mamba-size must be positive.")
+        if not cfg.enable_hierarchical_cache:
+            raise ValueError(
+                "--hicache-mamba-size requires --enable-hierarchical-cache."
+            )
+        if cfg.enable_unified_memory:
+            raise ValueError(
+                "--hicache-mamba-size is incompatible with --enable-unified-memory."
+            )
     fraction = cfg.hicache_host_memory_fraction
     if fraction is not None and not 0 < fraction <= 1:
         raise ValueError("--hicache-host-memory-fraction must be in (0, 1].")
@@ -407,14 +439,18 @@ def resolve_layout_io_compatibility(server_args: Any):
             "Kernel io backend does not support page first direct layout, switching to direct io backend"
         )
 
-    if cfg.hicache_mem_layout == "page_first" and cfg.hicache_io_backend == "direct":
+    if cfg.hicache_mem_layout == "page_first" and cfg.hicache_io_backend in (
+        "direct",
+        "direct_kernel",
+    ):
         declare_resolution(
             server_args,
             "_resolve_layout_io_compatibility",
             hicache_mem_layout="page_first_direct",
         )
         logger.warning(
-            "Page first layout is not supported with direct IO backend, switching to page first direct layout"
+            f"Page first layout is not supported with {cfg.hicache_io_backend} IO backend, "
+            "switching to page first direct layout"
         )
 
 
@@ -430,7 +466,7 @@ def resolve_storage_layout_compatibility(server_args: Any):
     ):
         return
 
-    if cfg.hicache_io_backend == "direct":
+    if cfg.hicache_io_backend in ("direct", "direct_kernel"):
         new_layout = "page_first_direct"
     elif cfg.hicache_io_backend == "kernel":
         new_layout = "page_first"
@@ -455,6 +491,7 @@ def resolve_unified_memory_layout_io(server_args: Any):
     cfg = resolving_view(server_args)
     if not cfg.enable_unified_memory or cfg.hicache_mem_layout != "page_first_direct":
         return
+    configured_io_backend = cfg.hicache_io_backend
     declare_resolution(
         server_args,
         "_resolve_unified_memory_layout_io",
@@ -462,9 +499,9 @@ def resolve_unified_memory_layout_io(server_args: Any):
         hicache_io_backend="kernel",
     )
     logger.warning(
-        "--enable-unified-memory: the direct io backend cannot copy the unified "
-        "pool's strided KV rows, switching to the page_first layout with the "
-        "kernel io backend"
+        f"--enable-unified-memory: the {configured_io_backend} io backend cannot "
+        "copy the unified pool's strided KV rows, switching to the page_first "
+        "layout with the kernel io backend"
     )
 
 
