@@ -1063,9 +1063,7 @@ def _run_gluon_sparse_mla_prefill(
     )
 
     try:
-        return gluon_prefill(
-            q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
-        )
+        return gluon_prefill(q_nope, q_rope, kv, indices, sm_scale, return_lse, variant)
     except GluonPrefillBuildError as e:
         _GLUON_PREFILL_BUILD_ERRORS[variant] = str(e)
         # a default-on kernel that turns itself off is worth more than a log line

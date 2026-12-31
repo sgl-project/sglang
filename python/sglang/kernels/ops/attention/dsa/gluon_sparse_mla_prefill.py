@@ -294,7 +294,8 @@ def _sparse_mla_prefill_kernel(
 
     gl.amd.cdna4.async_copy.wait_group(0)
     # A -1 slot reads a key this row selected rather than some unrelated KV row: P = 0
-    # does not hide a NaN there. Masking the gathers instead costs 25% at 8192 rows.
+    # does not hide a NaN there. Masking the gathers instead costs 25% at 8192 rows; the
+    # search over the row, already in LDS, does not show in the kernel time.
     fill = gl.maximum(gl.max(ids_flat.load(IDX_CP), 0), 0)
     for s in gl.static_range(STAGES - 1):
         _gather(
@@ -458,14 +459,13 @@ def gluon_prefill_layouts() -> dict:
 def supports_gluon_sparse_mla_prefill(
     q_nope: torch.Tensor, q_rope: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor
 ) -> bool:
-    """64 heads, 512 + 64 dims, an OCP fp8 KV pool of contiguous 576-byte rows and a
-    power-of-two topk of at least 1024 (the id copy fills all 256 lanes)."""
+    """An OCP fp8 KV pool of contiguous 576-byte rows and a power-of-two topk of at
+    least 1024 (the id copy fills all 256 lanes). triton_sparse_mla_fwd has already
+    checked that q is 64 heads of 512 + 64 dims, as both h64 kernels need."""
     return (
         kv.dtype in (torch.float8_e4m3fn, torch.uint8)
         and q_nope.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         and q_rope.dtype == q_nope.dtype
-        and q_nope.shape[1:] == (64, _D)
-        and q_rope.shape[1:] == (64, _DR)
         and q_nope.stride(2) == 1
         and q_rope.stride(2) == 1
         and kv.shape[-1] == _D + _DR
@@ -481,11 +481,13 @@ def gluon_sparse_mla_prefill(
     kv: torch.Tensor,
     indices: torch.Tensor,
     sm_scale: float,
-    return_lse: bool = False,
+    return_lse: bool,
+    variant: tuple[int, torch.dtype, bool],
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """q_nope [seq, 64, 512], q_rope [seq, 64, 64] (bf16 or fp8), kv [pool, 1, 576] fp8,
     indices [seq, (1,) topk] (-1 = masked). Returns [seq, 64, 512] bf16, and with
     return_lse its [seq, 64] fp32 natural-log LSE (-inf for rows with no key).
+    variant is what the JIT specializes on: (topk, q dtype, return_lse).
     Raises GluonPrefillBuildError if the kernel does not compile."""
     layouts = gluon_prefill_layouts()
     if kv.dtype == torch.uint8:
@@ -525,7 +527,6 @@ def gluon_sparse_mla_prefill(
         # iterative-ILP machine scheduling: interleaves the LDS reads into the MFMA chains
         schedule_hint="memory-bound-attention",
     )
-    variant = (topk, q_nope.dtype, return_lse)
     if variant not in _BUILT:
         # warmup compiles without launching, so nothing but a build failure lands here
         try:
