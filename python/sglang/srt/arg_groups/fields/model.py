@@ -286,7 +286,8 @@ class Model(msgspec.Struct):
                 "SM100 and newer when the checkpoint allows FP8 KV and has no "
                 "attention sinks, and to bfloat16 otherwise. Pin a dtype when "
                 "comparing precision. "
-                '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
+                '"bf16" or "bfloat16" for BF16 KV cache; needs a bfloat16 '
+                'model dtype. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
                 'by the FA4 backend. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '

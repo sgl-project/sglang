@@ -48,6 +48,7 @@ from sglang.srt.arg_groups.hisparse_hook import (
     validate_hisparse_kv_cache_dtype,
 )
 from sglang.srt.arg_groups.kv_cache_hook import (
+    handle_bf16_kv_cache_compatibility,
     handle_cache_compatibility,
     handle_kv4_compatibility,
     handle_mxfp8_kv_cache_compatibility,
@@ -2079,6 +2080,35 @@ class TestPlatformKVCacheDtypeCompatibility(CustomTestCase):
                 self._resolve(
                     out_of_tree=True, declared={_PLATFORM_KV_CACHE_DTYPE}, **overrides
                 )
+
+
+class TestBf16KVCacheDtypeCompatibility(CustomTestCase):
+    """A bf16 KV cache with a non-bfloat16 model dtype (e.g. --dtype float16) feeds
+    flashinfer a half query over a bf16 cache and decodes garbage silently."""
+
+    @staticmethod
+    def _resolve(kv_cache_dtype, model_dtype):
+        args = ServerArgs(model_path="dummy", kv_cache_dtype=kv_cache_dtype)
+        args._model_config = SimpleNamespace(dtype=model_dtype)
+        handle_bf16_kv_cache_compatibility(args)
+
+    def test_rejects_bf16_kv_cache_on_non_bfloat16_model(self):
+        for model_dtype in (torch.float16, torch.float32):
+            with (
+                self.subTest(model_dtype=model_dtype),
+                self.assertRaisesRegex(ValueError, "needs a bfloat16 model dtype"),
+            ):
+                self._resolve("bf16", model_dtype)
+
+    def test_accepts_bfloat16_model_and_non_bf16_kv_dtypes(self):
+        for kv_cache_dtype, model_dtype in (
+            ("bf16", torch.bfloat16),
+            ("bfloat16", torch.bfloat16),
+            ("auto", torch.float16),
+            ("fp8_e4m3", torch.float16),
+        ):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype, model_dtype=model_dtype):
+                self._resolve(kv_cache_dtype, model_dtype)
 
 
 class TestMxfp8KVCacheCompatibility(CustomTestCase):

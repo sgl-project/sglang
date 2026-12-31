@@ -194,6 +194,27 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
         )
 
 
+def handle_bf16_kv_cache_compatibility(server_args: Any) -> None:
+    """A bf16 KV cache needs a bfloat16 model dtype: attention reads an unquantized
+    KV cache in the compute dtype, so a half model would decode garbage silently."""
+    cfg = resolving_view(server_args)
+    if cfg.kv_cache_dtype not in ("bf16", "bfloat16"):
+        return
+
+    import torch
+
+    dtype = model_config_of(server_args).dtype
+    if dtype == torch.bfloat16:
+        return
+    raise ValueError(
+        f"--kv-cache-dtype {cfg.kv_cache_dtype} needs a bfloat16 model dtype, "
+        f"got {dtype}. Attention kernels read an unquantized KV cache in the "
+        "compute dtype, so a mismatched float cache decodes wrong values "
+        "silently. Use --kv-cache-dtype auto to follow --dtype, or serve with "
+        "--dtype bfloat16."
+    )
+
+
 def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
     """On Ascend, ``--kv-cache-dtype int8`` stores the DSA MLA KV as the packed record
     (INT8 latent | BF16 rope | per-tile scales) that arch35 stores in FP8.
