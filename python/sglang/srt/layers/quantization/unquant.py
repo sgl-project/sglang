@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import logging
+import math
 import time
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional, Sequence
@@ -930,22 +931,35 @@ def _sm120_pdl_gemv_eligible(
     *,
     rows: Optional[int] = None,
 ) -> bool:
-    if _sm120_qwen_request_rows == 0:
+    if (
+        _sm120_qwen_request_rows == 0
+        or bias is not None
+        or x.ndim < 2
+        or torch.compiler.is_compiling()
+    ):
         return False
+    n, k = weight.shape
     if rows is None:
-        rows = x.numel() // x.shape[-1]
+        rows = x.shape[0] if x.ndim == 2 else math.prod(x.shape[:-1])
     # RTX 5090: with 4096 inputs, 12 and 16 rows take 1.02-1.08x the generic path's time.
-    max_rows = (
-        _SM120_PDL_GEMV_MAX_ROWS if x.shape[-1] <= 2048 else _sm120_qwen_request_rows
-    )
+    max_rows = _SM120_PDL_GEMV_MAX_ROWS if k <= 2048 else _sm120_qwen_request_rows
     # MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
     return (
         rows <= max_rows
+        and use_sm120_pdl_gemv(rows, n, k)
         and not getattr(layer, "is_moe_router", False)
-        and not torch.compiler.is_compiling()
+        and x.is_cuda
+        and x.dtype == weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and weight.data_ptr() % 32 == 0
+        and x.data_ptr() % 32 == 0
+        and (
+            (x.stride(-1) == 1 and (rows == 1 or x.stride(0) % 16 == 0))
+            if x.ndim == 2
+            else x.is_contiguous()
+        )
         and not is_batch_invariant_mode_enabled()
         and not (x.requires_grad or weight.requires_grad)
-        and use_sm120_pdl_gemv(x, weight, bias)
     )
 
 

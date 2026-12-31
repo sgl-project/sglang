@@ -25,7 +25,7 @@ def test_pdl_gemv_parity_and_row_independence(n: int, k: int, rows: int):
     gen = torch.Generator(device="cuda").manual_seed(n + k + rows)
     x = torch.randn((rows, k), dtype=torch.bfloat16, device="cuda", generator=gen)
     w = torch.randn((n, k), dtype=torch.bfloat16, device="cuda", generator=gen) / k**0.5
-    assert use_sm120_pdl_gemv(x, w)
+    assert use_sm120_pdl_gemv(rows, n, k)
 
     out = sm120_pdl_gemv(x, w)
     ref = (x.float() @ w.float().T).to(torch.bfloat16)
@@ -39,15 +39,9 @@ def test_pdl_gemv_parity_and_row_independence(n: int, k: int, rows: int):
 
 @torch.inference_mode()
 def test_pdl_gemv_rejects_unsupported_operands():
-    x = torch.randn((4, 2048), dtype=torch.bfloat16, device="cuda")
-    w = torch.randn((2048, 2048), dtype=torch.bfloat16, device="cuda")
-    assert not use_sm120_pdl_gemv(
-        torch.randn((17, 2048), dtype=torch.bfloat16, device="cuda"), w
-    )
-    assert not use_sm120_pdl_gemv(
-        x, w, bias=torch.zeros(2048, dtype=torch.bfloat16, device="cuda")
-    )
-    assert not use_sm120_pdl_gemv(x[:, :1536].contiguous(), w[:, :1536].contiguous())
+    assert not use_sm120_pdl_gemv(17, 2048, 2048)
+    assert not use_sm120_pdl_gemv(4, 0, 2048)
+    assert not use_sm120_pdl_gemv(4, 2048, 1536)
 
 
 @pytest.mark.parametrize("rows", [1, 8, 16])
@@ -71,10 +65,10 @@ def test_dispatch_is_qwen_and_not_router(monkeypatch):
     router = torch.nn.Module()
     router.is_moe_router = True
 
-    def eligible(rows, k=2048, layer=None):
+    def eligible(rows, k=2048, layer=None, bias=None):
         x = torch.randn((rows, k), dtype=torch.bfloat16, device="cuda")
         w = torch.randn((2048, k), dtype=torch.bfloat16, device="cuda")
-        return unquant._sm120_pdl_gemv_eligible(x, w, layer=layer)
+        return unquant._sm120_pdl_gemv_eligible(x, w, bias=bias, layer=layer)
 
     # NEXTN with 4 draft tokens: four requests verify 16 rows.
     monkeypatch.setattr(unquant, "_sm120_qwen_request_rows", 4)
@@ -83,6 +77,7 @@ def test_dispatch_is_qwen_and_not_router(monkeypatch):
     # Inputs wider than 2048 stop at one request's rows.
     assert eligible(4, k=4096) and not eligible(8, k=4096)
     assert not eligible(4, layer=router) and not eligible(16, layer=router)
+    assert not eligible(4, bias=torch.zeros(2048, dtype=torch.bfloat16, device="cuda"))
     with set_batch_invariant_mode(True):
         assert not eligible(4)
 

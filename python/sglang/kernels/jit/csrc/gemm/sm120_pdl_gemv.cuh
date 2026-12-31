@@ -221,82 +221,66 @@ inline void launch(Operands const& o) {
 }
 
 template <int KS, int KC, int NB>
-inline void launch_early(Operands const& o, bool pdl, bool half_early) {
+inline void launch_pdl(Operands const& o, bool pdl) {
   if (pdl) {
-    if (half_early) {
-      launch<KS, KC, NB, KC / 2, true>(o);
-    } else {
-      launch<KS, KC, NB, KC, true>(o);
-    }
+    launch<KS, KC, NB, KC, true>(o);
   } else {
     launch<KS, KC, NB, KC, false>(o);
   }
 }
 
 template <int KS, int KC>
-inline void launch_nb(Operands const& o, bool pdl, bool half_early) {
+inline void launch_nb(Operands const& o, bool pdl) {
   if (o.rows <= 8) {
-    launch_early<KS, KC, 1>(o, pdl, half_early);
+    launch_pdl<KS, KC, 1>(o, pdl);
   } else {
-    launch_early<KS, KC, 2>(o, pdl, half_early);
+    launch_pdl<KS, KC, 2>(o, pdl);
   }
 }
 
 }  // namespace
 
-// variant bit 0 selects fewer warps with more chunks each (8 x 4 at K = 2048, 16 x 4 at
-// K = 4096); bit 2 issues only half the chunks before the wait.
-inline void
-pdl_gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView out, int64_t pdl, int64_t variant) {
+inline void pdl_gemv(tvm::ffi::TensorView x, tvm::ffi::TensorView w, tvm::ffi::TensorView out, bool use_pdl) {
   using namespace host;
   auto M = SymbolicSize{"rows"};
   auto K = SymbolicSize{"k"};
   auto N = SymbolicSize{"n"};
-  auto SX = SymbolicSize{"x_stride"};
   auto SO = SymbolicSize{"out_stride"};
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
-  TensorMatcher({M, K}).with_strides({SX, 1}).with_dtype<bf16>().with_device(device).verify(x);
-  TensorMatcher({N, K}).with_dtype<bf16>().with_device(device).verify(w);
+  TensorMatcher({M, K}).with_strides({-1, 1}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(x);
+  TensorMatcher({N, K}).with_dtype<bf16>().with_device(device).ensure_alignment(32).verify(w);
   TensorMatcher({M, N}).with_strides({SO, 1}).with_dtype<bf16>().with_device(device).verify(out);
-  int const rows = static_cast<int>(M.unwrap());
-  int const k = static_cast<int>(K.unwrap());
-  RuntimeCheck(rows >= 1 && rows <= kMaxRows, "sm120_pdl_gemv: rows must be 1..16");
-  RuntimeCheck(SX.unwrap() % 16 == 0, "sm120_pdl_gemv: x row stride must be a multiple of 16");
-  RuntimeCheck(reinterpret_cast<uintptr_t>(x.data_ptr()) % 32 == 0, "sm120_pdl_gemv: x must be 32-byte aligned");
-  RuntimeCheck(reinterpret_cast<uintptr_t>(w.data_ptr()) % 32 == 0, "sm120_pdl_gemv: w must be 32-byte aligned");
+
+  const auto rows = M.unwrap();
+  const auto k = K.unwrap();
+  const auto n = N.unwrap();
+  const auto out_stride = SO.unwrap();
+
+  CHECK_HOST(rows >= 1 && rows <= kMaxRows) << rows;
+  CHECK_HOST(n > 0) << n;
+  CHECK_HOST(k == 512 || k == 1024 || k == 2048 || k == 4096) << k;
+  CHECK_HOST(rows <= 1 || out_stride >= n) << out_stride << ' ' << n;
+
   Operands const o{
       static_cast<bf16 const*>(x.data_ptr()),
       static_cast<bf16 const*>(w.data_ptr()),
       static_cast<bf16*>(out.data_ptr()),
-      SX.unwrap(),
-      SO.unwrap(),
-      rows,
-      static_cast<int>(N.unwrap()),
-      x.device(),
+      x.stride(0),
+      out_stride,
+      static_cast<int>(rows),
+      static_cast<int>(n),
+      device.unwrap(),
   };
-  bool const use_pdl = pdl != 0;
-  bool const alt = (variant & 1) != 0;
-  bool const half_early = (variant & 4) != 0;
   if (k == 512) {
-    launch_nb<8, 1>(o, use_pdl, half_early);
+    launch_nb<8, 1>(o, use_pdl);
   } else if (k == 1024) {
-    launch_nb<8, 2>(o, use_pdl, half_early);
+    launch_nb<8, 2>(o, use_pdl);
   } else if (k == 2048) {
     // Measured after a non-triggering producer: 16 x 2 is 1-4% faster than 8 x 4 on 256-12352 columns.
-    if (alt) {
-      launch_nb<8, 4>(o, use_pdl, half_early);
-    } else {
-      launch_nb<16, 2>(o, use_pdl, half_early);
-    }
-  } else if (k == 4096) {
-    if (alt) {
-      launch_nb<16, 4>(o, use_pdl, half_early);
-    } else {
-      launch_nb<32, 2>(o, use_pdl, half_early);
-    }
+    launch_nb<16, 2>(o, use_pdl);
   } else {
-    RuntimeCheck(false, "sm120_pdl_gemv: K must be 512, 1024, 2048 or 4096");
+    launch_nb<32, 2>(o, use_pdl);
   }
 }
 
