@@ -17,6 +17,7 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
 )
+from sglang.kernels.ops.layernorm import mhc_post_pre_norm_gfx950
 from sglang.kernels.ops.layernorm.mhc import hc_contract
 from sglang.kernels.ops.layernorm.mhc import hc_post as _hc_post_fn
 from sglang.kernels.ops.layernorm.mhc import hc_pre as _hc_pre_fn
@@ -202,10 +203,47 @@ logger = logging.getLogger(__name__)
 # must agree on it.
 _MHC_POST_MULT_VALUE = 2.0
 
-# Conservative cap, not the crossover: at GLM-5.3-Flash's hc_mult=4 and
+# Token cap of hc_ffn_post_pre, for models mhc_post_pre_norm_gfx950 does not serve.
+# Conservative, not the crossover: at GLM-5.3-Flash's hc_mult=4 and
 # hidden_size=4096 the fusion wins to 16 tokens and reaches parity at 24, with
 # 17-23 unmeasured. Past it the pre-norm GEMM drops mhc_pre's split-K kernel.
 _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
+
+
+def _mhc_one_launch_supported(config) -> bool:
+    """Whether one gfx950 launch can run each mHC boundary. TP ranks hold copies of the
+    same streams, which would drift apart on different kernels: all must have built it."""
+    return (
+        config.mhc
+        and mhc_post_pre_norm_gfx950.supported(
+            hc_mult=config.hc_mult,
+            hidden_size=config.hidden_size,
+            dtype=torch.get_default_dtype(),
+        )
+        and all(
+            get_parallel().tp_group.all_gather_object(mhc_post_pre_norm_gfx950.load())
+        )
+    )
+
+
+def _mhc_ffn_update_can_wait(config, layer_id: int) -> bool:
+    """Whether the next layer's attention read can run a layer's FFN write-back: that
+    layer is on this rank, its read is on the same rows, and it is not the first with
+    routed experts, where sgl-amd-mono takes over from the written streams."""
+    parallel = get_parallel()
+    return (
+        parallel.pp_size == 1
+        and not parallel.attn_dp_enabled
+        and parallel.attn_cp_size == 1
+        and not parallel.enable_attn_tp_input_scattered
+        and not is_moe_input_scattered_across_dp_ranks()
+        and not is_dense_ffn_fully_dp()
+        and not (
+            get_exec().kernel.enable_amd_monokernel
+            and layer_id + 1 == config.first_k_dense_replace
+        )
+    )
+
 
 # Measured at 8 and 16 KDA heads per rank: on H200 the fused decode kernel wins
 # below this many (token, head) blocks and the unfused packed chain streams the
@@ -1146,6 +1184,7 @@ class Glm5NextDecoderLayer(nn.Module):
         prefix: str = "",
         alt_stream: Optional[torch.cuda.Stream] = None,
         cp_moe_fp8_transport: bool = False,
+        mhc_one_launch: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -1253,6 +1292,10 @@ class Glm5NextDecoderLayer(nn.Module):
             )
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
+        # On gfx950 one launch runs each boundary. Elsewhere hc_ffn_post_pre saves one
+        # of the three launches in front of the FFN, for few tokens.
+        self._mhc_one_launch = mhc_one_launch
+        self._hc_attn_fn_packed = self._hc_ffn_fn_packed = None
         mhc = None
         if self.config.mhc:
             mhc = MHCState(
@@ -1261,9 +1304,19 @@ class Glm5NextDecoderLayer(nn.Module):
                 hc_ffn_pre=self.hc_ffn_pre,
                 hc_post=self.hc_post,
                 hc_ffn_post_pre=(
-                    self.hc_ffn_post_pre
+                    self._hc_ffn_post_pre_one_launch
+                    if self._mhc_one_launch
+                    else self.hc_ffn_post_pre
                     if is_cross_layer_mhc_fusion_enabled()
                     else None
+                ),
+                hc_attn_post_pre=(
+                    self._hc_attn_post_pre_one_launch if self._mhc_one_launch else None
+                ),
+                defers_ffn_update=(
+                    self._mhc_one_launch
+                    and not terminal
+                    and _mhc_ffn_update_can_wait(config, layer_id)
                 ),
                 is_last_layer=terminal,
             ).residual_ops()
@@ -1379,6 +1432,59 @@ class Glm5NextDecoderLayer(nn.Module):
             hidden_states,
             out_norm_weight,
             out_norm_eps,
+        )
+
+    def _pack_hc_fn(self) -> None:
+        """hc_attn_fn and hc_ffn_fn in the layout of the one-launch boundary, rewritten
+        in place on later weight loads, since captured graphs hold these buffers."""
+        if not self._mhc_one_launch:
+            return
+        pack = mhc_post_pre_norm_gfx950.pack_hc_fn
+        self._hc_attn_fn_packed = bind_or_assign(
+            self._hc_attn_fn_packed, pack(self.hc_attn_fn.data)
+        )
+        self._hc_ffn_fn_packed = bind_or_assign(
+            self._hc_ffn_fn_packed, pack(self.hc_ffn_fn.data)
+        )
+
+    _refresh_after_direct_weight_update = _pack_hc_fn
+
+    def _hc_post_pre_one_launch(self, hidden_states, hc_fn_packed, **operands):
+        if (
+            # None until _pack_hc_fn has run, on the host under CPU offload
+            hc_fn_packed is None
+            or hc_fn_packed.device != hidden_states.device
+            or hidden_states.shape[0] > mhc_post_pre_norm_gfx950.MAX_ROWS
+            # The kernel's summation order follows the token count, so in batch-invariant
+            # mode a token's result would follow its batch size.
+            or is_batch_invariant_mode_enabled()
+        ):
+            return None
+        boundary = mhc_post_pre_norm_gfx950.mhc_post_pre_norm(
+            hidden_states,
+            hc_fn_packed=hc_fn_packed,
+            **operands,
+            rms_eps=self.config.rms_norm_eps,
+            hc_eps=self.config.hc_eps,
+            sinkhorn_iters=self.config.hc_sinkhorn_iters,
+            post_mult_value=_MHC_POST_MULT_VALUE,
+        )
+        return *boundary, True
+
+    def _hc_attn_post_pre_one_launch(self, **operands):
+        return self._hc_post_pre_one_launch(
+            hc_fn_packed=self._hc_attn_fn_packed,
+            hc_scale=self.hc_attn_scale,
+            hc_base=self.hc_attn_base,
+            **operands,
+        )
+
+    def _hc_ffn_post_pre_one_launch(self, **operands):
+        return self._hc_post_pre_one_launch(
+            hc_fn_packed=self._hc_ffn_fn_packed,
+            hc_scale=self.hc_ffn_scale,
+            hc_base=self.hc_ffn_base,
+            **operands,
         )
 
     def hc_ffn_post_pre(
@@ -1624,6 +1730,7 @@ class Glm5NextModel(nn.Module):
         )
 
         cp_moe_fp8_transport = cp_moe_fp8_transport_supported()
+        mhc_one_launch = _mhc_one_launch_supported(config)
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Glm5NextDecoderLayer(
@@ -1633,6 +1740,7 @@ class Glm5NextModel(nn.Module):
                 prefix=prefix,
                 alt_stream=self.alt_stream,
                 cp_moe_fp8_transport=cp_moe_fp8_transport,
+                mhc_one_launch=mhc_one_launch,
             ),
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(
@@ -2688,10 +2796,21 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if self.model is None:
             return
         for layer in self.model.layers:
+            if isinstance(layer, Glm5NextDecoderLayer):
+                layer._pack_hc_fn()
             if not isinstance(layer, PPMissingLayer) and isinstance(
                 layer.self_attn, Glm5NextLinearAttention
             ):
                 layer.self_attn._prepare_fused_decode()
+
+    def precompile_kernels_after_loading(self) -> None:
+        if self.model is None:
+            return
+        # Restoring a presharded dump calls neither load_weights nor post_load_weights,
+        # which pack hc_fn on every other load.
+        for layer in self.model.layers:
+            if isinstance(layer, Glm5NextDecoderLayer):
+                layer._pack_hc_fn()
 
     def get_embed_and_head(self):
         if self.model is None or self.lm_head is None:

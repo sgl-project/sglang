@@ -331,6 +331,7 @@ class TestGlm5NextPrefetch(CustomTestCase):
                     vocab_size=128,
                     first_k_dense_replace=0,
                     n_routed_experts=8,
+                    mhc=False,
                 )
             )
 
