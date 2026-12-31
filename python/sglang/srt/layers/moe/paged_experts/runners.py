@@ -95,6 +95,9 @@ class RunnerContract:
         """Rebuild what the runner keeps per local expert outside the paged tensors, for
         ``num_slots`` slots: the layer had another K when its weights were processed."""
 
+    def prepare_store(self, layer, store) -> None:
+        """Finish any backend-specific slot layout before transfers bind to the tables."""
+
     def round_slots(self, num_slots: int, num_experts: int, minimum: int) -> int:
         """The slot count to build for ``num_slots`` of ``num_experts`` (at least
         ``minimum``): the nearest the runner serves, ``num_slots`` for one that serves any."""
@@ -262,6 +265,41 @@ class SglKernelXpuContract(RunnerContract):
     exact too. The post-load step runs K experts at a time (MXFP4 promotes the biases)."""
 
     repacks = True
+
+    def prepare_store(self, layer, store) -> None:
+        weight_dtype = layer.w13_weight.dtype
+        if weight_dtype not in (torch.float8_e4m3fn, torch.bfloat16):
+            return
+        from sgl_kernel import prepare_moe_weights
+
+        config = layer.moe_runner_config
+        prepare_moe_weights(
+            layer.w13_weight,
+            layer.w2_weight,
+            activation=config.activation,
+            gemm1_alpha=config.gemm1_alpha,
+        )
+        deinterleave = (
+            weight_dtype == torch.bfloat16
+            and config.activation == "silu"
+            and config.gemm1_alpha is not None
+        )
+        transposed_weights = [
+            name
+            for name, weight in (
+                ("w13_weight", layer.w13_weight),
+                ("w2_weight", layer.w2_weight),
+            )
+            if not weight.is_contiguous()
+        ]
+        if transposed_weights:
+            from sglang.srt.layers.moe.paged_experts.expert_cache import wait_for_writes
+
+            wait_for_writes()
+            for name in transposed_weights:
+                store.use_transposed_rows(
+                    name, deinterleave=deinterleave and name == "w13_weight"
+                )
 
     def runner_config(self, moe_runner_config, num_slots: int):
         # Combining, with the K slots as all its experts: the FP8 method calls the kernel only

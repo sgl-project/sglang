@@ -170,6 +170,8 @@ def configure_kv_cache_dtype(
             kv_cache_dtype = fp8_dtype
         else:
             kv_cache_dtype = torch.float8_e4m3fn
+    elif server_args_kv_cache_dtype == "mxfp4":
+        kv_cache_dtype = torch.uint8
     elif server_args_kv_cache_dtype == "mxfp8":
         kv_cache_dtype = torch.float8_e4m3fn
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
@@ -277,7 +279,7 @@ def resolve_indexer_quant_mode(
     """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
     NPU DSA indexer cache.
 
-    None inherits the configuration's behavior: an FP8 main KV cache keeps
+    MXFP4 main KV defaults to token-wise FP8 index keys. FP8 main KV keeps
     the default block-32 MXFP8 indexer (quant_mode 3) -- or the token-wise
     FP8 indexer (quant_mode 1) when kpool_compressed, because the
     kpool-compressed DSA indexer (pool_key_indexer) supports only the
@@ -287,17 +289,17 @@ def resolve_indexer_quant_mode(
     quantized indexer disabled (the DSA indexer then runs the legacy bf16
     lightning-indexer path).
 
-    Explicit recipes: "int8" requires a non-FP8 main KV cache (the FP8 main
-    cache already stores the indexer quantized). "fp8_e4m3" / "mxfp8" /
-    "fp4_e2m1" (quant_lightning_indexer v2) pair with the FP8 main KV cache
+    Explicit recipes: "int8" is incompatible with FP8 and MXFP4 main KV.
+    "fp8_e4m3" / "mxfp8" / "fp4_e2m1" (quant_lightning_indexer v2)
+    pair with the FP8 or MXFP4 main KV cache
     and may also be requested over a BF16 main cache, where only the indexer
     cache is quantized (arch35 only; checked at argument-resolution time).
     The MX recipes (mxfp8 / fp4_e2m1) are rejected for kpool_compressed
     models, which the kpool-compressed indexer cannot read.
     """
+    is_mxfp4_main = main_kv_cache_dtype_str == "mxfp4"
     if indexer_kv_cache_dtype is None:
-        # HiF8 stores the main latent as bytes, but KPool still uses FP8 keys.
-        if kpool_compressed and main_kv_cache_dtype_str == "hif8":
+        if is_mxfp4_main or (kpool_compressed and main_kv_cache_dtype_str == "hif8"):
             return QUANT_MODE_TOKEN_FP8
         if main_kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
             return QUANT_MODE_TOKEN_FP8 if kpool_compressed else QUANT_MODE_MXFP8
@@ -318,6 +320,8 @@ def resolve_indexer_quant_mode(
         torch.float8_e4m3fn,
         torch.float8_e4m3fnuz,
     )
+    if quant_mode == QUANT_MODE_TOKEN_INT8 and is_mxfp4_main:
+        raise ValueError("--indexer-kv-cache-dtype int8 is incompatible with MXFP4 KV")
     if quant_mode == QUANT_MODE_TOKEN_INT8 and is_fp8_main:
         raise ValueError(
             f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} requires a "

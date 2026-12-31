@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -23,7 +24,118 @@ SGL_DEVICE float div_full_f32(float a, float b) {
   return r;
 }
 
+/// \brief Exact `1.0f / __uint_as_float(exp << 23)` without a floating-point divide.
+SGL_DEVICE float inv_pow2_from_exp(uint32_t exp) {
+  if (exp == 0u || exp == 255u) return 0.0f;
+  if (exp == 254u) return __uint_as_float(0x00400000u);  // 2^-127 subnormal
+  return __uint_as_float((254u - exp) << 23);
+}
+
 }  // namespace device::mxfp8_group_quant::ptx
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+// Blackwell 256-bit persistent path: 32 B LDG.256 loads (16 bf16/fp16 or 8 fp32 per thread),
+// 16 B / 8 B coalesced fp8 stores, exact exponent reciprocal (1 div.full.f32 instead of 2),
+// and optional 32-bit packed scale stores (4 blocks per uint32).
+template <typename T, bool kUsePDL, bool kPackScale32, uint32_t kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads) mxfp8_group_quant_v32_kernel(
+    const T* __restrict__ x, fp8_e4m3_t* __restrict__ q, uint8_t* __restrict__ scale, uint64_t num_vecs) {
+  using namespace device;
+  namespace ptx = device::mxfp8_group_quant::ptx;
+
+  constexpr uint32_t kBlockElems = 32;
+  constexpr uint32_t kVecElems = 32 / sizeof(T);
+  constexpr uint32_t kThreadsPerBlock = kBlockElems / kVecElems;  // 2 (bf16/fp16) or 4 (fp32)
+  constexpr uint32_t kPackLanes = kThreadsPerBlock * 4u;          // 8 (bf16/fp16) or 16 (fp32)
+  static_assert(kVecElems % 2 == 0 && kPackLanes <= kWarpThreads);
+
+  using OutVec = AlignedVector<fp8x2_e4m3_t, kVecElems / 2>;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  const T* x_ptr = assume_global(x);
+  fp8_e4m3_t* q_ptr = assume_global(q);
+  const uint32_t base_lane = (threadIdx.x & 31u) & ~(kPackLanes - 1u);
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+  const uint64_t total_aligned = ((num_vecs + kBlockThreads - 1ull) / kBlockThreads) * kBlockThreads;
+
+  for (uint64_t vec_id = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; vec_id < total_aligned;
+       vec_id += stride) {
+    const bool valid = vec_id < num_vecs;
+    uint32_t exp = 0u;
+    if constexpr (sizeof(T) == 2) {
+      using T2 = packed_t<T>;
+      using InVec2 = AlignedVector<T2, kVecElems / 2>;  // 32 bytes (LDG.256)
+      InVec2 in;
+      if (valid) {
+        in.load(x_ptr, vec_id);
+      } else {
+        in.fill(T2{});
+      }
+      const T2 a0 = math::max(math::abs(in[0]), math::abs(in[1]));
+      const T2 a1 = math::max(math::abs(in[2]), math::abs(in[3]));
+      const T2 a2 = math::max(math::abs(in[4]), math::abs(in[5]));
+      const T2 a3 = math::max(math::abs(in[6]), math::abs(in[7]));
+      const T2 amax2 = math::max(math::max(a0, a1), math::max(a2, a3));
+      const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<kThreadsPerBlock>(amax2));
+      const float amax = fmaxf(amax2_f.x, amax2_f.y);
+      const float dequant = ptx::div_full_f32(amax, 448.0f);
+      const uint32_t scale_bits = (__float_as_uint(dequant) + 0x007FFFFFu) & 0x7F800000u;
+      exp = scale_bits >> 23;
+      const float quant_scale = ptx::inv_pow2_from_exp(exp);
+      if (valid) {
+        OutVec out;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+          const auto vf = cast<fp32x2_t>(in[j]);
+          out[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
+        }
+        out.store(q_ptr, vec_id);
+      }
+    } else {
+      using InVec2 = AlignedVector<fp32x2_t, kVecElems / 2>;  // 32 bytes (LDG.256)
+      InVec2 in;
+      float local_max = 0.0f;
+      if (valid) {
+        in.load(x_ptr, vec_id);
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+          local_max = fmaxf(local_max, fmaxf(fabsf(in[j].x), fabsf(in[j].y)));
+        }
+      }
+      const float amax = warp::reduce_max<kThreadsPerBlock>(local_max);
+      const float dequant = ptx::div_full_f32(amax, 448.0f);
+      const uint32_t scale_bits = (__float_as_uint(dequant) + 0x007FFFFFu) & 0x7F800000u;
+      exp = scale_bits >> 23;
+      const float quant_scale = ptx::inv_pow2_from_exp(exp);
+      if (valid) {
+        OutVec out;
+#pragma unroll
+        for (uint32_t j = 0; j < kVecElems / 2; ++j) {
+          out[j] = fp8x2_e4m3_t{fp32x2_t{in[j].x * quant_scale, in[j].y * quant_scale}};
+        }
+        out.store(q_ptr, vec_id);
+      }
+    }
+
+    if constexpr (kPackScale32) {
+      const uint32_t s0 = __shfl_sync(0xffffffffu, exp, base_lane);
+      const uint32_t s1 = __shfl_sync(0xffffffffu, exp, base_lane + kThreadsPerBlock);
+      const uint32_t s2 = __shfl_sync(0xffffffffu, exp, base_lane + 2u * kThreadsPerBlock);
+      const uint32_t s3 = __shfl_sync(0xffffffffu, exp, base_lane + 3u * kThreadsPerBlock);
+      if (valid && (vec_id & (kPackLanes - 1u)) == 0u) {
+        reinterpret_cast<uint32_t*>(scale)[vec_id / kPackLanes] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+      }
+    } else {
+      if (valid && (vec_id & (kThreadsPerBlock - 1u)) == 0u) {
+        scale[vec_id / kThreadsPerBlock] = static_cast<uint8_t>(exp);
+      }
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
 
 /**
  * \brief MXFP8 (OCP 1x32 block, E8M0 scale) quantization of a row-major tensor.
@@ -132,6 +244,34 @@ void mxfp8_group_quant(tvm::ffi::TensorView x, tvm::ffi::TensorView q, tvm::ffi:
 
   const uint64_t num_vecs = static_cast<uint64_t>(num_rows) * static_cast<uint64_t>(hidden) / (16 / sizeof(T));
   if (num_vecs == 0) return;
+
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  {
+    constexpr uint32_t kV32BlockSize = 256u;
+    constexpr uint32_t kV32MaxBlocks = 2368u;
+    constexpr size_t kOutAlign = (sizeof(T) == 2) ? 16u : 8u;
+    const bool aligned_v32 = ((reinterpret_cast<uintptr_t>(x.data_ptr()) & 31u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(q.data_ptr()) & (kOutAlign - 1u)) == 0u);
+    if (aligned_v32) {
+      const uint64_t num_vecs_v32 = num_vecs >> 1;
+      const uint64_t total_blocks = static_cast<uint64_t>(num_rows) * static_cast<uint64_t>(hidden / 32);
+      uint64_t grid_v32 = div_ceil(num_vecs_v32, static_cast<uint64_t>(kV32BlockSize));
+      if (grid_v32 > kV32MaxBlocks) grid_v32 = kV32MaxBlocks;
+      const bool pack_scale32 =
+          ((total_blocks & 3ull) == 0ull) && ((reinterpret_cast<uintptr_t>(scale.data_ptr()) & 3u) == 0u);
+      auto k = pack_scale32 ? mxfp8_group_quant_v32_kernel<T, kUsePDL, true, kV32BlockSize>
+                            : mxfp8_group_quant_v32_kernel<T, kUsePDL, false, kV32BlockSize>;
+      LaunchKernel(static_cast<uint32_t>(grid_v32), kV32BlockSize, device.unwrap())
+          .enable_pdl(kUsePDL)(
+              k,
+              static_cast<const T*>(x.data_ptr()),
+              static_cast<fp8_e4m3_t*>(q.data_ptr()),
+              static_cast<uint8_t*>(scale.data_ptr()),
+              num_vecs_v32);
+      return;
+    }
+  }
+#endif
 
   constexpr uint32_t kBlockSize = 256;
   const uint64_t grid = div_ceil(num_vecs, static_cast<uint64_t>(kBlockSize));
