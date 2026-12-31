@@ -174,5 +174,17 @@ def test_tiny_gemm_api(n, k):
     assert torch.equal(out, out2)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("m", [16, 64, 128])
+def test_tiny_gemm_router_up_to_128(m):
+    _skip_unsupported()
+    torch.manual_seed(123 + m)
+    n, k = 256, 6144
+    w = (torch.randn(n, k, device="cuda") / k**0.5).to(torch.bfloat16)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    out = tiny_gemm_bf16(x, w, out_dtype=torch.float32)
+    _check(out, x, w)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
