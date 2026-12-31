@@ -93,6 +93,68 @@ __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v8_kern
   PDLTriggerSecondary<kUsePDL>();
 }
 
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+// Blackwell 256-bit coalesced path: each thread loads 16 contiguous bf16 elements (32 B LDG.256)
+// and stores 16 contiguous fp8 elements (16 B STG.128), with 2 adjacent threads sharing one
+// 32-element MXFP8 group (1 warp shuffle) and 8 adjacent threads packing 4 UE8M0 scales into
+// one coalesced 32-bit store. Eliminates v32's stride-64B uncoalesced loads and idle threads
+// for medium/prefill batches (512 <= m, m * k <= 16M).
+template <bool kUsePDL, uint32_t kBlockThreads>
+__global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v16_kernel(const __grid_constant__ Params p) {
+  const uint32_t row = blockIdx.x;
+  const uint32_t v = blockIdx.y * kBlockThreads + threadIdx.x;
+  const uint32_t total_v = p.k >> 4;
+  const bool active = v < total_v;
+  PDLWaitPrimary<kUsePDL>();
+  using InVec = AlignedVector<bf16x2_t, 8>;
+  using OutVec = AlignedVector<fp8x2_e4m3_t, 8>;
+  const bf16_t* row_in = assume_global(p.input) + static_cast<uint64_t>(row) * p.k;
+  InVec x;
+  if (active) {
+    x.load(row_in, v);
+  } else {
+    x.fill(bf16x2_t{});
+  }
+  const bf16x2_t a0 = math::max(math::abs(x[0]), math::abs(x[1]));
+  const bf16x2_t a1 = math::max(math::abs(x[2]), math::abs(x[3]));
+  const bf16x2_t a2 = math::max(math::abs(x[4]), math::abs(x[5]));
+  const bf16x2_t a3 = math::max(math::abs(x[6]), math::abs(x[7]));
+  const bf16x2_t amax2 = math::max(math::max(a0, a1), math::max(a2, a3));
+  const auto amax2_f = cast<fp32x2_t>(warp::reduce_max<2>(amax2));
+  const uint32_t sf = compute_ue8m0_sf(math::max(amax2_f.x, amax2_f.y));
+  const float quant_scale = (sf == 0u || sf >= 255u) ? 0.0f : __uint_as_float((254u - sf) << 23);
+  if (active) {
+    OutVec q;
+#pragma unroll
+    for (uint32_t j = 0; j < 8; ++j) {
+      const auto vf = cast<fp32x2_t>(x[j]);
+      q[j] = fp8x2_e4m3_t{fp32x2_t{vf.x * quant_scale, vf.y * quant_scale}};
+    }
+    q.store(assume_global(p.out) + static_cast<uint64_t>(row) * p.k, v);
+  }
+  const uint32_t base_lane = (threadIdx.x & 31u) & ~7u;
+  const uint32_t sf0 = __shfl_sync(0xffffffffu, sf, base_lane);
+  const uint32_t sf1 = __shfl_sync(0xffffffffu, sf, base_lane + 2u);
+  const uint32_t sf2 = __shfl_sync(0xffffffffu, sf, base_lane + 4u);
+  const uint32_t sf3 = __shfl_sync(0xffffffffu, sf, base_lane + 6u);
+  if (active && (v & 7u) == 0u) {
+    const uint64_t cb = v >> 3;
+    const uint64_t r = row;
+    const uint64_t tile = (r >> 7) * p.col_blocks + cb;
+    const uint64_t word_off = (tile << 7) + ((r & 31ull) << 2) + ((r & 127ull) >> 5);
+    p.scales_u32[word_off] = sf0 | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
+  }
+  const uint64_t cta_id = static_cast<uint64_t>(blockIdx.x) * gridDim.y + blockIdx.y;
+  device::fp8::zero_padded_mxfp8_scales(
+      reinterpret_cast<uint8_t*>(p.scales_u32),
+      p.num_tokens,
+      p.col_blocks,
+      cta_id * kBlockThreads + threadIdx.x,
+      static_cast<uint64_t>(gridDim.x) * gridDim.y * kBlockThreads);
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
+
 template <bool kUsePDL, uint32_t kBlockThreads>
 __global__ void __launch_bounds__(kBlockThreads) mxfp8_quantize_swizzled_v32_kernel(const __grid_constant__ Params p) {
   const uint32_t row = blockIdx.x;
@@ -201,6 +263,19 @@ void mxfp8_quantize_swizzled(
       .col_blocks = col_blocks,
   };
   const DLDevice d = device.unwrap();
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  constexpr uint64_t kV16MaxElems = 16ull * 1024ull * 1024ull;
+  const bool aligned32 = (reinterpret_cast<uintptr_t>(input.data_ptr()) & 31u) == 0u;
+  const int64_t v16_elems_per_cta = 16ll * static_cast<int64_t>(kThreads);
+  if (m >= static_cast<uint32_t>(kV32MinRows) && aligned32 &&
+      static_cast<uint64_t>(m64) * static_cast<uint64_t>(k64) <= kV16MaxElems &&
+      k64 <= kMaxGridY * v16_elems_per_cta) {
+    const uint32_t grid_y = static_cast<uint32_t>(div_ceil(k64, v16_elems_per_cta));
+    LaunchKernel(dim3{m, grid_y}, kThreads, d)
+        .enable_pdl(kUsePDL)(dev::mxfp8_quantize_swizzled_v16_kernel<kUsePDL, kThreads>, params);
+    return;
+  }
+#endif
   const uint32_t grid_y = static_cast<uint32_t>(div_ceil(k64, elems_per_cta));
   if (m >= static_cast<uint32_t>(kV32MinRows)) {
     LaunchKernel(dim3{m, grid_y}, kThreads, d)
