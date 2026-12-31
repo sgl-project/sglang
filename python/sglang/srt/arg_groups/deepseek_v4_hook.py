@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
+    EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
@@ -100,11 +101,20 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             "--engram-config: lookup 'all_gather' needs ROCm on gfx950, "
             "--tp-size above 1 and no DP attention."
         )
+    cp_all_to_all = (
+        config.lookup == EngramLookup.ALL_TO_ALL
+        and cfg.enable_prefill_cp
+        and cfg.tp_size > 1
+        and cfg.attn_dp_size == 1
+        and config.placement == EngramPlacement.CPU
+        and config.replication == EngramReplication.NONE
+    )
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
-        cfg.attn_dp_size <= 1 or not get_platform().is_cuda
+        (cfg.attn_dp_size <= 1 and not cp_all_to_all) or not get_platform().is_cuda
     ):
         raise ValueError(
-            f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
+            f"--engram-config: lookup {config.lookup!r} needs DP attention on CUDA "
+            "or, for all_to_all, TP-sized prefill CP with per-rank CPU tables."
         )
     if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.ALL_GATHER):
         text_config = model_config_of(server_args).hf_text_config
