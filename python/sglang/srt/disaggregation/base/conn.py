@@ -48,6 +48,7 @@ class StateType(str, enum.Enum):
     # KV it describes (whole sequence for full attention, window for SWA).
     BLOCK_SCALE = "block_scale"
     BLOCK_SCALE_SWA = "block_scale_swa"
+    CACHE_ORIGIN = "cache_origin"
     # The KV canary's label rows (`--kv-canary`), one component per band, each
     # carrying the index payload of the KV it labels as the block scales do.
     # Rows have no K/V halves: entries pair flat, by position.
