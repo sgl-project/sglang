@@ -144,6 +144,7 @@ from sglang.srt.models.qwen2_moe import (
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -779,10 +780,25 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         if _use_aiter and not get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "True"):
             return
-        qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
-        if _use_aiter and (
-            self._finalize_fused_fp8_in_proj() or self._finalize_fused_mxfp4_in_proj()
+        # The packed buffers sit outside the memory saver's weight region, and
+        # picking the packed path by batch size breaks batch invariance.
+        if (
+            get_exec().features.enable_memory_saver
+            or get_exec().deterministic.enable_deterministic_inference
         ):
+            return
+        qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
+        if _use_aiter and self._finalize_fused_fp8_in_proj():
+            return
+        # The packs below move parameter storage, whose addresses TransferEngine
+        # seeds and ModelExpress instances publish right after loading.
+        model = get_model()
+        if model.remote_instance_weight_loader_start_seed_via_transfer_engine or (
+            model.load_format == "remote_instance"
+            and model.remote_instance_weight_loader_backend == "modelexpress"
+        ):
+            return
+        if _use_aiter and self._finalize_fused_mxfp4_in_proj():
             return
         if not (
             isinstance(qkvz.quant_method, UnquantizedLinearMethod)
@@ -815,6 +831,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         projections = (self.in_proj_qkvz, self.in_proj_ba)
         if not all(
             type(getattr(proj, "scheme", None)) is QuarkW8A8Fp8
+            # _forward_input_proj reads the packed weights for BF16 inputs only.
+            and proj.scheme.out_dtype == torch.bfloat16
             and proj.scheme.weight_qscheme == "per_channel"
             and proj.scheme.per_token
             and getattr(proj, "input_scale", None) is None
@@ -837,6 +855,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # CK's bpreshuffle GEMM requires N % 64 == 0. TP4 has BA=32,
         # so pad only the packed result, preserving the original Linear sizes.
         padded_width = (sum(widths) + 63) // 64 * 64
+        # apply_fp8_linear reads shuffled weights only through AITER CK; without
+        # it (gfx1250) a packed weight would reach the unshuffled rowwise GEMM.
+        if not use_aiter_bpreshuffle_gemm(padded_width):
+            return False
         weight = torch.zeros(
             (padded_width, projections[0].weight.shape[0]),
             dtype=projections[0].weight.dtype,
@@ -885,6 +907,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if not (
             all(
                 type(getattr(proj, "scheme", None)) is QuarkW4A4MXFP4
+                # Same BF16-only consumer as the FP8 packer.
+                and proj.scheme.out_dtype == torch.bfloat16
                 and not getattr(proj, "dequantized_bf16", False)
                 and proj.bias is None
                 and proj.weight.is_cuda
