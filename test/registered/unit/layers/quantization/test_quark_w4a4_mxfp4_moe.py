@@ -356,11 +356,13 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
             with self.subTest(owns_runner=owns_runner, serialized=serialized):
                 layer = self._create_weights(serialized=serialized)
                 layer.scheme._owns_moe_runner = owns_runner
+                processed = []
                 with patch.object(
-                    layer.scheme, "process_weights_after_loading"
-                ) as process:
+                    layer.scheme, "process_weights_after_loading", processed.append
+                ):
                     QuarkFusedMoEMethod(None).prepare_weights_on_receiver(layer)
-                self.assertEqual(process.called, owns_runner and serialized)
+                expected = [layer] if owns_runner and serialized else []
+                self.assertEqual(processed, expected)
 
     def test_no_flydsl_probe_without_aiter_padding(self):
         with patch.object(quark_moe, "_pads_for_flydsl_mxfp4") as probe:
