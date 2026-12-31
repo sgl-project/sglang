@@ -141,11 +141,23 @@ def softmax_sample(
     )
 
 
+# Logits from which gfx1250 splits each row over workgroups. Its two launches take the GPU
+# less time at every size, but more host time; with fewer logits the difference is small.
+_GFX1250_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
+
+@functools.cache
+def _is_gfx1250() -> bool:
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return is_gfx1250_supported()
+
+
 def argmax(logits: torch.Tensor) -> torch.Tensor:
     """Row-wise int64 argmax of ``[rows, vocab]``; a value tie takes the lowest index.
 
-    The CUDA JIT kernel never picks a NaN; the NPU kernel and torch fallback
-    preserve torch.argmax's NaN selection.
+    The CUDA JIT kernel and the gfx1250 split never pick a NaN; the NPU kernel and torch
+    fallback preserve torch.argmax's NaN selection.
     """
     import torch
 
@@ -170,6 +182,17 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
         if argmax_jit.can_argmax(logits):
             return argmax_jit.argmax(logits, index_dtype=torch.int64)
 
+    if (
+        logits.is_cuda
+        and _is_gfx1250()
+        and logits.dim() == 2
+        and logits.numel() >= _GFX1250_SPLIT_ARGMAX_MIN_LOGITS
+        and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and logits.stride(1) == 1
+    ):
+        from sglang.kernels.ops.speculative.topk1 import draft_topk1_argmax_only
+
+        return draft_topk1_argmax_only(logits)[1].view(-1)
     return torch.argmax(logits, dim=-1)
 
 

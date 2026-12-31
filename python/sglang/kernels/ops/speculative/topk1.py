@@ -153,8 +153,9 @@ def draft_topk1_postprocess(
 def draft_topk1_argmax_only(next_token_logits: torch.Tensor):
     """Select top-k=1 without mutating caller-owned positions."""
     # The upstream finalizer always advances positions. Draft-extend has already
-    # consumed its positions, so absorb that side effect in a discarded buffer.
-    scratch_positions = torch.zeros(
+    # consumed its positions, so absorb that side effect in a discarded buffer,
+    # left uninitialized: nothing reads it, and a fill is one more launch.
+    scratch_positions = torch.empty(
         next_token_logits.shape[0],
         dtype=torch.long,
         device=next_token_logits.device,
