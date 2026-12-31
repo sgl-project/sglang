@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Literal
 
 import msgspec
@@ -73,6 +73,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
     SWIGLU7_ALPHA,
     SWIGLU7_LIMIT,
     Magi2MultiHeadMoE,
+    _is_graph_mode,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -228,8 +229,12 @@ class Magi2BaseTierSpec:
                 raise ValueError("NVFP4 and lazy FP8 experts are mutually exclusive")
             sm120 = is_cuda_cap(12, 0, None if device.type == "cpu" else device)
             if sm120:
-                if ep_size != 1:
-                    raise ValueError("SM120 NVFP4 experts require a single GPU")
+                if ep_size != 1 and not (
+                    ep_size == 2 and self.nvfp4_activation in ("w4a4", "mixed")
+                ):
+                    raise ValueError(
+                        "SM120 NVFP4 requires EP1, or EP2 with nvfp4_cost or nvfp4_w4a4"
+                    )
                 from flashinfer.fused_moe.cute_dsl import B12xMoEWrapper  # noqa: F401
 
                 return
@@ -1485,19 +1490,11 @@ class _Attention(nn.Module):
                 and (valid - (eff_nv_span[1] - eff_nv_span[0])) >= 256
             )
             if fmt == "mxfp8" and has_nonvideo and not splittable_mxfp8:
-                if not getattr(self, "_warned_unsplit_mxfp8", False):
-                    self._warned_unsplit_mxfp8 = True
-                    logger.warning(
-                        "MAGI-2 block %d: falling back from MXFP8 to BF16 attention "
-                        "because non-video tokens are present without a splittable "
-                        "contiguous span (video_prefix_len=%d, nonvideo_span=%s, valid=%d). "
-                        "Use modality-grouped packing [V | A | T] or a contiguous "
-                        "non-video span to enable Modality-Split MXFP8 attention.",
-                        self.layer_idx,
-                        video_prefix_len,
-                        nonvideo_span,
-                        valid,
-                    )
+                logger.warning_once(
+                    "MAGI-2: falling back from MXFP8 to BF16 attention. "
+                    "Mixed inputs need at least 256 video tokens and a contiguous "
+                    "non-video span after a video prefix. Use [V | A | T] packing."
+                )
                 return "bf16"
             return fmt
         # Lossless requests never permit quantized attention formats, but may
@@ -2971,6 +2968,8 @@ class _Attention(nn.Module):
             from sglang.kernels.ops.diffusion import magi2_qkv_norm_rope_perm
 
             qkv = self.linear_qkv(x, ids)
+            if not use_sdma:
+                del x
             send_buf = None
             if pack_qkv:
                 from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
@@ -2978,7 +2977,6 @@ class _Attention(nn.Module):
                     _usp_all_to_all_single,
                 )
 
-                del x
                 h_q_local = self.num_heads // self.size
                 h_kv_local = self.num_kv_heads // self.size
                 pack_heads = h_q_local + 2 * h_kv_local
@@ -3015,6 +3013,7 @@ class _Attention(nn.Module):
                 v = recv[:, :, h_q_local + h_kv_local :, :]
             else:
                 q, k, v = projected
+            del projected
         else:
             q, k, v = (
                 t.unflatten(-1, (-1, self.dim))
@@ -3027,6 +3026,37 @@ class _Attention(nn.Module):
                 self.k_norm(k, ids, out_dtype=torch.float32)[inv_perm], *rope
             ).bfloat16()
             q, k, v = q[None], k[None], v[inv_perm][None]
+
+        if (
+            self.size == 1
+            and fuse_gate
+            and not early_sigmoid
+            and request_allows("lossless")
+            and q.is_cuda
+            and not current_platform.is_rocm()
+            and not is_magi2_cuda_sol_selected()
+        ):
+            if self._asym_kv_capture is not None:
+                self._asym_kv_capture(k, v, 0, k.size(2))
+            q_valid, k_valid, v_valid = q[:, :valid], k[:, :valid], v[:, :valid]
+            self._ensure_impl(q.dtype, q.size(2), k.size(2))
+            out_valid, lse = self.impl.forward(
+                q_valid, k_valid, v_valid, return_softmax_lse=True
+            )
+            total_seqlen = q.size(1)
+            del q, k, v, q_valid, k_valid, v_valid
+            from sglang.kernels.ops.diffusion import magi2_sink_perm_head_gate
+
+            gated = magi2_sink_perm_head_gate(
+                out_valid,
+                lse,
+                self.sinks,
+                gate,
+                perm,
+                total_seqlen=total_seqlen,
+            )
+            del out_valid, lse, gate
+            return self._project_output(gated, ids)
 
         if pack_qkv or self.size == 1:
             out = self._attend(q, k, v, valid, **attn_kwargs)
@@ -3609,6 +3639,8 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.bands = freq_bands(self.config.rope_bands).to(self.bands.device)
 
     projection_pipeline = None
+    _expert_prefetch = None
+    _prefetched_cache_step = None
 
     def configure_projection_prefetch(self):
         from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
@@ -4518,24 +4550,38 @@ class Magi2BaseDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 rope_fn=_rope,
             )
         try:
-            for block in self.blocks:
-                hidden = block(
-                    hidden,
-                    sorted_ids,
-                    rope,
-                    valid,
-                    perm,
-                    inv_perm,
-                    reuse=reuse_streams,
-                    video_prefix_len=layout.video_prefix_len,
-                    sol_modality_valid=sol_modality_valid,
-                    sol_force_mask_cache=sol_force_mask_cache,
-                    global_unsorted=layout.global_unsorted,
-                    force_dense_video_ranges=sol_anchor_ranges,
-                    has_nonvideo=layout.has_nonvideo,
-                    attn_nonvideo_span=layout.attn_nonvideo_span,
-                    moe_nonvideo_spans=layout.moe_nonvideo_spans,
-                )
+            prefetch = self._expert_prefetch
+            with (
+                prefetch.run(x.device)
+                if prefetch is not None
+                and x.is_cuda
+                and not torch.compiler.is_compiling()
+                and not _is_graph_mode()
+                else nullcontext()
+            ):
+                blocks = self.blocks
+                if self._prefetched_cache_step is not None:
+                    # Cache-DiT wraps the whole stack in one block during forward.
+                    (cached,) = blocks
+                    blocks = (partial(self._prefetched_cache_step, cached),)
+                for block in blocks:
+                    hidden = block(
+                        hidden,
+                        sorted_ids,
+                        rope,
+                        valid,
+                        perm,
+                        inv_perm,
+                        reuse=reuse_streams,
+                        video_prefix_len=layout.video_prefix_len,
+                        sol_modality_valid=sol_modality_valid,
+                        sol_force_mask_cache=sol_force_mask_cache,
+                        global_unsorted=layout.global_unsorted,
+                        force_dense_video_ranges=sol_anchor_ranges,
+                        has_nonvideo=layout.has_nonvideo,
+                        attn_nonvideo_span=layout.attn_nonvideo_span,
+                        moe_nonvideo_spans=layout.moe_nonvideo_spans,
+                    )
         finally:
             if asym_ctrl is not None:
                 asym_ctrl.end_forward()

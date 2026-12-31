@@ -10,6 +10,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -26,6 +27,11 @@ if TYPE_CHECKING:
 
 class HybridAttnBackend(AttentionBackend):
     """Support different backends for prefill and decode."""
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        return self._select_backend(batch.forward_mode).physical_rows(
+            batch, sub_pool=sub_pool
+        )
 
     def __init__(
         self,

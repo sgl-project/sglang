@@ -127,6 +127,7 @@ class TestTopkPaddedRegion(CustomTestCase):
             (256, 8, torch.float32, 0.0, _zero_topk_weights_padded_region),
             (1, 9, torch.float32, 0.0, _zero_topk_weights_padded_region),
             (37, 9, torch.int32, -1, _mask_topk_ids_padded_region),
+            (37, 34, torch.int32, -1, _mask_topk_ids_padded_region),
             (512, 16, torch.int32, -1, _mask_topk_ids_padded_region),
         ]
         for n, k, dtype, fill, helper in configs:
@@ -146,6 +147,10 @@ class TestTopkPaddedRegion(CustomTestCase):
                     fused = x.clone()
                     helper(fused, num_token_non_padded)
                     self.assertTrue(torch.equal(fused, expected))
+                    if k > 32 and topk_mod._is_cuda:
+                        fused = x.clone()
+                        helper(fused, torch.tensor(n_valid))
+                        self.assertTrue(torch.equal(fused, expected))
 
     def test_none_pad_count_is_noop(self):
         x = torch.rand((16, 8), device=self.DEVICE, dtype=torch.float32) + 0.5
@@ -164,6 +169,12 @@ class TestTopkPaddedRegion(CustomTestCase):
                 0,
             ),
             (
+                "ids_wide_neg1",
+                torch.randint(1, 100, (32, 68), device=self.DEVICE, dtype=torch.int32),
+                _mask_topk_ids_padded_region,
+                -1,
+            ),
+            (
                 "weights",
                 torch.rand((32, 16), device=self.DEVICE, dtype=torch.float32) + 0.5,
                 _zero_topk_weights_padded_region,
@@ -172,6 +183,7 @@ class TestTopkPaddedRegion(CustomTestCase):
         )
         for name, base, helper, fill_value in cases:
             with self.subTest(name=name):
+                before = base.clone()
                 view = base[:, ::2]
                 self.assertFalse(_can_fuse_padded_region(view))
                 count = torch.tensor(5, device=self.DEVICE, dtype=torch.int32)
@@ -184,6 +196,7 @@ class TestTopkPaddedRegion(CustomTestCase):
                         helper(view, count)
                 self.assertEqual(recorder.input_dtypes, [(count.dtype, count.dtype)])
                 self.assertTrue(torch.equal(view, expected))
+                self.assertTrue(torch.equal(base[:, 1::2], before[:, 1::2]))
 
     def test_cuda_graph_capture_and_replay(self):
         n, k = 256, 9
@@ -410,6 +423,50 @@ class TestSelectExpertsPerRankSharedSlotPadMask(CustomTestCase):
     append left them routed ids of -1 - S and a live home-rank shared slot."""
 
     DEVICE = "cuda"
+
+    def test_router_shared_columns_masked(self):
+        config = TopKConfig(
+            top_k=4,
+            shared_experts=SharedExpertsConfig(num_fused_shared_experts=2),
+            allow_routed_experts_capture=False,
+        )
+        ids = torch.tensor([0, 1, 8, 9], device="cuda", dtype=torch.int32).repeat(6, 1)
+        weights = torch.rand(ids.shape, device="cuda")
+        logits = torch.empty(6, 8, device="cuda")
+        mapping = torch.arange(8, device="cuda", dtype=torch.int32).roll(-2)
+        dispatch = SimpleNamespace(
+            ep_dispatch_algorithm="lp",
+            partial_logical_to_all_physical_map=mapping[:, None],
+        )
+        prob = torch.ones(8, 1, device="cuda")
+        with (
+            patch.object(
+                topk_mod, "has_per_rank_fused_shared_slots", return_value=False
+            ),
+            patch.object(topk_mod, "solve_lplb_prob", return_value=prob),
+        ):
+            for info in (None, dispatch):
+                for valid in (0, 3, 6):
+                    out, scores, recorded = _post_process_topk_ids(
+                        ids.clone(),
+                        weights.clone(),
+                        config,
+                        logits,
+                        layer_id=0,
+                        num_token_non_padded=torch.tensor(
+                            valid, device="cuda", dtype=torch.int32
+                        ),
+                        expert_location_dispatch_info=info,
+                    )
+                    expected = ids.clone()
+                    if info is not None:
+                        expected[:, :2] += 2
+                    expected[valid:] = -1
+                    self.assertTrue(
+                        torch.equal(out, expected), f"shared padding IDs, valid={valid}"
+                    )
+                    self.assertTrue(torch.equal(recorded, expected[:, :2]))
+                    self.assertTrue(torch.equal(scores, weights))
 
     def test_padded_tail_masked_after_shared_append(self):
         num_tokens, num_experts, top_k, n_valid = 12, 256, 8, 9
