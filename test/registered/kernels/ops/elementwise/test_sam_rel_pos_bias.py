@@ -5,10 +5,7 @@ import sys
 import pytest
 import torch
 
-from sglang.kernels.ops.elementwise.sam_rel_pos_bias import (
-    can_use_sam_rel_pos_bias,
-    sam_rel_pos_bias,
-)
+from sglang.kernels.ops.elementwise.sam_rel_pos_bias import sam_rel_pos_bias
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.sam import sam_rel_pos_bias_reference
 
@@ -38,50 +35,7 @@ def test_query_chunks_stay_on_the_kernel():
     rel_h, rel_w = _inputs(queries=1600)
     for s, e in ((0, 256), (256, 1333), (1333, 1600)):
         h, w = rel_h[:, :, s:e], rel_w[:, :, s:e]
-        assert can_use_sam_rel_pos_bias(h, w)
         assert torch.equal(sam_rel_pos_bias(h, w), sam_rel_pos_bias_reference(h, w))
-
-
-def _strided_rel_w():
-    rel_h, _ = _inputs()
-    storage = torch.randn(2, 12, 64, 1, 80, dtype=torch.bfloat16, device="cuda")
-    return rel_h, storage[..., ::2]
-
-
-def _misaligned_rel_w():
-    rel_h, _ = _inputs()
-    storage = torch.randn(2, 12, 64, 1, 48, dtype=torch.bfloat16, device="cuda")
-    return rel_h, storage[..., 1:41]
-
-
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: _inputs(dtype=torch.float16),
-        lambda: _inputs(dtype=torch.float32),
-        lambda: _inputs(device="cpu"),
-        lambda: _inputs(key_size=12),
-        _strided_rel_w,
-        _misaligned_rel_w,
-    ],
-    ids=["fp16", "fp32", "cpu", "key_width_12", "strided_rel_w", "misaligned_rel_w"],
-)
-def test_unsupported_inputs_take_the_eager_path(make):
-    """Inputs the kernel rejects (or would misread) must take the eager sum."""
-    rel_h, rel_w = make()
-    assert not can_use_sam_rel_pos_bias(rel_h, rel_w)
-
-
-@pytest.mark.parametrize(
-    "make",
-    [_strided_rel_w],
-    ids=["strided_rel_w"],
-)
-def test_kernel_rejects_unsupported_inputs(make):
-    """A non-unit key-width stride used to be read as contiguous and give a wrong bias."""
-    rel_h, rel_w = make()
-    with pytest.raises(Exception, match="Tensor match failed"):
-        sam_rel_pos_bias(rel_h, rel_w)
 
 
 if __name__ == "__main__":

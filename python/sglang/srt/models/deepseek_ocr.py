@@ -41,16 +41,13 @@ import transformers
 from torch import Tensor, nn
 from transformers.models.vitdet.modeling_vitdet import get_rel_pos
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.sam_rel_pos_attention import (
     can_use_sam_rel_pos_attention,
     sam_rel_pos_attention,
 )
-from sglang.kernels.ops.elementwise.sam_rel_pos_bias import (
-    can_use_sam_rel_pos_bias,
-    sam_rel_pos_bias,
-)
+from sglang.kernels.ops.elementwise.sam_rel_pos_bias import sam_rel_pos_bias
 from sglang.kernels.ops.elementwise.window_unpartition_add import (
-    can_use_window_unpartition_add,
     window_unpartition_add,
 )
 from sglang.srt.configs.deepseek_ocr import (
@@ -520,6 +517,7 @@ class Attention(nn.Module):
 
         self.use_rel_pos = use_rel_pos
         self.use_fused_rel_pos = use_fused_rel_pos
+        self._use_sam_rel_pos_bias = current_arch().cuda is not None
         if self.use_rel_pos:
             assert input_size is not None, (
                 "Input size must be provided if using relative positional encoding."
@@ -596,11 +594,17 @@ class Attention(nn.Module):
             inv_scale = 1.0 / scale
             rel_h = rel_h * inv_scale
             rel_w = rel_w * inv_scale
+        use_jit_bias = (
+            self._use_sam_rel_pos_bias
+            and rel_h.is_cuda
+            and rel_h.dtype == torch.bfloat16
+            and k_w % 8 == 0
+        )
 
         def bias_for(s: int, e: int) -> torch.Tensor:
             rel_h_chunk = rel_h[:, :, s:e]
             rel_w_chunk = rel_w[:, :, s:e]
-            if can_use_sam_rel_pos_bias(rel_h_chunk, rel_w_chunk):
+            if use_jit_bias:
                 return sam_rel_pos_bias(rel_h_chunk, rel_w_chunk)
             return (rel_h_chunk + rel_w_chunk).view(B, heads, e - s, k_h * k_w)
 
@@ -749,6 +753,9 @@ class Block(nn.Module):
         )
 
         self.window_size = window_size
+        self._use_window_unpartition_add = (
+            window_size > 0 and dim % 8 == 0 and current_arch().cuda is not None
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         shortcut = x
@@ -758,8 +765,10 @@ class Block(nn.Module):
             x, pad_hw = window_partition(x, self.window_size)
 
         x = self.attn(x)
-        if self.window_size > 0 and can_use_window_unpartition_add(
-            x, shortcut, self.window_size
+        if (
+            self._use_window_unpartition_add
+            and shortcut.is_cuda
+            and shortcut.dtype == torch.bfloat16
         ):
             x = window_unpartition_add(x, shortcut, self.window_size)
         else:
