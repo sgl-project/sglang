@@ -298,9 +298,10 @@ def main() -> int:
     args = ap.parse_args()
 
     import flashinfer  # type: ignore
-    import sglang  # type: ignore
     import triton  # type: ignore
     from flashinfer.gemm import fp8_blockscale_gemm_sm90 as fi  # type: ignore
+
+    import sglang  # type: ignore
     from sglang.srt.layers.quantization import fp8_utils as u  # type: ignore
 
     dev = torch.device("cuda:0")

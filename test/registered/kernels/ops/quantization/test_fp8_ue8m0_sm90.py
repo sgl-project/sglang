@@ -42,7 +42,7 @@ except ModuleNotFoundError as exc:
         return None
 
 
-register_cuda_ci(est_time=180, suite="base-b-kernel-unit-test-1-gpu-large")
+register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 try:
     import torch
@@ -406,6 +406,7 @@ class CudaSm90Ue8m0Tests(unittest.TestCase):
         """Regression evidence: stock SGLang column_major+tma+ue8m0 returns packed int32 scales,
         which SM90 FlashInfer rejects (requiring float32 power-of-two TMA scales) across M in {1,6,16,32,64}."""
         from flashinfer.gemm import fp8_blockscale_gemm_sm90 as fi  # type: ignore
+
         from sglang.srt.layers.quantization import fp8_utils as u  # type: ignore
 
         dev = torch.device("cuda:0")
@@ -434,6 +435,7 @@ class CudaSm90Ue8m0Tests(unittest.TestCase):
 
     def test_05_arbitrary_k_and_partial_n_gemm_bit_parity(self):
         from flashinfer.gemm import fp8_blockscale_gemm_sm90 as fi  # type: ignore
+
         from sglang.srt.layers.quantization import fp8_utils as u  # type: ignore
 
         integ = _import_integration()
@@ -493,6 +495,7 @@ class CudaSm90Ue8m0Tests(unittest.TestCase):
 
     def test_06_cuda_graph_capture_and_mutated_replay(self):
         from flashinfer.gemm import fp8_blockscale_gemm_sm90 as fi  # type: ignore
+
         from sglang.srt.layers.quantization import fp8_utils as u  # type: ignore
 
         run_sm90_ue8m0_fi_gemm = _import_integration().run_sm90_ue8m0_fi_gemm
@@ -553,6 +556,7 @@ class CudaSm90Ue8m0Tests(unittest.TestCase):
         """Verify bias + direct_output=True bit-exactness, M=1/31/32 boundaries,
         and CUDA device-context isolation across both quant and FlashInfer GEMM."""
         from flashinfer.gemm import fp8_blockscale_gemm_sm90 as fi  # type: ignore
+
         from sglang.srt.layers.quantization import fp8_utils as u  # type: ignore
 
         integ = _import_integration()
