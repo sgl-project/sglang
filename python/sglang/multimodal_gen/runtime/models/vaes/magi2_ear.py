@@ -13,14 +13,14 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_bac
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
 )
-from sglang.multimodal_gen.runtime.models.vaes.cosmos3_avae import (
-    OobleckDecoder,
-    OobleckResidualUnit,
-    Snake1d,
-)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
+)
+from sglang.multimodal_gen.runtime.models.vaes.oobleck import (
+    OobleckDecoder,
+    OobleckResidualUnit,
+    Snake1d,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
