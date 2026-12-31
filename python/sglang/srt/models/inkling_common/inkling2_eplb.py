@@ -240,7 +240,8 @@ class InklingExpertPlacement:
         # device, so a graph's padding rows are no traffic), mixed-chunk ones included: these tokens, row for row.
         if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
             return
-        tokens = forward_batch.input_ids.shape[0]
+        # input_ids may be padded (e.g. by MLP sync); the global count holds the step's real tokens.
+        tokens = forward_batch.global_num_token_non_padded_cpu
         if tokens < COUNT_MIN_TOKENS:
             return
         self.tokens += tokens
