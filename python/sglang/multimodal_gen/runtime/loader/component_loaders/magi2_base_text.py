@@ -453,7 +453,9 @@ def _install_npu_prefill(model):
     except (ImportError, OSError):
         gdn = None
         try:
-            from sgl_kernel_npu.fla.chunk import chunk_gated_delta_rule_npu as legacy
+            from sgl_kernel_npu.operators.attention.gdn import (
+                chunk_gated_delta_rule_npu as legacy,
+            )
         except (ImportError, OSError) as exc:
             logger.warning("[magi2] Qwen using reference chunk GDN: %s", exc)
 

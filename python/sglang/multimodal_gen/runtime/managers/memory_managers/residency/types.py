@@ -278,6 +278,9 @@ class RankResidencyReport(msgspec.Struct, frozen=True):
     # measured zero-delta placement as feasible.
     warmup_oom: bool = False
     require_feasible_placement: bool = False
+    # Free VRAM shrank after startup: enforce the live budget on measured
+    # phases without adding synthetic full-weight phases for observed components.
+    enforce_measured_budget: bool = False
     skip_reason: str | None = None
 
 

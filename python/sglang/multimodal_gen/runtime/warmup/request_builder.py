@@ -41,6 +41,7 @@ from sglang.multimodal_gen.runtime.server_args import (
 )
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
     auto_residency_args_skip_reason,
+    runtime_residency_args_skip_reason,
 )
 from sglang.multimodal_gen.runtime.utils.common import parse_size
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -683,19 +684,30 @@ def build_warmup_reqs(
         and isinstance(server_args.pipeline_config, PipelineConfig)
         and server_args.pipeline_config.calibrate_auto_residency_with_explicit_warmup_resolutions
     )
-    collect_auto_residency_metrics = (
+    eligible_warmup_resolutions = (
+        warmup_resolutions is None or calibrate_explicit_resolution
+    )
+    startup_auto_residency = (
         server_based_warmup
-        and (warmup_resolutions is None or calibrate_explicit_resolution)
+        and eligible_warmup_resolutions
         and auto_residency_args_skip_reason(server_args) is None
     )
-    if collect_auto_residency_metrics and sampling_defaults.num_inference_steps:
+    collect_auto_residency_metrics = (
+        server_based_warmup
+        and eligible_warmup_resolutions
+        and (
+            startup_auto_residency
+            or runtime_residency_args_skip_reason(server_args) is None
+        )
+    )
+    if startup_auto_residency and sampling_defaults.num_inference_steps:
         warmup_steps = min(
             int(sampling_defaults.num_inference_steps),
             max(warmup_steps, AUTO_RESIDENCY_TIMING_STEPS),
         )
     secondary_steps = (
         _resolve_secondary_probe_steps(warmup_steps, sampling_defaults)
-        if collect_auto_residency_metrics and include_secondary_probe
+        if startup_auto_residency and include_secondary_probe
         else None
     )
     shapes = [
