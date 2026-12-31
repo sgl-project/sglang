@@ -1,8 +1,9 @@
+#pragma once
+
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/math.cuh>
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
@@ -14,7 +15,6 @@
 
 #include <bit>
 #include <cstdint>
-#include <optional>
 
 namespace sglang {
 
@@ -43,10 +43,9 @@ struct IndexQParams {
   const void* __restrict__ positions;   // [num_tokens] PosT
   int8_t* __restrict__ payload;         // [num_tokens * heads, kHeadDim / 2] int8
   int32_t* __restrict__ scale;          // [num_tokens * heads] int32, four ue8m0 bytes
-  // Optional head-weight epilogue (kWeights): the raw `weights_proj` output for
-  // the same (token, head) rows.
-  const bf16_t* __restrict__ head_weights;  // [num_tokens * heads] bf16, or nullptr
-  float* __restrict__ weights_out;          // [num_tokens * heads] fp32, or nullptr
+  // Head-weight epilogue: the raw `weights_proj` output for the same (token, head) rows.
+  const bf16_t* __restrict__ head_weights;  // [num_tokens * heads] bf16
+  float* __restrict__ weights_out;          // [num_tokens * heads] fp32
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
@@ -247,7 +246,7 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 ///
 /// Input is contiguous [num_tokens, heads, kHeadDim]; row r uses token r / heads
 /// and head r % heads.
-template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
+template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT>
 __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams params) {
   using namespace device;
 
@@ -286,16 +285,14 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 
   if (lane == 0) params.scale[row] = static_cast<int32_t>(scale_word);
 
-  if constexpr (kWeights) {
-    // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
-    if (lane == 0) {
-      const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
-      params.weights_out[row] = cast<float>(cast<bf16_t>(w));
-    }
+  // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
+  if (lane == 0) {
+    const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
+    params.weights_out[row] = cast<float>(cast<bf16_t>(w));
   }
 }
 
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && SGL_CUDA_ARCH >= 1000 && SGL_CUDA_ARCH < 1100
 /// Threads per CTA of `index_q_block_kernel`: 64 (token, head) rows.
 constexpr uint32_t kIndexQBlockThreads = 256;
 
@@ -333,7 +330,7 @@ SGL_DEVICE uint32_t index_pack_exponent_grid(float amax) {
 /// computes the same bytes with no shuffles. Warps 0-3 of a CTA take the head
 /// blocks of its 64 rows and warps 4-7 the RoPE blocks, so the RoPE branch is
 /// warp-uniform; each thread issues all of its loads before any math.
-template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
+template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT>
 __global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(const IndexQParams params) {
   using namespace device;
   namespace fp4 = deepseek_v4::fp4;
@@ -426,21 +423,22 @@ __global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(cons
   reinterpret_cast<uint8_t*>(params.scale)[static_cast<int64_t>(row) * kBlocksPerRow + blk] =
       static_cast<uint8_t>(exponent);
 
-  if constexpr (kWeights) {
-    // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
-    if (blk == 0) {
-      const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
-      params.weights_out[row] = cast<float>(cast<bf16_t>(w));
-    }
+  // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
+  if (blk == 0) {
+    const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
+    params.weights_out[row] = cast<float>(cast<bf16_t>(w));
   }
 }
-#endif  // USE_ROCM
+#endif  // !USE_ROCM && SM10x
 
 /// \brief Host side of `index_k_kernel`.
 template <int64_t kHeadDim, int64_t kRopeDim, uint32_t kPageSize, uint32_t kRatio, bool kUsePDL>
 struct IndexKKernel {
   static constexpr uint32_t kBlockSize = kFp4RopeWarpsPerCTA * device::kWarpThreads;
   static constexpr int64_t kSlotBytes = kHeadDim / 2 + kHeadDim / deepseek_v4::fp4::kBlockSize;
+  static constexpr int64_t kInputAlign = alignof(device::AlignedVector<bf16x2_t, 1>);
+  static constexpr int64_t kFreqsAlign = alignof(device::AlignedVector<float, 2>);
+  static constexpr int64_t kCacheAlign = alignof(uint32_t);
 
   template <typename PosT>
   static constexpr auto kernel = index_k_kernel<kUsePDL, kHeadDim, kRopeDim, kPageSize, kRatio, PosT>;
@@ -466,14 +464,30 @@ struct IndexKKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(input);
-    TensorMatcher({kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(norm_weight);
+    TensorMatcher({N, kHeadDim})  // input
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kInputAlign)
+        .verify(input);
+    TensorMatcher({kHeadDim})  // norm_weight
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kInputAlign)
+        .verify(norm_weight);
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
-    TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
+    TensorMatcher({-1, kRopeDim})  // freqs_cis
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(kFreqsAlign)
+        .verify(freqs_cis);
     auto pos_dtype = SymbolicDType{};
     TensorMatcher({N}).with_dtype<int32_t, int64_t>(pos_dtype).with_device(device_).verify(positions);
     TensorMatcher({N}).with_dtype<int64_t>().with_device(device_).verify(loc);
-    TensorMatcher({-1, kPageSize * kSlotBytes}).with_dtype<uint8_t>().with_device(device_).verify(cache);
+    TensorMatcher({-1, kPageSize * kSlotBytes})  // cache
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(kCacheAlign)
+        .verify(cache);
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
@@ -501,15 +515,24 @@ template <int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL>
 struct IndexQKernel {
   static constexpr uint32_t kBlockSize = kFp4RopeWarpsPerCTA * device::kWarpThreads;
 
-  template <typename PosT, bool kWeights>
-  static constexpr auto kernel = index_q_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
-#ifndef USE_ROCM
-  template <typename PosT, bool kWeights>
-  static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
+  template <typename PosT>
+  static constexpr auto kernel = index_q_kernel<kUsePDL, kHeadDim, kRopeDim, PosT>;
+#if !defined(USE_ROCM) && SGL_CUDA_ARCH >= 1000 && SGL_CUDA_ARCH < 1100
+  template <typename PosT>
+  static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT>;
   /// (token, head) rows from which SM100-family GPUs take `index_q_block_kernel`:
   /// prefill chunks, and decode / verify batches that reach it (e.g. 64 requests x
   /// 4-token verify x 32 heads). Smaller batches keep the warp-per-row kernel.
   static constexpr uint32_t kBlockKernelMinRows = 8192;
+  static constexpr uint32_t kBlockRowsPerCTA = kIndexQBlockThreads / (kHeadDim / deepseek_v4::fp4::kBlockSize);
+  // Enforce uniform vector alignment across all batch sizes on SM10x so small decode
+  // views cannot silently fault when a batch crosses kBlockKernelMinRows.
+  static constexpr int64_t kInputAlign = device::kMaxVecBytes;
+  static constexpr int64_t kFreqsAlign = device::kMaxVecBytes;
+  static constexpr int64_t kPayloadAlign = alignof(device::AlignedVector<uint32_t, 4>);
+#else
+  static constexpr int64_t kInputAlign = alignof(device::AlignedVector<bf16x2_t, 1>);
+  static constexpr int64_t kFreqsAlign = alignof(device::AlignedVector<float, 2>);
 #endif
 
   /// \param input `[num_tokens, heads, kHeadDim]` bf16, `wq_b(q_lora)`.
@@ -530,21 +553,6 @@ struct IndexQKernel {
       const tvm::ffi::TensorView scale,
       const tvm::ffi::TensorView head_weights,
       const tvm::ffi::TensorView weights_out,
-      const double weight_scale) {
-    launch(input, freqs_cis, positions, payload, scale, head_weights, weights_out, static_cast<float>(weight_scale));
-  }
-
- private:
-  using MaybeTensor = std::optional<tvm::ffi::TensorView>;
-
-  static void launch(
-      const tvm::ffi::TensorView input,
-      const tvm::ffi::TensorView freqs_cis,
-      const tvm::ffi::TensorView positions,
-      const tvm::ffi::TensorView payload,
-      const tvm::ffi::TensorView scale,
-      const MaybeTensor head_weights,
-      const MaybeTensor weights_out,
       const float weight_scale) {
     using namespace host;
 
@@ -554,29 +562,33 @@ struct IndexQKernel {
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, H, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(input);
+    TensorMatcher({N, H, kHeadDim})  // input
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(kInputAlign)
+        .verify(input);
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
-    TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
+    TensorMatcher({-1, kRopeDim})  // freqs_cis
+        .with_dtype<fp32_t>()
+        .with_device(device_)
+        .ensure_alignment(kFreqsAlign)
+        .verify(freqs_cis);
     auto pos_dtype = SymbolicDType{};
     TensorMatcher({N}).with_dtype<int32_t, int64_t>(pos_dtype).with_device(device_).verify(positions);
+#if !defined(USE_ROCM) && SGL_CUDA_ARCH >= 1000 && SGL_CUDA_ARCH < 1100
+    TensorMatcher({R, kHeadDim / 2})  // payload
+        .with_dtype<int8_t>()
+        .with_device(device_)
+        .ensure_alignment(kPayloadAlign)
+        .verify(payload);
+#else
     TensorMatcher({R, kHeadDim / 2}).with_dtype<int8_t>().with_device(device_).verify(payload);
+#endif
     TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(scale);
-    const auto weights = head_weights.has_value();
-    RuntimeCheck(weights == weights_out.has_value(), "head_weights and weights_out come together");
-    if (weights) {
-      TensorMatcher({N, H}).with_dtype<bf16_t>().with_device(device_).verify(*head_weights);
-      TensorMatcher({N, H}).with_dtype<fp32_t>().with_device(device_).verify(*weights_out);
-    }
-    RuntimeCheck(
-        R.unwrap() == N.unwrap() * H.unwrap(),
-        "payload holds ",
-        R.unwrap(),
-        " rows, but the input is ",
-        N.unwrap(),
-        " tokens x ",
-        H.unwrap(),
-        " heads");
+    TensorMatcher({N, H}).with_dtype<bf16_t>().with_device(device_).verify(head_weights);
+    TensorMatcher({N, H}).with_dtype<fp32_t>().with_device(device_).verify(weights_out);
 
+    CHECK_HOST(R.unwrap() == N.unwrap() * H.unwrap()) << R.unwrap() << ' ' << N.unwrap() << ' ' << H.unwrap();
     const auto num_rows = static_cast<uint32_t>(R.unwrap());
     if (num_rows == 0) return;
 
@@ -586,30 +598,22 @@ struct IndexQKernel {
         .positions = positions.data_ptr(),
         .payload = static_cast<int8_t*>(payload.data_ptr()),
         .scale = static_cast<int32_t*>(scale.data_ptr()),
-        .head_weights = weights ? static_cast<const bf16_t*>(head_weights->data_ptr()) : nullptr,
-        .weights_out = weights ? static_cast<float*>(weights_out->data_ptr()) : nullptr,
+        .head_weights = static_cast<const bf16_t*>(head_weights.data_ptr()),
+        .weights_out = static_cast<float*>(weights_out.data_ptr()),
         .weight_scale = weight_scale,
         .num_rows = num_rows,
         .heads = static_cast<uint32_t>(H.unwrap()),
     };
     const auto i32 = pos_dtype.is_type<int32_t>();
-#ifndef USE_ROCM
-    if (num_rows >= kBlockKernelMinRows && runtime::get_cc_major(device_.unwrap().device_id) == 10) {
-      // The block kernel moves input and freqs_cis rows in 32-byte vectors and payload
-      // rows in 16-byte vectors; a misaligned view fails here instead of faulting.
-      TensorMatcher({N, H, kHeadDim}).with_dtype<bf16_t>().ensure_alignment(32).verify(input);
-      TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().ensure_alignment(32).verify(freqs_cis);
-      TensorMatcher({R, kHeadDim / 2}).with_dtype<int8_t>().ensure_alignment(16).verify(payload);
-      const auto bk = weights ? (i32 ? block_kernel<int32_t, true> : block_kernel<int64_t, true>)
-                              : (i32 ? block_kernel<int32_t, false> : block_kernel<int64_t, false>);
-      constexpr uint32_t kRowsPerCTA = kIndexQBlockThreads / (kHeadDim / deepseek_v4::fp4::kBlockSize);
-      LaunchKernel(div_ceil(num_rows, kRowsPerCTA), kIndexQBlockThreads, device_.unwrap())  //
+#if !defined(USE_ROCM) && SGL_CUDA_ARCH >= 1000 && SGL_CUDA_ARCH < 1100
+    if (num_rows >= kBlockKernelMinRows) {
+      const auto bk = i32 ? block_kernel<int32_t> : block_kernel<int64_t>;
+      LaunchKernel(div_ceil(num_rows, kBlockRowsPerCTA), kIndexQBlockThreads, device_.unwrap())  //
           .enable_pdl(kUsePDL)(bk, params);
       return;
     }
 #endif
-    const auto k = weights ? (i32 ? kernel<int32_t, true> : kernel<int64_t, true>)
-                           : (i32 ? kernel<int32_t, false> : kernel<int64_t, false>);
+    const auto k = i32 ? kernel<int32_t> : kernel<int64_t>;
     LaunchKernel(div_ceil(num_rows, kFp4RopeWarpsPerCTA), kBlockSize, device_.unwrap())  //
         .enable_pdl(kUsePDL)(k, params);
   }
