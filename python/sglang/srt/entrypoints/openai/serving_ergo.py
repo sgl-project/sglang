@@ -257,7 +257,9 @@ class ErgoChatEncodingAdapter:
         kw["starts_in_reasoning"] = require_reasoning
         return ErgoOutputParser(self._tokenizer, **kw)
 
-    def parse_responses_segments(self, *, request, output_ids, finish_reason, **kw):
+    def parse_responses_segments(
+        self, *, request, output_ids, finish_reason, tools, **kw
+    ):
         lp = kw.pop("output_logprobs", None)
         p = self._resp_parser(track_spans=lp is not None, **kw)
         d, out = p.finish(output_ids, finish_reason, keep_matched_stop=False), []
@@ -272,7 +274,7 @@ class ErgoChatEncodingAdapter:
         j = lambda k: "".join(v for t, v, _ in segs if t == k)
         return j("reasoning"), j("content"), [v for k, v, _ in segs if k == "tool_call"]
 
-    def new_responses_stream(self, *, request, **kw) -> ErgoResponsesStream:
+    def new_responses_stream(self, *, request, tools, **kw) -> ErgoResponsesStream:
         s = _request_stops(request)
         return ErgoResponsesStream(self._resp_parser(stop=s, track_spans=False, **kw))
 
