@@ -180,6 +180,7 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
   const auto lane_id = warp::get_lane_id();
   const auto warp_id = tx / kWarpThreads;
   const auto topk = params.topk;
+  const auto* __restrict__ scores_row = params.scores + bx * params.score_stride;
   // a selected index i maps through this row's table to slot
   // table[i >> page_bits] << page_bits | (i & mask); -1 past what the row has
   const auto* __restrict__ table = params.page_table + bx * params.page_table_stride;
@@ -194,8 +195,7 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
     using zero_vec_t = AlignedVector<uint32_t, 4>;
     static_assert(sizeof(smem.histogram) % sizeof(zero_vec_t) == 0);
     constexpr uint32_t kZeroVecs = sizeof(smem.histogram) / sizeof(zero_vec_t);
-    zero_vec_t zeros;
-    zeros.fill(0);
+    zero_vec_t zeros{};
 #pragma unroll
     for (uint32_t idx = tx; idx < kZeroVecs; idx += C::kBlockSize) {
       zeros.store(smem.histogram, idx);
@@ -203,40 +203,42 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
     if (tx == 0) smem.count_gt_eq = 0;
   }
 
-  // NOTE: we prefetch metadata like seq_len
+  // Wait for primary before reading seq_lens or scores; SMEM clearing above touches no global memory.
+  PDLWaitPrimary<kUsePDL>();
   const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
-  const auto* __restrict__ scores_row = params.scores + bx * params.score_stride;
   if (seq_len <= topk) {  // every element is selected, -1 past the row
-    PDLWaitPrimary<kUsePDL>();
     for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
       out[t] = t < seq_len ? transform(t) : -1;
     }
     return PDLTriggerSecondary<kUsePDL>();
   }
-  PDLWaitPrimary<kUsePDL>();
 
-  // Contiguous slices of whole vectors, balanced so short rows still spread over the block.
-  // Only the last vector of a row can be partial; it is padded with NaNs (see kPadElem).
+  // Lane-strided 128-bit loads (`v = tx + i * kBlockSize`) coalesce warps into full L2 sectors on 16K rows
+  // while preserving early warp exit (`i >= num_my`) on short rows.
   const uint32_t num_vecs = div_ceil(seq_len, C::kVecSize);
   const uint32_t num_full = seq_len / C::kVecSize;
-  const uint32_t vecs_per_thread = num_vecs / C::kBlockSize;
-  const uint32_t vecs_rem = num_vecs % C::kBlockSize;
-  const uint32_t vec_start = tx * vecs_per_thread + min(tx, vecs_rem);
-  const uint32_t num_my = vecs_per_thread + (tx < vecs_rem ? 1 : 0);
+  const uint32_t num_my = (num_vecs + (C::kBlockSize - 1u) - tx) / C::kBlockSize;
   vec_t vecs[C::kMaxVecs];
+  if (tx + (C::kMaxVecs - 1) * C::kBlockSize < num_full) {
 #pragma unroll
-  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
-    if (i >= num_my) break;
-    const auto v = vec_start + i;
-    if (v < num_full) {
-      vecs[i].load(scores_row, v);
-    } else {
-      const auto* ptr = reinterpret_cast<const uint16_t*>(scores_row) + v * C::kVecSize;
-      const auto n = seq_len - v * C::kVecSize;  // in [1, kVecSize)
+    for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
+      vecs[i].load(scores_row, tx + i * C::kBlockSize);
+    }
+  } else {
 #pragma unroll
-      for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
-        vecs[i][j].x = bitcast<bf16_t>(2 * j + 0 < n ? ptr[2 * j + 0] : static_cast<uint16_t>(C::kPadElem));
-        vecs[i][j].y = bitcast<bf16_t>(2 * j + 1 < n ? ptr[2 * j + 1] : static_cast<uint16_t>(C::kPadElem));
+    for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
+      if (i >= num_my) break;
+      const uint32_t v = tx + i * C::kBlockSize;
+      if (v < num_full) {
+        vecs[i].load(scores_row, v);
+      } else {
+        const auto* ptr = reinterpret_cast<const uint16_t*>(scores_row) + v * C::kVecSize;
+        const uint32_t n = seq_len - v * C::kVecSize;  // in [1, kVecSize)
+#pragma unroll
+        for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
+          vecs[i][j].x = bitcast<bf16_t>(2 * j + 0 < n ? ptr[2 * j + 0] : static_cast<uint16_t>(C::kPadElem));
+          vecs[i][j].y = bitcast<bf16_t>(2 * j + 1 < n ? ptr[2 * j + 1] : static_cast<uint16_t>(C::kPadElem));
+        }
       }
     }
   }
@@ -349,11 +351,11 @@ __global__ __launch_bounds__(TopKBF16Config::kBlockSize, TopKBF16Config::kOccupa
 
   uint32_t hits = gt_mask | eq_mask;
   auto* dst = smem.stage + gt_before + eq_start;
-  const uint32_t elem_base = vec_start * C::kVecSize;
+  const uint32_t elem_base = tx * C::kVecSize;
   while (hits != 0) {
-    const auto e = __ffs(hits) - 1;
+    const uint32_t e = __ffs(hits) - 1;
     hits &= hits - 1;
-    *dst++ = elem_base + e;
+    *dst++ = elem_base + (e >> 3) * (C::kBlockSize * C::kVecSize) + (e & 7u);
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -383,16 +385,13 @@ struct TopKBF16Kernel {
     using namespace host;
     using C = TopKBF16Config;
     auto B = SymbolicSize{"batch_size"};
-    auto L = SymbolicSize{"max_seq_len"};
-    auto S = SymbolicSize{"score_stride"};
-    auto K = SymbolicSize{"topk"};
-    auto O = SymbolicSize{"page_indices_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
-    TensorMatcher({B, L})  // scores
-        .with_strides({S, 1})
+    TensorMatcher({B, -1})  // scores
+        .with_strides({-1, 1})
         .with_dtype<bf16_t>()
         .with_device(device_)
+        .ensure_alignment(sizeof(C::vec_t))
         .verify(scores);
     TensorMatcher({B})  // seq_lens
         .with_dtype<int32_t>()
@@ -403,29 +402,30 @@ struct TopKBF16Kernel {
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(page_table);
-    TensorMatcher({B, K})  // page_indices
-        .with_strides({O, 1})
+    TensorMatcher({B, -1})  // page_indices
+        .with_strides({-1, 1})
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(page_indices);
-    CHECK_HOST(std::has_single_bit(page_size)) << "page_size must be a power of 2";
-    CHECK_HOST(L.unwrap() <= C::kMaxSeqLen) << "rows longer than kMaxSeqLen take the streaming top-k";
-    /// NOTE: a row base must stay aligned to the vector width, not just the tensor base.
-    CHECK_HOST(S.unwrap() % C::kVecSize == 0) << "score_stride must keep every row vector-aligned";
-    const auto topk = static_cast<uint32_t>(K.unwrap());
-    CHECK_HOST(topk > 0 && topk <= C::kMaxTopK) << "topk must be in (0, " << C::kMaxTopK << "]";
+    CHECK_HOST(std::has_single_bit(page_size)) << page_size;
+    const auto max_seq_len = scores.size(1);
+    CHECK_HOST(max_seq_len <= C::kMaxSeqLen) << max_seq_len;
+    const auto topk = page_indices.size(1);
+    CHECK_HOST(topk > 0 && topk <= C::kMaxTopK) << topk;
+    const auto batch_size = static_cast<uint32_t>(B.unwrap());
+    if (batch_size == 0) return;
     const auto params = TopKBF16Params{
         .scores = static_cast<const bf16_t*>(scores.data_ptr()),
         .seq_lens = static_cast<const int32_t*>(seq_lens.data_ptr()),
         .page_table = static_cast<const int32_t*>(page_table.data_ptr()),
         .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),
-        .score_stride = S.unwrap(),
+        .score_stride = scores.stride(0),
         .page_table_stride = page_table.stride(0),
-        .page_indices_stride = O.unwrap(),
-        .topk = topk,
+        .page_indices_stride = page_indices.stride(0),
+        .topk = static_cast<uint32_t>(topk),
         .page_bits = static_cast<uint32_t>(std::countr_zero(page_size)),
     };
-    LaunchKernel(static_cast<uint32_t>(B.unwrap()), C::kBlockSize, device_.unwrap())
+    LaunchKernel(batch_size, C::kBlockSize, device_.unwrap())
         .config({.use_pdl = kPDL})
         .launch(topk_bf16_small_kernel<kPDL>, params);
   }
