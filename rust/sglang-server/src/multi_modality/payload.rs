@@ -56,6 +56,7 @@ pub fn resolve_media_work_with_budget(
         mm_hashes: _,
         admission: _,
         cancellation: _,
+        ingress: _,
     } = mm;
     let mut prefetched = prefetched.into_iter();
     let budget = ByteBudget::new(effective_byte_limit(max_request_bytes)?);

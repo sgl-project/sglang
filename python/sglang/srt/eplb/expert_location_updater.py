@@ -26,7 +26,7 @@ from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
     get_global_expert_location_metadata,
 )
-from sglang.srt.runtime_context import get_device
+from sglang.srt.runtime_context import get_context, get_device, get_exec
 from sglang.srt.utils import get_bool_env_var, is_npu
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
@@ -142,6 +142,12 @@ def _update_expert_weights_with_canary(
     return missing_logical_experts_by_layers
 
 
+def _is_flash_rebalance_enabled() -> bool:
+    if get_context().is_config_namespace_published("exec"):
+        return not get_exec().moe.disable_flash_rebalance
+    return True
+
+
 def _update_expert_weights_raw(
     routed_experts_weights_of_layer: Dict[int, List[torch.Tensor]],
     old_expert_location_metadata: ExpertLocationMetadata,
@@ -163,6 +169,21 @@ def _update_expert_weights_raw(
             log_metrics=log_metrics,
             update_layer_fn=update_expert_weights_single_layer,
         )
+
+    if ElasticEPStateManager.instance() is None:
+        from sglang.srt.eplb.flash_rebalance import try_flash_rebalance
+
+        if try_flash_rebalance(
+            routed_experts_weights_of_layer,
+            old_expert_location_metadata,
+            new_expert_location_metadata,
+            update_layer_ids,
+            nnodes,
+            rank,
+            log_metrics=log_metrics,
+            enabled=_is_flash_rebalance_enabled(),
+        ):
+            return {}
 
     temp_buffers = create_temp_buffers(
         routed_experts_weights_of_layer[update_layer_ids[0]]
