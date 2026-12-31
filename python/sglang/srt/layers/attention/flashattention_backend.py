@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
@@ -78,8 +79,8 @@ from sglang.srt.utils import get_compiler_backend
 from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
-    from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
     from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -267,6 +268,52 @@ class FlashAttentionBackend(AttentionBackend):
     # KV-index buffers directly, so it needs no backend-private replay state.
     supports_full_cuda_graph_chunked_prefix = True
 
+    def canary_physical_rows_refusal(
+        self, forward_mode: ForwardMode, *, sub_pool: str = IdSpaceKind.FULL
+    ) -> Optional[str]:
+        if (
+            self.use_mla
+            and self.page_size > 1
+            and forward_mode.is_extend_without_speculative()
+        ):
+            if self.fa_impl_ver == 4 and not get_platform().is_sm100_or_sm110:
+                return "paged FA4 MLA prefill requires SM100/SM110"
+            if (
+                not get_schedule().disable_chunked_prefix_cache
+                and self.mla_page_log is None
+            ):
+                return "paged MLA prefill requires a checked token gather"
+        return None
+
+    def gather_mla_pages(self, requests, starts, lengths, indptr, out):
+        """Check the actual MHA gather against the same table borrowed by the canary."""
+        from sglang.kernels.ops.kv_canary.page_gather import gather_mla_pages
+
+        gather_mla_pages(
+            self.req_to_token,
+            requests,
+            starts,
+            lengths,
+            indptr,
+            out,
+            self.forward_metadata.page_table,
+            self.page_size,
+            self.token_to_kv_pool.size + self.page_size,
+            self.mla_page_log,
+        )
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        meta = getattr(self, "forward_metadata", None)
+        if meta is None:
+            return None
+        if sub_pool == IdSpaceKind.SLIDING_WINDOW:
+            return PhysicalRows.table(
+                meta.swa_page_table, self.page_size, meta.swa_out_cache_loc
+            )
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        return PhysicalRows.table(meta.page_table, self.page_size)
+
     def __init__(
         self,
         model_runner: ModelRunner,
@@ -317,6 +364,12 @@ class FlashAttentionBackend(AttentionBackend):
         # seq_lens_cpu / seq_lens_sum D2H sync is ever needed.
         self.needs_cpu_seq_lens = False
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        canary = getattr(model_runner, "canary_manager", None)
+        self.mla_page_log = (
+            canary.violation_log
+            if self.use_mla and self.page_size > 1 and canary is not None
+            else None
+        )
         self.runner_ids = model_runner.runner_ids
         self.skip_prefill = skip_prefill
         self.attn_cp_size = get_parallel().attn_cp_size

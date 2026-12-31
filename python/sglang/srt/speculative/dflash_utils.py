@@ -198,47 +198,6 @@ def dflash_draft_cell_size_per_token(
     return int(num_kv_heads * kv_dim_per_head * int(draft_num_layers) * dtype_size)
 
 
-def scale_kv_cell_size_per_token_for_dflash(
-    *,
-    target_cell_size_per_token: int,
-    target_num_layers: int,
-    draft_num_layers: int,
-    draft_cell_size_per_token: Optional[int] = None,
-) -> int:
-    """Compute bytes/token budget for combined target+draft KV pools (DFLASH).
-
-    DFLASH runs a separate draft runner with its own KV pool. The target runner's
-    token capacity must fit both pools in aggregate.
-
-    Returns:
-        Approximate per-token bytes for (target KV + draft KV), expressed as a
-        scaled version of `target_cell_size_per_token`, unless an explicit
-        `draft_cell_size_per_token` is provided (in which case we sum them).
-    """
-    if target_cell_size_per_token <= 0:
-        raise ValueError(
-            "target_cell_size_per_token must be positive, "
-            f"got {target_cell_size_per_token}."
-        )
-
-    if draft_cell_size_per_token is not None:
-        draft_cell_size_per_token = int(draft_cell_size_per_token)
-        if draft_cell_size_per_token <= 0:
-            raise ValueError(
-                "draft_cell_size_per_token must be positive when provided, "
-                f"got {draft_cell_size_per_token}."
-            )
-        return int(target_cell_size_per_token) + int(draft_cell_size_per_token)
-
-    if target_num_layers <= 0 or draft_num_layers <= 0:
-        return int(target_cell_size_per_token)
-
-    total_layers = int(target_num_layers) + int(draft_num_layers)
-    return (
-        int(target_cell_size_per_token) * int(total_layers) + int(target_num_layers) - 1
-    ) // int(target_num_layers)
-
-
 def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
