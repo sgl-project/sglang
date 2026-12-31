@@ -1954,6 +1954,9 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Disable fused StandardDispatcher EP expert-ID remap and padded-row masking
+    # in moe_fused_gate.
+    SGLANG_DISABLE_FUSED_EP_REMAP = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM Mega MoE

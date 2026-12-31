@@ -72,6 +72,9 @@ def _router_triton_kernel(
     stride_pm,
     stride_pk,
     stride_split,
+    HAS_EP_REMAP: tl.constexpr = False,
+    EP_START: tl.constexpr = 0,
+    EP_END: tl.constexpr = 0,
 ) -> None:
     # Row-tiled: each program handles BLOCK_M rows; all reductions run along the
     # expert (N) axis. Tiling rows keeps CTAs large enough to stay occupancy-bound
@@ -256,11 +259,15 @@ def _router_triton_kernel(
             selected_vals = selected_vals / norm
     if APPLY_SCALE:
         selected_vals = selected_vals * routed_scaling_factor
+    if HAS_EP_REMAP:
+        in_local = (selected_idx >= EP_START) & (selected_idx < EP_END)
+        selected_idx = tl.where(in_local, selected_idx - EP_START, -1)
     if K_ROUTED < K:
         # The shared expert's contribution is independent of routed normalization.
         is_shared = (offs_k[None, :] >= K_ROUTED) & mask_k_total[None, :]
         shared_weight = 1.0 if APPLY_SCALE else 1.0 / routed_scaling_factor
-        shared_idx = (N + (offs_k - K_ROUTED)).to(tl.int32)[None, :]
+        shared_base = (EP_END - EP_START) if HAS_EP_REMAP else N
+        shared_idx = (shared_base + (offs_k - K_ROUTED)).to(tl.int32)[None, :]
         selected_vals = tl.where(is_shared, shared_weight, selected_vals)
         selected_idx = tl.where(is_shared, shared_idx, selected_idx)
     if HAS_PADDING or HAS_DP_ROWS:
@@ -331,6 +338,8 @@ def moe_fused_gate(
     packed_out: Optional[torch.Tensor] = None,
     sqrtsoftplus_log1p: bool = False,
     aot_gate_numerics: bool = False,
+    ep_start: Optional[int] = None,
+    ep_end: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Triton fused router: scoring + bias + topk + (optional) renorm/scale.
 
@@ -351,6 +360,8 @@ def moe_fused_gate(
     ``moe_fused_gate`` bit for bit: the sigmoid through a correctly rounded
     reciprocal, and renormalization by the reciprocal of the sum accumulated in
     selection order. Router implementations with different rounding are bypassed.
+    ``ep_start`` / ``ep_end`` fuse contiguous EP local expert-ID remapping
+    (mapping non-local routed experts to ``-1``) into the router output.
     """
     scoring_func = scoring_func.lower()
     scoring_func_int = _SCORING_FUNC_MAP.get(scoring_func)
@@ -389,6 +400,14 @@ def moe_fused_gate(
             "scores and bias must have same num_experts"
         )
     assert topk > num_fused_shared_experts, "topk must be > num_fused_shared_experts"
+    if ep_start is not None or ep_end is not None:
+        assert ep_start is not None and ep_end is not None, (
+            "ep_start and ep_end must both be specified"
+        )
+        assert 0 <= ep_start <= ep_end <= scores.size(1), (
+            f"invalid EP slice [{ep_start}, {ep_end}) for {scores.size(1)} experts"
+        )
+    has_ep_remap = ep_start is not None
     if input_ids is not None:
         assert bias_alt is not None and bias_alt_token_id is not None
         assert bias is not None and bias_alt.shape == bias.shape
@@ -413,6 +432,7 @@ def moe_fused_gate(
     # kernel at [1..8192, 896] top-16 on B200.
     if (
         split_k == 1
+        and not has_ep_remap
         and scoring_func == "sigmoid"
         and not aot_gate_numerics
         and num_fused_shared_experts == 0
@@ -442,6 +462,7 @@ def moe_fused_gate(
     # approximate sigmoid reciprocal does not preserve the AOT gate's rounding.
     if (
         split_k == 1
+        and not has_ep_remap
         and not aot_gate_numerics
         and moe_softcapping == 0.0
         and moe_route_warp.covered(
@@ -564,6 +585,9 @@ def moe_fused_gate(
         stride_pm=packed_out.stride(0) if packed_out is not None else 0,
         stride_pk=packed_out.stride(1) if packed_out is not None else 0,
         stride_split=stride_split,
+        HAS_EP_REMAP=has_ep_remap,
+        EP_START=0 if ep_start is None else int(ep_start),
+        EP_END=0 if ep_end is None else int(ep_end),
         num_warps=num_warps,
         **extra,
     )

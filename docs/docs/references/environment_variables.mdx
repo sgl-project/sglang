@@ -65,6 +65,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR` | Skip-softmax threshold scale factor for TRT-LLM prefill attention in flashinfer. `None` means standard attention. See https://arxiv.org/abs/2512.12087 | `None` |
 | `SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR` | Skip-softmax threshold scale factor for TRT-LLM decode attention in flashinfer. `None` means standard attention. See https://arxiv.org/abs/2512.12087 | `None` |
 | `SGLANG_USE_SGL_FA3_KERNEL` | Use the sgl-fa3 wheel implementation for FlashAttention v3 instead of the kernels-hub build | `true` |
+| `SGLANG_DISABLE_FUSED_EP_REMAP` | Disable fusing `StandardDispatcher` expert-parallel global-to-local expert-ID remapping and padded-row masking into `moe_fused_gate` | `false` |
 
 
 ### Idle power on NVIDIA GPUs (`CUDA_DISABLE_PERF_BOOST`)
