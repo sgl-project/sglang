@@ -23,6 +23,7 @@ from PIL import ExifTags, Image
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache.digest import dataclass_items, media_identity
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -340,41 +341,63 @@ def fast_uncached_media_identity(
     return None
 
 
-def snapshot_media(media: Any, *, apply_exif_orientation: bool = True) -> MediaSnapshot:
+def snapshot_media(
+    media: Any,
+    *,
+    modality: Modality = Modality.IMAGE,
+    apply_exif_orientation: bool = True,
+) -> MediaSnapshot:
     """Snapshot media and hash exactly what will be handed to the decoder.
 
     Paths and URLs are deliberately not identities. They are resolved to bytes
     on every untrusted lookup, so changing their contents produces a cache miss.
     """
-    from sglang.srt.multimodal.media_io import ImageData
+    from sglang.srt.multimodal.media_io import (
+        CLIENT_MEDIA_EXCEPTIONS,
+        ImageData,
+        VideoData,
+        get_video_bytes,
+        shorten_media_source,
+    )
 
-    if isinstance(media, ImageData):
+    is_video = modality == Modality.VIDEO
+    wrapper_cls, media_key = (VideoData, "video") if is_video else (ImageData, "image")
+    if isinstance(media, wrapper_cls):
         media = media.url
     elif isinstance(media, Mapping) and "format" not in media:
-        if "url" in media:
-            media = media["url"]
-        elif "image" in media:
-            media = media["image"]
+        media = media.get("url", media.get(media_key, media))
 
     if isinstance(media, (str, bytes)):
-        from sglang.srt.multimodal.media_io import (
-            CLIENT_MEDIA_EXCEPTIONS,
-            shorten_media_source,
-        )
-
         try:
-            payload = read_media_bytes(media)
+            payload = get_video_bytes(media) if is_video else read_media_bytes(media)
         except CLIENT_MEDIA_EXCEPTIONS as e:
             raise ValueError(
                 f"Could not load media {shorten_media_source(str(media))}: {e}"
             ) from e
         return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
-    if isinstance(media, Image.Image):
-        return _snapshot_pil(media, apply_exif_orientation=apply_exif_orientation)
     if isinstance(media, torch.Tensor):
         return _snapshot_tensor(media)
     if isinstance(media, np.ndarray):
         return _snapshot_ndarray(media)
+    if is_video and isinstance(media, (list, tuple)):
+        if not media:
+            raise ValueError("Video frame sequence must not be empty")
+        frame_snaps = [
+            snapshot_media(frame, apply_exif_orientation=apply_exif_orientation)
+            for frame in media
+        ]
+        digest = _hash_parts(
+            b"video-frames",
+            *(snap.content_digest.encode() for snap in frame_snaps),
+        )
+        return MediaSnapshot(
+            [snap.data for snap in frame_snaps],
+            digest,
+            sum(snap.size_bytes for snap in frame_snaps),
+            "frames",
+        )
+    if not is_video and isinstance(media, Image.Image):
+        return _snapshot_pil(media, apply_exif_orientation=apply_exif_orientation)
     raise TypeError(f"Unsupported media identity input: {type(media).__name__}")
 
 
