@@ -13,6 +13,7 @@ use std::time::Instant;
 use futures::future::BoxFuture;
 use sgl_kv_indexer::{PrefixIndex, PrefixIndexError, PrefixOutcome};
 use tokio::sync::OnceCell;
+use tracing::Instrument;
 
 use crate::config::{AffinityConfig, AffinityMode, BalancedBy};
 use crate::discovery::WorkerId;
@@ -65,9 +66,17 @@ impl CacheSource {
         };
         let (index, oracle) = match self {
             Self::Local(provider) => {
-                return Ok(provider
-                    .match_request_tokens(tokens, namespace)
-                    .map(Arc::new))
+                let span = crate::server::spans::prefix_lookup_span("internal", None);
+                let lookup = provider.match_request_tokens(tokens, namespace);
+                if let Some(lookup) = &lookup {
+                    crate::server::spans::set_prefix_lookup(
+                        &span,
+                        "internal",
+                        lookup.query_blocks,
+                        Ok(&lookup.outcome),
+                    );
+                }
+                return Ok(lookup.map(Arc::new));
             }
             Self::Remote { index, block_size } => (index, block_size),
         };
@@ -78,7 +87,10 @@ impl CacheSource {
         if query_blocks == 0 {
             return Ok(None);
         }
-        match index.match_prefix(hashes).await {
+        let span = crate::server::spans::prefix_lookup_span("client", index.endpoint());
+        let matched = index.match_prefix(hashes).instrument(span.clone()).await;
+        crate::server::spans::set_prefix_lookup(&span, "client", query_blocks, matched.as_ref());
+        match matched {
             Ok(outcome) => Ok(Some(Arc::new(PrefixLookupResult {
                 outcome,
                 query_blocks,
@@ -242,6 +254,7 @@ impl CacheAwarePolicy {
             && config.cache_affinity_min_match_ratio.is_none_or(unit)
             && config.load_factor.is_finite()
             && config.load_factor >= 1.0
+            && config.min_load_choices > 0
             && config.worker_queue_limit.is_none()
             && config.saturation_queue_floor.is_none()
             && config.replica_index.is_some() == config.replica_count.is_some()
@@ -256,7 +269,10 @@ impl CacheAwarePolicy {
         }
         Ok(Self {
             source,
-            fallback: Arc::new(PowerOfTwoPolicy::new(Arc::clone(&engine_load))),
+            fallback: Arc::new(
+                PowerOfTwoPolicy::new(Arc::clone(&engine_load))
+                    .with_choices(config.min_load_choices),
+            ),
             engine_load,
             config,
             turn: AtomicUsize::new(rand::random()),
