@@ -175,6 +175,78 @@ class TestSiluFp4QuantFusionCompressedTensors(CustomTestCase):
         mlp.down_proj.input_scale_inv = torch.tensor([7.0])
         self.assertEqual(self._fused_scale(mlp), [7.0])
 
+    def test_reuses_masked_m_tensor_across_mlps_on_same_device(self):
+        mlp_a = self._mlp(None, None)
+        mlp_b = self._mlp(None, None)
+        mlp_a.down_proj.input_scale_inv = torch.tensor([1.0])
+        mlp_b.down_proj.input_scale_inv = torch.tensor([2.0])
+        seen_masked_m = []
+
+        def fake_kernel(x, masked_m, global_scale):
+            seen_masked_m.append(masked_m)
+            m, k = x.shape[1], x.shape[2] // 2
+            return (
+                torch.zeros(m, k // 2, 1, dtype=torch.uint8),
+                torch.zeros(32, 4, 1, 4, k // 64, 1, dtype=torch.uint8),
+            )
+
+        flashinfer = SimpleNamespace(
+            silu_and_mul_scaled_nvfp4_experts_quantize=fake_kernel
+        )
+        with patch.dict(sys.modules, {"flashinfer": flashinfer}):
+            silu_and_mul_fp4_quant(mlp_a, torch.zeros(16, 256, dtype=torch.bfloat16))
+            silu_and_mul_fp4_quant(mlp_b, torch.zeros(16, 256, dtype=torch.bfloat16))
+        self.assertEqual(len(seen_masked_m), 2)
+        self.assertIs(seen_masked_m[0], seen_masked_m[1])
+        self.assertEqual(seen_masked_m[0].tolist(), [16])
+
+    def test_nvfp4_norm_quant_skips_lora_and_reads_live_scale(self):
+        from sglang.srt.layers.quantization.nvfp4_norm_quant_fusion import (
+            can_enable_nvfp4_norm_quant_fusion,
+            get_nvfp4_input_scale,
+        )
+
+        linear = SimpleNamespace(
+            quant_method=None,
+            scheme=CompressedTensorsW4A4Fp4(),
+            input_size_per_partition=128,
+            input_global_scale=torch.tensor(3.0),
+        )
+        with (
+            patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.is_cuda",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.get_platform",
+                return_value=SimpleNamespace(is_sm100=True),
+            ),
+            patch(
+                "sglang.srt.layers.quantization.fp4_utils.get_fp4_gemm_runner_backend",
+                return_value=Fp4GemmRunnerBackend.FLASHINFER_CUTLASS,
+            ),
+        ):
+            with patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.get_lora",
+                return_value=SimpleNamespace(enable_lora=False, lora_paths=None),
+            ):
+                self.assertTrue(can_enable_nvfp4_norm_quant_fusion(linear))
+            with patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.get_lora",
+                return_value=SimpleNamespace(enable_lora=True, lora_paths=None),
+            ):
+                self.assertFalse(can_enable_nvfp4_norm_quant_fusion(linear))
+            with patch(
+                "sglang.srt.layers.quantization.nvfp4_norm_quant_fusion.get_lora",
+                return_value=SimpleNamespace(enable_lora=False, lora_paths={"a": "/x"}),
+            ):
+                self.assertFalse(can_enable_nvfp4_norm_quant_fusion(linear))
+
+        self.assertEqual(get_nvfp4_input_scale(linear).item(), 3.0)
+        updated = torch.tensor(9.5)
+        linear.input_global_scale = updated
+        self.assertIs(get_nvfp4_input_scale(linear), updated)
+
     @staticmethod
     def _fused_scale(mlp) -> list:
         seen = {}

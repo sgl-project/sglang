@@ -1115,9 +1115,9 @@ class TestTheFfnInputReduction(CustomTestCase):
 
 
 class TestNvfp4QuantizedReadGuard(CustomTestCase):
-    """NVFP4 norm+quant fusion is gated on quant_format='nvfp4' and
-    boundary.reads_quantized(forward_batch), so DP attention and any other
-    post-read row movement always receive a plain bf16 tensor."""
+    """NVFP4 norm+quant fusion is gated on planned EntryPath.reads_quantized,
+    so DP attention and any other post-read row movement always receive a plain
+    bf16 tensor, while hooks and forced fused-op backends fall back to the norm."""
 
     def test_dp_attention_ffn_boundary_never_hands_dp_gather_a_tuple(self):
         from sglang.srt.layers.layernorm import GemmaRMSNorm
@@ -1135,6 +1135,7 @@ class TestNvfp4QuantizedReadGuard(CustomTestCase):
                     nvfp4_keep_bf16=keep_bf16,
                 )
                 norm = GemmaRMSNorm(HIDDEN).to(dtype=torch.bfloat16)
+                norm._forward_method = norm.forward_cuda
                 parallel = parallel_of(attn_dp=2, attn_tp=1)
                 gathered_inputs = []
 
@@ -1152,7 +1153,7 @@ class TestNvfp4QuantizedReadGuard(CustomTestCase):
                     ),
                     patch_communicator("is_allocation_symmetric", lambda: False),
                     patch(
-                        "sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant.fused_rmsnorm_nvfp4_quant",
+                        "sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant.fused_gemma_rmsnorm_nvfp4_quant",
                         side_effect=AssertionError("must not run before dp_gather"),
                     ),
                 ):
@@ -1175,7 +1176,8 @@ class TestNvfp4QuantizedReadGuard(CustomTestCase):
                         torch.ones(2, HIDDEN, dtype=torch.bfloat16), comm.PLAIN_ADD
                     )
                     batch.residual_stream = stream
-                    out = ffn_b.prepare(hidden, batch, quant_format="")
+                    norm._forward_method = norm.forward_native
+                    out = ffn_b.prepare(hidden, batch)
                     self.assertIsInstance(out, torch.Tensor)
                     self.assertEqual(len(gathered_inputs), 1)
                     stream2 = ResidualStream(
@@ -1188,7 +1190,11 @@ class TestNvfp4QuantizedReadGuard(CustomTestCase):
                     with self.assertRaises(NotImplementedError):
                         ffn_b.prepare(hidden2, batch, quant_format="nvfp4")
 
-    def test_non_dp_boundary_reads_quantized_and_gates_on_quant_format(self):
+    def test_non_dp_boundary_uses_planned_default_and_respects_hooks_and_forced_backend(
+        self,
+    ):
+        from sglang.kernels.fused_op import set_fused_op_backend
+        from sglang.kernels.spec import KernelBackend
         from sglang.srt.layers.layernorm import GemmaRMSNorm
 
         batch = SimpleNamespace(
@@ -1217,9 +1223,9 @@ class TestNvfp4QuantizedReadGuard(CustomTestCase):
                 return_value=torch.ones(1, dtype=torch.float32),
             ),
             patch(
-                "sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant.fused_rmsnorm_nvfp4_quant",
+                "sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant.fused_gemma_rmsnorm_nvfp4_quant",
                 return_value=(fake_fp4, None),
-            ) as fused_mock,
+            ),
         ):
             with layer_stack():
                 attn_b, ffn_b = append_stages(
@@ -1229,19 +1235,59 @@ class TestNvfp4QuantizedReadGuard(CustomTestCase):
             self.assertTrue(attn_b.reads_quantized(batch))
             self.assertTrue(ffn_b.reads_quantized(batch))
 
+            # Non-DP prepare automatically requests planned default_quant_format="nvfp4".
+            norm._forward_method = norm.forward_cuda
+            stream = ResidualStream(torch.ones(2, HIDDEN, dtype=torch.bfloat16))
+            hidden = stream.record(
+                torch.ones(2, HIDDEN, dtype=torch.bfloat16), comm.PLAIN_ADD
+            )
+            batch.residual_stream = stream
+            quant_out = ffn_b.prepare(hidden, batch)
+            self.assertIs(quant_out, fake_fp4)
+
+            # Direct read with quant_format="" still returns a plain bf16 tensor.
+            norm._forward_method = norm.forward_native
             x = torch.ones(2, HIDDEN, dtype=torch.bfloat16)
             res = torch.ones(2, HIDDEN, dtype=torch.bfloat16)
             plain_out, _ = ffn_read.update_and_read(
                 comm.PLAIN_ADD, x.clone(), res.clone(), norm, quant_format=""
             )
             self.assertIsInstance(plain_out, torch.Tensor)
-            fused_mock.assert_not_called()
 
-            quant_out, _ = ffn_read.update_and_read(
-                comm.PLAIN_ADD, x.clone(), res.clone(), norm, quant_format="nvfp4"
+            # Forward hook on norm bypasses fused NVFP4 path and fires the hook.
+            norm._forward_method = norm.forward_cuda
+            hook_fired = []
+            handle = norm.register_forward_hook(
+                lambda m, inp, out: hook_fired.append(1)
             )
-            self.assertIs(quant_out, fake_fp4)
-            fused_mock.assert_called_once()
+            try:
+                with patch.object(norm, "_forward_impl", norm.forward_native):
+                    hook_out, _ = ffn_read.update_and_read(
+                        comm.PLAIN_ADD,
+                        x.clone(),
+                        res.clone(),
+                        norm,
+                        quant_format="nvfp4",
+                    )
+                self.assertIsInstance(hook_out, torch.Tensor)
+                self.assertEqual(hook_fired, [1])
+            finally:
+                handle.remove()
+
+            # Forced fused-op backend (SGLANG_FORCE_FUSED_OP_BACKEND=torch) falls back.
+            set_fused_op_backend(KernelBackend.TORCH)
+            try:
+                with patch.object(norm, "_forward_impl", norm.forward_native):
+                    forced_out, _ = ffn_read.update_and_read(
+                        comm.PLAIN_ADD,
+                        x.clone(),
+                        res.clone(),
+                        norm,
+                        quant_format="nvfp4",
+                    )
+                self.assertIsInstance(forced_out, torch.Tensor)
+            finally:
+                set_fused_op_backend(None)
 
 
 class TestIHCGates(CustomTestCase):

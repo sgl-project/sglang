@@ -78,6 +78,9 @@ def can_run_silu_fp4_quant_fusion(
     )
 
 
+_MASKED_M_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
 def silu_and_mul_fp4_quant(
     mlp: torch.nn.Module, gate_up: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -96,10 +99,14 @@ def silu_and_mul_fp4_quant(
             scale = down.input_scale_inv
         mlp._down_input_scale_inv_1d = scale.reshape(1)
     num_tokens = gate_up.shape[0]
-    masked_m = mlp._masked_m_cache.get(num_tokens)
+    key = (gate_up.device, num_tokens)
+    masked_m = _MASKED_M_CACHE.get(key)
     if masked_m is None:
-        masked_m = torch.tensor([num_tokens], dtype=torch.int32, device=gate_up.device)
-        mlp._masked_m_cache[num_tokens] = masked_m
+        masked_m = torch.full(
+            (1,), num_tokens, dtype=torch.int32, device=gate_up.device
+        )
+        if not (gate_up.is_cuda and torch.cuda.is_current_stream_capturing()):
+            _MASKED_M_CACHE[key] = masked_m
     y_fp4, y_sf = silu_and_mul_scaled_nvfp4_experts_quantize(
         gate_up.unsqueeze(0),
         masked_m,

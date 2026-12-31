@@ -311,6 +311,7 @@ def _run_entry(
     written: bool = False,
     update: ResidualUpdate = PLAIN_ADD,
     read_context=None,
+    default_quant_format: str = "",
     **call,
 ):
     """A boundary's half into a stage: complete what the value carries, a sum
@@ -321,6 +322,8 @@ def _run_entry(
     whose declared sum is already completed uses ``completed_step`` instead;
     a pending declared sum must match ``expected_sum``. ``call`` is what the stage's read takes (the attention's
     ``quant_format`` and ``post_residual_addition``)."""
+    if default_quant_format and not call.get("quant_format"):
+        call["quant_format"] = default_quant_format
     bind = read.bind
     if bind is not None:
         bound = bind_read(read, forward_batch, read_context)
@@ -649,17 +652,19 @@ def _no_quantized_read(quant_format: str, step: str) -> None:
 _QUANTIZED_READ_STEPS = (_reduce_update_read, _update_read)
 
 
-def reads_quantized(entry: EntryPath) -> bool:
-    """Whether every step ``entry`` may run takes ``quant_format``, with no
-    move of the input after it."""
-    if entry.input_move is not None or not isinstance(entry.prepare, partial):
+def entry_reads_quantized(input_move, *steps) -> bool:
+    """Whether every bound entry step takes ``quant_format``, with no move of
+    the input after it."""
+    if input_move is not None:
         return False
-    steps = (
-        entry.prepare.keywords.get(name)
-        for name in ("step", "completed_step", "written_step")
-    )
     return all(
         step is None
         or (isinstance(step, partial) and step.func in _QUANTIZED_READ_STEPS)
         for step in steps
     )
+
+
+def reads_quantized(entry: EntryPath) -> bool:
+    """Whether every step ``entry`` may run takes ``quant_format``, with no
+    move of the input after it."""
+    return entry.reads_quantized

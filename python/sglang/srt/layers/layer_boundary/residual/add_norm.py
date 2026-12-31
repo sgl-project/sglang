@@ -437,33 +437,37 @@ class NormQuantReadout:
             quant_format != "nvfp4"
             or self.nvfp4_consumer is None
             or post_residual_addition is not None
-            or not isinstance(norm, (GemmaRMSNorm, RMSNorm))
-            or not getattr(norm, "has_weight", True)
+            or type(norm) is not GemmaRMSNorm
+            or (norm._forward_method or norm._resolve_forward_method())
+            != norm.forward_cuda
+            or norm.is_torch_compile
+            or bool(norm._forward_hooks)
+            or bool(norm._forward_pre_hooks)
+            or bool(nn.modules.module._global_forward_hooks)
+            or bool(nn.modules.module._global_forward_pre_hooks)
             or norm.weight.dtype != torch.bfloat16
         ):
             return None
+        from sglang.kernels.fused_op import get_fused_op_backend
         from sglang.srt.layers.quantization.nvfp4_norm_quant_fusion import (
             can_run_nvfp4_norm_quant,
             get_nvfp4_input_scale,
         )
 
-        if not can_run_nvfp4_norm_quant(self.nvfp4_consumer, x):
-            return None
-        if residual is not None and not can_run_nvfp4_norm_quant(
-            self.nvfp4_consumer, residual
+        if get_fused_op_backend() is not None or not can_run_nvfp4_norm_quant(
+            self.nvfp4_consumer, x, residual
         ):
             return None
         from sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant import (
-            fused_rmsnorm_nvfp4_quant,
+            fused_gemma_rmsnorm_nvfp4_quant,
         )
 
-        fp4_pair, normed = fused_rmsnorm_nvfp4_quant(
+        fp4_pair, normed = fused_gemma_rmsnorm_nvfp4_quant(
             x,
             norm.weight,
             get_nvfp4_input_scale(self.nvfp4_consumer),
             norm.variance_epsilon,
             residual=residual,
-            add_one=isinstance(norm, GemmaRMSNorm),
             return_normed=self.nvfp4_keep_bf16,
         )
         out = (normed, fp4_pair) if self.nvfp4_keep_bf16 else fp4_pair

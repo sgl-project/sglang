@@ -304,7 +304,6 @@ class Qwen2MoeMLP(nn.Module):
         # fused path replaces act_fn + the down_proj input quantization with a
         # single kernel and hands down_proj a prequantized (fp4, scale) tuple.
         self._enable_silu_fp4_quant_fusion = False
-        self._masked_m_cache: dict = {}
         # Lazily derived after weight load (input_scale_inv does not exist yet
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None

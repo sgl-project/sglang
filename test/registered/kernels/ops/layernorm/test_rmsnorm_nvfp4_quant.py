@@ -1,4 +1,4 @@
-"""Tests for SM100+ fused RMSNorm / GemmaRMSNorm / GatedRMSNorm + NVFP4 swizzled quant."""
+"""Tests for SM100+ fused GemmaRMSNorm / GatedRMSNorm + NVFP4 swizzled quant."""
 
 import pytest
 import torch
@@ -7,9 +7,9 @@ from flashinfer import fp4_quantize
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
 from sglang.kernels.ops.layernorm.rmsnorm_nvfp4_quant import (
     fused_gated_rmsnorm_nvfp4_quant,
-    fused_rmsnorm_nvfp4_quant,
+    fused_gemma_rmsnorm_nvfp4_quant,
 )
-from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
@@ -23,13 +23,11 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("hidden_size", [2048, 3584, 4096])
 @pytest.mark.parametrize("num_tokens", [0, 1, 7, 128, 129, 768])
 @pytest.mark.parametrize("has_residual", [False, True])
-@pytest.mark.parametrize("add_one", [False, True])
-def test_fused_rmsnorm_nvfp4_quant_matches_flashinfer(
-    hidden_size: int, num_tokens: int, has_residual: bool, add_one: bool
+def test_fused_gemma_rmsnorm_nvfp4_quant_matches_flashinfer(
+    hidden_size: int, num_tokens: int, has_residual: bool
 ):
     torch.manual_seed(hidden_size + num_tokens)
-    norm_cls = GemmaRMSNorm if add_one else RMSNorm
-    norm = norm_cls(hidden_size, eps=1e-6).cuda().to(torch.bfloat16)
+    norm = GemmaRMSNorm(hidden_size, eps=1e-6).cuda().to(torch.bfloat16)
     norm.weight.data.uniform_(-0.2, 0.2)
     scale = torch.tensor([1.25], dtype=torch.float32, device="cuda")
 
@@ -41,22 +39,20 @@ def test_fused_rmsnorm_nvfp4_quant_matches_flashinfer(
     )
 
     res_tst = res.clone() if res is not None else None
-    (fp4_tst, sf_tst), normed_tst = fused_rmsnorm_nvfp4_quant(
+    (fp4_tst, sf_tst), normed_tst = fused_gemma_rmsnorm_nvfp4_quant(
         x,
         norm.weight,
         scale,
         1e-6,
         residual=res_tst,
-        add_one=add_one,
         return_normed=True,
     )
-    (fp4_only, sf_only), normed_none = fused_rmsnorm_nvfp4_quant(
+    (fp4_only, sf_only), normed_none = fused_gemma_rmsnorm_nvfp4_quant(
         x,
         norm.weight,
         scale,
         1e-6,
         residual=res.clone() if res is not None else None,
-        add_one=add_one,
         return_normed=False,
     )
     torch.cuda.synchronize()
@@ -85,13 +81,14 @@ def test_fused_rmsnorm_nvfp4_quant_matches_flashinfer(
     assert torch.equal(sf_tst, sf_ref)
 
 
+@pytest.mark.parametrize("num_heads", [6, 32])
 @pytest.mark.parametrize("num_tokens", [0, 1, 7, 129, 768])
 @pytest.mark.parametrize("strided_z", [False, True])
 def test_fused_gated_rmsnorm_nvfp4_quant_matches_flashinfer(
-    num_tokens: int, strided_z: bool
+    num_heads: int, num_tokens: int, strided_z: bool
 ):
-    torch.manual_seed(13 + num_tokens)
-    num_heads, head_dim = 32, 128
+    torch.manual_seed(13 + num_tokens + num_heads)
+    head_dim = 128
     hidden_size = num_heads * head_dim
     gnorm = RMSNormGated(
         head_dim,

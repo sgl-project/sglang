@@ -317,13 +317,6 @@ def _qwen3_5_ffn_nvfp4_read(mlp: nn.Module) -> NormQuantReadout:
     return NORM_QUANT_READOUT
 
 
-def _nvfp4_quant_format(quant_format: str, boundary, forward_batch) -> str:
-    """Request fused NVFP4 norm+quant only when no post-read row move follows."""
-    if quant_format and boundary.reads_quantized(forward_batch):
-        return quant_format
-    return ""
-
-
 # Single-launch fused QK-GemmaRMSNorm + partial-RoPE + gate-deinterleave kernel,
 # the same Triton kernel the CUDA path uses. It replaces the aiter/HIP 2-kernel
 # prepare (fused_qk_gemma_rmsnorm_with_gate + rotary_emb). Enabled on gfx950 only,
@@ -965,45 +958,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self._forward_input_proj_fused_quant_amd(hidden_states)
 
         if not _use_aiter and isinstance(hidden_states, tuple):
-            hs_bf16, hs_qkvz = hidden_states
-            seq_len, _ = hs_bf16.shape
-            dual_threshold = (
-                0
-                if (
-                    _is_cpu
-                    or _is_npu
-                    or check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
-                )
-                else 1024
-            )
-            if (
-                self.alt_stream is not None
-                and get_is_capture_mode()
-                and seq_len < dual_threshold
-                and _gdn_use_alt_stream
-            ):
-                current_stream = torch.cuda.current_stream()
-                self.alt_stream.wait_stream(current_stream)
-                projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
-                with torch.cuda.stream(self.alt_stream):
-                    projected_states_ba, _ = self.in_proj_ba(hs_bf16)
-                current_stream.wait_stream(self.alt_stream)
-            else:
-                projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
-                projected_states_ba, _ = self.in_proj_ba(hs_bf16)
-            return projected_states_qkvz, projected_states_ba
+            hs_ba, hs_qkvz = hidden_states
+        else:
+            hs_ba = hs_qkvz = hidden_states
 
         if (
             not _use_aiter
+            and hs_qkvz is hs_ba
             and self._fused_in_proj_weight is not None
-            and hidden_states.dtype == torch.bfloat16
+            and hs_ba.dtype == torch.bfloat16
             # Measured on cuBLAS above ~1k rows:
             # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
-            and hidden_states.shape[0] <= 1024
+            and hs_ba.shape[0] <= 1024
         ):
-            fused_out = bf16_gemm_dispatch(
-                hidden_states, self._fused_in_proj_weight, None
-            )
+            fused_out = bf16_gemm_dispatch(hs_ba, self._fused_in_proj_weight, None)
             return (
                 fused_out[:, : self._fused_in_proj_qkvz_width],
                 fused_out[:, self._fused_in_proj_qkvz_width :],
@@ -1018,7 +986,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         else:
             DUAL_STREAM_TOKEN_THRESHOLD = 1024
 
-        seq_len, _ = hidden_states.shape
+        seq_len, _ = hs_ba.shape
         if (
             self.alt_stream is not None
             and get_is_capture_mode()
@@ -1027,22 +995,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         ):
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
-            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
             with torch.cuda.stream(self.alt_stream):
-                projected_states_ba, _ = self.in_proj_ba(hidden_states)
+                projected_states_ba, _ = self.in_proj_ba(hs_ba)
             current_stream.wait_stream(self.alt_stream)
-        elif self._fused_input_proj_cpu_enabled.value:
+        elif hs_qkvz is hs_ba and self._fused_input_proj_cpu_enabled.value:
             projected_states_qkvz, projected_states_ba = (
                 torch.ops.sgl_kernel.fused_input_proj_cpu(
-                    hidden_states,
+                    hs_ba,
                     self.in_proj_qkvz.weight,
                     self.in_proj_ba.weight,
                     True,
                 )
             )
         else:
-            projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            projected_states_ba, _ = self.in_proj_ba(hidden_states)
+            projected_states_qkvz, _ = self.in_proj_qkvz(hs_qkvz)
+            projected_states_ba, _ = self.in_proj_ba(hs_ba)
         return projected_states_qkvz, projected_states_ba
 
     def _forward_input_proj_fused_quant_amd(self, hidden_states):
@@ -1210,6 +1178,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and core_attn_out.dtype == torch.bfloat16
             and z.dtype == torch.bfloat16
             and self.norm.weight.dtype == torch.bfloat16
+            and not bool(self.norm._forward_hooks)
+            and not bool(self.norm._forward_pre_hooks)
+            and not bool(nn.modules.module._global_forward_hooks)
+            and not bool(nn.modules.module._global_forward_pre_hooks)
             and not get_forward().sp_active
             and not hasattr(self.out_proj, "base_layer")
         ):
@@ -1307,15 +1279,8 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             and maybe_enable_nvfp4_norm_quant_fusion(self.linear_attn.in_proj_qkvz)
         )
         boundary_fusions = _layer_fusions(config, is_nextn)
-        self._attn_nvfp4_quant = ""
-        self._ffn_nvfp4_quant = ""
         # A subclass that brings its own residual builds the stages itself.
         if build_stages:
-            ffn_read = _qwen3_5_ffn_nvfp4_read(self.mlp)
-            self._attn_nvfp4_quant = "nvfp4" if accepts_nvfp4_input else ""
-            self._ffn_nvfp4_quant = (
-                "nvfp4" if ffn_read.nvfp4_consumer is not None else ""
-            )
             attn, ffn = self.stage_facts(
                 config,
                 layer_id,
@@ -1326,7 +1291,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                     ),
                     nvfp4_keep_bf16=accepts_nvfp4_input,
                 ),
-                ffn_read=ffn_read,
+                ffn_read=_qwen3_5_ffn_nvfp4_read(self.mlp),
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1343,9 +1308,6 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
-            quant_format=_nvfp4_quant_format(
-                self._attn_nvfp4_quant, self.attn_boundary, forward_batch
-            ),
             capture_gathered=kwargs.get("captured_last_layer_outputs", None),
         )
 
@@ -1359,13 +1321,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            quant_format=_nvfp4_quant_format(
-                self._ffn_nvfp4_quant, self.ffn_boundary, forward_batch
-            ),
-        )
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
@@ -1565,15 +1521,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             and maybe_enable_nvfp4_norm_quant_fusion(self.qkv_proj)
         )
         boundary_fusions = _layer_fusions(config, is_nextn)
-        self._attn_nvfp4_quant = ""
-        self._ffn_nvfp4_quant = ""
         # A subclass that brings its own residual builds the stages itself.
         if build_stages:
-            ffn_read = _qwen3_5_ffn_nvfp4_read(self.mlp)
-            self._attn_nvfp4_quant = "nvfp4" if accepts_nvfp4_input else ""
-            self._ffn_nvfp4_quant = (
-                "nvfp4" if ffn_read.nvfp4_consumer is not None else ""
-            )
             attn, ffn = self.stage_facts(
                 config,
                 layer_id,
@@ -1582,7 +1531,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                     nvfp4_consumer=self.qkv_proj if accepts_nvfp4_input else None,
                     nvfp4_keep_bf16=False,
                 ),
-                ffn_read=ffn_read,
+                ffn_read=_qwen3_5_ffn_nvfp4_read(self.mlp),
             )
             self.attn_boundary, self.ffn_boundary = append_stages(
                 (attn, self.input_layernorm, {"fusions": boundary_fusions}),
@@ -1848,9 +1797,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
-            quant_format=_nvfp4_quant_format(
-                self._attn_nvfp4_quant, self.attn_boundary, forward_batch
-            ),
             capture_gathered=captured_last_layer_outputs,
         )
 
@@ -1865,13 +1811,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            quant_format=_nvfp4_quant_format(
-                self._ffn_nvfp4_quant, self.ffn_boundary, forward_batch
-            ),
-        )
+        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 hidden_states = self.mlp(

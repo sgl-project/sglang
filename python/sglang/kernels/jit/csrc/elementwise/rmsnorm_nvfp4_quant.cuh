@@ -1,5 +1,5 @@
 /**
- * \brief Fused (Residual Add +) RMSNorm / GemmaRMSNorm + static NVFP4 quantization
+ * \brief Fused (Residual Add +) GemmaRMSNorm + static NVFP4 quantization
  *        and fused Gated RMSNorm (GDN) + static NVFP4 quantization with direct
  *        128x4 swizzled E4M3 scale-factor layout for Blackwell (SM100+) FP4 GEMM.
  *
@@ -13,6 +13,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/cta.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/runtime.cuh>
@@ -58,12 +59,6 @@ namespace device::rmsnorm_nvfp4_quant {
 
 inline constexpr int kBlock = 16;
 
-SGL_DEVICE float rcp_approx_ftz(float a) {
-  float r;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
-  return r;
-}
-
 SGL_DEVICE float mul_f32(float a, float b) {
   float r;
   asm("mul.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
@@ -86,7 +81,8 @@ SGL_DEVICE float output_scale_static(uint32_t fp8, float block_max, float global
   if (block_max == 0.0f) return 0.0f;
   fp8_e4m3_t sf;
   sf.__x = static_cast<uint8_t>(fp8);
-  return rcp_approx_ftz(mul_f32(static_cast<float>(sf), rcp_approx_ftz(global_scale)));
+  return activation::ptx::rcp_approx_ftz(
+      mul_f32(static_cast<float>(sf), activation::ptx::rcp_approx_ftz(global_scale)));
 }
 
 SGL_DEVICE uint32_t cvt_e2m1x8(const float* v) {
@@ -148,9 +144,9 @@ SGL_DEVICE void quantize_block16_and_store(
 
 }  // namespace device::rmsnorm_nvfp4_quant
 
-template <int64_t kHidden, int kNumThreads, bool kUsePDL, bool kHasResidual, bool kAddOne, bool kNormedOut>
+template <int64_t kHidden, int kNumThreads, bool kUsePDL, bool kHasResidual, bool kNormedOut>
 __global__ void __launch_bounds__(kNumThreads)
-    rmsnorm_nvfp4_quant_kernel(const __grid_constant__ RmsNormNvfp4QuantParams params) {
+    gemma_rmsnorm_nvfp4_quant_kernel(const __grid_constant__ RmsNormNvfp4QuantParams params) {
   using namespace device;
   using namespace device::rmsnorm_nvfp4_quant;
 
@@ -233,7 +229,7 @@ __global__ void __launch_bounds__(kNumThreads)
   sum_sq = cta::reduce_sum<kNumThreads>(sum_sq, smem);
   const float rstd = math::rsqrt(sum_sq / static_cast<float>(kHidden) + params.eps);
   const float encode_scale = params.global_scale[0];
-  const float fp4_max_rcp = rcp_approx_ftz(6.0f);
+  const float fp4_max_rcp = activation::ptx::rcp_approx_ftz(6.0f);
   auto* __restrict__ fp4_row = static_cast<uint64_t*>(params.fp4_out) + row * kBlocks;
 
 #pragma unroll
@@ -248,13 +244,8 @@ __global__ void __launch_bounds__(kNumThreads)
       for (int q = 0; q < kBlock / 2; ++q) {
         fp32x2_t v = vals[p][q];
         const auto wf = cast<fp32x2_t>(q < 4 ? w_lo[q] : w_hi[q - 4]);
-        if constexpr (kAddOne) {
-          v.x = (v.x * rstd) * (1.0f + wf.x);
-          v.y = (v.y * rstd) * (1.0f + wf.y);
-        } else {
-          v.x = (v.x * rstd) * wf.x;
-          v.y = (v.y * rstd) * wf.y;
-        }
+        v.x = (v.x * rstd) * (1.0f + wf.x);
+        v.y = (v.y * rstd) * (1.0f + wf.y);
         normed[q] = cast<bf16x2_t>(v);
       }
       if constexpr (kNormedOut) {
@@ -317,7 +308,8 @@ __global__ void __launch_bounds__(kNumThreads)
   auto* __restrict__ fp4_row = static_cast<uint64_t*>(params.fp4_out) + row * kBlocks;
 
   const float encode_scale = params.global_scale[0];
-  const float fp4_max_rcp = rcp_approx_ftz(6.0f);
+  const float fp4_max_rcp = activation::ptx::rcp_approx_ftz(6.0f);
+  const unsigned head_mask = 0xffu << ((static_cast<unsigned>(threadIdx.x) & 31u) & ~7u);
 
   // Load weight slice [lane_in_head * 16 .. +16) once; shared across all heads.
   BF16Vec w_lo, w_hi;
@@ -351,10 +343,11 @@ __global__ void __launch_bounds__(kNumThreads)
       sum_sq = fmaf(xv[q].x, xv[q].x, sum_sq);
       sum_sq = fmaf(xv[q].y, xv[q].y, sum_sq);
     }
-    // 8-lane sub-warp butterfly reduction (kHeadBlocks == 8).
-    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 4);
-    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 2);
-    sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, 1);
+    // 8-lane sub-warp butterfly reduction (kHeadBlocks == 8); mask only this head's lanes
+    // so partially populated tail warps (e.g. 6 local heads at TP8) stay well-defined.
+    sum_sq += __shfl_xor_sync(head_mask, sum_sq, 4);
+    sum_sq += __shfl_xor_sync(head_mask, sum_sq, 2);
+    sum_sq += __shfl_xor_sync(head_mask, sum_sq, 1);
     const float rstd = math::rsqrt(sum_sq / static_cast<float>(kHeadDim) + params.eps);
 
     bf16x2_t normed[kBlock / 2];
@@ -374,10 +367,10 @@ __global__ void __launch_bounds__(kNumThreads)
   PDLTriggerSecondary<kUsePDL>();
 }
 
-template <int64_t kHidden, int kNumThreads, bool kUsePDL, bool kHasResidual, bool kAddOne, bool kNormedOut>
-struct RmsNormNvfp4Quant {
-  static void run(
-      const tvm::ffi::TensorView x,
+template <int64_t kHidden, int kNumThreads, bool kUsePDL, bool kHasResidual, bool kNormedOut>
+struct GemmaRmsNormNvfp4Quant {
+  static void
+  run(const tvm::ffi::TensorView x,
       const tvm::ffi::Optional<tvm::ffi::TensorView> residual,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView global_scale,
@@ -433,14 +426,14 @@ struct RmsNormNvfp4Quant {
     const auto device = device_.unwrap();
     LaunchKernel(static_cast<unsigned>(sf_rows), kNumThreads, device)
         .enable_pdl(kUsePDL)(
-            rmsnorm_nvfp4_quant_kernel<kHidden, kNumThreads, kUsePDL, kHasResidual, kAddOne, kNormedOut>, params);
+            gemma_rmsnorm_nvfp4_quant_kernel<kHidden, kNumThreads, kUsePDL, kHasResidual, kNormedOut>, params);
   }
 };
 
 template <int64_t kNumHeads, int64_t kHeadDim, int kNumThreads, bool kUsePDL>
 struct GatedRmsNormNvfp4Quant {
-  static void run(
-      const tvm::ffi::TensorView x,
+  static void
+  run(const tvm::ffi::TensorView x,
       const tvm::ffi::TensorView z,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView global_scale,
@@ -457,14 +450,17 @@ struct GatedRmsNormNvfp4Quant {
     auto K2 = SymbolicSize{"hidden_size_div_2"};
     auto K16 = SymbolicSize{"hidden_size_div_16"};
     auto D = SymbolicSize{"head_dim"};
+    auto Z_stride = SymbolicSize{"z_row_stride"};
     auto device_ = SymbolicDevice{};
     K.set_value(kHidden);
     K2.set_value(kHidden / 2);
     K16.set_value(kHidden / 16);
     D.set_value(kHeadDim);
+    Z_stride.set_value(z_row_stride);
     device_.set_options<kDLCUDA>();
 
     TensorMatcher({M, K}).with_dtype<bf16_t>().with_device(device_).verify(x);
+    TensorMatcher({M, K}).with_strides({Z_stride, 1}).with_dtype<bf16_t>().with_device(device_).verify(z);
     TensorMatcher({D}).with_dtype<bf16_t>().with_device(device_).verify(weight);
     TensorMatcher({1}).with_dtype<fp32_t>().with_device(device_).verify(global_scale);
     TensorMatcher({M, K2}).with_dtype<uint8_t>().with_device(device_).verify(fp4_out);

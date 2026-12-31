@@ -11,17 +11,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Opt-in helpers for fusing RMSNorm / GemmaRMSNorm / GatedRMSNorm with NVFP4
+"""Opt-in helpers for fusing GemmaRMSNorm / GatedRMSNorm with NVFP4
 static swizzled activation quantization for W4A4 FP4 linear projections."""
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_forward, get_platform
+from sglang.srt.runtime_context import get_forward, get_lora, get_platform
 from sglang.srt.utils import print_info_once
 from sglang.srt.utils.device import is_cuda
 
@@ -31,7 +31,17 @@ def can_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> boo
     inputs from our SM100+ fused norm+NVFP4 quantize kernels."""
     if linear is None or not is_cuda() or not get_platform().is_sm100:
         return False
-    if envs.SGLANG_DISABLE_NVFP4_NORM_QUANT_FUSION.get():
+    lora = get_lora()
+    if lora.enable_lora or lora.lora_paths:
+        return False
+    # FlashInfer 4-over-6 uses a different block scale search.
+    if os.getenv("FLASHINFER_NVFP4_4OVER6", "").strip().lower() not in {
+        "",
+        "0",
+        "false",
+        "off",
+        "no",
+    }:
         return False
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (
         CompressedTensorsW4A4Fp4,
@@ -63,35 +73,44 @@ def maybe_enable_nvfp4_norm_quant_fusion(linear: Optional[torch.nn.Module]) -> b
         return False
     linear._accepts_prequantized_fp4 = True
     print_info_once(
-        "Enabled fused RMSNorm+NVFP4-quant for W4A4 FP4 linear inputs on SM100+."
+        "Enabled fused GemmaRMSNorm+NVFP4-quant for W4A4 FP4 linear inputs on SM100+."
     )
     return True
 
 
 def get_nvfp4_input_scale(linear: torch.nn.Module) -> torch.Tensor:
-    """Return the cached 1-D FP32 static NVFP4 encode scale for ``linear``."""
-    scale = getattr(linear, "_nvfp4_input_scale_1d", None)
-    if scale is None:
-        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-            CompressedTensorsW4A4Fp4,
-        )
+    """Return the current FP32 static NVFP4 encode scale parameter for ``linear``."""
+    from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+        CompressedTensorsW4A4Fp4,
+    )
 
-        if isinstance(getattr(linear, "scheme", None), CompressedTensorsW4A4Fp4):
-            raw = linear.input_global_scale
-        else:
-            raw = linear.input_scale_inv
-        scale = raw.reshape(1).contiguous()
-        linear._nvfp4_input_scale_1d = scale
-    return scale
+    if isinstance(linear.scheme, CompressedTensorsW4A4Fp4):
+        return linear.input_global_scale
+    return linear.input_scale_inv
 
 
-def can_run_nvfp4_norm_quant(linear: torch.nn.Module, x: torch.Tensor) -> bool:
+def can_run_nvfp4_norm_quant(
+    linear: torch.nn.Module,
+    x: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> bool:
     """Runtime guard matching silu_fp4_quant_fusion's safety checks."""
     return (
-        x.dtype == torch.bfloat16
+        x.is_cuda
+        and x.dtype == torch.bfloat16
         and x.dim() == 2
         and x.is_contiguous()
+        and (
+            residual is None
+            or (
+                residual.is_cuda
+                and residual.device == x.device
+                and residual.dtype == torch.bfloat16
+                and residual.shape == x.shape
+                and residual.is_contiguous()
+            )
+        )
         and not get_forward().sp_active
         and not hasattr(linear, "base_layer")
-        and getattr(linear, "params_dtype", None) == torch.bfloat16
+        and linear.params_dtype == torch.bfloat16
     )

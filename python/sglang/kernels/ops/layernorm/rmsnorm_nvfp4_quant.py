@@ -1,4 +1,4 @@
-"""Fused (Add +) RMSNorm / GemmaRMSNorm + static NVFP4 swizzled quantization
+"""Fused (Add +) GemmaRMSNorm + static NVFP4 swizzled quantization
 and fused Gated RMSNorm (GDN) + static NVFP4 swizzled quantization for SM100+."""
 
 from __future__ import annotations
@@ -33,21 +33,17 @@ def _rmsnorm_num_threads(hidden_size: int) -> int:
 
 
 @cache_once
-def _rmsnorm_jit_module(hidden_size: int, num_threads: int) -> Module:
+def _gemma_rmsnorm_jit_module(hidden_size: int, num_threads: int) -> Module:
     args = make_cpp_args(hidden_size, num_threads, is_arch_support_pdl())
     return load_jit(
-        "rmsnorm_nvfp4_quant",
+        "gemma_rmsnorm_nvfp4_quant",
         *args,
         cuda_files=["elementwise/rmsnorm_nvfp4_quant.cuh"],
         cuda_wrappers=[
-            ("rms", f"RmsNormNvfp4Quant<{args}, false, false, false>::run"),
-            ("rms_normed", f"RmsNormNvfp4Quant<{args}, false, false, true>::run"),
-            ("add_rms", f"RmsNormNvfp4Quant<{args}, true, false, false>::run"),
-            ("add_rms_normed", f"RmsNormNvfp4Quant<{args}, true, false, true>::run"),
-            ("gemma", f"RmsNormNvfp4Quant<{args}, false, true, false>::run"),
-            ("gemma_normed", f"RmsNormNvfp4Quant<{args}, false, true, true>::run"),
-            ("add_gemma", f"RmsNormNvfp4Quant<{args}, true, true, false>::run"),
-            ("add_gemma_normed", f"RmsNormNvfp4Quant<{args}, true, true, true>::run"),
+            ("gemma", f"GemmaRmsNormNvfp4Quant<{args}, false, false>::run"),
+            ("gemma_normed", f"GemmaRmsNormNvfp4Quant<{args}, false, true>::run"),
+            ("add_gemma", f"GemmaRmsNormNvfp4Quant<{args}, true, false>::run"),
+            ("add_gemma_normed", f"GemmaRmsNormNvfp4Quant<{args}, true, true>::run"),
         ],
     )
 
@@ -69,34 +65,22 @@ def _gated_rmsnorm_jit_module(num_heads: int, head_dim: int) -> Module:
     )
 
 
-def fused_rmsnorm_nvfp4_quant(
+def fused_gemma_rmsnorm_nvfp4_quant(
     x: torch.Tensor,
     weight: torch.Tensor,
     global_scale: torch.Tensor,
     eps: float,
     *,
     residual: Optional[torch.Tensor] = None,
-    add_one: bool = False,
     return_normed: bool = False,
 ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Optional[torch.Tensor]]:
-    """Fused optional residual add + RMSNorm/GemmaRMSNorm + NVFP4 swizzled quant.
+    """Fused optional residual add + GemmaRMSNorm + NVFP4 swizzled quant.
 
     Returns ``((fp4, sf_swizzled), normed_bf16)`` where ``normed_bf16`` is ``None``
     unless ``return_normed=True``. When ``residual`` is provided, ``residual`` is
-    updated in place (``residual += x``), matching ``fused_add_rmsnorm``.
+    updated in place (``residual += x``), matching ``gemma_fused_add_rmsnorm``.
     """
-    assert x.dtype == torch.bfloat16 and x.dim() == 2 and x.is_contiguous()
     m, hidden_size = x.shape
-    assert hidden_size % 64 == 0
-    if residual is not None:
-        assert (
-            residual.dtype == torch.bfloat16
-            and residual.shape == x.shape
-            and residual.is_contiguous()
-        )
-    weight = weight.contiguous()
-    global_scale = global_scale.reshape(1).contiguous()
-
     sf_rows = _round_up(m, 128) if m > 0 else 0
     fp4 = torch.empty((m, hidden_size // 2), dtype=torch.uint8, device=x.device)
     sf = torch.empty(
@@ -106,11 +90,12 @@ def fused_rmsnorm_nvfp4_quant(
     if m == 0:
         return (fp4, sf), normed
 
-    mod = _rmsnorm_jit_module(hidden_size, _rmsnorm_num_threads(hidden_size))
+    weight = weight.contiguous()
+    global_scale = global_scale.reshape(1).contiguous()
+    mod = _gemma_rmsnorm_jit_module(hidden_size, _rmsnorm_num_threads(hidden_size))
     prefix = "add_" if residual is not None else ""
-    kind = "gemma" if add_one else "rms"
     suffix = "_normed" if return_normed else ""
-    fn = getattr(mod, f"{prefix}{kind}{suffix}")
+    fn = getattr(mod, f"{prefix}gemma{suffix}")
     fn(x, residual, weight, global_scale, normed, fp4, sf, float(eps))
     return (fp4, sf), normed
 
