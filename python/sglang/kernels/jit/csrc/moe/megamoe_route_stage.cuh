@@ -3,12 +3,14 @@
 // DeepGEMM's MegaMoE symmetric buffer (`x`, `x_sf`, `x_scales`, `topk_idx`,
 // `topk_weights`).
 //
-// It replaces `route_warp` + `mask_topk_ids` + `deep_gemm.mega_moe_pre_dispatch`
-// (nvfp4) with the same bytes:
-//   - an extra warp of each token's CTA runs `route_warp_token`, the routing body of
-//     `route_warp_kernel`, so ids, slot order and weights are bit-identical;
-//     padded rows keep their weights and get id -1, as `mask_topk_ids` leaves
-//     them;
+// It replaces `route_warp` / AOT `moe_fused_gate` + `mask_topk_ids` +
+// `deep_gemm.mega_moe_pre_dispatch` (nvfp4) with the same bytes:
+//   - an extra warp of each token's CTA runs either `route_warp_token`
+//     (`kAotGateNumerics == false`) or `moe::radix::sigmoid_bias_topk`
+//     (`kAotGateNumerics == true`, bit-exact with sgl-kernel AOT
+//     `moe_fused_gate` / Triton `AOT_GATE_NUMERICS`), so ids, slot order and
+//     weights are bit-identical; padded rows keep their weights and get id -1,
+//     as `mask_topk_ids` leaves them;
 //   - every thread runs the pre-dispatch quantizer: 8 bf16 per thread, 16-wide
 //     groups (2 threads), UE4M3 group scales over a per-token fp32 outer scale.
 //     same expressions, IEEE division and reciprocal as the pre-dispatch build
@@ -27,6 +29,7 @@
 
 #include <tvm/ffi/container/tensor.h>
 
+#include "route_radix.cuh"
 #include "route_warp.cuh"
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -79,7 +82,7 @@ inline constexpr uint32_t kQuantThreads = kHidden / kHiddenPerThread;
 template <uint32_t kHidden>
 inline constexpr uint32_t kBlockThreads = kQuantThreads<kHidden> + kRouteThreads;
 
-template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL>
+template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL, bool kAotGateNumerics = false>
 __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_kernel(
     const __grid_constant__ route_warp::Params rp, const __grid_constant__ StageParams sp) {
   using namespace device;
@@ -87,9 +90,10 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
   constexpr uint32_t kNumWarps = kThreads / 32;  // quant warps
   constexpr uint32_t kNumGroups = kHidden / 16;
   constexpr uint32_t kPitch = route_warp::smem_pitch(E / 32);
+  constexpr uint32_t kRouteSmem = kAotGateNumerics ? 1u : 32u * kPitch;
   static_assert(kHidden % 256 == 0 && kBlockThreads<kHidden> <= kMaxBlockThreads && K <= 32);
-  __shared__ float s_val[32 * kPitch];
-  __shared__ uint32_t s_key[32 * kPitch];
+  __shared__ float s_val[kRouteSmem];
+  __shared__ uint32_t s_key[kRouteSmem];
   __shared__ float s_max[kNumWarps];
 
   const uint32_t tid = threadIdx.x;
@@ -111,9 +115,26 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
 
   if (warp_id == kNumWarps) {
     // The routing warp: overlaps the quant warps, takes no part in their barrier.
-    const auto [expert, w] =
-        route_warp::route_warp_token<E, K, 1, 1, route_warp::Scoring::SIGMOID, fp32_t, fp32_t, true, false>(
-            rp, static_cast<const fp32_t*>(rp.bias), token, lane_id, s_val, s_key);
+    uint32_t expert = 0;
+    float w = 0.0f;
+    if constexpr (kAotGateNumerics) {
+      // Bit-exact with sgl-kernel AOT moe_fused_gate / Triton AOT_GATE_NUMERICS.
+      const auto* row = static_cast<const float*>(rp.logits) + static_cast<int64_t>(token) * rp.logits_stride;
+      int32_t my_i = 0;
+      float sum = 0.0f;
+      moe::radix::sigmoid_bias_topk<E, K>(row, static_cast<const float*>(rp.bias), lane_id, w, my_i, sum);
+      if (lane_id < K) {
+        if (rp.renormalize) w = __fmul_rn(w, __frcp_rn(sum > 0.0f ? sum : 1.0f));
+        if (rp.apply_scale) w = __fmul_rn(w, rp.scale);
+        expert = static_cast<uint32_t>(my_i);
+      }
+    } else {
+      const auto [e_out, w_out] =
+          route_warp::route_warp_token<E, K, 1, 1, route_warp::Scoring::SIGMOID, fp32_t, fp32_t, true, false>(
+              rp, static_cast<const fp32_t*>(rp.bias), token, lane_id, s_val, s_key);
+      expert = e_out;
+      w = w_out;
+    }
     if (lane_id < K) {
       const int32_t* num_non_padded = sp.num_non_padded;
       const bool padded = num_non_padded != nullptr && token >= static_cast<uint32_t>(*assume_global(num_non_padded));
@@ -165,7 +186,7 @@ __global__ __launch_bounds__(kBlockThreads<kHidden>) void megamoe_route_stage_ke
   if (tid == 0) sp.buf_x_scales[token] = pts;
 }
 
-template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL>
+template <uint32_t E, uint32_t K, uint32_t kHidden, bool kUsePDL, bool kAotGateNumerics = false>
 struct RouteStageKernel {
   static void
   run(const tvm::ffi::TensorView logits,
@@ -186,7 +207,8 @@ struct RouteStageKernel {
     auto P_ = SymbolicSize{"buffer_rows"};
     auto device_sym = SymbolicDevice{};
     device_sym.set_options<kDLCUDA>();
-    constexpr uint32_t kLaneBytes = route_warp::kVecSize<fp32_t, E / 32> * sizeof(fp32_t);
+    constexpr uint32_t kLaneElems = kAotGateNumerics ? 1u : route_warp::kVecSize<fp32_t, E / 32>;
+    constexpr uint32_t kLaneBytes = kLaneElems * sizeof(fp32_t);
     TensorMatcher({T_, E})
         .with_strides({-1, 1})
         .with_dtype<fp32_t>()
@@ -235,7 +257,10 @@ struct RouteStageKernel {
     sp.buf_topk_weights = static_cast<float*>(buf_topk_weights.data_ptr());
     if (num_non_padded.has_value()) {
       const auto& n = num_non_padded.value();
-      CHECK_HOST(is_type<int32_t>(n.dtype()) && n.numel() == 1 && n.device().device_type == kDLCUDA);
+      const auto dev = device_sym.unwrap();
+      CHECK_HOST(
+          is_type<int32_t>(n.dtype()) && n.numel() == 1 && n.device().device_type == dev.device_type &&
+          n.device().device_id == dev.device_id);
       sp.num_non_padded = static_cast<const int32_t*>(n.data_ptr());
     }
     sp.x_stride = x.stride(0);
@@ -247,7 +272,7 @@ struct RouteStageKernel {
     const uint32_t num_blocks = num_tokens + num_pad_ctas;
     if (num_blocks == 0) return;
     LaunchKernel(num_blocks, kThreads, device_sym.unwrap())
-        .enable_pdl(kUsePDL)(megamoe_route_stage_kernel<E, K, kHidden, kUsePDL>, rp, sp);
+        .enable_pdl(kUsePDL)(megamoe_route_stage_kernel<E, K, kHidden, kUsePDL, kAotGateNumerics>, rp, sp);
   }
 };
 

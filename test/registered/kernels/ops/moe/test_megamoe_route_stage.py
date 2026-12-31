@@ -18,50 +18,68 @@ HIDDEN, NUM_EXPERTS, TOP_K, RSF = 6144, 128, 4, 2.0
 ROWS = 256  # buffer rows (num_max_tokens_per_rank)
 
 
-def _buffer(device):
+def _buffer(device, top_k=TOP_K, hidden=HIDDEN, rows=ROWS):
     return SimpleNamespace(
-        x=torch.full((ROWS, HIDDEN // 2), 0x5A, dtype=torch.uint8, device=device),
+        x=torch.full((rows, hidden // 2), 0x5A, dtype=torch.uint8, device=device),
         x_sf=torch.full(
-            (ROWS, HIDDEN // 64), 0x3C3C3C3C, dtype=torch.int32, device=device
+            (rows, hidden // 64), 0x3C3C3C3C, dtype=torch.int32, device=device
         ),
-        x_scales=torch.full((ROWS,), 7.0, device=device),
-        topk_idx=torch.full((ROWS, TOP_K), 77, dtype=torch.int64, device=device),
-        topk_weights=torch.full((ROWS, TOP_K), 3.0, device=device),
+        x_scales=torch.full((rows,), 7.0, device=device),
+        topk_idx=torch.full((rows, top_k), 77, dtype=torch.int64, device=device),
+        topk_weights=torch.full((rows, top_k), 3.0, device=device),
     )
 
 
-def _inputs(num_tokens, seed, device):
+def _inputs(num_tokens, seed, device, num_experts=NUM_EXPERTS, hidden=HIDDEN):
     gen = torch.Generator(device=device).manual_seed(seed)
     scale = torch.logspace(-3, 2, num_tokens, device=device)[:, None]
-    hidden = (
-        torch.randn(num_tokens, HIDDEN, device=device, generator=gen) * scale
+    x = (
+        torch.randn(num_tokens, hidden, device=device, generator=gen) * scale
     ).bfloat16()
-    logits = torch.randn(num_tokens, NUM_EXPERTS, device=device, generator=gen) * 2
+    logits = torch.randn(num_tokens, num_experts, device=device, generator=gen) * 2
     if num_tokens >= 8:
-        hidden[1] = 0  # all-zero row: clamped outer scale
-        hidden[2, :16] = 1e-38  # subnormal group
-        hidden[3, 100] = 3.0e38  # one huge value
+        x[1] = 0  # all-zero row: clamped outer scale
+        x[2, :16] = 1e-38  # subnormal group
+        x[3, 100] = 3.0e38  # one huge value
         logits[4] = (
-            torch.randint(-3, 4, (NUM_EXPERTS,), device=device, generator=gen) * 0.5
+            torch.randint(-3, 4, (num_experts,), device=device, generator=gen) * 0.5
         )  # ties
         logits[5, :7] = float("nan")
         logits[6, ::3] = -float("inf")
-    bias = torch.randn(NUM_EXPERTS, device=device, generator=gen) * 0.05
+        logits[7].fill_(-float("inf"))  # all -inf -> zero selected sum guard
+    if num_tokens >= 10:
+        logits[8].fill_(float("nan"))
+        logits[8, :2] = torch.tensor([1.0, -0.5], device=device)  # < K finite values
+        logits[9].fill_(0.25)  # all-equal logits (tie across K boundary)
+    bias = torch.randn(num_experts, device=device, generator=gen) * 0.05
     bias[1:4] = bias[0]  # tied biases
-    return logits, bias, hidden
+    return logits, bias, x
 
 
-def _stock(logits, bias, hidden, non_padded, buf):
+def _stock(
+    logits,
+    bias,
+    hidden,
+    non_padded,
+    buf,
+    *,
+    top_k=TOP_K,
+    rsf=RSF,
+    renormalize=True,
+    apply_scale=True,
+    aot_gate_numerics=False,
+):
     import deep_gemm
 
     weights, ids = moe_fused_gate(
         logits,
         bias,
-        TOP_K,
+        top_k,
         scoring_func="sigmoid",
-        renormalize=True,
-        routed_scaling_factor=RSF,
-        apply_routed_scaling_factor_on_output=True,
+        renormalize=renormalize,
+        routed_scaling_factor=rsf,
+        apply_routed_scaling_factor_on_output=apply_scale,
+        aot_gate_numerics=aot_gate_numerics,
     )
     if non_padded is not None:
         rows = torch.arange(ids.shape[0], device=ids.device)[:, None]
@@ -81,17 +99,30 @@ def _stock(logits, bias, hidden, non_padded, buf):
     )
 
 
-def _fused(logits, bias, hidden, non_padded, buf):
+def _fused(
+    logits,
+    bias,
+    hidden,
+    non_padded,
+    buf,
+    *,
+    top_k=TOP_K,
+    rsf=RSF,
+    renormalize=True,
+    apply_scale=True,
+    aot_gate_numerics=False,
+):
     megamoe_route_stage.route_and_stage_nvfp4(
         logits,
         bias,
         hidden,
         buf,
-        TOP_K,
-        renormalize=True,
-        routed_scaling_factor=RSF,
-        apply_routed_scaling_factor_on_output=True,
+        top_k,
+        renormalize=renormalize,
+        routed_scaling_factor=rsf,
+        apply_routed_scaling_factor_on_output=apply_scale,
         num_token_non_padded=non_padded,
+        aot_gate_numerics=aot_gate_numerics,
     )
 
 
@@ -142,6 +173,107 @@ class TestMegaMoERouteStage(CustomTestCase):
                     torch.cuda.synchronize()
                     self._assert_same_bytes(got, ref, num_tokens)
 
+    def test_matches_stock_chain_aot_gate_numerics(self):
+        device = torch.device("cuda")
+        for num_experts, top_k, rsf in ((256, 8, 2.5), (128, 4, 2.0)):
+            for renormalize, apply_scale in (
+                (True, True),
+                (True, False),
+                (False, True),
+                (False, False),
+            ):
+                for num_tokens in (1, 10, 48, 96, 128, ROWS):
+                    for pad in (None, max(num_tokens - 3, 0)):
+                        with self.subTest(
+                            num_experts=num_experts,
+                            top_k=top_k,
+                            renormalize=renormalize,
+                            apply_scale=apply_scale,
+                            num_tokens=num_tokens,
+                            pad=pad,
+                        ):
+                            logits, bias, hidden = _inputs(
+                                num_tokens,
+                                1000 + num_tokens,
+                                device,
+                                num_experts=num_experts,
+                            )
+                            self.assertTrue(
+                                megamoe_route_stage.covered(
+                                    logits,
+                                    bias,
+                                    hidden,
+                                    top_k,
+                                    aot_gate_numerics=True,
+                                )
+                            )
+                            non_padded = (
+                                None
+                                if pad is None
+                                else torch.tensor(
+                                    [pad], dtype=torch.int32, device=device
+                                )
+                            )
+                            ref = _buffer(device, top_k=top_k)
+                            got = _buffer(device, top_k=top_k)
+                            _stock(
+                                logits,
+                                bias,
+                                hidden,
+                                non_padded,
+                                ref,
+                                top_k=top_k,
+                                rsf=rsf,
+                                renormalize=renormalize,
+                                apply_scale=apply_scale,
+                                aot_gate_numerics=True,
+                            )
+                            _fused(
+                                logits,
+                                bias,
+                                hidden,
+                                non_padded,
+                                got,
+                                top_k=top_k,
+                                rsf=rsf,
+                                renormalize=renormalize,
+                                apply_scale=apply_scale,
+                                aot_gate_numerics=True,
+                            )
+                            torch.cuda.synchronize()
+                            self._assert_same_bytes(got, ref, num_tokens)
+
+        # Equal logits + equal bias tie-breaking across K boundary + non-AOT E256/K8.
+        for aot in (False, True):
+            with self.subTest(equal_tie_aot=aot):
+                logits = torch.full((16, 256), 0.5, dtype=torch.float32, device=device)
+                bias = torch.full((256,), 0.1, dtype=torch.float32, device=device)
+                hidden = torch.randn((16, HIDDEN), dtype=torch.bfloat16, device=device)
+                ref = _buffer(device, top_k=8)
+                got = _buffer(device, top_k=8)
+                _stock(
+                    logits,
+                    bias,
+                    hidden,
+                    None,
+                    ref,
+                    top_k=8,
+                    rsf=2.5,
+                    aot_gate_numerics=aot,
+                )
+                _fused(
+                    logits,
+                    bias,
+                    hidden,
+                    None,
+                    got,
+                    top_k=8,
+                    rsf=2.5,
+                    aot_gate_numerics=aot,
+                )
+                torch.cuda.synchronize()
+                self._assert_same_bytes(got, ref, 16)
+
     def test_routing_against_fp64(self):
         # The stock router is itself the reference above; this pins the semantics.
         device = torch.device("cuda")
@@ -166,23 +298,49 @@ class TestMegaMoERouteStage(CustomTestCase):
     def test_cuda_graph_replay(self):
         device = torch.device("cuda")
         num_tokens = 48
-        logits, bias, hidden = _inputs(num_tokens, 3, device)
-        non_padded = torch.tensor([num_tokens], dtype=torch.int32, device=device)
-        got = _buffer(device)
-        _fused(logits, bias, hidden, non_padded, got)  # JIT outside capture
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            _fused(logits, bias, hidden, non_padded, got)
-        for seed, bound in ((5, 48), (6, 40), (7, 1)):
-            new_logits, _, new_hidden = _inputs(num_tokens, seed, device)
-            logits.copy_(new_logits)
-            hidden.copy_(new_hidden)
-            non_padded.fill_(bound)
-            graph.replay()
-            ref = _buffer(device)
-            _stock(logits, bias, hidden, non_padded, ref)
-            torch.cuda.synchronize()
-            self._assert_same_bytes(got, ref, num_tokens)
+        for aot_gate_numerics in (False, True):
+            with self.subTest(aot_gate_numerics=aot_gate_numerics):
+                logits, bias, hidden = _inputs(num_tokens, 3, device)
+                non_padded = torch.tensor(
+                    [num_tokens], dtype=torch.int32, device=device
+                )
+                got = _buffer(device)
+                _fused(
+                    logits,
+                    bias,
+                    hidden,
+                    non_padded,
+                    got,
+                    aot_gate_numerics=aot_gate_numerics,
+                )  # JIT outside capture
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    _fused(
+                        logits,
+                        bias,
+                        hidden,
+                        non_padded,
+                        got,
+                        aot_gate_numerics=aot_gate_numerics,
+                    )
+                for seed, bound in ((5, 48), (6, 40), (7, 1)):
+                    new_logits, new_bias, new_hidden = _inputs(num_tokens, seed, device)
+                    logits.copy_(new_logits)
+                    bias.copy_(new_bias)
+                    hidden.copy_(new_hidden)
+                    non_padded.fill_(bound)
+                    graph.replay()
+                    ref = _buffer(device)
+                    _stock(
+                        logits,
+                        bias,
+                        hidden,
+                        non_padded,
+                        ref,
+                        aot_gate_numerics=aot_gate_numerics,
+                    )
+                    torch.cuda.synchronize()
+                    self._assert_same_bytes(got, ref, num_tokens)
 
     def test_sigmoid_topk_nvfp4_quant_bit_exact(self):
         from flashinfer import fp4_quantize

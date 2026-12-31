@@ -1988,6 +1988,9 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Opt-in 3-in-1 fused sigmoid+bias top-k routing and NVFP4 staging into
+    # DeepGEMM's MegaMoE symmetric buffer (SM100+, single-wave launch_blocks <= num_sms).
+    SGLANG_OPT_MEGAMOE_NVFP4_ROUTE_STAGE = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
