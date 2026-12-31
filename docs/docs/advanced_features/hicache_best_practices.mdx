@@ -108,6 +108,18 @@ If SGLang is already running with HiCache and the Store transport environment co
 
 ## Key Configurations with Storage Backends Enabled
 
+### Reusing pages after a restart
+
+For local checkpoints, HiCache includes the names, sizes, modification times,
+and change times of the weight files in the storage namespace. Replacing weights
+under the same serving alias starts a new namespace. The first restart after
+upgrading also starts cold. Existing pages stay in storage.
+
+If replicas have different file timestamps, set `--weight-version` to the same
+unique checkpoint ID on every replica. A non-default version takes precedence
+over file metadata. Change it whenever you change weights. For remote model IDs,
+set a version to distinguish checkpoints served under the same alias.
+
 ### Host Pool Sizing
 
 ```bash Command

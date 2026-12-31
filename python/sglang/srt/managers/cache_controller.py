@@ -53,6 +53,7 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
     namespace_digest,
     normalize_dtype,
     plan_unified_kv,
+    storage_model_id,
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
@@ -72,18 +73,17 @@ def storage_model_name(
     host_pool: HostKVCache | LogicalHostPool | PageInterleaveHostPool,
     kv_cache_dtype: torch.dtype,
 ) -> str:
-    """Namespace storage keys by page format and the server's logical KV dtype."""
+    """Namespace storage keys by checkpoint, page format and logical KV dtype."""
     if not isinstance(kv_cache_dtype, torch.dtype):
         raise ValueError(
             "HiCache storage keys require a resolved logical KV cache dtype, "
             f"got {kv_cache_dtype!r}."
         )
-    parts = [
+    return storage_model_id(
         model_name,
-        host_pool.storage_format_tag,
-        f"dtype_{normalize_dtype(kv_cache_dtype)}",
-    ]
-    return "-".join(part for part in parts if part)
+        format_tag=host_pool.storage_format_tag,
+        dtype=normalize_dtype(kv_cache_dtype),
+    )
 
 
 class LayerLoadingEvent:

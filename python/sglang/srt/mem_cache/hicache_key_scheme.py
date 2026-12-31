@@ -46,7 +46,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import stat
 from dataclasses import dataclass
+from pathlib import Path
 
 import msgspec
 
@@ -214,6 +216,58 @@ def resolve_head_group_num(local_kv_heads: int) -> int:
             f"{local_kv_heads} kv heads."
         )
     return local_kv_heads // head_group
+
+
+def checkpoint_model_name(
+    model_name: str | None, model_path: str, weight_version: str = "default"
+) -> str | None:
+    """Scope a serving alias to the checkpoint when attaching L3 storage."""
+    if weight_version and weight_version != "default":
+        # A deployment can share a version across replicas with different mounts.
+        identity = ("version", weight_version)
+    else:
+        path = Path(model_path)
+        if path.is_file():
+            files = [path]
+        elif path.is_dir():
+            files = sorted(
+                p
+                for p in path.iterdir()
+                if p.suffix in {".safetensors", ".bin", ".pt", ".pth", ".gguf"}
+            )
+        else:
+            return model_name
+
+        # Avoid reading the weights again. Unix ctime also changes when the
+        # replacement preserves both the shard size and its modification time.
+        shards = []
+        for shard in files:
+            info = shard.stat()
+            if stat.S_ISREG(info.st_mode):
+                shards.append(
+                    (shard.name, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                )
+        if not shards:
+            return model_name
+        identity = ("local", shards)
+
+    encoded = msgspec.msgpack.encode(identity)
+    tag = f"ckpt_{hashlib.sha256(encoded).hexdigest()[:16]}"
+    return f"{model_name}-{tag}" if model_name else tag
+
+
+def storage_model_id(
+    model_name: str | None, *, dtype: str | None = None, format_tag: str | None = None
+) -> str:
+    """Build the controller and direct linker namespace before chunk planning."""
+    from sglang.srt.runtime_context import get_context, get_model, get_serving
+
+    if get_context().is_config_namespace_published("model"):
+        model_name = checkpoint_model_name(
+            model_name, get_model().model_path, get_serving().weight_version
+        )
+    dtype_tag = f"dtype_{dtype}" if dtype is not None else None
+    return "-".join(filter(None, (model_name, format_tag, dtype_tag)))
 
 
 def normalize_dtype(dtype: object) -> str:
