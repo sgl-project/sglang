@@ -83,6 +83,35 @@ def gemma_rmsnorm_residual_scalar(
     return out
 
 
+def gemma_rmsnorm_residual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    residual: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fused rmsnorm(x) + residual."""
+    assert x.dim() == 2 and x.stride(-1) == 1, "Expected contiguous 2D input"
+    M, N = x.shape
+    BLOCK_SIZE = triton.next_power_of_2(N)
+    out = torch.empty_like(x)
+
+    _gemma_rmsnorm_residual_kernel[(M,)](
+        x,
+        weight,
+        residual,
+        weight,  # Scalar_ptr; never read when HAS_SCALAR is False
+        out,
+        x.stride(0),
+        residual.stride(0),
+        out.stride(0),
+        N,
+        eps,
+        HAS_SCALAR=False,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+    return out
+
+
 @triton.jit
 def _gemma_dual_rmsnorm_residual_kernel(
     X1_ptr,
