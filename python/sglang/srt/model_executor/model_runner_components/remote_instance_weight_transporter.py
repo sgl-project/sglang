@@ -113,6 +113,12 @@ class RemoteInstanceWeightTransporter:
                     f"Registered transfer engine info for tp_rank={self.tp_rank} "
                     f"with bootstrap server at {bootstrap_na}"
                 )
+            elif resp.status_code in (401, 403):
+                logger.error(
+                    f"Failed to register transfer engine info for tp_rank={self.tp_rank}: "
+                    f"HTTP {resp.status_code} ({resp.text}). Configure the same "
+                    f"--admin-api-key (or SGLANG_ADMIN_API_KEY) on all seed nodes."
+                )
             else:
                 logger.error(
                     f"Failed to register transfer engine info for tp_rank={self.tp_rank}: "

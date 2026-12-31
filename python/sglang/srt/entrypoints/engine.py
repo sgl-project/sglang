@@ -1317,10 +1317,17 @@ class Engine(EngineScoreMixin, EngineBase):
                         f"When running multiple instances on the same node, each instance must use a "
                         f"different --engine-info-bootstrap-port."
                     )
+                admin_api_key = get_serving().admin_api_key
+                if not admin_api_key:
+                    logger.warning(
+                        "Starting EngineInfoBootstrapServer without --admin-api-key "
+                        "(or SGLANG_ADMIN_API_KEY); registration and discovery "
+                        "requests will be rejected with HTTP 403."
+                    )
                 engine_info_bootstrap_server = EngineInfoBootstrapServer(
                     host=get_serving().host,
                     port=bootstrap_port,
-                    admin_api_key=get_serving().admin_api_key,
+                    admin_api_key=admin_api_key,
                 )
 
             # Launch daemons (daemon mode only). The handles travel back to the

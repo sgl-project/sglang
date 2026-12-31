@@ -484,14 +484,16 @@ impl CoreHandle {
             "{}/get_transfer_engine_info",
             base_url.trim_end_matches('/')
         );
-        let response = reqwest::Client::builder()
+        let mut request = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|error| CoreError::Internal(error.to_string()))?
             .get(url)
-            .query(&[("rank", rank)])
-            .send()
-            .await;
+            .query(&[("rank", rank)]);
+        if let Some(key) = self.inner.metadata.api_keys.admin_api_key.as_deref() {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await;
         let response = match response {
             Ok(response) if response.status().is_success() => response,
             Ok(response) => {
@@ -612,19 +614,36 @@ mod tests {
         );
     }
 
-    /// The proxy relays the bootstrap server's JSON as is, and maps a missing
-    /// rank, a refused lookup, and an unconfigured bootstrap server onto
-    /// Python's one failure message.
+    /// The proxy presents the admin bearer token, relays the bootstrap server's
+    /// JSON as is, and maps unauthorized lookups, missing ranks, and an
+    /// unconfigured bootstrap server onto Python's one failure message.
     #[tokio::test]
     async fn transfer_engine_info_is_proxied_from_the_bootstrap_server() {
-        use axum::{Router, routing::get};
+        use crate::message::config::ApiKeys;
+        use axum::{Router, http::HeaderMap, http::header::AUTHORIZATION, routing::get};
         use std::future::IntoFuture;
+        const ADMIN_KEY: &str = "bootstrap-admin";
         let app = Router::new().route(
             "/get_transfer_engine_info",
             get(
-                |axum::extract::Query(q): axum::extract::Query<
+                |headers: HeaderMap,
+                 axum::extract::Query(q): axum::extract::Query<
                     std::collections::HashMap<String, i64>,
                 >| async move {
+                    let authorized = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| {
+                            value
+                                .strip_prefix("Bearer ")
+                                .is_some_and(|token| token == ADMIN_KEY)
+                        });
+                    if !authorized {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            r#"{"error": "Unauthorized"}"#,
+                        );
+                    }
                     match q.get("rank") {
                         Some(0) => (
                             axum::http::StatusCode::OK,
@@ -639,33 +658,38 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, app).into_future());
 
-        let (intake_tx, _intake_rx) = flume::unbounded();
-        let (abort_tx, _abort_rx) = flume::unbounded();
-        let handle = CoreHandle::new(
-            intake_tx,
-            abort_tx,
-            CoreConfig {
-                response_capacity: 8,
-                response_activity: Default::default(),
-                thread_panics: Default::default(),
-                startup_ready: true,
-                is_disaggregation: false,
-                multimodal: false,
-                metrics: None,
-                request_log: None,
-                generate_validator: None,
-                abort_hook: None,
-                mm_limits: Vec::new(),
-                metadata: CoreMetadata {
-                    deployment_info: DeploymentInfo {
-                        engine_info_bootstrap_url: Some(url),
+        let make_handle = |bootstrap_url: Option<String>, admin_api_key: Option<&str>| {
+            let (intake_tx, _intake_rx) = flume::unbounded();
+            let (abort_tx, _abort_rx) = flume::unbounded();
+            CoreHandle::new(
+                intake_tx,
+                abort_tx,
+                CoreConfig {
+                    response_capacity: 8,
+                    response_activity: Default::default(),
+                    thread_panics: Default::default(),
+                    startup_ready: true,
+                    is_disaggregation: false,
+                    multimodal: false,
+                    metrics: None,
+                    request_log: None,
+                    generate_validator: None,
+                    abort_hook: None,
+                    mm_limits: Vec::new(),
+                    metadata: CoreMetadata {
+                        deployment_info: DeploymentInfo {
+                            engine_info_bootstrap_url: bootstrap_url,
+                            ..Default::default()
+                        },
+                        api_keys: ApiKeys::new(None, admin_api_key.map(Into::into)),
                         ..Default::default()
                     },
-                    ..Default::default()
+                    peer_endpoints: Vec::new(),
                 },
-                peer_endpoints: Vec::new(),
-            },
-        );
+            )
+        };
+
+        let handle = make_handle(Some(url.clone()), Some(ADMIN_KEY));
         let info = handle
             .remote_instance_transfer_engine_info(0)
             .await
@@ -680,6 +704,13 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), CoreErrorKind::InvalidArgument, "{rank}");
+        }
+        for bad_key in [None, Some("wrong-key")] {
+            let error = make_handle(Some(url.clone()), bad_key)
+                .remote_instance_transfer_engine_info(0)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), CoreErrorKind::InvalidArgument, "{bad_key:?}");
         }
         assert!(
             Harness::unbounded(8)

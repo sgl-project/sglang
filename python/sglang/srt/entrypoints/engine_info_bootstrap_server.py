@@ -45,8 +45,9 @@ class EngineInfoBootstrapServer:
         self.transfer_engine_info: Dict[int, Tuple] = {}
         self.lock = threading.Lock()
 
-        app = FastAPI(**fastapi_telemetry_disabled_kwargs())
+        app = FastAPI(openapi_url=None, **fastapi_telemetry_disabled_kwargs())
         add_api_key_middleware(app, get_keys=lambda: (None, admin_api_key))
+        self.app = app
 
         @app.get("/health")
         def health():

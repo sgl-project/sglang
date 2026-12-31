@@ -400,6 +400,11 @@ def handle_encoder_disaggregation(server_args: Any):
         raise ValueError(
             "Cannot set --encoder-only and --disaggregation-mode prefill/decode together"
         )
+    if cfg.encoder_register_urls and not cfg.admin_api_key:
+        raise ValueError(
+            "--encoder-register-urls requires --admin-api-key "
+            "(or SGLANG_ADMIN_API_KEY) to authenticate with EncoderBootstrapServer."
+        )
 
     if cfg.language_only and len(cfg.encoder_urls) == 0:
         logger.info(

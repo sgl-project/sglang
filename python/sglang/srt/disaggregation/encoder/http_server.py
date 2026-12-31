@@ -136,6 +136,14 @@ def _register_encoder_url_with_bootstrap():
                     f"at {bootstrap_url}"
                 )
                 return True
+            if resp.status_code in (401, 403):
+                logger.error(
+                    f"Bootstrap {bootstrap_url} rejected encoder registration "
+                    f"with HTTP {resp.status_code}: {resp.text}. Configure the "
+                    f"same --admin-api-key (or SGLANG_ADMIN_API_KEY) on both "
+                    f"servers; not retrying."
+                )
+                return True
             logger.warning(
                 f"Bootstrap {bootstrap_url} returned {resp.status_code}: {resp.text}"
             )
