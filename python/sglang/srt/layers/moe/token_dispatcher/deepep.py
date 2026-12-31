@@ -22,6 +22,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
     DispatchOutputFormat,
 )
+from sglang.srt.layers.moe.token_dispatcher.staged import StagedDispatcher
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import (
     DeepEPMode,
@@ -40,6 +41,7 @@ from sglang.srt.utils import (
     is_sail,
     load_json_config,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_npu = is_npu()
 _use_zbal = _is_npu and envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0
@@ -74,7 +76,7 @@ import torch.distributed as dist
 
 from sglang.srt.runtime_context import get_resources
 
-_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
+_use_aiter = use_aiter()
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +111,41 @@ def _deepep_precompile_tp_barrier() -> None:
         get_parallel().tp_group.barrier()
 
 
+def _quantize_per_token_nvfp4(
+    hidden_states: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize to NVFP4 with linear E4M3 block scales and FP32 per-token scales."""
+    tokens, hidden = hidden_states.shape
+    device = hidden_states.device
+    if tokens == 0:
+        return (
+            torch.empty((0, hidden // 2), dtype=torch.uint8, device=device),
+            torch.empty((0, hidden // 16), dtype=torch.uint8, device=device),
+            torch.empty((0,), dtype=torch.float32, device=device),
+        )
+    from flashinfer import SfLayout, nvfp4_quantize
+    from flashinfer.quantization.nvfp4_quantization_utils import (
+        nvfp4_per_token_scale_inv,
+    )
+
+    # torch.full keeps the scale on device, so CUDA graph capture stays legal.
+    scale_inv = torch.full(
+        (1,), nvfp4_per_token_scale_inv(None), dtype=torch.float32, device=device
+    )
+    x, x_scales, x_per_token_scale = nvfp4_quantize(
+        hidden_states,
+        scale_inv,
+        sfLayout=SfLayout.layout_linear,
+        per_token_activation=True,
+        backend="cute-dsl",
+    )
+    return (
+        x.view(torch.uint8).reshape(tokens, hidden // 2),
+        x_scales.view(torch.uint8).reshape(tokens, hidden // 16),
+        x_per_token_scale.reshape(tokens),
+    )
+
+
 class DeepEPPDispatchHooks(DispatcherBaseHooks):
     def __call__(self, dispatcher: BaseDispatcher):
         for hook_fun in self.hook_dict.values():
@@ -138,6 +175,9 @@ class DeepEPLLDispatchOutput(NamedTuple):
     topk_weights: torch.Tensor
     masked_m: torch.Tensor
     expected_m: int
+    # Per-token FP32 activation scales, [num_local_experts, capacity], for
+    # per-token NVFP4 dispatch.
+    per_token_scale: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> DispatchOutputFormat:
@@ -360,9 +400,20 @@ class DeepEPBuffer:
 # Measured on 8x B200 (4096-token prefill, hidden 6144, top-8 of 256 experts): DeepEP's
 # 20-SM default leaves NVLink dispatch + combine SM-bound at ~2.5 ms per MoE layer;
 # 64 SMs keep the same NVL buffer (32 channels * 80 == 10 * 256 slots) and take ~0.85 ms.
+# Measured on 8x B300 (SM10.3, 148 SMs, hidden 4096/5120, top-6 of 256/384 experts):
+# 80 SMs with 64-slot NVL buffers keep the exact same NVL buffer size
+# (40 channels * 64 == 10 * 256 slots) and cut 4096-token BF16/FP8 dispatch+combine
+# by ~3.0-3.4x (and beat 64 SMs across all M=64..8192).
 _SM100_INTRANODE_NORMAL_NUM_SMS = 64
+_SM103_INTRANODE_NORMAL_NUM_SMS = 80
+_BLACKWELL_INTRANODE_MIN_SMS = 2 * _SM100_INTRANODE_NORMAL_NUM_SMS
+# (major, minor) -> (num_sms, nvl_buffer_size), both keeping 2560 NVL slots per rank.
+_BLACKWELL_INTRANODE_NORMAL_SPECS: dict[Tuple[int, int], Tuple[int, int]] = {
+    (10, 0): (_SM100_INTRANODE_NORMAL_NUM_SMS, 80),
+    (10, 3): (_SM103_INTRANODE_NORMAL_NUM_SMS, 64),
+}
 
-# Per TP group: whether every rank shares one B200 (SM10.0) host. Resolved once, at buffer build.
+# Per TP group: uniform Blackwell (major, minor) when every rank shares one host, else None.
 _SINGLE_HOST_B200_TP_GROUPS: dict = {}
 
 
@@ -381,22 +432,27 @@ def _group_sm100_intranode_normal_eligible(
     """Group-wide guards safe to check before entering dist.all_gather_object."""
     if _is_npu or is_hip() or not enable_normal or num_ranks != 8:
         return False
-    # TBO subtracts DeepEPConfig.num_sms from the prefill DeepGEMM budget; 20 -> 64
+    # TBO subtracts DeepEPConfig.num_sms from the prefill DeepGEMM budget; 20 -> 64/80
     # would cut it on a configuration we have not measured.
     return not is_tbo_enabled()
 
 
-def _local_sm100_intranode_normal_eligible() -> bool:
-    """Per-rank CUDA capability check gathered alongside host identity."""
+def _local_blackwell_intranode_normal_arch() -> Optional[Tuple[int, int]]:
+    """Per-rank CUDA capability tag gathered alongside host identity."""
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    return (props.major, props.minor) == (
-        10,
-        0,
-    ) and props.multi_processor_count >= 2 * _SM100_INTRANODE_NORMAL_NUM_SMS
+    arch = (props.major, props.minor)
+    if (
+        arch in _BLACKWELL_INTRANODE_NORMAL_SPECS
+        and props.multi_processor_count >= _BLACKWELL_INTRANODE_MIN_SMS
+    ):
+        return arch
+    return None
 
 
-def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
-    """Whether every rank of the TP group runs on the same B200 (SM10.0) host.
+def _tp_ranks_single_host_blackwell_arch(
+    group: dist.ProcessGroup,
+) -> Optional[Tuple[int, int]]:
+    """Uniform Blackwell (major, minor) if every TP rank shares one eligible host.
 
     Eight ranks do not imply one node and `nnodes` does not settle it: with a Ray
     custom placement group the bundle-to-rank mapping never consults it, so TP8 can
@@ -405,48 +461,59 @@ def _tp_ranks_share_one_b200_host(group: dist.ProcessGroup) -> bool:
     collective together before short-circuiting per-device mismatches.
     """
     key = id(group)
-    cached = _SINGLE_HOST_B200_TP_GROUPS.get(key)
-    if cached is not None:
-        return cached
-    local_entry = (_host_identity(), _local_sm100_intranode_normal_eligible())
+    if key in _SINGLE_HOST_B200_TP_GROUPS:
+        return _SINGLE_HOST_B200_TP_GROUPS[key]
+    local_entry = (_host_identity(), _local_blackwell_intranode_normal_arch())
     gathered: List[object] = [None] * group.size()
     dist.all_gather_object(gathered, local_entry, group=group)
     # An unreadable boot id is not evidence of anything, and two containers on different
     # hosts can share a hostname, so eight empty boot ids would compare equal and select
-    # the single-host config across two nodes. Also require every rank to be an eligible
-    # B200 before using 64 SMs and 64 queue pairs per rank.
+    # the single-host config across two nodes. Also require every rank to share the same
+    # eligible Blackwell arch before raising the normal-mode SM count.
     host_ids: List[Tuple[str, str]] = []
+    arches: List[Tuple[int, int]] = []
     for entry in gathered:
         if not isinstance(entry, tuple) or len(entry) != 2:
-            _SINGLE_HOST_B200_TP_GROUPS[key] = False
-            return False
-        ident, eligible = entry
+            _SINGLE_HOST_B200_TP_GROUPS[key] = None
+            return None
+        ident, arch = entry
         if (
             not isinstance(ident, tuple)
             or len(ident) != 2
             or not isinstance(ident[0], str)
             or not isinstance(ident[1], str)
             or not ident[1]
-            or eligible is not True
+            or arch not in _BLACKWELL_INTRANODE_NORMAL_SPECS
         ):
-            _SINGLE_HOST_B200_TP_GROUPS[key] = False
-            return False
+            _SINGLE_HOST_B200_TP_GROUPS[key] = None
+            return None
         host_ids.append(ident)
-    same = len(set(host_ids)) == 1
-    _SINGLE_HOST_B200_TP_GROUPS[key] = same
-    return same
+        arches.append(arch)
+    resolved = arches[0] if len(set(host_ids)) == 1 and len(set(arches)) == 1 else None
+    _SINGLE_HOST_B200_TP_GROUPS[key] = resolved
+    return resolved
 
 
-def _sm100_intranode_normal_configs(
-    num_ranks: int, single_host_b200: bool, *, enable_normal: bool = True
-) -> Optional[Tuple[Config, Config]]:
-    """(dispatch, combine) normal-mode configs for one 8-GPU B200 (SM10.0) NVLink node."""
-    if not single_host_b200 or not _group_sm100_intranode_normal_eligible(
-        num_ranks, enable_normal=enable_normal
+def _blackwell_intranode_normal_configs(
+    num_ranks: int,
+    arch: Optional[Tuple[int, int]],
+    *,
+    enable_normal: bool = True,
+) -> Optional[Tuple[Config, Config, int]]:
+    """(dispatch, combine, num_sms) normal-mode configs for one 8-GPU Blackwell node."""
+    if (
+        arch not in _BLACKWELL_INTRANODE_NORMAL_SPECS
+        or not _group_sm100_intranode_normal_eligible(
+            num_ranks, enable_normal=enable_normal
+        )
     ):
         return None
-    num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
-    return Config(num_sms, 12, 80, 6, 128), Config(num_sms, 6, 80, 6, 128)
+    num_sms, nvl_buffer_size = _BLACKWELL_INTRANODE_NORMAL_SPECS[arch]
+    return (
+        Config(num_sms, 12, nvl_buffer_size, 6, 128),
+        Config(num_sms, 6, nvl_buffer_size, 6, 128),
+        num_sms,
+    )
 
 
 class DeepEPConfig(BaseDispatcherConfig):
@@ -496,20 +563,23 @@ class DeepEPConfig(BaseDispatcherConfig):
             group.size(), enable_normal=enable_normal
         ):
             return
-        tuned = _sm100_intranode_normal_configs(
+        arch = _tp_ranks_single_host_blackwell_arch(group)
+        tuned = _blackwell_intranode_normal_configs(
             group.size(),
-            _tp_ranks_share_one_b200_host(group),
+            arch,
             enable_normal=enable_normal,
         )
         if tuned is None:
             return
-        self.normal_dispatch_config, self.normal_combine_config = tuned
-        self.num_sms = _SM100_INTRANODE_NORMAL_NUM_SMS
+        self.normal_dispatch_config, self.normal_combine_config, self.num_sms = tuned
         if dist.get_rank() == 0:
+            assert arch is not None
             logger.info(
-                "Single-host SM100 TP%d: DeepEP normal dispatch/combine at %d SMs.",
+                "Single-host SM%d%d TP%d: DeepEP normal dispatch/combine at %d SMs.",
+                arch[0],
+                arch[1],
                 group.size(),
-                _SM100_INTRANODE_NORMAL_NUM_SMS,
+                self.num_sms,
             )
 
     @classmethod
@@ -674,6 +744,15 @@ class _DeepEPDispatcherImplBase:
         self.use_mxfp8 = config.get("use_mxfp8", False)
         self.use_int8 = config.get("use_int8", False)
         self.use_nvfp4 = config["use_nvfp4"]
+        self.use_per_token_nvfp4 = self.use_nvfp4 and bool(
+            self.quant_config
+            and self.quant_config.get("nvfp4_per_token_activation", False)
+        )
+        if self.use_per_token_nvfp4 and not hasattr(Buffer, "low_latency_dispatch_fp4"):
+            raise RuntimeError(
+                "Per-token NVFP4 DeepEP dispatch requires a DeepEP build that "
+                "provides Buffer.low_latency_dispatch_fp4."
+            )
 
         # Handle environment variables
         if _is_npu:
@@ -996,7 +1075,10 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             masked_m
         )
 
-        if isinstance(hidden_states, tuple):
+        per_token_scale = None
+        if self.use_per_token_nvfp4:
+            hidden_states, hidden_states_scale, per_token_scale = hidden_states
+        elif isinstance(hidden_states, tuple):
             hidden_states, hidden_states_scale = hidden_states
         else:
             hidden_states_scale = None
@@ -1008,6 +1090,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             topk_weights,
             masked_m,
             expected_m,
+            per_token_scale,
         )
         return deepep_output
 
@@ -1017,6 +1100,26 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
     ):
+        if self.use_per_token_nvfp4:
+            x, x_scales, x_per_token_scale = _quantize_per_token_nvfp4(hidden_states)
+            buffer = self._get_buffer()
+            _deepep_precompile_tp_barrier()
+            # Swizzled block scales feed the masked grouped GEMM without a relayout.
+            packed_recv, self.packed_recv_count, self.handle, event, hook = (
+                buffer.low_latency_dispatch_fp4(
+                    x,
+                    x_scales,
+                    topk_ids,
+                    self.num_max_dispatch_tokens_per_rank,
+                    self.num_experts,
+                    per_token_scale=x_per_token_scale,
+                    async_finish=not self.return_recv_hook,
+                    return_recv_hook=self.return_recv_hook,
+                    swizzle_scales=True,
+                )
+            )
+            return packed_recv, self.packed_recv_count, event, hook
+
         input_global_scale = self.quant_config.get("input_global_scale", None)
 
         # round_scale / use_ue8m0 are FP8-DeepGEMM specific. Dropping use_ue8m0
@@ -1182,7 +1285,9 @@ class _Stage(Enum):
     AFTER_COMBINE_A = auto()
 
 
-class DeepEPDispatcher(BaseDispatcher):
+class DeepEPDispatcher(StagedDispatcher):
+    _stages = _Stage
+
     def __init__(
         self,
         group: torch.distributed.ProcessGroup,
@@ -1265,51 +1370,6 @@ class DeepEPDispatcher(BaseDispatcher):
         ret = self.dispatch_b()
         return ret
 
-    def dispatch_a(
-        self,
-        hidden_states: torch.Tensor,
-        topk_output: TopKOutput,
-    ):
-        self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
-        inner_state = self._get_impl().dispatch_a(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
-        self._dispatch_intermediate_state = inner_state
-
-    def dispatch_b(self):
-        self._update_stage(_Stage.AFTER_DISPATCH_A, _Stage.AFTER_DISPATCH_B)
-        inner_state = self._dispatch_intermediate_state
-        del self._dispatch_intermediate_state
-        return self._get_impl().dispatch_b(*inner_state)
-
-    def combine(
-        self,
-        combine_input: CombineInput,
-    ) -> torch.Tensor:
-        self.combine_a(combine_input)
-        ret = self.combine_b()
-        return ret
-
-    def combine_a(
-        self,
-        combine_input: CombineInput,
-    ):
-        hidden_states, topk_ids, topk_weights = combine_input
-        self._update_stage(_Stage.AFTER_DISPATCH_B, _Stage.AFTER_COMBINE_A)
-        inner_state = self._get_impl().combine_a(
-            hidden_states=hidden_states,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-        )
-        self._combine_intermediate_state = inner_state
-
-    def combine_b(self):
-        self._update_stage(_Stage.AFTER_COMBINE_A, _Stage.INITIAL)
-        inner_state = self._combine_intermediate_state
-        del self._combine_intermediate_state
-        return self._get_impl().combine_b(*inner_state)
-
     @property
     def prebuild_pending(self) -> bool:
         return DeepEPBuffer._state().buffer is None
@@ -1330,10 +1390,6 @@ class DeepEPDispatcher(BaseDispatcher):
             return self._low_latency_dispatcher
         else:
             raise ValueError(f"Invalid deepep_mode: {self.deepep_mode}")
-
-    def _update_stage(self, old_stage, new_stage):
-        assert self._stage == old_stage
-        self._stage = new_stage
 
     def set_quant_config(self, quant_config: dict):
         super().set_quant_config(quant_config)

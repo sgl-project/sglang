@@ -40,6 +40,10 @@ class DebertaV2ForSequenceClassification(nn.Module):
                 else nn.Sigmoid()
             )
         self.pad_id = config.pad_token_id
+        self.use_token_types = config.type_vocab_size > 0
+
+    def get_input_embeddings(self):
+        return self.deberta.get_input_embeddings()
 
     @torch.no_grad()
     def forward(
@@ -63,7 +67,7 @@ class DebertaV2ForSequenceClassification(nn.Module):
             torch.arange(max(lengths), device=forward_batch.extend_seq_lens.device)
             < forward_batch.extend_seq_lens[:, None]
         )
-        segments = forward_batch.token_type_ids
+        segments = forward_batch.token_type_ids if self.use_token_types else None
         states = self.deberta(
             input_ids=pad(input_ids, self.pad_id) if input_embeds is None else None,
             inputs_embeds=pad(input_embeds) if input_embeds is not None else None,

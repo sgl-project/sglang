@@ -94,9 +94,9 @@ When every declared architecture ends in `ForTokenClassification`, the checkpoin
 }
 ```
 
-Iris Content Guard (`reflection/Iris-Content-Guard`) uses the native `BeamForTokenClassification` head, which is available in the `lmsysorg/sglang:project-iris` Docker image and the [`iris` branch](https://github.com/sgl-project/sglang/tree/iris) until it reaches a release. Send one list of token IDs as `input` to `/v1/classify`. Each row in `data[0].probs` contains 28 independent probabilities, in the checkpoint’s `id2label` order. The first 14 score the request and the next 14 score the response.
+Iris Content Guard (`reflection/Iris-Content-Guard`) uses the native `BeamForTokenClassification` head. Send one list of token IDs as `input` to `/v1/classify`. Each row in `data[0].probs` contains 28 independent probabilities, in the checkpoint’s `id2label` order. The first 14 score the request and the next 14 score the response.
 
-On B300 the default launch uses breakable prefill CUDA graphs. For full prefill graphs, add `--cuda-graph-backend-prefill full --attention-backend fa4`. Both return only real token rows, even when a graph pads the batch.
+For full prefill CUDA graphs on supported GPUs, pass `--cuda-graph-backend-prefill full --attention-backend fa4`. The classifier returns only real token rows, even when a graph pads the batch.
 
 The Transformers backend does not load token classification heads, and other token classification checkpoints need `--is-embedding` at launch. Without it, they are served as generation models and `/v1/classify` returns `400 Bad Request`. In embedding mode, scores without one row per input token and one column per label return `500 Internal Server Error` instead of a result for the whole input.
 

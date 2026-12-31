@@ -54,6 +54,11 @@ struct EpochCounter {
   SGL_DEVICE uint32_t load() const {
     return m_half[1] & 1u;
   }
+  /// Grids completed on the plane, mod 2^32: the same in every block of a
+  /// grid and different from the previous grid's. Read after the PDL wait.
+  SGL_DEVICE uint32_t round() const {
+    return m_half[1];
+  }
   /// One call per participant, from a single thread; no thread filtering here.
   SGL_DEVICE void commit(uint32_t idx = blockIdx.x, uint32_t num = gridDim.x) {
     ptx::red_add_relaxed_gpu(&m_word, idx == 0 ? (uint64_t{1} << 32) - (num - 1) : uint64_t{1});

@@ -101,8 +101,8 @@ class TestLightX2VFp8(unittest.TestCase):
             return_value=True,
         ) as use_preshuffle:
             with self.assertRaisesRegex(ValueError, "SGLANG_USE_AITER=0"):
-                ReplicatedLinear(8, 3072, quant_config=config, prefix=PREFIX[:-2])
-            use_preshuffle.assert_called_once_with(3072)
+                ReplicatedLinear(32, 3072, quant_config=config, prefix=PREFIX[:-2])
+            use_preshuffle.assert_called_once_with(3072, 32)
 
     def test_bf16_checkpoint_skips_fp8_fallback(self):
         tensors = _checkpoint_tensors()

@@ -84,6 +84,46 @@ __global__ __launch_bounds__(kBlockSize, 16)  //
   PDLTriggerSecondary<kUsePDL>();
 }
 
+// Each group of eight lanes processes four BF16 complex pairs per lane.
+// Four blocks expose more parallelism on the 128-row tail.
+template <bool kUsePDL, typename Index, int kBlocks>
+__global__ __launch_bounds__(128, 8) void deepseek_rope_inv64_vec(const __grid_constant__ FusedQKRopeParams p) {
+  using namespace device;
+  using Pair = packed_t<DType>;
+  static_assert(kBlocks == 1 || kBlocks == 4);
+  static_assert(kBlockSize == 128 && kRopeDim == 64 && sizeof(Pair) == 4);
+  constexpr int kPitch = 512 / 8;  // uint4 vectors per physical head
+  constexpr int kVisits = 4 / kBlocks;
+  const unsigned token = blockIdx.x / kBlocks;
+  const unsigned lane = threadIdx.x % 8;
+  const unsigned head = ((blockIdx.x % kBlocks) * 16 + threadIdx.x / 8) * kVisits;
+  auto base = static_cast<uint4*>(p.q) + (size_t(token) * 64 + head) * kPitch + lane;
+
+  PDLWaitPrimary<kUsePDL>();
+  const auto pos = static_cast<const Index*>(p.positions)[token];
+  uint4 data[kVisits];
+#pragma unroll
+  for (int j = 0; j < kVisits; ++j)
+    data[j] = base[j * kPitch];
+  const auto f = reinterpret_cast<const float4*>(p.freqs_cis + pos * kRopeDim) + lane * 2;
+  const auto lo = f[0];
+  const auto hi = f[1];
+  const fp32x2_t freq[4] = {{lo.x, lo.y}, {lo.z, lo.w}, {hi.x, hi.y}, {hi.z, hi.w}};
+#pragma unroll
+  for (int j = 0; j < kVisits; ++j) {
+    auto pairs = reinterpret_cast<Pair*>(&data[j]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const auto [a, b] = cast<fp32x2_t>(pairs[i]);
+      const auto [c, d] = freq[i];
+      const fp32x2_t out = {a * c + b * d, b * c - a * d};
+      pairs[i] = cast<Pair>(out);
+    }
+    base[j * kPitch] = data[j];
+  }
+  PDLTriggerSecondary<kUsePDL>();
+}
+
 template <bool kUsePDL>
 struct FusedQKRopeKernel {
   // 4 kernel variants: {forward, inverse} x {int32, int64}
@@ -161,6 +201,20 @@ struct FusedQKRopeKernel {
     using KernelType = decltype(kernel_fwd_i32);
     const KernelType kernel =
         inverse ? (pos_i32 ? kernel_inv_i32 : kernel_inv_i64) : (pos_i32 ? kernel_fwd_i32 : kernel_fwd_i64);
+    if (inverse && num_q_heads == 64 && num_k_heads == 0 && (batch_size == 128 || batch_size >= 256) &&
+        q.stride(0) == 64 * 512 && q.stride(1) == 512 && reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(freqs_cis.data_ptr()) % 16 == 0) {
+      if (batch_size == 128) {
+        const KernelType tail =
+            pos_i32 ? deepseek_rope_inv64_vec<kUsePDL, int32_t, 4> : deepseek_rope_inv64_vec<kUsePDL, int64_t, 4>;
+        LaunchKernel(batch_size * 4, kBlockSize, device_.unwrap()).enable_pdl(kUsePDL)(tail, params);
+      } else {
+        const KernelType main =
+            pos_i32 ? deepseek_rope_inv64_vec<kUsePDL, int32_t, 1> : deepseek_rope_inv64_vec<kUsePDL, int64_t, 1>;
+        LaunchKernel(batch_size, kBlockSize, device_.unwrap()).enable_pdl(kUsePDL)(main, params);
+      }
+      return;
+    }
     LaunchKernel(num_blocks, kBlockSize, device_.unwrap())  //
         .enable_pdl(kUsePDL)(kernel, params);
   }

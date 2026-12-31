@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -81,7 +82,7 @@ def test_packed_pairs_match_checkpoint_classifier(
     )
     with torch.inference_mode():
         out = native(tokens[valid], None, batch, get_embedding=True)
-        embedded = reference.deberta.embeddings.word_embeddings(tokens[valid])
+        embedded = native.get_input_embeddings()(tokens[valid])
         via_embeddings = native(None, None, batch, input_embeds=embedded)
         torch.testing.assert_close(via_embeddings.embeddings, out.embeddings)
         oracle = reference(
@@ -94,3 +95,7 @@ def test_packed_pairs_match_checkpoint_classifier(
         out.embeddings, oracle.logits.sigmoid() if want_sigmoid else oracle.logits
     )
     torch.testing.assert_close(out.pooled_hidden_states, oracle.hidden_states[-1][:, 0])
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
