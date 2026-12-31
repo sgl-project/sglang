@@ -23,7 +23,9 @@ def _iquest_q1_overrides(server_args: Any, hf_config: Any) -> dict:
         from sglang.srt.model_executor.cuda_graph_config import Backend
 
         if cfg.speculative_algorithm is not None:
-            raise ValueError("IQuestQ1 Ascend LSE does not support speculative decoding yet.")
+            raise ValueError(
+                "IQuestQ1 Ascend LSE does not support speculative decoding yet."
+            )
         # Explicit graph backend settings outrank the disable flags, so judge
         # the resolved per-phase backends. Resolved before model overrides.
         graph = cfg.cuda_graph_config

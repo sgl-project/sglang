@@ -50,16 +50,16 @@ def _allowed(seq_len, query_len, window):
 class TestLseAttentionGeometry(CustomTestCase):
     def test_sparse_modes_reproduce_the_explicit_mask(self):
         cases = [
-            (37, 37, -1),        # full prefill
-            (37, 37, None),      # no window at all
-            (500, 1, -1),        # decode row, full attention
-            (500, 1, 4096),      # decode row, window larger than the context
-            (12, 12, 4),         # tiny window, whole chunk sliding
-            (5000, 100, 4096),   # prefix crosses the window
-            (4097, 1, 4096),     # one token past the window edge
+            (37, 37, -1),  # full prefill
+            (37, 37, None),  # no window at all
+            (500, 1, -1),  # decode row, full attention
+            (500, 1, 4096),  # decode row, window larger than the context
+            (12, 12, 4),  # tiny window, whole chunk sliding
+            (5000, 100, 4096),  # prefix crosses the window
+            (4097, 1, 4096),  # one token past the window edge
             (5000, 4096, 4096),  # chunk longer than the window
             (9000, 2048, 4096),  # trimmed gather, chunked prefill
-            (300, 200, 128),     # window smaller than both prefix and chunk
+            (300, 200, 128),  # window smaller than both prefix and chunk
         ]
         for seq_len, query_len, window in cases:
             with self.subTest(seq_len=seq_len, query_len=query_len, window=window):

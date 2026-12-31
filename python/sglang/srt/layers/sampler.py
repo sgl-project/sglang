@@ -902,7 +902,7 @@ def register_sampler_backend(backend: str, factory: Callable[[], Sampler]) -> No
 
 def create_sampler(
     backend: Optional[str] = None, *, model_type: Optional[str] = None
-) -> "Sampler":
+) -> Sampler:
     """Create a sampler honoring custom backend registrations."""
 
     server_args = get_server_args()

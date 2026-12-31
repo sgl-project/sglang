@@ -63,11 +63,9 @@ class TestIQuestQ1(NPUGSM8KMixin, CustomTestCase):
                 "--trust-remote-code",
                 "--dtype",
                 "bfloat16",
-
                 # Attention backend
                 "--attention-backend",
                 "ascend",
-
                 # Parallel configuration
                 "--tp-size",
                 "16",
@@ -86,7 +84,6 @@ class TestIQuestQ1(NPUGSM8KMixin, CustomTestCase):
                 "2048",
                 "--max-running-requests",
                 "16",
-
                 # Disable unsupported optimization paths
                 "--disable-decode-cuda-graph",
                 "--disable-prefill-cuda-graph",

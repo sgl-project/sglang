@@ -6,7 +6,7 @@ tested on the CPU gate.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional
 
 
 def lse_attention_geometry(
@@ -18,9 +18,7 @@ def lse_attention_geometry(
     prefix = seq_len - query_len
 
     if prefix < 0:
-        raise ValueError(
-            "Query length exceeds KV sequence length."
-        )
+        raise ValueError("Query length exceeds KV sequence length.")
 
     if window is not None and window >= 0:
         kv_start = max(0, prefix - window)
