@@ -6,6 +6,7 @@ from typing import Any
 import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.srt.configs.draft_model_config import register_draft_model_arch
 from sglang.srt.configs.step3p7 import Step3p7Config, Step3p7VisionEncoderConfig
 
 
@@ -103,7 +104,6 @@ class Step5VLConfig(Step3p7Config):
     ) -> None:
         if text_config is None or isinstance(text_config, dict):
             text_config = Step5Config(**(text_config or {}))
-        kwargs.setdefault("language_model_only", True)
         super().__init__(vision_config=vision_config, text_config=text_config, **kwargs)
 
 
@@ -170,3 +170,9 @@ def step5_verify_tokens(
 
 def step5_ring_capacity(*, region_size: int, tokens_per_forward: int) -> int:
     return -(-(region_size - 1 + tokens_per_forward) // region_size) * region_size
+
+
+for _arch in ("Step5ForCausalLM", "Step5ForConditionalGeneration"):
+    register_draft_model_arch(
+        _arch, "Step5MTP", promote_text_config=True, deepcopy_config=True
+    )

@@ -18,10 +18,10 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _usp_input_all_to_all_qkv as _sp_gather_qkv,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _usp_output_all_to_all,
 )
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import WanTransformerBlock
@@ -146,7 +146,7 @@ class WanAnimate2TransformerBlock(WanTransformerBlock):
         if self.use_offline_qk_rotation:
             raise ValueError(
                 "Wan-Animate-2 blocks do not apply the offline Q/K rotation that "
-                "SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION selects for this checkpoint."
+                "is required by this checkpoint."
             )
         # Additive score bias on the keys of generation frame 1 (_score_mod_impl); 0.0 skips it.
         self.log_scale = log_scale
