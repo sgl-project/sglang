@@ -57,20 +57,25 @@ using Register2 = impl::TopKRegister<2>;  // <= 8192, register-resident, 1 read
 using Register4 = impl::TopKRegister<4>;  // <= 16384, register-resident, 1 read
 using Streaming = impl::TopKStreaming;
 
+#ifndef SGL_TOPK_MAX_OCCUPANCY
+#define SGL_TOPK_MAX_OCCUPANCY 2
+#endif
+
 constexpr uint32_t kBlockSize = impl::TopKConfig::kBlockSize;
-constexpr uint32_t kOccupancy = impl::TopKConfig::kOccupancy;
+constexpr uint32_t kMaxOccupancy = SGL_TOPK_MAX_OCCUPANCY;
+static_assert(kMaxOccupancy >= 1 && kMaxOccupancy <= 2, "SGL_TOPK_MAX_OCCUPANCY must be 1 or 2");
 constexpr uint32_t kMaxTopK = impl::TopKConfig::kMaxTopK;
 constexpr uint32_t kReg2MaxSeqLen = Register2::kMaxSeqLen;  // 8192
 constexpr uint32_t kReg4MaxSeqLen = Register4::kMaxSeqLen;  // 16384
 
 #ifdef USE_ROCM
 // HIP reads the second __launch_bounds__ argument as waves per SIMD, CUDA as
-// blocks per SM, so kOccupancy asks ROCm for 2 waves/SIMD -- below the 4 a
-// 1024-thread block already forces. Do NOT translate kOccupancy into this:
-// "kOccupancy blocks per CU" is 8 waves/SIMD, which caps the allocator at
-// 512/8 = 64 VGPRs and spills, and a second resident block is unreachable with
-// a grid of batch_size. wave64 is a literal because __AMDGCN_WAVEFRONT_SIZE__
-// is gone in ROCm 7 and warpSize is not constexpr.
+// blocks per SM, so kMaxOccupancy asks ROCm for 2 waves/SIMD -- below the 4 a
+// 1024-thread block already forces. Do NOT translate kMaxOccupancy into this:
+// "2 blocks per CU" is 8 waves/SIMD, which caps the allocator at 512/8 = 64
+// VGPRs and spills, and a second resident block is unreachable with a grid of
+// batch_size. wave64 is a literal because __AMDGCN_WAVEFRONT_SIZE__ is gone in
+// ROCm 7 and warpSize is not constexpr.
 inline constexpr uint32_t kSimdsPerCu = 4;
 inline constexpr uint32_t kWavefrontSize = 64;  // CDNA
 inline constexpr uint32_t kWavesPerBlock = kBlockSize / kWavefrontSize;
@@ -78,9 +83,7 @@ inline constexpr uint32_t kMinWavesPerSimd = kWavesPerBlock / kSimdsPerCu;
 static_assert(kMinWavesPerSimd > 0, "kBlockSize must cover at least one wave per SIMD");
 #define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kMinWavesPerSimd)
 #else
-// topk_small_batch_cluster_kernel shadows kOccupancy with its own template
-// parameter and CLUSTER_TOPK_KERNEL relies on that, so leave the CUDA spelling.
-#define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kOccupancy)
+#define TOPK_KERNEL __global__ __launch_bounds__(kBlockSize, kMaxOccupancy)
 #endif
 
 // SGL_TOPK_TRIGGER_AT_ENTRY: the last paged kernel releases PDL dependents at entry (topk_transform_paged_v2).
@@ -659,33 +662,19 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
 
 #if SUPPORT_CLUSTER
 
-#ifndef SGL_TOPK_V2_MAX_C8_OCC2
-#if SGL_ARCH_BLACKWELL_OR_GREATER
-#define SGL_TOPK_V2_MAX_C8_OCC2 33  // NOTE: B200
-#else
-#define SGL_TOPK_V2_MAX_C8_OCC2 30  // NOTE: H200
-#endif
-#endif
-
-#ifndef SGL_TOPK_V2_MAX_C16_OCC1
-// Non-portable clusters require a positive device probe.
-#define SGL_TOPK_V2_MAX_C16_OCC1 0
-#endif
-
-constexpr uint32_t kNumPersistentClusters = SGL_TOPK_V2_MAX_C8_OCC2;
-constexpr uint32_t kMaxCluster16BatchSize = SGL_TOPK_V2_MAX_C16_OCC1;
 constexpr uint32_t kClusterMaxBatch = 512;
 /// The plan never routes a row of this many columns or fewer to the persistent pool.
 constexpr uint32_t kPoolMinSeqLen = 32768;
-#define CLUSTER_TOPK_KERNEL TOPK_KERNEL __cluster_dims__(1, kClusterSize, 1)
+#define CLUSTER_TOPK_KERNEL(occ) __global__ __launch_bounds__(kBlockSize, (occ)) __cluster_dims__(1, kClusterSize, 1)
 
 // Inlined on Blackwell, where calling the cold path puts per-item state on the stack; on Hopper
 // inlining it lengthens the collect loops instead.
 constexpr bool kPoolInlineCold = SGL_ARCH_BLACKWELL_OR_GREATER;
 
 /// Persistent cluster kernel for the items the plan routed to the pool; topk_main_kernel handles the rest.
-template <bool kPDL, uint32_t kClusterSize>
-CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
+template <bool kPDL, uint32_t kClusterSize, uint32_t kNumPersistentClusters>
+CLUSTER_TOPK_KERNEL(kMaxOccupancy)
+void topk_persistent_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
   device::enable_smem_spilling();
   // No topk_entry_trigger: topk_main_kernel<3>'s non-pool rows read the scores without a PDL wait of their own.
   using Cluster = impl::TopKCluster<kClusterSize>;
@@ -711,7 +700,8 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
 }
 
 template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
-CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
+CLUSTER_TOPK_KERNEL(kOccupancy)
+void topk_small_batch_cluster_kernel(const __grid_constant__ TopKPagedParams params) {
   topk_entry_trigger<kPDL>();
   constexpr bool kNeedStaging = kMode != TopKMode::INDICES;
   const auto bx = blockIdx.x;
@@ -779,8 +769,8 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
 // NOTE(nvpohanh): DCP-only. Splits a long local row of the per-rank candidate top-k (input of dcp_topk_merge) over
 // a cluster: a DCP decode batch has too few rows to fill the GPU.
 template <bool kPDL, uint32_t kClusterSize>
-CLUSTER_TOPK_KERNEL void
-topk_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams params, const uint32_t cluster_floor) {
+CLUSTER_TOPK_KERNEL(kMaxOccupancy)
+void topk_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams params, const uint32_t cluster_floor) {
   // The kMaxTopK buffer is dynamic smem: shared memory over 48 KB per block must be dynamic (CUDA Programming Guide);
   // enable_smem_spilling() is omitted, because the PTX ISA forbids it in kernels that use dynamic smem.
   extern __shared__ __align__(16) int32_t s_topk_dyn[];
@@ -816,6 +806,7 @@ topk_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams para
 }
 
 // --- Plan: choose cluster_threshold from the seq_len distribution -----------
+template <uint32_t kNumPersistentClusters>
 __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
     const uint32_t* __restrict__ seq_lens,
     PlanItem* __restrict__ metadata,  // [0]=GlobalMetadata, [1+i]=PlanItem
@@ -1008,7 +999,8 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
  * \tparam kBits the cluster pass's coarse bin width (10 / 11 / 12)
  */
 template <bool kPDL, uint32_t kClusterSize, uint32_t kOccupancy, uint32_t kBits = 10>
-CLUSTER_TOPK_KERNEL void topk_paged_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams params) {
+CLUSTER_TOPK_KERNEL(kOccupancy)
+void topk_paged_candidates_cluster_kernel(const __grid_constant__ TopKCandidatesParams params) {
   device::enable_smem_spilling();
   const auto bx = blockIdx.x;
   const auto by = blockIdx.y;
@@ -1066,14 +1058,7 @@ CLUSTER_TOPK_KERNEL void topk_paged_candidates_cluster_kernel(const __grid_const
 
 #endif  // SUPPORT_CLUSTER
 
-#if defined(USE_ROCM) || !SUPPORT_CLUSTER || (SGL_TOPK_V2_MAX_C8_OCC2 == 0 && SGL_TOPK_V2_MAX_C16_OCC1 == 0)
-#define SGL_TOPK_ENABLE_SPLIT 1
-#else
-#define SGL_TOPK_ENABLE_SPLIT 0
-#endif
-
-#if SGL_TOPK_ENABLE_SPLIT
-// Split path (ROCm & non-cluster CUDA such as SM80/SM89/SM120): no clusters/DSMEM, so a row spans blocks over two
+// Split path (ROCm & non-cluster CUDA such as SM80/SM89): no clusters/DSMEM, so a row spans blocks over two
 // launches with the kernel boundary as the barrier: hist accumulates chunk histograms in global memory, select appends
 // candidates, and the last block resolves ties.
 
@@ -1286,6 +1271,7 @@ struct TopKSplit : impl::TopKRadixBase<12> {
   }
 };
 
+template <typename = void>
 TOPK_KERNEL void topk_split_hist(const __grid_constant__ TopKPagedParams params, const SplitWorkspace ws) {
   device::enable_smem_spilling();
   const auto row = blockIdx.x;
@@ -1448,10 +1434,13 @@ inline auto cuda_split_workspace(uint32_t rows, DLDevice device) {
   return std::make_pair(std::move(buffer), ws);
 }
 #endif
-#endif  // SGL_TOPK_ENABLE_SPLIT
 
-template <bool kUsePDL>
+template <bool kUsePDL, uint32_t kMaxC8 = 0, uint32_t kMaxC16 = 0>
 struct TopKKernel {
+  static constexpr uint32_t kNumPersistentClusters = kMaxC8;
+  static constexpr uint32_t kMaxCluster16BatchSize = kMaxC16;
+  static constexpr bool kEnableSplit = !SUPPORT_CLUSTER || (kMaxC8 == 0 && kMaxC16 == 0);
+
   static void plan(  //
       const tvm::ffi::TensorView seq_lens,
       const tvm::ffi::TensorView metadata,
@@ -1472,21 +1461,20 @@ struct TopKKernel {
         .verify(metadata);
 
     RuntimeCheck(metadata.size(0) == B.unwrap() + 1, "invalid metadata shape");
+    static_cast<void>(static_cluster_threshold);  // prevent compiler warnings
 #if SUPPORT_CLUSTER
-    const auto batch_size = static_cast<uint32_t>(B.unwrap());
-    // persistent cluster not supported
-    if (kNumPersistentClusters == 0) return;
-    // will not route to persistent cluster
-    if (batch_size <= kNumPersistentClusters || batch_size > kClusterMaxBatch) return;
-    const auto device = device_.unwrap();
-    LaunchKernel(1, kBlockSize, device)(  //
-        topk_plan_cluster,
-        static_cast<const uint32_t*>(seq_lens.data_ptr()),
-        static_cast<PlanItem*>(metadata.data_ptr()),
-        batch_size,
-        static_cluster_threshold);
-#else
-    static_cast<void>(static_cluster_threshold);
+    if constexpr (kNumPersistentClusters > 0) {
+      const auto batch_size = static_cast<uint32_t>(B.unwrap());
+      // will not route to persistent cluster
+      if (batch_size <= kNumPersistentClusters || batch_size > kClusterMaxBatch) return;
+      const auto device = device_.unwrap();
+      LaunchKernel(1, kBlockSize, device)(  //
+          topk_plan_cluster<kNumPersistentClusters>,
+          static_cast<const uint32_t*>(seq_lens.data_ptr()),
+          static_cast<PlanItem*>(metadata.data_ptr()),
+          batch_size,
+          static_cluster_threshold);
+    }
 #endif
   }
 
@@ -1514,16 +1502,15 @@ struct TopKKernel {
 #if SUPPORT_CLUSTER
     // B200/B300, top-k 512, at most two of 33 C8 clusters free: C8 is up to 1.14x Streaming at 16385-20480
     // columns. Once wider scores launch C8, splitting 18432-column rows is 0.77-0.89x Streaming.
-    const bool fills_c8 = params.topk <= 512 && batch_size + 2 >= kNumPersistentClusters;
-    const uint32_t launch_floor =
-        fills_c8 ? std::max(params.static_cluster_floor, 20480u) : params.static_cluster_floor;
+    const bool fills_c8 = kNumPersistentClusters > 0 && params.topk <= 512 && batch_size + 2 >= kNumPersistentClusters;
+    const auto launch_floor = fills_c8 ? std::max(params.static_cluster_floor, 20480u) : params.static_cluster_floor;
     const bool use_cluster = (max_seq_len > launch_floor) && (batch_size <= kClusterMaxBatch);
     if (use_cluster) {
       if constexpr (kMaxCluster16BatchSize > 0) {
         if (batch_size <= kMaxCluster16BatchSize) {
           constexpr uint32_t kClusterSize = 16;
           // Widths above 8 are non-portable; the launch is rejected without this.
-          const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1>;
+          constexpr auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1>;
           const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
           runtime::init_per_device(device, [kernel_ptr] {
             CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
@@ -1542,18 +1529,18 @@ struct TopKKernel {
       if constexpr (kNumPersistentClusters > 0) {
         if (batch_size <= kNumPersistentClusters) {
           constexpr uint32_t kClusterSize = 8;
-          const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
-          const auto kernel8_ptr = reinterpret_cast<const void*>(kernel8);
-          runtime::init_per_device(device, [kernel8_ptr] {
+          constexpr auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, kMaxOccupancy>;
+          const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
+          runtime::init_per_device(device, [kernel_ptr] {
             CHECK_CUDA(
                 ::cudaFuncSetAttribute(
-                    kernel8_ptr,
+                    kernel_ptr,
                     ::cudaFuncAttributeMaxDynamicSharedMemorySize,
                     static_cast<int>(kMaxTopK * sizeof(int32_t))));
           });
           return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel8, params);
+              .launch(kernel, params);
         } else {
           // TODO(perf): one C8 launch could also run two TopKCluster<4> halves per cluster when the
           // pool has many items (a per-call width bit from the plan). Measured (B300): C4 is
@@ -1562,10 +1549,10 @@ struct TopKKernel {
           // TODO(perf): claiming items dynamically (a work counter) helps only when the tail is more
           // than half a wave: 96 x 256K 38.6 vs 44.4 us, 99 x 256K 42.2 vs 53.8; 40 x 512K 36.6 vs 30.8.
           constexpr uint32_t kClusterSize = 8;
-          const uint32_t num_clusters = std::min(batch_size, kNumPersistentClusters);
+          const auto num_clusters = std::min(batch_size, kNumPersistentClusters);
           LaunchKernel({num_clusters, kClusterSize}, kBlockSize, device)
               .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(topk_persistent_cluster_kernel<kUsePDL, kClusterSize>, params);
+              .launch(topk_persistent_cluster_kernel<kUsePDL, kClusterSize, kNumPersistentClusters>, params);
           LaunchKernel(batch_size, kBlockSize, device)
               .config({.use_pdl = kUsePDL})
               .launch(topk_main_kernel<kUsePDL, /*kLevel=*/3, kMode>, params);
@@ -1574,10 +1561,9 @@ struct TopKKernel {
       }
     }
 #endif
-#if SGL_TOPK_ENABLE_SPLIT
-    // Split long rows across idle SMs/CUs when the extra launch pays off.
-    // PDL stays off: the hist -> select kernel boundary is the barrier.
-    if constexpr (kMode != TopKMode::KPOOL) {
+    if constexpr (kEnableSplit && kMode != TopKMode::KPOOL) {
+      // Split long rows across idle SMs/CUs when the extra launch pays off.
+      // PDL stays off: the hist -> select kernel boundary is the barrier.
 #ifdef USE_ROCM
       if (const auto [split, split_ws] = split_plan(batch_size, max_seq_len, device); split >= kSplitMin) {
 #else
@@ -1588,14 +1574,13 @@ struct TopKKernel {
 #endif
         LaunchKernel({batch_size, split}, kBlockSize, device)
             .config({.use_pdl = false})
-            .launch(topk_split_hist, params, split_ws);
+            .launch(topk_split_hist<>, params, split_ws);
         LaunchKernel({batch_size, split}, kBlockSize, device)
             .config({.use_pdl = false})
             .launch(topk_split_select<kMode>, params, split_ws);
         return;
       }
     }
-#endif
     if (max_seq_len <= kReg2MaxSeqLen) {
       LaunchKernel(batch_size, kBlockSize, device)
           .config({.use_pdl = kUsePDL})
@@ -2003,7 +1988,7 @@ struct TopKKernel {
     if constexpr (kMaxCluster16BatchSize > 0) {
       if (batch_size <= kMaxCluster16BatchSize) {
         constexpr uint32_t kClusterSize = 16;
-        const auto kernel = topk_paged_candidates_cluster_kernel<kUsePDL, kClusterSize, 1, kBits>;
+        constexpr auto kernel = topk_paged_candidates_cluster_kernel<kUsePDL, kClusterSize, 1, kBits>;
         const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
         using Tag = std::integral_constant<int, static_cast<int>(kBits)>;
         runtime::init_per_device<Tag>(device, [kernel_ptr] {
@@ -2020,7 +2005,7 @@ struct TopKKernel {
         constexpr uint32_t kClusterSize = 8;
         LaunchKernel({batch_size, kClusterSize}, kBlockSize, device)
             .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-            .launch(topk_paged_candidates_cluster_kernel<kUsePDL, kClusterSize, 2, kBits>, params);
+            .launch(topk_paged_candidates_cluster_kernel<kUsePDL, kClusterSize, kMaxOccupancy, kBits>, params);
         return true;
       }
     }
@@ -2188,7 +2173,7 @@ struct TopKKernel {
       RuntimeCheck(cluster_floor >= 0 && cluster_floor <= UINT32_MAX, "invalid cluster_floor");
       const auto floor = static_cast<uint32_t>(cluster_floor);
       const auto launch = [&]<uint32_t kClusterSize>() {
-        const auto kernel = topk_candidates_cluster_kernel<kUsePDL, kClusterSize>;
+        constexpr auto kernel = topk_candidates_cluster_kernel<kUsePDL, kClusterSize>;
         const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
         runtime::init_per_device(device_.unwrap(), [kernel_ptr] {
           CHECK_CUDA(
@@ -2211,7 +2196,7 @@ struct TopKKernel {
       }
     }
 #else
-    RuntimeCheck(cluster_size == 0, "the cluster candidate top-k needs sm90 / sm100");
+    RuntimeCheck(cluster_size == 0, "the cluster candidate top-k needs sm90+");
     static_cast<void>(cluster_floor);
 #endif
     LaunchKernel(rows, kBlockSize, device_.unwrap())

@@ -31,7 +31,9 @@ def _get_max_active_clusters(cluster_size: int, occupancy: int) -> int:
     return int(_jit_probe_module().get_max_active_clusters(cluster_size, occupancy))
 
 
-def get_max_active_clusters(cluster_size: int, occupancy: int) -> int:
+def get_max_active_clusters(
+    cluster_size: int, occupancy: int, *, allow_zero: bool = False
+) -> int:
     """Clusters of ``cluster_size`` blocks that can be resident at once.
 
     Asks the driver (``cudaOccupancyMaxActiveClusters``) rather than dividing SM
@@ -41,11 +43,11 @@ def get_max_active_clusters(cluster_size: int, occupancy: int) -> int:
     SM, so pass the occupancy the real kernel reaches (its second
     ``__launch_bounds__`` argument). Raises ``RuntimeError`` before sm90, which
     has no clusters, and ``NoSchedulableClustersError`` (a ``ValueError``)
-    when the query succeeds but nothing is schedulable. Other probe errors
-    propagate to the caller.
+    when the query succeeds but nothing is schedulable (or returns ``0`` when
+    ``allow_zero=True``). Other probe errors propagate to the caller.
     """
     result = _get_max_active_clusters(cluster_size, occupancy)
-    if result == 0:
+    if result == 0 and not allow_zero:
         raise NoSchedulableClustersError(
             f"no cluster of {cluster_size} fits at occupancy {occupancy}; "
             "the cluster width is likely beyond what this device supports"

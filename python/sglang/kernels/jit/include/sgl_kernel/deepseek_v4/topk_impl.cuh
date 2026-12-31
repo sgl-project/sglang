@@ -31,8 +31,7 @@
 #include <type_traits>
 
 #if !defined(USE_ROCM)
-// currently only apply cluster for SM90 & SM100, SM120 has poor cluster performance
-#define SUPPORT_CLUSTER (SGL_CUDA_ARCH >= 900 && SGL_CUDA_ARCH < 1100)
+#define SUPPORT_CLUSTER (SGL_CUDA_ARCH >= 900)
 #else
 // AMD doesn't support cluster
 #define SUPPORT_CLUSTER false
@@ -233,7 +232,6 @@ struct TopKProblem {
 struct TopKConfig {
   static constexpr uint32_t kMaxTopK = 2048;
   static constexpr uint32_t kBlockSize = 1024;
-  static constexpr uint32_t kOccupancy = 2;
   static constexpr uint32_t kNumWarps = kBlockSize / kWarpSize;
   // kMaxNumTie must be >= kMaxTopK: the collect pass keeps at most kMaxNumTie
   // threshold-bin candidates, and up to `topk` output slots may have to be

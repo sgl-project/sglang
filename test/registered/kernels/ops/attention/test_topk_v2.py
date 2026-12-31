@@ -1109,8 +1109,8 @@ def _candidate_sets(scores, seq_lens, k, dcp_size, dcp_rank, **kwargs):
 _needs_cluster_candidates = pytest.mark.skipif(
     is_hip()
     or not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] not in (9, 10),
-    reason="CUDA cluster candidate top-k (sm90 / sm100)",
+    or torch.cuda.get_device_capability()[0] < 9,
+    reason="CUDA cluster candidate top-k (sm90+)",
 )
 
 
