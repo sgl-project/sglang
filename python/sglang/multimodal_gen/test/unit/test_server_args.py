@@ -5140,9 +5140,9 @@ class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
             shares_memory.return_value = True
             self.assertFalse(may_read())
             shares_memory.return_value = False
-            for switch in ("0", "1"):
+            for switch, expected in (("0", False), ("1", True)):
                 os.environ["SGLANG_DIFFUSION_PARALLEL_SAFETENSORS"] = switch
-                self.assertFalse(may_read())
+                self.assertEqual(may_read(), expected)
 
     def test_component_direct_gpu_rejects_nonresident_component(self):
         args = self._args()

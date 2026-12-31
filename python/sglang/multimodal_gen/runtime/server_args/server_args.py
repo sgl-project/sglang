@@ -4563,7 +4563,7 @@ class ServerArgs(DisaggServerArgsMixin):
         """Whether no option decides how the weights of a component reach its GPU, so
         that a load may pick the parallel reader where it costs no extra memory."""
         return (
-            envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS is None
+            envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS is not False
             and not self.is_arg_explicitly_set("direct_gpu_weight_loading")
             and component_name not in self.component_direct_gpu_weight_loading
             and current_platform.is_cuda()
