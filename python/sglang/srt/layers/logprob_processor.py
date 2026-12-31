@@ -540,7 +540,7 @@ def compute_spec_logprobs(
             (
                 logits_output.next_token_top_logprobs_val,
                 logits_output.next_token_top_logprobs_idx,
-            ) = radix_topk(gathered_logprobs, top_k, use_npu_deep_select=True)
+            ) = radix_topk(gathered_logprobs, top_k, use_npu_kernel=True)
         else:
             (
                 logits_output.next_token_top_logprobs_val,
