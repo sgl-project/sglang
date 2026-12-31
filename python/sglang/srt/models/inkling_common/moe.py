@@ -520,13 +520,15 @@ def run_moe_preprocess(
     int,
 ]:
     n = topk_ids.numel()
+    block_size_m = select_grouped_gemm_block_m(n)
     # Decode/verify band: the whole preprocess (cast + stable sort + src2dst +
     # offsets + counts + block schedule, ~10 launches) collapses into one
     # single-CTA kernel; outputs are bit-identical (see test_moe_preprocess).
     if 0 < n <= FUSED_PREPROCESS_WIN_TOKENS:
-        outs = fused_moe_preprocess(topk_ids.view(-1), num_experts)
-        return (*outs, select_grouped_gemm_block_m(n))
-    block_size_m = select_grouped_gemm_block_m(n)
+        outs = fused_moe_preprocess(
+            topk_ids.view(-1), num_experts, block_size_m=block_size_m
+        )
+        return (*outs, block_size_m)
     topk_ids = topk_ids.to(torch.int16)
     reorder_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
     src2dst = get_src2dst(reorder_ids)
