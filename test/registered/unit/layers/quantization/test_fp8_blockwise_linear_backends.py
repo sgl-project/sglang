@@ -43,8 +43,11 @@ FP8_MAX = 448.0
 # (M, N, K), N and K multiples of the (128, 128) weight block.
 FP8_BLOCK_SHAPES = [
     (64, 512, 512),
-    (5, 384, 896),
+    (5, 384, 896),  # K % 256 != 0: flashinfer_trtllm runs CUTLASS
     (128, 1024, 1024),
+    (1025, 1024, 1024),  # m * n > 2^20 and M % 4 != 0: padded CUTLASS
+    (6, 256, 1024),  # M <= 32: CUTLASS small-batch kernel, M not padded
+    (33, 256, 1024),  # smallest M that CUTLASS pads (to 36)
 ]
 
 # (M, N, K); K must be a multiple of 256 (flashinfer trtllm mxfp8 requirement).
@@ -139,6 +142,13 @@ def _quantize_mxfp8(w: torch.Tensor, block: int = 32):
     return w_fp8.reshape(n, k), scale_e8m0, w_dequant
 
 
+def _clear_flashinfer_groupwise_backend():
+    # The getter is only defined on Blackwell with FlashInfer installed.
+    getter = getattr(fp8_utils, "_get_flashinfer_groupwise_backend", None)
+    if getter is not None:
+        getter.cache_clear()
+
+
 def _make_linear(quant_config, n: int, k: int):
     return make_tp1_column_parallel_linear(
         quant_config, n, k, skip_block_quant_check=True
@@ -153,6 +163,11 @@ class _LinearBackendCheck(CustomTestCase):
     def _check_backend(self, backend: str, allowed, shapes, build_layer):
         if backend not in allowed:
             self.skipTest(f"{backend} not in SM{get_device_sm()} backend set")
+        # The FlashInfer groupwise backend (trtllm / cutlass) is resolved once
+        # and cached, so without this an earlier test's backend leaks into
+        # this one (e.g. test_flashinfer_trtllm would run CUTLASS).
+        _clear_flashinfer_groupwise_backend()
+        self.addCleanup(_clear_flashinfer_groupwise_backend)
         torch.manual_seed(7)
         for m, n, k in shapes:
             with self.subTest(backend=backend, shape=(m, n, k)):
@@ -361,6 +376,8 @@ class TestFp8BlockwisePrequantizedInput(CustomTestCase):
             allowed.append("flashinfer_trtllm")
         if backend not in allowed:
             self.skipTest(f"{backend} not supported on SM{sm}")
+        _clear_flashinfer_groupwise_backend()
+        self.addCleanup(_clear_flashinfer_groupwise_backend)
         torch.manual_seed(7)
         for m, n, k in FP8_BLOCK_SHAPES:
             with (
@@ -524,6 +541,33 @@ class TestBlockFp8AsMxfp8Linear(_LinearBackendCheck):
             self.assertFalse(plain_layer.block_fp8_mxfp8_ready)
             with self.assertRaises(ValueError):
                 plain_layer.quant_method.apply(plain_layer, Mxfp8SwizzledInput(q, s))
+
+    @unittest.skipUnless(get_device_sm() >= 120, "Requires SM12x b12x MXFP8")
+    def test_sm12x_b12x_k_alignment_keeps_unaligned_k_on_triton(self):
+        raw_mm = getattr(fp8_utils, "_raw_flashinfer_mm_mxfp8", None)
+        if raw_mm is None or not raw_mm.is_backend_supported("b12x", get_device_sm()):
+            self.skipTest(f"FlashInfer b12x not supported on SM{get_device_sm()}")
+
+        torch.manual_seed(11)
+        with mock.patch.object(
+            fp8_utils,
+            "FP8_GEMM_RUNNER_BACKEND",
+            Fp8GemmRunnerBackend.FLASHINFER_CUTLASS,
+        ):
+            for k, expected_ready in ((288, False), (576, False), (256, True)):
+                with self.subTest(k=k):
+                    n = 256
+                    layer, w_dequant = self._build_layer(n, k)
+                    layer.quant_method.process_weights_after_loading(layer)
+                    self.assertTrue(layer.quant_method.block_fp8_as_mxfp8)
+                    self.assertEqual(layer.block_fp8_mxfp8_ready, expected_ready)
+                    self.assertEqual(
+                        hasattr(layer, "weight_scale_inv_swizzled"), expected_ready
+                    )
+                    x = torch.randn((8, k), device="cuda", dtype=torch.bfloat16) / 10
+                    out = layer.quant_method.apply(layer, x)
+                    ref = x.float() @ w_dequant.t()
+                    assert_output_close(self, out, ref, rtol=5e-2, atol=1e-1)
 
     def test_deepgemm_producer_flashinfer_layout(self):
         if "flashinfer_cutedsl" not in _block32_backends():

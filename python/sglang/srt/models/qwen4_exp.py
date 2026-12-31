@@ -3,6 +3,7 @@
 import math
 import os
 import re
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -125,6 +126,7 @@ from sglang.srt.models.qwen3_5 import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_forward,
     get_memory,
     get_model,
@@ -2329,8 +2331,16 @@ class Qwen4ExpAttentionDecoderLayer(
             output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
             return output
         if self.kv_fp4_quant:
-            k = _kv_fp4_round_trip(k, self.head_dim)
-            v = _kv_fp4_round_trip(v, self.head_dim)
+            if _is_npu:
+                from sgl_kernel_npu.operators.quant import (
+                    fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
+                )
+
+                # One launch, with independent E4M3 scales for K and V.
+                k, v = npu_fake_quant_compressed_kv(k, v)
+            else:
+                k = _kv_fp4_round_trip(k, self.head_dim)
+                v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2353,7 +2363,12 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
-        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+        if (
+            gate is not None
+            and "topk_indices" in attention_kwargs
+            and not _is_npu
+            and q.is_cuda
+        ):
             attention_kwargs["output_gate"] = gate
             gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
@@ -2482,6 +2497,25 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         self.layers[self.start_layer].attn_hyper_connection.prewarm_fused_hc()
         if self.pp_group.is_last_rank:
             self.hyper_connection_mixer.prewarm_fused_hc()
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        super().prepare_before_cuda_graph_capture(model_runner)
+        if get_disagg().disaggregation_mode == "decode":
+            return
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            if isinstance(layer, Qwen4ExpAttentionDecoderLayer) and layer.is_qsa:
+                # Every layer runs the same kernels.
+                start = time.perf_counter()
+                model_runner.attn_backend.resolve(
+                    ForwardMode.EXTEND
+                ).precompile_prefill_kernels(
+                    layer.attn, layer.indexer, model_runner.dtype
+                )
+                logger.info(
+                    "Precompiled Qwen4 prefill kernels in %.1f s",
+                    time.perf_counter() - start,
+                )
+                break
 
     def forward(
         self,
@@ -2703,6 +2737,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
     capture_hc_with_aux = False
+    supported_lora_modules = Qwen3_5ForCausalLM.supported_lora_modules
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        return self.model.get_hidden_dim(module_name, layer_idx)
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")

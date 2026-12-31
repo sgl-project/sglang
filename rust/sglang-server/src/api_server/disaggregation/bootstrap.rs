@@ -74,6 +74,7 @@ struct PrefillServerInfo {
     enable_dsa_cache_layer_split: bool,
     stores_to_linker: bool,
     prefill_http_port: Option<i64>,
+    decode_allocation_policy: String,
 }
 
 struct RoomEntry {
@@ -155,6 +156,7 @@ struct Topology {
     enable_dsa_cache_layer_split: Option<bool>,
     stores_to_linker: Option<bool>,
     prefill_http_port: Option<i64>,
+    decode_allocation_policy: Option<String>,
     /// Keyed `(dp_group, attn_cp_rank, attn_tp_rank, pp_rank)` — the flat form
     /// of Python's nested `prefill_port_table` dicts.
     prefill_ranks: HashMap<(i64, i64, i64, i64), PrefillRankInfo>,
@@ -271,6 +273,8 @@ struct Route {
     state_wire: Option<serde_json::Value>,
     #[serde(default)]
     aux_item_lens: Option<Vec<i64>>,
+    #[serde(default)]
+    decode_allocation_policy: Option<String>,
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
@@ -295,8 +299,10 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut watermark_mismatch = false;
     let mut state_wire_mismatch = false;
     let mut aux_item_lens_mismatch = false;
+    let mut policy_mismatch = false;
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
+        let policy = body.decode_allocation_policy.as_deref().unwrap_or("early");
         wire_mismatch = topo.registered_count > 0
             && (topo.transfer_backend != body.transfer_backend
                 || topo.header_vers != body.header_vers
@@ -317,6 +323,8 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             topo.registered_count > 0 && topo.watermark_policy != body.watermark_policy;
         aux_item_lens_mismatch =
             topo.registered_count > 0 && topo.aux_item_lens != body.aux_item_lens;
+        policy_mismatch = topo.registered_count > 0
+            && topo.decode_allocation_policy.as_deref().unwrap_or("early") != policy;
         if wire_mismatch
             || layout_mismatch
             || spec_mismatch
@@ -324,6 +332,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             || state_wire_mismatch
             || watermark_mismatch
             || aux_item_lens_mismatch
+            || policy_mismatch
         {
             return topo;
         }
@@ -341,6 +350,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.state_wire_by_stage
             .insert(body.pp_rank, body.state_wire.clone());
         topo.aux_item_lens = body.aux_item_lens.clone();
+        topo.decode_allocation_policy = Some(policy.to_owned());
         topo.attn_tp_size.get_or_insert(body.attn_tp_size);
         topo.attn_cp_size.get_or_insert(body.attn_cp_size);
         topo.dp_size.get_or_insert(dp_size);
@@ -424,6 +434,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             "Disaggregation metadata buffer layout differs across prefill ranks",
         );
     }
+    if policy_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Inconsistent prefill allocation policies",
+        );
+    }
 
     let topo = state.topology.load();
     tracing::debug!(
@@ -496,6 +512,10 @@ async fn route_get(
             enable_dsa_cache_layer_split: topo.enable_dsa_cache_layer_split.unwrap_or(false),
             stores_to_linker: topo.stores_to_linker.unwrap_or(false),
             prefill_http_port: topo.prefill_http_port,
+            decode_allocation_policy: topo
+                .decode_allocation_policy
+                .clone()
+                .unwrap_or_else(|| "early".to_owned()),
         })
         .into_response();
     }
@@ -555,15 +575,20 @@ async fn query_dp_ranks(
     Json(result).into_response()
 }
 
+/// The registry's routes, which decode engines and KV managers on other hosts
+/// reach on the prefill's plaintext listener.
+pub(crate) const ROUTE_PATHS: [&str; 3] = ["/route", "/register_dp_rank", "/query_dp_ranks"];
+
 /// No `/health` here: the merged api router serves it, answering the decode
 /// heartbeat without a generation probe like the standalone Python bootstrap server.
 fn router(state: Arc<Registry>) -> Router {
+    let [route, register_dp_rank_path, query_dp_ranks_path] = ROUTE_PATHS;
     Router::new()
         // Unmatched methods on a routed path get axum's built-in 405, matching
         // Python's explicit method_not_allowed branch.
-        .route("/route", put(route_put).get(route_get))
-        .route("/register_dp_rank", post(register_dp_rank))
-        .route("/query_dp_ranks", post(query_dp_ranks))
+        .route(route, put(route_put).get(route_get))
+        .route(register_dp_rank_path, post(register_dp_rank))
+        .route(query_dp_ranks_path, post(query_dp_ranks))
         .with_state(state)
 }
 
@@ -689,6 +714,7 @@ mod tests {
             abort_hook: None,
             server_info_state_keys: Vec::new(),
             keep_received_body: false,
+            client_identity_extractor: None,
         };
         (
             crate::runtime::start(cfg, None).expect("start runtime"),
@@ -744,6 +770,7 @@ mod tests {
                 "enable_dsa_cache_layer_split": false,
                 "stores_to_linker": false,
                 "prefill_http_port": 30000,
+                "decode_allocation_policy": "early",
             })
         );
 
@@ -806,6 +833,37 @@ mod tests {
         let info = sentinel_info(addr);
         assert_eq!(info["aux_item_lens"], lens);
         assert_eq!(info["transfer_backend"], "mooncake");
+    }
+
+    #[test]
+    fn decode_allocation_policy_round_trip_and_rank_mismatch() {
+        let (_rt, addr) = start_on_free_port();
+        let rank0 = put_route(serde_json::json!({
+            "attn_tp_size": 2, "attn_tp_rank": 0, "decode_allocation_policy": "prefill_start",
+        }));
+        assert_eq!(request(addr, "PUT", "/route", Some(&rank0)).0, 200);
+
+        for bad in [
+            serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 1, "decode_allocation_policy": "prefill_complete"}),
+            serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 1}),
+        ] {
+            let (status, body) = request(addr, "PUT", "/route", Some(&put_route(bad)));
+            assert_eq!(status, 400, "{body}");
+            assert!(
+                body.contains("Inconsistent prefill allocation policies"),
+                "{body}"
+            );
+        }
+        assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+
+        let rank1 = put_route(serde_json::json!({
+            "attn_tp_size": 2, "attn_tp_rank": 1, "decode_allocation_policy": "prefill_start",
+        }));
+        assert_eq!(request(addr, "PUT", "/route", Some(&rank1)).0, 200);
+        assert_eq!(
+            sentinel_info(addr)["decode_allocation_policy"],
+            "prefill_start"
+        );
     }
 
     #[test]

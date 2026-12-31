@@ -236,7 +236,13 @@ impl ApiError {
     fn class(&self) -> ErrorClass {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
-            ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
+            ApiError::OpenAiLowering(
+                "engine_settings_unknown"
+                | "engine_settings_differ"
+                | "worker_chat_encoder_differs"
+                | "worker_chat_template_override"
+                | "default_chat_template_kwargs_differ",
+            ) => ErrorClass::NoTarget,
             ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
             ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
@@ -320,7 +326,9 @@ impl ApiError {
     /// is an exhaustive, wildcard-free match (not an `if let` at the call site) so
     /// a future "synthesized over a responding worker" variant is forced to decide
     /// whether it echoes a status, rather than silently inheriting `None`.
-    fn upstream_status(&self) -> Option<StatusCode> {
+    /// The spans of the router's calls to workers record this status, and no
+    /// status of the router's own.
+    pub(crate) fn upstream_status(&self) -> Option<StatusCode> {
         match self {
             ApiError::UpstreamStatus { status } => Some(*status),
             ApiError::PrefillFailed { status } => *status,
@@ -996,6 +1004,13 @@ mod tests {
                 },
                 StatusCode::NOT_IMPLEMENTED,
                 "unsupported_endpoint",
+                None,
+            ),
+            (
+                "worker chat encoder differs",
+                ApiError::OpenAiLowering("worker_chat_encoder_differs"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "openai_lowering_failed",
                 None,
             ),
             (
