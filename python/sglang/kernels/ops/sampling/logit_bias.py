@@ -130,3 +130,62 @@ def gather_logit_bias(
             BLOCK_SIZE=_BLOCK_SIZE,
         )
     return rows, token_ids, values
+
+
+@triton.jit(do_not_specialize=["entries_stride", "offsets_ptr", "counts_ptr"])
+def _apply_logit_bias_from_store_kernel(
+    logits_ptr,
+    entries_ptr,
+    entries_stride,
+    offsets_ptr,
+    counts_ptr,
+    rows_per_request,
+    row_stride,
+    col_stride,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    count = tl.load(counts_ptr + row)
+    if count == 0:
+        return
+    offset = tl.load(offsets_ptr + row).to(tl.int64)
+    for i in range(0, count, BLOCK_SIZE):
+        j = i + tl.arange(0, BLOCK_SIZE)
+        mask = j < count
+        cols = tl.load(entries_ptr + offset + j, mask=mask, other=0).to(tl.int64)
+        values = tl.load(
+            entries_ptr + entries_stride + offset + j, mask=mask, other=0
+        ).to(tl.float32, bitcast=True)
+        for k in range(rows_per_request):
+            ptrs = (
+                logits_ptr
+                + (row * rows_per_request + k) * row_stride
+                + cols * col_stride
+            )
+            x = tl.load(ptrs, mask=mask)
+            x = x.to(tl.float32) + values
+            tl.store(ptrs, x.to(logits_ptr.dtype.element_ty), mask=mask)
+
+
+def apply_logit_bias_from_store(
+    logits: torch.Tensor,
+    entries: torch.Tensor,
+    offsets: torch.Tensor,
+    counts: torch.Tensor,
+    rows_per_request: int,
+) -> None:
+    """Apply each batch row's logit_bias entries directly from the flat store."""
+    batch_size = counts.numel()
+    if batch_size == 0 or entries.shape[1] == 0:
+        return
+    _apply_logit_bias_from_store_kernel[(batch_size,)](
+        logits,
+        entries,
+        entries.stride(0),
+        offsets,
+        counts,
+        rows_per_request,
+        logits.stride(0),
+        logits.stride(1),
+        BLOCK_SIZE=_BLOCK_SIZE,
+    )

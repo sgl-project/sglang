@@ -226,6 +226,12 @@ for _op in (
     )
 for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
+register_op(
+    "sampling.apply_logit_bias_from_store",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="logit_bias",
+)
 del _op
 
 register_op(
