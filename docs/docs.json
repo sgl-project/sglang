@@ -18,10 +18,6 @@
       "destination": "/cookbook/diffusion/intro"
     },
     {
-      "source": "/docs/hardware-platforms/ascend-npus/model-deployment/knowledge_base",
-      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/overview"
-    },
-    {
       "source": "/cookbook/use-cases/robotics-physical-ai",
       "destination": "/cookbook/browse/by-use-case#robotics"
     },
