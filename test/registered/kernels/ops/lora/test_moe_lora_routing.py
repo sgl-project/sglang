@@ -27,41 +27,42 @@ class TestMoeLoraRouting(CustomTestCase):
         cls.device = torch.device("cuda", torch.cuda.current_device())
 
     def test_mapped_lora_a_preserves_sentinel_row(self):
-        """A dropped mapped row must leave the preceding storage row intact."""
+        """A dropped mapped row and padded rank tail must leave sentinels intact."""
         slots = torch.zeros(2, dtype=torch.int32, device=self.device)
         route = build_route(slots, max_loras=1, block_size=16)
         row_map = torch.tensor([-1, 1], dtype=torch.int32, device=self.device)
         x = torch.ones((2, 64), dtype=torch.bfloat16, device=self.device)
-        weight = x.new_ones((1, 16, 64))
         storage = x.new_full((3, 16), -7)
         out = storage[1:].unsqueeze(0)
-        expected = storage.clone()
-        expected[2].fill_(64)
-        partial = torch.empty((2, 2, 16), dtype=torch.float32, device=self.device)
         counters = torch.zeros_like(route.block_bucket_ids)
 
-        for split_k in (1, 2):
-            with self.subTest(split_k=split_k):
-                storage.fill_(-7)
-                grouped_lora_a(
-                    x,
-                    weight,
-                    out,
-                    route,
-                    config={
-                        "BLOCK_SIZE_N": 16,
-                        "BLOCK_SIZE_K": 32,
-                        "GROUP_SIZE_M": 1,
-                        "SPLIT_K": split_k,
-                        "num_warps": 4,
-                        "num_stages": 2,
-                    },
-                    pair_to_row=row_map,
-                    place_rows=True,
-                    partial=partial,
-                    counters=counters,
-                )
-                torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+        for rank in (8, 16):
+            weight = x.new_ones((1, rank, 64))
+            partial = torch.empty((2, 2, rank), dtype=torch.float32, device=self.device)
+            expected = x.new_full((3, 16), -7)
+            expected[2, :rank].fill_(64)
+            for split_k in (1, 2):
+                with self.subTest(rank=rank, split_k=split_k):
+                    storage.fill_(-7)
+                    grouped_lora_a(
+                        x,
+                        weight,
+                        out,
+                        route,
+                        config={
+                            "BLOCK_SIZE_N": 16,
+                            "BLOCK_SIZE_K": 32,
+                            "GROUP_SIZE_M": 1,
+                            "SPLIT_K": split_k,
+                            "num_warps": 4,
+                            "num_stages": 2,
+                        },
+                        pair_to_row=row_map,
+                        place_rows=True,
+                        partial=partial,
+                        counters=counters,
+                    )
+                    torch.testing.assert_close(storage, expected, rtol=0, atol=0)
 
     @staticmethod
     def _inputs(rows, width, groups_per_slot, max_loras, dtype, shift=0):
@@ -80,13 +81,18 @@ class TestMoeLoraRouting(CustomTestCase):
         return slots, groups
 
     @staticmethod
-    def _expected(slots, groups, groups_per_slot, max_loras):
+    def _expected(slots, groups, groups_per_slot, max_loras, valid_groups=0):
         # Independent host oracle: never call the production bucket-ID kernel.
         expected = defaultdict(list)
         width = 1 if groups is None else groups.shape[1]
+        upper = (
+            min(groups_per_slot, valid_groups) if groups_per_slot > 1 else valid_groups
+        )
         for token, slot in enumerate(slots.tolist()):
             for column in range(width):
                 group = 0 if groups is None else int(groups[token, column])
+                if valid_groups and not (0 <= group < upper):
+                    continue
                 live = (
                     0 <= slot < max_loras
                     and group >= 0
@@ -98,10 +104,12 @@ class TestMoeLoraRouting(CustomTestCase):
                 expected[bucket].append(token * width + column)
         return expected
 
-    def _assert_layout(self, result, expected, block_size, sentinel_last=False):
+    def _assert_layout(
+        self, result, expected, block_size, sentinel_last=False, rows=None
+    ):
         sorted_ids, block_ids, total = result
         self.assertTrue(all(tensor.dtype == torch.int32 for tensor in result))
-        rows = sum(map(len, expected.values()))
+        rows = sum(map(len, expected.values())) if rows is None else rows
         # Large routing places the invalid bucket last; small/JIT place it first.
         order = sorted(
             expected.items(),
@@ -351,6 +359,64 @@ class TestMoeLoraRouting(CustomTestCase):
                         )
                         self.assertEqual(slots.cpu().tolist(), next_slots.tolist())
                         self.assertEqual(groups.cpu().tolist(), next_groups.tolist())
+
+    def test_valid_groups_preserves_nolora_and_omits_ep_sentinels(self):
+        """valid_groups omits out-of-range pairs while keeping No-LoRA valid groups."""
+        for rows, width, groups_per_slot, valid_groups, max_loras, block_size in (
+            (128, 8, 16, 16, 4, 16),  # small builder, per-expert
+            (128, 8, 1, 16, 4, 16),  # small builder, shared-outer with valid_groups
+            (2048, 8, 32, 32, 4, 16),  # mid-size (bypasses JIT -> large)
+            (65536, 8, 1, 32, 4, 16),  # large shared-outer (CLAIM_PER_BLOCK)
+        ):
+            with self.subTest(
+                rows=rows, groups_per_slot=groups_per_slot, valid_groups=valid_groups
+            ):
+                host_slots, host_groups = self._inputs(
+                    rows, width, valid_groups, max_loras, torch.int32
+                )
+                # Simulate EP4: mark ~75% of pairs as remote (< 0 or >= valid_groups).
+                idx = torch.arange(rows).reshape(-1, width)
+                host_groups = torch.where((idx % 4) == 1, -1, host_groups)
+                host_groups = torch.where((idx % 4) >= 2, valid_groups + 1, host_groups)
+                slots, groups = host_slots.to(self.device), host_groups.to(self.device)
+                workspace = LoraWorkspace()
+                workspace.begin_forward(graph_mode=True)
+                sentinel_last = rows > routing_module._SMALL_ROUTE_MAX_PAIRS
+                graph, result = self._capture(
+                    lambda: _tensors(
+                        build_route(
+                            slots,
+                            group_ids=groups,
+                            groups_per_slot=groups_per_slot,
+                            max_loras=max_loras,
+                            block_size=block_size,
+                            workspace=workspace,
+                            tensor_prefix="drop:ep",
+                            valid_groups=valid_groups,
+                        )
+                    )
+                )
+                for mode in ("mixed", "all_nolora", "all_dropped", "mixed_again"):
+                    next_slots, next_groups = host_slots.clone(), host_groups.clone()
+                    if mode == "all_nolora":
+                        next_slots.fill_(-1)
+                    elif mode == "all_dropped":
+                        next_groups.fill_(-1)
+                    slots.copy_(next_slots)
+                    groups.copy_(next_groups)
+                    for tensor in result:
+                        tensor.fill_(-7)
+                    graph.replay()
+                    expected = self._expected(
+                        next_slots,
+                        next_groups,
+                        groups_per_slot,
+                        max_loras,
+                        valid_groups,
+                    )
+                    self._assert_layout(
+                        result, expected, block_size, sentinel_last, rows=rows
+                    )
 
     def test_parallel_workspace_joins_reused_graph_regions(self):
         workspace = LoraWorkspace()

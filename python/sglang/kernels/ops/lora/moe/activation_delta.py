@@ -20,6 +20,22 @@ from sglang.kernels.ops.lora.moe.quant_blockscaled import (
     store_quantized_rows,
 )
 
+_IS_HIP = tl.constexpr(torch.version.hip is not None)
+
+
+@triton.jit
+def _tanh_approx(x):
+    if _IS_HIP:
+        return libdevice.tanh(x)
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
 
 @triton.jit
 def apply_activation(
@@ -41,7 +57,7 @@ def apply_activation(
         sig = tl.sigmoid(gate)
         if GATE_SOFTCAP is not None:
             tl.static_assert(up is not None and SWIGLU_LIMIT is None)
-            gate = GATE_SOFTCAP * libdevice.tanh(gate * (1.0 / GATE_SOFTCAP))
+            gate = GATE_SOFTCAP * _tanh_approx(gate * (1.0 / GATE_SOFTCAP))
         act = gate * sig
     elif ACTIVATION_TYPE == "relu2":
         value = tl.maximum(gate, 0.0)
@@ -51,7 +67,7 @@ def apply_activation(
     if up is not None:
         if UP_SOFTCAP is not None:
             tl.static_assert(ACTIVATION_TYPE == "silu" and SWIGLU_LIMIT is None)
-            up = UP_SOFTCAP * libdevice.tanh(up * (1.0 / UP_SOFTCAP))
+            up = UP_SOFTCAP * _tanh_approx(up * (1.0 / UP_SOFTCAP))
         act = act * up
     return act
 
@@ -121,6 +137,8 @@ def _act_delta_kernel(
 
     expert_id = tl.load(topk_ids_ptr + pair_idx)
     valid = (expert_id >= 0) & (expert_id < num_local_experts)
+    if act_lora_in_ptr is None and not valid:
+        return
     dst_row = tl.load(pair_to_row_ptr + pair_idx, mask=valid, other=0).to(tl.int64)
 
     total_inter = NUM_SLICES * inter

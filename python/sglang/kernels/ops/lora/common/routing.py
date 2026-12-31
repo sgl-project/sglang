@@ -46,24 +46,29 @@ def route_bucket_ids(
     MAX_LORAS: tl.constexpr,
     WIDTH: tl.constexpr,
     HAS_GROUPS: tl.constexpr,
+    VALID_GROUPS: tl.constexpr = 0,
 ):
-    # Invalid slots/groups map to -1. With one group per slot, any nonnegative
-    # group folds into that slot; otherwise bound it to the bucket table.
+    # Invalid slots map to -1 (sentinel bucket for No-LoRA base work).
+    # When VALID_GROUPS > 0, groups outside [0, VALID_GROUPS) map to -2 (dropped).
     token_ids = pair_ids // WIDTH
     slots = tl.load(token_slots_ptr + token_ids, mask=pair_mask, other=-1)
     live = (slots >= 0) & (slots < MAX_LORAS)
     slots = slots.to(tl.int32)
     if HAS_GROUPS:
         groups = tl.load(group_ids_ptr + pair_ids, mask=pair_mask, other=-1)
-        live = live & (groups >= 0)
+        group_valid = groups >= 0
+        if VALID_GROUPS > 0:
+            group_valid = group_valid & (groups < VALID_GROUPS)
         if GROUPS_PER_SLOT == 1:
             buckets = slots
         else:
-            live = live & (groups < GROUPS_PER_SLOT)
+            group_valid = group_valid & (groups < GROUPS_PER_SLOT)
             buckets = slots * GROUPS_PER_SLOT + groups.to(tl.int32)
-    else:
-        buckets = slots
-    return tl.where(live, buckets, -1)
+        out = tl.where(live & group_valid, buckets, -1)
+        if VALID_GROUPS > 0:
+            out = tl.where(group_valid, out, -2)
+        return out
+    return tl.where(live, slots, -1)
 
 
 @triton.jit
@@ -92,6 +97,7 @@ def _add_counts(
     NUM_BUCKETS: tl.constexpr,
     BINS: tl.constexpr,
 ):
+    mask = mask & (bucket_ids != -2)
     buckets = tl.where(bucket_ids < 0, NUM_BUCKETS - 1, bucket_ids)
     if BINS == 0:
         tl.atomic_add(counts_ptr + buckets, 1, mask=mask)
@@ -115,6 +121,7 @@ def _route_histogram_kernel(
     BLOCK: tl.constexpr,
     BINS: tl.constexpr,
     USE_PDL: tl.constexpr,
+    VALID_GROUPS: tl.constexpr = 0,
 ):
     # The previous scan (or first allocation) cleared counts.
     pair_ids = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -130,6 +137,7 @@ def _route_histogram_kernel(
             MAX_LORAS=MAX_LORAS,
             WIDTH=WIDTH,
             HAS_GROUPS=HAS_GROUPS,
+            VALID_GROUPS=VALID_GROUPS,
         ),
         pair_mask,
         NUM_BUCKETS=NUM_BUCKETS,
@@ -258,8 +266,10 @@ def _claim_slots(
     slots = tl.zeros(buckets.shape, dtype=tl.int32)
     for bucket in tl.static_range(NUM_BUCKETS):
         mine = tl.where(mask & (buckets == bucket), 1, 0).to(tl.int32)
-        start = tl.atomic_add(cursor_ptr + bucket, tl.sum(mine))
-        slots = tl.where(mine == 1, start + tl.cumsum(mine) - mine, slots)
+        count = tl.sum(mine)
+        if count > 0:
+            start = tl.atomic_add(cursor_ptr + bucket, count)
+            slots = tl.where(mine == 1, start + tl.cumsum(mine) - mine, slots)
     return slots
 
 
@@ -286,6 +296,7 @@ def _route_place_kernel(
     SEARCH_STEPS: tl.constexpr,
     CLAIM_PER_BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
+    VALID_GROUPS: tl.constexpr = 0,
 ):
     # Low program IDs label blocks; the rest place pairs.
     pid = tl.program_id(0)
@@ -320,7 +331,10 @@ def _route_place_kernel(
         MAX_LORAS=MAX_LORAS,
         WIDTH=WIDTH,
         HAS_GROUPS=HAS_GROUPS,
+        VALID_GROUPS=VALID_GROUPS,
     )
+    if VALID_GROUPS > 0:
+        pair_mask = pair_mask & (bucket_ids != -2)
     if USE_PDL:
         # Cursors are this path's first scan dependency.
         tl.extra.cuda.gdc_wait()
@@ -423,6 +437,7 @@ def _build_large_route(
     workspace: LoraWorkspace | None,
     tensor_prefix: str | None,
     capacity: int | None = None,
+    valid_groups: int = 0,
 ) -> RouteView:
     from sglang.kernels.jit.utils import is_arch_support_pdl
 
@@ -465,6 +480,7 @@ def _build_large_route(
         BLOCK=_HIST_BLOCK,
         BINS=_histogram_bins(num_buckets, num_pairs),
         USE_PDL=use_pdl,
+        VALID_GROUPS=valid_groups,
         num_warps=_HIST_WARPS,
     )
     _route_scan_kernel[(1,)](
@@ -507,6 +523,7 @@ def _build_large_route(
         SEARCH_STEPS=num_buckets.bit_length(),
         CLAIM_PER_BLOCK=num_pairs >= _CLAIM_MIN_PAIRS_PER_BUCKET * num_buckets,
         USE_PDL=use_pdl,
+        VALID_GROUPS=valid_groups,
         num_warps=_EXPAND_WARPS,
         **pdl_kwargs,
     )
@@ -575,6 +592,7 @@ def _build_small_route_kernel(
     LANES: tl.constexpr,
     NUM_BINS: tl.constexpr,
     FILL: tl.constexpr,
+    VALID_GROUPS: tl.constexpr = 0,
 ):
     lane = tl.arange(0, LANES)
     pair_mask = lane < num_pairs
@@ -587,7 +605,10 @@ def _build_small_route_kernel(
         MAX_LORAS=MAX_LORAS,
         WIDTH=WIDTH,
         HAS_GROUPS=HAS_GROUPS,
+        VALID_GROUPS=VALID_GROUPS,
     )
+    if VALID_GROUPS > 0:
+        pair_mask = pair_mask & (bucket != -2)
     # Bin 0 is the sentinel bucket of the dead rows; bucket b is bin b + 1.
     bin_id = tl.where(bucket >= 0, bucket + 1, 0)
     # The counters are cleared here, so a graph replay is self-contained.
@@ -640,6 +661,7 @@ def _build_small_route(
     block_size: int,
     workspace: LoraWorkspace | None,
     tensor_prefix: str | None,
+    valid_groups: int = 0,
 ) -> RouteView:
     groups = token_slots if group_ids is None else group_ids  # placeholder pointer
     shape = (token_slots.numel(), 1) if group_ids is None else tuple(group_ids.shape)
@@ -691,6 +713,7 @@ def _build_small_route(
         LANES=lanes,
         NUM_BINS=num_bins,
         FILL=1024,
+        VALID_GROUPS=valid_groups,
         num_warps=8 if max(lanes, num_bins) >= 1024 else 4,
     )
     return RouteView(
@@ -717,11 +740,15 @@ def build_route(
     workspace: LoraWorkspace | None = None,
     tensor_prefix: str | None = None,
     capacity: int | None = None,
+    valid_groups: int | None = None,
 ) -> RouteView:
     """Route tokens, or flattened ``group_ids`` [tokens, width] pairs.
 
     For ALIGNED views, ``capacity`` forces the large builder and reserves at
-    least that many rows, rounded up to a block.
+    least that many rows, rounded up to a block. When ``valid_groups`` is set on
+    a grouped ALIGNED route, pairs whose group ID is outside ``[0, valid_groups)``
+    are omitted from ``sorted_pair_ids`` while valid-group No-LoRA pairs stay in
+    the sentinel bucket.
     """
     try:
         view = RouteViewKind(view)
@@ -734,6 +761,10 @@ def build_route(
         raise ValueError("block_size must be a positive integer")
     if capacity is not None and (type(capacity) is not int or capacity < 0):
         raise ValueError("capacity must be a non-negative integer")
+    if valid_groups is not None and (
+        type(valid_groups) is not int or valid_groups <= 0
+    ):
+        raise ValueError("valid_groups must be a positive integer")
     if groups_per_slot > 1 and group_ids is None:
         raise ValueError("a route with more than one group per slot needs group_ids")
     common = {
@@ -750,10 +781,15 @@ def build_route(
     shape = (token_slots.numel(), 1) if group_ids is None else tuple(group_ids.shape)
     rows = shape[0] * shape[1]
     num_route_buckets = groups_per_slot * max_loras
+    drop_groups = (valid_groups or 0) if group_ids is not None else 0
+    small_max_pairs = _SMALL_ROUTE_MAX_PAIRS
+    if 0 < num_route_buckets <= _SMALL_ROUTE_LOW_BUCKET_MAX_BUCKETS:
+        small_max_pairs = _SMALL_ROUTE_LOW_BUCKET_MAX_PAIRS
     if (
         capacity is not None
         or num_route_buckets >= _LARGE_ROUTE_MIN_BUCKETS
         or rows >= _LARGE_ROUTE_MIN_PAIRS
+        or (drop_groups > 0 and rows > small_max_pairs)
     ):
         return _build_large_route(
             token_slots,
@@ -764,11 +800,9 @@ def build_route(
             workspace=workspace,
             tensor_prefix=tensor_prefix,
             capacity=capacity,
+            valid_groups=drop_groups,
         )
 
-    small_max_pairs = _SMALL_ROUTE_MAX_PAIRS
-    if 0 < num_route_buckets <= _SMALL_ROUTE_LOW_BUCKET_MAX_BUCKETS:
-        small_max_pairs = _SMALL_ROUTE_LOW_BUCKET_MAX_PAIRS
     if 0 < rows <= small_max_pairs:
         return _build_small_route(
             token_slots,
@@ -778,6 +812,7 @@ def build_route(
             block_size=block_size,
             workspace=workspace,
             tensor_prefix=tensor_prefix,
+            valid_groups=drop_groups,
         )
 
     # Use workspace storage to keep scratch out of the CUDA graph pool.

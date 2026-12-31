@@ -157,6 +157,7 @@ class MoeLoraRunner:
         swiglu_limit: float | None = None,
         gate_softcap: float | None = None,
         up_softcap: float | None = None,
+        has_remote_experts: bool = False,
         workspace: LoraWorkspace | None = None,
     ) -> None:
         if not providers:
@@ -193,6 +194,7 @@ class MoeLoraRunner:
         self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else None
         self.gate_softcap = float(gate_softcap) if gate_softcap else None
         self.up_softcap = float(up_softcap) if up_softcap else None
+        self.has_remote_experts = has_remote_experts
         self.workspace = workspace if workspace is not None else LoraWorkspace()
         self.plans: dict[Phase, SelectedPlan] = {}
         # The adapter pools' rank; None serves base-only forwards.
@@ -296,6 +298,11 @@ class MoeLoraRunner:
             swiglu_limit=config.swiglu_limit,
             gate_softcap=config.gate_softcap,
             up_softcap=config.up_softcap,
+            has_remote_experts=(
+                config.num_experts is not None
+                and config.num_local_experts is not None
+                and int(config.num_local_experts) < int(config.num_experts)
+            ),
             workspace=workspace,
         )
         for sel in plans.values():
@@ -897,6 +904,7 @@ class MoeLoraRunner:
             block_size=launch_config.routing_block_size,
             workspace=self.workspace,
             out=routes,
+            filter_remote=self.has_remote_experts,
         )
         if (
             plan.route_builder is RouteBuilderFamily.BESIDE_BASE
