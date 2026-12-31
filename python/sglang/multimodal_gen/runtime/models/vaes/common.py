@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.srt.utils.media_collectives import gather_values
 
 
 def blend_tile_overlap(
@@ -338,13 +339,28 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         num_w_tiles = (W + tile_latent_stride_width - 1) // tile_latent_stride_width
         total_spatial_tiles = num_h_tiles * num_w_tiles
         total_tiles = num_t_tiles * total_spatial_tiles
+        tile_order: range | list[int] = range(total_tiles)
+        if not self.use_temporal_tiling:
+
+            def tile_area(idx: int) -> int:
+                row, col = divmod(idx, num_w_tiles)
+                h = min(tile_latent_min_height, H - row * tile_latent_stride_height)
+                w = min(tile_latent_min_width, W - col * tile_latent_stride_width)
+                return h * w
+
+            by_area = sorted(tile_order, key=tile_area, reverse=True)
+            # Pack round-robin assignments in the rank order used by all-gather.
+            tile_order = [
+                idx for r in range(world_size) for idx in by_area[r::world_size]
+            ]
+
         base_tiles, extra_tiles = divmod(total_tiles, world_size)
         start_tile_idx = rank * base_tiles + min(rank, extra_tiles)
         end_tile_idx = start_tile_idx + base_tiles + (1 if rank < extra_tiles else 0)
 
         local_results = []
         local_dim_metadata = []
-        for global_idx in range(start_tile_idx, end_tile_idx):
+        for global_idx in tile_order[start_tile_idx:end_tile_idx]:
             t_idx = global_idx // total_spatial_tiles
             spatial_idx = global_idx % total_spatial_tiles
             h_idx = spatial_idx // num_w_tiles
@@ -401,7 +417,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         all_gather_single(
             gathered_results.view(-1), padded_results, group=decode_group.device_group
         )
-        dist.all_gather_object(
+        gather_values(
             gathered_dim_metadata, local_dim_metadata, group=decode_group.cpu_group
         )
         gathered_dim_metadata = cast(list[list[torch.Size]], gathered_dim_metadata)
@@ -410,7 +426,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             [[[] for _ in range(num_w_tiles)] for _ in range(num_h_tiles)]
             for _ in range(num_t_tiles)
         ]
-        global_idx = 0
+        gather_idx = 0
         for i, per_rank_metadata in enumerate(gathered_dim_metadata):
             start_shape = 0
             for shape in per_rank_metadata:
@@ -418,13 +434,14 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
                 current_data = gathered_results[
                     i, start_shape : start_shape + mul_shape
                 ].reshape(shape)
+                global_idx = tile_order[gather_idx]
                 t_idx = global_idx // total_spatial_tiles
                 spatial_idx = global_idx % total_spatial_tiles
                 h_idx = spatial_idx // num_w_tiles
                 w_idx = spatial_idx % num_w_tiles
                 data[t_idx][h_idx][w_idx] = current_data
                 start_shape += mul_shape
-                global_idx += 1
+                gather_idx += 1
 
         if not self.use_temporal_tiling:
             return self._merge_spatial_tiles(
