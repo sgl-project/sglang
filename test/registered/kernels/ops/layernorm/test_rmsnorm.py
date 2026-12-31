@@ -160,14 +160,18 @@ def test_fused_add_rmsnorm(
 
 
 @pytest.mark.parametrize("batch_size,hidden_size", [(5, 6144), (300, 6144), (7, 7168)])
+@pytest.mark.parametrize("with_addend", [False, True])
 def test_fused_add_rmsnorm_pdl_trigger_at_start(
-    batch_size: int, hidden_size: int
+    batch_size: int, hidden_size: int, with_addend: bool
 ) -> None:
     """Moving the PDL trigger to the kernel's start changes scheduling only."""
     x, w, res = _inputs(batch_size, hidden_size, torch.bfloat16, residual=True)
+    addend = torch.randn_like(x) if with_addend else None
     x_early, res_early = x.clone(), res.clone()
-    jit_norm.fused_add_rmsnorm(x, res, w, EPS)
-    jit_norm.fused_add_rmsnorm(x_early, res_early, w, EPS, pdl_trigger_at_start=True)
+    jit_norm.fused_add_rmsnorm(x, res, w, EPS, addend=addend)
+    jit_norm.fused_add_rmsnorm(
+        x_early, res_early, w, EPS, addend=addend, pdl_trigger_at_start=True
+    )
     assert torch.equal(x_early, x) and torch.equal(res_early, res)
 
 
